@@ -6,6 +6,8 @@ describe("the scrub cue router (ADR 019, ADR 046)", () => {
   afterEach(() => {
     setScrubCue(null);
     vi.restoreAllMocks();
+    // The element cue forgets a request that it kept with no element (ADR 078).
+    scrubAudioController.stop();
   });
 
   function fakeCue() {
@@ -103,5 +105,26 @@ describe("the scrub cue router (ADR 019, ADR 046)", () => {
     expect(next.stop).toHaveBeenCalledTimes(1);
     scrubCue.request(2, 1);
     expect(request).toHaveBeenCalledWith(2, 1);
+  });
+
+  it("hands a request that the element cue keeps to the cue that it installs (ADR 078)", () => {
+    // The element cue has no element, so it keeps the request of the step.
+    scrubCue.request(4.2, 1);
+    const cue = fakeCue();
+    setScrubCue(cue);
+    expect(cue.request).toHaveBeenCalledWith(4.2, 1, "step");
+    // The request goes once.
+    setScrubCue(null);
+    const next = fakeCue();
+    setScrubCue(next);
+    expect(next.request).not.toHaveBeenCalled();
+  });
+
+  it("hands nothing after a stop", () => {
+    scrubCue.request(4.2, 1);
+    scrubCue.stop();
+    const cue = fakeCue();
+    setScrubCue(cue);
+    expect(cue.request).not.toHaveBeenCalled();
   });
 });

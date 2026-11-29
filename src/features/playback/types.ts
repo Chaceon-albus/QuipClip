@@ -225,6 +225,15 @@ export interface SeekOptions {
    * because it continues the playback that the user started.
    */
   readonly overGap?: boolean;
+  /**
+   * For `seekToPts` only. The exact seek shows the frame of a frame step, with the direction
+   * of the step: the step from the last frame of a clip to the first frame of the next clip,
+   * or back (ADR 052). The store then requests the step cue at the target, where a seek
+   * otherwise stops it (ADR 078). A seek that the store defers while the calibration is
+   * "calibrating" keeps the option, and the deferred seek requests the cue when it runs. The
+   * sequence leaves the option out for a held backward step, which plays no cue (ADR 019).
+   */
+  readonly stepCue?: 1 | -1;
 }
 
 /**

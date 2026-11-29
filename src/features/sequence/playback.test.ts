@@ -1,7 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ImportMediaResult } from "@/features/media/types";
 import { getSourceRevisionKey } from "@/features/media/sourceIdentity";
-import { createPlaybackStore, type PlaybackSource } from "@/features/playback";
+import {
+  createPlaybackStore,
+  scrubAudioController,
+  type PlaybackSource,
+} from "@/features/playback";
 import { createTimelineStore } from "@/features/timeline/store";
 import type { SequenceSource } from "@/features/timeline/sequence";
 import { toVirtualPts } from "@/features/timeline/virtualTime";
@@ -817,6 +821,70 @@ describe("sequence playback", () => {
     h.playback.getState().syncPresentedFrame(key, 249 / 25, 2, element);
     h.sequence.store.getState().seekNominal(1);
     expect(h.timeline.getState().attachedClipId).toBe("b1");
+  });
+
+  describe("the step cue across a join (ADR 078)", () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("requests the cue at the first frame of the next clip, forward", () => {
+      const request = vi
+        .spyOn(scrubAudioController, "request")
+        .mockImplementation(() => {});
+      const h = harness([a1, b1]);
+      const { element, key } = attach(h.playback, A);
+      h.playback.getState().syncPresentedFrame(key, 249 / 25, 2, element);
+      h.sequence.store.getState().seekNominal(1);
+      attach(h.playback, B);
+      expect(request).toHaveBeenLastCalledWith(0, 1);
+    });
+
+    it("requests the cue at the last frame of the clip before, backward", () => {
+      const request = vi
+        .spyOn(scrubAudioController, "request")
+        .mockImplementation(() => {});
+      const h = harness([a1, b1]);
+      h.timeline.getState().setAttachedClip("b1");
+      attach(h.playback, B);
+      h.sequence.store.getState().seekNominal(-1);
+      attach(h.playback, A);
+      expect(request).toHaveBeenCalledTimes(1);
+      // One tick before the end of a1, in its last frame, which starts at 249 / 25 s.
+      const [target, direction] = request.mock.calls[0] ?? [];
+      expect(target).toBeGreaterThanOrEqual(249 / 25);
+      expect(target).toBeLessThan(250 / 25);
+      expect(direction).toBe(-1);
+    });
+
+    it("makes no step sound on a later element after the element of the step failed", () => {
+      const request = vi
+        .spyOn(scrubAudioController, "request")
+        .mockImplementation(() => {});
+      const h = harness([a1, b1]);
+      const { element, key } = attach(h.playback, A);
+      h.playback.getState().syncPresentedFrame(key, 249 / 25, 2, element);
+      h.sequence.store.getState().seekNominal(1);
+      // The element of b1 fails before its metadata. A later element of that source answers
+      // another action of the user, such as the choice of another audio stream.
+      h.sequence.notePreviewFailure(getSourceRevisionKey(B.media));
+      attach(h.playback, B);
+      expect(h.timeline.getState().attachedClipId).toBe("b1");
+      expect(request).not.toHaveBeenCalled();
+    });
+
+    it("requests none for a held backward step across the join", () => {
+      const request = vi
+        .spyOn(scrubAudioController, "request")
+        .mockImplementation(() => {});
+      const h = harness([a1, b1]);
+      h.timeline.getState().setAttachedClip("b1");
+      attach(h.playback, B);
+      h.sequence.store.getState().seekNominal(-1, { held: true });
+      attach(h.playback, A);
+      expect(h.timeline.getState().attachedClipId).toBe("a1");
+      expect(request).not.toHaveBeenCalled();
+    });
   });
 
   it("steps past the last frame of a clip whose extent is too long", () => {

@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-09-20
 - Deciders: capric98
-- Amended by: ADR 022, ADR 046, ADR 062, ADR 070
+- Amended by: ADR 022, ADR 046, ADR 062, ADR 070, ADR 078
 
 ## Context
 
@@ -71,6 +71,9 @@ did not show the fault. Windows keeps the hidden element.
 `currentTime`. It passes the same target value it gave the preview element. Every other
 action of the playback store stops a burst: `play`, `pause`, `seekToPts`,
 `seekApproximate`, `detach` and `reset`. A cue and the real playback never sound together.
+(Changed on 2026-11-28.) A `seekToPts` with the option `stepCue` also requests a burst after it
+stops the one that sounds. The sequence sets that option on a frame step across a join of clips
+(ADR 078).
 
 A burst lasts `SCRUB_BURST_SECONDS`, which is 0.05. One frame lasts 33 to 42 milliseconds
 at the usual frame rates. The value is therefore near to one frame, and it is easier to
@@ -268,10 +271,14 @@ The hidden `<audio>` element of the cue still plays the stream that the web view
   calibration was open (ADR 022) runs at the anchor, and it requests its one cue there. The
   hidden audio element mounts only after the calibration leaves `calibrating`, so no
   element is attached yet, and that one step is silent. Every later step sounds. Keeping a
-  request that arrives before an element is attached is a possible later step.
+  request that arrives before an element is attached is a possible later step. (Changed on
+  2026-11-28.) The element cue now keeps that request for up to 1 second and plays it when its
+  element attaches, so that step sounds (ADR 078).
 
 - A frame step from the arrow keys and a frame step from the transport buttons both make a
   sound. Both callers reach `seekNominal`, which is the one action that starts a burst.
+  (Changed on 2026-11-28.) A step across a join of clips reaches `seekToPts` with the option
+  `stepCue`, which starts a burst too (ADR 078).
 - This decision changes no Rust file and no command. The content security policy does not
   change, and the asset protocol scope does not change. The second element uses the URL of
   a file that already holds a grant.

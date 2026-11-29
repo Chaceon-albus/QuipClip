@@ -39,6 +39,14 @@ export const SCRUB_DRAG_MAX_LAG_SECONDS = 0.1;
 /** Extra safety margin in seconds (1 s) that the watchdog adds to the media time the burst still has to play, if the element does not start or its clock does not reach the stop position. */
 export const SCRUB_WATCHDOG_EXTRA_SECONDS = 1;
 
+/**
+ * How long, in milliseconds, the controller keeps a request that arrives before it has an
+ * element (ADR 078). The element mounts in the render after the calibration settles, and the
+ * PCM cue of a native source on macOS is installed in an effect after it, so the step that the
+ * calibration released arrives a few milliseconds early.
+ */
+export const SCRUB_HANDOFF_MS = 1000;
+
 /** The shortest wait in milliseconds between two reads of the media clock while a burst sounds. */
 export const SCRUB_CLOCK_CHECK_MIN_MS = 4;
 
@@ -77,6 +85,13 @@ export interface ScrubAudioTimers {
   clearTimer: (handle: number) => void;
 }
 
+/** A request that the controller keeps until it has an element (ADR 078). */
+export interface HeldScrubRequest {
+  readonly targetSeconds: number;
+  readonly direction: 1 | -1;
+  readonly kind: ScrubAudioRequestKind;
+}
+
 export interface ScrubAudioController {
   attach: (element: ScrubAudioElement) => void;
   detach: (element: ScrubAudioElement) => void;
@@ -86,6 +101,12 @@ export interface ScrubAudioController {
     kind?: ScrubAudioRequestKind,
   ) => void;
   stop: () => void;
+  /**
+   * Gives the request that the controller keeps for an element that has not attached, and
+   * forgets it. Null when it keeps none, or when the request is older than `SCRUB_HANDOFF_MS`.
+   * The router hands it to a cue that it installs in that time (`setScrubCue`).
+   */
+  takeHeld: () => HeldScrubRequest | null;
 }
 
 const defaultTimers: ScrubAudioTimers = {
@@ -148,10 +169,18 @@ function clockCheckDelayMs(remainingSeconds: number): number {
   );
 }
 
+/** A clock that does not move back. */
+function monotonicNow(): number {
+  return typeof performance === "undefined" ? Date.now() : performance.now();
+}
+
 export function createScrubAudioController(
   timers: ScrubAudioTimers = defaultTimers,
+  now: () => number = monotonicNow,
 ): ScrubAudioController {
   let attached: ScrubAudioElement | null = null;
+  /** The request that arrived before an element, and the time at which it arrived. */
+  let held: { readonly request: HeldScrubRequest; readonly at: number } | null = null;
   let disabled = false;
   let burstId = 0;
   let active = false;
@@ -177,6 +206,7 @@ export function createScrubAudioController(
   };
 
   const stop = (): void => {
+    held = null;
     clearTimers();
     active = false;
     burstId++;
@@ -319,6 +349,19 @@ export function createScrubAudioController(
       attached.addEventListener("error", onError);
     }
     disabled = false;
+    // A step that arrived just before the element plays now (ADR 078).
+    const waiting = takeHeld();
+    if (waiting !== null) {
+      request(waiting.targetSeconds, waiting.direction, waiting.kind);
+    }
+  };
+
+  const takeHeld = (): HeldScrubRequest | null => {
+    const waiting = held;
+    held = null;
+    return waiting !== null && now() - waiting.at <= SCRUB_HANDOFF_MS
+      ? waiting.request
+      : null;
   };
 
   const detach = (element: ScrubAudioElement): void => {
@@ -379,9 +422,6 @@ export function createScrubAudioController(
     direction: 1 | -1,
     kind: ScrubAudioRequestKind = "step",
   ): void => {
-    if (!attached || disabled) {
-      return;
-    }
     if (
       typeof targetSeconds !== "number" ||
       !Number.isFinite(targetSeconds) ||
@@ -390,6 +430,16 @@ export function createScrubAudioController(
       return;
     }
     if (direction !== 1 && direction !== -1) {
+      return;
+    }
+    if (!attached) {
+      // The element mounts a moment later, or the router installs another cue (ADR 078). The
+      // latest request replaces an older one.
+      held = { request: { targetSeconds, direction, kind }, at: now() };
+      return;
+    }
+    held = null;
+    if (disabled) {
       return;
     }
 
@@ -465,6 +515,7 @@ export function createScrubAudioController(
     detach,
     request,
     stop,
+    takeHeld,
   };
 }
 

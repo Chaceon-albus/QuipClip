@@ -548,6 +548,8 @@ type PtsSeek = {
   readonly pts: Pts;
   readonly scrub: boolean;
   readonly displaySeconds?: number;
+  /** The direction of the frame step that the seek shows (`SeekOptions.stepCue`). */
+  readonly stepCue?: 1 | -1;
 };
 
 /**
@@ -1946,9 +1948,17 @@ export function createPlaybackStore(
       if (!state.isPlaying && ptsShowsAnchorFrame(pts)) {
         return null;
       }
-      return seek.kind === "pts" && seek.displaySeconds !== undefined
-        ? { kind: "pts", pts, scrub: seek.scrub, displaySeconds: seek.displaySeconds }
-        : { kind: "pts", pts, scrub: seek.scrub };
+      return {
+        kind: "pts",
+        pts,
+        scrub: seek.scrub,
+        ...(seek.kind === "pts" && seek.displaySeconds !== undefined
+          ? { displaySeconds: seek.displaySeconds }
+          : {}),
+        ...(seek.kind === "pts" && seek.stepCue !== undefined
+          ? { stepCue: seek.stepCue }
+          : {}),
+      };
     };
 
     /**
@@ -1958,9 +1968,10 @@ export function createPlaybackStore(
      * count from it (settleDeferredSeek).
      *
      * The executed step requests the cue once, as every step does (ADR 019), and the deferred
-     * presses requested none. The request makes no sound: the scrub audio element mounts only
-     * after the calibration leaves "calibrating", which happens in this same call, so the
-     * controller has no element when the request arrives.
+     * presses requested none. The scrub audio element mounts only after the calibration leaves
+     * "calibrating", which happens in this same call, and the PCM cue of a native source on
+     * macOS is installed after it. So the element cue keeps the request until its element
+     * mounts, and the router hands it to a cue that it installs in that time (ADR 078).
      *
      * A seek with steps after it gives the element one seek, not two. Its target goes in as the
      * queued seek, the pending target that seekNominal counts from (ADR 022), and the step
@@ -1993,10 +2004,29 @@ export function createPlaybackStore(
         return;
       }
       const seek = entry.seek === null ? null : settleDeferredSeek(entry.seek, state);
+      // A step across a join to the first frame of a source lands on the frame that the anchor
+      // shows, so it needs no seek (settleDeferredSeek), but it is still a frame step and its
+      // cue plays (ADR 078).
+      if (
+        seek === null &&
+        entry.frames === 0 &&
+        entry.seek !== null &&
+        entry.seek.kind === "pts" &&
+        entry.seek.stepCue !== undefined &&
+        state.calibrationStatus === "ready" &&
+        calibratedMediaTime !== null &&
+        !state.isPlaying &&
+        ptsShowsAnchorFrame(entry.seek.pts)
+      ) {
+        scrubCue.request(calibratedMediaTime, entry.seek.stepCue);
+      }
       const runSeek = (settled: SettledSeek): void => {
         if (settled.kind === "pts") {
           const before = navigationRevision;
-          get().seekToPts(settled.pts, { scrub: settled.scrub });
+          get().seekToPts(settled.pts, {
+            scrub: settled.scrub,
+            ...(settled.stepCue === undefined ? {} : { stepCue: settled.stepCue }),
+          });
           // A seek that seekToPts sent shows the display target of the request until its frame
           // comes, so the playhead does not move to the middle of the frame and back (ADR 070).
           // An accepted seek raises the revision once. A listener of its write that navigated
@@ -4231,7 +4261,16 @@ export function createPlaybackStore(
         if (deferring) {
           // The display target needs no anchor: it is the elapsed time from videoStartPts. A
           // deferred seek pauses also with keepPlaying, and it runs without the option.
-          deferNavigation({ seek: { kind: "pts", pts: targetPts, scrub }, frames: 0 });
+          const stepCue = scrub ? undefined : options?.stepCue;
+          deferNavigation({
+            seek: {
+              kind: "pts",
+              pts: targetPts,
+              scrub,
+              ...(stepCue === undefined ? {} : { stepCue }),
+            },
+            frames: 0,
+          });
           return;
         }
         dropWaitingNavigation();
@@ -4293,6 +4332,12 @@ export function createPlaybackStore(
         );
         if (!dispatchSeek(attachedElement, targetMediaTime, scrub, keepsPlaying)) {
           return;
+        }
+        // The seek of a frame step across a join requests the step cue, as the seek of a step
+        // inside a clip does (ADR 078).
+        const stepCue = scrub ? undefined : options?.stepCue;
+        if (stepCue !== undefined) {
+          scrubCue.request(targetMediaTime, stepCue);
         }
 
         const seekTargetSeconds = Math.max(0, rawElapsed);

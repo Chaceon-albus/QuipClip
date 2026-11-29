@@ -7,6 +7,7 @@ import {
   SCRUB_CONTINUATION_MAX_LAG_SECONDS,
   SCRUB_CONTINUATION_TOLERANCE_SECONDS,
   SCRUB_DRAG_MAX_LAG_SECONDS,
+  SCRUB_HANDOFF_MS,
   SCRUB_WATCHDOG_EXTRA_SECONDS,
   scrubAudioController,
   type ScrubAudioElement,
@@ -1235,6 +1236,52 @@ describe("Scrub Audio Controller", () => {
       expect(() => unattachedController.request(1.0, 1)).not.toThrow();
       expect(() => unattachedController.stop()).not.toThrow();
       expect(() => unattachedController.detach(createFakeAudioElement())).not.toThrow();
+    });
+
+    it("plays a request that arrived just before its element attached (ADR 078)", () => {
+      let now = 0;
+      const early = createScrubAudioController(timers, () => now);
+      early.request(2.5, 1);
+      early.request(3, 1);
+      now = 400;
+      early.attach(element);
+      // The latest request plays.
+      expect(element.currentTimeAssignments).toEqual([3]);
+      expect(element.playCalls).toBe(1);
+    });
+
+    it("forgets a request older than the hand-off time, and one that a stop ended", () => {
+      let now = 0;
+      const late = createScrubAudioController(timers, () => now);
+      late.request(2.5, 1);
+      now = SCRUB_HANDOFF_MS + 1;
+      late.attach(element);
+      expect(element.playCalls).toBe(0);
+
+      const stopped = createScrubAudioController(timers, () => 0);
+      stopped.request(2.5, 1);
+      stopped.stop();
+      const other = createFakeAudioElement();
+      stopped.attach(other);
+      expect(other.playCalls).toBe(0);
+    });
+
+    it("gives the request that it keeps once, to the router (ADR 078)", () => {
+      let now = 0;
+      const early = createScrubAudioController(timers, () => now);
+      expect(early.takeHeld()).toBeNull();
+      early.request(2.5, -1, "drag");
+      now = 10;
+      expect(early.takeHeld()).toEqual({
+        targetSeconds: 2.5,
+        direction: -1,
+        kind: "drag",
+      });
+      expect(early.takeHeld()).toBeNull();
+      // A request that the controller takes with an element is no request to keep.
+      early.attach(element);
+      early.request(4, 1);
+      expect(early.takeHeld()).toBeNull();
     });
 
     it("ignores attach() when element is falsy or lacks play/pause functions", () => {

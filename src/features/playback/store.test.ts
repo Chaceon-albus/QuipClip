@@ -952,6 +952,75 @@ describe("Playback Store & PTS Presentation Engine", () => {
     });
   });
 
+  describe("a seek that shows a frame step (ADR 078)", () => {
+    let requestSpy: MockInstance<typeof scrubAudioController.request>;
+
+    beforeEach(() => {
+      requestSpy = vi
+        .spyOn(scrubAudioController, "request")
+        .mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      requestSpy.mockRestore();
+    });
+
+    function calibrated() {
+      const store = createPlaybackStore();
+      const video = createFakeVideo();
+      store.getState().attach(sourceA, video);
+      store.getState().syncReady(identityA, video);
+      store.getState().syncPresentedFrame(identityA, 0, 1, video);
+      return { store, video };
+    }
+
+    it("requests the step cue at the target, with the direction of the step", () => {
+      const { store, video } = calibrated();
+      // PTS 50 of 1/25 is 2 s from the first frame, which showed at media time 0.
+      store.getState().seekToPts("50" as Pts, { stepCue: 1 });
+      expect(video.currentTime).toBe(2);
+      expect(requestSpy).toHaveBeenCalledWith(2, 1);
+      fireSeeked(store, identityA, video);
+      store.getState().seekToPts("25" as Pts, { stepCue: -1 });
+      expect(requestSpy).toHaveBeenLastCalledWith(1, -1);
+    });
+
+    it("requests none for a seek without the option, or for a scrub seek", () => {
+      const { store, video } = calibrated();
+      store.getState().seekToPts("50" as Pts);
+      fireSeeked(store, identityA, video);
+      store.getState().seekToPts("75" as Pts, { scrub: true, stepCue: 1 });
+      expect(requestSpy).toHaveBeenCalledTimes(1);
+      // The scrub seek requests a drag burst, not a step cue.
+      expect(requestSpy).toHaveBeenCalledWith(3, 1, "drag");
+    });
+
+    it("keeps the option of a seek that waits for the calibration", () => {
+      const store = createPlaybackStore();
+      const video = createFakeVideo();
+      store.getState().attach(sourceA, video);
+      store.getState().syncReady(identityA, video);
+      store.getState().seekToPts("50" as Pts, { stepCue: 1 });
+      expect(store.getState().hasDeferredNavigation).toBe(true);
+      expect(requestSpy).not.toHaveBeenCalled();
+      store.getState().syncPresentedFrame(identityA, 0, 1, video);
+      expect(requestSpy).toHaveBeenCalledWith(2, 1);
+    });
+
+    it("requests the cue of a waiting step whose frame the anchor already shows", () => {
+      const store = createPlaybackStore();
+      const video = createFakeVideo();
+      store.getState().attach(sourceA, video);
+      store.getState().syncReady(identityA, video);
+      // The first frame of the next clip: the anchor shows it, so no seek runs.
+      store.getState().seekToPts("0" as Pts, { stepCue: 1 });
+      store.getState().syncPresentedFrame(identityA, 0, 1, video);
+      expect(video.currentTimeSets).toBe(0);
+      expect(requestSpy).toHaveBeenCalledWith(0, 1);
+      expect(requestSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe("calibrationAnchorMediaTime (ADR 062)", () => {
     it("keeps the anchor when a navigation that waited for it clears the frame", () => {
       const store = createPlaybackStore();

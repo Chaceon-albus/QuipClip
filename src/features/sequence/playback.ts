@@ -773,12 +773,23 @@ export function createSequencePlayback(
   };
 
   /**
-   * Drops the play intent of the user from the navigation that waits for an attach, and keeps the
-   * navigation. A continuation and a Play Segment keep their play.
+   * Drops the play intent of the user and the step cue from the navigation that waits for an
+   * attach, and keeps the navigation. A continuation and a Play Segment keep their play. A later
+   * attach of its clip answers another action of the user, so the seek makes no step sound
+   * (ADR 078).
    */
-  const dropUserPlayIntent = (): void => {
-    if (pending !== null && pending.play === "user") {
-      pending = { navigation: pending.navigation, play: false };
+  const dropUserIntents = (): void => {
+    if (pending === null) {
+      return;
+    }
+    const { navigation, play } = pending;
+    let kept = navigation;
+    if (navigation.kind === "pts" && navigation.options?.stepCue !== undefined) {
+      const { stepCue: _dropped, ...options } = navigation.options;
+      kept = { ...navigation, options };
+    }
+    if (kept !== navigation || play === "user") {
+      pending = { navigation: kept, play: play === "user" ? false : play };
     }
   };
 
@@ -938,6 +949,12 @@ export function createSequencePlayback(
         const state = timeline.getState();
         const mapping = mappingOf(state);
         const frame = playback.getState().presentedFrame;
+        // A step across a join is a frame step too, so its seek requests the step cue, except a
+        // held backward step, which plays none (ADR 019, ADR 078).
+        const stepCue: SeekOptions | undefined =
+          options?.held === true && deltaFrames < 0
+            ? undefined
+            : { stepCue: deltaFrames > 0 ? 1 : -1 };
         const range = mapping?.clip.rangeStart ?? null;
         const interval = mapping === null ? null : intervalTicksOf(mapping.clipId);
         const next =
@@ -967,6 +984,7 @@ export function createSequencePlayback(
               kind: "pts",
               clipId: next.clipId,
               pts: ptsFromBigInt(next.rangeStart),
+              options: stepCue,
             });
             return "stepped";
           }
@@ -984,6 +1002,7 @@ export function createSequencePlayback(
               kind: "pts",
               clipId: previous.clipId,
               pts: ptsFromBigInt(previousEnd - 1n),
+              options: stepCue,
             });
             return "stepped";
           }
@@ -1005,6 +1024,7 @@ export function createSequencePlayback(
             kind: "pts",
             clipId: next.clipId,
             pts: ptsFromBigInt(next.rangeStart),
+            options: stepCue,
           });
           return "stepped";
         }
@@ -1207,9 +1227,10 @@ export function createSequencePlayback(
     syncEnded: (...args) => playback.getState().syncEnded(...args),
     dismissError: (...args) => playback.getState().dismissError(...args),
     calibrationAnchorMediaTime: () => playback.getState().calibrationAnchorMediaTime(),
-    // A reset drops the play intent of the user, so a later attach of its clip plays nothing.
+    // A reset drops the play intent and the step cue of the user, so a later attach of its clip
+    // plays nothing.
     reset: endsRun(() => {
-      dropUserPlayIntent();
+      dropUserIntents();
       playback.getState().reset();
     }),
   }));
@@ -1457,13 +1478,13 @@ export function createSequencePlayback(
   const endProgramPlay = asNavigation((): boolean => endRunEarly());
 
   const notePreviewFailure = asNavigation((sourceRevisionKey: string): void => {
-    // A seek of the user that waits for the element that failed keeps its seek and plays
-    // nothing on a later element of that source.
+    // A seek of the user that waits for the element that failed keeps its seek, and it plays
+    // nothing and makes no step sound on a later element of that source.
     if (
       pending !== null &&
       revisionKeyOfClip(pending.navigation.clipId) === sourceRevisionKey
     ) {
-      dropUserPlayIntent();
+      dropUserIntents();
     }
     const run = programRun;
     const part = run === null ? undefined : run.parts[run.index];

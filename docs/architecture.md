@@ -99,6 +99,7 @@ document summarizes them and shows how the parts fit together.
 | [`075-send-the-whole-range-that-the-preview-asks-for.md`](../.agents/decisions/075-send-the-whole-range-that-the-preview-asks-for.md)                                   | The asset handler of the application sends a whole range, up to 64 MiB                     |
 | [`076-set-the-videotoolbox-seed-to-quality-60.md`](../.agents/decisions/076-set-the-videotoolbox-seed-to-quality-60.md)                                                 | The macOS hardware seed writes HEVC at `-q:v 60`, not 80                                   |
 | [`077-write-a-trace-of-the-frame-step-cue.md`](../.agents/decisions/077-write-a-trace-of-the-frame-step-cue.md)                                                         | The PCM cue writes its turn-offs, PCM ends and misses to a small file in the log directory |
+| [`078-carry-the-step-cue-to-the-frame-that-the-step-shows.md`](../.agents/decisions/078-carry-the-step-cue-to-the-frame-that-the-step-shows.md)                         | A step across a join and a step that the calibration released play their cue               |
 
 ## Shape
 

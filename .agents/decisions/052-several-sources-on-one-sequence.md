@@ -5,7 +5,7 @@
 - Deciders: capric98
 - Amends: ADR 002, ADR 003, ADR 007, ADR 010, ADR 022, ADR 024, ADR 026, ADR 027, ADR 028,
   ADR 030, ADR 037, ADR 045, ADR 048
-- Amended by: ADR 056, ADR 063, ADR 072, ADR 074
+- Amended by: ADR 056, ADR 063, ADR 072, ADR 074, ADR 078
 
 ## Context
 

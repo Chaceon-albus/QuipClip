@@ -31,13 +31,21 @@ function current(): ScrubCue {
  * Make `cue` the cue of the open source, or the element cue when `cue` is null. The cue that
  * sounded before stops, so two cues never sound together. The router does not know the
  * sources, so the preview clears a cue when its source closes.
+ *
+ * A step request that the element cue keeps because it has no element goes to the new cue
+ * (ADR 078). The PCM cue of a native source on macOS is installed in an effect after the
+ * calibration settles, so the step that the calibration released arrives just before it.
  */
 export function setScrubCue(cue: ScrubCue | null): void {
   if (cue === activeCue) {
     return;
   }
+  const handed = cue === null ? null : scrubAudioController.takeHeld();
   current().stop();
   activeCue = cue;
+  if (cue !== null && handed !== null) {
+    cue.request(handed.targetSeconds, handed.direction, handed.kind);
+  }
 }
 
 /**
