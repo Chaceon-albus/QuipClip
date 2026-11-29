@@ -536,10 +536,12 @@
 :root {
   /* A hover, press or selection colour change, a focus ring, and the exit of an overlay. */
   --motion-fast: 100ms;
-  /* The entry of a tooltip, a menu, a select list or a new timeline segment. */
+  /* The entry of a tooltip, a menu, a select list or a new timeline segment, and the slide of a
+   * row of the Export Order list (`EXPORT_ORDER_SLIDE_MS`, which a test compares with this
+   * value). */
   --motion-base: 150ms;
-  /* The width of the progress bar and other size changes, and the flash of a cut point on the
-   * timeline. */
+  /* The width of the progress bar and other size changes, the flash of a cut point on the
+   * timeline, and the new number of a row of the Export Order list. */
   --motion-slow: 300ms;
   /* A highlight that shows once and fades out, such as the status bar result of an export
    * that finished while its dialog was hidden. */

@@ -4,8 +4,10 @@
  * The dialog uses pointer events and not the drag and drop of HTML, because the window takes the
  * drop of a file. A press on a row arms a drag. The drag starts when the pointer moves more than
  * `EXPORT_ORDER_DRAG_THRESHOLD_PX` from the press, so a click on a row only focuses it. While the
- * drag runs, the list shows the row at its target place (`previewExportOrderDrag`). The release
- * moves the row there (`dropExportOrderDrag`). Escape, a pointer cancel, a lost capture and a
+ * drag runs, the rows keep the order and the numbers of the draft. The dragged row follows the
+ * pointer, and the rows between its place and its target move one place to open a gap there
+ * (`exportOrderRowOffsetPx`). The release moves the row into the gap (`dropExportOrderDrag`), and
+ * only then do the numbers change. Escape, a pointer cancel, a lost capture and a
  * close of the dialog end the drag with no change (`planExportOrderDragEnd`). A held Escape that
  * ended a drag does not also close the dialog (`createExportOrderEscapeGuard`).
  *
@@ -72,6 +74,13 @@ export type ExportOrderDrag =
       readonly clientY: number;
       /** The index that the row takes in the list if the pointer is released now. */
       readonly targetIndex: number;
+      /**
+       * The distance from the slot of the dragged row to the place where it follows the pointer,
+       * positive down (`exportOrderDragLift`).
+       */
+      readonly liftPx: number;
+      /** The row pitch of the geometry of the last event. */
+      readonly rowPitchPx: number;
     };
 
 /** The Y of a client point in the content of the list, from the top of the first row. */
@@ -140,6 +149,29 @@ export function exportOrderDragTarget(
 }
 
 /**
+ * The distance from the slot of the row at `fromIndex` to the place where the dragged row follows
+ * the pointer, which keeps the grab offset of the press, positive down. The row stays between the
+ * first and the last slot of the list, so it never leaves the content. 0 for a geometry or a
+ * pointer that places nothing.
+ */
+export function exportOrderDragLift(
+  clientY: number,
+  fromIndex: number,
+  grabOffsetPx: number,
+  geometry: ExportOrderListGeometry,
+): number {
+  if (!isUsableGeometry(geometry) || !Number.isFinite(clientY)) {
+    return 0;
+  }
+  const pitch = geometry.rowPitchPx;
+  const lift = contentY(clientY, geometry) - grabOffsetPx - fromIndex * pitch;
+  return Math.min(
+    Math.max(lift, -fromIndex * pitch),
+    (geometry.rowCount - 1 - fromIndex) * pitch,
+  );
+}
+
+/**
  * The drag after a move of the pointer, or after a scroll of the list, which passes the last
  * client Y again. A move of another pointer changes nothing. A press becomes a drag when the
  * pointer moved at least the threshold from the press.
@@ -160,10 +192,18 @@ export function moveExportOrderDrag(
     return drag;
   }
   const targetIndex = exportOrderDragTarget(clientY, drag.grabOffsetPx, geometry);
+  const liftPx = exportOrderDragLift(
+    clientY,
+    drag.fromIndex,
+    drag.grabOffsetPx,
+    geometry,
+  );
   if (
     drag.phase === "dragging" &&
     drag.clientY === clientY &&
-    drag.targetIndex === targetIndex
+    drag.targetIndex === targetIndex &&
+    drag.liftPx === liftPx &&
+    drag.rowPitchPx === geometry.rowPitchPx
   ) {
     return drag;
   }
@@ -174,21 +214,40 @@ export function moveExportOrderDrag(
     grabOffsetPx: drag.grabOffsetPx,
     clientY,
     targetIndex,
+    liftPx,
+    rowPitchPx: geometry.rowPitchPx,
   };
 }
 
 /**
- * The order that the list shows: the draft with the dragged row at its target place while a drag
- * runs, and the draft itself before the drag starts.
+ * The vertical offset of the row at `index` of the draft from its slot, in CSS pixels, positive
+ * down. While a drag runs, the rows stay in the order of the draft and keep its numbers:
+ *
+ * - The dragged row follows the pointer (`liftPx`).
+ * - Each row between the slot of the dragged row and its target moves one place toward that slot,
+ *   so the gap is at the target.
+ * - Every other row stays in its slot.
+ *
+ * 0 for every row before the drag starts.
  */
-export function previewExportOrderDrag(
+export function exportOrderRowOffsetPx(
   drag: ExportOrderDrag | null,
-  draft: readonly string[],
-): readonly string[] {
+  index: number,
+): number {
   if (drag === null || drag.phase !== "dragging") {
-    return draft;
+    return 0;
   }
-  return moveExportOrderRow(draft, drag.fromIndex, drag.targetIndex);
+  const { fromIndex: from, targetIndex: target, rowPitchPx: pitch } = drag;
+  if (index === from) {
+    return drag.liftPx;
+  }
+  if (from < target && index > from && index <= target) {
+    return -pitch;
+  }
+  if (target < from && index >= target && index < from) {
+    return pitch;
+  }
+  return 0;
 }
 
 /** The draft after a release, and the index of the moved row. */
@@ -303,7 +362,7 @@ export interface ExportOrderDragEnd {
   /** The draft after a release that moves the row, or null when the draft does not change. */
   readonly drop: ExportOrderDrop | null;
   /**
-   * True when the dragged row takes the focus again. The preview moves the node of a row in the
+   * True when the dragged row takes the focus again. A drop moves the node of a row in the
    * document, and a node that moves can lose the focus, which then goes to the dialog. The keys
    * of the list work only on a focused row, so every end in the open dialog gives the focus back
    * to the row. The focus rule of the dialog keeps a focus that the user moved to another
@@ -387,7 +446,7 @@ export interface ExportOrderDragEnded extends ExportOrderDragEnd {
 
 /** The effects of a drag session (`createExportOrderDragSession`). */
 export interface ExportOrderDragSessionEffects {
-  /** Shows a new press or drag, or none: the list renders its preview. */
+  /** Shows a new press or drag, or none: the list renders the offsets of its rows. */
   readonly render: (drag: ExportOrderDrag | null) => void;
   /** Releases the capture of the pointer by the list, when the list still holds it. */
   readonly releaseCapture: (pointerId: number) => void;

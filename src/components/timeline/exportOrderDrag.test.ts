@@ -9,12 +9,13 @@ import {
   EXPORT_ORDER_DRAG_THRESHOLD_PX,
   exportOrderAutoScrollStep,
   exportOrderAutoScrollVelocity,
+  exportOrderDragLift,
   exportOrderDragTarget,
+  exportOrderRowOffsetPx,
   isExportOrderAutoScrollActive,
   moveExportOrderDrag,
   planExportOrderDragEnd,
   pressExportOrderRow,
-  previewExportOrderDrag,
   type ExportOrderDrag,
   type ExportOrderListGeometry,
 } from "./exportOrderDrag";
@@ -134,17 +135,79 @@ describe("the move", () => {
   });
 });
 
-describe("the preview and the drop", () => {
-  it("shows the row at its target while the drag runs", () => {
-    expect(previewExportOrderDrag(null, DRAFT)).toBe(DRAFT);
+/** The offset of each row of the ten while `drag` runs. */
+const offsets = (drag: ExportOrderDrag | null) =>
+  DRAFT.map((_, index) => exportOrderRowOffsetPx(drag, index));
+
+describe("the lift of the dragged row", () => {
+  it("keeps the grab offset, so the row follows the pointer", () => {
+    expect(exportOrderDragLift(middleOf(2), 2, 18, geometry())).toBe(0);
+    expect(exportOrderDragLift(middleOf(2) + 50, 2, 18, geometry())).toBe(50);
+    expect(exportOrderDragLift(middleOf(2) - 30, 2, 18, geometry())).toBe(-30);
+    // A press near the top of the row keeps that offset too.
+    expect(exportOrderDragLift(100 + 4 + 2 * 36 + 5 + 20, 2, 5, geometry())).toBe(20);
+  });
+
+  it("counts the scroll of the list", () => {
+    // Scrolled by one row: the same pointer is one row lower in the content.
+    expect(exportOrderDragLift(middleOf(2), 2, 18, geometry({ scrollTopPx: 36 }))).toBe(
+      36,
+    );
+  });
+
+  it("stays between the first and the last slot", () => {
+    expect(exportOrderDragLift(-500, 2, 18, geometry())).toBe(-72);
+    expect(exportOrderDragLift(5000, 2, 18, geometry())).toBe(7 * 36);
+    expect(exportOrderDragLift(5000, 9, 18, geometry())).toBe(0);
+  });
+
+  it("is 0 for a geometry or a pointer that places nothing", () => {
+    expect(exportOrderDragLift(Number.NaN, 2, 18, geometry())).toBe(0);
+    expect(exportOrderDragLift(middleOf(4), 2, 18, geometry({ rowPitchPx: 0 }))).toBe(
+      0,
+    );
+  });
+
+  it("is part of the drag, and a scroll changes it", () => {
+    const drag = dragTo(2, middleOf(2) + 10);
+    expect(drag).toMatchObject({ phase: "dragging", liftPx: 10, rowPitchPx: 36 });
+    if (drag.phase !== "dragging") {
+      throw new Error("no drag");
+    }
+    // The target stays, but the row moves with the content.
+    const scrolled = moveExportOrderDrag(
+      drag,
+      1,
+      drag.clientY,
+      geometry({ scrollTopPx: 4 }),
+    );
+    expect(scrolled).not.toBe(drag);
+    expect(scrolled).toMatchObject({ targetIndex: 2, liftPx: 14 });
+  });
+});
+
+describe("the rows during a drag, and the drop", () => {
+  it("keeps every row in its slot before the drag starts", () => {
+    expect(offsets(null)).toEqual(Array(10).fill(0));
     const pressed = pressExportOrderRow(1, 2, middleOf(2), geometry());
-    expect(previewExportOrderDrag(pressed, DRAFT)).toBe(DRAFT);
-    expect(previewExportOrderDrag(dragTo(2, middleOf(4)), DRAFT).slice(0, 5)).toEqual([
-      "a",
-      "b",
-      "d",
-      "e",
-      "c",
+    expect(offsets(pressed)).toEqual(Array(10).fill(0));
+  });
+
+  it("opens the gap at the target of a drag down, and keeps the order of the draft", () => {
+    // Row 2 is over slot 4: rows 3 and 4 move up one place, and the gap is at slot 4.
+    const drag = dragTo(2, middleOf(4));
+    expect(offsets(drag)).toEqual([0, 0, 72, -36, -36, 0, 0, 0, 0, 0]);
+  });
+
+  it("opens the gap at the target of a drag up", () => {
+    // Row 5 is over slot 1: rows 1 to 4 move down one place, and the gap is at slot 1.
+    const drag = dragTo(5, middleOf(1));
+    expect(offsets(drag)).toEqual([0, 36, 36, 36, 36, -144, 0, 0, 0, 0]);
+  });
+
+  it("moves only the dragged row while it is over its own slot", () => {
+    expect(offsets(dragTo(2, middleOf(2) + 10))).toEqual([
+      0, 0, 10, 0, 0, 0, 0, 0, 0, 0,
     ]);
   });
 
@@ -367,7 +430,10 @@ describe("Escape", () => {
     const drag = dragTo(2, middleOf(4));
     expect(guard.keyDown({ repeat: false, isDragActive: true })).toBe("cancelDrag");
     expect(planExportOrderDragEnd(drag, { kind: "escape" })?.drop).toBeNull();
-    expect(previewExportOrderDrag(null, draft)).toBe(draft);
+    // With no drag, every row of the draft is in its slot again.
+    expect(draft.map((_, index) => exportOrderRowOffsetPx(null, index))).toEqual(
+      Array(10).fill(0),
+    );
     expect(guard.keyDown({ repeat: true, isDragActive: false })).not.toBe("dismiss");
   });
 });

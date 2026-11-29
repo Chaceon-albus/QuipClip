@@ -8,6 +8,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
+import { flushSync } from "react-dom";
 import { GripVertical } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useStore } from "zustand";
@@ -43,8 +44,8 @@ import {
   createExportOrderDragSession,
   createExportOrderEscapeGuard,
   exportOrderAutoScrollStep,
+  exportOrderRowOffsetPx,
   isExportOrderAutoScrollActive,
-  previewExportOrderDrag,
   type ExportOrderDrag,
   type ExportOrderDragEndEvent,
   type ExportOrderListGeometry,
@@ -68,6 +69,14 @@ import {
   type ExportOrderFocusPlace,
   type ExportOrderRow,
 } from "./exportOrderModel";
+import {
+  EXPORT_ORDER_RENUMBER_CLASS,
+  EXPORT_ORDER_SLIDE_EASING,
+  EXPORT_ORDER_SLIDE_MS,
+  planExportOrderSlides,
+  renumberedExportOrderRows,
+  type ExportOrderRenumber,
+} from "./exportOrderMotion";
 import type { TranslateSegmentText } from "./segmentLabels";
 import {
   returnSegmentRenameFocus,
@@ -163,11 +172,49 @@ function releaseListCapture(list: HTMLElement | null, pointerId: number) {
   }
 }
 
+/**
+ * The top of each row where the eye sees it now, from the top of the content of the list, by id.
+ * The value counts a transform: the offset of a drag, and a slide that still runs. The list is
+ * `relative`, so this has the origin of `offsetTop`.
+ */
+function readSeenRowTops(
+  list: HTMLElement,
+  rows: ReadonlyMap<string, HTMLElement>,
+): Map<string, number> {
+  const contentTop = list.getBoundingClientRect().top + list.clientTop - list.scrollTop;
+  const tops = new Map<string, number>();
+  for (const [id, element] of rows) {
+    tops.set(id, element.getBoundingClientRect().top - contentTop);
+  }
+  return tops;
+}
+
+/** The query of the system setting that asks for less motion. */
+const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
+
+/** True when the system asks for less motion. */
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window.matchMedia === "function" &&
+    window.matchMedia(REDUCED_MOTION_QUERY).matches
+  );
+}
+
+/** The map of renumbered rows before the first change of the draft. */
+const NO_RENUMBER: ReadonlyMap<string, ExportOrderRenumber> = new Map();
+
 interface ExportOrderRowViewProps {
   readonly row: ExportOrderRow;
   readonly label: string;
   readonly isFocusTarget: boolean;
+  /** True for the row that follows the pointer of a drag. */
   readonly isDragged: boolean;
+  /** True while another row is dragged: this row slides to its offset, to open the gap. */
+  readonly makesRoom: boolean;
+  /** The offset of the row from its slot (`exportOrderRowOffsetPx`). */
+  readonly offsetPx: number;
+  /** How the number of the row changed with the last change of the draft, if it changed. */
+  readonly renumber: ExportOrderRenumber | undefined;
   readonly rowRef: (element: HTMLDivElement | null) => void;
 }
 
@@ -177,6 +224,9 @@ function ExportOrderRowView({
   label,
   isFocusTarget,
   isDragged,
+  makesRoom,
+  offsetPx,
+  renumber,
   rowRef,
 }: ExportOrderRowViewProps) {
   return (
@@ -188,19 +238,34 @@ function ExportOrderRowView({
       tabIndex={isFocusTarget ? 0 : -1}
       // `ROW_ATTRIBUTE`: the list finds the row of a press by it.
       data-export-order-row={row.id}
+      style={offsetPx === 0 ? undefined : { transform: `translateY(${offsetPx}px)` }}
       className={cn(
         ROW_GRID_CLASS,
-        // `touch-none`: a touch on a row drags it, and does not pan the list.
-        "h-9 cursor-grab touch-none rounded-md text-sm focus-ring-inset outline-none select-none",
+        // `touch-none`: a touch on a row drags it, and does not pan the list. `relative`: the
+        // `z-index` of a drag and of a slide applies to the row.
+        "relative h-9 cursor-grab touch-none rounded-md text-sm focus-ring-inset outline-none select-none",
         "hover:bg-accent/60 aria-selected:bg-accent",
+        // The rows that open the gap slide. With reduced motion, they jump.
+        makesRoom &&
+          "transition-transform duration-(--motion-base) ease-standard motion-reduce:transition-none",
+        // The dragged row follows the pointer with no transition, above the other rows. Its
+        // fill is opaque, so the rows under it do not show through.
         isDragged &&
-          "cursor-grabbing bg-accent text-accent-foreground shadow-sm ring-1 ring-border",
+          "z-10 cursor-grabbing bg-accent text-accent-foreground shadow-floating ring-1 ring-border",
       )}
     >
       {/* The visible cells repeat the accessible name, so they are hidden from assistive
           technology. */}
       <GripVertical aria-hidden="true" className="size-4 text-muted-foreground" />
-      <span aria-hidden="true" className="font-semibold tabular-nums">
+      <span
+        // A new number mounts a new node, so its roll starts again.
+        key={row.number}
+        aria-hidden="true"
+        className={cn(
+          "font-semibold tabular-nums",
+          renumber !== undefined && EXPORT_ORDER_RENUMBER_CLASS[renumber],
+        )}
+      >
         #{row.number}
       </span>
       <span aria-hidden="true" className="truncate">
@@ -256,9 +321,22 @@ function ExportOrderContent({ openCount, isOpen }: ExportOrderContentProps) {
   const [timelineResets, setTimelineResets] = useState(0);
   // The rule of Escape of this open: a held Escape that ended a drag does not close the dialog.
   const [escapeGuard] = useState(createExportOrderEscapeGuard);
+  // The draft that the numbers of the rows show, and the rows whose number changed with it.
+  const [numberedDraft, setNumberedDraft] = useState(draft);
+  const [renumbered, setRenumbered] = useState(NO_RENUMBER);
+  // Counts the changes of the rows whose slides wait for the commit.
+  const [slideRequest, setSlideRequest] = useState(0);
 
   const listRef = useRef<HTMLDivElement | null>(null);
   const rowsRef = useRef(new Map<string, HTMLDivElement>());
+  // The top of each row where the eye saw it before the change of `slideRequest`, and the row
+  // that the user moved, or null.
+  const slideFromRef = useRef<{
+    readonly tops: ReadonlyMap<string, number>;
+    readonly raisedId: string | null;
+  } | null>(null);
+  // The last slide of each row, by id.
+  const slidesRef = useRef(new Map<string, Animation>());
   // The element that held the focus when the dialog opened, or null for the body.
   const openerRef = useRef<HTMLElement | null>(null);
   const listId = useId();
@@ -290,6 +368,13 @@ function ExportOrderContent({ openCount, isOpen }: ExportOrderContentProps) {
     }
   }
 
+  // On each change of the draft, the rows whose number changed roll in their new number. The
+  // numbers follow the draft only: a drag does not change them until the drop.
+  if (numberedDraft !== draft) {
+    setNumberedDraft(draft);
+    setRenumbered(renumberedExportOrderRows(numberedDraft, draft));
+  }
+
   // A reset ends a drag through the session, which releases the capture of its pointer, so the
   // held pointer drags nothing until it is pressed again. It runs in the commit of the reset,
   // before any later event can read the session.
@@ -314,6 +399,42 @@ function ExportOrderContent({ openCount, isOpen }: ExportOrderContentProps) {
     rowsRef.current.get(focusId)?.focus();
   }, [focusRequest, focusId]);
 
+  // Slides each row from the place where the eye saw it before the change to its slot now. It
+  // runs in the commit of the change, before the paint, so no row shows in its new slot first.
+  useLayoutEffect(() => {
+    const before = slideFromRef.current;
+    slideFromRef.current = null;
+    if (slideRequest === 0 || before === null || prefersReducedMotion()) {
+      return;
+    }
+    const rows = rowsRef.current;
+    const after = new Map<string, number>();
+    for (const [id, element] of rows) {
+      after.set(id, element.offsetTop);
+    }
+    for (const slide of planExportOrderSlides(before.tops, after)) {
+      const element = rows.get(slide.id);
+      // A document with no Web Animations, such as a test document, shows no slide.
+      if (element === undefined || typeof element.animate !== "function") {
+        continue;
+      }
+      // The row that the user moved stays above the rows that it passes. Each row is
+      // `relative`, so its `z-index` applies.
+      const layer = slide.id === before.raisedId ? { zIndex: "10" } : {};
+      // A newer animation of the same property wins over an older one that still runs.
+      slidesRef.current.set(
+        slide.id,
+        element.animate(
+          [
+            { transform: `translateY(${slide.fromPx}px)`, ...layer },
+            { transform: "translateY(0)", ...layer },
+          ],
+          { duration: EXPORT_ORDER_SLIDE_MS, easing: EXPORT_ORDER_SLIDE_EASING },
+        ),
+      );
+    }
+  }, [slideRequest]);
+
   const display = useMemo(
     () => resolveTimecodeDisplay(timecodePreference, probe),
     [timecodePreference, probe],
@@ -330,10 +451,10 @@ function ExportOrderContent({ openCount, isOpen }: ExportOrderContentProps) {
     () => new Map(Object.entries(sequenceSources)),
     [sequenceSources],
   );
-  const shownOrder = previewExportOrderDrag(drag, draft);
+  // The rows stay in the order of the draft during a drag (`exportOrderRowOffsetPx`).
   const rows = useMemo(
     () =>
-      buildExportOrderRows(shownOrder, {
+      buildExportOrderRows(draft, {
         placed,
         anchored,
         clips,
@@ -342,7 +463,7 @@ function ExportOrderContent({ openCount, isOpen }: ExportOrderContentProps) {
         videoTimeBase: probe?.videoTimeBase,
         display,
       }),
-    [shownOrder, placed, anchored, clips, sources, probe, display],
+    [draft, placed, anchored, clips, sources, probe, display],
   );
   // The accessible name of each row: its number, its name and its times.
   const rowLabels = useMemo(
@@ -416,7 +537,9 @@ function ExportOrderContent({ openCount, isOpen }: ExportOrderContentProps) {
           list.scrollTop = geometry.scrollTopPx + step;
           const moved = readListGeometry(list);
           if (moved !== null) {
-            session.scroll(moved);
+            // The dragged row moves with the scroll in this frame, so it does not trail the
+            // pointer while the list scrolls.
+            flushSync(() => session.scroll(moved));
           }
         }
       }
@@ -432,6 +555,21 @@ function ExportOrderContent({ openCount, isOpen }: ExportOrderContentProps) {
     // A no-break space after every second message, so a repeated message is a change of the
     // live region, and a screen reader reads it again.
     setAnnouncement((previous) => (previous === text ? text + NO_BREAK_SPACE : text));
+  };
+
+  /**
+   * Reads the places of the rows before a change, so the commit of the change slides each row
+   * from there to its new slot. The event handler calls it before React renders the change.
+   *
+   * @param raisedId The row that the user moved. It slides above the other rows.
+   */
+  const requestSlides = (raisedId: string | null) => {
+    const list = listRef.current;
+    if (list === null) {
+      return;
+    }
+    slideFromRef.current = { tops: readSeenRowTops(list, rowsRef.current), raisedId };
+    setSlideRequest((count) => count + 1);
   };
 
   /** Writes a draft that the user made, and gives the focus to the row of `id`. */
@@ -479,6 +617,7 @@ function ExportOrderContent({ openCount, isOpen }: ExportOrderContentProps) {
     const to = index + action.delta;
     const next = moveExportOrderRow(draft, index, to);
     if (next !== draft) {
+      requestSlides(focusId);
       applyUserDraft(next, focusId);
       announceMove(to, next.length);
     }
@@ -503,8 +642,15 @@ function ExportOrderContent({ openCount, isOpen }: ExportOrderContentProps) {
     if (!session.press(event.pointerId, index, event.clientY, geometry)) {
       return;
     }
-    // The list takes the capture, not the row: a row moves in the document while the drag runs,
-    // and an element that moves would lose the capture.
+    // A slide that still runs ends now. The drag places each row from its slot, and a running
+    // slide would hide the offset of the drag until it ends.
+    for (const slide of slidesRef.current.values()) {
+      slide.finish();
+    }
+    slidesRef.current.clear();
+    // The list takes the capture, not the row: the handlers of the list read every event of the
+    // drag, and a drop moves the row in the document, where an element that moves can lose the
+    // capture.
     list.setPointerCapture(event.pointerId);
     setFocusId(id);
   };
@@ -529,17 +675,23 @@ function ExportOrderContent({ openCount, isOpen }: ExportOrderContentProps) {
     if (!isOpen) {
       return;
     }
+    const wasDragging = session.current()?.phase === "dragging";
     // The session holds the state of the last event, also when its render is still pending.
     const end = session.end(event);
     if (end === null) {
       return;
+    }
+    const draggedId = draft[end.fromIndex];
+    // The end renders later, so the rows are still where the drag put them. The dragged row
+    // then settles from the pointer into its slot, also when the drag ends with no change.
+    if (wasDragging) {
+      requestSlides(draggedId ?? null);
     }
     if (end.drop !== null) {
       setDraft(end.drop.draft);
       setTimelineChanged(false);
       announceMove(end.drop.index, end.drop.draft.length);
     }
-    const draggedId = draft[end.fromIndex];
     if (end.focusDraggedRow && draggedId !== undefined) {
       setFocusId(draggedId);
       setFocusRequest((count) => count + 1);
@@ -567,15 +719,21 @@ function ExportOrderContent({ openCount, isOpen }: ExportOrderContentProps) {
 
   // A scroll of the list during a drag, also by the wheel, moves the target under the pointer.
   const onListScroll = () => {
+    if (session.current()?.phase !== "dragging") {
+      return;
+    }
     const list = listRef.current;
     const geometry = list === null ? null : readListGeometry(list);
     if (geometry !== null) {
-      session.scroll(geometry);
+      // The dragged row moves with the scroll before the next paint, so it does not trail the
+      // pointer.
+      flushSync(() => session.scroll(geometry));
     }
   };
 
   const sortByTimelinePosition = () => {
     if (sorted !== draft) {
+      requestSlides(focusId);
       // The sort button is disabled after the sort, so the focus that it held goes to the list.
       applyUserDraft(sorted, focusId ?? sorted[0] ?? null);
     }
@@ -736,6 +894,9 @@ function ExportOrderContent({ openCount, isOpen }: ExportOrderContentProps) {
               label={rowLabels[index] ?? ""}
               isFocusTarget={row.id === focusId}
               isDragged={row.id === draggedId}
+              makesRoom={isDragging && row.id !== draggedId}
+              offsetPx={exportOrderRowOffsetPx(drag, index)}
+              renumber={renumbered.get(row.id)}
               rowRef={(element) => {
                 if (element === null) {
                   rowsRef.current.delete(row.id);

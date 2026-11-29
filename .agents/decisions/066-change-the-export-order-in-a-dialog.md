@@ -85,6 +85,31 @@ store does not change while the user changes the draft.
 
 The numbers of the rows follow each change.
 
+(Changed on 2026-11-28.) During a drag, the rows keep the order and the numbers of the draft.
+The numbers change only when the drag ends:
+
+- The dragged row follows the pointer, above the other rows.
+- Each row between the place of the dragged row and its target moves one place. Thus a gap
+  opens at the target.
+- The release puts the row into the gap. Then the draft changes, and the numbers follow it.
+- Escape, a pointer cancel and a lost capture move each row back to its place. No number
+  changes.
+- A change of the timeline that discards the draft also ends the drag (see below). The rows then
+  show the new draft at once, with no slide, and their numbers follow it.
+
+Before this change, the list showed the dragged row at its target during the drag. It numbered
+the rows by their place in the list. Thus the numbers stayed in their places, and only the times
+of the rows changed. The user could not follow a segment with no name.
+
+The rows move with motion, so that the eye can follow them:
+
+- Each row slides from its place on the screen to its new place. This occurs after each end of a
+  drag in the open dialog, after a move with the keys and after a sort. A slide takes
+  `--motion-base`. The row that the user moved slides above the other rows.
+- A number that changed appears with a fade and a short vertical movement, in `--motion-slow`. A
+  larger number moves up from below. A smaller number moves down from above.
+- When the system asks for reduced motion, the rows do not slide, and a new number only fades.
+
 ### A timeline that changes while the dialog is open
 
 An import that started before the dialog opened can end while it is open, and a trim that the
