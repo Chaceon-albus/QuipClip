@@ -179,9 +179,11 @@ export function ConfirmDialog({
                         role: "discard" as const,
                         node: (
                           // An action of Radix, so the dialog closes after the click. The
-                          // focus then returns as after a cancel.
+                          // focus then returns as after a cancel. The red tint of the
+                          // destructive variant warns that the button throws work away, and
+                          // it stays weaker than the solid primary button (ADR 031).
                           <AlertDialogPrimitive.Action asChild>
-                            <Button variant="ghost" onClick={discard.onSelect}>
+                            <Button variant="destructive" onClick={discard.onSelect}>
                               {discard.label}
                             </Button>
                           </AlertDialogPrimitive.Action>

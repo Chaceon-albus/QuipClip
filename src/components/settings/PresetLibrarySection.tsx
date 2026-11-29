@@ -1781,9 +1781,9 @@ export function PresetLibrarySection({
         >
           {/* The order, the layout, and the styles match the unsaved-changes prompt in the
               Settings window footer. Discard Changes is a discard: at the far left of the
-              buttons on macOS, and after the save on Windows. Outline and ghost buttons
-              inherit the text color, so they reset it and do not take the warning color of
-              the box. */}
+              buttons on macOS, and after the save on Windows. Discard Changes takes its red
+              label from the destructive variant. The outline Keep Editing inherits the text
+              color, so it resets it and does not take the warning color of the box. */}
           <DialogActions
             leading={
               // `tabIndex={-1}` lets the message take the focus while a save disables every
@@ -1802,9 +1802,8 @@ export function PresetLibrarySection({
                 role: "discard",
                 node: (
                   <Button
-                    variant="ghost"
+                    variant="destructive"
                     size="sm"
-                    className="text-foreground"
                     disabled={unsavedPrompt.choicesDisabled}
                     onClick={() => {
                       // `addPreset` refuses to add over an unsaved edit, so the edit goes

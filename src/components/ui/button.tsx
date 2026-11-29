@@ -46,9 +46,11 @@ const buttonVariants = cva(
           "hover:bg-accent hover:text-accent-foreground active:bg-accent-hover aria-expanded:bg-accent aria-expanded:text-accent-foreground",
         // QuipClip: hand-edited — the --destructive-tint tokens (globals.css) replace the
         // dark: branch and keep the fills of each theme. Press is --destructive-tint-active.
+        // The label is --destructive-tint-text, which keeps 4.5:1 on each of the three fills
+        // over each surface that the variant sits on (globals.css).
         // The variant has no focus style of its own: it takes the `focus-ring` of the base.
         destructive:
-          "bg-destructive-tint text-destructive hover:bg-destructive-tint-hover active:bg-destructive-tint-active",
+          "bg-destructive-tint text-destructive-tint-text hover:bg-destructive-tint-hover active:bg-destructive-tint-active",
         link: "text-primary underline-offset-4 hover:underline",
         // QuipClip: hand-edited — added. A control in the title bar, the status bar or the
         // timeline gutter. Hover and the open state use the accent of the window chrome.

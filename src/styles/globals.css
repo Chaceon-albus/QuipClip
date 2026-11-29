@@ -75,6 +75,7 @@
   --color-destructive-tint: var(--destructive-tint);
   --color-destructive-tint-hover: var(--destructive-tint-hover);
   --color-destructive-tint-active: var(--destructive-tint-active);
+  --color-destructive-tint-text: var(--destructive-tint-text);
   --color-success: var(--success);
   --color-success-text: var(--success-text);
   --color-warning: var(--warning);
@@ -358,6 +359,13 @@
   --destructive-tint: color-mix(in oklab, var(--destructive) 10%, transparent);
   --destructive-tint-hover: color-mix(in oklab, var(--destructive) 20%, transparent);
   --destructive-tint-active: color-mix(in oklab, var(--destructive) 30%, transparent);
+  /* The label of the tinted destructive button. It keeps at least 4.5:1 on each of the three
+   * fills over every surface that the button sits on: --popover, a dialog footer and the
+   * settings footer (--muted at half strength), and the warning box of the preset library
+   * (--warning at 10%). The lowest value is the press fill on the warning box: 4.71:1 in the
+   * light theme and 4.54:1 in the dark theme. --destructive reached only 4.04:1 on the rest
+   * fill over --popover. */
+  --destructive-tint-text: oklch(0.44 0.17 25);
 
   --success: oklch(0.58 0.13 145);
   --warning: oklch(0.68 0.14 82);
@@ -728,6 +736,7 @@
   --destructive-tint: color-mix(in oklab, var(--destructive) 20%, transparent);
   --destructive-tint-hover: color-mix(in oklab, var(--destructive) 30%, transparent);
   --destructive-tint-active: color-mix(in oklab, var(--destructive) 40%, transparent);
+  --destructive-tint-text: oklch(0.79 0.13 25);
 
   --success: oklch(0.7 0.13 145);
   --warning: oklch(0.78 0.14 82);

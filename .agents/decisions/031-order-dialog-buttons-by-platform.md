@@ -67,6 +67,20 @@ The close control of the export and settings dialogs comes after the footer in t
 document, so it is the last Tab stop. (Changed on 2026-10-02: Settings is a window with the
 title bar of the system, ADR 038, and has no close control of its own.)
 
+(Changed on 2026-11-28.) A discard button that throws away work the user did not save uses the
+destructive variant of the button: red text on a light red fill. The color warns the user
+before the click. The text keeps a contrast of at least 4.5:1 on the fill at rest, on hover
+and on press, in both themes, over each surface that these buttons sit on: a dialog, a dialog
+footer, the footer of the settings window and the warning box of the preset library. The button stays weaker than the solid primary button, so the primary button
+is still the action that the dialog proposes. These buttons use it:
+
+- "Don't Save" of the save prompt of ADR 072, for a quit, Clear Timeline and the open of a
+  project.
+- Discard of the recovery prompt of ADR 073.
+- "Don't Save" and Discard Changes of the unsaved-draft prompts of the settings.
+
+Stop Export keeps the appearance of ADR 025.
+
 ## Consequences
 
 - On Windows the quit and replace prompts show Quit or Replace first. Cancel is still the

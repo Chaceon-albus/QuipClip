@@ -462,7 +462,7 @@ export function SettingsWindow() {
                 role: "discard",
                 node: (
                   <Button
-                    variant="ghost"
+                    variant="destructive"
                     disabled={unsavedPrompt.choicesDisabled}
                     onClick={handleDontSave}
                   >
