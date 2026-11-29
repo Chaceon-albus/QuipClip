@@ -830,6 +830,87 @@ describe("presentDecodeFailure", () => {
       expect(view.reason.key).toBe("preview.decodeFailure.cannotPlay.full");
       expect(view.hintKey).toBe("preview.decodeFailure.hint.installHevc");
     });
+
+    it("gives no step for 8-bit 4:2:0 H.264, which the conversion would not change", () => {
+      // The long recording of ADR 075: an MP4 whose stream is already the target of the
+      // conversion.
+      const safeH264 = probe({
+        videoCodec: "h264",
+        videoProfile: "High",
+        pixelFormat: "yuv420p",
+        bitDepth: 8,
+      });
+      for (const platform of ["macos", "windows", "other"] as const) {
+        for (const trigger of [
+          mediaError(MEDIA_ERR_SRC_NOT_SUPPORTED),
+          mediaError(MEDIA_ERR_DECODE),
+          mediaError(null),
+          PICTURE_MISSING,
+          { kind: "codecRejected" } as const,
+        ]) {
+          const view = presentDecodeFailure(
+            input({ probe: safeH264, trigger, platform }),
+          );
+          expect(view.hintKey).toBeNull();
+        }
+      }
+      const view = presentDecodeFailure(
+        input({ probe: safeH264, trigger: mediaError(MEDIA_ERR_SRC_NOT_SUPPORTED) }),
+      );
+      expect(view.reason).toEqual({
+        shape: "full",
+        key: "preview.decodeFailure.cannotPlay.full",
+        values: { codec: "H.264", profile: "High", pixelFormat: "yuv420p" },
+      });
+    });
+
+    it("gives no step for each profile of the conversion target, in any letter case", () => {
+      for (const videoProfile of [
+        "Baseline",
+        "Constrained Baseline",
+        "Main",
+        "high",
+        "Progressive High",
+        "Constrained High",
+      ]) {
+        const view = presentDecodeFailure(
+          input({
+            probe: probe({
+              videoCodec: "h264",
+              videoProfile,
+              pixelFormat: "yuvj420p",
+              bitDepth: null,
+            }),
+            trigger: mediaError(MEDIA_ERR_SRC_NOT_SUPPORTED),
+          }),
+        );
+        expect(view.hintKey).toBeNull();
+      }
+    });
+
+    it("keeps the H.264 conversion for H.264 that the web views may not decode", () => {
+      const cases: Partial<DecodeFailureProbe>[] = [
+        { videoProfile: "High", pixelFormat: "yuv420p10le", bitDepth: 10 },
+        { videoProfile: "High", pixelFormat: "yuv422p", bitDepth: 8 },
+        { videoProfile: "High", pixelFormat: null, bitDepth: null },
+        { videoProfile: "High", pixelFormat: "yuv420p", bitDepth: 10 },
+        // x264 writes this profile for a lossless 8-bit 4:2:0 stream.
+        { videoProfile: "High 4:4:4 Predictive", pixelFormat: "yuv420p", bitDepth: 8 },
+        { videoProfile: "Extended", pixelFormat: "yuv420p", bitDepth: 8 },
+        // An unstated profile does not confirm the conversion target.
+        { videoProfile: null, pixelFormat: "yuv420p", bitDepth: 8 },
+        { videoProfile: "unknown", pixelFormat: "yuv420p", bitDepth: 8 },
+      ];
+      for (const overrides of cases) {
+        const view = presentDecodeFailure(
+          input({
+            probe: probe({ videoCodec: "h264", ...overrides }),
+            trigger: mediaError(MEDIA_ERR_SRC_NOT_SUPPORTED),
+          }),
+        );
+        expect(view.hintKey).toBe("preview.decodeFailure.hint.convertH264");
+      }
+    });
   });
 
   describe("the catalogs", () => {

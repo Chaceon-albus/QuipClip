@@ -1,4 +1,5 @@
 pub mod app_cache;
+mod asset_protocol;
 pub mod build_info;
 pub mod commands;
 pub mod ffmpeg;
@@ -96,6 +97,10 @@ impl ExitWait {
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        // The handler of the `asset` protocol of the preview (ADR 075). Tauri does not register
+        // its own handler for a scheme that the application registers. The scope stays the
+        // asset scope of Tauri (ADR 003).
+        .register_asynchronous_uri_scheme_protocol(asset_protocol::SCHEME, asset_protocol::handle)
         // The one export slot for the whole application (ADR 016). `ExportRegistry::begin`
         // takes `self: &Arc<Self>`, because the `ExportSlot` it hands out owns a reference to
         // the registry and outlives the command that claimed it, so the managed value is the

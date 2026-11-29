@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-08-31
 - Deciders: capric98
-- Amended by: ADR 039, ADR 046, ADR 052, ADR 063, ADR 074
+- Amended by: ADR 039, ADR 046, ADR 052, ADR 063, ADR 074, ADR 075
 
 ## Context
 
@@ -50,6 +50,12 @@ API can add and forbid paths, but it cannot remove an added path. A forbid rule 
 block a file that the user opens from that folder later. The application therefore
 accepts this grant. The asset protocol serves files only to this web view, and the CSP
 loads no remote script. The grant lasts until the application exits.
+
+(Changed on 2026-11-28.) ADR 075 replaces the handler of the asset protocol of Tauri with a
+handler of the application. The URLs, the CSP, the configuration and the scope above do not
+change. A single bounded range gets all of its bytes, up to 64 MiB. The handler of
+Tauri sends at most 1000 KiB for each range. WKWebView fails an MP4 when it gets less than a
+whole sample table.
 
 ### Decode check
 

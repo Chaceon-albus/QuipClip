@@ -96,6 +96,7 @@ document summarizes them and shows how the parts fit together.
 | [`072-save-a-project-and-open-it-again.md`](../.agents/decisions/072-save-a-project-and-open-it-again.md)                                                               | The user saves a project file, and one Open action opens it and checks each source |
 | [`073-recover-the-work-after-an-exit-that-did-not-ask.md`](../.agents/decisions/073-recover-the-work-after-an-exit-that-did-not-ask.md)                                 | A recovery file keeps the work of a session, and the next start offers it          |
 | [`074-play-the-program-in-the-preview.md`](../.agents/decisions/074-play-the-program-in-the-preview.md)                                                                 | Play Program and Play Joins play the segments of the export in the preview         |
+| [`075-send-the-whole-range-that-the-preview-asks-for.md`](../.agents/decisions/075-send-the-whole-range-that-the-preview-asks-for.md)                                   | The asset handler of the application sends a whole range, up to 64 MiB             |
 
 ## Shape
 
@@ -207,6 +208,12 @@ The asset protocol is off by default. It needs an entry in `tauri.conf.json`, a 
 entry in the CSP, and a scope that Rust extends for each file the user opens, and for that
 file only. A file drop is the exception: Tauri itself adds every dropped file and
 folder to the scope. ADR 003 records why the application accepts that.
+
+The application has its own handler for the `asset` scheme (`src-tauri/src/asset_protocol.rs`,
+ADR 075). The handler of Tauri sends at most 1000 KiB for each range. WKWebView fails an MP4
+when it gets less than a whole sample table. A long recording has tables of several MB. The
+handler of the application sends all of a single bounded range, up to 64 MiB. An open-ended
+range still gets at most 1000 KiB. The handler asks the asset scope of Tauri.
 
 The two target web views decode different codec sets. A source whose container the web view
 cannot open plays through a `MediaSource` (ADR 046). This applies to FLV, MPEG-TS, and MKV on

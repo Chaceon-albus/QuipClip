@@ -2907,9 +2907,11 @@ name = "quipclip"
 version = "0.2.1"
 dependencies = [
  "ebur128",
+ "http-range",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",

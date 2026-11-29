@@ -437,6 +437,34 @@ function isBrowserSafeH264(probe: DecodeFailureProbe): boolean {
 }
 
 /**
+ * The H.264 profiles, as ffprobe names them, that the conversion to H.264 produces and that
+ * both web views decode. They are compared in lower case. `High 4:4:4 Predictive` is not in
+ * the set: x264 writes it for a lossless 8-bit 4:2:0 stream.
+ */
+const CONVERSION_TARGET_PROFILES: ReadonlySet<string> = new Set([
+  "baseline",
+  "constrained baseline",
+  "main",
+  "high",
+  "progressive high",
+  "constrained high",
+]);
+
+/**
+ * Reports whether the video stream is already the target of the conversion to H.264: 8-bit
+ * 4:2:0 H.264 with a stated profile from `CONVERSION_TARGET_PROFILES`. An unstated profile
+ * does not confirm it.
+ */
+function isConversionTarget(probe: DecodeFailureProbe): boolean {
+  const profile = stated(probe.videoProfile)?.toLowerCase() ?? null;
+  return (
+    isBrowserSafeH264(probe) &&
+    profile !== null &&
+    CONVERSION_TARGET_PROFILES.has(profile)
+  );
+}
+
+/**
  * Returns the entry of a container that the platform typically cannot open, or null.
  *
  * A WebM file reports the same format names as a Matroska file, and WKWebView opens WebM, so
@@ -508,17 +536,23 @@ function codecReason(
 }
 
 /**
- * The step for a video stream that the system player cannot decode.
+ * The step for a video stream that the system player cannot decode, or null.
  *
  * WebView2 decodes HEVC only through the HEVC Video Extensions, and those decode 4:2:0
  * chroma at 8 or 10 bits only. The Store step therefore needs Windows, HEVC, 4:2:0 or
- * unstated chroma, and no more than 10 bits. Every other source gets the conversion to
- * H.264.
+ * unstated chroma, and no more than 10 bits.
+ *
+ * A stream that is already the target of the conversion gets no step: the conversion would
+ * give the same kind of stream, so the cause is elsewhere (ADR 075). Every other source gets
+ * the conversion to H.264.
  */
 function codecHint(
   probe: DecodeFailureProbe,
   platform: PreviewPlatform,
-): DecodeFailureHintKey {
+): DecodeFailureHintKey | null {
+  if (isConversionTarget(probe)) {
+    return null;
+  }
   const isHevc = probe.videoCodec.trim().toLowerCase() === "hevc";
   const chroma = classifyChroma(probe.pixelFormat);
   return platform === "windows" &&
@@ -545,6 +579,8 @@ function codecHint(
  *   and 4:2:0 chroma, and the conversion to that H.264 otherwise.
  * - Every other error says that QuipClip cannot play the file, and it names the video stream
  *   without a claim about the cause.
+ * - A message that names the video stream gets the step of `codecHint`. A stream that is
+ *   already 8-bit 4:2:0 H.264 in a profile that both web views decode gets no step.
  *
  * The codec takes its display name. The profile and the pixel format stay as ffprobe reports
  * them, such as `Main 10` and `yuv420p10le`. A missing profile or pixel format selects the
