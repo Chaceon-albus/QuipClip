@@ -20,6 +20,7 @@ import {
   getGeneratedSourceId,
   getSourceRevisionKey,
   mediaStore,
+  nativeAudioTrackStore,
   previewAudioStreamOf,
   useAudioOverrides,
   useMediaStore,
@@ -118,6 +119,10 @@ import {
   nativeMediaTimeOrigin,
   type NativeCueOwner,
 } from "./nativeCueOwner";
+import {
+  followEffectiveAudioTrack,
+  nativeAudioTrackRuleApplies,
+} from "./nativeAudioTrack";
 import {
   currentPreviewPlatform,
   previewPathOfMedia,
@@ -586,6 +591,10 @@ export function PreviewPane() {
   const [frameRatio, setFrameRatio] = useState(INITIAL_PREVIEW_FRAME_RATIO_STATE);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  // The element whose decode failure the pane is about to show. The handler sets it at once, before
+  // the failure renders, so the follower of the native audio track leaves that element alone
+  // (ADR 070). A new element clears it.
+  const failedElementRef = useRef<HTMLVideoElement | null>(null);
   // What each video element has shown of its source, and the revision keys of the sources that
   // an element proved to decode in part (`provesPartialDecode`). A decode error of such a source
   // stops a file that decodes in part (`classifyDecodeFailure`). The record holds for the
@@ -877,6 +886,7 @@ export function PreviewPane() {
         }
         return;
       }
+      failedElementRef.current = null;
       const audioLevel = previewMutePreferenceStore.getState();
       element.volume = previewElementVolume(audioLevel.volumePercent);
       // A MediaSource source starts its controller after the store attached the element, so
@@ -995,6 +1005,94 @@ export function PreviewPane() {
       owner.detach(element);
     };
   }, [usesNativePcmCue, sourceRevisionKey, elementKey, previewStreamIndex]);
+
+  // The audio track of a native element on macOS (ADR 070, "The native preview"). The preview
+  // turns on the track of the effective stream when the tracks of the element match the streams
+  // of the probe, reads the tracks back, and records for the source the stream that it checked
+  // and whether the element plays it, which decides the note of the submenu. Each attachment of a
+  // new element, a new source and a change of the effective stream apply the rule again. An
+  // element that does not play again is left alone: a stalled one (ADR 039), one that failed to
+  // decode, and one that a recalibration retired (ADR 063). A MediaSource element is never
+  // touched: its windows map the effective stream.
+  const followsNativeAudioTrack =
+    media !== null &&
+    previewPath !== null &&
+    previewStreamIndex !== null &&
+    !decodeFailed &&
+    decodeStall === null &&
+    !isRecalibrating &&
+    attachedSourceRevisionKey === sourceRevisionKey &&
+    nativeAudioTrackRuleApplies({
+      platform: currentPreviewPlatform(),
+      pathKind: previewPath.kind,
+      probe: media.probe,
+    });
+  useEffect(() => {
+    if (!followsNativeAudioTrack) {
+      return;
+    }
+    // The media, the element and the stream are read here, as the effect of the cue above reads
+    // them, so the rule acts on the element of this key with the stream of the override store.
+    const current = attachedMediaStore.getState().media;
+    const element = videoRef.current;
+    const sourceId = current === null ? null : getGeneratedSourceId(current);
+    const streamIndex =
+      current === null ? null : (previewStreamOf(current)?.index ?? null);
+    if (
+      current === null ||
+      element === null ||
+      sourceId === null ||
+      streamIndex === null ||
+      getSourceRevisionKey(current) !== sourceRevisionKey
+    ) {
+      return;
+    }
+    // A late `addtrack` can come after the element, the source or the stream changed and before
+    // the cleanup ran, so each run checks again that this element still plays this source and
+    // stream.
+    const isCurrent = () => {
+      const playback = playbackStore.getState();
+      const now = attachedMediaStore.getState().media;
+      return (
+        videoRef.current === element &&
+        element.isConnected &&
+        element.error === null &&
+        failedElementRef.current !== element &&
+        playback.decodeStall === null &&
+        !playback.isRecalibrating &&
+        playback.attachedSourceRevisionKey === sourceRevisionKey &&
+        now !== null &&
+        getSourceRevisionKey(now) === sourceRevisionKey &&
+        previewStreamOf(now)?.index === streamIndex
+      );
+    };
+    const stop = followEffectiveAudioTrack(
+      element,
+      current.probe.audioStreams ?? [],
+      streamIndex,
+      {
+        isCurrent,
+        onResult: (result) =>
+          nativeAudioTrackStore
+            .getState()
+            .record(sourceId, streamIndex, result === "follows"),
+      },
+    );
+    return () => {
+      stop();
+      // An element that stalled, failed or was retired by a recalibration no longer plays, so its
+      // result says nothing about the next element: the note shows until a live element applies
+      // the rule again. A switch to another clip or source keeps the record.
+      const playback = playbackStore.getState();
+      if (
+        playback.decodeStall !== null ||
+        playback.isRecalibrating ||
+        failedElementRef.current === element
+      ) {
+        nativeAudioTrackStore.getState().forget(sourceId);
+      }
+    };
+  }, [followsNativeAudioTrack, sourceRevisionKey, elementKey, previewStreamIndex]);
 
   // A change of the effective audio stream (ADR 070). The windows of a MediaSource element map
   // the stream that they read when the element started, so a change replaces the element through
@@ -1245,6 +1343,9 @@ export function PreviewPane() {
       stopPictureCheckTimer(check);
       pictureCheckRef.current = { ...check, state: "failed", timer: null };
     }
+    // The failed element is marked before the failure renders, so a queued `addtrack` cannot
+    // switch its audio track or record a result for it (ADR 070).
+    failedElementRef.current = element;
     syncUnready(sourceRevisionKey, element);
     sequencePlayback.notePreviewFailure(sourceRevisionKey);
     setFailureTrigger(trigger);

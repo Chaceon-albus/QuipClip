@@ -12,6 +12,7 @@ import {
   isFlvProbe,
   type AudioStreamOverride,
 } from "@/features/media/audioStream";
+import type { NativeAudioTrackRecord } from "@/features/media/nativeAudioTrackStore";
 import type { ListedAudioStream, MediaProbe } from "@/features/media/types";
 
 /** One item of the submenu: one audio stream of the file. */
@@ -33,7 +34,8 @@ export interface AudioTrackMenu {
   readonly checkedIndex: number | null;
   /**
    * True when the submenu shows the note that the preview can play another track: for a source
-   * that the web view opens itself.
+   * that the web view opens itself, unless a read-back of the preview showed that its element
+   * plays the stream that is effective now.
    */
   readonly showsPreviewNote: boolean;
 }
@@ -48,17 +50,21 @@ export type AudioTrackPreviewKind = "native" | "mediaSource";
  * The submenu of a source with the probe `probe` and the override `override`, or null when the
  * source has fewer than two audio streams, or is an FLV: such a source has no submenu, and nothing
  * else changes for it. An FLV has one audio stream for QuipClip, however many ffprobe lists
- * (`isFlvProbe`). `previewKind` is how the preview plays the source, which decides the note.
+ * (`isFlvProbe`). `previewKind` is how the preview plays the source, and `nativeTrack` is the
+ * record of the preview for a native source (`nativeAudioTrackStore`): the stream that the preview
+ * checked, and whether the element played it after the read-back. Both decide the note.
  */
 export function presentAudioTrackMenu(
   probe: Pick<MediaProbe, "audio" | "audioStreams" | "formatNames"> | undefined,
   override: AudioStreamOverride | undefined,
   previewKind: AudioTrackPreviewKind,
+  nativeTrack: NativeAudioTrackRecord | undefined,
 ): AudioTrackMenu | null {
   const streams = probe?.audioStreams ?? [];
   if (probe === undefined || streams.length < 2 || isFlvProbe(probe)) {
     return null;
   }
+  const checkedIndex = effectiveAudioStreamOf(probe, override)?.index ?? null;
   return {
     items: streams.map((stream, position) => ({
       stream,
@@ -66,12 +72,19 @@ export function presentAudioTrackMenu(
       name: stream.title ?? stream.language,
     })),
     probe,
-    checkedIndex: effectiveAudioStreamOf(probe, override)?.index ?? null,
-    // The element of a native source plays the track that the web view chooses, which QuipClip
-    // does not know, so the note shows for each effective stream, also the preferred one. The
-    // windows of a MediaSource source map the effective stream, so its preview plays the track
-    // that the export uses, and it gets no note (ADR 070).
-    showsPreviewNote: previewKind === "native",
+    checkedIndex,
+    // The element of a native source plays the track that the web view chooses. On macOS the
+    // preview turns on the track of the effective stream when the tracks of the element match the
+    // streams of the probe, and reads the tracks back. The note hides only when that read-back
+    // showed the element playing the stream that has the mark now. It shows with no record, as on
+    // Windows or before the preview checked the source, with a record of `follows: false`, as for
+    // a file whose tracks do not match, and with a record of another stream, as after a choice in
+    // the menu of a clip that the preview does not show. The windows of a MediaSource source map
+    // the effective stream, so its preview plays the track that the export uses, and it gets no
+    // note (ADR 070).
+    showsPreviewNote:
+      previewKind === "native" &&
+      !(nativeTrack?.follows === true && nativeTrack.streamIndex === checkedIndex),
   };
 }
 

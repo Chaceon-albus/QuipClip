@@ -503,9 +503,12 @@ A file can hold several audio streams (ADR 070). The probe lists them. For a sou
 more, the menu of a clip label has the submenu "Audio Track", and the choice of the user is the
 effective audio stream of that source. Without a choice, it is the stream that the probe
 prefers. The export, the loudness measurement, the audio envelope, the windows of a
-`MediaSource` preview and the PCM cue read the effective stream. The native `<video>` element
-plays the stream that the web view chooses, and a note in the submenu says so. A source with
-one audio stream looks and behaves as before. An FLV has no such submenu, because each reader
+`MediaSource` preview and the PCM cue read the effective stream. On macOS the native `<video>`
+element plays the effective stream when its audio tracks match the streams of the probe
+(`src/components/preview/nativeAudioTrack.ts`). The preview records for each source whether it
+confirmed that stream (`src/features/media/nativeAudioTrackStore.ts`). Otherwise, and on
+Windows, the element plays the stream that the web view chooses, and a note in the submenu says
+so. A source with one audio stream looks and behaves as before. An FLV has no such submenu, because each reader
 of an FLV reads its one audio stream.
 
 ## ffmpeg lifecycle

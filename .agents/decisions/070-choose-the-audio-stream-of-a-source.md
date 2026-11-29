@@ -147,6 +147,43 @@ stream only where the PCM cue is active.
 open reads it (ADR 072). An open refuses a file that has no audio stream with that index that
 the user can choose.
 
+(Changed on 2026-11-28.) A test in the application on macOS gave these results. The test used
+two MP4 recordings of one recording program. The results hold for those two files. Other files
+can give other results.
+
+- For the file whose three audio tracks are in one alternate group (the `alternate_group`
+  field of the MP4 track header), the `audioTracks` list of the element held the three tracks,
+  in the order of the file. The track that the file enables was on.
+- A change of `enabled` changed the track that played at once, also during playback. The user
+  listened to that file and heard each chosen track.
+- The file whose two audio tracks are each in their own group, with both tracks enabled, gave
+  one entry in `audioTracks`. QuipClip cannot choose a track of such a file.
+- The test did not include WebView2 on Windows.
+
+So on macOS the native element now plays the effective stream when it can:
+
+- The rule applies to a native source that is not an FLV and has two or more audio streams. It
+  does not act on an element in a decode stall, in a decode failure, or during a recalibration
+  (ADR 063). It acts on the new element when the recalibration ends.
+- The element must list exactly as many audio tracks as the probe lists audio streams. The
+  preview then turns on the track at the position of the effective stream among the audio
+  streams of the probe. Only when that track reads back as on does the preview turn off the
+  other tracks. A refused change thus leaves the track that played before.
+- The preview applies the rule when it attaches an element, each time the element adds a
+  track, and each time the effective stream changes.
+- After each application, the preview records for the source the stream that it applied, and
+  whether a final read-back shows only that track as on. A count that does not match, and a
+  final read-back that shows another track as on, record that the preview cannot confirm the
+  stream.
+- A decode stall, a decode failure and a recalibration remove the record of the source. A
+  switch to another clip keeps it.
+- The note of the submenu shows for a native source unless the record names the current
+  effective stream and confirms it. So the note shows for a source that the preview did not
+  attach yet, for a choice of a stream that the preview did not apply yet, and for a file such
+  as the one with two groups.
+- On Windows nothing changes. The element plays the track that the web view chooses, and the
+  note shows.
+
 ## Consequences
 
 - For a file with one audio stream, the interface and each output stay the same.
@@ -162,6 +199,10 @@ the user can choose.
 - For a native source with several audio streams, the sound of the playback can differ from the
   sound of the export, the envelope and the PCM cue, as it could before. The note says so. A
   later record can set the audio track of the element, after a test of the two web views.
+  (Changed on 2026-11-28.) On macOS the element now plays the effective stream when its tracks
+  match the streams of the probe and a final read-back confirms the change ("The native
+  preview"). On Windows, and for a file where the preview cannot confirm the stream, the sound
+  can still differ, and the note shows.
 - A stream with no packets and with no sample rate in the probe stops an export that writes
   audio with `sourceAudioRateUnknown`, before the rule of the silence applies. A preferred
   stream of that kind did so before. The user can now choose such a stream.

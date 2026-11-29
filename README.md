@@ -192,8 +192,9 @@ at that position. It has the full display size of the video.
 
 When a video file has two or more audio tracks, click the name of its clip on the timeline and
 select a track in the **Audio Track** submenu. The export, the loudness measurement and the
-waveform use that track. When the preview of the file can play a different track, the submenu
-shows a note. An FLV file has no such submenu.
+waveform use that track. On macOS the preview also plays that track when the file allows it.
+When the preview of the file can play a different track, the submenu shows a note. An FLV file
+has no such submenu.
 
 To save your work, press `Cmd+S`, or select **File** > **Save**. When the project has no file,
 **Save** asks for a file name. **Save As…** asks for a file name each time. A project file has

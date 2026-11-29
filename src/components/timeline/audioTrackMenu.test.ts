@@ -42,12 +42,13 @@ const MKV = ["matroska", "webm"];
 
 describe("the Audio Track submenu (ADR 070)", () => {
   it("shows only for a source with two or more audio streams", () => {
-    expect(presentAudioTrackMenu(undefined, undefined, "native")).toBeNull();
+    expect(presentAudioTrackMenu(undefined, undefined, "native", undefined)).toBeNull();
     expect(
       presentAudioTrackMenu(
         { audio: null, audioStreams: [], formatNames: MKV },
         undefined,
         "native",
+        undefined,
       ),
     ).toBeNull();
     expect(
@@ -55,6 +56,7 @@ describe("the Audio Track submenu (ADR 070)", () => {
         { audio: PREFERRED, audioStreams: [listed(3)], formatNames: MKV },
         undefined,
         "native",
+        undefined,
       ),
     ).toBeNull();
     // A probe that a test builds without the list has no submenu either.
@@ -63,6 +65,7 @@ describe("the Audio Track submenu (ADR 070)", () => {
         { audio: PREFERRED, formatNames: MKV },
         undefined,
         "native",
+        undefined,
       ),
     ).toBeNull();
   });
@@ -74,6 +77,7 @@ describe("the Audio Track submenu (ADR 070)", () => {
         { audio: PREFERRED, audioStreams: STREAMS, formatNames: ["flv"] },
         undefined,
         "native",
+        undefined,
       ),
     ).toBeNull();
   });
@@ -83,6 +87,7 @@ describe("the Audio Track submenu (ADR 070)", () => {
       { audio: PREFERRED, audioStreams: STREAMS, formatNames: MKV },
       undefined,
       "native",
+      undefined,
     );
     expect(
       menu?.items.map((item) => [item.stream.index, item.number, item.name]),
@@ -96,12 +101,15 @@ describe("the Audio Track submenu (ADR 070)", () => {
 
   it("marks the effective stream: the override, else the preferred stream", () => {
     const probe = { audio: PREFERRED, audioStreams: STREAMS, formatNames: MKV };
-    expect(presentAudioTrackMenu(probe, undefined, "native")?.checkedIndex).toBe(3);
+    expect(
+      presentAudioTrackMenu(probe, undefined, "native", undefined)?.checkedIndex,
+    ).toBe(3);
     expect(
       presentAudioTrackMenu(
         probe,
         { index: 1, codec: "aac", sampleRate: 48000, channels: 2 },
         "native",
+        undefined,
       )?.checkedIndex,
     ).toBe(1);
   });
@@ -111,20 +119,52 @@ describe("the Audio Track submenu (ADR 070)", () => {
     // effective stream is the preferred one. A MediaSource preview plays the effective stream.
     const probe = { audio: PREFERRED, audioStreams: STREAMS, formatNames: MKV };
     const fourth = { index: 4, codec: null, sampleRate: 48000, channels: null };
-    expect(presentAudioTrackMenu(probe, undefined, "native")?.showsPreviewNote).toBe(
-      true,
-    );
-    expect(presentAudioTrackMenu(probe, fourth, "native")?.showsPreviewNote).toBe(true);
     expect(
-      presentAudioTrackMenu(probe, undefined, "mediaSource")?.showsPreviewNote,
+      presentAudioTrackMenu(probe, undefined, "native", undefined)?.showsPreviewNote,
+    ).toBe(true);
+    expect(
+      presentAudioTrackMenu(probe, fourth, "native", undefined)?.showsPreviewNote,
+    ).toBe(true);
+    expect(
+      presentAudioTrackMenu(probe, undefined, "mediaSource", undefined)
+        ?.showsPreviewNote,
     ).toBe(false);
-    expect(presentAudioTrackMenu(probe, fourth, "mediaSource")?.showsPreviewNote).toBe(
-      false,
-    );
+    expect(
+      presentAudioTrackMenu(probe, fourth, "mediaSource", undefined)?.showsPreviewNote,
+    ).toBe(false);
     // A source with one audio stream has no submenu, so no note, on either path.
     const single = { audio: PREFERRED, audioStreams: [listed(3)], formatNames: MKV };
-    expect(presentAudioTrackMenu(single, undefined, "native")).toBeNull();
-    expect(presentAudioTrackMenu(single, undefined, "mediaSource")).toBeNull();
+    expect(presentAudioTrackMenu(single, undefined, "native", undefined)).toBeNull();
+    expect(
+      presentAudioTrackMenu(single, undefined, "mediaSource", undefined),
+    ).toBeNull();
+  });
+
+  it("hides the note of a native source only when its element plays the stream with the mark", () => {
+    // On macOS the preview records the stream that it checked and whether the element played it
+    // after the read-back. No record means that the preview has not checked the source, as on
+    // Windows or before the first attachment.
+    const probe = { audio: PREFERRED, audioStreams: STREAMS, formatNames: MKV };
+    const fourth = { index: 4, codec: null, sampleRate: 48000, channels: null };
+    const note = (
+      override: typeof fourth | undefined,
+      record: { streamIndex: number; follows: boolean } | undefined,
+      kind: "native" | "mediaSource" = "native",
+    ) => presentAudioTrackMenu(probe, override, kind, record)?.showsPreviewNote;
+    expect(note(undefined, { streamIndex: 3, follows: true })).toBe(false);
+    expect(note(fourth, { streamIndex: 4, follows: true })).toBe(false);
+    // A count that does not match, or a refused change, records `follows: false`.
+    expect(note(undefined, { streamIndex: 3, follows: false })).toBe(true);
+    expect(note(undefined, undefined)).toBe(true);
+    // A choice in the menu of a clip that the preview does not show: the record is of the stream
+    // that the preview checked before, so the note shows until the preview checks the new one.
+    expect(note(fourth, { streamIndex: 3, follows: true })).toBe(true);
+    expect(note(undefined, { streamIndex: 4, follows: true })).toBe(true);
+    // A MediaSource source has no note, whatever the record says.
+    expect(note(undefined, { streamIndex: 3, follows: false }, "mediaSource")).toBe(
+      false,
+    );
+    expect(note(fourth, undefined, "mediaSource")).toBe(false);
   });
 
   it.each([
@@ -165,6 +205,7 @@ describe("the Audio Track submenu (ADR 070)", () => {
         { audio: PREFERRED, audioStreams: STREAMS, formatNames: MKV },
         undefined,
         "native",
+        undefined,
       );
       expect(menu?.items.map((item) => audioTrackItemText(item, t))).toEqual(items);
       expect(

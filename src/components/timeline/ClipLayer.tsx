@@ -40,6 +40,9 @@ import {
   previewAudioStreamOf,
   useAudioOverrides,
   useMediaStore,
+  useNativeAudioTrackRecord,
+  type AudioStreamOverride,
+  type ImportMediaResult,
   type MediaStoreState,
 } from "@/features/media";
 import { useShallow } from "zustand/react/shallow";
@@ -60,7 +63,6 @@ import {
 import {
   audioTrackItemText,
   presentAudioTrackMenu,
-  type AudioTrackMenu,
   type AudioTrackTranslate,
 } from "./audioTrackMenu";
 import { calculateClipBarLayouts } from "./clipBarLayout";
@@ -101,17 +103,35 @@ function runWaveformAction(action: WaveformMenuAction, sourceId: string): void {
 /**
  * The "Audio Track" submenu of the source of a clip (ADR 070). Each item is a radio item, and the
  * effective stream has the mark. The note is a label under the items, not an item, so it cannot be
- * chosen.
+ * chosen. It renders nothing for a source with no submenu.
+ *
+ * The submenu reads the record of the native audio track of its own source, so a new record
+ * renders only the open menu of that source, not every clip label (ADR 070). The content of a
+ * closed dropdown is not mounted, so a closed menu reads nothing.
  */
 function AudioTrackSubmenu({
   sourceId,
-  menu,
+  media,
+  override,
 }: {
   sourceId: string;
-  menu: AudioTrackMenu;
+  media: ImportMediaResult;
+  override: AudioStreamOverride | undefined;
 }) {
   const { t } = useTranslation();
   const translate = t as unknown as AudioTrackTranslate;
+  const nativeTrack = useNativeAudioTrackRecord(sourceId);
+  // The note of the submenu depends on how the preview plays the source, and for a native
+  // source on whether its element plays the effective stream.
+  const menu = presentAudioTrackMenu(
+    media.probe,
+    override,
+    previewPathOfMedia(media, previewAudioStreamOf(media.probe, override)).kind,
+    nativeTrack,
+  );
+  if (menu === null) {
+    return null;
+  }
   return (
     <DropdownMenuSub>
       <DropdownMenuSubTrigger>{t("timeline.clip.audioTrack")}</DropdownMenuSubTrigger>
@@ -214,17 +234,6 @@ export function ClipLabels({
           },
         );
         const media = sources[layout.sourceId];
-        const override = audioOverrides[layout.sourceId];
-        // The note of the submenu depends on how the preview plays the source (ADR 070).
-        const audioTracks =
-          media === undefined
-            ? null
-            : presentAudioTrackMenu(
-                media.probe,
-                override,
-                previewPathOfMedia(media, previewAudioStreamOf(media.probe, override))
-                  .kind,
-              );
         return (
           <div
             key={layout.clipId}
@@ -255,8 +264,12 @@ export function ClipLabels({
                 >
                   {t(WAVEFORM_ITEM_KEYS[waveform.action])}
                 </DropdownMenuItem>
-                {audioTracks === null ? null : (
-                  <AudioTrackSubmenu sourceId={layout.sourceId} menu={audioTracks} />
+                {media === undefined ? null : (
+                  <AudioTrackSubmenu
+                    sourceId={layout.sourceId}
+                    media={media}
+                    override={audioOverrides[layout.sourceId]}
+                  />
                 )}
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
