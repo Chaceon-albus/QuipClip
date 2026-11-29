@@ -164,6 +164,37 @@ At a quarter of the rate, each frame stays on screen four times as long. A frame
 the main thread delays is then less likely to report the second frame as the first one. A play
 of the user has the same risk at the normal rate. Windows does not prime.
 
+(Changed on 2026-11-28.) A measurement in the application on macOS looked at the first frame
+callback of native sources. It used six MP4 files of one recorder. The files are H.264 at 60
+frames per second, with B-frames, and their format start time is 0. The measurement made seven
+loads:
+
+- Some loads had the window visible.
+- Two loads came while the window was hidden, for about 4 seconds and for about 11 seconds.
+- One load was followed at once by frame steps.
+
+These are the observations:
+
+- In each load, the `mediaTime` of the first frame callback was exactly `videoStartPts`
+  multiplied by `videoTimeBase`. It was 0 for five files. It was 1/60 s for the file whose
+  `videoStartPts` is 256 in a time base of 1/15360, as the empty edit of the note of 2026-11-19
+  describes.
+- WKWebView sent frame callbacks while the window was hidden. In the hidden loads, the first
+  frame callback had the `mediaTime` of the first frame.
+- In the load with frame steps, the store took the anchor first. It then ran the deferred
+  step, in the same frame.
+
+The observations agree with the assumption that the first frame callback represents the frame
+that `videoStartPts` identifies. They do not prove it, because a callback identifies only the
+frame that the browser presents.
+
+The anchor guard keeps its tolerance of 1 second. The formula maps each later callback relative
+to the first frame callback. So a constant offset between the timeline of the web view and the
+timeline of the probe cancels, when the first frame callback represents the first frame. A
+check against `videoStartPts` multiplied by `videoTimeBase` would refuse a file with such an
+offset, although its marks are correct. The measurement did not include files with a format
+start time other than 0, MOV files, HEVC files, other frame rates, or Windows.
+
 ### Seeking and nominal navigation
 
 To seek to a stored PTS, QuipClip applies the inverse calibrated mapping. It requests the
