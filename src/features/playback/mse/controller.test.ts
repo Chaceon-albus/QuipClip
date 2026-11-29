@@ -1809,7 +1809,7 @@ describe("createMseController", () => {
       harness.buffer().drain();
       const end = { ...END, status: "failed" as const, detail: "Decoder not found" };
       harness.windows[0]?.listener.onPcmEnd?.(end);
-      expect(harness.events.onPcmEnd).toHaveBeenCalledWith(end);
+      expect(harness.events.onPcmEnd).toHaveBeenCalledWith(end, 1);
       expect(harness.windows[0]?.closed).toBe(true);
     });
 

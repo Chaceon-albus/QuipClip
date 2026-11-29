@@ -14,7 +14,7 @@
 //! credit of the page, so a page that does not append stops the whole chain down to the reads of
 //! the share.
 
-use super::registry::{reap_by, WindowHandle, CREDIT_LIMIT};
+use super::registry::{reap_by, Lane, WindowHandle, CREDIT_LIMIT};
 use crate::ffmpeg::capabilities::smoke::{read_capped_tail, start_thread};
 use crate::flv::locate::DECREASE_LIMIT_MS;
 use crate::flv::scan::TagStream;
@@ -235,8 +235,8 @@ fn report_unended(count: usize) {
 /// When this returns an error because a thread of the window did not start, the window ended its
 /// processes first (`start_window_thread`). `release` and `on_finish` then do not run, so the
 /// keyframe sidecar is not saved, and the caller closes the window. A PCM process whose own
-/// reader of stderr does not start only disables the cue, as any PCM process that does not
-/// start.
+/// reader of stderr does not start only ends the PCM of the window, as any PCM process that does
+/// not start (ADR 064).
 #[allow(clippy::too_many_arguments)]
 pub fn start_flv_window(
     ffmpeg: &Path,
@@ -252,7 +252,7 @@ pub fn start_flv_window(
     handle.adopt(remux.child.clone());
     let video_stdin = remux.stdin.take().expect("stdin was requested as piped");
 
-    // A PCM process that does not start only disables the cue.
+    // A PCM process that does not start only ends the PCM of this window (ADR 064).
     let pcm = pcm.and_then(
         |(arguments, pcm_sink)| match spawn(ffmpeg, &arguments, true) {
             Ok(mut spawned) => {
@@ -263,6 +263,7 @@ pub fn start_flv_window(
             Err(error) => {
                 let mut message = EndMessage::new(EndStatus::Failed);
                 message.detail = Some(error.to_string());
+                trace_pcm_end("flv", handle.id, &message);
                 pcm_sink.end(&message);
                 None
             }
@@ -292,6 +293,7 @@ pub fn start_flv_window(
         start_window_thread(&handle, "preview-pcm", move || {
             drain(spawned.stdout, &*pcm_sink, None, &reader_handle);
             let message = finish_process(spawned.child, spawned.stderr, &reader_handle, None);
+            trace_pcm_end("flv", reader_handle.id, &message);
             pcm_sink.end(&message);
             finisher.part_done();
         })?;
@@ -377,9 +379,23 @@ pub fn start_seek_window(
             &reader_handle,
         );
         let message = finish_process(spawned.child, spawned.stderr, &reader_handle, None);
+        if reader_handle.lane == Lane::Audio {
+            trace_pcm_end("audio", reader_handle.id, &message);
+        }
         sink.end(&message);
         on_finish();
     })
+}
+
+/// Write the end of a PCM process to the trace of the frame step cue (ADR 077). The backend
+/// writes it, so the trace also holds the end of a window whose session the page closed.
+fn trace_pcm_end(lane: &str, window_id: u64, message: &EndMessage) {
+    let status = match message.status {
+        EndStatus::Complete => "complete",
+        EndStatus::Canceled => "canceled",
+        EndStatus::Failed => "failed",
+    };
+    crate::cue_trace::record_pcm_end(lane, window_id, status, message.detail.as_deref());
 }
 
 /// Send the output of a process to `sink` until its stdout closes, under `credit` when one is
@@ -693,7 +709,7 @@ fn write_slice<V: Write, P: Write>(
             .as_mut()
             .is_some_and(|stdin| stdin.write_all(&buffer).is_err())
         {
-            // A PCM process that failed only disables the cue.
+            // A PCM process that failed only ends the PCM of this window (ADR 064).
             pcm = None;
         }
         written += buffer.len() as u64;

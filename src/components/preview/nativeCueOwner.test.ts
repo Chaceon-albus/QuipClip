@@ -70,6 +70,7 @@ function setup() {
   const cleared: ScrubCue[] = [];
   const gestures: (() => void)[] = [];
   const stopGestures = vi.fn();
+  const traced: [string, Record<string, unknown>][] = [];
   const owner = createNativeCueOwner({
     createCue: (target, gain) => {
       const cue = fakeCue();
@@ -86,8 +87,9 @@ function setup() {
       gestures.push(callback);
       return stopGestures;
     },
+    trace: (event, fields = {}) => traced.push([event, { ...fields }]),
   });
-  return { owner, cues, routed, cleared, gestures, stopGestures };
+  return { owner, cues, routed, cleared, gestures, stopGestures, traced };
 }
 
 describe("nativeMediaTimeOrigin (ADR 062)", () => {
@@ -229,5 +231,16 @@ describe("the owner of the Web Audio cue of a native source (ADR 062)", () => {
 
     owner.setGain(0);
     expect(cues[0]?.cue.setGain).toHaveBeenCalledWith(0);
+  });
+
+  it("traces the start and the stop of its cue (ADR 077)", () => {
+    const { owner, traced } = setup();
+    const element = fakeElement();
+    owner.attach(element, TARGET, 1);
+    owner.detach(element);
+    expect(traced).toEqual([
+      ["cueStart", { kind: "native", file: "clip.mp4", stream: 1 }],
+      ["cueStop", { kind: "native" }],
+    ]);
   });
 });

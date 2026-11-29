@@ -29,6 +29,7 @@ import {
   type ScrubAudioRequestKind,
   type ScrubAudioTimers,
 } from "../scrubAudio";
+import type { CueTrace } from "../cueTrace";
 import type { WindowEnd, WindowListener, WindowSession } from "./windowClient";
 
 /** The sample rate of the PCM, as `PCM_SAMPLE_RATE` in Rust. */
@@ -50,6 +51,8 @@ export const FAILURE_OFF_SECONDS = 3;
 const STOP_MARGIN_SECONDS = 0.01;
 /** The PCM that must lie after a target for `ensure` to need no window. */
 const ENSURE_AHEAD_SECONDS = 1;
+/** The shortest time between two `miss` events of the trace (ADR 077). */
+const MISS_TRACE_INTERVAL_MS = 2000;
 /** The rounding margin of the step and lag comparisons, as in ADR 019. */
 const TIME_EPSILON_SECONDS = 1e-9;
 
@@ -91,6 +94,10 @@ export interface PcmCueOptions {
   ) => WindowSession;
   /** The gain of the bursts (`CueAudioOutput.setGain`). 1 when absent. */
   readonly gain?: number;
+  /** Receives the events of the cue for the trace of ADR 077. */
+  readonly trace?: CueTrace;
+  /** The clock of the limit of the `miss` events, in milliseconds. A monotonic clock when absent. */
+  readonly now?: () => number;
   /** The PCM that the cue keeps, in seconds. `PCM_KEEP_SECONDS` when absent. */
   readonly keepSeconds?: number;
 }
@@ -102,7 +109,7 @@ export interface PcmCue extends ScrubCue {
    * The PCM of an FLV video window ended. A failed end turns nothing off: the PCM of that window
    * ends where it ends, and the PCM of each other window stays (ADR 064).
    */
-  readonly endPcm: (end: WindowEnd) => void;
+  readonly endPcm: (end: WindowEnd, windowKey?: number) => void;
   /** On MPEG-TS and Matroska, makes PCM at a media time arrive before a burst needs it. */
   readonly ensure: (mediaTime: number) => void;
   /**
@@ -181,6 +188,36 @@ function maxLagOf(kind: ScrubAudioRequestKind): number {
     : SCRUB_CONTINUATION_MAX_LAG_SECONDS;
 }
 
+/** Why the cue turned itself off, as the trace of ADR 077 names it. */
+type OffReason =
+  "laneFailed" | "laneRefused" | "laneNoStart" | "outputFailed" | "sourceChanged";
+
+/** The message of a thrown value, or its text. */
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * The code and the detail of a refused window, as `code: detail`. A `PreviewWindowError` gives
+ * that as its message. A plain object gives its `code` and its `detail` when it has one.
+ */
+function refusalOf(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const detail =
+      "detail" in error && typeof error.detail === "string" ? `: ${error.detail}` : "";
+    return `${String(error.code)}${detail}`;
+  }
+  return String(error);
+}
+
+/** A clock that does not move back, for the limit of the `miss` events. */
+function monotonicNow(): number {
+  return typeof performance === "undefined" ? Date.now() : performance.now();
+}
+
 export function createPcmCue(options: PcmCueOptions): PcmCue {
   const timers = options.timers ?? defaultTimers;
   const segments: PcmSegment[] = [];
@@ -212,6 +249,11 @@ export function createPcmCue(options: PcmCueOptions): PcmCue {
     failed: boolean;
   } | null = null;
   let nextWindowKey = -1;
+  const trace: CueTrace = options.trace ?? (() => undefined);
+  const now = options.now ?? monotonicNow;
+  /** The time of the last `miss` event, and the misses that the trace left out since. */
+  let lastMissTrace: number | null = null;
+  let untracedMisses = 0;
 
   const sourceTime = (mediaTime: number): number =>
     mediaTime + options.videoStartSeconds;
@@ -220,8 +262,8 @@ export function createPcmCue(options: PcmCueOptions): PcmCue {
     if (output === null) {
       try {
         output = options.createOutput(gain);
-      } catch {
-        disable();
+      } catch (error: unknown) {
+        disable("outputFailed", { detail: messageOf(error) });
         return null;
       }
     }
@@ -448,7 +490,11 @@ export function createPcmCue(options: PcmCueOptions): PcmCue {
     direction: 1 | -1,
     kind: ScrubAudioRequestKind = "step",
   ): void => {
-    if (disabled || destroyed) {
+    if (destroyed) {
+      return;
+    }
+    if (disabled) {
+      traceMiss(sourceTime(targetSeconds));
       return;
     }
     if (!Number.isFinite(targetSeconds) || targetSeconds < 0) {
@@ -485,11 +531,46 @@ export function createPcmCue(options: PcmCueOptions): PcmCue {
       () => {
         if (pending?.handle === handle) {
           pending = null;
+          traceMiss(target);
         }
       },
       (SCRUB_BURST_SECONDS + SCRUB_WATCHDOG_EXTRA_SECONDS) * 1000,
     );
     pending = { target, kind, handle };
+  };
+
+  /**
+   * Writes a request that found no PCM to the trace (ADR 077): its source time, whether the cue
+   * was off, and the segment nearest to it. At most one event in `MISS_TRACE_INTERVAL_MS`.
+   */
+  const traceMiss = (target: number): void => {
+    const time = now();
+    if (lastMissTrace !== null && time - lastMissTrace < MISS_TRACE_INTERVAL_MS) {
+      untracedMisses++;
+      return;
+    }
+    let nearest: PcmSegment | null = null;
+    let distance = Number.POSITIVE_INFINITY;
+    for (const segment of segments) {
+      const end = segment.start + segment.length / PCM_SAMPLE_RATE;
+      const away =
+        target < segment.start ? segment.start - target : Math.max(0, target - end);
+      if (away < distance) {
+        distance = away;
+        nearest = segment;
+      }
+    }
+    trace("miss", {
+      target,
+      off: disabled,
+      segments: segments.length,
+      nearestStart: nearest?.start ?? null,
+      nearestEnd:
+        nearest === null ? null : nearest.start + nearest.length / PCM_SAMPLE_RATE,
+      untraced: untracedMisses,
+    });
+    lastMissTrace = time;
+    untracedMisses = 0;
   };
 
   /** Drops the oldest PCM beyond the limit, but never the segment that grows. */
@@ -568,10 +649,15 @@ export function createPcmCue(options: PcmCueOptions): PcmCue {
    * off for the life of its owner, its PCM goes, and the later pieces of each window go nowhere.
    * It never stops the video window.
    */
-  const disable = (forGood = false): void => {
+  const disable = (
+    reason: OffReason,
+    details: { readonly forGood?: boolean; readonly detail?: string | null } = {},
+  ): void => {
     if (destroyed) {
       return;
     }
+    const forGood = details.forGood ?? false;
+    trace("off", { reason, forGood, detail: details.detail ?? null });
     disabled = true;
     stop();
     pcmWindow?.session.close();
@@ -595,6 +681,7 @@ export function createPcmCue(options: PcmCueOptions): PcmCue {
       }
       enableTimer = null;
       disabled = false;
+      trace("on", { segments: segments.length });
     }, FAILURE_OFF_SECONDS * 1000);
     enableTimer = handle;
   };
@@ -602,8 +689,19 @@ export function createPcmCue(options: PcmCueOptions): PcmCue {
   // The PCM of an FLV video window ended. The controller gives no more pieces of that window,
   // so a failed end needs nothing here: the PCM that arrived is placed by its own start time.
   // An end of an older window must not silence the PCM of a newer one.
-  const endPcm = (end: WindowEnd): void => {
-    void end;
+  // The trace keeps the end with the PCM that the cue holds for that window (ADR 077).
+  const endPcm = (end: WindowEnd, windowKey?: number): void => {
+    const segment =
+      windowKey === undefined
+        ? undefined
+        : segments.find((item) => item.key === windowKey);
+    trace("flvPcmEnd", {
+      window: windowKey ?? null,
+      status: end.status,
+      detail: end.detail,
+      start: segment?.start ?? null,
+      seconds: segment === undefined ? null : segment.length / PCM_SAMPLE_RATE,
+    });
   };
 
   /** Requests a PCM window of the audio lane at source time `time` when no PCM holds it. */
@@ -631,6 +729,7 @@ export function createPcmCue(options: PcmCueOptions): PcmCue {
     }
     running?.session.close();
     const key = nextWindowKey--;
+    trace("laneOpen", { window: key, requested: time });
     const held: Uint8Array[] = [];
     let unacknowledged = 0;
     const record: {
@@ -657,10 +756,17 @@ export function createPcmCue(options: PcmCueOptions): PcmCue {
         if (end.status !== "complete") {
           record.failed = true;
         }
+        const segment = segments.find((item) => item.key === key);
+        trace("laneEnd", {
+          window: key,
+          status: end.status,
+          detail: end.detail,
+          seconds: segment === undefined ? null : segment.length / PCM_SAMPLE_RATE,
+        });
         // A failed window of the audio lane turns the cue off for a time, so a request does not
         // open the same failing window again at once.
         if (end.status === "failed") {
-          disable();
+          disable("laneFailed", { detail: end.detail });
         }
       },
     });
@@ -676,7 +782,7 @@ export function createPcmCue(options: PcmCueOptions): PcmCue {
         }
         if (opened.pcmStartSeconds === null) {
           // A window with no start for its samples cannot place them.
-          disable();
+          disable("laneNoStart");
           return;
         }
         record.start = opened.pcmStartSeconds;
@@ -698,7 +804,10 @@ export function createPcmCue(options: PcmCueOptions): PcmCue {
         // revision check of this open found that the file changed after its import, so the
         // cue stays off until its owner replaces it.
         if (code !== "superseded" && !session.isClosed()) {
-          disable(code === "sourceChanged");
+          disable(code === "sourceChanged" ? "sourceChanged" : "laneRefused", {
+            forGood: code === "sourceChanged",
+            detail: refusalOf(error),
+          });
         }
       },
     );

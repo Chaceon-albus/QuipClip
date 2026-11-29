@@ -195,7 +195,7 @@ function setup(options: Partial<PcmCueOptions> = {}) {
  * A cue whose audio output cannot start the first `failures` times. A failed start turns the
  * cue off for 3 s (ADR 064), which is the turn-off that an FLV cue still has.
  */
-function setupWithFailingOutput(failures = 1) {
+function setupWithFailingOutput(failures = 1, extra: Partial<PcmCueOptions> = {}) {
   const output = new FakeOutput();
   const timers = new FakeTimers();
   let attempts = 0;
@@ -210,6 +210,7 @@ function setupWithFailingOutput(failures = 1) {
       return output;
     },
     timers,
+    ...extra,
   });
   return { cue, output, timers, attempts: () => attempts };
 }
@@ -652,7 +653,7 @@ describe("createPcmCue", () => {
   });
 
   describe("the PCM windows of MPEG-TS and Matroska", () => {
-    function withWindows() {
+    function withWindows(extra: Partial<PcmCueOptions> = {}) {
       const windows: {
         startSeconds: number;
         listener: WindowListener;
@@ -662,6 +663,7 @@ describe("createPcmCue", () => {
         refuse: (error: unknown) => Promise<void>;
       }[] = [];
       const harness = setup({
+        ...extra,
         openPcmWindow: (startSeconds, listener) => {
           let resolve: (opened: WindowOpened) => void = () => undefined;
           let reject: (error: unknown) => void = () => undefined;
@@ -712,6 +714,74 @@ describe("createPcmCue", () => {
       });
       return { ...harness, windows };
     }
+
+    it("traces the open and the end of a window, and the turn-off that a failure starts", async () => {
+      const events: [string, Record<string, unknown>][] = [];
+      const { cue, windows, timers } = withWindows({
+        trace: (event, fields = {}) => events.push([event, { ...fields }]),
+      });
+      cue.ensure(30);
+      await windows[0]?.open({ pcmStartSeconds: 125 });
+      windows[0]?.listener.onChunk(new Uint8Array(pcm(1)));
+      windows[0]?.listener.onEnd(FAILED);
+      timers.advance(3000);
+      expect(events.map(([event]) => event)).toEqual([
+        "laneOpen",
+        "laneEnd",
+        "off",
+        "on",
+      ]);
+      expect(events[0]?.[1]).toEqual({ window: -1, requested: 130 });
+      expect(events[1]?.[1]).toMatchObject({
+        window: -1,
+        status: "failed",
+        detail: "Decoder not found",
+      });
+      expect(events[2]?.[1]).toEqual({
+        reason: "laneFailed",
+        forGood: false,
+        detail: "Decoder not found",
+      });
+      expect(events[3]?.[1]).toEqual({ segments: 1 });
+    });
+
+    it("traces a refused window with its code and detail, and a window with no start", async () => {
+      const events: [string, Record<string, unknown>][] = [];
+      const trace = (event: string, fields = {}) => events.push([event, { ...fields }]);
+      const refused = withWindows({ trace });
+      refused.cue.ensure(30);
+      await refused.windows[0]?.refuse(
+        new PreviewWindowError("spawnFailed", "No such file or directory (os error 2)"),
+      );
+      expect(events[events.length - 1]).toEqual([
+        "off",
+        {
+          reason: "laneRefused",
+          forGood: false,
+          detail: "spawnFailed: No such file or directory (os error 2)",
+        },
+      ]);
+      const startless = withWindows({ trace });
+      startless.cue.ensure(30);
+      await startless.windows[0]?.open({ pcmStartSeconds: null });
+      expect(events[events.length - 1]).toEqual([
+        "off",
+        { reason: "laneNoStart", forGood: false, detail: null },
+      ]);
+    });
+
+    it("traces a refusal for a changed file as a turn-off for good", async () => {
+      const events: [string, Record<string, unknown>][] = [];
+      const { cue, windows } = withWindows({
+        trace: (event, fields = {}) => events.push([event, { ...fields }]),
+      });
+      cue.ensure(30);
+      await windows[0]?.refuse(new PreviewWindowError("sourceChanged"));
+      expect(events[events.length - 1]).toEqual([
+        "off",
+        { reason: "sourceChanged", forGood: true, detail: "sourceChanged" },
+      ]);
+    });
 
     it("requests a window where it holds no PCM, and acknowledges each piece", async () => {
       const { cue, windows, output } = withWindows();
@@ -987,6 +1057,95 @@ describe("createPcmCue", () => {
       cue.addPcm(1, 120, pcm(20));
       cue.ensure(25);
       expect(windows).toHaveLength(0);
+    });
+  });
+
+  describe("the trace (ADR 077)", () => {
+    function traced(extra: Partial<PcmCueOptions> = {}) {
+      const events: [string, Record<string, unknown>][] = [];
+      const harness = setup({
+        trace: (event, fields = {}) => events.push([event, { ...fields }]),
+        ...extra,
+      });
+      return { ...harness, events };
+    }
+
+    it("traces the end of the PCM of an FLV window with the PCM that it gave", () => {
+      const { cue, events } = traced();
+      cue.addPcm(7, 100, pcm(2));
+      cue.endPcm(FAILED, 7);
+      cue.endPcm({ ...FAILED, status: "complete", detail: null }, 8);
+      expect(events).toEqual([
+        [
+          "flvPcmEnd",
+          {
+            window: 7,
+            status: "failed",
+            detail: "Decoder not found",
+            start: 100,
+            seconds: 2,
+          },
+        ],
+        [
+          "flvPcmEnd",
+          { window: 8, status: "complete", detail: null, start: null, seconds: null },
+        ],
+      ]);
+    });
+
+    it("traces a turn-off of the output with its message, and the turn-on", () => {
+      const events: [string, Record<string, unknown>][] = [];
+      const { cue, timers } = setupWithFailingOutput(1, {
+        trace: (event, fields = {}) => events.push([event, { ...fields }]),
+      });
+      cue.addPcm(1, 100, pcm(1));
+      cue.prime();
+      timers.advance(3000);
+      expect(events).toEqual([
+        ["off", { reason: "outputFailed", forGood: false, detail: "no audio device" }],
+        ["on", { segments: 1 }],
+      ]);
+    });
+
+    it("traces a request that found no PCM, at most once in 2 s", () => {
+      const timers = new FakeTimers();
+      const { cue, events } = traced({ timers, now: () => timers.now });
+      cue.addPcm(1, 110, pcm(1));
+      cue.request(0.2, 1);
+      timers.advance(1050);
+      expect(events).toEqual([
+        [
+          "miss",
+          {
+            target: 100.2,
+            off: false,
+            segments: 1,
+            nearestStart: 110,
+            nearestEnd: 111,
+            untraced: 0,
+          },
+        ],
+      ]);
+      // A second miss within 2 s of the first is counted, and the next traced miss names it.
+      cue.request(0.3, 1);
+      timers.advance(1050);
+      expect(events).toHaveLength(1);
+      cue.request(0.4, 1);
+      timers.advance(1050);
+      expect(events).toHaveLength(2);
+      expect(events[1]?.[1]).toMatchObject({ target: 100.4, untraced: 1 });
+    });
+
+    it("traces a request that arrives while the cue is off", () => {
+      const events: [string, Record<string, unknown>][] = [];
+      const { cue, timers } = setupWithFailingOutput(1, {
+        trace: (event, fields = {}) => events.push([event, { ...fields }]),
+      });
+      cue.prime();
+      cue.request(0.5, 1);
+      expect(events.map(([event]) => event)).toEqual(["off", "miss"]);
+      expect(events[1]?.[1]).toMatchObject({ target: 100.5, off: true, segments: 0 });
+      expect(timers.pending.size).toBe(1);
     });
   });
 });

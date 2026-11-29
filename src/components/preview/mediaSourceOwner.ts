@@ -10,6 +10,7 @@
 
 import type { PlaybackStore } from "@/features/playback";
 import type { ScrubCue } from "@/features/playback/cue";
+import { fileNameOf, type CueTrace } from "@/features/playback/cueTrace";
 import type { FrameTable } from "@/features/playback/frameTable";
 import type {
   MseController,
@@ -121,6 +122,8 @@ export interface MediaSourceOwnerDependencies {
    * a gesture, and a drag requests its bursts from pointer moves, which are none.
    */
   readonly listenForGestures: (callback: () => void) => () => void;
+  /** Receives the start and the stop of each cue for the trace of ADR 077. */
+  readonly trace?: CueTrace;
   readonly store: MediaSourceStoreActions;
   readonly pane: MediaSourcePaneReports;
   /**
@@ -177,6 +180,8 @@ const LATE_SEEK_REPAIR_DELAY_MS = 100;
 
 interface Owned {
   readonly sourceRevisionKey: string;
+  /** The container of the source, which the trace of ADR 077 names. */
+  readonly kind: string;
   /** The audio stream that the windows of the controller map (`MseSource.audioStreamIndex`). */
   readonly audioStreamIndex: number | null;
   readonly element: HTMLVideoElement;
@@ -213,6 +218,7 @@ export function createMediaSourceOwner(
     if (current.cue !== null) {
       dependencies.setScrubCue(null);
       current.cue.destroy();
+      dependencies.trace?.("cueStop", { kind: current.kind });
     }
   };
 
@@ -322,9 +328,9 @@ export function createMediaSourceOwner(
             cue?.addPcm(windowKey, startSeconds, bytes);
           }
         },
-        onPcmEnd: (end) => {
+        onPcmEnd: (end, windowKey) => {
           if (isCurrent()) {
-            cue?.endPcm(end);
+            cue?.endPcm(end, windowKey);
           }
         },
       });
@@ -343,6 +349,7 @@ export function createMediaSourceOwner(
         cue === null ? null : dependencies.listenForGestures(() => cue.prime());
       current = {
         sourceRevisionKey: key,
+        kind: source.container,
         audioStreamIndex: source.audioStreamIndex,
         element,
         controller,
@@ -359,6 +366,11 @@ export function createMediaSourceOwner(
       });
       if (cue !== null) {
         dependencies.setScrubCue(cue);
+        dependencies.trace?.("cueStart", {
+          kind: source.container,
+          file: fileNameOf(source.path),
+          stream: source.audioStreamIndex,
+        });
       }
     },
     detach: (element) => {

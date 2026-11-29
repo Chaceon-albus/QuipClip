@@ -15,6 +15,7 @@
  */
 
 import type { ScrubCue } from "@/features/playback/cue";
+import { fileNameOf, type CueTrace } from "@/features/playback/cueTrace";
 import type { PcmCue } from "@/features/playback/mse/pcmCue";
 import { videoStartSeconds } from "@/features/playback/mse/timeline";
 import type { Pts, Rational } from "@/types/project";
@@ -60,6 +61,8 @@ export interface NativeCueOwnerDependencies {
    * a gesture.
    */
   readonly listenForGestures: (callback: () => void) => () => void;
+  /** Receives the start and the stop of each cue for the trace of ADR 077. */
+  readonly trace?: CueTrace;
 }
 
 export interface NativeCueOwner {
@@ -136,6 +139,7 @@ export function createNativeCueOwner(
     current.stopGestures();
     dependencies.clearScrubCue(current.cue);
     current.cue.destroy();
+    dependencies.trace?.("cueStop", { kind: "native" });
   };
 
   return {
@@ -172,6 +176,11 @@ export function createNativeCueOwner(
         stopGestures,
       };
       dependencies.setScrubCue(cue);
+      dependencies.trace?.("cueStart", {
+        kind: "native",
+        file: fileNameOf(target.source.path),
+        stream: target.source.audioStreamIndex,
+      });
       // The first step after the calibration finds the PCM of the position where it starts.
       onMove();
     },

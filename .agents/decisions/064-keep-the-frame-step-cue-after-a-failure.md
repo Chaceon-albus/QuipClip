@@ -4,6 +4,7 @@
 - Date: 2026-11-25
 - Deciders: capric98
 - Amends: ADR 046, ADR 062
+- Amended by: ADR 077
 
 ## Context
 
@@ -138,6 +139,8 @@ context in the state `suspended`. WebKit gives that state when the system takes 
   target soon after damaged audio can still fail.
 - The cue discards the PCM of good parts too when it turns itself off. On the audio lane, the
   next request reads it again. (Changed on 2026-11-28.) The cue keeps that PCM now.
+- (Added on 2026-11-28.) Each turn-off and each turn-on of the cue leaves a line in the trace of
+  ADR 077, with the reason of the turn-off.
 - (Added on 2026-11-28.) The PCM of an FLV video window whose process failed ends at the
   failure. The cue of an FLV cannot ask for PCM. So a step after that point inside that window
   makes no sound until a new video window covers the position.

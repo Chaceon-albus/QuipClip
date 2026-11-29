@@ -2,6 +2,7 @@ pub mod app_cache;
 mod asset_protocol;
 pub mod build_info;
 pub mod commands;
+pub mod cue_trace;
 pub mod ffmpeg;
 pub mod flv;
 pub mod fsutil;
@@ -233,6 +234,11 @@ pub fn run() {
         if let Ok(directory) = app.path().app_local_data_dir() {
             ffmpeg::locate::set_local_data_directory(directory);
         }
+        // The trace of the frame step cue goes to the log directory of the application
+        // (ADR 077). With no such directory, the trace writes nothing.
+        if let Ok(directory) = app.path().app_log_dir() {
+            cue_trace::set_directory(directory);
+        }
         // The recovery of ADR 073, in the directory `recovery` of the data directory that holds
         // the settings file (ADR 013). With no data directory, the process is never the owner.
         // The commands and the page load share it, so the managed value is the `Arc`.
@@ -285,6 +291,7 @@ pub fn run() {
             commands::preview::open_preview_window,
             commands::preview::ack_preview_window,
             commands::preview::close_preview_window,
+            commands::cue_trace::record_cue_trace,
             commands::waveform::start_waveform,
             commands::waveform::cancel_waveform,
             commands::waveform::waveform_cache_usage,
@@ -1178,6 +1185,8 @@ mod tests {
         "open_preview_window",
         "ack_preview_window",
         "close_preview_window",
+        // The trace of the frame step cue (`features/playback/cueTrace.ts`, ADR 077).
+        "record_cue_trace",
         // The audio envelope of a source (`features/waveform/client.ts`, ADR 056).
         "start_waveform",
         "cancel_waveform",

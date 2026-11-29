@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod build_info;
 pub mod capabilities;
+pub mod cue_trace;
 pub mod export;
 pub mod export_journal;
 pub mod export_output;

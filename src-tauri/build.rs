@@ -46,6 +46,7 @@ const APP_COMMANDS: &[&str] = &[
     "open_preview_window",
     "ack_preview_window",
     "close_preview_window",
+    "record_cue_trace",
     "start_waveform",
     "cancel_waveform",
     "waveform_cache_usage",

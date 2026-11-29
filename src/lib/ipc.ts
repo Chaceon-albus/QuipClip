@@ -46,6 +46,7 @@ export const BACKEND_COMMANDS = {
   OPEN_PREVIEW_WINDOW: "open_preview_window",
   ACK_PREVIEW_WINDOW: "ack_preview_window",
   CLOSE_PREVIEW_WINDOW: "close_preview_window",
+  RECORD_CUE_TRACE: "record_cue_trace",
   START_WAVEFORM: "start_waveform",
   CANCEL_WAVEFORM: "cancel_waveform",
   WAVEFORM_CACHE_USAGE: "waveform_cache_usage",

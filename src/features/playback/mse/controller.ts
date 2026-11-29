@@ -256,10 +256,10 @@ export interface MseControllerEvents {
     bytes: Uint8Array<ArrayBuffer>,
   ) => void;
   /**
-   * The PCM of an FLV window ended. A failed audio process ends the PCM of that window only. It
-   * does not turn the cue off (ADR 064).
+   * The PCM of the FLV window `windowKey` ended. A failed audio process ends the PCM of that
+   * window only. It does not turn the cue off (ADR 064).
    */
-  readonly onPcmEnd?: (end: WindowEnd) => void;
+  readonly onPcmEnd?: (end: WindowEnd, windowKey: number) => void;
   /**
    * An append brought the video at `mediaTime`, the target of a seek that began with no video
    * there. WKWebView completes such a seek wrongly: it shows the next keyframe, or it stays
@@ -1113,7 +1113,7 @@ export function createMseController(
           );
           window.session.close();
         }
-        events.onPcmEnd?.(end);
+        events.onPcmEnd?.(end, window.key);
       },
     });
     window.session = session;

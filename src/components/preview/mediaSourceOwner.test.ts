@@ -84,6 +84,7 @@ function setup(repairsLateSeeks = true) {
   }[] = [];
   const cues: ReturnType<typeof fakeCue>[] = [];
   const installed: (ScrubCue | null)[] = [];
+  const traced: [string, Record<string, unknown>][] = [];
   let ready = true;
   const waiting: (() => void)[] = [];
   const store = {
@@ -132,6 +133,7 @@ function setup(repairsLateSeeks = true) {
       gestures.add(callback);
       return () => gestures.delete(callback);
     },
+    trace: (event, fields = {}) => traced.push([event, { ...fields }]),
     store,
     pane,
     repairsLateSeeks,
@@ -142,6 +144,7 @@ function setup(repairsLateSeeks = true) {
     controllers,
     cues,
     installed,
+    traced,
     gesture: () => {
       for (const callback of [...gestures]) {
         callback();
@@ -175,6 +178,17 @@ describe("createMediaSourceOwner", () => {
 
     owner.attach(element, TARGET, 1);
     expect(controllers).toHaveLength(1);
+  });
+
+  it("traces the start and the stop of its cue (ADR 077)", () => {
+    const { owner, traced } = setup();
+    const element = fakeElement();
+    owner.attach(element, TARGET, 1);
+    owner.detach(element);
+    expect(traced).toEqual([
+      ["cueStart", { kind: "flv", file: "live.flv", stream: 1 }],
+      ["cueStop", { kind: "flv" }],
+    ]);
   });
 
   it("gives the store the frames of the controller, and takes them back when it stops", () => {
@@ -280,8 +294,8 @@ describe("createMediaSourceOwner", () => {
       damaged: false,
       detail: "Decoder not found",
     };
-    events?.onPcmEnd?.(end);
-    expect(cues[0]?.endPcm).toHaveBeenCalledWith(end);
+    events?.onPcmEnd?.(end, 3);
+    expect(cues[0]?.endPcm).toHaveBeenCalledWith(end, 3);
   });
 
   it("seeks over a gap once the store is ready", () => {

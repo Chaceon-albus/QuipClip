@@ -10,12 +10,23 @@ import { PCM_SAMPLE_RATE, type CueAudioOutput } from "./pcmCue";
  * burst, which a drag can request outside a gesture.
  *
  * @param level The gain of the bursts, from 0 for silence to 1 for the level of the source.
+ * @param onState Receives the state of the context at the start and at each change, for the
+ *   trace of ADR 077.
  */
-export function createWebAudioOutput(level: number): CueAudioOutput {
+export function createWebAudioOutput(
+  level: number,
+  onState?: (state: string) => void,
+): CueAudioOutput {
   const context = new AudioContext();
   const gain = context.createGain();
   gain.gain.value = level;
   gain.connect(context.destination);
+  if (onState !== undefined) {
+    onState(context.state);
+    context.onstatechange = () => {
+      onState(context.state);
+    };
+  }
   /**
    * Asks a context that does not run to run. A context that starts outside a user gesture stays
    * `suspended` until it resumes. WebKit also gives the state `interrupted`, which the

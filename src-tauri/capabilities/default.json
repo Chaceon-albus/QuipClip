@@ -43,6 +43,7 @@
     "allow-open-preview-window",
     "allow-ack-preview-window",
     "allow-close-preview-window",
+    "allow-record-cue-trace",
     "allow-start-waveform",
     "allow-cancel-waveform",
     "allow-start-loudness-measurement",

@@ -58,6 +58,7 @@ import {
 } from "@/features/playback/mse/controller";
 import { createPcmCue } from "@/features/playback/mse/pcmCue";
 import { ANCHOR_MEDIA_TIME, videoStartSeconds } from "@/features/playback/mse/timeline";
+import { cueTrace } from "@/features/playback/cueTrace";
 import { createWebAudioOutput } from "@/features/playback/mse/webAudio";
 import { openPreviewWindow } from "@/features/playback/mse/windowClient";
 import { pcmWindowRequest } from "@/features/playback/mse/windowRequests";
@@ -308,14 +309,22 @@ function listenForPreviewGestures(callback: () => void): () => void {
  */
 const NATIVE_SOURCE_PCM_CUE = isMacOS();
 
+/** The audio output of a Web Audio cue, which reports the state of its context to the trace. */
+function createTracedWebAudioOutput(gain: number) {
+  return createWebAudioOutput(gain, (state) => {
+    cueTrace("context", { state });
+  });
+}
+
 /** The owner of the Web Audio cue of a native source (ADR 062). */
 function createPreviewNativeCueOwner(): NativeCueOwner {
   return createNativeCueOwner({
     createCue: (target, gain) =>
       createPcmCue({
         videoStartSeconds: target.originSeconds,
-        createOutput: createWebAudioOutput,
+        createOutput: createTracedWebAudioOutput,
         gain,
+        trace: cueTrace,
         openPcmWindow: (startSeconds, listener) =>
           openPreviewWindow(
             pcmWindowRequest({ ...target.source, container: "native" }, startSeconds),
@@ -325,6 +334,7 @@ function createPreviewNativeCueOwner(): NativeCueOwner {
     setScrubCue,
     clearScrubCue,
     listenForGestures: listenForPreviewGestures,
+    trace: cueTrace,
   });
 }
 
@@ -340,8 +350,9 @@ function createPreviewMediaSourceOwner(pane: MediaSourcePaneReports): MediaSourc
     createCue: (source, gain) =>
       createPcmCue({
         videoStartSeconds: source.videoStartSeconds,
-        createOutput: createWebAudioOutput,
+        createOutput: createTracedWebAudioOutput,
         gain,
+        trace: cueTrace,
         // On FLV the PCM comes with the video windows. MPEG-TS and Matroska read their own PCM
         // windows of the audio lane.
         openPcmWindow:
@@ -352,6 +363,7 @@ function createPreviewMediaSourceOwner(pane: MediaSourcePaneReports): MediaSourc
       }),
     setScrubCue,
     listenForGestures: listenForPreviewGestures,
+    trace: cueTrace,
     store: createMediaSourceStoreActions(playbackStore),
     pane,
     // WKWebView, the web view of macOS, completes a seek whose data arrived late on the wrong
@@ -715,6 +727,18 @@ export function PreviewPane() {
       anchorWait.disarm();
     };
   }, [anchorWait]);
+
+  // The trace of the frame step cue records each change of the visibility of the page, because
+  // a hidden window can stop the audio of the cue (ADR 077).
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      cueTrace("visibility", { state: document.visibilityState });
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, []);
 
   // The approximate clock needs no render-phase reset here. `attach` and `detach` null the
   // store field, which also covers an element replaced without a media change.

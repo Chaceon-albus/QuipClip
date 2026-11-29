@@ -72,4 +72,16 @@ describe("createWebAudioOutput", () => {
     output.resume();
     expect(context.resumes).toBe(4);
   });
+
+  it("reports the state of its context at the start and at each change (ADR 077)", () => {
+    vi.stubGlobal("AudioContext", FakeAudioContext);
+    const states: string[] = [];
+    createWebAudioOutput(1, (state) => states.push(state));
+    const context = contextOf() as FakeAudioContext & { onstatechange?: () => void };
+    context.state = "interrupted";
+    context.onstatechange?.();
+    context.state = "running";
+    context.onstatechange?.();
+    expect(states).toEqual(["running", "interrupted", "running"]);
+  });
 });
