@@ -5,7 +5,7 @@
 - Deciders: capric98
 - Amends: ADR 002, ADR 003, ADR 014, ADR 017, ADR 019, ADR 022, ADR 026, ADR 028, ADR 039,
   ADR 043
-- Amended by: ADR 048, ADR 055, ADR 056, ADR 057, ADR 058, ADR 062, ADR 064, ADR 070
+- Amended by: ADR 048, ADR 055, ADR 056, ADR 057, ADR 058, ADR 062, ADR 064, ADR 070, ADR 079
 
 ## Context
 
@@ -631,6 +631,8 @@ to 48 kHz (measurement 22). On FLV the stdin writer of the video window writes t
 this process, so the source is read once (measurements 11 and 22). The process starts only when
 the source has an audio stream. On MPEG-TS and MKV it runs its own `-ss` windows, and the cue
 requests one when its target lies outside the PCM that it holds. The output is about 96 KB/s.
+(Changed on 2026-11-28.) The second `aresample` also sets `min_hard_comp=0.005`, so it follows a
+jump of the audio timestamps of more than 5 ms inside the window (ADR 079).
 
 The page keeps the PCM of the last windows. It plays each burst with an `AudioBufferSourceNode`
 that starts at the sample of the target, through a gain node that the Mute toggle sets.

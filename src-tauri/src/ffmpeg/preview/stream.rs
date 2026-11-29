@@ -1894,6 +1894,73 @@ mod tests {
         start_seconds + index as f64 / f64::from(PCM_SAMPLE_RATE)
     }
 
+    /// An FLV whose audio timestamps jump by `jump_ms` at 3 s while its samples stay continuous,
+    /// with a tone that starts at 4 s of the samples.
+    fn flv_with_audio_jump(ffmpeg: &Path, dir: &TestDirectory, jump_ms: u32) -> PathBuf {
+        let path = dir.path.join(format!("jump-{jump_ms}.flv"));
+        let mut command = command_without_console(ffmpeg);
+        command.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=if(gte(t\\,4)\\,0.5*sin(2*PI*440*t)\\,0):s=48000",
+            "-t",
+            "8",
+        ]);
+        if jump_ms > 0 {
+            command.args([
+                "-af".to_owned(),
+                format!("asetpts='if(gte(T\\,3)\\,PTS+{jump_ms}/1000/TB\\,PTS)'"),
+            ]);
+        }
+        let status = command
+            .args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "60",
+                "-c:a",
+                "aac",
+                "-f",
+                "flv",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        path
+    }
+
+    #[test]
+    fn the_pcm_follows_a_jump_of_the_audio_timestamps_inside_a_window() {
+        // A live FLV recording can hold jumps of 20 to 60 ms of its audio timestamps (ADR 079).
+        // The PCM places the samples after the jump by their timestamps, as the preview plays
+        // them, so the tone of the file with a jump of 40 ms comes 40 ms later.
+        let Some(ffmpeg) = ffmpeg() else {
+            return;
+        };
+        let dir = TestDirectory::new();
+        let steady = flv_with_audio_jump(&ffmpeg, &dir, 0);
+        let jumped = flv_with_audio_jump(&ffmpeg, &dir, 40);
+        let steady_onset = tone_onset(&seek_pcm(&ffmpeg, &steady, Some(2.0), 2.0, 1), 2.0);
+        let jumped_onset = tone_onset(&seek_pcm(&ffmpeg, &jumped, Some(2.0), 2.0, 1), 2.0);
+        let moved = jumped_onset - steady_onset;
+        assert!(
+            (moved - 0.040).abs() < 0.002,
+            "the tone moved by {moved} s, not by the 0.040 s of the jump"
+        );
+    }
+
     #[test]
     fn a_pcm_window_of_an_mp4_places_its_samples_at_their_source_time() {
         // The scrub cue of a native source on macOS reads these windows (ADR 062). An MP4 that

@@ -164,13 +164,24 @@ fn push_seek(arguments: &mut Vec<String>, seek: Option<f64>, length: f64, path: 
     arguments.extend(["-i".to_owned(), path.to_string_lossy().into_owned()]);
 }
 
+/// The difference between the timestamps and the samples, in seconds, at which the PCM filter
+/// fills silence or cuts samples (ADR 079). FFmpeg waits for 0.1 s by default, so a jump of the
+/// audio timestamps of 20 to 60 ms, which live FLV recordings hold, moved every later sample of
+/// the window by that much. The timestamps of an FLV are whole milliseconds, and the continuous
+/// recordings of the scan differed from their sample count by 2.67 ms at most, so 5 ms leaves
+/// such a stream as it is.
+pub const PCM_HARD_COMPENSATION_SECONDS: f64 = 0.005;
+
 /// The filters that make sample 0 of the PCM the sample at `start_samples`, in samples of
 /// [`PCM_SAMPLE_RATE`], with silence or a cut against the timestamps. `first_pts` counts samples
 /// of the input rate of its filter, so the first `aresample` converts to 48 kHz and the second
 /// one aligns. A tone in the PCM then starts within 0.35 ms of the same tone in the FFmpeg
-/// decode of the source, at 44.1 and 48 kHz (ADR 046).
+/// decode of the source, at 44.1 and 48 kHz (ADR 046). The second `aresample` also follows a
+/// jump of the timestamps inside the window (`PCM_HARD_COMPENSATION_SECONDS`).
 fn pcm_filter(start_samples: i64) -> String {
-    format!("aresample={PCM_SAMPLE_RATE},aresample=async=1:first_pts={start_samples}")
+    format!(
+        "aresample={PCM_SAMPLE_RATE},aresample=async=1:min_hard_comp={PCM_HARD_COMPENSATION_SECONDS}:first_pts={start_samples}"
+    )
 }
 
 fn push_pcm_output(arguments: &mut Vec<String>, audio_map: &str, start_samples: i64) {
@@ -322,7 +333,8 @@ mod tests {
         assert_eq!(
             joined(&flv_pcm_arguments(60_000)),
             "-hide_banner -loglevel error -f flv -copyts -i pipe:0 -map 0:a:0 \
-             -af aresample=48000,aresample=async=1:first_pts=2880000 -f s16le -ac 1 pipe:1"
+             -af aresample=48000,aresample=async=1:min_hard_comp=0.005:first_pts=2880000 \
+             -f s16le -ac 1 pipe:1"
         );
         let seek = joined(&seek_pcm_arguments(
             Path::new("/media/a.mkv"),
