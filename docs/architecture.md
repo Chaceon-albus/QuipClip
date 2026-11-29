@@ -295,8 +295,9 @@ carries the same asset URL as the preview element. One controller in
 media. `seekNominal` starts a burst, and so does a scrub seek during a drag of the playhead
 (ADR 022). Every other playback action stops one, so a cue and the real playback never
 sound together. A `MediaSource` source has no such element: its cue plays PCM that FFmpeg decodes
-from each window, through Web Audio, with the same rules (ADR 046). A failure that this cue
-sees turns it off for 3 seconds. The cue then starts again with no PCM. Only a file that
+from each window, through Web Audio, with the same rules (ADR 046). A failure of its audio
+lane or of its output turns it off for 3 seconds. The cue keeps its PCM through that time. A
+failed PCM process of an FLV video window ends the PCM of that window only. Only a file that
 changed after its import keeps the cue off (ADR 064).
 
 The controller stops the element when its media clock reaches one burst past the latest

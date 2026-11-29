@@ -16,13 +16,22 @@ export function createWebAudioOutput(level: number): CueAudioOutput {
   const gain = context.createGain();
   gain.gain.value = level;
   gain.connect(context.destination);
+  /**
+   * Asks a context that does not run to run. A context that starts outside a user gesture stays
+   * `suspended` until it resumes. WebKit also gives the state `interrupted`, which the
+   * TypeScript library does not list, when the system takes the audio away. A resume then
+   * waits for the end of the interruption, so it does no harm.
+   */
+  const resumeIfStopped = (): void => {
+    const state: string = context.state;
+    if (state === "suspended" || state === "interrupted") {
+      context.resume().catch(() => undefined);
+    }
+  };
   return {
     currentTime: () => context.currentTime,
     play: (samples, when) => {
-      // A context that starts outside a user gesture stays suspended until it resumes.
-      if (context.state === "suspended") {
-        context.resume().catch(() => undefined);
-      }
+      resumeIfStopped();
       const buffer = context.createBuffer(
         1,
         Math.max(1, samples.length),
@@ -43,11 +52,7 @@ export function createWebAudioOutput(level: number): CueAudioOutput {
         },
       };
     },
-    resume: () => {
-      if (context.state === "suspended") {
-        context.resume().catch(() => undefined);
-      }
-    },
+    resume: resumeIfStopped,
     setGain: (value) => {
       gain.gain.value = value;
     },

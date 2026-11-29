@@ -12,9 +12,11 @@
  * On FLV the PCM comes with the video windows. On MPEG-TS and Matroska the cue requests its own
  * PCM windows of the audio lane where it has none (`ensure`).
  *
- * A failed audio process turns the cue off for `FAILURE_OFF_SECONDS` (ADR 064). Then the cue is
- * on again in the state of a new cue. Only a refusal with the code `sourceChanged` turns it off
- * for the life of its owner.
+ * A failure of the audio lane or of the audio output turns the cue off for `FAILURE_OFF_SECONDS`
+ * (ADR 064). The cue keeps its PCM while it is off, and it keeps the pieces that arrive, so each
+ * sample stays at its time. A failed PCM end of an FLV video window turns nothing off: the PCM of
+ * that window ends there. Only a refusal with the code `sourceChanged` turns the cue off, and
+ * discards its PCM, for the life of its owner.
  */
 
 import type { ScrubCue } from "../cue";
@@ -42,7 +44,7 @@ export const PCM_WINDOW_SECONDS = 20;
  * render callback, and a voice that starts in the past loses its first samples.
  */
 export const START_LEAD_SECONDS = 0.01;
-/** The time for which a failed audio process turns the cue off (ADR 064). */
+/** The time for which a failure of the audio lane or of the output turns the cue off (ADR 064). */
 export const FAILURE_OFF_SECONDS = 3;
 /** A burst stops this long before its stop time for a continuation, which needs a voice. */
 const STOP_MARGIN_SECONDS = 0.01;
@@ -66,7 +68,7 @@ export interface CueAudioOutput {
   readonly currentTime: () => number;
   /** Plays mono samples at `PCM_SAMPLE_RATE` from context time `when`. */
   readonly play: (samples: Float32Array<ArrayBuffer>, when: number) => CueVoice;
-  /** Lets a suspended context run. Only a user gesture can do so in WebKit. */
+  /** Lets a suspended or an interrupted context run. A user gesture helps it in WebKit. */
   readonly resume: () => void;
   /** Sets the gain of every burst, from 0 for silence to 1 for the level of the source. */
   readonly setGain: (gain: number) => void;
@@ -97,8 +99,8 @@ export interface PcmCue extends ScrubCue {
   /** Adds PCM of window `key`, whose sample 0 is at `startSeconds` of the source. */
   readonly addPcm: (key: number, startSeconds: number, bytes: Uint8Array) => void;
   /**
-   * The PCM of a window ended. A failed audio process turns the cue off for
-   * `FAILURE_OFF_SECONDS`.
+   * The PCM of an FLV video window ended. A failed end turns nothing off: the PCM of that window
+   * ends where it ends, and the PCM of each other window stays (ADR 064).
    */
   readonly endPcm: (end: WindowEnd) => void;
   /** On MPEG-TS and Matroska, makes PCM at a media time arrive before a burst needs it. */
@@ -183,8 +185,8 @@ export function createPcmCue(options: PcmCueOptions): PcmCue {
   const timers = options.timers ?? defaultTimers;
   const segments: PcmSegment[] = [];
   /**
-   * The windows whose PCM the bound dropped, or whose PCM the cue discarded while it was off.
-   * Their later pieces go nowhere.
+   * The windows whose PCM the bound dropped, or whose PCM the cue discarded when it turned off
+   * for good. Their later pieces go nowhere.
    */
   const droppedKeys = new Set<number>();
   let output: CueAudioOutput | null = null;
@@ -505,13 +507,10 @@ export function createPcmCue(options: PcmCueOptions): PcmCue {
   };
 
   const addPcm = (key: number, startSeconds: number, bytes: Uint8Array): void => {
-    if (destroyed) {
-      return;
-    }
-    if (disabled) {
-      // A later piece of this window would start a segment at the start of the window,
-      // without the pieces before it, so its samples would play at a wrong time.
-      droppedKeys.add(key);
+    // While the cue is off for a time, it keeps each piece, so the later pieces of a window
+    // follow the pieces before them and each sample stays at its time. Off for good, it keeps
+    // nothing.
+    if (destroyed || disabledForGood) {
       return;
     }
     if (
@@ -562,10 +561,12 @@ export function createPcmCue(options: PcmCueOptions): PcmCue {
   };
 
   /**
-   * A failed audio process turns the cue off for `FAILURE_OFF_SECONDS`, and a failure while it
-   * is off starts that time again. With `forGood`, the cue stays off for the life of its owner.
-   * It never stops the video window. The PCM window of the cue stops, and the PCM goes. The
-   * later pieces of a window whose PCM went go nowhere, also after the cue is on again.
+   * A failure of the audio lane or of the output turns the cue off for `FAILURE_OFF_SECONDS`,
+   * and a failure while it is off starts that time again. The cue stops its burst and its
+   * request, and the PCM window of the audio lane stops. It keeps its PCM and each piece that
+   * arrives, so it plays again from that PCM when it is on again. With `forGood`, the cue stays
+   * off for the life of its owner, its PCM goes, and the later pieces of each window go nowhere.
+   * It never stops the video window.
    */
   const disable = (forGood = false): void => {
     if (destroyed) {
@@ -575,18 +576,18 @@ export function createPcmCue(options: PcmCueOptions): PcmCue {
     stop();
     pcmWindow?.session.close();
     pcmWindow = null;
-    for (const segment of segments) {
-      droppedKeys.add(segment.key);
-    }
-    segments.length = 0;
     clearEnableTimer();
     if (forGood) {
       disabledForGood = true;
     }
     if (disabledForGood) {
+      for (const segment of segments) {
+        droppedKeys.add(segment.key);
+      }
+      segments.length = 0;
       return;
     }
-    // The cue is on again in the state of a new cue. It opens no window until a request.
+    // The cue is on again with the PCM that it holds. It opens no window until a request.
     const handle = timers.setTimer(() => {
       // Defends against a timer implementation that does not honour clearTimer.
       if (enableTimer !== handle || destroyed || disabledForGood) {
@@ -598,10 +599,11 @@ export function createPcmCue(options: PcmCueOptions): PcmCue {
     enableTimer = handle;
   };
 
+  // The PCM of an FLV video window ended. The controller gives no more pieces of that window,
+  // so a failed end needs nothing here: the PCM that arrived is placed by its own start time.
+  // An end of an older window must not silence the PCM of a newer one.
   const endPcm = (end: WindowEnd): void => {
-    if (end.status === "failed") {
-      disable();
-    }
+    void end;
   };
 
   /** Requests a PCM window of the audio lane at source time `time` when no PCM holds it. */
@@ -655,7 +657,11 @@ export function createPcmCue(options: PcmCueOptions): PcmCue {
         if (end.status !== "complete") {
           record.failed = true;
         }
-        endPcm(end);
+        // A failed window of the audio lane turns the cue off for a time, so a request does not
+        // open the same failing window again at once.
+        if (end.status === "failed") {
+          disable();
+        }
       },
     });
     record.session = session;

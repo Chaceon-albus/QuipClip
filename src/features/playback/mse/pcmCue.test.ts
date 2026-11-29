@@ -133,7 +133,7 @@ let probeKey = 1000;
 
 /**
  * True when the cue plays: PCM of a new window at 100 s, then a request inside it. A cue that
- * is off discards the PCM and plays nothing.
+ * is off keeps the PCM and plays nothing.
  */
 function playsNow(cue: PcmCue, output: FakeOutput): boolean {
   const before = output.voices.length;
@@ -189,6 +189,29 @@ function setup(options: Partial<PcmCueOptions> = {}) {
     ...options,
   });
   return { cue, output, timers, created: () => created };
+}
+
+/**
+ * A cue whose audio output cannot start the first `failures` times. A failed start turns the
+ * cue off for 3 s (ADR 064), which is the turn-off that an FLV cue still has.
+ */
+function setupWithFailingOutput(failures = 1) {
+  const output = new FakeOutput();
+  const timers = new FakeTimers();
+  let attempts = 0;
+  const cue = createPcmCue({
+    videoStartSeconds: START,
+    createOutput: (gain) => {
+      attempts++;
+      if (attempts <= failures) {
+        throw new Error("no audio device");
+      }
+      output.gain = gain;
+      return output;
+    },
+    timers,
+  });
+  return { cue, output, timers, attempts: () => attempts };
 }
 
 /** Steps a held key forward: 40 ms of target and of clock each request. */
@@ -405,116 +428,98 @@ describe("createPcmCue", () => {
       expect(output.voices).toHaveLength(1);
     });
 
-    it("stops and plays nothing until 3 s after a failed audio process", () => {
+    it("keeps playing after the PCM of an FLV window fails", () => {
       const { cue, output, timers } = setup();
       cue.addPcm(1, 100, pcm(1));
       cue.request(0.2, 1);
       cue.endPcm(FAILED);
-      expect(output.voices[0]?.lastStop()).toBeNull();
-      expect(offTimers(timers)).toHaveLength(1);
-      // The cue keeps no request, and it discards the PCM that arrives.
+      // The burst keeps its scheduled stop, and no timer turns the cue off.
+      expect(output.voices[0]?.lastStop()).not.toBeNull();
+      expect(offTimers(timers)).toHaveLength(0);
+      cue.stop();
       cue.request(0.5, 1);
-      expect(output.voices).toHaveLength(1);
-      expect(timers.pending.size).toBe(1);
-      cue.addPcm(2, 101, pcm(1));
-      cue.request(1.2, 1);
-      expect(output.voices).toHaveLength(1);
-      cue.prime();
-      expect(output.resumes).toBe(0);
-      timers.advance(2999);
-      expect(playsNow(cue, output)).toBe(false);
-      timers.advance(1);
-      expect(playsNow(cue, output)).toBe(true);
-    });
-
-    it("is on again after 3 s with no PCM, and plays the PCM of a new window", () => {
-      const { cue, output, timers } = setup();
-      cue.addPcm(1, 100, pcm(1));
-      cue.request(0.2, 1);
-      cue.endPcm(FAILED);
-      timers.advance(3000);
-      expect(timers.pending.size).toBe(0);
-      // The PCM went. The request waits for PCM, as the request of a new cue does.
-      cue.request(0.5, 1);
-      expect(output.voices).toHaveLength(1);
-      cue.addPcm(3, 100, pcm(1));
       expect(output.voices).toHaveLength(2);
       expect(output.voices[1]?.first()).toBeCloseTo(sampleValue(24000), 9);
     });
 
-    it("discards the later pieces of a window whose PCM went when the cue turned off", () => {
+    it("lets the failed end of an old FLV window keep a request that waits for a new one", () => {
       const { cue, output, timers } = setup();
-      cue.addPcm(1, 100, pcm(1));
-      cue.endPcm(FAILED);
-      timers.advance(3000);
-      cue.addPcm(1, 100, pcm(1, PCM_SAMPLE_RATE));
-      cue.request(0.2, 1);
-      expect(output.voices).toHaveLength(0);
-    });
-
-    it("discards the later pieces of a window whose first piece arrived while it was off", () => {
-      const { cue, output, timers } = setup();
-      cue.endPcm(FAILED);
-      cue.addPcm(7, 100, pcm(1));
-      timers.advance(3000);
-      // Without the rule, this piece would start a segment at 100 s, 1 s before its samples.
-      cue.addPcm(7, 100, pcm(1, PCM_SAMPLE_RATE));
-      cue.request(0.2, 1);
-      cue.request(1.2, 1);
-      expect(output.voices).toHaveLength(0);
-      // A window that the cue did not drop plays.
-      cue.addPcm(8, 101, pcm(1));
-      expect(output.voices).toHaveLength(1);
-    });
-
-    it("starts the 3 s again for a failure while it is off", () => {
-      const { cue, output, timers } = setup();
-      cue.endPcm(FAILED);
-      const [first] = offTimers(timers);
-      timers.advance(1000);
-      cue.endPcm(FAILED);
-      const [second] = offTimers(timers);
-      expect(offTimers(timers)).toHaveLength(1);
-      expect(second).not.toBe(first);
-      // 3.999 s after the first failure, 2.999 s after the second one.
-      timers.advance(2999);
-      expect(playsNow(cue, output)).toBe(false);
-      timers.advance(1);
-      expect(playsNow(cue, output)).toBe(true);
-    });
-
-    it("ignores the callback of an off timer that a second failure replaced", () => {
-      const { cue, output, timers } = setup();
-      cue.endPcm(FAILED);
-      const [first] = offTimers(timers);
-      timers.advance(1000);
-      cue.endPcm(FAILED);
-      const [second] = offTimers(timers);
-      // A timer implementation that runs a cleared callback.
-      timers.callbacks.get(first ?? -1)?.();
-      expect(playsNow(cue, output)).toBe(false);
-      expect(offTimers(timers)).toEqual([second]);
-      timers.advance(2999);
-      expect(playsNow(cue, output)).toBe(false);
-      timers.advance(1);
-      expect(playsNow(cue, output)).toBe(true);
-    });
-
-    it("stops a burst that waits for PCM when the PCM of its window fails", () => {
-      const { cue, output, timers } = setup();
-      cue.addPcm(1, 100, pcm(0.01));
       cue.request(0.2, 1);
       expect(timers.pending.size).toBe(1);
       cue.endPcm(FAILED);
-      // Only the off timer is left: the request waits no more.
-      expect([...timers.pending.values()].map((timer) => timer.milliseconds)).toEqual([
-        3000,
-      ]);
-      timers.advance(3000);
-      // The rest of the window goes nowhere, and PCM of a new window plays no old request.
-      cue.addPcm(1, 100, pcm(1));
+      expect(timers.pending.size).toBe(1);
+      expect(offTimers(timers)).toHaveLength(0);
       cue.addPcm(2, 100, pcm(1));
+      expect(output.voices).toHaveLength(1);
+      expect(output.voices[0]?.first()).toBeCloseTo(sampleValue(9600), 9);
+    });
+
+    it("keeps the PCM of a newer FLV window when an older window fails later", () => {
+      const { cue, output, timers } = setup();
+      cue.addPcm(1, 100, pcm(1));
+      cue.addPcm(2, 101, pcm(1, PCM_SAMPLE_RATE));
+      // The PCM process of window 1 ends as failed after window 2 gave its PCM.
+      cue.endPcm(FAILED);
+      expect(offTimers(timers)).toHaveLength(0);
+      cue.request(1.2, 1);
+      expect(output.voices[0]?.first()).toBeCloseTo(
+        sampleValue(PCM_SAMPLE_RATE + 9600),
+        9,
+      );
+      cue.stop();
+      cue.request(0.2, 1);
+      expect(output.voices[1]?.first()).toBeCloseTo(sampleValue(9600), 9);
+    });
+
+    it("plays nothing for 3 s after its output fails, then plays the PCM that it kept", () => {
+      const { cue, output, timers, attempts } = setupWithFailingOutput();
+      cue.addPcm(1, 100, pcm(1));
+      cue.prime();
+      expect(attempts()).toBe(1);
+      expect(offTimers(timers)).toHaveLength(1);
+      cue.request(0.5, 1);
+      cue.prime();
+      expect(attempts()).toBe(1);
+      timers.advance(2999);
+      cue.request(0.5, 1);
       expect(output.voices).toHaveLength(0);
+      timers.advance(1);
+      cue.request(0.5, 1);
+      expect(output.voices).toHaveLength(1);
+      expect(output.voices[0]?.first()).toBeCloseTo(sampleValue(24000), 9);
+    });
+
+    it("keeps the pieces that arrive while it is off, each at its time", () => {
+      const { cue, output, timers } = setupWithFailingOutput();
+      cue.addPcm(1, 100, pcm(1));
+      cue.prime();
+      // The second second of window 1, and the first piece of window 2 at 103 s.
+      cue.addPcm(1, 100, pcm(1, PCM_SAMPLE_RATE));
+      cue.addPcm(2, 103, pcm(1, 3 * PCM_SAMPLE_RATE));
+      timers.advance(3000);
+      cue.request(1.2, 1);
+      expect(output.voices[0]?.first()).toBeCloseTo(
+        sampleValue(PCM_SAMPLE_RATE + 9600),
+        9,
+      );
+      cue.stop();
+      cue.request(3.2, 1);
+      expect(output.voices[1]?.first()).toBeCloseTo(
+        sampleValue(3 * PCM_SAMPLE_RATE + 9600),
+        9,
+      );
+    });
+
+    it("keeps the odd byte of a piece across the time that it is off", () => {
+      const { cue, output, timers } = setupWithFailingOutput();
+      const whole = pcm(1);
+      // 24000 samples and the first byte of sample 24000.
+      cue.addPcm(1, 100, whole.slice(0, 48001));
+      cue.prime();
+      cue.addPcm(1, 100, whole.slice(48001));
+      timers.advance(3000);
+      cue.request(0.6, 1);
+      expect(output.voices[0]?.first()).toBeCloseTo(sampleValue(28800), 9);
     });
 
     it("treats a canceled or a complete end of the PCM as no failure", () => {
@@ -581,9 +586,10 @@ describe("createPcmCue", () => {
     });
 
     it("never turns on again after destroy", () => {
-      const { cue, output, timers } = setup();
-      cue.endPcm(FAILED);
+      const { cue, output, timers } = setupWithFailingOutput();
+      cue.prime();
       const [handle] = offTimers(timers);
+      expect(handle).toBeDefined();
       cue.destroy();
       expect(timers.pending.size).toBe(0);
       // A timer implementation that runs a cleared callback.
@@ -793,22 +799,66 @@ describe("createPcmCue", () => {
       expect(startless.windows).toHaveLength(2);
     });
 
-    it("opens no window when it is on again, and opens one at the next request", async () => {
+    it("plays the PCM of a failed window when it is on again, and opens a window past it", async () => {
       const { cue, windows, output, timers } = withWindows();
       cue.ensure(30);
       await windows[0]?.open({ pcmStartSeconds: 125 });
       windows[0]?.listener.onChunk(new Uint8Array(pcm(10)));
       windows[0]?.listener.onEnd(FAILED);
       expect(windows[0]?.closed).toBe(true);
+      expect(offTimers(timers)).toHaveLength(1);
       timers.advance(3000);
       expect(windows).toHaveLength(1);
-      // The PCM and the window went, so a target inside the old window needs a new one.
+      // The 10 s that the failed window gave, from 125 s after the 4 bytes of its first piece,
+      // stay.
       cue.request(30, 1);
-      expect(output.voices).toHaveLength(0);
-      expect(windows.map((window) => window.startSeconds)).toEqual([130, 130]);
-      await windows[1]?.open({ pcmStartSeconds: 129 });
-      windows[1]?.listener.onChunk(new Uint8Array(pcm(2)));
       expect(output.voices).toHaveLength(1);
+      expect(output.voices[0]?.first()).toBeCloseTo(
+        sampleValue(5 * PCM_SAMPLE_RATE - 2),
+        9,
+      );
+      expect(windows).toHaveLength(1);
+      cue.stop();
+      cue.request(40, 1);
+      expect(output.voices).toHaveLength(1);
+      expect(windows.map((window) => window.startSeconds)).toEqual([130, 140]);
+    });
+
+    // The application gives the cue no failure while it is off (ADR 064). These two tests send
+    // a second end to the closed window only to check the timer of the cue.
+    it("starts the 3 s again for a failure while it is off", () => {
+      const { cue, output, timers, windows } = withWindows();
+      cue.ensure(30);
+      windows[0]?.listener.onEnd(FAILED);
+      const [first] = offTimers(timers);
+      timers.advance(1000);
+      windows[0]?.listener.onEnd(FAILED);
+      const [second] = offTimers(timers);
+      expect(offTimers(timers)).toHaveLength(1);
+      expect(second).not.toBe(first);
+      // 3.999 s after the first failure, 2.999 s after the second one.
+      timers.advance(2999);
+      expect(playsNow(cue, output)).toBe(false);
+      timers.advance(1);
+      expect(playsNow(cue, output)).toBe(true);
+    });
+
+    it("ignores the callback of an off timer that a second failure replaced", () => {
+      const { cue, output, timers, windows } = withWindows();
+      cue.ensure(30);
+      windows[0]?.listener.onEnd(FAILED);
+      const [first] = offTimers(timers);
+      timers.advance(1000);
+      windows[0]?.listener.onEnd(FAILED);
+      const [second] = offTimers(timers);
+      // A timer implementation that runs a cleared callback.
+      timers.callbacks.get(first ?? -1)?.();
+      expect(playsNow(cue, output)).toBe(false);
+      expect(offTimers(timers)).toEqual([second]);
+      timers.advance(2999);
+      expect(playsNow(cue, output)).toBe(false);
+      timers.advance(1);
+      expect(playsNow(cue, output)).toBe(true);
     });
 
     it("stops a burst that waits for PCM when its window fails before the reply", async () => {
@@ -834,7 +884,7 @@ describe("createPcmCue", () => {
     });
 
     it("stays off for the life of its owner after a refusal for a changed file", async () => {
-      const { cue, windows, timers } = withWindows();
+      const { cue, windows, timers, output } = withWindows();
       cue.ensure(30);
       await windows[0]?.refuse(new PreviewWindowError("sourceChanged"));
       expect(windows[0]?.closed).toBe(true);
@@ -842,8 +892,10 @@ describe("createPcmCue", () => {
       timers.advance(3000);
       cue.ensure(80);
       expect(windows).toHaveLength(1);
-      // A later failure starts no timer.
-      cue.endPcm(FAILED);
+      // Off for good, the cue keeps no PCM and plays nothing.
+      cue.addPcm(5, 100, pcm(1));
+      cue.request(0.2, 1);
+      expect(output.voices).toHaveLength(0);
       expect(timers.pending.size).toBe(0);
     });
 

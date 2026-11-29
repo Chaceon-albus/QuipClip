@@ -656,6 +656,9 @@ window at its next request for PCM. The cue of an FLV plays again when it gets t
 video window that it did not discard. A rejected open with the code `sourceChanged` still
 turns the cue off until its owner replaces it.
 
+(Changed on 2026-11-28.) The cue keeps its PCM while it is off, and a failed PCM end of an FLV
+video window no longer turns it off (ADR 064).
+
 (Changed on 2026-11-24.) On macOS, a native source also plays its cue through this cue (ADR 062).
 Its PCM windows are windows of the audio lane with the container value `native`. The backend
 accepts that value only for the audio lane.

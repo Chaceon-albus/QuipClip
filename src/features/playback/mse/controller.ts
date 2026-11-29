@@ -256,8 +256,8 @@ export interface MseControllerEvents {
     bytes: Uint8Array<ArrayBuffer>,
   ) => void;
   /**
-   * The PCM of an FLV window ended. A failed audio process turns the cue off for a time
-   * (ADR 064).
+   * The PCM of an FLV window ended. A failed audio process ends the PCM of that window only. It
+   * does not turn the cue off (ADR 064).
    */
   readonly onPcmEnd?: (end: WindowEnd) => void;
   /**

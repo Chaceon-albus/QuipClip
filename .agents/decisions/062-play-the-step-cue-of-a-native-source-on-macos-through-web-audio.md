@@ -126,7 +126,8 @@ PCM and its windows. The element and its calibration do not change.
   cue does not come back for that source. On macOS that element makes no sound for a single
   step, so a return to it gives little. (Changed on 2026-11-25.) A failed PCM window now turns
   the cue off for 3 seconds (ADR 064). A rejected open with the code `sourceChanged` still
-  turns it off until its owner replaces it.
+  turns it off until its owner replaces it. (Changed on 2026-11-28.) The cue keeps its PCM
+  through those 3 seconds (ADR 064).
 - The cue plays the first audio stream of the file (`0:a:0`). The element plays the stream that
   WebKit chooses. Both are the same stream in a file with one audio stream.
 - The change has no measurement in the real application yet. A measurement of a single step
