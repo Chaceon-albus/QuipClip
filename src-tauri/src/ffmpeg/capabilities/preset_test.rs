@@ -678,7 +678,7 @@ mod tests {
                     "-pix_fmt",
                     "p010le",
                     "-q:v",
-                    "80",
+                    "60",
                     "-profile:v",
                     "main10",
                     "-prio_speed:v",

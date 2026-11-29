@@ -4,7 +4,7 @@
 - Date: 2026-10-02
 - Deciders: capric98
 - Amends: ADR 013, ADR 014, ADR 023
-- Amended by: ADR 054, ADR 055
+- Amended by: ADR 054, ADR 055, ADR 076
 
 ## Context
 
@@ -123,9 +123,12 @@ writes AAC at 320 kbps, at the rate and with the channels of the source, into MP
 | --- | --- | --- | --- |
 | `default-h264-mp4` (active) | every | libx264, CRF 20, yuv420p | `preset slow`, the `x264-params` of the user |
 | `default-av1-mp4` | every | libsvtav1, CRF 38, yuv420p10le | `preset 5`, `g 250`, the `svtav1-params` of the user |
-| `default-hevc-videotoolbox-mp4` | macOS | hevc_videotoolbox, quality 80, p010le | `profile main10`, `prio_speed 0`, `spatial_aq 1`, `bf 3`, `g 300`, `tag hvc1` |
+| `default-hevc-videotoolbox-mp4` | macOS | hevc_videotoolbox, quality 60, p010le | `profile main10`, `prio_speed 0`, `spatial_aq 1`, `bf 3`, `g 300`, `tag hvc1` |
 | `default-nvenc-mp4` | Windows | h264_nvenc, CQ 25, yuv420p | `preset p7`, `rc vbr`, `multipass fullres`, `rc-lookahead 32`, `spatial-aq 1`, `temporal-aq 1`, `bf 3`, `b_ref_mode middle`, `g 250` |
 | `default-hevc-nvenc-mp4` | Windows | hevc_nvenc, CQ 25, p010le | the same, and `tag hvc1` |
+
+(Changed on 2026-11-28.) ADR 076 changes the quality of `default-hevc-videotoolbox-mp4` from 80
+to 60. The other seeds do not change.
 
 - The NVENC seeds use pure constant quality, with no `-maxrate` and no `-bufsize`, as the user
   chose.

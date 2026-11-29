@@ -18,7 +18,7 @@
 //! | --- | --- | --- | --- |
 //! | [`DEFAULT_H264_MP4_ID`] | every | `libx264`, CRF 20, `yuv420p` | `preset`, `x264-params` |
 //! | [`DEFAULT_AV1_MP4_ID`] | every | `libsvtav1`, CRF 38, `yuv420p10le` | `preset`, `g`, `svtav1-params` |
-//! | [`DEFAULT_HEVC_VIDEOTOOLBOX_MP4_ID`] | macOS | `hevc_videotoolbox`, quality scale 80, `p010le` | see `hevc_videotoolbox_preset` |
+//! | [`DEFAULT_HEVC_VIDEOTOOLBOX_MP4_ID`] | macOS | `hevc_videotoolbox`, quality scale 60, `p010le` | see `hevc_videotoolbox_preset` |
 //! | [`DEFAULT_NVENC_MP4_ID`] | Windows | `h264_nvenc`, CQ 25, `yuv420p` | see `nvenc_options` |
 //! | [`DEFAULT_HEVC_NVENC_MP4_ID`] | Windows | `hevc_nvenc`, CQ 25, `p010le` | the H.264 ones and `tag hvc1` |
 //!
@@ -177,8 +177,11 @@ fn av1_preset() -> Preset {
     )
 }
 
-/// The macOS hardware seed: `hevc_videotoolbox` at quality 80, 10-bit Main 10, tagged `hvc1`
+/// The macOS hardware seed: `hevc_videotoolbox` at quality 60, 10-bit Main 10, tagged `hvc1`
 /// so that the players of Apple open the MP4.
+///
+/// ADR 076 sets the quality to 60. In its measurement, the VMAF at 60 was near the VMAF of the
+/// AV1 seed. At 80, the bitrate was about six times the bitrate of the H.264 seed.
 ///
 /// The quality scale is the `-q:v` of VideoToolbox. FFmpeg offers it on Apple silicon only,
 /// and refuses it with an error on an Intel Mac. `g 300` is named because the generic default
@@ -191,7 +194,7 @@ fn hevc_videotoolbox_preset() -> Preset {
         "hevc_videotoolbox",
         Quality {
             kind: QualityKind::QualityScale,
-            value: 80,
+            value: 60,
         },
         "p010le",
         options(&[
@@ -844,7 +847,7 @@ mod tests {
                     "-pix_fmt",
                     "p010le",
                     "-q:v",
-                    "80",
+                    "60",
                     "-profile:v",
                     "main10",
                     "-prio_speed:v",

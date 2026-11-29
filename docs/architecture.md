@@ -97,6 +97,7 @@ document summarizes them and shows how the parts fit together.
 | [`073-recover-the-work-after-an-exit-that-did-not-ask.md`](../.agents/decisions/073-recover-the-work-after-an-exit-that-did-not-ask.md)                                 | A recovery file keeps the work of a session, and the next start offers it          |
 | [`074-play-the-program-in-the-preview.md`](../.agents/decisions/074-play-the-program-in-the-preview.md)                                                                 | Play Program and Play Joins play the segments of the export in the preview         |
 | [`075-send-the-whole-range-that-the-preview-asks-for.md`](../.agents/decisions/075-send-the-whole-range-that-the-preview-asks-for.md)                                   | The asset handler of the application sends a whole range, up to 64 MiB             |
+| [`076-set-the-videotoolbox-seed-to-quality-60.md`](../.agents/decisions/076-set-the-videotoolbox-seed-to-quality-60.md)                                                 | The macOS hardware seed writes HEVC at `-q:v 60`, not 80                           |
 
 ## Shape
 
