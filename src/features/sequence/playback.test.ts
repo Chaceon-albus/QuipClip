@@ -108,7 +108,39 @@ function attach(playback: ReturnType<typeof createPlaybackStore>, which: typeof 
   return { element, key };
 }
 
-/** The sequence of `clips` over the sources `a` (for `/a.mp4`) and `B`. */
+/**
+ * A timer that runs when the test moves the clock. With `keepCancelled`, a cancel does
+ * nothing, so a test can see that the callback of an old timer changes nothing.
+ */
+function fakeTimer(keepCancelled = false) {
+  const timers: { at: number; callback: () => void; done: boolean }[] = [];
+  let now = 0;
+  const timer: ProgramTimer = (callback, ms) => {
+    const entry = { at: now + ms, callback, done: false };
+    timers.push(entry);
+    return () => {
+      if (!keepCancelled) {
+        entry.done = true;
+      }
+    };
+  };
+  const advance = (ms: number): void => {
+    now += ms;
+    for (const entry of [...timers]) {
+      if (!entry.done && entry.at <= now) {
+        entry.done = true;
+        entry.callback();
+      }
+    }
+  };
+  const active = (): number => timers.filter((entry) => !entry.done).length;
+  return { timer, advance, active };
+}
+
+/**
+ * The sequence of `clips` over the sources `a` (for `/a.mp4`) and `B`, with a fake timer
+ * (`fakeTimer`).
+ */
 function harness(clips: readonly Clip[], a: typeof A = A) {
   const playback = createPlaybackStore();
   const timeline = createTimelineStore();
@@ -118,10 +150,12 @@ function harness(clips: readonly Clip[], a: typeof A = A) {
     clips.map((clip) => (clip.sourceId === "/a.mp4" ? a.facts : B.facts)),
   );
   timeline.getState().setAttachedClip(clips[0]?.id ?? null);
+  const clock = fakeTimer();
   const sequence = createSequencePlayback({
     playback,
     timeline,
     media: () => ({ "/a.mp4": a.media, "/b.mp4": B.media }),
+    timer: clock.timer,
   });
   const virtual = (clipId: string, value: string): Pts => {
     const axis = timeline.getState().virtual;
@@ -129,7 +163,7 @@ function harness(clips: readonly Clip[], a: typeof A = A) {
     if (!result) throw new Error("virtual");
     return result;
   };
-  return { playback, timeline, sequence, virtual };
+  return { playback, timeline, sequence, virtual, clock };
 }
 
 describe("sequence playback", () => {
@@ -362,6 +396,418 @@ describe("sequence playback", () => {
     attach(h.playback, B);
     h.playback.getState().play();
     expect(h.sequence.handleEnded()).toBe(false);
+  });
+
+  describe("a switch keeps a running playback (ADR 052 note of 2026-11-28)", () => {
+    const click = { scrub: false, keepPlaying: true } as const;
+    const a2: Clip = { id: "a2", sourceId: "/a.mp4" };
+
+    /** The playback store attached to A and playing on the first clip. */
+    function playingOnA(h: ReturnType<typeof harness>) {
+      const screen = attach(h.playback, A);
+      h.playback.getState().play();
+      h.playback.getState().syncPlay(screen.key, screen.element);
+      expect(h.playback.getState().isPlaying).toBe(true);
+      return screen;
+    }
+
+    /** Ends the playback of a1 at its end, as the element does, and goes on (`handleEnded`). */
+    function endA(h: ReturnType<typeof harness>, screen: ReturnType<typeof attach>) {
+      screen.element.paused = true;
+      h.sequence.notePause(true);
+      h.playback.getState().syncPause(screen.key, screen.element);
+      expect(h.sequence.handleEnded()).toBe(true);
+      expect(h.playback.getState().isPlaying).toBe(false);
+    }
+
+    /**
+     * Attaches an element of B as the preview does after the attach of b1: before its metadata,
+     * then ready. `calibrate` presents its first frame, which calibrates it.
+     */
+    function loadB(h: ReturnType<typeof harness>) {
+      const element = createFakeElement();
+      element.readyState = 0;
+      const key = getSourceRevisionKey(B.media);
+      h.playback.getState().attach(B.playback, element);
+      element.readyState = 1;
+      h.playback.getState().syncReady(key, element);
+      return {
+        element,
+        key,
+        calibrate: () => h.playback.getState().syncPresentedFrame(key, 0, 1, element),
+      };
+    }
+
+    /** Loads B, checks that nothing plays before the anchor, and calibrates it. */
+    function showB(h: ReturnType<typeof harness>) {
+      const b = loadB(h);
+      // The seek and the play wait for the anchor of the new source.
+      expect(b.element.paused).toBe(true);
+      expect(b.element.currentTime).toBe(0);
+      expect(h.sequence.store.getState().switching).toBe(true);
+      b.calibrate();
+      return b.element;
+    }
+
+    it("plays on in another clip after its attach and calibration, for a click during playback", () => {
+      const h = harness([a1, b1]);
+      playingOnA(h);
+      h.sequence.store.getState().seekToPts(h.virtual("b1", "25"), click);
+      expect(h.timeline.getState().attachedClipId).toBe("b1");
+      const element = showB(h);
+      expect(element.currentTime).toBe(1);
+      expect(element.paused).toBe(false);
+      expect(h.playback.getState().isPlaying).toBe(true);
+      expect(h.sequence.store.getState().switching).toBe(false);
+    });
+
+    it("plays on at the target of an approximate seek and of a frame seek", () => {
+      const approximate = harness([a1, b1]);
+      playingOnA(approximate);
+      // 11 s of the sequence is 1 s into b1.
+      approximate.sequence.store.getState().seekApproximate(11, click);
+      const atSeconds = showB(approximate);
+      expect(atSeconds.currentTime).toBe(1);
+      expect(atSeconds.paused).toBe(false);
+
+      const frame = harness([a1, b1]);
+      playingOnA(frame);
+      // Frame 275 of the sequence is frame 25 of b1, and the seek aims at the middle of it.
+      frame.sequence.store.getState().seekToFrameIndex(275, { keepPlaying: true });
+      const atFrame = showB(frame);
+      expect(atFrame.currentTime).toBeCloseTo(25.5 / 25, 6);
+      expect(frame.playback.getState().seekTargetSeconds).toBe(1);
+      expect(atFrame.paused).toBe(false);
+    });
+
+    it("stays paused for a click while paused", () => {
+      const h = harness([a1, b1]);
+      attach(h.playback, A);
+      h.sequence.store.getState().seekToPts(h.virtual("b1", "25"), click);
+      const b = loadB(h);
+      b.calibrate();
+      expect(b.element.currentTime).toBe(1);
+      expect(b.element.paused).toBe(true);
+      expect(h.playback.getState().isPlaying).toBe(false);
+    });
+
+    it("does not play for a seek without keepPlaying, or a scrub sample, during playback", () => {
+      for (const options of [
+        undefined,
+        { scrub: false },
+        { scrub: true, keepPlaying: true },
+      ]) {
+        const h = harness([a1, b1]);
+        playingOnA(h);
+        h.sequence.store.getState().seekToPts(h.virtual("b1", "25"), options);
+        const b = loadB(h);
+        b.calibrate();
+        expect(b.element.paused).toBe(true);
+        expect(h.playback.getState().isPlaying).toBe(false);
+      }
+    });
+
+    it("keeps the play intent for a second click before the new element is ready", () => {
+      const h = harness([a1, b1]);
+      playingOnA(h);
+      h.sequence.store.getState().seekToPts(h.virtual("b1", "25"), click);
+      // The element of a1 left, and the element of b1 has no metadata yet: the store does not
+      // play. The second click takes the play intent of the first.
+      const element = createFakeElement();
+      element.readyState = 0;
+      const key = getSourceRevisionKey(B.media);
+      h.playback.getState().attach(B.playback, element);
+      expect(h.playback.getState().isPlaying).toBe(false);
+      h.sequence.store.getState().seekToPts(h.virtual("b1", "50"), click);
+      element.readyState = 1;
+      h.playback.getState().syncReady(key, element);
+      expect(element.paused).toBe(true);
+      expect(element.currentTime).toBe(0);
+      h.playback.getState().syncPresentedFrame(key, 0, 1, element);
+      expect(element.currentTime).toBe(2);
+      expect(element.paused).toBe(false);
+      expect(h.playback.getState().isPlaying).toBe(true);
+    });
+
+    it("drops the play intent for a seek without keepPlaying during the switch", () => {
+      const h = harness([a1, b1]);
+      playingOnA(h);
+      h.sequence.store.getState().seekToPts(h.virtual("b1", "25"), click);
+      const b = loadB(h);
+      h.sequence.store.getState().seekToPts(h.virtual("b1", "50"));
+      b.calibrate();
+      expect(b.element.currentTime).toBe(2);
+      expect(b.element.paused).toBe(true);
+    });
+
+    it("keeps the play intent of the end of a clip for a click during that switch", () => {
+      const h = harness([a1, b1]);
+      endA(h, playingOnA(h));
+      h.sequence.store.getState().seekToPts(h.virtual("b1", "50"), click);
+      const element = showB(h);
+      expect(element.currentTime).toBe(2);
+      expect(element.paused).toBe(false);
+    });
+
+    it("plays on as an ordinary playback for a click during the switch of a Play Segment", () => {
+      const h = harness([a1, b1]);
+      const { element: first, key } = attach(h.playback, A);
+      // The segment runs from 2 s into a1 to 3 s into b1.
+      h.sequence.store
+        .getState()
+        .playSegment(h.virtual("a1", "50"), h.virtual("b1", "75"));
+      h.playback.getState().syncPlay(key, first);
+      first.paused = true;
+      h.sequence.notePause(true);
+      h.playback.getState().syncPause(key, first);
+      expect(h.sequence.handleEnded()).toBe(true);
+      // The Play Segment of b1 waits for the attach, and the click takes its play.
+      h.sequence.store.getState().seekToPts(h.virtual("b1", "25"), click);
+      const element = showB(h);
+      expect(element.currentTime).toBe(1);
+      expect(element.paused).toBe(false);
+      // The click drops the Out: the playback goes on with no stop point.
+      expect(h.playback.getState().playbackStop).toBeNull();
+    });
+
+    it("plays on with no second play for a click in another clip of the attached source", () => {
+      const h = harness([a1, a2]);
+      const { element } = playingOnA(h);
+      let plays = 0;
+      const play = element.play;
+      element.play = () => {
+        plays += 1;
+        return play();
+      };
+      h.sequence.store.getState().seekToPts(h.virtual("a2", "25"), click);
+      // The two clips share an element, so the seek runs at once, and the store plays on.
+      expect(h.timeline.getState().attachedClipId).toBe("a2");
+      expect(element.currentTime).toBe(1);
+      expect(element.paused).toBe(false);
+      expect(h.playback.getState().isPlaying).toBe(true);
+      expect(plays).toBe(0);
+    });
+
+    it("lets the store decide for a click on the attached element that paused on its own", () => {
+      const h = harness([a1, b1]);
+      const { element } = playingOnA(h);
+      // The element paused at its end, and its `pause` event did not run yet.
+      element.paused = true;
+      h.sequence.store.getState().seekToPts(h.virtual("a1", "100"), click);
+      expect(element.currentTime).toBe(4);
+      expect(element.paused).toBe(true);
+      expect(h.playback.getState().isPlaying).toBe(false);
+    });
+
+    it("plays at the release target in another clip when a drag resumes during the switch", () => {
+      const h = harness([a1, b1]);
+      const { element: first } = playingOnA(h);
+      let plays = 0;
+      const play = first.play;
+      first.play = () => {
+        plays += 1;
+        return play();
+      };
+      // The press seeks with keepPlaying, the scrub samples pause, and one crosses into b1.
+      h.sequence.store.getState().seekToPts(h.virtual("a1", "50"), click);
+      h.sequence.store.getState().seekToPts(h.virtual("a1", "100"), { scrub: true });
+      expect(h.playback.getState().isPlaying).toBe(false);
+      h.sequence.store.getState().seekToPts(h.virtual("b1", "25"), { scrub: true });
+      // The release seeks with no keepPlaying while b1 waits for its attach, and resumes.
+      h.sequence.store.getState().seekToPts(h.virtual("b1", "50"), { scrub: false });
+      expect(h.sequence.store.getState().switching).toBe(true);
+      h.sequence.store.getState().resumeAfterSeek();
+      // The element of a1 does not play: the playback starts at the target in b1.
+      expect(plays).toBe(0);
+      expect(first.paused).toBe(true);
+      const element = showB(h);
+      expect(element.currentTime).toBe(2);
+      expect(element.paused).toBe(false);
+      expect(h.playback.getState().isPlaying).toBe(true);
+    });
+
+    it("does not resume at the end of the media after a drag released there during the switch", () => {
+      const h = harness([a1, b1]);
+      playingOnA(h);
+      h.sequence.store.getState().seekToPts(h.virtual("b1", "25"), { scrub: true });
+      // The release lies at the end of the sequence: the end of the element of b1.
+      h.sequence.store.getState().seekApproximate(20, { scrub: false });
+      h.sequence.store.getState().resumeAfterSeek();
+      const element = showB(h);
+      expect(element.currentTime).toBe(10);
+      // A play there would start the element again from its first frame.
+      expect(element.paused).toBe(true);
+      expect(h.playback.getState().isPlaying).toBe(false);
+    });
+
+    it("does not play at the end of the media for a click there during playback", () => {
+      for (const seek of [
+        (h: ReturnType<typeof harness>) =>
+          h.sequence.store.getState().seekToPts(h.virtual("b1", "250"), click),
+        (h: ReturnType<typeof harness>) =>
+          h.sequence.store.getState().seekApproximate(20, click),
+      ]) {
+        const h = harness([a1, b1]);
+        playingOnA(h);
+        seek(h);
+        expect(h.timeline.getState().attachedClipId).toBe("b1");
+        const element = showB(h);
+        expect(element.currentTime).toBe(10);
+        // A play there would start the element again from its first frame.
+        expect(element.paused).toBe(true);
+        expect(h.playback.getState().isPlaying).toBe(false);
+      }
+    });
+
+    describe("an accepted seek only", () => {
+      it("keeps the error of a failed seek and plays nothing", () => {
+        const h = harness([a1, b1]);
+        playingOnA(h);
+        h.sequence.store.getState().seekToPts(h.virtual("b1", "25"), click);
+        const b = loadB(h);
+        // The element presents no frame, and the calibration becomes unavailable. The waiting
+        // navigation then runs, and its exact seek fails.
+        h.playback.getState().syncPresentationUnavailable(b.key, b.element);
+        expect(h.playback.getState().error).toBe("seekFailed");
+        expect(b.element.paused).toBe(true);
+        expect(h.playback.getState().isPlaying).toBe(false);
+        expect(h.sequence.store.getState().switching).toBe(false);
+      });
+
+      it("keeps the error of a failed release seek and resumes nothing", () => {
+        const h = harness([a1, b1]);
+        playingOnA(h);
+        h.sequence.store.getState().seekToPts(h.virtual("b1", "25"), { scrub: true });
+        h.sequence.store.getState().seekToPts(h.virtual("b1", "50"), { scrub: false });
+        h.sequence.store.getState().resumeAfterSeek();
+        const b = loadB(h);
+        h.playback.getState().syncPresentationUnavailable(b.key, b.element);
+        expect(h.playback.getState().error).toBe("seekFailed");
+        expect(b.element.paused).toBe(true);
+        expect(h.playback.getState().isPlaying).toBe(false);
+      });
+    });
+
+    describe("the calibration of the clip", () => {
+      it("keeps the direct path of the end of a clip into a clip of the same source", () => {
+        const h = harness([a1, a2]);
+        const element = createFakeElement();
+        const key = getSourceRevisionKey(A.media);
+        h.playback.getState().attach(A.playback, element);
+        h.playback.getState().syncReady(key, element);
+        h.playback.getState().play();
+        h.playback.getState().syncPlay(key, element);
+        // a1 ends before a frame callback took the anchor. The playback goes on in a2 on the
+        // same element at once, as before.
+        element.paused = true;
+        h.sequence.notePause(true);
+        h.playback.getState().syncPause(key, element);
+        expect(h.sequence.handleEnded()).toBe(true);
+        expect(h.timeline.getState().attachedClipId).toBe("a2");
+        expect(element.paused).toBe(false);
+        expect(h.sequence.store.getState().switching).toBe(false);
+      });
+
+      it("goes on at the next clip when its calibration becomes unavailable", () => {
+        const h = harness([a1, b1]);
+        endA(h, playingOnA(h));
+        const b = loadB(h);
+        h.playback.getState().syncPresentationUnavailable(b.key, b.element);
+        expect(b.element.paused).toBe(false);
+        expect(h.playback.getState().isPlaying).toBe(true);
+      });
+
+      it("goes on at the next clip when its first frame comes late", () => {
+        const h = harness([a1, b1]);
+        endA(h, playingOnA(h));
+        const b = loadB(h);
+        h.clock.advance(60_000);
+        expect(b.element.paused).toBe(true);
+        b.calibrate();
+        expect(b.element.currentTime).toBe(0);
+        expect(b.element.paused).toBe(false);
+      });
+
+      it("passes a click on the clip on screen to the store while it calibrates", () => {
+        const h = harness([a1, b1]);
+        const element = createFakeElement();
+        const key = getSourceRevisionKey(A.media);
+        h.playback.getState().attach(A.playback, element);
+        h.playback.getState().syncReady(key, element);
+        h.playback.getState().play();
+        h.playback.getState().syncPlay(key, element);
+        h.sequence.store.getState().seekToPts(h.virtual("a1", "100"), click);
+        // The store defers the seek (ADR 022), so the wait of the preview for the anchor runs.
+        expect(h.playback.getState().hasDeferredNavigation).toBe(true);
+        expect(h.sequence.store.getState().switching).toBe(false);
+      });
+    });
+
+    describe("a play intent that ends", () => {
+      it("ends with a reset, and its navigation stays as at HEAD", () => {
+        const h = harness([a1, b1]);
+        playingOnA(h);
+        h.sequence.store.getState().seekToPts(h.virtual("b1", "25"), click);
+        h.sequence.store.getState().reset();
+        const b = loadB(h);
+        b.calibrate();
+        expect(b.element.currentTime).toBe(1);
+        expect(b.element.paused).toBe(true);
+      });
+
+      it("ends when the preview gives up the element of the target", () => {
+        const h = harness([a1, b1]);
+        playingOnA(h);
+        h.sequence.store.getState().seekToPts(h.virtual("b1", "25"), click);
+        h.sequence.notePreviewFailure(getSourceRevisionKey(B.media));
+        const b = loadB(h);
+        b.calibrate();
+        expect(b.element.currentTime).toBe(1);
+        expect(b.element.paused).toBe(true);
+      });
+
+      it("leaves the continuation at the end of a clip as at HEAD", () => {
+        for (const end of [
+          (h: ReturnType<typeof harness>) => h.sequence.store.getState().reset(),
+          (h: ReturnType<typeof harness>) =>
+            h.sequence.notePreviewFailure(getSourceRevisionKey(B.media)),
+        ]) {
+          const h = harness([a1, b1]);
+          endA(h, playingOnA(h));
+          end(h);
+          const element = showB(h);
+          expect(element.currentTime).toBe(0);
+          expect(element.paused).toBe(false);
+        }
+      });
+
+      it("leaves the Play Segment at a junction as at HEAD", () => {
+        for (const end of [
+          (h: ReturnType<typeof harness>) => h.sequence.store.getState().reset(),
+          (h: ReturnType<typeof harness>) =>
+            h.sequence.notePreviewFailure(getSourceRevisionKey(B.media)),
+        ]) {
+          const h = harness([a1, b1]);
+          const { element: first, key } = attach(h.playback, A);
+          h.sequence.store
+            .getState()
+            .playSegment(h.virtual("a1", "50"), h.virtual("b1", "75"));
+          h.playback.getState().syncPlay(key, first);
+          first.paused = true;
+          h.sequence.notePause(true);
+          h.playback.getState().syncPause(key, first);
+          expect(h.sequence.handleEnded()).toBe(true);
+          end(h);
+          const element = showB(h);
+          expect(element.paused).toBe(false);
+          expect(h.playback.getState().playbackStop).toEqual({
+            inPts: "0",
+            outPts: "75",
+            phase: "playing",
+          });
+        }
+      });
+    });
   });
 
   it("steps from the last frame of a clip to the first frame of the next", () => {
@@ -1017,35 +1463,6 @@ describe("the program play (ADR 074)", () => {
     return element;
   }
 
-  /**
-   * A timer that runs when the test moves the clock. With `keepCancelled`, a cancel does
-   * nothing, so a test can see that the callback of an old timer changes nothing.
-   */
-  function fakeTimer(keepCancelled = false) {
-    const timers: { at: number; callback: () => void; done: boolean }[] = [];
-    let now = 0;
-    const timer: ProgramTimer = (callback, ms) => {
-      const entry = { at: now + ms, callback, done: false };
-      timers.push(entry);
-      return () => {
-        if (!keepCancelled) {
-          entry.done = true;
-        }
-      };
-    };
-    const advance = (ms: number): void => {
-      now += ms;
-      for (const entry of [...timers]) {
-        if (!entry.done && entry.at <= now) {
-          entry.done = true;
-          entry.callback();
-        }
-      }
-    };
-    const active = (): number => timers.filter((entry) => !entry.done).length;
-    return { timer, advance, active };
-  }
-
   /** Lets the microtasks of the run and of the play promises run. */
   async function settle(): Promise<void> {
     for (let index = 0; index < 10; index += 1) {
@@ -1599,6 +2016,44 @@ describe("the program play (ADR 074)", () => {
       expect(b.element.currentTime).toBe(1);
       expect(h.playback.getState().isPlaying).toBe(false);
       expect(h.playback.getState().playbackStop).toBeNull();
+    });
+
+    it("does not play on in another clip for a click with keepPlaying during a run", async () => {
+      const h = threeSegments();
+      playingFirstPart(h);
+      // The end of the run pauses before the seek, so the click seeks as from a pause.
+      h.sequence.store
+        .getState()
+        .seekToPts(h.virtual("b1", "50"), { scrub: false, keepPlaying: true });
+      expectEndedEarly(h);
+      expect(h.timeline.getState().attachedClipId).toBe("b1");
+      const b = h.show(B);
+      await settle();
+      expect(b.element.currentTime).toBe(2);
+      expect(b.element.paused).toBe(true);
+      expect(h.playback.getState().isPlaying).toBe(false);
+    });
+
+    it("resumes nothing for a resume that ends the run", async () => {
+      const h = threeSegments();
+      const a = playingFirstPart(h);
+      a.frame("99");
+      await settle();
+      a.seeked("150");
+      a.frame("199");
+      await settle();
+      // Part 3 waits for the attach of b1.
+      expect(h.runState()?.part).toBe(3);
+      h.sequence.store.getState().resumeAfterSeek();
+      expect(h.runState()).toBeNull();
+      // The end of the run pauses, and the resume plays nothing on the element of a1.
+      await settle();
+      expect(a.element.paused).toBe(true);
+      expect(h.playback.getState().isPlaying).toBe(false);
+      const b = h.show(B);
+      await settle();
+      expect(b.element.currentTime).toBe(1);
+      expect(b.element.paused).toBe(true);
     });
 
     const takeovers: readonly (readonly [string, (h: Program, a: Screen) => void])[] = [

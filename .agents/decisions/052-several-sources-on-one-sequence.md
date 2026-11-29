@@ -248,6 +248,39 @@ chooses the clip.
 - (Added on 2026-11-25.) A switch stays in progress while the store replaces the element of
   the next clip for a recalibration (ADR 063). The sequence layer passes the manual
   recalibration to the store as a navigation of the user.
+- (Added on 2026-11-28.) A switch keeps a running playback where the same action inside the
+  attached clip keeps it. Before this change, a click on the timeline in another clip during
+  playback ended paused, but the same click inside the attached clip played on. Two actions
+  keep the playback:
+  - A seek with `keepPlaying` (SeekOptions), while the preview plays or while a navigation
+    that waits for an attach has a play intent. The navigation of a Play Segment that crosses
+    a junction has a play intent. The seek then ends that segment playback, and the playback
+    goes on with no stop.
+  - The resume at the release of a scrub drag (ADR 035).
+
+  This applies only to a cold switch: the store does not show the source of the target clip,
+  or its element is not ready. The navigation then waits for the attach and the calibration of
+  the next clip with the same mechanism as at the end of a clip, and the playback starts at the
+  target. A seek that fails does not start the playback, and the error stays. The playback
+  starts through the resume of the store, which refuses a resume at the end of the media. Rules
+  that stay:
+  - The end of a clip and a Play Segment that crosses a junction go on as before, also after a
+    reset or a failure of the preview.
+  - A seek on the element that the store shows goes to the store as before, and the store
+    decides if the playback goes on.
+  - A seek without `keepPlaying` and a frame step do not start the playback.
+  - A seek or a drag resume that ends a program play does not start the playback (ADR 074).
+  - A newer seek of the user replaces the waiting navigation. A reset and a failure of the
+    preview of its source remove the play intent that the seek or the resume gave it.
+
+  Limits:
+  - A second click, or the release of a drag, can come when the new element of the switch is
+    ready but still calibrating. The seek then goes to the store, which defers it (ADR 022),
+    and the playback does not go on. The clip shows the target, paused.
+  - A calibration that never ends holds a navigation with a play intent, as it holds the
+    continuation at the end of a clip.
+  - A frame seek that the store does not make, with no error, as when the calibration is not
+    available, plays from where the element of the target clip stands.
 
 The playhead shows sequence time: the start of the attached clip plus the elapsed time in it.
 An attach does not run the fade of ADR 007 again. The baseline of the fade is the first list

@@ -97,6 +97,17 @@ type Navigation = { readonly clipId: string } & (
 );
 
 /**
+ * The play intent of a navigation that waits for the attach of its clip:
+ *
+ * - `continue`: the playback goes on, at the end of a clip or in a Play Segment that crosses a
+ *   junction;
+ * - `user`: a seek of the user with `keepPlaying` keeps a running playback across a cold switch,
+ *   and the release of a drag resumes the playback at its target (ADR 035, ADR 052 note of
+ *   2026-11-28). It plays through the resume of the store, which refuses the end of the media.
+ */
+type PlayIntent = false | "continue" | "user";
+
+/**
  * A navigation that waits for an attach, as a seek with no play: a play that waits loses its
  * play, and a Play Segment or a part of a program play that waits becomes a seek to its start.
  * The replacement of the element for a new audio stream stops the playback, which does not
@@ -370,7 +381,7 @@ export function createSequencePlayback(
   dependencies: SequencePlaybackDependencies,
 ): SequencePlayback {
   const { playback, timeline } = dependencies;
-  let pending: { navigation: Navigation; play: boolean } | null = null;
+  let pending: { navigation: Navigation; play: PlayIntent } | null = null;
   // The Out of a Play Segment that crosses a junction, as a virtual PTS, while it plays.
   let playingTo: Pts | null = null;
   // The clip whose source the playback store reports now. It follows the attached clip only when
@@ -619,8 +630,12 @@ export function createSequencePlayback(
     return only !== undefined && real.isRecalibrating && !real.isReady ? only.id : null;
   };
 
-  /** Runs a navigation on the playback store now, or after the attach of its clip. */
-  const navigate = (navigation: Navigation, play = false): void => {
+  /**
+   * Runs a navigation on the playback store now, or after the attach of its clip. On the element
+   * that the store shows already, only `continue` plays after the navigation: the `keepPlaying`
+   * of the store decides for a seek of the user there.
+   */
+  const navigate = (navigation: Navigation, play: PlayIntent = false): void => {
     const state = timeline.getState();
     const real = playback.getState();
     const realKey = real.attachedSourceRevisionKey;
@@ -638,7 +653,7 @@ export function createSequencePlayback(
       mappedClipId = navigation.clipId;
       pending = null;
       run(navigation);
-      if (play) {
+      if (play === "continue") {
         playback.getState().play();
       }
       return;
@@ -692,8 +707,12 @@ export function createSequencePlayback(
     settling = true;
     mappedClipId = navigation.clipId;
     run(navigation);
-    if (play) {
+    if (play === "continue") {
       real.play();
+    } else if (play === "user" && playback.getState().error !== "seekFailed") {
+      // A play would clear the error of a failed seek and play from where the element stands,
+      // and at the end of the media it would start the element again from its first frame.
+      real.resumeAfterSeek();
     }
   };
 
@@ -751,6 +770,37 @@ export function createSequencePlayback(
     if (pending !== null) {
       pending = withoutPlay(pending.navigation);
     }
+  };
+
+  /**
+   * Drops the play intent of the user from the navigation that waits for an attach, and keeps the
+   * navigation. A continuation and a Play Segment keep their play.
+   */
+  const dropUserPlayIntent = (): void => {
+    if (pending !== null && pending.play === "user") {
+      pending = { navigation: pending.navigation, play: false };
+    }
+  };
+
+  /**
+   * The play intent of a seek of the user (ADR 052 note of 2026-11-28): `user` when the seek asks
+   * for `keepPlaying`, it is not a scrub sample, and the store plays or a navigation that waits for
+   * an attach plays at its target, also a Play Segment. Only a cold switch uses it (`navigate`).
+   * The seek reads it before `userNavigates`, which drops that navigation. A program play ended
+   * before the seek (`endsRun`) and paused, so a seek during a run does not play on.
+   */
+  const seekIntentOf = (
+    options: { readonly keepPlaying?: boolean; readonly scrub?: boolean } | undefined,
+  ): PlayIntent => {
+    const real = playback.getState();
+    return options?.keepPlaying === true &&
+      options.scrub !== true &&
+      !real.refusesTransportForReload() &&
+      (real.isPlaying ||
+        (pending !== null &&
+          (pending.play !== false || pending.navigation.kind === "segment")))
+      ? "user"
+      : false;
   };
 
   // The depth of the actions of the interface that run (`asNavigation`).
@@ -823,6 +873,7 @@ export function createSequencePlayback(
     ...mapState(stateOf(playback.getState()), timeline.getState()),
 
     seekToPts: asUserAction((pts: Pts, options?: SeekOptions) => {
+      const play = seekIntentOf(options);
       userNavigates();
       const state = timeline.getState();
       if (!isSequence(state) || state.virtual === null) {
@@ -840,10 +891,11 @@ export function createSequencePlayback(
       if (clip === null || sourcePts === null) {
         return;
       }
-      navigate({ kind: "pts", clipId: clip.clipId, pts: sourcePts, options });
+      navigate({ kind: "pts", clipId: clip.clipId, pts: sourcePts, options }, play);
     }),
 
     seekApproximate: asUserAction((seconds: number, options?: SeekOptions) => {
+      const play = seekIntentOf(options);
       userNavigates();
       const state = timeline.getState();
       if (!isSequence(state)) {
@@ -864,12 +916,15 @@ export function createSequencePlayback(
       if (location === null) {
         return;
       }
-      navigate({
-        kind: "seconds",
-        clipId: location.clipId,
-        seconds: location.elapsedSeconds,
-        options,
-      });
+      navigate(
+        {
+          kind: "seconds",
+          clipId: location.clipId,
+          seconds: location.elapsedSeconds,
+          options,
+        },
+        play,
+      );
     }),
 
     seekNominal: asUserAction(
@@ -959,6 +1014,7 @@ export function createSequencePlayback(
 
     seekToFrameIndex: asUserAction(
       (frameIndex: number, options?: FrameIndexSeekOptions) => {
+        const play = seekIntentOf(options);
         userNavigates();
         const state = timeline.getState();
         if (!isSequence(state) || state.virtual === null) {
@@ -991,12 +1047,15 @@ export function createSequencePlayback(
           return;
         }
         const clipFrames = Math.round((start * rate.n) / rate.d);
-        navigate({
-          kind: "frame",
-          clipId: location.clipId,
-          frameIndex: frameIndex - clipFrames,
-          options,
-        });
+        navigate(
+          {
+            kind: "frame",
+            clipId: location.clipId,
+            frameIndex: frameIndex - clipFrames,
+            options,
+          },
+          play,
+        );
       },
     ),
 
@@ -1032,13 +1091,14 @@ export function createSequencePlayback(
       }
       // A segment that crosses a junction plays from its In, and the playback goes on across the
       // junction until its Out (`handleEnded`).
-      navigate({ kind: "pts", clipId: inClip.clipId, pts: sourceIn.pts }, true);
+      navigate({ kind: "pts", clipId: inClip.clipId, pts: sourceIn.pts }, "continue");
       playingTo = outPts;
     }),
 
     // Every other action and every sync of the element goes to the playback store unchanged. A
-    // reload of a stalled element, `resumeAfterSeek` and `reset` first end a program play that
-    // runs (`endsRun`), and so do the actions of the interface above (`asUserAction`).
+    // reload of a stalled element and `reset` first end a program play that runs (`endsRun`),
+    // and so do the actions of the interface above (`asUserAction`). `resumeAfterSeek` ends it
+    // and resumes nothing.
     attach: (...args) => playback.getState().attach(...args),
     detach: (...args) => playback.getState().detach(...args),
     syncReady: (...args) => playback.getState().syncReady(...args),
@@ -1111,7 +1171,25 @@ export function createSequencePlayback(
       userNavigates();
       playback.getState().pause();
     }),
-    resumeAfterSeek: endsRun(() => playback.getState().resumeAfterSeek()),
+    // The resume at the release of a drag (ADR 035). When the seek of the release waits for the
+    // attach of its clip, the store would play the element of the clip on screen. The navigation
+    // resumes at its target after the attach instead (ADR 052 note of 2026-11-28). A call that
+    // ends a program play resumes nothing, as a press during a run (ADR 074).
+    resumeAfterSeek: () => {
+      if (programRun !== null) {
+        endProgramPlay();
+        return;
+      }
+      const kind = pending?.navigation.kind;
+      if (
+        pending !== null &&
+        (kind === "pts" || kind === "seconds" || kind === "frame")
+      ) {
+        pending = { navigation: pending.navigation, play: "user" };
+        return;
+      }
+      playback.getState().resumeAfterSeek();
+    },
     syncPresentedFrame: (...args) => playback.getState().syncPresentedFrame(...args),
     syncPresentationUnavailable: (...args) =>
       playback.getState().syncPresentationUnavailable(...args),
@@ -1129,7 +1207,11 @@ export function createSequencePlayback(
     syncEnded: (...args) => playback.getState().syncEnded(...args),
     dismissError: (...args) => playback.getState().dismissError(...args),
     calibrationAnchorMediaTime: () => playback.getState().calibrationAnchorMediaTime(),
-    reset: endsRun(() => playback.getState().reset()),
+    // A reset drops the play intent of the user, so a later attach of its clip plays nothing.
+    reset: endsRun(() => {
+      dropUserPlayIntent();
+      playback.getState().reset();
+    }),
   }));
 
   /**
@@ -1239,7 +1321,7 @@ export function createSequencePlayback(
       navigate({ kind: "segment", clipId: next.clipId, inPts: start, outPts: out.pts });
       return true;
     }
-    navigate({ kind: "pts", clipId: next.clipId, pts: start }, true);
+    navigate({ kind: "pts", clipId: next.clipId, pts: start }, "continue");
     return true;
   };
 
@@ -1375,6 +1457,14 @@ export function createSequencePlayback(
   const endProgramPlay = asNavigation((): boolean => endRunEarly());
 
   const notePreviewFailure = asNavigation((sourceRevisionKey: string): void => {
+    // A seek of the user that waits for the element that failed keeps its seek and plays
+    // nothing on a later element of that source.
+    if (
+      pending !== null &&
+      revisionKeyOfClip(pending.navigation.clipId) === sourceRevisionKey
+    ) {
+      dropUserPlayIntent();
+    }
     const run = programRun;
     const part = run === null ? undefined : run.parts[run.index];
     if (part !== undefined && revisionKeyOfClip(part.clipId) === sourceRevisionKey) {
