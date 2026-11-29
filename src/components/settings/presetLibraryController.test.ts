@@ -42,6 +42,7 @@ function createPreset(id: string, overrides: Partial<Preset> = {}): Preset {
     audioSampleRate: "source",
     audioChannels: "source",
     audioGainTenthsDb: 0,
+    adjustAudioGainByDefault: false,
     quality: { kind: "crf", value: 20 },
     resolution: "source",
     frameRate: "source",
@@ -64,7 +65,7 @@ const TEST_REVISION = 7;
 
 function createSettings(overrides: Partial<Settings> = {}): Settings {
   return {
-    schemaVersion: 3,
+    schemaVersion: 4,
     revision: TEST_REVISION,
     presets: [],
     ...overrides,
@@ -2297,6 +2298,39 @@ describe("PresetLibraryController", () => {
       });
 
       controller.setAudioChannels("stereo");
+      expect(controller.getView().draft).toBeNull();
+    });
+  });
+
+  describe("setAdjustAudioGainByDefault", () => {
+    it("sets the default of the Adjust switch in the draft and marks dirty (ADR 080)", () => {
+      const settings = createSettings({ presets: [createPreset("p1")] });
+      const controller = createPresetLibraryController({
+        getSettings: () => settings,
+        saveSettings: vi.fn(),
+      });
+
+      controller.select("p1");
+      expect(controller.getView().draft?.adjustAudioGainByDefault).toBe(false);
+      controller.setAdjustAudioGainByDefault(true);
+
+      let view = controller.getView();
+      expect(view.draft?.adjustAudioGainByDefault).toBe(true);
+      expect(view.dirty).toBe(true);
+      expect(view.issues).toEqual([]);
+
+      controller.setAdjustAudioGainByDefault(false);
+      view = controller.getView();
+      expect(view.draft?.adjustAudioGainByDefault).toBe(false);
+    });
+
+    it("is a no-op when there is no draft", () => {
+      const controller = createPresetLibraryController({
+        getSettings: () => null,
+        saveSettings: vi.fn(),
+      });
+
+      controller.setAdjustAudioGainByDefault(true);
       expect(controller.getView().draft).toBeNull();
     });
   });

@@ -125,7 +125,8 @@ The "Gain" row shows when the export writes audio and **Copy audio** is off. To 
 gain of the audio, set **Adjust** to on before you click **Export…**. The switch is at the end
 of the "Gain" row. QuipClip then measures the integrated loudness (I) and the true peak (TP) of
 the audio of the export, and shows them on the "Measured" line. While **Adjust** is on,
-**Copy audio** stays off.
+**Copy audio** stays off. A preset can set **Adjust** to on by default. The built-in preset
+"H.264 FLAC MKV" does this. It writes H.264 video and 24-bit FLAC audio into an MKV file.
 
 When the measurement ends, QuipClip fills the gain in the "Gain" row. When the true peak is at
 -1.0 dBTP or lower, the filled gain is 0.0 dB. Otherwise, the filled gain lowers the true peak

@@ -65,6 +65,7 @@ function createPreset(overrides: Partial<Preset> = {}): Preset {
     audioSampleRate: "source",
     audioChannels: "source",
     audioGainTenthsDb: 0,
+    adjustAudioGainByDefault: false,
     quality: { kind: "crf", value: 20 },
     resolution: "source",
     frameRate: "source",
@@ -77,7 +78,7 @@ function createPreset(overrides: Partial<Preset> = {}): Preset {
 
 function createSettings(presets: Preset[], activePresetId?: string): Settings {
   return {
-    schemaVersion: 3,
+    schemaVersion: 4,
     revision: 1,
     activePresetId,
     presets,
@@ -1697,6 +1698,7 @@ describe("the preset test row of the setup step", () => {
       audioSampleRate: "source",
       audioChannels: "source",
       audioGainTenthsDb: 0,
+      adjustAudioGainByDefault: false,
       quality: { kind: "crf", value: 20 },
       resolution: "source",
       frameRate: "source",

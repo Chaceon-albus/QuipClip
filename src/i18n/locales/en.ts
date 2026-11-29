@@ -921,6 +921,11 @@ export const en = {
       audioGainHint: "Changes the volume of the exported audio. 0 dB makes no change.",
       audioGainBoostHint:
         "A value above 0 dB can raise the peaks above full scale. Then the audio can clip.",
+      // The label of the switch that turns on the Adjust switch of the export dialog for the
+      // preset (ADR 080). "Adjust" is the visible label of that switch (export.setup.adjust).
+      adjustByDefaultLabel: "Adjust by Default",
+      adjustByDefaultHint:
+        "With this preset, the export dialog starts with “Adjust” on. “Adjust” measures the audio and uses its own gain in place of the gain of this preset. If the true peak is above -1 dBTP, that gain lowers the true peak to -1 dBTP or lower. Otherwise, that gain is 0 dB.",
       qualityKindLabel: "Quality Type",
       qualityValueLabel: "Quality Value",
       qualityHintCrf: "Lower is higher quality. The scale depends on the encoder.",

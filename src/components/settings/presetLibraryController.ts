@@ -522,6 +522,15 @@ export class PresetLibraryController {
   }
 
   /**
+   * Sets whether the export setup step turns its Adjust switch on for the draft (ADR 080).
+   *
+   * No-op when there is no draft.
+   */
+  setAdjustAudioGainByDefault(on: boolean): void {
+    this.updateDraft({ adjustAudioGainByDefault: on });
+  }
+
+  /**
    * Keeps `raw` from the audio gain input as the text of the input (`audioGainText`), parses it
    * in decibels, and stores the result in tenths of a decibel (see `parseAudioGainField`).
    *

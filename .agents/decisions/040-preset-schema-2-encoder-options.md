@@ -4,7 +4,7 @@
 - Date: 2026-10-02
 - Deciders: capric98
 - Amends: ADR 013, ADR 014, ADR 023
-- Amended by: ADR 054, ADR 055, ADR 076
+- Amended by: ADR 054, ADR 055, ADR 076, ADR 080
 
 ## Context
 
@@ -129,6 +129,11 @@ writes AAC at 320 kbps, at the rate and with the channels of the source, into MP
 
 (Changed on 2026-11-28.) ADR 076 changes the quality of `default-hevc-videotoolbox-mp4` from 80
 to 60. The other seeds do not change.
+
+(Changed on 2026-11-29.) ADR 080 adds the seed `default-h264-flac-mkv` on every platform, after
+the AV1 seed. It writes the video of `default-h264-mp4` and 24-bit FLAC into MKV, with the audio
+option `bits_per_raw_sample 24`. The export setup step turns its Adjust switch on for that seed.
+The other seeds do not change.
 
 - The NVENC seeds use pure constant quality, with no `-maxrate` and no `-bufsize`, as the user
   chose.

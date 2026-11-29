@@ -10,10 +10,11 @@ import type { Rational, Resolution } from "@/types/project";
  * The canonical schema version for settings.json.
  *
  * Version 2 adds `pixelFormat`, `videoOptions`, and `audioOptions` to each preset. Version 3
- * adds `audioGainTenthsDb` (ADR 054). Rust still reads a version-1 or a version-2 file, and
- * returns it as version 3, so this build never sees an earlier version.
+ * adds `audioGainTenthsDb` (ADR 054). Version 4 adds `adjustAudioGainByDefault` (ADR 080). Rust
+ * still reads a version-1, version-2 or version-3 file, and returns it as version 4, so this
+ * build never sees an earlier version.
  */
-export const SETTINGS_SCHEMA_VERSION = 3;
+export const SETTINGS_SCHEMA_VERSION = 4;
 
 /**
  * Output container formats supported by export presets.
@@ -120,6 +121,12 @@ export type Preset = {
    * An integer from -200 to 200. 0 adds no filter (ADR 054).
    */
   audioGainTenthsDb: number;
+  /**
+   * True when the export setup step turns its Adjust switch on for this preset (ADR 080). The
+   * switch measures the audio of the export and fills a gain that brings the true peak to
+   * -1 dBTP or below (ADR 061). It changes no command of an export or of a preset test.
+   */
+  adjustAudioGainByDefault: boolean;
   quality: PresetQuality;
   resolution: PresetResolution;
   frameRate: PresetFrameRate;
@@ -138,12 +145,12 @@ export type Preset = {
 };
 
 /**
- * Application settings document stored at `<app_data>/settings.json` (schema version 3).
+ * Application settings document stored at `<app_data>/settings.json` (schema version 4).
  *
  * `ffmpegPath` and `activePresetId` are absent when unset, never null.
  */
 export type Settings = {
-  schemaVersion: 3;
+  schemaVersion: 4;
   /**
    * The compare-and-swap token Rust uses to refuse a save built on a document another
    * window or another copy of QuipClip has already replaced (ADR 013).

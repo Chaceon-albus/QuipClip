@@ -24,6 +24,7 @@ function createPreset(id: string, overrides: Partial<Preset> = {}): Preset {
     audioSampleRate: "source",
     audioChannels: "source",
     audioGainTenthsDb: 0,
+    adjustAudioGainByDefault: false,
     quality: { kind: "crf", value: 20 },
     resolution: "source",
     frameRate: "source",
@@ -47,7 +48,7 @@ const TEST_REVISION = 7;
 
 function createSettings(overrides: Partial<Settings> = {}): Settings {
   return {
-    schemaVersion: 3,
+    schemaVersion: 4,
     revision: TEST_REVISION,
     presets: [],
     ...overrides,
@@ -163,7 +164,7 @@ describe("FfmpegPathController", () => {
 
       expect(result).toBe(true);
       const sent = saveSettings.mock.calls[0]?.[0] as Settings;
-      expect(sent.schemaVersion).toBe(3);
+      expect(sent.schemaVersion).toBe(4);
       expect(sent.presets).toBe(presets);
       expect(sent.activePresetId).toBe("p1");
       expect(sent.ffmpegPath).toBe("/opt/ffmpeg/bin/ffmpeg");
@@ -727,7 +728,7 @@ describe("FfmpegPathController", () => {
       const sent = saveSettings.mock.calls[0]?.[0] as Settings;
       expect("ffmpegPath" in sent).toBe(false);
       expect(sent).toStrictEqual({
-        schemaVersion: 3,
+        schemaVersion: 4,
         revision: TEST_REVISION,
         presets: [],
         activePresetId: "p1",
@@ -752,7 +753,7 @@ describe("FfmpegPathController", () => {
       const sent = saveSettings.mock.calls[0]?.[0] as Settings;
       expect("ffmpegPath" in sent).toBe(false);
       expect(sent).toStrictEqual({
-        schemaVersion: 3,
+        schemaVersion: 4,
         revision: TEST_REVISION,
         presets: [],
       });

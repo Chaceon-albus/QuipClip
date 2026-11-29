@@ -38,6 +38,8 @@ import {
   selectExportOutputAction,
   selectExportQueueRows,
   showExportStoreTarget,
+  presetAdjustGainBasis,
+  resolveAdjustGain,
   sourceHasAudio,
   useExportComposeStore,
   useExportOutputActionStore,
@@ -516,7 +518,18 @@ export function ExportDialog({
   // its switch and its summary.
   const copyAudio = useExportStreamChoice((state) => state.copyAudio);
   const setCopyAudio = useExportStreamChoice((state) => state.setCopyAudio);
-  const adjustGain = useExportStreamChoice((state) => state.adjustGain);
+  // The Adjust switch starts from the default of the selected preset (ADR 080). Until the store
+  // takes that default (the effect below), the step shows the default. While the save panel is
+  // open, the switch shows the value of the store, which does not change then (ADR 061).
+  const storedAdjustGain = useExportStreamChoice((state) => state.adjustGain);
+  const storedAdjustGainBasis = useExportStreamChoice((state) => state.adjustGainBasis);
+  const adjustGainBasis =
+    selectedPreset === null ? null : presetAdjustGainBasis(selectedPreset);
+  const adjustGain = resolveAdjustGain(
+    { adjustGain: storedAdjustGain, adjustGainBasis: storedAdjustGainBasis },
+    adjustGainBasis,
+    frame.choosingDestination,
+  );
   const audioMode = resolveExportAudioMode(
     copyAudio,
     selectedPreset !== null &&
@@ -536,6 +549,29 @@ export function ExportDialog({
   // active where the Gain row shows (an export that writes audio, which encodes it while Adjust is
   // on) and the preset can export.
   const setAdjustGain = useExportStreamChoice((state) => state.setAdjustGain);
+  const adoptAdjustGainDefault = useExportStreamChoice(
+    (state) => state.adoptAdjustGainDefault,
+  );
+  // The store takes the default of the preset that the setup step shows (ADR 080): at the first
+  // preset after the media changed, at another preset, and at a changed default of the same
+  // preset. A turn of the switch by the user lasts until then. The parts of the basis are the
+  // dependencies, because the basis is a new object at each render. The basis of the store is a
+  // dependency too, so that a reset of the store while the step shows gives the default again.
+  // The store ignores a basis that it holds already.
+  const basisPresetId = adjustGainBasis?.presetId ?? null;
+  const basisByDefault = adjustGainBasis?.byDefault ?? false;
+  const showsSetup = open && step === "setup" && !frame.choosingDestination;
+  useEffect(() => {
+    if (showsSetup && basisPresetId !== null) {
+      adoptAdjustGainDefault({ presetId: basisPresetId, byDefault: basisByDefault });
+    }
+  }, [
+    showsSetup,
+    basisPresetId,
+    basisByDefault,
+    storedAdjustGainBasis,
+    adoptAdjustGainDefault,
+  ]);
   const adjustActive =
     open &&
     step === "setup" &&
@@ -1192,7 +1228,7 @@ export function ExportDialog({
             copyAudio={copyAudio}
             onCopyAudioChange={setCopyAudio}
             adjustGain={adjustGain}
-            onAdjustGainChange={setAdjustGain}
+            onAdjustGainChange={(on) => setAdjustGain(on, adjustGainBasis)}
             adjustAvailable={adjustAvailable}
             adjustDescriptionIds={{ measured: measuredLineId, issue: gainIssueId }}
             gainText={loudnessAdjust.fieldText}

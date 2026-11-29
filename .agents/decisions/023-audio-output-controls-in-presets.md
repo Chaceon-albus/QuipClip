@@ -4,7 +4,7 @@
 - Date: 2026-09-22
 - Deciders: capric98
 - Amends: ADR 006, ADR 013, ADR 014
-- Amended by: ADR 036, ADR 040, ADR 048, ADR 053, ADR 054
+- Amended by: ADR 036, ADR 040, ADR 048, ADR 053, ADR 054, ADR 080
 
 ## Context
 
@@ -97,7 +97,9 @@ schema version 2.)
 ### Seeds
 
 The seeded presets select 320 kbps, the source rate, and the source channels. The restore
-action of ADR 013 writes these values over an older seed with the same identifier.
+action of ADR 013 writes these values over an older seed with the same identifier. (Changed on
+2026-11-29: the FLAC seed of ADR 080 has no bitrate, because `flac` is lossless. It keeps the
+source rate and the source channels.)
 
 ### A lossless encoder takes no bitrate
 

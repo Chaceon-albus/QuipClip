@@ -18,12 +18,22 @@
 //! | --- | --- | --- | --- |
 //! | [`DEFAULT_H264_MP4_ID`] | every | `libx264`, CRF 20, `yuv420p` | `preset`, `x264-params` |
 //! | [`DEFAULT_AV1_MP4_ID`] | every | `libsvtav1`, CRF 38, `yuv420p10le` | `preset`, `g`, `svtav1-params` |
+//! | [`DEFAULT_H264_FLAC_MKV_ID`] | every | the video of [`DEFAULT_H264_MP4_ID`] | the H.264 ones, and `bits_per_raw_sample` of the audio |
 //! | [`DEFAULT_HEVC_VIDEOTOOLBOX_MP4_ID`] | macOS | `hevc_videotoolbox`, quality scale 60, `p010le` | see `hevc_videotoolbox_preset` |
 //! | [`DEFAULT_NVENC_MP4_ID`] | Windows | `h264_nvenc`, CQ 25, `yuv420p` | see `nvenc_options` |
 //! | [`DEFAULT_HEVC_NVENC_MP4_ID`] | Windows | `hevc_nvenc`, CQ 25, `p010le` | the H.264 ones and `tag hvc1` |
 //!
-//! Every seed writes AAC at 320 kbps, at the sample rate and with the channels of the source,
-//! into MP4.
+//! Every seed but [`DEFAULT_H264_FLAC_MKV_ID`] writes AAC at 320 kbps, at the sample rate and
+//! with the channels of the source, into MP4.
+//!
+//! [`DEFAULT_H264_FLAC_MKV_ID`] writes the video of the H.264 seed and 24-bit FLAC, at the sample
+//! rate and with the channels of the source, into MKV (ADR 080). It is the only seed whose
+//! [`Preset::adjust_audio_gain_by_default`] is true, so the export setup step turns its Adjust
+//! switch on and fills a gain that brings the true peak to -1 dBTP or below (ADR 061). Its audio
+//! option `bits_per_raw_sample 24` changes no sample, for the reason that ADR 080 states: every
+//! audio chain ends in planar float, so FFmpeg already gives `flac` its `s32` format, which `flac`
+//! writes as 24 bits. Without the option, `flac` writes a warning that the test of a preset (ADR
+//! 041) reports. FFmpeg 6.1 and later read the option for each output stream.
 //!
 //! An encoder option that only repeats the default of its encoder, or that changes nothing in
 //! practice, is left out of a seed. An option name that an older ffmpeg does not know ends the
@@ -64,6 +74,9 @@ pub const DEFAULT_H264_MP4_ID: &str = "default-h264-mp4";
 /// The id of the AV1-in-MP4 seed, which names the `libsvtav1` encoder.
 pub const DEFAULT_AV1_MP4_ID: &str = "default-av1-mp4";
 
+/// The id of the seed that writes `libx264` and `flac` into MKV (ADR 080).
+pub const DEFAULT_H264_FLAC_MKV_ID: &str = "default-h264-flac-mkv";
+
 /// The id of the macOS hardware seed, which names the `hevc_videotoolbox` encoder.
 pub const DEFAULT_HEVC_VIDEOTOOLBOX_MP4_ID: &str = "default-hevc-videotoolbox-mp4";
 
@@ -102,8 +115,8 @@ fn options(pairs: &[(&str, &str)]) -> Vec<PresetOption> {
 }
 
 /// Build one seed: MP4, AAC at [`SEED_AUDIO_BITRATE_KBPS`] at the rate and with the channels
-/// of the source, the resolution and the frame rate of the source, no audio options, and the
-/// video settings given.
+/// of the source, no gain and the Adjust switch off by default, the resolution and the frame
+/// rate of the source, no audio options, and the video settings given.
 fn seed(
     id: &str,
     name: &str,
@@ -122,6 +135,7 @@ fn seed(
         audio_sample_rate: AudioSampleRateSetting::Source,
         audio_channels: AudioChannels::Source,
         audio_gain_tenths_db: 0,
+        adjust_audio_gain_by_default: false,
         quality,
         resolution: ResolutionSetting::Source,
         frame_rate: FrameRateSetting::Source,
@@ -131,8 +145,19 @@ fn seed(
     }
 }
 
-/// The H.264 seed: `libx264` at CRF 20 and the `slow` preset, with the x264 settings of the
+/// The video options of the two H.264 seeds: the `slow` preset, with the x264 settings of the
 /// user's own exports.
+fn x264_options() -> Vec<PresetOption> {
+    options(&[
+        ("preset", "slow"),
+        (
+            "x264-params",
+            "aq-mode=3:aq-strength=0.9:psy-rd=0.8,0.0:deblock=0,0:qcomp=0.65:rc-lookahead=60:bframes=6:b-adapt=2",
+        ),
+    ])
+}
+
+/// The H.264 seed: `libx264` at CRF 20 with [`x264_options`].
 fn h264_preset() -> Preset {
     seed(
         DEFAULT_H264_MP4_ID,
@@ -143,14 +168,33 @@ fn h264_preset() -> Preset {
             value: 20,
         },
         "yuv420p",
-        options(&[
-            ("preset", "slow"),
-            (
-                "x264-params",
-                "aq-mode=3:aq-strength=0.9:psy-rd=0.8,0.0:deblock=0,0:qcomp=0.65:rc-lookahead=60:bframes=6:b-adapt=2",
-            ),
-        ]),
+        x264_options(),
     )
+}
+
+/// The FLAC seed of ADR 080: the video of [`h264_preset`], and FLAC at 24 bits, at the rate and
+/// with the channels of the source, in MKV. The export setup step turns its Adjust switch on.
+///
+/// `flac` is lossless and takes no bitrate (ADR 023). The `mov` muxer refuses `flac`, and the
+/// user chose MKV over MP4. See this module's documentation for `bits_per_raw_sample`.
+fn h264_flac_mkv_preset() -> Preset {
+    let mut preset = seed(
+        DEFAULT_H264_FLAC_MKV_ID,
+        "H.264 FLAC MKV",
+        "libx264",
+        Quality {
+            kind: QualityKind::Crf,
+            value: 20,
+        },
+        "yuv420p",
+        x264_options(),
+    );
+    preset.container = Container::Mkv;
+    preset.audio_encoder = "flac".to_owned();
+    preset.audio_bitrate = None;
+    preset.adjust_audio_gain_by_default = true;
+    preset.audio_options = options(&[("bits_per_raw_sample", "24")]);
+    preset
 }
 
 /// The AV1 seed: `libsvtav1` at CRF 38 and preset 5, 10-bit, with a key frame every 250
@@ -271,11 +315,11 @@ fn hardware_presets() -> Vec<Preset> {
     }
 }
 
-/// Build the seeded export presets for this platform: H.264 in MP4, AV1 in MP4, and the
-/// hardware seeds of `hardware_presets`, in that order. See this module's documentation for
-/// the table.
+/// Build the seeded export presets for this platform: H.264 in MP4, AV1 in MP4, H.264 with FLAC
+/// in MKV, and the hardware seeds of `hardware_presets`, in that order. See this module's
+/// documentation for the table.
 pub fn default_presets() -> Vec<Preset> {
-    let mut presets = vec![h264_preset(), av1_preset()];
+    let mut presets = vec![h264_preset(), av1_preset(), h264_flac_mkv_preset()];
     presets.extend(hardware_presets());
     presets
 }
@@ -287,6 +331,7 @@ pub(crate) fn every_platform_seed() -> Vec<Preset> {
     vec![
         h264_preset(),
         av1_preset(),
+        h264_flac_mkv_preset(),
         hevc_videotoolbox_preset(),
         h264_nvenc_preset(),
         hevc_nvenc_preset(),
@@ -336,6 +381,7 @@ mod tests {
     fn every_default_preset_id_is_pinned() {
         assert_eq!(DEFAULT_H264_MP4_ID, "default-h264-mp4");
         assert_eq!(DEFAULT_AV1_MP4_ID, "default-av1-mp4");
+        assert_eq!(DEFAULT_H264_FLAC_MKV_ID, "default-h264-flac-mkv");
         assert_eq!(
             DEFAULT_HEVC_VIDEOTOOLBOX_MP4_ID,
             "default-hevc-videotoolbox-mp4"
@@ -351,13 +397,7 @@ mod tests {
     #[test]
     fn no_seed_of_any_platform_reuses_a_retired_id() {
         // Every seed of every platform, built directly, so the test holds on each platform.
-        for preset in [
-            h264_preset(),
-            av1_preset(),
-            hevc_videotoolbox_preset(),
-            h264_nvenc_preset(),
-            hevc_nvenc_preset(),
-        ] {
+        for preset in every_platform_seed() {
             assert!(
                 !RETIRED_SEED_IDS.contains(&preset.id.as_str()),
                 "{} reuses a retired id",
@@ -388,27 +428,19 @@ mod tests {
         // The seeds of the other platforms too: a seed this build does not ship still has to be
         // valid on the platform that does.
         let mut every = seeded_settings();
-        every.presets = vec![
-            h264_preset(),
-            av1_preset(),
-            hevc_videotoolbox_preset(),
-            h264_nvenc_preset(),
-            hevc_nvenc_preset(),
-        ];
+        every.presets = every_platform_seed();
         assert!(validate_settings(&every).is_ok());
     }
 
     #[test]
-    fn every_seed_writes_320_kbps_aac_at_the_source_rate_and_layout_into_mp4() {
+    fn every_seed_but_the_flac_one_writes_320_kbps_aac_at_the_source_rate_and_layout_into_mp4() {
         // ADR 023's seed values. `restore_default_presets` writes these over an older seed with
-        // the same id, so pinning them here pins what a restore gives a user too.
-        for preset in [
-            h264_preset(),
-            av1_preset(),
-            hevc_videotoolbox_preset(),
-            h264_nvenc_preset(),
-            hevc_nvenc_preset(),
-        ] {
+        // the same id, so pinning them here pins what a restore gives a user too. They also keep
+        // the Adjust switch off by default (ADR 080).
+        for preset in every_platform_seed()
+            .into_iter()
+            .filter(|preset| preset.id != DEFAULT_H264_FLAC_MKV_ID)
+        {
             assert_eq!(preset.container, Container::Mp4, "{}", preset.id);
             assert_eq!(preset.audio_encoder, "aac", "{}", preset.id);
             assert_eq!(preset.audio_bitrate, Some(320), "{}", preset.id);
@@ -425,7 +457,38 @@ mod tests {
                 preset.id
             );
             assert!(preset.audio_options.is_empty(), "{}", preset.id);
+            assert_eq!(preset.audio_gain_tenths_db, 0, "{}", preset.id);
+            assert!(!preset.adjust_audio_gain_by_default, "{}", preset.id);
         }
+    }
+
+    #[test]
+    fn the_flac_seed_writes_24_bit_flac_at_the_source_rate_and_layout_into_mkv_and_adjusts() {
+        // ADR 080. The video is the video of the H.264 seed, so only the container and the audio
+        // differ from it.
+        let flac = h264_flac_mkv_preset();
+        let h264 = h264_preset();
+        assert_eq!(flac.name, "H.264 FLAC MKV");
+        assert_eq!(flac.container, Container::Mkv);
+        assert_eq!(flac.audio_encoder, "flac");
+        assert_eq!(flac.audio_bitrate, None);
+        assert_eq!(flac.audio_sample_rate, AudioSampleRateSetting::Source);
+        assert_eq!(flac.audio_channels, AudioChannels::Source);
+        assert_eq!(flac.audio_gain_tenths_db, 0);
+        assert!(flac.adjust_audio_gain_by_default);
+        assert_eq!(
+            flac.audio_options,
+            vec![PresetOption {
+                name: "bits_per_raw_sample".to_owned(),
+                value: "24".to_owned(),
+            }]
+        );
+        assert_eq!(flac.video_encoder, h264.video_encoder);
+        assert_eq!(flac.quality, h264.quality);
+        assert_eq!(flac.resolution, h264.resolution);
+        assert_eq!(flac.frame_rate, h264.frame_rate);
+        assert_eq!(flac.pixel_format, h264.pixel_format);
+        assert_eq!(flac.video_options, h264.video_options);
     }
 
     #[test]
@@ -471,21 +534,26 @@ mod tests {
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     #[test]
-    fn a_platform_with_no_hardware_encoder_gets_the_two_software_seeds_only() {
-        assert_eq!(
-            ids(&default_presets()),
-            vec![DEFAULT_H264_MP4_ID, DEFAULT_AV1_MP4_ID]
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_seeds_h264_av1_and_the_videotoolbox_hevc_preset() {
+    fn a_platform_with_no_hardware_encoder_gets_the_three_software_seeds_only() {
         assert_eq!(
             ids(&default_presets()),
             vec![
                 DEFAULT_H264_MP4_ID,
                 DEFAULT_AV1_MP4_ID,
+                DEFAULT_H264_FLAC_MKV_ID
+            ]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_seeds_h264_av1_flac_and_the_videotoolbox_hevc_preset() {
+        assert_eq!(
+            ids(&default_presets()),
+            vec![
+                DEFAULT_H264_MP4_ID,
+                DEFAULT_AV1_MP4_ID,
+                DEFAULT_H264_FLAC_MKV_ID,
                 DEFAULT_HEVC_VIDEOTOOLBOX_MP4_ID
             ]
         );
@@ -493,12 +561,13 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn windows_seeds_h264_av1_and_both_nvenc_presets() {
+    fn windows_seeds_h264_av1_flac_and_both_nvenc_presets() {
         assert_eq!(
             ids(&default_presets()),
             vec![
                 DEFAULT_H264_MP4_ID,
                 DEFAULT_AV1_MP4_ID,
+                DEFAULT_H264_FLAC_MKV_ID,
                 DEFAULT_NVENC_MP4_ID,
                 DEFAULT_HEVC_NVENC_MP4_ID
             ]
@@ -806,6 +875,43 @@ mod tests {
     }
 
     #[test]
+    fn the_flac_seed_renders_its_golden_command() {
+        // ADR 080: the video arguments of the H.264 seed, then `flac` with no bitrate, the audio
+        // option, and the `matroska` muxer, which takes no `+faststart`.
+        let (mut command, graph) = golden(
+            "yuv420p",
+            &[
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-crf",
+                "20",
+                "-preset:v",
+                "slow",
+                "-x264-params:v",
+                "aq-mode=3:aq-strength=0.9:psy-rd=0.8,0.0:deblock=0,0:qcomp=0.65:rc-lookahead=60:bframes=6:b-adapt=2",
+            ],
+        );
+        let tail_start = command.len() - tail().len();
+        command.truncate(tail_start);
+        command.extend(
+            [
+                "-c:a",
+                "flac",
+                "-bits_per_raw_sample:a",
+                "24",
+                "-f",
+                "matroska",
+                RESERVATION,
+            ]
+            .iter()
+            .map(|argument| (*argument).to_owned()),
+        );
+        assert_eq!(command_of(&h264_flac_mkv_preset()), (command, graph));
+    }
+
+    #[test]
     fn the_av1_seed_renders_its_golden_command() {
         assert_eq!(
             command_of(&av1_preset()),
@@ -988,10 +1094,10 @@ mod tests {
         )
         .unwrap();
         let before = load(&directory.path).unwrap().settings;
-        assert_eq!(before.schema_version, 3);
+        assert_eq!(before.schema_version, 4);
 
         let restored = restore_default_presets(&directory.path).unwrap();
-        assert_eq!(restored.schema_version, 3);
+        assert_eq!(restored.schema_version, 4);
         assert_eq!(restored.revision, before.revision + 1);
         assert_eq!(restored.ffmpeg_path, before.ffmpeg_path);
         // Restore keeps the active preset, which is the user's own here.
@@ -1038,15 +1144,24 @@ mod tests {
             .collect();
         assert_eq!(appended, expected);
         assert!(appended.contains(&DEFAULT_AV1_MP4_ID));
+        assert!(appended.contains(&DEFAULT_H264_FLAC_MKV_ID));
         #[cfg(target_os = "macos")]
         assert_eq!(
             appended,
-            vec![DEFAULT_AV1_MP4_ID, DEFAULT_HEVC_VIDEOTOOLBOX_MP4_ID]
+            vec![
+                DEFAULT_AV1_MP4_ID,
+                DEFAULT_H264_FLAC_MKV_ID,
+                DEFAULT_HEVC_VIDEOTOOLBOX_MP4_ID
+            ]
         );
         #[cfg(target_os = "windows")]
         assert_eq!(
             appended,
-            vec![DEFAULT_AV1_MP4_ID, DEFAULT_HEVC_NVENC_MP4_ID]
+            vec![
+                DEFAULT_AV1_MP4_ID,
+                DEFAULT_H264_FLAC_MKV_ID,
+                DEFAULT_HEVC_NVENC_MP4_ID
+            ]
         );
 
         // The NVENC seed of the first release is the seed of this release on Windows, and an

@@ -2136,6 +2136,7 @@ mod tests {
             audio_sample_rate: AudioSampleRateSetting::Fixed(48_000),
             audio_channels: AudioChannels::Stereo,
             audio_gain_tenths_db: 0,
+            adjust_audio_gain_by_default: false,
             quality: Quality {
                 kind: QualityKind::Crf,
                 value: 20,

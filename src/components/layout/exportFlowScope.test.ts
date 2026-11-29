@@ -58,6 +58,7 @@ function createPreset(): Preset {
     audioSampleRate: "source",
     audioChannels: "source",
     audioGainTenthsDb: 0,
+    adjustAudioGainByDefault: false,
     quality: { kind: "crf", value: 20 },
     resolution: "source",
     frameRate: "source",
@@ -68,7 +69,7 @@ function createPreset(): Preset {
 }
 
 const SETTINGS: Settings = {
-  schemaVersion: 3,
+  schemaVersion: 4,
   revision: 7,
   activePresetId: "default",
   presets: [createPreset()],

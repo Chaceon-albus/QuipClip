@@ -8,7 +8,7 @@ import type { Settings } from "./types";
 
 function createSettings(overrides: Partial<Settings> = {}): Settings {
   return {
-    schemaVersion: 3,
+    schemaVersion: 4,
     revision: 4,
     presets: [
       {
@@ -21,6 +21,7 @@ function createSettings(overrides: Partial<Settings> = {}): Settings {
         audioSampleRate: "source",
         audioChannels: "source",
         audioGainTenthsDb: 0,
+        adjustAudioGainByDefault: false,
         quality: { kind: "crf", value: 20 },
         resolution: "source",
         frameRate: "source",
@@ -80,7 +81,7 @@ describe("validateSettingsChangedPayload", () => {
     ).toBeNull();
     expect(
       validateSettingsChangedPayload({
-        settings: { ...settings, schemaVersion: 4 },
+        settings: { ...settings, schemaVersion: 5 },
         origin: "main",
       }),
     ).toBeNull();

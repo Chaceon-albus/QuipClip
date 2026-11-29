@@ -52,6 +52,7 @@ function createPreset(id: string, name: string): Preset {
     audioSampleRate: "source",
     audioChannels: "source",
     audioGainTenthsDb: 0,
+    adjustAudioGainByDefault: false,
     quality: { kind: "crf", value: 20 },
     resolution: "source",
     frameRate: "source",
@@ -69,7 +70,7 @@ function viewAfter(
   presets: Preset[],
   act: (controller: ReturnType<typeof createPresetLibraryController>) => void,
 ): PresetLibraryView {
-  const settings: Settings = { schemaVersion: 3, revision: 7, presets };
+  const settings: Settings = { schemaVersion: 4, revision: 7, presets };
   const controller = createPresetLibraryController({ getSettings: () => settings });
   act(controller);
   return controller.getView();

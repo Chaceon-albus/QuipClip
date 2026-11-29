@@ -266,9 +266,9 @@ export function validatePresetTestedPayload(
  *
  * The fields that reach it are the fields `build_test_arguments` reads in Rust: the container,
  * the two encoders, the audio bitrate, the sample rate, the channels and the gain, the quality,
- * the pixel format, and the two option lists. The id, the name, the resolution and the frame
- * rate do not, so two presets that differ only in those share a result, as they share a cache
- * entry in Rust.
+ * the pixel format, and the two option lists. The id, the name, the default of the Adjust
+ * switch, the resolution and the frame rate do not, so two presets that differ only in those
+ * share a result, as they share a cache entry in Rust.
  *
  * The type names every field of `Preset`, the optional ones included, so a new field fails the
  * type check until it gets a decision here, and the decision must follow the Rust command.
@@ -286,6 +286,8 @@ const TEST_FIELDS: {
   audioChannels: (preset) => preset.audioChannels,
   // A gain adds the `volume` filter of the export to the graph of the test (ADR 054).
   audioGainTenthsDb: (preset) => preset.audioGainTenthsDb,
+  // The setup step reads it to turn its Adjust switch on (ADR 080). No command reads it.
+  adjustAudioGainByDefault: null,
   quality: (preset) => [preset.quality.kind, preset.quality.value],
   resolution: null,
   frameRate: null,

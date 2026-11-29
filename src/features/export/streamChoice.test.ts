@@ -9,8 +9,11 @@ import {
   createExportStreamChoiceStore,
   exportOutputExtension,
   exportStreamChoiceStore,
+  presetAdjustGainBasis,
+  resolveAdjustGain,
   resolveExportStreams,
   sourceHasAudio,
+  type AdjustGainBasis,
   type ExportStreamChoice,
 } from "./streamChoice";
 import { EXPORT_STREAMS } from "./types";
@@ -236,6 +239,165 @@ describe("createExportStreamChoiceStore", () => {
   });
 });
 
+describe("the default of the Adjust switch (ADR 080)", () => {
+  const FLAC_ON: AdjustGainBasis = { presetId: "flac", byDefault: true };
+  const FLAC_OFF: AdjustGainBasis = { presetId: "flac", byDefault: false };
+  const H264_OFF: AdjustGainBasis = { presetId: "h264", byDefault: false };
+
+  it("reads the basis of a preset from its id and its default", () => {
+    expect(
+      presetAdjustGainBasis({ id: "flac", adjustAudioGainByDefault: true }),
+    ).toStrictEqual(FLAC_ON);
+    expect(
+      presetAdjustGainBasis({ id: "h264", adjustAudioGainByDefault: false }),
+    ).toStrictEqual(H264_OFF);
+  });
+
+  it("resolves to the default of a preset whose default the store did not take", () => {
+    // A store after a reset holds no basis, so each preset gives its own default.
+    const reset = { adjustGain: false, adjustGainBasis: null };
+    expect(resolveAdjustGain(reset, FLAC_ON)).toBe(true);
+    expect(resolveAdjustGain(reset, H264_OFF)).toBe(false);
+    // A store that took the default of another preset, or another default of the same preset.
+    expect(
+      resolveAdjustGain({ adjustGain: false, adjustGainBasis: H264_OFF }, FLAC_ON),
+    ).toBe(true);
+    expect(
+      resolveAdjustGain({ adjustGain: true, adjustGainBasis: FLAC_ON }, FLAC_OFF),
+    ).toBe(false);
+    // An equal basis that is another object is the same basis.
+    expect(
+      resolveAdjustGain(
+        { adjustGain: false, adjustGainBasis: FLAC_ON },
+        { presetId: "flac", byDefault: true },
+      ),
+    ).toBe(false);
+  });
+
+  it("resolves to the switch of the store for its own basis, and with no preset", () => {
+    expect(
+      resolveAdjustGain({ adjustGain: false, adjustGainBasis: FLAC_ON }, FLAC_ON),
+    ).toBe(false);
+    expect(
+      resolveAdjustGain({ adjustGain: true, adjustGainBasis: H264_OFF }, H264_OFF),
+    ).toBe(true);
+    expect(resolveAdjustGain({ adjustGain: true, adjustGainBasis: null }, null)).toBe(
+      true,
+    );
+    expect(
+      resolveAdjustGain({ adjustGain: false, adjustGainBasis: FLAC_ON }, null),
+    ).toBe(false);
+  });
+
+  it("resolves to the switch of the store while the save panel freezes it (ADR 061)", () => {
+    expect(
+      resolveAdjustGain(
+        { adjustGain: false, adjustGainBasis: H264_OFF },
+        FLAC_ON,
+        true,
+      ),
+    ).toBe(false);
+    expect(
+      resolveAdjustGain({ adjustGain: true, adjustGainBasis: null }, H264_OFF, true),
+    ).toBe(true);
+    expect(
+      resolveAdjustGain(
+        { adjustGain: false, adjustGainBasis: H264_OFF },
+        FLAC_ON,
+        false,
+      ),
+    ).toBe(true);
+  });
+
+  it("takes the default of a preset once, so that a turn by the user stays", () => {
+    const store = createExportStreamChoiceStore();
+    expect(store.getState().adjustGainBasis).toBeNull();
+    store.getState().adoptAdjustGainDefault(FLAC_ON);
+    expect(store.getState()).toMatchObject({
+      adjustGain: true,
+      adjustGainBasis: FLAC_ON,
+    });
+
+    // The user turns the switch off. The same default again changes nothing.
+    store.getState().setAdjustGain(false, { presetId: "flac", byDefault: true });
+    const listener = vi.fn();
+    const unsubscribe = store.subscribe(listener);
+    store.getState().adoptAdjustGainDefault({ presetId: "flac", byDefault: true });
+    expect(store.getState().adjustGain).toBe(false);
+    expect(listener).not.toHaveBeenCalled();
+    unsubscribe();
+
+    // Another preset gives its default, and the first preset then gives its default again.
+    store.getState().adoptAdjustGainDefault(H264_OFF);
+    expect(store.getState()).toMatchObject({
+      adjustGain: false,
+      adjustGainBasis: H264_OFF,
+    });
+    store.getState().adoptAdjustGainDefault(FLAC_ON);
+    expect(store.getState()).toMatchObject({
+      adjustGain: true,
+      adjustGainBasis: FLAC_ON,
+    });
+
+    // A changed default of the same preset is a new basis.
+    store.getState().adoptAdjustGainDefault(FLAC_OFF);
+    expect(store.getState()).toMatchObject({
+      adjustGain: false,
+      adjustGainBasis: FLAC_OFF,
+    });
+  });
+
+  it("turns the copy off for a default that is on, and keeps it for a default that is off", () => {
+    const store = createExportStreamChoiceStore();
+    store.getState().setCopyAudio(true);
+    store.getState().adoptAdjustGainDefault(H264_OFF);
+    expect(store.getState()).toMatchObject({ adjustGain: false, copyAudio: true });
+    store.getState().adoptAdjustGainDefault(FLAC_ON);
+    expect(store.getState()).toMatchObject({ adjustGain: true, copyAudio: false });
+  });
+
+  it("records the basis of a turn by the user, and keeps the basis of a turn without one", () => {
+    const store = createExportStreamChoiceStore();
+    store.getState().setAdjustGain(true, H264_OFF);
+    expect(store.getState()).toMatchObject({
+      adjustGain: true,
+      adjustGainBasis: H264_OFF,
+    });
+    store.getState().setAdjustGain(false);
+    expect(store.getState()).toMatchObject({
+      adjustGain: false,
+      adjustGainBasis: H264_OFF,
+    });
+    // The same switch with another basis is a change: the store records the basis.
+    store.getState().setAdjustGain(false, FLAC_ON);
+    expect(store.getState()).toMatchObject({
+      adjustGain: false,
+      adjustGainBasis: FLAC_ON,
+    });
+  });
+
+  it("clears the basis at a reset, so that the next preset gives its default again", () => {
+    const store = createExportStreamChoiceStore();
+    store.getState().adoptAdjustGainDefault(FLAC_ON);
+    store.getState().setAdjustGain(false, FLAC_ON);
+    store.getState().reset();
+    expect(store.getState()).toMatchObject({
+      adjustGain: false,
+      adjustGainBasis: null,
+    });
+    expect(resolveAdjustGain(store.getState(), FLAC_ON)).toBe(true);
+    // A store with a basis and nothing else to reset still clears the basis.
+    const off = createExportStreamChoiceStore(
+      BOTH_EXPORT_STREAMS,
+      false,
+      false,
+      H264_OFF,
+    );
+    off.getState().reset();
+    expect(off.getState().adjustGainBasis).toBeNull();
+  });
+});
+
 describe("bindStreamChoiceToMedia", () => {
   it("turns both streams on when another file opens", async () => {
     const media = createMediaStore({
@@ -279,6 +441,23 @@ describe("bindStreamChoiceToMedia", () => {
     choice.getState().setAdjustGain(true);
     await media.getState().importPath("/media/clip.mp4");
     expect(choice.getState().adjustGain).toBe(false);
+  });
+
+  it("clears the default of the Adjust switch when the media changes (ADR 080)", async () => {
+    const media = createMediaStore({
+      importMedia: () => Promise.resolve(createMediaResult("clip.mp4", STEREO)),
+    });
+    const choice = createExportStreamChoiceStore();
+    bindStreamChoiceToMedia(media, choice);
+    const flac: AdjustGainBasis = { presetId: "flac", byDefault: true };
+
+    await media.getState().importPath("/media/clip.mp4");
+    choice.getState().adoptAdjustGainDefault(flac);
+    choice.getState().setAdjustGain(false, flac);
+    await media.getState().importPath("/media/clip.mp4");
+    expect(choice.getState().adjustGainBasis).toBeNull();
+    // The preset gives its default again for the new media.
+    expect(resolveAdjustGain(choice.getState(), flac)).toBe(true);
   });
 
   it("turns both streams on when the same file opens again, and when the media closes", async () => {

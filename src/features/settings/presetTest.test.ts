@@ -34,6 +34,7 @@ function preset(overrides: Partial<Preset> = {}): Preset {
     audioSampleRate: "source",
     audioChannels: "source",
     audioGainTenthsDb: 0,
+    adjustAudioGainByDefault: false,
     quality: { kind: "crf", value: 20 },
     resolution: "source",
     frameRate: "source",
@@ -246,6 +247,8 @@ describe("presetTestFingerprint", () => {
     audioSampleRate: 44_100,
     audioChannels: "mono",
     audioGainTenthsDb: -60,
+    // The default of the Adjust switch reaches no command (ADR 080).
+    adjustAudioGainByDefault: true,
     quality: { kind: "cq", value: 20 },
     resolution: { w: 1280, h: 720 },
     frameRate: { n: 24, d: 1 },

@@ -18,6 +18,7 @@ function createValidPreset(overrides: Partial<Preset> = {}): Preset {
     audioSampleRate: "source",
     audioChannels: "source",
     audioGainTenthsDb: 0,
+    adjustAudioGainByDefault: false,
     quality: { kind: "crf", value: 20 },
     resolution: "source",
     frameRate: "source",
@@ -30,7 +31,7 @@ function createValidPreset(overrides: Partial<Preset> = {}): Preset {
 
 function createValidSettings(overrides: Partial<Settings> = {}): Settings {
   return {
-    schemaVersion: 3,
+    schemaVersion: 4,
     revision: 0,
     ffmpegPath: undefined,
     presets: [createValidPreset()],

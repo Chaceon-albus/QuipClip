@@ -3058,6 +3058,7 @@ pub(crate) mod tests {
             audio_sample_rate: AudioSampleRateSetting::Fixed(48_000),
             audio_channels: AudioChannels::Stereo,
             audio_gain_tenths_db: 0,
+            adjust_audio_gain_by_default: false,
             quality: Quality {
                 kind: QualityKind::Crf,
                 value: 20,
@@ -4942,7 +4943,7 @@ pub(crate) mod tests {
             &settings::load(&directory.path).unwrap().settings,
         )
         .unwrap();
-        assert_eq!(upgraded.schema_version, 3);
+        assert_eq!(upgraded.schema_version, 4);
         assert_eq!(command(&prepare()), (from_version_1, graph_of_version_1));
     }
 
@@ -8974,9 +8975,6 @@ pub(crate) mod tests {
         output: &Path,
         tenths_db: i32,
     ) -> (f64, f64, u64) {
-        let probe = ffmpeg::probe_media(ffprobe, source).unwrap();
-        let tb = probe.video_time_base;
-        let at = |millis: i64| Pts::new(millis * tb.den() / (1_000 * tb.num()));
         let mut preset = sample_preset("active");
         preset.container = Container::Mkv;
         preset.audio_encoder = "flac".to_owned();
@@ -8986,6 +8984,51 @@ pub(crate) mod tests {
             kind: QualityKind::Crf,
             value: 30,
         };
+        real_export_with_preset(ffmpeg, ffprobe, directory, source, streams, output, preset);
+
+        let answer = crate::procutil::command_without_console(ffmpeg)
+            .args(["-hide_banner", "-nostdin", "-i"])
+            .arg(output)
+            .args([
+                "-map",
+                "0:a",
+                "-af",
+                "astats=measure_perchannel=none:measure_overall=RMS_level+Peak_level+Number_of_samples",
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(answer.status.success());
+        let log = String::from_utf8_lossy(&answer.stderr).into_owned();
+        let value = |name: &str| -> String {
+            log.lines()
+                .find_map(|line| line.split_once(&format!("{name}: ")).map(|(_, v)| v.trim()))
+                .unwrap_or_else(|| panic!("astats wrote no {name}: {log}"))
+                .to_owned()
+        };
+        (
+            value("RMS level dB").parse().unwrap(),
+            value("Peak level dB").parse().unwrap(),
+            value("Number of samples").parse().unwrap(),
+        )
+    }
+
+    /// Export `source` from 1.0 s to 2.5 s to `output` with `preset`, through the preparation
+    /// and the run of a real export.
+    fn real_export_with_preset(
+        ffmpeg: &Path,
+        ffprobe: &Path,
+        directory: &TestDirectory,
+        source: &Path,
+        streams: ExportStreams,
+        output: &Path,
+        preset: Preset,
+    ) {
+        let probe = ffmpeg::probe_media(ffprobe, source).unwrap();
+        let tb = probe.video_time_base;
+        let at = |millis: i64| Pts::new(millis * tb.den() / (1_000 * tb.num()));
         let request = ExportRequestWire {
             sources: vec![ExportSourceWire {
                 id: "source".to_owned(),
@@ -9046,34 +9089,6 @@ pub(crate) mod tests {
             ffmpeg::probe_output_audio,
         )
         .unwrap();
-
-        let answer = crate::procutil::command_without_console(ffmpeg)
-            .args(["-hide_banner", "-nostdin", "-i"])
-            .arg(output)
-            .args([
-                "-map",
-                "0:a",
-                "-af",
-                "astats=measure_perchannel=none:measure_overall=RMS_level+Peak_level+Number_of_samples",
-                "-f",
-                "null",
-                "-",
-            ])
-            .output()
-            .unwrap();
-        assert!(answer.status.success());
-        let log = String::from_utf8_lossy(&answer.stderr).into_owned();
-        let value = |name: &str| -> String {
-            log.lines()
-                .find_map(|line| line.split_once(&format!("{name}: ")).map(|(_, v)| v.trim()))
-                .unwrap_or_else(|| panic!("astats wrote no {name}: {log}"))
-                .to_owned()
-        };
-        (
-            value("RMS level dB").parse().unwrap(),
-            value("Peak level dB").parse().unwrap(),
-            value("Number of samples").parse().unwrap(),
-        )
     }
 
     #[test]
@@ -9109,6 +9124,66 @@ pub(crate) mod tests {
                 (peak - gained_peak - 1.0).abs() < 0.05,
                 "{streams:?}: peak {peak} dB, then {gained_peak} dB"
             );
+        }
+    }
+
+    #[test]
+    fn a_real_export_with_the_flac_seed_writes_24_bit_flac_at_the_source_rate() {
+        // ADR 080. Every audio chain ends in planar float, so FFmpeg gives `flac` its `s32`
+        // format, and `bits_per_raw_sample 24` writes it as 24 bits. The sample rate setting
+        // Source keeps the 48000 Hz of the source.
+        let Some((ffmpeg, ffprobe)) = real_tools() else {
+            return;
+        };
+        let directory = TestDirectory::new();
+        let source = directory.path.join("source.flv");
+        write_real_flv(&ffmpeg, &source, "160x90", 48_000);
+        let seed = settings::defaults::default_presets()
+            .into_iter()
+            .find(|preset| preset.id == settings::defaults::DEFAULT_H264_FLAC_MKV_ID)
+            .expect("every platform seeds the FLAC preset");
+
+        for (streams, name) in [
+            (ExportStreams::VideoAndAudio, "mkv"),
+            (ExportStreams::AudioOnly, "mka"),
+        ] {
+            let output = directory.path.join(format!("flac.{name}"));
+            real_export_with_preset(
+                &ffmpeg,
+                &ffprobe,
+                &directory,
+                &source,
+                streams,
+                &output,
+                seed.clone(),
+            );
+            let answer = crate::procutil::command_without_console(&ffprobe)
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "a",
+                    "-show_entries",
+                    "stream=codec_name,sample_fmt,sample_rate,bits_per_raw_sample",
+                    "-of",
+                    "default=noprint_wrappers=1",
+                ])
+                .arg(&output)
+                .output()
+                .unwrap();
+            assert!(answer.status.success(), "{streams:?}");
+            let text = String::from_utf8_lossy(&answer.stdout).into_owned();
+            for line in [
+                "codec_name=flac",
+                "sample_fmt=s32",
+                "sample_rate=48000",
+                "bits_per_raw_sample=24",
+            ] {
+                assert!(
+                    text.lines().any(|found| found == line),
+                    "{streams:?}: no {line} in {text}"
+                );
+            }
         }
     }
 

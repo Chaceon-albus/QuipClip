@@ -9,17 +9,26 @@
  * or in the web view. `bindStreamChoiceToMedia` turns both streams on and the copy off again
  * each time the open media changes, so a choice made for one file never applies to the next.
  *
- * The Adjust switch of the Gain row (ADR 061) lasts for the session in the same way, and the
- * same reset turns it off. An Adjust switch that is on needs an encode of the audio, so the
- * store never holds it and the copy both on: a turn of Adjust to on turns the copy off, and a
- * turn of the copy to on does nothing while Adjust is on.
+ * The Adjust switch of the Gain row (ADR 061) lasts for the session in the same way. An Adjust
+ * switch that is on needs an encode of the audio, so the store never holds it and the copy both
+ * on: a turn of Adjust to on turns the copy off, and a turn of the copy to on does nothing while
+ * Adjust is on.
+ *
+ * A preset can turn the Adjust switch on by default (ADR 080). The store keeps the default that
+ * the switch started from, as the id of the preset and its default (`adjustGainBasis`). When the
+ * setup step shows a preset whose default the store did not take, the switch is the default of
+ * that preset (`resolveAdjustGain`), and the step gives the default to the store
+ * (`adoptAdjustGainDefault`). This occurs for another preset, for a changed default of the same
+ * preset, and for the first preset after the media changed. A turn of the switch by the user
+ * lasts until one of these occurs. The reset of the media turns the switch off and clears the
+ * basis, so the next preset gives its default again.
  */
 
 import { useStore } from "zustand";
 import { createStore, type StoreApi } from "zustand/vanilla";
 import { mediaStore } from "@/features/media/store";
 import type { MediaProbe, MediaState } from "@/features/media/types";
-import type { PresetContainer } from "@/features/settings/types";
+import type { Preset, PresetContainer } from "@/features/settings/types";
 import type { ExportStreams } from "./types";
 
 /** A stream of the source that the setup step can switch on or off. */
@@ -78,6 +87,49 @@ export function exportOutputExtension(
   return container === "mkv" ? "mka" : "m4a";
 }
 
+/**
+ * The preset default that the Adjust switch of the store started from (ADR 080): the id of the
+ * preset and its `adjustAudioGainByDefault`.
+ */
+export type AdjustGainBasis = Readonly<{ presetId: string; byDefault: boolean }>;
+
+/** The default of the Adjust switch for `preset` (ADR 080). */
+export function presetAdjustGainBasis(
+  preset: Pick<Preset, "id" | "adjustAudioGainByDefault">,
+): AdjustGainBasis {
+  return { presetId: preset.id, byDefault: preset.adjustAudioGainByDefault };
+}
+
+/** True when both are null, or both name the same preset and the same default. */
+function sameAdjustGainBasis(
+  a: AdjustGainBasis | null,
+  b: AdjustGainBasis | null,
+): boolean {
+  if (a === null || b === null) {
+    return a === b;
+  }
+  return a.presetId === b.presetId && a.byDefault === b.byDefault;
+}
+
+/**
+ * The Adjust switch that the setup step shows for the preset of `basis` (ADR 080): the switch of
+ * the store when the store took the default of that preset, and else the default of the preset.
+ * With no preset (`basis` null), it is the switch of the store.
+ *
+ * While `frozen` is true, it is the switch of the store. The setup step freezes the switch while
+ * the save panel is open, so that the switch does not change then (ADR 061).
+ */
+export function resolveAdjustGain(
+  state: Pick<ExportStreamChoiceState, "adjustGain" | "adjustGainBasis">,
+  basis: AdjustGainBasis | null,
+  frozen = false,
+): boolean {
+  if (frozen || basis === null || sameAdjustGainBasis(state.adjustGainBasis, basis)) {
+    return state.adjustGain;
+  }
+  return basis.byDefault;
+}
+
 export type ExportStreamChoiceState = {
   choice: ExportStreamChoice;
   /**
@@ -92,6 +144,11 @@ export type ExportStreamChoiceState = {
    * of the audio both on, because a copy applies no gain.
    */
   adjustGain: boolean;
+  /**
+   * The preset default that `adjustGain` started from (ADR 080), or null after a reset and before
+   * the setup step showed a preset. `resolveAdjustGain` reads it.
+   */
+  adjustGainBasis: AdjustGainBasis | null;
 };
 
 export type ExportStreamChoiceActions = {
@@ -104,10 +161,20 @@ export type ExportStreamChoiceActions = {
   setCopyAudio: (on: boolean) => void;
   /**
    * Turns the Adjust switch on or off (ADR 061). On also turns the copy of the audio off, also a
-   * copy that the step does not offer now.
+   * copy that the step does not offer now. A `basis` also becomes `adjustGainBasis`, so that the
+   * turn applies to the preset that the step shows (ADR 080).
    */
-  setAdjustGain: (on: boolean) => void;
-  /** Turns both streams on, and the copy of the audio and the Adjust switch off. */
+  setAdjustGain: (on: boolean, basis?: AdjustGainBasis | null) => void;
+  /**
+   * Takes the default of the preset of `basis` (ADR 080) when the store did not take it already:
+   * the switch becomes the default, and a default that is on also turns the copy of the audio
+   * off. A basis that the store holds already changes nothing, so a turn by the user stays.
+   */
+  adoptAdjustGainDefault: (basis: AdjustGainBasis) => void;
+  /**
+   * Turns both streams on, and the copy of the audio and the Adjust switch off, and clears the
+   * default that the switch started from.
+   */
   reset: () => void;
 };
 
@@ -118,12 +185,14 @@ export function createExportStreamChoiceStore(
   initialChoice: ExportStreamChoice = BOTH_EXPORT_STREAMS,
   initialCopyAudio = false,
   initialAdjustGain = false,
+  initialAdjustGainBasis: AdjustGainBasis | null = null,
 ): StoreApi<ExportStreamChoiceStoreState> {
   return createStore<ExportStreamChoiceStoreState>()((set, get) => ({
     choice: initialChoice,
     // The two are never on together, whatever the caller passes.
     copyAudio: initialCopyAudio && !initialAdjustGain,
     adjustGain: initialAdjustGain,
+    adjustGainBasis: initialAdjustGainBasis,
     setStream: (kind, on) => {
       const current = get().choice;
       if (current[kind] === on) {
@@ -142,17 +211,48 @@ export function createExportStreamChoiceStore(
       }
       set({ copyAudio: on });
     },
-    setAdjustGain: (on) => {
-      const { copyAudio, adjustGain } = get();
-      if (adjustGain === on && !(on && copyAudio)) {
+    setAdjustGain: (on, basis) => {
+      const { copyAudio, adjustGain, adjustGainBasis } = get();
+      const nextBasis = basis === undefined ? adjustGainBasis : basis;
+      if (
+        adjustGain === on &&
+        !(on && copyAudio) &&
+        sameAdjustGainBasis(adjustGainBasis, nextBasis)
+      ) {
         return;
       }
-      set(on ? { adjustGain: true, copyAudio: false } : { adjustGain: false });
+      set(
+        on
+          ? { adjustGain: true, copyAudio: false, adjustGainBasis: nextBasis }
+          : { adjustGain: false, adjustGainBasis: nextBasis },
+      );
+    },
+    adoptAdjustGainDefault: (basis) => {
+      const { copyAudio, adjustGainBasis } = get();
+      if (sameAdjustGainBasis(adjustGainBasis, basis)) {
+        return;
+      }
+      set({
+        adjustGain: basis.byDefault,
+        adjustGainBasis: basis,
+        copyAudio: copyAudio && !basis.byDefault,
+      });
     },
     reset: () => {
-      const { choice, copyAudio, adjustGain } = get();
-      if (!choice.video || !choice.audio || copyAudio || adjustGain) {
-        set({ choice: BOTH_EXPORT_STREAMS, copyAudio: false, adjustGain: false });
+      const { choice, copyAudio, adjustGain, adjustGainBasis } = get();
+      if (
+        !choice.video ||
+        !choice.audio ||
+        copyAudio ||
+        adjustGain ||
+        adjustGainBasis !== null
+      ) {
+        set({
+          choice: BOTH_EXPORT_STREAMS,
+          copyAudio: false,
+          adjustGain: false,
+          adjustGainBasis: null,
+        });
       }
     },
   }));
@@ -161,8 +261,9 @@ export function createExportStreamChoiceStore(
 export type ExportStreamChoiceStore = ReturnType<typeof createExportStreamChoiceStore>;
 
 /**
- * Turns both streams of `choice` on, and its copy of the audio off, again each time the media
- * of `source` changes: another file opens, the same file opens again, or the media closes. The
+ * Turns both streams of `choice` on, and its copy of the audio and its Adjust switch off, and
+ * clears the default that the switch started from, again each time the media of `source`
+ * changes: another file opens, the same file opens again, or the media closes. The
  * media store makes a new media object only for each of these. Returns the function that ends
  * the binding.
  */

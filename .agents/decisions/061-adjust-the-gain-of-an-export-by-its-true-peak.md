@@ -4,7 +4,7 @@
 - Date: 2026-11-22
 - Deciders: capric98
 - Amends: ADR 016, ADR 017, ADR 024, ADR 036, ADR 043, ADR 048, ADR 049, ADR 054
-- Amended by: ADR 070
+- Amended by: ADR 070, ADR 080
 
 ## Context
 
@@ -108,6 +108,11 @@ Gain row.
   The store sets it to off when the open media changes.
 - While the save panel is open, the switch and the field of the gain do not change, as the stream
   switches do not.
+
+(Changed on 2026-11-29.) A preset can turn the switch on by default (ADR 080). The store keeps the
+id of the preset and its default. When the setup step shows another preset, a changed default, or
+the first preset after the open media changed, the switch takes the default of that preset. A turn
+of the switch by the user lasts until then.
 
 While the switch is off, the Gain row shows the gain of the preset, read-only. The request then
 carries no gain of its own, and the export does what ADR 054 states. The switch does not change

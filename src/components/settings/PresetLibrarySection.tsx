@@ -16,6 +16,7 @@ import { toPromptFocusTarget } from "@/components/common/focusTarget";
 import { Notice } from "@/components/common/Notice";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import {
   Select,
   SelectContent,
@@ -376,6 +377,8 @@ function PresetEditor({
     audioGainUnit: `${idBase}-audio-gain-unit`,
     audioGainHint: `${idBase}-audio-gain-hint`,
     audioGainError: `${idBase}-audio-gain-error`,
+    adjustByDefault: `${idBase}-adjust-by-default`,
+    adjustByDefaultHint: `${idBase}-adjust-by-default-hint`,
     qualityKind: `${idBase}-quality-kind`,
     qualityValue: `${idBase}-quality-value`,
     qualityValueUnit: `${idBase}-quality-value-unit`,
@@ -1018,6 +1021,25 @@ function PresetEditor({
         />
         <p id={ids.audioGainHint} className="col-start-2 text-xs text-muted-foreground">
           {translate(gainInput.hintKey)}
+        </p>
+
+        {/* The default of the Adjust switch of the export setup step (ADR 080). */}
+        <FieldLabel htmlFor={ids.adjustByDefault}>
+          {t("settings.preset.adjustByDefaultLabel")}
+        </FieldLabel>
+        <div className="flex items-center">
+          <Switch
+            id={ids.adjustByDefault}
+            checked={draft.adjustAudioGainByDefault}
+            onCheckedChange={(on) => controller.setAdjustAudioGainByDefault(on)}
+            aria-describedby={ids.adjustByDefaultHint}
+          />
+        </div>
+        <p
+          id={ids.adjustByDefaultHint}
+          className="col-start-2 text-xs text-muted-foreground"
+        >
+          {t("settings.preset.adjustByDefaultHint")}
         </p>
       </FormGroup>
 

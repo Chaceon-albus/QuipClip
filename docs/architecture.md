@@ -101,6 +101,7 @@ document summarizes them and shows how the parts fit together.
 | [`077-write-a-trace-of-the-frame-step-cue.md`](../.agents/decisions/077-write-a-trace-of-the-frame-step-cue.md)                                                         | The PCM cue writes its turn-offs, PCM ends and misses to a small file in the log directory |
 | [`078-carry-the-step-cue-to-the-frame-that-the-step-shows.md`](../.agents/decisions/078-carry-the-step-cue-to-the-frame-that-the-step-shows.md)                         | A step across a join and a step that the calibration released play their cue               |
 | [`079-place-the-cue-pcm-after-a-jump-of-the-audio-timestamps.md`](../.agents/decisions/079-place-the-cue-pcm-after-a-jump-of-the-audio-timestamps.md)                   | The PCM of the step cue follows a jump of the audio timestamps of more than 5 ms           |
+| [`080-let-a-preset-turn-on-adjust-and-seed-h264-with-flac.md`](../.agents/decisions/080-let-a-preset-turn-on-adjust-and-seed-h264-with-flac.md)                         | A preset can turn on Adjust, and a seed writes H.264 and 24-bit FLAC into MKV              |
 
 ## Shape
 
@@ -441,7 +442,10 @@ Gain row measures the audio that the export writes, with a gain of 0. A Rust met
 reads the WAV output of the audio process and gives the integrated loudness and the true peak. The
 step then fills the field with the gain that brings the true peak to -1 dBTP or lower. That gain
 only cuts. The request carries it in `adjustedAudioGainTenthsDb`. An export with that field
-encodes its audio, so the Copy audio switch is locked while Adjust is on.
+encodes its audio, so the Copy audio switch is locked while Adjust is on. A preset can turn the
+Adjust switch on by default (ADR 080). The switch takes that default for another preset, for a
+changed default of the same preset, and for the first preset after the media changes. A turn by
+the user lasts until then.
 
 The export action opens the export dialog at a setup step (ADR 024). The flow controller
 first examines the running export, the media, the segments, and the source revision. The
@@ -621,6 +625,10 @@ uses. A version 1 file loads with the defaults.
 ADR 054 adds an audio gain at schema version 3: a whole number of tenths of a decibel, from -200
 to 200, where 0 means no change. The editor shows it in decibels. A version 1 or version 2 file
 loads with the gain 0.
+
+ADR 080 adds, at schema version 4, a flag that turns on the Adjust switch of the export setup
+step for the preset. No command reads it. A version 1, version 2 or version 3 file loads with the
+flag off. The seed `default-h264-flac-mkv` has the flag on.
 
 A missing file seeds presets in memory and writes them on the first save. The seeded
 identifiers are constants. The restore action replaces a seeded preset by identifier and

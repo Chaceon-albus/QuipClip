@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-09-03
 - Deciders: capric98
-- Amended by: ADR 023, ADR 038, ADR 040, ADR 054
+- Amended by: ADR 023, ADR 038, ADR 040, ADR 054, ADR 080
 
 ## Context
 
@@ -29,7 +29,8 @@ Keep both in one file, `<app_data>/settings.json`, at schema version 1. Rust own
 (Changed on 2026-10-02: schema version 2 adds encoder options, the quality kind `cq` and a
 pixel format to each preset, ADR 040. A version 1 file still loads.) (Changed on 2026-10-28:
 schema version 3 adds an audio gain to each preset, ADR 054. A version 1 or version 2 file still
-loads.)
+loads.) (Changed on 2026-11-29: schema version 4 adds the default of the Adjust switch to each
+preset, ADR 080. A version 1, version 2 or version 3 file still loads.)
 ADR 001 gives Rust every operation that touches the file system.
 
 ```json
@@ -107,7 +108,7 @@ so this file inverts that rule.
 
 - A corrupt file, a failed validation, or a schema version above 1 fails the read. (Changed on
   2026-10-28: a schema version above the current version, 3, fails the read, ADR 040 and ADR
-  054.)
+  054.) (Changed on 2026-11-29: the current version is 4, ADR 080.)
 - A save first reads the file again. It refuses when that read fails.
 - A reset renames the file to `settings.invalid.json` and then writes fresh seeds.
 

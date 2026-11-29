@@ -667,6 +667,40 @@ mod tests {
     }
 
     #[test]
+    fn the_flac_seed_renders_its_golden_test_command() {
+        // ADR 080: the video arguments of the H.264 seed, then `flac` with no bitrate, the audio
+        // option, and the `matroska` muxer.
+        let mut command = head("yuv420p");
+        command.extend(
+            [
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-crf",
+                "20",
+                "-preset:v",
+                "slow",
+                "-x264-params:v",
+                "aq-mode=3:aq-strength=0.9:psy-rd=0.8,0.0:deblock=0,0:qcomp=0.65:rc-lookahead=60:bframes=6:b-adapt=2",
+                "-c:a",
+                "flac",
+                "-bits_per_raw_sample:a",
+                "24",
+                "-f",
+                "matroska",
+                OUTPUT_PLACEHOLDER,
+            ]
+            .iter()
+            .map(|argument| (*argument).to_owned()),
+        );
+        assert_eq!(
+            build_test_arguments(&seed("default-h264-flac-mkv"), OUTPUT_PLACEHOLDER),
+            command
+        );
+    }
+
+    #[test]
     fn the_videotoolbox_seed_renders_its_golden_test_command() {
         assert_eq!(
             build_test_arguments(&seed("default-hevc-videotoolbox-mp4"), OUTPUT_PLACEHOLDER),
@@ -770,6 +804,7 @@ mod tests {
             audio_sample_rate: AudioSampleRateSetting::Fixed(44_100),
             audio_channels: AudioChannels::Mono,
             audio_gain_tenths_db: 0,
+            adjust_audio_gain_by_default: false,
             quality: Quality {
                 kind: QualityKind::Bitrate,
                 value: 8000,
@@ -1014,6 +1049,7 @@ mod tests {
             audio_sample_rate: AudioSampleRateSetting::Fixed(48_000),
             audio_channels: AudioChannels::Stereo,
             audio_gain_tenths_db: 0,
+            adjust_audio_gain_by_default: false,
             quality: Quality {
                 kind: QualityKind::QualityScale,
                 value: 40,

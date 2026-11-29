@@ -622,6 +622,9 @@ export const zhCN: TranslationCatalog = {
       audioGainLabel: "增益",
       audioGainHint: "调整导出音频的音量。0 dB 表示不调整。",
       audioGainBoostHint: "数值高于 0 dB 时，峰值可能超过满刻度，音频可能削波。",
+      adjustByDefaultLabel: "默认打开调整",
+      adjustByDefaultHint:
+        "使用此预设时，导出对话框会默认打开“调整”。“调整”会测量音频，并用它算出的增益代替此预设的增益。如果真峰值高于 -1 dBTP，该增益会使真峰值不高于 -1 dBTP；否则该增益为 0 dB。",
       qualityKindLabel: "质量类型",
       qualityValueLabel: "质量数值",
       qualityHintCrf: "数值越小画质越高，范围因编码器而异。",
