@@ -39,8 +39,9 @@ src-tauri/      Rust backend
                     the loudness measurement, the download
   src/flv/          the FLV tag reader, the keyframe locator, the FLV head, the keyframe cache
   src/settings/     the settings file
+  src/main_window.rs  the build of the main window, and its size at start
   src/menu.rs       the macOS application menu
-  src/traffic_lights.rs  the macOS window buttons and the main window
+  src/traffic_lights.rs  the macOS window buttons
   src/fsutil.rs     atomic file replacement
   src/procutil.rs   child processes without a Windows console window
   src/project/      the project file

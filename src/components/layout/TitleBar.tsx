@@ -303,6 +303,9 @@ export function TitleBar() {
         // `titleBarLayout.ts` holds the same numbers and the fallback. A change to either one
         // must change both files. A modal overlay starts below this height
         // (`--title-bar-height` in globals.css), so a change of the height changes it too.
+        // The size of the main window at start repeats the height
+        // (`src-tauri/src/main_window.rs`, ADR 081), and `startupWindowSize.test.ts` reads it
+        // from the literal below, the first one of this call.
         "relative flex h-10 shrink-0 items-center justify-between border-b border-border bg-chrome text-xs select-none",
         // The reserved width for the native macOS window buttons, which
         // titleBarStyle: "Overlay" draws over the top left of the web view. It is free again

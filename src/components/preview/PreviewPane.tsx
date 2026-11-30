@@ -1970,7 +1970,10 @@ export function PreviewPane() {
           the value does not shift while it counts. With no media, both values are
           placeholders in the muted colour, because no time is known. The row is `relative`,
           so the error of the typed timecode is placed against it and is never wider than the
-          pane (PreviewTimecode). */}
+          pane (PreviewTimecode). The size of the main window at start repeats the height of
+          the row, `pt-2` and `h-6`, and the `p-3` of the section
+          (`src-tauri/src/main_window.rs`, ADR 081). `startupWindowSize.test.ts` compares
+          them. */}
       <div className="relative flex shrink-0 items-center justify-between px-1 pt-2">
         <div className="flex h-6 items-center font-mono text-[15px] leading-none font-medium tracking-tight tabular-nums">
           {sequenceMedia ? (

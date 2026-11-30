@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-09-21
 - Deciders: capric98
-- Amended by: ADR 038, ADR 049, ADR 072
+- Amended by: ADR 038, ADR 049, ADR 072, ADR 081
 
 ## Context
 
@@ -63,6 +63,12 @@ position 12. On macOS 26 and later that gives `y = 21`, which is also the config
 fallback. The reservation is 84 pixels: 12, three buttons at a 23 point spacing, and a 12
 pixel gap. In full screen the buttons are hidden, and the reservation becomes the normal
 12 pixel padding.
+
+(Changed on 2026-11-29.) Every configuration file now marks the main window `create: false`,
+and the setup hook builds the window on every platform, at a size that it computes from the
+screen (ADR 081). `src-tauri/src/main_window.rs` holds that build. `traffic_lights` keeps the
+measurement of the close button, and it writes the position into the configuration that the
+build uses.
 
 The right zone holds the export button, before the window buttons. The zone is
 empty on macOS, so the button sits at the right edge there. The button sits to

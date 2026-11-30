@@ -6,6 +6,7 @@ pub mod cue_trace;
 pub mod ffmpeg;
 pub mod flv;
 pub mod fsutil;
+mod main_window;
 #[cfg(target_os = "macos")]
 mod menu;
 pub mod procutil;
@@ -22,9 +23,9 @@ use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 
 /// The label of the main window, as the configuration files and `capabilities/default.json`
-/// name it. On macOS, `traffic_lights` builds this window, and the command items of `menu`
-/// send their events to it. The exit handler sends the quit request to it alone, because only
-/// its frontend runs the quit decision (ADR 027).
+/// name it. `main_window` builds this window, and on macOS the command items of `menu` send
+/// their events to it. The exit handler sends the quit request to it alone, because only its
+/// frontend runs the quit decision (ADR 027).
 pub(crate) const MAIN_WINDOW_LABEL: &str = "main";
 
 /// The label of the Settings window, which Rust builds on request. See
@@ -229,7 +230,7 @@ pub fn run() {
 
     let builder = builder.setup(|app| {
         // Tauri runs this hook on the main thread before the event loop handles any IPC
-        // request, also after it builds the configured main window on Windows. So the first
+        // request, and the hook builds the main window as its last step. So the first
         // discovery already searches the download directory of ADR 059.
         if let Ok(directory) = app.path().app_local_data_dir() {
             ffmpeg::locate::set_local_data_directory(directory);
@@ -248,11 +249,12 @@ pub fn run() {
             .ok()
             .map(|directory| directory.join("recovery"));
         app.manage(Arc::new(recovery::Recovery::new(recovery_directory)));
-        // The macOS configuration does not create the main window. This hook builds it with the
-        // position of the window buttons that centres them on this macOS version (ADR 020). See
-        // `traffic_lights`.
-        #[cfg(target_os = "macos")]
-        traffic_lights::create_main_window(app)?;
+        // No configuration file creates the main window. This hook builds it at the size that
+        // lets a 16:9 picture fill the preview on this screen (ADR 081), and on macOS with the
+        // position of the window buttons that centres them on this macOS version (ADR 020).
+        // See `main_window` and `traffic_lights`. The build comes after the state above, which
+        // the page of the window reads when it loads.
+        main_window::create(app)?;
         Ok(())
     });
 
@@ -1063,7 +1065,7 @@ mod tests {
 
     #[test]
     fn every_configuration_names_the_main_window_with_one_label() {
-        // `traffic_lights` finds the configuration of the window by this label, `menu` and the
+        // `main_window` finds the configuration of the window by this label, `menu` and the
         // exit handler send their events to the window with this label, and the capability
         // must grant its permissions to the same window.
         for source in CONFIGURATIONS {

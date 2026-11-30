@@ -12,9 +12,10 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "QuipClip",
-        "width": 1440,
-        "height": 900,
+        "width": 1050,
+        "height": 954,
         "minWidth": 1024,
         "minHeight": 640,
         "resizable": true,

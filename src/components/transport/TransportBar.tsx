@@ -541,6 +541,9 @@ export function TransportBar() {
    * The bar is on the window background, one step over the chrome and not above the timeline
    * track (globals.css, the surface hierarchy). The bordered buttons keep the raised card
    * fill.
+   *
+   * The size of the main window at start repeats the height of the bar
+   * (`src-tauri/src/main_window.rs`, ADR 081), and `startupWindowSize.test.ts` compares the two.
    */
   return (
     <section className="grid h-[72px] shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-4 border-y border-border bg-background px-4 select-none">

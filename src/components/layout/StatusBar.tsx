@@ -171,6 +171,9 @@ export function StatusBar() {
   //
   // While the window does not have the focus, the text and the icons of the bar go one step
   // quieter (`window-inactive:`), as the title bar does. The warning chips keep their colours.
+  //
+  // The size of the main window at start repeats the height of the bar
+  // (`src-tauri/src/main_window.rs`, ADR 081), and `startupWindowSize.test.ts` compares the two.
   return (
     <footer className="@container flex h-7 shrink-0 items-center gap-3 border-t border-border bg-chrome pr-2 pl-3 text-xs text-muted-foreground transition-colors select-none window-inactive:text-muted-foreground-inactive">
       {/* Left: the open source and its playback-position state */}

@@ -1040,7 +1040,10 @@
  * area height gives at the ratio, whichever is less. The height takes the same rule. The fit
  * applies the ratio inside the 1px border of the frame, so a picture at that ratio fills the
  * frame with no bar. The area takes its size from the layout and not from the frame, so a
- * new ratio moves nothing outside the frame, and a resize of the window runs no script. */
+ * new ratio moves nothing outside the frame, and a resize of the window runs no script.
+ *
+ * The size of the main window at start repeats the border (src-tauri/src/main_window.rs,
+ * ADR 081), and startupWindowSize.test.ts compares the two. */
 @utility preview-frame-fit {
   /* The 1px border at each side. */
   --preview-frame-edges: 2px;

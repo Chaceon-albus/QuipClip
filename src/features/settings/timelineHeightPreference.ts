@@ -19,7 +19,13 @@ import type { PreferenceStorage } from "@/i18n/types";
 /** The web view storage key of the preference. */
 export const TIMELINE_HEIGHT_STORAGE_KEY = "quipclip.timeline_height";
 
-/** The height on a fresh install, in CSS pixels. It is the fixed height of earlier versions. */
+/**
+ * The height on a fresh install, in CSS pixels. It is the fixed height of earlier versions.
+ *
+ * `src-tauri/src/main_window.rs` repeats it. The main window opens at a size where a 16:9
+ * picture fills the preview area, and that size is exact only at this height (ADR 081).
+ * `startupWindowSize.test.ts` compares the two values.
+ */
 export const DEFAULT_TIMELINE_HEIGHT_PX = 180;
 
 /**

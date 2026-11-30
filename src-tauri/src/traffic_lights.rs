@@ -1,4 +1,4 @@
-//! The position of the macOS window buttons (ADR 020).
+//! The position of the macOS window buttons (ADR 020). `main_window` builds the window.
 //!
 //! The window uses `titleBarStyle: "Overlay"`, so AppKit draws the close, minimize and zoom
 //! buttons over the top left of the web view. The title bar of the web view is 40 pixels high,
@@ -17,14 +17,16 @@
 //! The button height and that distance differ between macOS versions. On macOS 26 and later
 //! the button frame is 14 points high and 9 points from the bottom of a 32 point title bar. On
 //! macOS 15 and earlier the title bar is 28 points. One fixed `y` cannot centre the buttons on
-//! both, so [`create_main_window`] measures the close button of a window that is never shown,
-//! with the style of the main window, and computes `y` from it ([`centred_traffic_light_y`]).
+//! both, so [`apply_measured_position`] measures the close button of a window that is never
+//! shown, with the style of the main window, and computes `y` from it
+//! ([`centred_traffic_light_y`]).
 //!
 //! tao and wry apply the position again on every draw, so a change to the buttons after the
 //! window exists would not last. Tauri 2.11 also has no public setter for the position of an
 //! open window. The position must therefore be in the configuration that builds the window.
-//! `tauri.macos.conf.json` marks the main window `"create": false`, and [`create_main_window`]
-//! builds it from that configuration with the measured position.
+//! `tauri.macos.conf.json` marks the main window `"create": false`, and `main_window::create`
+//! builds it from that configuration, after [`apply_measured_position`] wrote the measured
+//! position into it.
 //!
 //! # The fallback
 //!
@@ -35,8 +37,7 @@
 //! `x` is not measured. It stays the configured value, and the left reserve of the title bar in
 //! `src/components/layout/titleBarLayout.ts` depends on it.
 
-use tauri::utils::config::LogicalPosition;
-use tauri::{App, Manager, Runtime, WebviewWindowBuilder};
+use tauri::utils::config::{LogicalPosition, WindowConfig};
 
 /// The height of the title bar of the web view without its bottom border, in points: `h-10`
 /// (40 pixels) less `border-b` (1 pixel) in `TitleBar.tsx`. The controls of the title bar centre
@@ -75,35 +76,18 @@ pub(crate) fn centred_traffic_light_y(metrics: ButtonMetrics) -> Option<f64> {
     Some(top + bottom)
 }
 
-/// Builds the main window from its configuration, with the traffic-light position measured for
-/// this macOS version.
+/// Writes the traffic-light position measured for this macOS version into the configuration of
+/// the main window, before `main_window::create` builds the window from it.
 ///
-/// The configuration marks the window `"create": false`, so Tauri does not build it first. If a
-/// window with the label exists anyway, because a later change removed that flag, this function
-/// leaves it as it is. A second build would fail and stop the application.
-pub fn create_main_window<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
-    if app.get_webview_window(crate::MAIN_WINDOW_LABEL).is_some() {
-        return Ok(());
-    }
-    let Some(config) = app
-        .config()
-        .app
-        .windows
-        .iter()
-        .find(|window| window.label == crate::MAIN_WINDOW_LABEL)
-    else {
-        eprintln!("window: no configuration names the main window");
-        return Ok(());
-    };
-    let mut config = config.clone();
+/// The configuration keeps its position when it has none to replace, when the measurement
+/// fails, and when the measured value is not plausible.
+pub(crate) fn apply_measured_position(config: &mut WindowConfig) {
     if let (Some(configured), Some(y)) = (
         config.traffic_light_position.as_ref(),
         measure_close_button().and_then(centred_traffic_light_y),
     ) {
         config.traffic_light_position = Some(LogicalPosition { x: configured.x, y });
     }
-    WebviewWindowBuilder::from_config(app.handle(), &config)?.build()?;
-    Ok(())
 }
 
 /// Measures the standard close button of a window that has the style of the main window and is
@@ -253,12 +237,5 @@ mod tests {
             position["y"].as_f64(),
             centred_traffic_light_y(MACOS_26_METRICS)
         );
-    }
-
-    #[test]
-    fn tauri_does_not_build_the_macos_main_window_itself() {
-        // `create_main_window` builds it with the measured position. If Tauri built it too, the
-        // second build would fail.
-        assert_eq!(mac_window_config()["create"], false);
     }
 }

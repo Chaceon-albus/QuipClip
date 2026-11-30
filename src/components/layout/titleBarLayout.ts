@@ -34,8 +34,9 @@
  * The metrics are the metrics of macOS 26 and later, measured with `standardWindowButton` on
  * macOS 27. macOS 15 and earlier use a 28 point title bar and a different button frame, so the
  * same `y` would put the buttons lower there. `src-tauri/src/traffic_lights.rs` therefore
- * measures the close button when the application starts, and it builds the window with the `y`
- * that the same rule gives for the measured metrics. The configured value is the fallback when
+ * measures the close button when the application starts, and `main_window.rs` builds the
+ * window with the `y` that the same rule gives for the measured metrics. The configured value
+ * is the fallback when
  * the measurement fails. `x` and the reserve are not measured.
  *
  * On macOS 15 and earlier the buttons are reported to start 20 points apart. The zoom button
@@ -45,6 +46,8 @@
 /**
  * The height of the title bar in CSS pixels, `h-10` in `TitleBar.tsx`. A modal overlay of the
  * main window starts there, `--title-bar-height` in `globals.css`, and a test compares the two.
+ * The size of the main window at start repeats it (`src-tauri/src/main_window.rs`, ADR 081),
+ * and `startupWindowSize.test.ts` compares those two.
  */
 export const TITLE_BAR_HEIGHT_PX = 40;
 

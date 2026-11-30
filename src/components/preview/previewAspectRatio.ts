@@ -17,6 +17,10 @@ import type { CSSProperties } from "react";
  * The ratio of a frame that shows no picture: the empty state, the loading state, the
  * import-error view, the decode-failure panel, and a source whose element has not reported a
  * picture size. It is the 16:9 of the empty-state placeholder.
+ *
+ * The main window opens at a size where a frame of this ratio fills the preview area
+ * (`src-tauri/src/main_window.rs`, ADR 081). `startupWindowSize.test.ts` compares the ratio
+ * of that file with this one.
  */
 export const DEFAULT_PREVIEW_ASPECT_RATIO = 16 / 9;
 
