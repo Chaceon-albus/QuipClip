@@ -17,6 +17,7 @@
         "resizable": true,
         "center": true,
         "dragDropEnabled": true,
+        "backgroundThrottling": "throttle",
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
         "trafficLightPosition": { "x": 12, "y": 21 }

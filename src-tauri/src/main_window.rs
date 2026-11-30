@@ -444,6 +444,36 @@ mod tests {
     }
 
     #[test]
+    fn a_platform_configuration_repeats_every_property_of_the_base_window() {
+        // Tauri merges a platform file over the base file, and the merge replaces the whole
+        // `windows` list (ADR 020). A property that only the base file holds therefore does not
+        // reach macOS or Windows, and nothing reports it.
+        let [base, platforms @ ..] = CONFIGURATIONS;
+        let base = main_window_config(base);
+        let base = base.as_object().expect("the window is an object");
+        assert!(!base.is_empty());
+        for source in platforms {
+            let platform = main_window_config(source);
+            for (property, value) in base {
+                assert_eq!(platform.get(property), Some(value), "property {property}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_configuration_keeps_the_page_running_while_the_window_is_minimized() {
+        // On macOS 14 and later, a web view that is not on screen stops with the default
+        // policy, and the Dock progress of an export stops with it (ADR 049). The setting was
+        // in the base file only, so macOS did not get it.
+        for source in CONFIGURATIONS {
+            assert_eq!(
+                main_window_config(source)["backgroundThrottling"],
+                "throttle"
+            );
+        }
+    }
+
+    #[test]
     fn tauri_builds_the_main_window_on_no_platform() {
         // `create` builds it at the size that fits the screen. If Tauri built it too, the
         // second build would fail.

@@ -118,6 +118,10 @@ start the next run during the exit. A request after the close fails with `export
   yet, as work that a quit loses (ADR 027).
 - The main window sets `backgroundThrottling` to `throttle`, so the Dock progress and the
   request for attention still work while the window is minimized.
+  (Changed on 2026-11-29: the setting was in the base configuration file only. A platform
+  file replaces the whole `windows` list (ADR 020), so macOS and Windows did not get it. Each
+  of the three files now holds it, and a test in `src-tauri/src/main_window.rs` checks that.
+  Only macOS 14 and later uses the setting.)
 
 ## Consequences
 

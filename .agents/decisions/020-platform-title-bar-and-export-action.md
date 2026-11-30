@@ -133,6 +133,10 @@ label "Open…".
   and this record does not correct it.
 - A change to one platform configuration file must repeat every window property.
   A reader who removes a repeated property removes it from that platform.
+  (Added on 2026-11-29.) A window property that is added to the base file only does not
+  reach macOS or Windows. `backgroundThrottling` (ADR 049) was such a property. A test in
+  `src-tauri/src/main_window.rs` now checks that each platform file repeats every property
+  of the base window with the same value.
 - The export action has two entry points. A change to the export flow must keep
   both correct, because both call one handler.
 - The title bar is the drag surface of the window. Every control added to it must
