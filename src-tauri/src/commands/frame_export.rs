@@ -1338,11 +1338,30 @@ mod tests {
         Duration::from_millis(10),
     );
 
-    /// Runs the command with a probe that blocks until `release` gets a value or closes, and
-    /// ignores the stop flag, as a read on a share that stopped answering does.
+    /// The grace of [`EXIT_LIMITS`].
+    const EXIT_GRACE: Duration = Duration::from_millis(100);
+
+    /// Limits of preparation for an exit during a step that never answers. The exit ends the
+    /// command long before the timeout, so a command that only the timeout ends fails the
+    /// bound of the test.
+    const EXIT_LIMITS: PreparationLimits = PreparationLimits::for_test(
+        Duration::from_secs(10),
+        EXIT_GRACE,
+        Duration::from_millis(10),
+    );
+
+    /// How long the probe of [`run_blocked`] waits for `release` at most. A supervisor that
+    /// waits for the blocked step then fails a bound of the test, and does not hang it.
+    const PROBE_HOLD: Duration = Duration::from_secs(30);
+
+    /// Runs the command within `limits`, with a probe that sends on `entered` and then blocks
+    /// until `release` gets a value or closes. The probe ignores the stop flag, as a read on a
+    /// share that stopped answering does.
     fn run_blocked(
         fixture: &Fixture,
         cancel: &AtomicBool,
+        limits: PreparationLimits,
+        entered: std::sync::mpsc::Sender<()>,
         release: std::sync::mpsc::Receiver<()>,
     ) -> Result<String, FrameExportError> {
         export_frame_with(
@@ -1352,12 +1371,14 @@ mod tests {
                 cache_directory: &fixture.directory.path.join("cache"),
                 cancel,
                 preview_windows: &Arc::new(PreviewWindows::default()),
-                limits: SHORT_LIMITS,
+                limits,
                 ffmpeg_limit: FRAME_FFMPEG_LIMIT,
             },
             fake_tools,
             move |_: &Path, _: &Path, _: &AtomicBool| {
-                let _ = release.recv();
+                // A test that does not wait for the entry has dropped the receiver.
+                let _ = entered.send(());
+                let _ = release.recv_timeout(PROBE_HOLD);
                 Ok(mp4_probe())
             },
             |_| panic!("FFmpeg must not start for a preparation that did not answer"),
@@ -1367,9 +1388,17 @@ mod tests {
     #[test]
     fn a_step_before_ffmpeg_that_never_answers_ends_the_command_at_the_limit() {
         let fixture = fixture();
+        let (entered, _) = std::sync::mpsc::channel();
         let (release, blocked) = std::sync::mpsc::channel();
         let started = Instant::now();
-        let error = run_blocked(&fixture, &AtomicBool::new(false), blocked).unwrap_err();
+        let error = run_blocked(
+            &fixture,
+            &AtomicBool::new(false),
+            SHORT_LIMITS,
+            entered,
+            blocked,
+        )
+        .unwrap_err();
         assert_eq!(error.code, FrameExportErrorCode::PreparationTimedOut);
         // The detail names the step that did not answer.
         assert!(error.detail.is_some());
@@ -1384,19 +1413,31 @@ mod tests {
     #[test]
     fn the_exit_ends_a_preparation_that_never_answers_within_the_grace() {
         let fixture = fixture();
+        let (entered, step_blocked) = std::sync::mpsc::channel::<()>();
         let (release, blocked) = std::sync::mpsc::channel::<()>();
         let cancel = AtomicBool::new(false);
-        let started = Instant::now();
-        let error = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(50));
+        let (result, ended, exit_at) = std::thread::scope(|scope| {
+            let cancel = &cancel;
+            // The exit comes while the probe is blocked. A fixed sleep could let it come before
+            // the step under load, and the command then ends at once, without the grace.
+            let exit = scope.spawn(move || {
+                step_blocked.recv().ok()?;
+                let exit_at = Instant::now();
                 cancel.store(true, Ordering::SeqCst);
+                Some(exit_at)
             });
-            run_blocked(&fixture, &cancel, blocked)
-        })
-        .unwrap_err();
+            let result = run_blocked(&fixture, cancel, EXIT_LIMITS, entered, blocked);
+            (result, Instant::now(), exit.join().unwrap())
+        });
+        let error = result.unwrap_err();
+        let exit_at = exit_at.expect("the probe never started");
+        let waited = ended.duration_since(exit_at);
         assert_eq!(error.code, FrameExportErrorCode::Canceled);
-        assert!(started.elapsed() < Duration::from_millis(190));
+        // After the exit, the command waited the grace for the blocked helper and then reported.
+        // The upper bound is far above the grace, so the load of a full run of the tests does
+        // not reach it, and below the timeout and `PROBE_HOLD`.
+        assert!(waited >= EXIT_GRACE, "{waited:?}");
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
         drop(release);
         std::thread::sleep(Duration::from_millis(100));
         assert!(other_files(&fixture).is_empty());
