@@ -151,6 +151,14 @@ seek still runs after that wait, the queued request starts, or the seek gets one
 its target. ADR 046 states the rule. When the store sends such a new seek, a seek that decodes
 for longer than that wait does not complete.
 
+(Changed on 2026-11-30, ADR 046 measurement 31.) On macOS, a request for such a source that
+arrives within 20 ms after a `seeked`, while no seek runs, also waits in the queue. WKWebView
+sometimes never ends a seek that starts 5 to 13 ms after a `seeked`. The end of the 20 ms starts
+the request, unless a seek runs then: the request then waits for the `seeked` of that seek. A
+request that keeps the playback running lets the element play on during that wait. The seek
+over a gap, a play and the repairs of ADR 046 do not wait, and the seek over a gap and a play
+start the request that waits. ADR 046 states the rule.
+
 (Changed on 2026-09-23.) On the frame grid, the step aims at the middle of the target
 nominal frame, not at its nominal start. Containers such as Matroska store each PTS rounded
 to the millisecond, so a real frame can start after its nominal start. A target on the

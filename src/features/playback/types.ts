@@ -912,6 +912,22 @@ export interface PlaybackActions {
     videoAfter?: boolean,
   ) => void;
 
+  /**
+   * Holds the new seeks of the store on the matching element, which then wait in the queue as
+   * behind a running seek (ADR 046, measurement 31). WKWebView sometimes never ends a seek of a
+   * MediaSource source that starts 5 to 13 ms after the `seeked` of the seek before it, so the
+   * preview holds the seeks right after each `seeked` that starts no queued seek. It does
+   * nothing while the element seeks. The seek over a gap, the flush of a play and the repairs of
+   * `repairSeek` do not wait, and the seek over a gap and a play start the request that waits.
+   */
+  holdSeeks: (sourceRevisionKey: string, element: PlaybackMediaElement) => void;
+
+  /**
+   * Ends the hold of `holdSeeks` on the matching element, and starts the seek that waited in the
+   * queue, unless a seek runs.
+   */
+  releaseSeekHold: (sourceRevisionKey: string, element: PlaybackMediaElement) => void;
+
   /** Reads and stores a finite non-negative browser duration for the matching source. */
   syncBrowserDuration: (
     sourceRevisionKey: string,

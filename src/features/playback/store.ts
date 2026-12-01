@@ -785,6 +785,13 @@ export function createPlaybackStore(
    * at the end makes in WebKit, so repairStalledSeek leaves it alone. issueSeek clears it.
    */
   let issuedSeekEnded = false;
+  /**
+   * The element whose new seeks wait in the queue, or null (holdSeeks, ADR 046 measurement 31).
+   * WKWebView sometimes never ends a seek of a MediaSource source that starts 5 to 13 ms after the
+   * `seeked` of the seek before it, so the preview holds the seeks of the store for a short time
+   * after each `seeked`, and releaseSeekHold starts the seek that waits. The store has no timer.
+   */
+  let seekHoldElement: PlaybackMediaElement | null = null;
   /** True when the last seek that issueSeek sent kept the playback running. */
   let issuedKeepsPlaying = false;
   // Position of the last scrub audio burst request, or of the last backward scrub sample, which
@@ -1437,10 +1444,14 @@ export function createPlaybackStore(
         }
       }
 
+      // A request during the hold after a `seeked` waits in the queue too, and the release of
+      // the hold starts it (holdSeeks, ADR 046 measurement 31).
+      const held = seekHoldElement === element && element.seeking !== true;
       if (
-        element.seeking === true &&
         !overGap &&
-        !replacesStarvingSeek(element, mediaTime, scrub)
+        (held ||
+          (element.seeking === true &&
+            !replacesStarvingSeek(element, mediaTime, scrub)))
       ) {
         queuedSeek = { mediaTime, scrub };
         return true;
@@ -3006,9 +3017,10 @@ export function createPlaybackStore(
      * the last frame. With no frame named, it counts from the position of the element: with no
      * frame on screen, the frame step starts from the position (stepToFrame).
      *
-     * Returns true when the seek back started, or when the frame step found the last frame where
-     * it starts and needed no seek. Returns false when no seek back started (ADR 074): the store
-     * could not start it, or a listener of the write of the stop point set a new stop point.
+     * Returns true when the seek back started or waits in the queue, as during the hold after a
+     * `seeked` (holdSeeks), or when the frame step found the last frame where it starts and needed
+     * no seek. Returns false when no seek back started (ADR 074): the store could not start it, or
+     * a listener of the write of the stop point set a new stop point.
      */
     const seekToStopFrame = (
       target: PlaybackStopTarget,
@@ -3563,6 +3575,7 @@ export function createPlaybackStore(
         issuedTarget = null;
         issuedStallRepaired = false;
         issuedSeekEnded = false;
+        seekHoldElement = null;
         issuedKeepsPlaying = false;
         calibratedMediaTime = null;
         lastPresentedMediaTime = null;
@@ -3672,6 +3685,7 @@ export function createPlaybackStore(
         issuedTarget = null;
         issuedStallRepaired = false;
         issuedSeekEnded = false;
+        seekHoldElement = null;
         issuedKeepsPlaying = false;
         activeSourceRevisionKey = null;
         calibratedMediaTime = null;
@@ -5199,6 +5213,42 @@ export function createPlaybackStore(
         }
       },
 
+      holdSeeks: (sourceRevisionKey: string, element: PlaybackMediaElement) => {
+        // A seek that runs needs no hold: the requests wait behind it anyway, and its own
+        // `seeked` opens a new hold.
+        if (
+          !attachedSource ||
+          attachedElement !== element ||
+          getSourceRevisionKey(attachedSource) !== sourceRevisionKey ||
+          !get().isReady ||
+          isElementGone() ||
+          element.seeking === true
+        ) {
+          return;
+        }
+        seekHoldElement = element;
+      },
+
+      releaseSeekHold: (sourceRevisionKey: string, element: PlaybackMediaElement) => {
+        if (seekHoldElement !== element) {
+          return;
+        }
+        seekHoldElement = null;
+        if (
+          !attachedSource ||
+          attachedElement !== element ||
+          getSourceRevisionKey(attachedSource) !== sourceRevisionKey ||
+          isElementGone()
+        ) {
+          return;
+        }
+        // The request that waited during the hold starts now. A seek that started in the
+        // meantime, as the flush of a play, keeps it in the queue until its own `seeked`.
+        if (element.seeking !== true && queuedSeek !== null) {
+          startQueuedSeek(element);
+        }
+      },
+
       syncBrowserDuration: (
         sourceRevisionKey: string,
         element: PlaybackMediaElement,
@@ -5557,6 +5607,7 @@ export function createPlaybackStore(
         issuedTarget = null;
         issuedStallRepaired = false;
         issuedSeekEnded = false;
+        seekHoldElement = null;
         issuedKeepsPlaying = false;
         scrubCue.stop();
         lastScrubAudioTarget = null;

@@ -12,6 +12,7 @@ import type { Pts } from "@/types/project";
 import {
   createMediaSourceOwner,
   createMediaSourceStoreActions,
+  SEEK_HOLD_MS,
   stalledSeekWaitMs,
   type MediaSourceTarget,
 } from "./mediaSourceOwner";
@@ -96,6 +97,8 @@ function setup(repairsLateSeeks = true) {
     seekOverGap: vi.fn(),
     repairSeek: vi.fn(),
     repairStalledSeek: vi.fn(),
+    holdSeeks: vi.fn(),
+    releaseSeekHold: vi.fn(),
     whenReady: (run: () => void) => {
       if (ready) {
         run();
@@ -139,6 +142,7 @@ function setup(repairsLateSeeks = true) {
     store,
     pane,
     repairsLateSeeks,
+    holdsSeeksAfterSeeked: repairsLateSeeks,
     warn,
   });
   return {
@@ -260,6 +264,51 @@ describe("createMediaSourceOwner", () => {
       owner.detach(element);
       vi.advanceTimersByTime(2000);
       expect(store.repairSeek).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("holds the seeks of the store for 20 ms after a seeked that leaves the element idle", () => {
+    vi.useFakeTimers();
+    try {
+      const { owner, store } = setup();
+      const element = Object.assign(fakeElement(), { seeking: false });
+      owner.attach(element, TARGET, 1);
+      element.fire("seeked");
+      expect(store.holdSeeks).toHaveBeenCalledWith("live", element);
+      vi.advanceTimersByTime(SEEK_HOLD_MS - 1);
+      expect(store.releaseSeekHold).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(store.releaseSeekHold).toHaveBeenCalledWith("live", element);
+
+      // A queued seek that started inside the seeked leaves the element seeking: no hold.
+      element.seeking = true;
+      element.fire("seeked");
+      expect(store.holdSeeks).toHaveBeenCalledTimes(1);
+
+      // A seeked during a hold starts the hold again from that seeked.
+      element.seeking = false;
+      element.fire("seeked");
+      vi.advanceTimersByTime(10);
+      element.fire("seeked");
+      vi.advanceTimersByTime(SEEK_HOLD_MS - 1);
+      expect(store.releaseSeekHold).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(1);
+      expect(store.releaseSeekHold).toHaveBeenCalledTimes(2);
+
+      // A released element holds nothing, and neither does another web view.
+      element.fire("seeked");
+      owner.detach(element);
+      vi.advanceTimersByTime(100);
+      expect(store.releaseSeekHold).toHaveBeenCalledTimes(2);
+      element.fire("seeked");
+      expect(store.holdSeeks).toHaveBeenCalledTimes(4);
+      const other = setup(false);
+      const otherElement = Object.assign(fakeElement(), { seeking: false });
+      other.owner.attach(otherElement, TARGET, 1);
+      otherElement.fire("seeked");
+      expect(other.store.holdSeeks).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }
@@ -581,6 +630,7 @@ describe("the seek over a gap, with the playback store", () => {
       store: createMediaSourceStoreActions(store),
       pane: { onNonMonotonic: vi.fn(), onAudioOmitted: vi.fn(), onFailure: vi.fn() },
       repairsLateSeeks: true,
+      holdsSeeksAfterSeeked: false,
       warn: vi.fn(),
     });
     const target = { ...TARGET, sourceRevisionKey: key };

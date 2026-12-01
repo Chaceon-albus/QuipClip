@@ -253,6 +253,29 @@ One more file is 1920x1080 at 14 Mbit/s with a GOP of 10 s.
     - A play started the queued seek as an exact seek, and WebKit ended that seek 0.1 s later.
     - Four minutes later, the last seek of a second hold of the Back key, to 9864.833 s, also did
       not end. A play 10 s later moved the preview again.
+31. (Added on 2026-11-30.) A test page in a WKWebView window of macOS 27.2 played an 80 s cut of
+    the file of measurement 30 through a MediaSource, as a window of the page does: fragmented
+    MP4 with `-c copy`, the flags of "The window", and the timestamp offset of the page. The page
+    started each seek one frame back at a fixed delay after the `seeked` of the seek before it,
+    in chains of 25 steps from random positions. A seek that did not end in 3 s counted as hung.
+    The delays took turns for 24 minutes:
+
+    | Delay after `seeked`         | Seeks | Hung |
+    | ---------------------------- | ----- | ---- |
+    | 0 ms, in the `seeked` handler | 1215  | 0    |
+    | 4 ms (5 ms measured)         | 1191  | 3    |
+    | 8 ms (8 to 10 ms measured)   | 1205  | 17   |
+    | 12 ms (13 ms measured)       | 1189  | 1    |
+    | 20 ms                        | 1188  | 0    |
+    | 35 ms                        | 1188  | 0    |
+    | 50 ms                        | 1188  | 0    |
+
+    - An earlier run of 32 minutes copied the store: one seek in flight, a held key that steps
+      every 33 ms, and taps every 150 ms. 6 of 6272 seeks hung, and each one began 7 to 9 ms
+      after a `seeked`. A start of the queued seek after a macrotask, or after the frame
+      callback, did not prevent the hang. A start 50 ms after the `seeked` had no hang in 1486
+      seeks.
+    - After each hang the page sent a seek to another frame, and each of these seeks ended.
 
 ## Decision
 
@@ -650,6 +673,24 @@ them:
 The decode distance of the wait counts from the keyframe at or before the target, with no
 tolerance beyond the rounding of a time, so a target one tick before a keyframe gets the wait of
 the keyframe before it.
+
+(Added with measurement 31.) A seek that starts 5 to 13 ms after the `seeked` of the seek before
+it causes most such hangs. So on macOS the page holds the seeks of the store for 20 ms after each
+`seeked` that leaves the element idle:
+
+- A request in that time waits in the queue, as behind a running seek, and the end of the hold
+  starts the last one. When a seek runs at that time, the request waits for its `seeked`.
+- A queued seek that the store starts in the `seeked` handler stays as it is, because no such
+  seek hung. That seek leaves the element seeking, and it gets no hold.
+- The seek over a gap, a play and the repairs above do not wait. The seek over a gap and a play
+  also start the request that waits. No test measured a seek of these kinds in the 5 to 13 ms
+  after a `seeked`. A late repair runs 100 ms after its own `seeked`, but it can fall in the hold
+  of a later seek.
+
+A step that comes right after a seek ended therefore waits 20 ms at most. 20 ms is the shortest delay
+that had no hang. The last hang came at 13 ms, so the margin is small. A longer hold would also
+hold more steps of a held key. WebKit slows the timers of a hidden window, so there the hold can
+last about 1 s. The watch of measurement 30 stays for a hang of another cause.
 
 (Added with the gap rule.) The windows can skip a stretch in the middle of the file. After a
 reconnect whose new part starts in the middle of a GOP, and after damage, a window ends before the

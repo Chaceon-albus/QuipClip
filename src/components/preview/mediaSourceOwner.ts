@@ -72,6 +72,13 @@ export interface MediaSourceStoreActions {
     mediaTime: number,
     videoAfter: boolean,
   ) => void;
+  /** Holds the new seeks of the store after a `seeked` (`PlaybackState.holdSeeks`). */
+  readonly holdSeeks: (sourceRevisionKey: string, element: HTMLVideoElement) => void;
+  /** Ends that hold and starts the seek that waited (`PlaybackState.releaseSeekHold`). */
+  readonly releaseSeekHold: (
+    sourceRevisionKey: string,
+    element: HTMLVideoElement,
+  ) => void;
   /**
    * Runs `run` once the store is ready for seeks, at once when it is ready now. Returns a
    * function that cancels a run that waits.
@@ -100,6 +107,8 @@ export function createMediaSourceStoreActions(
       store.getState().repairSeek(key, element, mediaTime, videoAfter),
     repairStalledSeek: (key, element, mediaTime, videoAfter) =>
       store.getState().repairStalledSeek(key, element, mediaTime, videoAfter),
+    holdSeeks: (key, element) => store.getState().holdSeeks(key, element),
+    releaseSeekHold: (key, element) => store.getState().releaseSeekHold(key, element),
     whenReady: (run) => whenStoreReady(store, run),
   };
 }
@@ -143,6 +152,12 @@ export interface MediaSourceOwnerDependencies {
    * end (measurement 30).
    */
   readonly repairsLateSeeks: boolean;
+  /**
+   * True in WKWebView, where a seek that starts 5 to 13 ms after the `seeked` of the seek before
+   * it sometimes never ends, so the store holds its seeks for `SEEK_HOLD_MS` after each `seeked`
+   * (ADR 046, measurement 31).
+   */
+  readonly holdsSeeksAfterSeeked: boolean;
   /** Reports a check of the first frame that failed, with both values. */
   readonly warn: (message: string) => void;
 }
@@ -189,6 +204,13 @@ const LATE_SEEK_REPAIR_WAIT_MS = 1000;
  * `seeked` of WebKit, or right after it, can stay seeking (measurement 26).
  */
 const LATE_SEEK_REPAIR_DELAY_MS = 100;
+
+/**
+ * How long the seeks of the store wait after a `seeked` that leaves the element idle (ADR 046,
+ * measurement 31). In WKWebView a seek that started about 5, 9 or 13 ms after a `seeked` hung in
+ * 3, 17 and 1 of about 1200 cases, and none hung at 20, 35 or 50 ms, or inside the `seeked`.
+ */
+export const SEEK_HOLD_MS = 20;
 
 /**
  * The shortest time that a seek into buffered data runs before the store ends it (ADR 046,
@@ -243,6 +265,8 @@ interface Owned {
   cancelRepair: (() => void) | null;
   /** Stops the watch of a seek into buffered data (`onBufferedSeek`). */
   cancelStallWatch: (() => void) | null;
+  /** Stops the hold of the seeks after a `seeked`, and its listener. */
+  readonly stopSeekHold: (() => void) | null;
   /** Stops the gestures that start the AudioContext of the cue. */
   readonly stopGestures: (() => void) | null;
 }
@@ -261,6 +285,7 @@ export function createMediaSourceOwner(
     current.cancelGapSeek?.();
     current.cancelRepair?.();
     current.cancelStallWatch?.();
+    current.stopSeekHold?.();
     current.stopGestures?.();
     if (current.onSeeking !== null) {
       current.element.removeEventListener("seeking", current.onSeeking);
@@ -437,6 +462,33 @@ export function createMediaSourceOwner(
       if (onSeeking !== null) {
         element.addEventListener("seeking", onSeeking);
       }
+      // After each `seeked` that leaves the element idle, the seeks of the store wait for
+      // SEEK_HOLD_MS (ADR 046, measurement 31). A queued seek that the store starts inside the
+      // `seeked` leaves the element seeking, and needs no hold: a seek that starts at once ended in
+      // each measured case. The order of this listener and the one of the store does not matter:
+      // the store starts a queued seek past the hold.
+      let releaseTimer: ReturnType<typeof setTimeout> | undefined;
+      const onSeekedHold = (): void => {
+        if (!isCurrent() || element.seeking === true) {
+          return;
+        }
+        clearTimeout(releaseTimer);
+        dependencies.store.holdSeeks(key, element);
+        releaseTimer = setTimeout(() => {
+          if (isCurrent()) {
+            dependencies.store.releaseSeekHold(key, element);
+          }
+        }, SEEK_HOLD_MS);
+      };
+      const stopSeekHold = dependencies.holdsSeeksAfterSeeked
+        ? () => {
+            clearTimeout(releaseTimer);
+            element.removeEventListener("seeked", onSeekedHold);
+          }
+        : null;
+      if (stopSeekHold !== null) {
+        element.addEventListener("seeked", onSeekedHold);
+      }
       const stopGestures =
         cue === null ? null : dependencies.listenForGestures(() => cue.prime());
       current = {
@@ -450,6 +502,7 @@ export function createMediaSourceOwner(
         cancelGapSeek: null,
         cancelRepair: null,
         cancelStallWatch: null,
+        stopSeekHold,
         stopGestures,
       };
       owned = current;

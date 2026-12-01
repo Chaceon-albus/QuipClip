@@ -369,6 +369,9 @@ function createPreviewMediaSourceOwner(pane: MediaSourcePaneReports): MediaSourc
     // WKWebView, the web view of macOS, completes a seek whose data arrived late on the wrong
     // frame (ADR 046). WebView2 does not.
     repairsLateSeeks: isMacOS(),
+    // WKWebView sometimes never ends a seek that starts a few milliseconds after a `seeked`, so
+    // the seeks of the store wait a little after each one (ADR 046).
+    holdsSeeksAfterSeeked: isMacOS(),
     warn: (message) => {
       console.warn(message);
     },

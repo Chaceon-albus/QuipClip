@@ -9123,6 +9123,114 @@ describe("Playback Store & PTS Presentation Engine", () => {
       });
     });
 
+    describe("holdSeeks (ADR 046, measurement 31)", () => {
+      /** An element that shows the frame of 64.52 s after a seek that ended. */
+      function idleAtFrame(store: PlaybackStore): ReturnType<typeof createFakeVideo> {
+        const video = attachWithMetadata(store);
+        store.getState().syncPresentedFrame(flvKey, 0, 1, video);
+        store.getState().seekApproximate(64.52);
+        fireSeeked(store, flvKey, video);
+        store.getState().syncPresentedFrame(flvKey, 64.52, 2, video);
+        return video;
+      }
+
+      it("queues the steps during the hold and starts the last target at the release", () => {
+        const store = createPlaybackStore();
+        const video = idleAtFrame(store);
+        store.getState().holdSeeks(flvKey, video);
+        const sets = video.currentTimeSets;
+        expect(store.getState().seekNominal(-1)).toBe("stepped");
+        expect(store.getState().seekNominal(-1)).toBe("stepped");
+        expect(video.currentTimeSets).toBe(sets);
+        expect(store.getState().presentedFrame).toBeNull();
+        // 25 frames per second: two frames back from the frame of 64.52 s, at its middle.
+        expect(store.getState().seekTargetSeconds).toBeCloseTo(64.44, 9);
+        store.getState().releaseSeekHold(flvKey, video);
+        expect(video.currentTimeSets).toBe(sets + 1);
+        expect(video.currentTime).toBeCloseTo(64.46, 9);
+        // The hold is over: the next request after that seek ended starts at once.
+        fireSeeked(store, flvKey, video);
+        store.getState().seekApproximate(70);
+        expect(video.currentTime).toBe(70);
+      });
+
+      it("holds nothing while a seek runs, and nothing on another element", () => {
+        const store = createPlaybackStore();
+        const video = idleAtFrame(store);
+        store.getState().seekApproximate(66);
+        expect(video.seeking).toBe(true);
+        store.getState().holdSeeks(flvKey, video);
+        fireSeeked(store, flvKey, video);
+        store.getState().seekApproximate(67);
+        expect(video.currentTime).toBe(67);
+
+        fireSeeked(store, flvKey, video);
+        const stranger = createFakeVideo({ duration: 240 });
+        store.getState().holdSeeks(flvKey, stranger);
+        store.getState().holdSeeks("other", video);
+        store.getState().seekApproximate(68);
+        expect(video.currentTime).toBe(68);
+      });
+
+      it("starts nothing at a release with no request, or while a seek runs", () => {
+        const store = createPlaybackStore();
+        const video = idleAtFrame(store);
+        store.getState().holdSeeks(flvKey, video);
+        const sets = video.currentTimeSets;
+        store.getState().releaseSeekHold(flvKey, video);
+        expect(video.currentTimeSets).toBe(sets);
+
+        // A play during the hold flushes the request at once, and the release leaves the queue
+        // to the seeked of that seek.
+        store.getState().holdSeeks(flvKey, video);
+        store.getState().seekApproximate(66);
+        store.getState().play();
+        expect(video.currentTime).toBe(66);
+        store.getState().seekApproximate(67, { keepPlaying: true });
+        store.getState().releaseSeekHold(flvKey, video);
+        expect(video.currentTime).toBe(66);
+        fireSeeked(store, flvKey, video);
+        expect(video.currentTime).toBe(67);
+      });
+
+      it("lets the element play on while a request that keeps the playback waits", () => {
+        const store = createPlaybackStore();
+        const video = idleAtFrame(store);
+        store.getState().play();
+        expect(video.paused).toBe(false);
+        // The seeked of a seek that kept the playback running opens a hold.
+        store.getState().holdSeeks(flvKey, video);
+        const sets = video.currentTimeSets;
+        store.getState().seekApproximate(70, { keepPlaying: true });
+        expect(video.currentTimeSets).toBe(sets);
+        expect(video.paused).toBe(false);
+        expect(store.getState().isPlaying).toBe(true);
+        store.getState().releaseSeekHold(flvKey, video);
+        expect(video.currentTime).toBe(70);
+        expect(video.paused).toBe(false);
+      });
+
+      it("lets the seek over a gap go at once during the hold", () => {
+        const store = createPlaybackStore();
+        const video = idleAtFrame(store);
+        store.getState().holdSeeks(flvKey, video);
+        store.getState().seekApproximate(70, { keepPlaying: true, overGap: true });
+        expect(video.currentTime).toBe(70);
+      });
+
+      it("drops the hold when the element detaches", () => {
+        const store = createPlaybackStore();
+        const video = idleAtFrame(store);
+        store.getState().holdSeeks(flvKey, video);
+        store.getState().detach(flvKey, video);
+        const next = idleAtFrame(store);
+        store.getState().seekApproximate(66);
+        expect(next.currentTime).toBe(66);
+        store.getState().releaseSeekHold(flvKey, video);
+        expect(next.currentTime).toBe(66);
+      });
+    });
+
     describe("repairStalledSeek (ADR 046, measurement 30)", () => {
       /** An element whose data is buffered over the whole file. */
       function bufferedElement(): ReturnType<typeof createFakeVideo> {
