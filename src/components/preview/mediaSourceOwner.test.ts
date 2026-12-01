@@ -12,6 +12,7 @@ import type { Pts } from "@/types/project";
 import {
   createMediaSourceOwner,
   createMediaSourceStoreActions,
+  stalledSeekWaitMs,
   type MediaSourceTarget,
 } from "./mediaSourceOwner";
 
@@ -94,6 +95,7 @@ function setup(repairsLateSeeks = true) {
     syncFrameTable: vi.fn(),
     seekOverGap: vi.fn(),
     repairSeek: vi.fn(),
+    repairStalledSeek: vi.fn(),
     whenReady: (run: () => void) => {
       if (ready) {
         run();
@@ -258,6 +260,97 @@ describe("createMediaSourceOwner", () => {
       owner.detach(element);
       vi.advanceTimersByTime(2000);
       expect(store.repairSeek).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("waits longer for a seek far from its keyframe, up to 10 s", () => {
+    expect(stalledSeekWaitMs(null)).toBe(1000);
+    expect(stalledSeekWaitMs(0)).toBe(1000);
+    expect(stalledSeekWaitMs(1.98)).toBe(1000);
+    expect(stalledSeekWaitMs(6)).toBe(3000);
+    expect(stalledSeekWaitMs(60)).toBe(10_000);
+    expect(stalledSeekWaitMs(Number.NaN)).toBe(1000);
+  });
+
+  it("asks the store to end a seek into buffered data at each wait while it runs", () => {
+    vi.useFakeTimers();
+    try {
+      const { owner, controllers, store } = setup();
+      const element = Object.assign(fakeElement(), { seeking: true });
+      owner.attach(element, TARGET, 1);
+      controllers[0]?.events.onBufferedSeek?.(64.5, true, 0.5);
+      vi.advanceTimersByTime(999);
+      expect(store.repairStalledSeek).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(store.repairStalledSeek).toHaveBeenCalledWith("live", element, 64.5, true);
+      vi.advanceTimersByTime(1000);
+      expect(store.repairStalledSeek).toHaveBeenCalledTimes(2);
+
+      // The seek ended: the watch stops.
+      element.seeking = false;
+      vi.advanceTimersByTime(5000);
+      expect(store.repairStalledSeek).toHaveBeenCalledTimes(2);
+
+      // A decode of 6 s from the keyframe gets 3 s before the first ask.
+      element.seeking = true;
+      controllers[0]?.events.onBufferedSeek?.(70, true, 6);
+      vi.advanceTimersByTime(2999);
+      expect(store.repairStalledSeek).toHaveBeenCalledTimes(2);
+      vi.advanceTimersByTime(1);
+      expect(store.repairStalledSeek).toHaveBeenCalledTimes(3);
+
+      // The next seeking or seeked event of the element ends the watch, as when another seek,
+      // which the controller does not report, replaces this one.
+      element.fire("seeking");
+      vi.advanceTimersByTime(10_000);
+      expect(store.repairStalledSeek).toHaveBeenCalledTimes(3);
+      controllers[0]?.events.onBufferedSeek?.(71, true, null);
+      element.seeking = false;
+      element.fire("seeked");
+      element.seeking = true;
+      vi.advanceTimersByTime(10_000);
+      expect(store.repairStalledSeek).toHaveBeenCalledTimes(3);
+      store.repairStalledSeek.mockClear();
+
+      // A late seeked event of an older seek, while this seek runs, keeps the watch.
+      controllers[0]?.events.onBufferedSeek?.(72, true, null);
+      element.fire("seeked");
+      vi.advanceTimersByTime(1000);
+      expect(store.repairStalledSeek).toHaveBeenLastCalledWith(
+        "live",
+        element,
+        72,
+        true,
+      );
+      element.fire("seeking");
+      store.repairStalledSeek.mockClear();
+
+      // A newer seek ends the watch of the one before it.
+      controllers[0]?.events.onBufferedSeek?.(10, true, null);
+      vi.advanceTimersByTime(500);
+      controllers[0]?.events.onBufferedSeek?.(20, false, null);
+      vi.advanceTimersByTime(999);
+      expect(store.repairStalledSeek).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(store.repairStalledSeek).toHaveBeenCalledTimes(1);
+      expect(store.repairStalledSeek).toHaveBeenLastCalledWith(
+        "live",
+        element,
+        20,
+        false,
+      );
+
+      // A released element gets no more, and another web view ends its seeks.
+      owner.detach(element);
+      vi.advanceTimersByTime(5000);
+      expect(store.repairStalledSeek).toHaveBeenCalledTimes(1);
+      const other = setup(false);
+      other.owner.attach(Object.assign(fakeElement(), { seeking: true }), TARGET, 1);
+      other.controllers[0]?.events.onBufferedSeek?.(64.5, true, null);
+      vi.advanceTimersByTime(5000);
+      expect(other.store.repairStalledSeek).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }

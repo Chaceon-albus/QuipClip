@@ -9123,6 +9123,327 @@ describe("Playback Store & PTS Presentation Engine", () => {
       });
     });
 
+    describe("repairStalledSeek (ADR 046, measurement 30)", () => {
+      /** An element whose data is buffered over the whole file. */
+      function bufferedElement(): ReturnType<typeof createFakeVideo> {
+        return Object.assign(createFakeVideo({ duration: 240 }), {
+          buffered: { length: 1, start: () => 0, end: () => 240 },
+        });
+      }
+
+      it("starts a click that waits behind a step back that WebKit did not end", () => {
+        const store = createPlaybackStore();
+        const video = attachWithMetadata(store, bufferedElement());
+        store.getState().syncPresentedFrame(flvKey, 0, 1, video);
+        store.getState().seekApproximate(64.52);
+        fireSeeked(store, flvKey, video);
+        store.getState().syncPresentedFrame(flvKey, 64.52, 2, video);
+        expect(store.getState().presentedFrame).not.toBeNull();
+
+        // The step back seeks into buffered data, and WebKit never ends that seek: no seeked
+        // event and no frame callback follow. The edit actions wait for a frame.
+        expect(store.getState().seekNominal(-1)).toBe("stepped");
+        const stepTarget = video.currentTime;
+        expect(video.seeking).toBe(true);
+        expect(store.getState().presentedFrame).toBeNull();
+
+        // A click on the ruler 1.5 s later waits in the queue behind that seek, because the
+        // position of the element is buffered.
+        store.getState().seekApproximate(66);
+        expect(video.currentTime).toBe(stepTarget);
+        expect(store.getState().seekTargetSeconds).toBe(66);
+
+        // A second later the preview finds the element still seeking at the step target.
+        store.getState().repairStalledSeek(flvKey, video, stepTarget);
+        expect(video.currentTime).toBe(66);
+        fireSeeked(store, flvKey, video);
+        store.getState().syncPresentedFrame(flvKey, 66, 3, video);
+        expect(store.getState().presentedFrame?.mediaTime).toBe(66);
+        expect(store.getState().seekTargetSeconds).toBeNull();
+      });
+
+      it("repairs the last seek of the store once, 3 ms from its target", () => {
+        const store = createPlaybackStore();
+        const video = attachWithMetadata(store);
+        store.getState().syncPresentedFrame(flvKey, 0, 1, video);
+        store.getState().seekApproximate(64.533);
+        const sets = video.currentTimeSets;
+
+        // 64.533 s lies 13 ms into its frame of 40 ms, so the repair goes after it.
+        store.getState().repairStalledSeek(flvKey, video, 64.533);
+        expect(video.currentTimeSets).toBe(sets + 1);
+        expect(video.currentTime).toBeCloseTo(64.536, 9);
+
+        // WebKit does not end the repair either. Its own watch, and the watch of the seek before
+        // it, change nothing.
+        store.getState().repairStalledSeek(flvKey, video, video.currentTime);
+        store.getState().repairStalledSeek(flvKey, video, 64.533);
+        expect(video.currentTimeSets).toBe(sets + 1);
+
+        // A click made later waits in the queue, and the next watch of the repair starts it.
+        store.getState().seekApproximate(66);
+        expect(video.currentTimeSets).toBe(sets + 1);
+        store.getState().repairStalledSeek(flvKey, video, 64.536);
+        expect(video.currentTime).toBe(66);
+
+        // That click is a new seek of the store, so it can get its own repair.
+        store.getState().repairStalledSeek(flvKey, video, 66);
+        expect(video.currentTime).toBeCloseTo(66.003, 9);
+      });
+
+      it("turns a request that waits for the hung target into the repair", () => {
+        const store = createPlaybackStore();
+        const video = attachWithMetadata(
+          store,
+          createFakeVideo({ duration: 240, fastSeek: true, fastSeekMovesTime: true }),
+        );
+        store.getState().syncPresentedFrame(flvKey, 0, 1, video);
+        // The last scrub sample of a drag, and the exact seek at its release to the same time,
+        // which waits in the queue behind it.
+        store.getState().seekApproximate(64.533, { scrub: true });
+        expect(video.fastSeek).toHaveBeenCalledTimes(1);
+        store.getState().seekApproximate(64.533);
+        const sets = video.currentTimeSets;
+
+        // WebKit does not end the scrub seek. A seek to the same time can hang too, so the
+        // request becomes one exact seek 3 ms from the target.
+        store.getState().repairStalledSeek(flvKey, video, 64.533);
+        expect(video.fastSeek).toHaveBeenCalledTimes(1);
+        expect(video.currentTimeSets).toBe(sets + 1);
+        expect(video.currentTime).toBeCloseTo(64.536, 9);
+
+        // The repair reads its landing as the target, and its own watch changes nothing.
+        store.getState().repairStalledSeek(flvKey, video, video.currentTime);
+        expect(video.currentTimeSets).toBe(sets + 1);
+        store.getState().syncPresentedFrame(flvKey, 64.52, 2, video);
+        fireSeeked(store, flvKey, video);
+        expect(store.getState().seekTargetSeconds).toBeNull();
+        expect(store.getState().presentedFrame?.mediaTime).toBe(64.52);
+      });
+
+      it("keeps the repair out of a hole in the buffered data", () => {
+        const store = createPlaybackStore();
+        // The windows skipped 60 s to 60.26 s, and the page sought over the hole to 60.26 s.
+        const video = attachWithMetadata(
+          store,
+          Object.assign(createFakeVideo({ duration: 240 }), {
+            buffered: {
+              length: 2,
+              start: (index: number) => (index === 0 ? 0 : 60.26),
+              end: (index: number) => (index === 0 ? 60 : 120),
+            },
+          }),
+        );
+        store.getState().syncPresentedFrame(flvKey, 0, 1, video);
+        store.getState().seekApproximate(60.26);
+        // 60.26 s lies 21 ms into its frame of 40 ms, counted a tick later, so the grid prefers
+        // the side before it, which lies in the hole. The repair goes after it.
+        store.getState().repairStalledSeek(flvKey, video, 60.26);
+        expect(video.currentTime).toBeCloseTo(60.263, 9);
+      });
+
+      it("repairs at a later ask when an append made a safe place", () => {
+        const store = createPlaybackStore();
+        let end = 64.522;
+        const video = attachWithMetadata(
+          store,
+          Object.assign(createFakeVideo({ duration: 240 }), {
+            buffered: { length: 1, start: () => 0, end: () => end },
+          }),
+        );
+        store.getState().syncPresentedFrame(flvKey, 0, 1, video);
+        store
+          .getState()
+          .syncFrameTable(flvKey, video, { frameStarts: () => [64.48, 64.52, 64.56] });
+        store.getState().seekApproximate(64.521);
+        const sets = video.currentTimeSets;
+        // 3 ms after the target is not buffered yet, and 3 ms before it is the frame before.
+        store.getState().repairStalledSeek(flvKey, video, 64.521);
+        expect(video.currentTimeSets).toBe(sets);
+        // The next window arrives, and the next ask repairs the seek.
+        end = 120;
+        store.getState().repairStalledSeek(flvKey, video, 64.521);
+        expect(video.currentTimeSets).toBe(sets + 1);
+        expect(video.currentTime).toBeCloseTo(64.524, 9);
+      });
+
+      it("reads a target on another clock than its frame start as that frame", () => {
+        const store = createPlaybackStore();
+        const video = attachWithMetadata(store);
+        store.getState().syncPresentedFrame(flvKey, 0, 1, video);
+        store.getState().syncFrameTable(flvKey, video, {
+          frameStarts: () => [64.12, 64.16000000000008, 64.2],
+        });
+        store.getState().seekApproximate(64.16);
+        store.getState().repairStalledSeek(flvKey, video, 64.16);
+        expect(video.currentTime).toBeCloseTo(64.163, 9);
+      });
+
+      it("keeps a target one tick before a frame start in the frame before it", () => {
+        const store = createPlaybackStore();
+        const video = attachWithMetadata(store);
+        store.getState().syncPresentedFrame(flvKey, 0, 1, video);
+        // The seek back to the last frame before an exclusive Out at 10.05 s, one 90 kHz tick
+        // before it.
+        store
+          .getState()
+          .syncFrameTable(flvKey, video, { frameStarts: () => [10, 10.05, 10.1] });
+        store.getState().seekApproximate(10.049989);
+        store.getState().repairStalledSeek(flvKey, video, 10.049989);
+        expect(video.currentTime).toBeCloseTo(10.046989, 9);
+      });
+
+      it("repairs a frame too short for the nominal rule where the real frames show room", () => {
+        const fast = {
+          ...flvSource,
+          avgFrameRate: { n: 100, d: 1 },
+          rFrameRate: { n: 100, d: 1 },
+        };
+        const key = getSourceRevisionKey(fast);
+        const store = createPlaybackStore();
+        const video = attachWithMetadata(
+          store,
+          createFakeVideo({ duration: 240 }),
+          fast,
+        );
+        store.getState().syncPresentedFrame(key, 0, 1, video);
+        store.getState().seekApproximate(10.005);
+        const sets = video.currentTimeSets;
+        // Without the real frames, a frame of 10 ms gets no repair.
+        store.getState().repairStalledSeek(key, video, 10.005);
+        expect(video.currentTimeSets).toBe(sets);
+        // The real frames show both ends of the frame of the target.
+        store
+          .getState()
+          .syncFrameTable(key, video, { frameStarts: () => [10, 10.01, 10.02] });
+        store.getState().repairStalledSeek(key, video, 10.005);
+        expect(video.currentTime).toBeCloseTo(10.008, 9);
+      });
+
+      it("asks for the burst of a scrub sample that becomes the repair", () => {
+        const cue = { request: vi.fn(), stop: vi.fn() };
+        try {
+          setScrubCue(cue);
+          const store = createPlaybackStore();
+          const video = attachWithMetadata(
+            store,
+            createFakeVideo({ duration: 240, fastSeek: true, fastSeekMovesTime: true }),
+          );
+          store.getState().syncPresentedFrame(flvKey, 0, 1, video);
+          store.getState().seekApproximate(64.533);
+          // A drag from the left reaches 0.5 ms after the hung target while the step seek runs.
+          store.getState().seekApproximate(60, { scrub: true });
+          store.getState().seekApproximate(64.5335, { scrub: true });
+          cue.request.mockClear();
+          store.getState().repairStalledSeek(flvKey, video, 64.533);
+          expect(cue.request).toHaveBeenCalledTimes(1);
+          expect(cue.request.mock.calls[0]?.[0]).toBe(64.5335);
+        } finally {
+          setScrubCue(null);
+        }
+      });
+
+      it("repairs a request within 1 ms of the hung target in the frame of the request", () => {
+        const store = createPlaybackStore();
+        const video = attachWithMetadata(store);
+        store.getState().syncPresentedFrame(flvKey, 0, 1, video);
+        store
+          .getState()
+          .syncFrameTable(flvKey, video, { frameStarts: () => [64.48, 64.52, 64.56] });
+        // A click at 64.5195 s hangs, and Go to In asks for the frame that starts at 64.52 s.
+        store.getState().seekApproximate(64.5195);
+        store.getState().seekApproximate(64.52);
+        store.getState().repairStalledSeek(flvKey, video, 64.5195);
+        expect(video.currentTime).toBeCloseTo(64.523, 9);
+      });
+
+      it("keeps the repair in the real frame of the target", () => {
+        const store = createPlaybackStore();
+        const video = attachWithMetadata(store);
+        store.getState().syncPresentedFrame(flvKey, 0, 1, video);
+        // A live recording whose frame after the target starts 2 ms after it.
+        store
+          .getState()
+          .syncFrameTable(flvKey, video, { frameStarts: () => [64.5, 64.537, 64.58] });
+        store.getState().seekApproximate(64.535);
+        // The grid prefers the side after the target, which lies in the next real frame.
+        store.getState().repairStalledSeek(flvKey, video, 64.535);
+        expect(video.currentTime).toBeCloseTo(64.532, 9);
+      });
+
+      it("starts a request for the hung target as it is when no side is safe", () => {
+        const store = createPlaybackStore();
+        const video = attachWithMetadata(store);
+        store.getState().syncPresentedFrame(flvKey, 0, 1, video);
+        // A real frame of 4 ms holds no place 3 ms from its target.
+        store
+          .getState()
+          .syncFrameTable(flvKey, video, { frameStarts: () => [64.533, 64.537] });
+        store.getState().seekApproximate(64.535);
+        const sets = video.currentTimeSets;
+        // With no request in the queue, the seek gets no repair.
+        store.getState().repairStalledSeek(flvKey, video, 64.535);
+        expect(video.currentTimeSets).toBe(sets);
+        // A request for the same target is not lost.
+        store.getState().seekApproximate(64.535);
+        store.getState().repairStalledSeek(flvKey, video, 64.535);
+        expect(video.currentTimeSets).toBe(sets + 1);
+        expect(video.currentTime).toBe(64.535);
+      });
+
+      it("repairs no seek that the browser makes after the seek of the store ended", () => {
+        const store = createPlaybackStore();
+        const video = attachWithMetadata(store);
+        store.getState().syncPresentedFrame(flvKey, 0, 1, video);
+        store.getState().seekApproximate(0.02);
+        fireSeeked(store, flvKey, video);
+        // A play at the end of the media seeks to the start in WebKit, to the same time.
+        video.currentTime = 0.02;
+        const sets = video.currentTimeSets;
+        store.getState().repairStalledSeek(flvKey, video, 0.02);
+        expect(video.currentTimeSets).toBe(sets);
+      });
+
+      it("repairs no seek that ended, moved on, or that the store did not send", () => {
+        const store = createPlaybackStore();
+        const video = attachWithMetadata(store);
+        store.getState().syncPresentedFrame(flvKey, 0, 1, video);
+        store.getState().seekApproximate(64.533);
+        fireSeeked(store, flvKey, video);
+        const sets = video.currentTimeSets;
+
+        // The seek ended.
+        store.getState().repairStalledSeek(flvKey, video, 64.533);
+        expect(video.currentTimeSets).toBe(sets);
+
+        // A seek from outside the store, such as the media controls of the system.
+        video.currentTime = 30;
+        expect(video.seeking).toBe(true);
+        store.getState().repairStalledSeek(flvKey, video, 30);
+        expect(video.currentTimeSets).toBe(sets + 1);
+        fireSeeked(store, flvKey, video);
+
+        // A newer seek runs at another target. A click that waits behind it stays in the queue.
+        store.getState().seekApproximate(70);
+        store.getState().seekApproximate(71);
+        const queued = video.currentTimeSets;
+        store.getState().repairStalledSeek(flvKey, video, 64.533);
+        expect(video.currentTimeSets).toBe(queued);
+        expect(video.currentTime).toBe(70);
+
+        // Another element, another source, and a stalled element get nothing.
+        const stranger = createFakeVideo({ duration: 240, initialCurrentTime: 70 });
+        stranger.seeking = true;
+        store.getState().repairStalledSeek(flvKey, stranger, 70);
+        expect(stranger.currentTimeSets).toBe(0);
+        store.getState().repairStalledSeek("other", video, 70);
+        expect(video.currentTimeSets).toBe(queued);
+        expect(store.getState().syncDecodeStall(flvKey, video)).toBe(true);
+        store.getState().repairStalledSeek(flvKey, video, 70);
+        expect(video.currentTimeSets).toBe(queued);
+      });
+    });
+
     it("drops the request of a reload in the anchor frame, where the element stands", () => {
       const store = createPlaybackStore();
       const stalled = attachWithMetadata(store);

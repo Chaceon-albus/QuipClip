@@ -144,6 +144,13 @@ new target. ADR 046 states the part that the window delivers. A forward frame st
 seek at the release of a drag still wait in the queue. A scrub sample still waits in the queue,
 so a drag still shows a picture each time a window arrives.
 
+(Changed on 2026-11-30.) On macOS, a seek of such a source into buffered data can also not
+complete. WKWebView sometimes never ends it (ADR 046, measurement 30), and the queued request
+then never started. The wait for such a seek grows with its distance from the keyframe. When the
+seek still runs after that wait, the queued request starts, or the seek gets one repair 3 ms from
+its target. ADR 046 states the rule. When the store sends such a new seek, a seek that decodes
+for longer than that wait does not complete.
+
 (Changed on 2026-09-23.) On the frame grid, the step aims at the middle of the target
 nominal frame, not at its nominal start. Containers such as Matroska store each PTS rounded
 to the millisecond, so a real frame can start after its nominal start. A target on the

@@ -49,6 +49,51 @@ function countAtOrBefore(starts: readonly number[], time: number): number {
 }
 
 /**
+ * The distance at which a target still names a frame that starts after it. A target on a frame
+ * start and that start come from the same timestamp through two conversions, which round
+ * differently, as 64.16 against 64.16000000000008. One tick of a source is far longer: 11 µs on
+ * the 90 kHz clock of MPEG-TS, where a target one tick before a frame start, such as the last
+ * frame before an exclusive Out, must stay in the frame before.
+ */
+const TARGET_ROUNDING_SECONDS = 1e-6;
+
+/**
+ * True when a move from `from` to `to` stays in the frame that holds `from`, by the frame starts
+ * that `starts` knows (ADR 046, measurement 30).
+ *
+ * The frame that holds `from` is the latest frame that starts at or before it, or up to
+ * `TARGET_ROUNDING_SECONDS` after it. The move leaves that frame when a later frame starts at or
+ * before `to`, or, for a move back, when that frame starts after `to`. A frame start within
+ * `FRAME_MATCH_SECONDS` of `to` counts as passed, so the rounding of `to` does not decide.
+ *
+ * Where `starts` knows no frame start, a move stays in its frame. With `bounded`, the move must
+ * also lie between two frame starts that `starts` knows: the start of the frame that holds
+ * `from`, and a start after `to`. A frame too short for the nominal rule of a repair needs that
+ * proof.
+ */
+export function staysInFrame(
+  starts: readonly number[],
+  from: number,
+  to: number,
+  bounded = false,
+): boolean {
+  if (!Number.isFinite(from) || !Number.isFinite(to)) {
+    return false;
+  }
+  const held = countAtOrBefore(starts, from + TARGET_ROUNDING_SECONDS);
+  if (bounded) {
+    const last = countAtOrBefore(starts, Math.max(from, to) + FRAME_MATCH_SECONDS);
+    if (held === 0 || last >= starts.length) {
+      return false;
+    }
+  }
+  if (to >= from) {
+    return countAtOrBefore(starts, to + FRAME_MATCH_SECONDS) === held;
+  }
+  return countAtOrBefore(starts, to - FRAME_MATCH_SECONDS) === held;
+}
+
+/**
  * The step of `delta` real frames from the frame that holds `from`, or null when `starts` does
  * not know one of the two frames. The step then keeps the nominal step.
  *

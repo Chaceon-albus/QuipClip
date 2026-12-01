@@ -435,6 +435,7 @@ function setup(options?: {
     onPcm: vi.fn<NonNullable<MseControllerEvents["onPcm"]>>(),
     onPcmEnd: vi.fn<NonNullable<MseControllerEvents["onPcmEnd"]>>(),
     onSeekDataArrived: vi.fn<NonNullable<MseControllerEvents["onSeekDataArrived"]>>(),
+    onBufferedSeek: vi.fn<NonNullable<MseControllerEvents["onBufferedSeek"]>>(),
   };
   const controller = createMseController(
     element,
@@ -834,6 +835,63 @@ describe("createMseController", () => {
       windows[1]?.send(media(102, 2));
       buffer().drain();
       expect(events.onSeekDataArrived).toHaveBeenCalledTimes(1);
+    });
+
+    it("reports a seek into the appended video, and no seek that waits for its data", () => {
+      const { element, windows, buffer, events } = playing();
+      element.seek(12);
+      element.seek(11.98);
+      // One 90 kHz tick before the keyframe of 12 s.
+      element.seek(11.999989);
+      // A keyframe every 2 s: the decode of 11.98 s starts at the keyframe of 10 s, and so does
+      // the decode of a target one tick before the next keyframe.
+      expect(
+        events.onBufferedSeek.mock.calls.map(([time, after, decode]) => [
+          time,
+          after,
+          Math.round((decode ?? -1) * 1e6) / 1e6,
+        ]),
+      ).toEqual([
+        [12, true, 0],
+        [11.98, true, 1.98],
+        [11.999989, true, 1.999989],
+      ]);
+      // A target that the running window delivers soon, and a target outside the data, wait
+      // for their data, so the late repair serves them (onSeekDataArrived).
+      element.seek(35);
+      element.seek(100);
+      expect(windows).toHaveLength(2);
+      buffer().drain();
+      windows[1]?.send(concat(init(), media(100, 2)));
+      buffer().drain();
+      expect(events.onBufferedSeek).toHaveBeenCalledTimes(3);
+      expect(events.onSeekDataArrived.mock.calls).toEqual([[100, true]]);
+    });
+
+    it("reports a seek at the end of the buffered data with no video after it", () => {
+      const { element, events } = playing(0, 30);
+      // The appended video ends at 30 s, and the next window has not delivered more, so a
+      // repair prefers the side before the target.
+      element.seek(29.995);
+      // 20 ms before the end, video follows the target.
+      element.seek(29.98);
+      expect(events.onBufferedSeek).toHaveBeenCalledTimes(2);
+      const reports = events.onBufferedSeek.mock.calls;
+      expect(reports.map(([time, after]) => [time, after])).toEqual([
+        [29.995, false],
+        [29.98, true],
+      ]);
+      expect(reports[1]?.[2]).toBeCloseTo(1.98, 9);
+    });
+
+    it("reports no seek into video that the buffered ranges do not hold", () => {
+      // The audio ends 0.5 s before the video, so the buffered ranges end at 29.5 s, and the
+      // browser waits for more data at a target after that.
+      const { element, events } = playing(0, 30, undefined, { audioLag: -0.5 });
+      element.seek(29.7);
+      expect(events.onBufferedSeek).not.toHaveBeenCalled();
+      element.seek(29.4);
+      expect(events.onBufferedSeek).toHaveBeenCalledTimes(1);
     });
 
     it("reports the data of a seek that waited for the running window", () => {

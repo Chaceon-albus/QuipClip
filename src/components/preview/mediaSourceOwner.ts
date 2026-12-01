@@ -64,6 +64,15 @@ export interface MediaSourceStoreActions {
     videoAfter: boolean,
   ) => void;
   /**
+   * Ends a seek into buffered data that WebKit did not end (`PlaybackState.repairStalledSeek`).
+   */
+  readonly repairStalledSeek: (
+    sourceRevisionKey: string,
+    element: HTMLVideoElement,
+    mediaTime: number,
+    videoAfter: boolean,
+  ) => void;
+  /**
    * Runs `run` once the store is ready for seeks, at once when it is ready now. Returns a
    * function that cancels a run that waits.
    */
@@ -89,6 +98,8 @@ export function createMediaSourceStoreActions(
       store.getState().seekApproximate(mediaTime, { keepPlaying: true, overGap: true }),
     repairSeek: (key, element, mediaTime, videoAfter) =>
       store.getState().repairSeek(key, element, mediaTime, videoAfter),
+    repairStalledSeek: (key, element, mediaTime, videoAfter) =>
+      store.getState().repairStalledSeek(key, element, mediaTime, videoAfter),
     whenReady: (run) => whenStoreReady(store, run),
   };
 }
@@ -128,7 +139,8 @@ export interface MediaSourceOwnerDependencies {
   readonly pane: MediaSourcePaneReports;
   /**
    * True in WKWebView, where a seek whose data arrived after it began lands wrongly and the
-   * store seeks again (ADR 046, measurement 26).
+   * store seeks again (ADR 046, measurement 26), and where a seek into buffered data can never
+   * end (measurement 30).
    */
   readonly repairsLateSeeks: boolean;
   /** Reports a check of the first frame that failed, with both values. */
@@ -178,6 +190,43 @@ const LATE_SEEK_REPAIR_WAIT_MS = 1000;
  */
 const LATE_SEEK_REPAIR_DELAY_MS = 100;
 
+/**
+ * The shortest time that a seek into buffered data runs before the store ends it (ADR 046,
+ * measurement 30). WebKit ended such seeks on a 1080p file in about 0.2 s, and one that it did
+ * not end stayed seeking until a play.
+ */
+const STALLED_SEEK_WAIT_MS = 1000;
+
+/**
+ * The added wait for each second of video that the decoder reads from the keyframe up to the
+ * target. A long decode must not count as a seek that WebKit did not end: the store would then
+ * start the next queued step before each decode ends, and a held step key would show no frame.
+ * The value allows a decoder that reads two seconds of video in each second. WebKit sought on a
+ * 1080p file with a GOP of 10 s in a median of 0.24 s (measurement 26).
+ */
+const STALLED_SEEK_WAIT_PER_DECODE_SECOND_MS = 500;
+
+/** The longest wait, so the preview moves again after a seek that WebKit did not end. */
+const MAX_STALLED_SEEK_WAIT_MS = 10_000;
+
+/**
+ * How long a seek into buffered data runs before the store ends it, and how often the store is
+ * asked again while that seek still runs, given the distance from its keyframe. Without a known
+ * keyframe the shortest wait applies.
+ */
+export function stalledSeekWaitMs(decodeSeconds: number | null): number {
+  if (decodeSeconds === null || !Number.isFinite(decodeSeconds) || decodeSeconds <= 0) {
+    return STALLED_SEEK_WAIT_MS;
+  }
+  return Math.min(
+    MAX_STALLED_SEEK_WAIT_MS,
+    Math.max(
+      STALLED_SEEK_WAIT_MS,
+      Math.round(decodeSeconds * STALLED_SEEK_WAIT_PER_DECODE_SECOND_MS),
+    ),
+  );
+}
+
 interface Owned {
   readonly sourceRevisionKey: string;
   /** The container of the source, which the trace of ADR 077 names. */
@@ -192,6 +241,8 @@ interface Owned {
   cancelGapSeek: (() => void) | null;
   /** Cancels a repair of a late seek that waits for the end of the seek. */
   cancelRepair: (() => void) | null;
+  /** Stops the watch of a seek into buffered data (`onBufferedSeek`). */
+  cancelStallWatch: (() => void) | null;
   /** Stops the gestures that start the AudioContext of the cue. */
   readonly stopGestures: (() => void) | null;
 }
@@ -209,6 +260,7 @@ export function createMediaSourceOwner(
     }
     current.cancelGapSeek?.();
     current.cancelRepair?.();
+    current.cancelStallWatch?.();
     current.stopGestures?.();
     if (current.onSeeking !== null) {
       current.element.removeEventListener("seeking", current.onSeeking);
@@ -307,6 +359,46 @@ export function createMediaSourceOwner(
             element.removeEventListener("seeked", onSeeked);
           };
         },
+        onBufferedSeek: (mediaTime, videoAfter, decodeSeconds) => {
+          if (current === null || !isCurrent() || !dependencies.repairsLateSeeks) {
+            return;
+          }
+          const owner = current;
+          // A newer seek ends the watch of the one before it.
+          owner.cancelStallWatch?.();
+          // While this seek runs, the store is asked once each wait. It ends the seek only while
+          // the element still seeks at this target. The first ask starts a seek that waits in the
+          // queue, or repairs this seek once. A later ask starts a seek that the user made in the
+          // meantime. The next `seeking` or `seeked` of the element ends the watch: this seek
+          // then ended, or another seek replaced it, which the controller reports on its own.
+          const wait = stalledSeekWaitMs(decodeSeconds);
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const end = (): void => {
+            owner.cancelStallWatch = null;
+            clearTimeout(timer);
+            element.removeEventListener("seeking", end);
+            element.removeEventListener("seeked", onSeeked);
+          };
+          // A late `seeked` of an older seek can arrive while this seek runs (ADR 022), so it
+          // ends the watch only when the element no longer seeks.
+          const onSeeked = (): void => {
+            if (element.seeking !== true) {
+              end();
+            }
+          };
+          const watch = (): void => {
+            if (!isCurrent() || element.seeking !== true) {
+              end();
+              return;
+            }
+            dependencies.store.repairStalledSeek(key, element, mediaTime, videoAfter);
+            timer = setTimeout(watch, wait);
+          };
+          timer = setTimeout(watch, wait);
+          element.addEventListener("seeking", end);
+          element.addEventListener("seeked", onSeeked);
+          owner.cancelStallWatch = end;
+        },
         onNonMonotonic: () => {
           if (isCurrent()) {
             dependencies.store.denySourcePrecision(key, element);
@@ -357,6 +449,7 @@ export function createMediaSourceOwner(
         onSeeking,
         cancelGapSeek: null,
         cancelRepair: null,
+        cancelStallWatch: null,
         stopGestures,
       };
       owned = current;

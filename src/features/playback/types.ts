@@ -894,6 +894,24 @@ export interface PlaybackActions {
     videoAfter?: boolean,
   ) => void;
 
+  /**
+   * Ends a seek into buffered data that WKWebView did not end (ADR 046, measurement 30). The
+   * preview calls it while the element still seeks at `mediaTime` some time after that seek began.
+   * A seek that waits in the queue behind it then starts. A seek that waits there within 1 ms of
+   * the target becomes a repair instead: one seek 3 ms from its own target, because WebKit does
+   * not seek again so close to the position. With no seek in the queue, the last seek of the store
+   * gets a repair 3 ms from its target, once. A repair lands only in the buffered ranges and in
+   * the frame of its target, and the next call tries again when no such place exists yet. A seek
+   * that the repair sent, a seek from outside the store, and a seek that ended or moved on get
+   * nothing.
+   */
+  repairStalledSeek: (
+    sourceRevisionKey: string,
+    element: PlaybackMediaElement,
+    mediaTime: number,
+    videoAfter?: boolean,
+  ) => void;
+
   /** Reads and stores a finite non-negative browser duration for the matching source. */
   syncBrowserDuration: (
     sourceRevisionKey: string,

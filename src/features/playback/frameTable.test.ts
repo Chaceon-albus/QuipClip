@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mergeFrameStarts, realFrameStep } from "./frameTable";
+import { mergeFrameStarts, realFrameStep, staysInFrame } from "./frameTable";
 
 /** Half a frame interval at 30 fps, the bound of a target in its frame. */
 const HALF_30 = 1 / 60;
@@ -76,6 +76,52 @@ describe("realFrameStep", () => {
     expect(realFrameStep(TWENTY_FPS, Number.NaN, 1, HALF_30)).toBeNull();
     expect(realFrameStep(TWENTY_FPS, 10, 1.5, HALF_30)).toBeNull();
     expect(realFrameStep(TWENTY_FPS, 10, 1, 0)).toBeNull();
+  });
+});
+
+describe("staysInFrame", () => {
+  const starts = [10, 10.05, 10.1];
+
+  it("stays in the frame of the start position on either side", () => {
+    expect(staysInFrame(starts, 10.02, 10.023)).toBe(true);
+    expect(staysInFrame(starts, 10.02, 10.017)).toBe(true);
+    // A move after a frame start keeps that frame.
+    expect(staysInFrame(starts, 10.05, 10.053)).toBe(true);
+  });
+
+  it("leaves the frame across a frame start, or within 0.1 ms of one", () => {
+    expect(staysInFrame(starts, 10.048, 10.051)).toBe(false);
+    expect(staysInFrame(starts, 10.04695, 10.04995)).toBe(false);
+    // A move back from a frame start reaches the frame before it.
+    expect(staysInFrame(starts, 10.05, 10.047)).toBe(false);
+    expect(staysInFrame(starts, 10.05305, 10.05005)).toBe(false);
+  });
+
+  it("reads a start position up to 1 µs before a frame start as that frame", () => {
+    // A target converted on another path than the frame start, such as 64.16 s against
+    // 64.16000000000008 s.
+    const table = [64.12, 64.16000000000008, 64.2];
+    expect(staysInFrame(table, 64.16, 64.163)).toBe(true);
+    expect(staysInFrame(table, 64.16, 64.157)).toBe(false);
+    // One 90 kHz tick before a frame start is the frame before it.
+    expect(staysInFrame(starts, 10.049989, 10.052989)).toBe(false);
+    expect(staysInFrame(starts, 10.049989, 10.046989)).toBe(true);
+  });
+
+  it("asks for both ends of the frame when bounded", () => {
+    const fast = [10, 10.01, 10.02];
+    expect(staysInFrame(fast, 10.005, 10.008, true)).toBe(true);
+    expect(staysInFrame(fast, 10.005, 10.002, true)).toBe(true);
+    // No frame start after the last frame, and none before the first one.
+    expect(staysInFrame(fast, 10.025, 10.028, true)).toBe(false);
+    expect(staysInFrame(fast, 10.025, 10.028)).toBe(true);
+    expect(staysInFrame(fast, 9.995, 9.992, true)).toBe(false);
+  });
+
+  it("stays where no frame start is known, and refuses a time that is not finite", () => {
+    expect(staysInFrame([], 10.048, 10.051)).toBe(true);
+    expect(staysInFrame(starts, 12, 12.003)).toBe(true);
+    expect(staysInFrame(starts, Number.NaN, 10)).toBe(false);
   });
 });
 

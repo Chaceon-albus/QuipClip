@@ -1218,6 +1218,7 @@ export function createSequencePlayback(
     denySourcePrecision: (...args) => playback.getState().denySourcePrecision(...args),
     syncFrameTable: (...args) => playback.getState().syncFrameTable(...args),
     repairSeek: (...args) => playback.getState().repairSeek(...args),
+    repairStalledSeek: (...args) => playback.getState().repairStalledSeek(...args),
     syncBrowserDuration: (...args) => playback.getState().syncBrowserDuration(...args),
     syncBrowserTime: (...args) => playback.getState().syncBrowserTime(...args),
     syncSeeking: (...args) => playback.getState().syncSeeking(...args),

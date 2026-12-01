@@ -113,6 +113,11 @@ const NO_PROGRESS_REACH_SECONDS = 0.25;
 /** The time precision of the tests. */
 const EPSILON_SECONDS = 1e-3;
 /**
+ * The distance after a target at which a keyframe still counts as at or before it, for the
+ * decode distance of a seek (`onBufferedSeek`): the rounding of a time, far less than one tick.
+ */
+const KEYFRAME_ROUNDING_SECONDS = 1e-6;
+/**
  * The video after the target of a seek that the report of its data needs: more than the 3 ms of
  * the repair of the store, with the precision of `hasVideoAt`.
  */
@@ -267,6 +272,18 @@ export interface MseControllerEvents {
    * `videoAfter` is false when no video follows the target, at the end of the file.
    */
   readonly onSeekDataArrived?: (mediaTime: number, videoAfter: boolean) => void;
+  /**
+   * A seek began with its target `mediaTime` in the buffered ranges. WKWebView can still never
+   * end such a seek (ADR 046, measurement 30). `videoAfter` is false when the ranges do not hold
+   * 10 ms after the target, so a repair prefers the side before it. `decodeSeconds` is the
+   * distance from the keyframe at or before the target, which the decoder reads up to the target,
+   * or null when no appended keyframe is known there.
+   */
+  readonly onBufferedSeek?: (
+    mediaTime: number,
+    videoAfter: boolean,
+    decodeSeconds: number | null,
+  ) => void;
 }
 
 export interface MseController {
@@ -512,18 +529,19 @@ export function createMseController(
   const mediaTimeOf = (ticks: number, track: Fmp4Track): number =>
     sampleMediaTime(ticks, track.timescale, source.videoStartSeconds);
 
-  /** True when a buffered range of the SourceBuffer holds `time`, its end included. */
-  const bufferedAt = (time: number): boolean => {
+  /**
+   * True when a buffered range of the SourceBuffer holds `time`, its end included, with the
+   * precision of the tests, or with none when `strict` is true.
+   */
+  const bufferedAt = (time: number, strict = false): boolean => {
     if (sourceBuffer === null) {
       return false;
     }
+    const slack = strict ? 0 : EPSILON_SECONDS;
     try {
       const ranges = sourceBuffer.buffered;
       for (let index = 0; index < ranges.length; index++) {
-        if (
-          ranges.start(index) - EPSILON_SECONDS <= time &&
-          time <= ranges.end(index) + EPSILON_SECONDS
-        ) {
+        if (ranges.start(index) - slack <= time && time <= ranges.end(index) + slack) {
           return true;
         }
       }
@@ -664,10 +682,10 @@ export function createMseController(
   };
 
   /** The latest keyframe at or before `time`, or null. */
-  const keyframeAtOrBefore = (time: number): number | null => {
+  const keyframeAtOrBefore = (time: number, slack = EPSILON_SECONDS): number | null => {
     let found: number | null = null;
     for (const keyframe of keyframes) {
-      if (keyframe > time + EPSILON_SECONDS) {
+      if (keyframe > time + slack) {
         break;
       }
       found = keyframe;
@@ -1773,6 +1791,24 @@ export function createMseController(
       return;
     }
     if (hasVideoAt(target)) {
+      // The browser waits for data that its buffered ranges do not hold, and the spans of the
+      // video can run past them, so only a target in those ranges counts as buffered, as in the
+      // store. A seek that WebKit does not end blocks the queue wherever it lies, so each such
+      // seek is reported. The store checks where its repair lands.
+      // The test is strict, as the browser and the store read the ranges: a target 0.5 ms after
+      // the end of the data waits for the next window, and the watch must not start a seek that
+      // waits behind it.
+      if (!clearing && bufferedAt(target, true)) {
+        // The decoder starts at the keyframe at or before the target. A target one tick of a
+        // 90 kHz clock before a keyframe decodes from the keyframe before, so only the rounding
+        // of a time may count a later keyframe.
+        const keyframe = keyframeAtOrBefore(target, KEYFRAME_ROUNDING_SECONDS);
+        events.onBufferedSeek?.(
+          target,
+          bufferedAt(target + SEEK_DATA_REACH_SECONDS, true),
+          keyframe === null ? null : Math.max(0, target - keyframe),
+        );
+      }
       // A target near the end of the appended video needs the next window, and a paused
       // element that waits there sends no `timeupdate` that would start it. The decoder keeps
       // back the last frames for the reorder of B-frames until more data or the end of the

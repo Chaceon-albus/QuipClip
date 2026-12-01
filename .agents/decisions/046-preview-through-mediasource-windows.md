@@ -240,6 +240,19 @@ One more file is 1920x1080 at 14 Mbit/s with a GOP of 10 s.
       gaps are longer than the default 10 s of `max_interleave_delta`. Reading FFmpeg's mp4 muxer
       says that it takes the duration from the next packet of the track in its interleave
       queue.
+30. (Added on 2026-11-30.) The application ran on macOS with a 1080p FLV at 60 frames per
+    second. The user held the Back key, and the frame step sent one seek into buffered data for
+    each frame. The GPU process of WebKit logged each seek of its renderer
+    (`AudioVideoRendererAVFObjC`). Most seeks ended 0.1 to 0.2 s after they began.
+    - The seek to 9795.317 s began 12 ms after the seek before it ended. The renderer then waited
+      for its frames and never ended the seek. The element reported `seeking` for 50 s, with no
+      `seeked` event and no frame callback.
+    - The step cleared the presented frame, so Mark In and Mark Out stayed disabled. The user
+      then clicked the ruler 6.4 s after that target. That seek waited in the queue of the
+      store, because the position of the element was buffered.
+    - A play started the queued seek as an exact seek, and WebKit ended that seek 0.1 s later.
+    - Four minutes later, the last seek of a second hold of the Back key, to 9864.833 s, also did
+      not end. A play 10 s later moved the preview again.
 
 ## Decision
 
@@ -576,6 +589,67 @@ and that case was not measured. The repair also runs for the late seeks that lan
 late seek costs one more seek on macOS, a decode from the keyframe. A seek that takes more than
 1 s to decode is repaired during its decode and decodes again. WebView2 does not need the
 repair, and Windows does not do it.
+
+(Added with measurement 30.) In WKWebView, a seek into buffered data can also never end. The
+store then queues every later seek behind it, and only a play moves the preview again. So on
+macOS the page also watches each seek whose target lies in the buffered ranges when the seek
+begins. The spans of the video can end after those ranges, and the browser waits for data there,
+so the page reads the ranges as the store does, with no tolerance: a target 0.5 ms after the end
+of the data waits for a window.
+
+The decoder reads from the keyframe at or before the target, so a seek far from its keyframe
+takes longer. The page waits 1 s, or 0.5 s for each second from that keyframe to the target
+when that is longer, and 10 s at most. When the element still seeks at that target after the
+wait, the store ends the seek:
+
+- When a seek waits in the queue, it starts.
+- When that seek goes within 1 ms of the target, WebKit does not seek again (measurement 26).
+  The seek then becomes a repair: one seek 3 ms from its own target. The repair is exact unless
+  both seeks are scrub samples. When no place 3 ms away is safe (see below), the seek starts as
+  it is.
+- Otherwise the last seek of the store gets a repair 3 ms from its target, once, while the
+  element has not ended that seek. A seek that the repair sent gets no repair. Neither does a
+  seek from outside the store, such as the seek to the start that a play at the end makes in
+  WebKit. When no place 3 ms away is safe yet, the next ask tries again.
+
+The page asks the store again after each wait while that seek runs. WebKit can also fail to end
+the seek of a repair. A click that waits behind such a repair then starts at the next ask. The
+next `seeking` event of the element ends the watch, and so does a `seeked` event after which the
+element no longer seeks. A seek that decodes for longer than the wait gets one repair and decodes
+again. A step that waits in the queue stops that decode. This repair also runs for a seek that
+keeps a playback running, and the late repair does not. A seek that waits for a window does not
+take this path: the late repair above serves it.
+
+The repair of such a seek starts from the side that the late repair would take, and it then
+tries the other side. A side is safe only when it obeys two rules:
+
+- The landing lies in the buffered ranges. In a hole the element waits, and the page moves a
+  paused element across the hole.
+- The landing stays in the frame of the target, by the real frame starts that the page reads.
+  The frame of the target is the latest frame that starts at or before it, or up to 1 µs after
+  it. A target on a frame start and that start come from one timestamp through two conversions,
+  which round differently. A target one tick before a frame start, such as the last frame before
+  an exclusive Out, stays in the frame before. A frame start within 0.1 ms of the landing counts
+  as passed.
+
+Where the late repair finds the nominal frame too short for a seek 3 ms away, the real frame can
+still hold one. The repair then takes the side after the target first, or the side before it
+when no data follows the target. A side is safe there only when the frame starts also show both
+ends of the frame of the target. The late repair keeps its own rules above.
+
+Two cases keep a seek that WebKit does not end until the next request of the user, which then
+starts at the next ask. The review of the change found them, and no test in WKWebView measured
+them:
+
+- A target in the last appended frame, where the nominal frame is too short for a seek 3 ms
+  away, as at 100 frames per second on 1 ms ticks. No frame start after that frame proves its
+  end, so the repair does not run.
+- A request within 1 ms of the target, where no place 3 ms away is safe, as in a frame of 4 ms.
+  The request then starts as it is, and WebKit can ignore it (measurement 26).
+
+The decode distance of the wait counts from the keyframe at or before the target, with no
+tolerance beyond the rounding of a time, so a target one tick before a keyframe gets the wait of
+the keyframe before it.
 
 (Added with the gap rule.) The windows can skip a stretch in the middle of the file. After a
 reconnect whose new part starts in the middle of a GOP, and after damage, a window ends before the

@@ -27,7 +27,7 @@ import {
 } from "@/lib/timecode";
 import type { Pts, Rational } from "@/types/project";
 import { scrubCue } from "./cue";
-import { realFrameStep, type FrameTable } from "./frameTable";
+import { realFrameStep, staysInFrame, type FrameTable } from "./frameTable";
 import { isAtMediaEnd } from "./mediaEnd";
 import type {
   CalibrationStatus,
@@ -773,6 +773,18 @@ export function createPlaybackStore(
   let issuedFastSeek = false;
   /** The target of the last seek that issueSeek sent, which repairSeek compares. */
   let issuedTarget: number | null = null;
+  /**
+   * True when repairStalledSeek repaired the last seek that issueSeek sent. That seek gets one
+   * repair only, so a seek that decodes for longer than the wait of the preview does not restart
+   * its decode again and again. issueSeek clears it.
+   */
+  let issuedStallRepaired = false;
+  /**
+   * True when the element ended the last seek that issueSeek sent (syncSeeked). A seek that runs
+   * after that is not a seek of the store, such as the seek to the start of the media that a play
+   * at the end makes in WebKit, so repairStalledSeek leaves it alone. issueSeek clears it.
+   */
+  let issuedSeekEnded = false;
   /** True when the last seek that issueSeek sent kept the playback running. */
   let issuedKeepsPlaying = false;
   // Position of the last scrub audio burst request, or of the last backward scrub sample, which
@@ -1043,6 +1055,111 @@ export function createPlaybackStore(
     };
 
     /**
+     * The offset of the late repair of a seek to `mediaTime` (repairSeek), or null when its frame
+     * is too short for one (ADR 046). The frame grid needs the calibration, so without it the
+     * repair goes after the target, or before it when no video follows the target (repairOffset).
+     */
+    const preferredRepairOffset = (
+      mediaTime: number,
+      videoAfter: boolean,
+    ): number | null => {
+      const source = attachedSource;
+      if (source === null) {
+        return null;
+      }
+      const origin = get().calibrationStatus === "ready" ? calibratedMediaTime : null;
+      return origin !== null
+        ? repairOffset(source, mediaTime - origin, videoAfter)
+        : videoAfter
+          ? SEEK_REPAIR_OFFSET_SECONDS
+          : -SEEK_REPAIR_OFFSET_SECONDS;
+    };
+
+    /**
+     * The offset of the repair of a seek to `mediaTime` that WebKit did not end
+     * (repairStalledSeek), or null when no seek 3 ms away is safe now (ADR 046, measurement 30).
+     *
+     * A source that plays through a MediaSource has two rules more than the late repair. The
+     * landing must lie in the buffered ranges: in a hole the element waits, and the page moves a
+     * paused element across the hole. It must also stay in the frame of the target by the real
+     * frame starts of the controller (staysInFrame), which off the grid can lie less than 3 ms
+     * after the target. The side that the late repair prefers comes first, and the other side
+     * when the first one breaks a rule. Where the late repair finds the nominal frame too short,
+     * a side counts only when the frame starts show both ends of the real frame.
+     */
+    const safeRepairOffset = (
+      element: PlaybackMediaElement,
+      mediaTime: number,
+      videoAfter: boolean,
+    ): number | null => {
+      const preferred = preferredRepairOffset(mediaTime, videoAfter);
+      if (attachedSource?.mediaSource !== true) {
+        return preferred;
+      }
+      // A nominal frame too short for a seek 3 ms away gives no side, and its real frame can
+      // still hold one. The frame starts must then prove both ends of the frame.
+      const bounded = preferred === null;
+      const first =
+        preferred ??
+        (videoAfter ? SEEK_REPAIR_OFFSET_SECONDS : -SEEK_REPAIR_OFFSET_SECONDS);
+      const starts = frameTable?.frameStarts() ?? [];
+      for (const offset of [first, -first]) {
+        const landed = mediaTime + offset;
+        if (
+          isBufferedAt(element, landed) &&
+          staysInFrame(starts, mediaTime, landed, bounded)
+        ) {
+          return offset;
+        }
+      }
+      return null;
+    };
+
+    /**
+     * Sends the repair of a seek to `mediaTime`: one seek `offset` away, or to the target itself
+     * when `offset` is null. The store reads the landing of a seek 3 ms away as the target
+     * (repairLanding). A scrub sample gets one fastSeek. Returns false when the element refused
+     * the seek, which then keeps the seek that it has.
+     */
+    const sendRepair = (
+      element: PlaybackMediaElement,
+      mediaTime: number,
+      offset: number | null,
+    ): boolean => {
+      const landed = mediaTime + (offset ?? 0);
+      // The first frame callback after this seek can name another frame than the expected one.
+      if (firstFrameCheckPending && !movedBeforeFirstFrame) {
+        movedBeforeFirstFrame = !seekShowsExpectedFrame({
+          mediaTime: landed,
+          scrub: false,
+        });
+      }
+      // The repair is a seek of the store too, and it opens the doubt of the stop again (ADR
+      // 074).
+      forgetStopConfirmation();
+      try {
+        if (offset === null) {
+          // A frame of 6 ms and four ticks or less holds no seek 3 ms from the target, so the
+          // element that WebKit moved seeks to the target itself.
+          repairLanding = null;
+          element.currentTime = landed;
+          return true;
+        }
+        if (issuedFastSeek && typeof element.fastSeek === "function") {
+          repairLanding = null;
+          element.fastSeek(landed);
+          return true;
+        }
+        repairLanding = { element, target: mediaTime, landed };
+        element.currentTime = landed;
+        return true;
+      } catch {
+        repairLanding = null;
+        return false;
+      }
+    };
+
+    /**
      * Starts the seek that waits in the queue (ADR 022), as the `seeked` of the running seek does.
      * A queued seek that kept the playback running (SeekOptions.keepPlaying) starts on the element
      * that still plays, and issueSeek never pauses, so the playback goes on from its target.
@@ -1099,6 +1216,8 @@ export function createPlaybackStore(
       // frame is settled between the two, because the element reports `seeking` (ADR 074).
       forgetStopConfirmation();
       issuedTarget = entry.mediaTime;
+      issuedStallRepaired = false;
+      issuedSeekEnded = false;
       // A seek that keeps the playback running needs no repair of a moved position: the playback
       // moves it anyway (repairSeek). A seek that pauses has paused the element first.
       issuedKeepsPlaying = element.paused === false;
@@ -3442,6 +3561,8 @@ export function createPlaybackStore(
         repairLanding = null;
         issuedFastSeek = false;
         issuedTarget = null;
+        issuedStallRepaired = false;
+        issuedSeekEnded = false;
         issuedKeepsPlaying = false;
         calibratedMediaTime = null;
         lastPresentedMediaTime = null;
@@ -3549,6 +3670,8 @@ export function createPlaybackStore(
         forgetStopConfirmation();
         issuedFastSeek = false;
         issuedTarget = null;
+        issuedStallRepaired = false;
+        issuedSeekEnded = false;
         issuedKeepsPlaying = false;
         activeSourceRevisionKey = null;
         calibratedMediaTime = null;
@@ -4989,47 +5112,90 @@ export function createPlaybackStore(
         // keyframe, so one fastSeek repairs it. After WebKit moved the element, a seek back to
         // the target itself sometimes ended at once with no new frame (ADR 046, measurement 26),
         // so that repair goes 3 ms from the target too.
-        // The frame grid needs the calibration. Without it the seek goes after the target.
-        const origin = get().calibrationStatus === "ready" ? calibratedMediaTime : null;
-        const offset =
-          origin !== null
-            ? repairOffset(attachedSource, mediaTime - origin, videoAfter)
-            : videoAfter
-              ? SEEK_REPAIR_OFFSET_SECONDS
-              : -SEEK_REPAIR_OFFSET_SECONDS;
+        const offset = preferredRepairOffset(mediaTime, videoAfter);
         if (atTarget && offset === null) {
           // A frame of 6 ms and four ticks or less holds no seek 3 ms from its target.
           return;
         }
-        const landed = mediaTime + (offset ?? 0);
-        // The first frame callback after this seek can name another frame than the expected one.
-        if (firstFrameCheckPending && !movedBeforeFirstFrame) {
-          movedBeforeFirstFrame = !seekShowsExpectedFrame({
-            mediaTime: landed,
-            scrub: false,
-          });
+        sendRepair(element, mediaTime, offset);
+      },
+
+      repairStalledSeek: (
+        sourceRevisionKey: string,
+        element: PlaybackMediaElement,
+        mediaTime: number,
+        videoAfter = true,
+      ) => {
+        if (
+          !attachedSource ||
+          attachedElement !== element ||
+          getSourceRevisionKey(attachedSource) !== sourceRevisionKey ||
+          !get().isReady ||
+          isElementGone() ||
+          !Number.isFinite(mediaTime)
+        ) {
+          return;
         }
-        // The repair is a seek of the store too, and it opens the doubt of the stop again (ADR
-        // 074).
-        forgetStopConfirmation();
-        try {
+        // The seek ended, or a newer seek runs at another target, which the preview watches on
+        // its own.
+        if (
+          element.seeking !== true ||
+          Math.abs(element.currentTime - mediaTime) > SEEK_REPAIR_MATCH_SECONDS
+        ) {
+          return;
+        }
+        // WKWebView did not end a seek into buffered data, and every later seek of the store
+        // waits in the queue behind it (ADR 046, measurement 30). A seek that waits there is a
+        // new seek that the user asked for, so it starts.
+        if (queuedSeek !== null) {
+          const entry = queuedSeek;
+          if (Math.abs(entry.mediaTime - mediaTime) > SEEK_REPAIR_MATCH_SECONDS) {
+            startQueuedSeek(element);
+            return;
+          }
+          // The seek that waits goes within 1 ms of the position, where WebKit does not seek
+          // again (measurement 26), such as the exact seek at the release of a drag behind its
+          // last scrub sample. It becomes the repair: one seek 3 ms from its own target, inside
+          // the frame of that target, exact unless the request and the seek that runs are both
+          // scrub samples. With no safe place 3 ms away, the request starts as it is, so it is
+          // not lost.
+          const offset = safeRepairOffset(element, entry.mediaTime, videoAfter);
           if (offset === null) {
-            // A frame of 6 ms and four ticks or less holds no seek 3 ms from the target, so the
-            // element that WebKit moved seeks to the target itself.
-            repairLanding = null;
-            element.currentTime = landed;
+            startQueuedSeek(element);
             return;
           }
-          if (issuedFastSeek && typeof element.fastSeek === "function") {
-            repairLanding = null;
-            element.fastSeek(landed);
+          const sent = { target: issuedTarget, fastSeek: issuedFastSeek };
+          queuedSeek = null;
+          issuedTarget = entry.mediaTime;
+          issuedFastSeek = issuedFastSeek && entry.scrub;
+          if (!sendRepair(element, entry.mediaTime, offset)) {
+            queuedSeek = entry;
+            issuedTarget = sent.target;
+            issuedFastSeek = sent.fastSeek;
             return;
           }
-          repairLanding = { element, target: mediaTime, landed };
-          element.currentTime = landed;
-        } catch {
-          // The element keeps the seek that it has.
-          repairLanding = null;
+          issuedStallRepaired = true;
+          // A scrub sample that starts asks for its burst, as startQueuedSeek does (ADR 022).
+          if (entry.scrub) {
+            requestScrubBurst(entry.mediaTime);
+          }
+          return;
+        }
+        // Otherwise the last seek of the store gets one repair, 3 ms from its target. A seek that
+        // the repair sent lands away from that target, so it gets none. A seek that runs after the
+        // seek of the store ended is not a seek of the store. With no safe place 3 ms away yet,
+        // the next ask of the preview tries again, after an append made one.
+        if (
+          issuedStallRepaired ||
+          issuedSeekEnded ||
+          issuedTarget === null ||
+          Math.abs(issuedTarget - mediaTime) > SEEK_REPAIR_MATCH_SECONDS
+        ) {
+          return;
+        }
+        const offset = safeRepairOffset(element, mediaTime, videoAfter);
+        if (offset !== null && sendRepair(element, mediaTime, offset)) {
+          issuedStallRepaired = true;
         }
       },
 
@@ -5139,6 +5305,8 @@ export function createPlaybackStore(
         if (element.seeking === true) {
           return;
         }
+        // The element ended its seek, and a queued seek below starts a new one.
+        issuedSeekEnded = true;
 
         if (queuedSeek !== null) {
           startQueuedSeek(element);
@@ -5387,6 +5555,8 @@ export function createPlaybackStore(
         forgetStopConfirmation();
         issuedFastSeek = false;
         issuedTarget = null;
+        issuedStallRepaired = false;
+        issuedSeekEnded = false;
         issuedKeepsPlaying = false;
         scrubCue.stop();
         lastScrubAudioTarget = null;
