@@ -36,6 +36,7 @@ import {
   hasNominalFrameRate,
   hasVariableFrameRate,
   type PlaybackStore,
+  SAME_PRESENTATION_TOLERANCE_SECONDS,
 } from "./store";
 import { resolveTimecodeDisplay } from "./timecodeDisplay";
 import type {
@@ -636,8 +637,9 @@ describe("Playback Store & PTS Presentation Engine", () => {
       expect(store.getState().calibrationStatus).toBe("ready");
       expect(store.getState().presentedFrame?.inferredSourcePts).toBe("0");
 
-      // A distinct mediaTime identifies a distinct presentation even without presentedFrames.
-      store.getState().syncPresentedFrame(identityA, 0.00001, undefined, video);
+      // A mediaTime 10 ms later identifies a distinct presentation, even without
+      // presentedFrames. The time base of 1/25 s maps it to the same PTS.
+      store.getState().syncPresentedFrame(identityA, 0.01, undefined, video);
 
       // Calibration becomes unavailable
       expect(store.getState().calibrationStatus).toBe("unavailable");
@@ -663,6 +665,86 @@ describe("Playback Store & PTS Presentation Engine", () => {
       expect(store.getState().calibrationStatus).toBe("ready");
       expect(store.getState().presentedFrame?.inferredSourcePts).toBe("0");
     });
+
+    it("does not deny a source for one frame that WebKit reports 1e-7 s apart (ADR 083)", () => {
+      // A remux of an FLV to MP4: times in milliseconds, in a time base of 1/16000 s, and the
+      // first frame at 21 ms.
+      const remux: PlaybackSource = {
+        ...sourceA,
+        path: "/media/remux.mp4",
+        videoTimeBase: { n: 1, d: 16000 },
+        videoStartPts: "336" as Pts,
+        avgFrameRate: { n: 30, d: 1 },
+        rFrameRate: { n: 30, d: 1 },
+      };
+      const key = getSourceRevisionKey(remux);
+      const store = createPlaybackStore();
+      const video = createFakeVideo();
+      store.getState().attach(remux, video);
+      store.getState().syncReady(key, video);
+      store.getState().syncPresentedFrame(key, 0.021, 1, video);
+      expect(store.getState().calibrationStatus).toBe("ready");
+
+      // A seek that ends while the element plays, to the frame at 1.354 s. The double of the
+      // target lies just below that time, and WebKit reports the target cut to 1e-7 s. The next
+      // callback reports the same frame at its own time.
+      store.getState().syncPresentedFrame(key, 1.3539999, 40, video);
+      expect(store.getState().presentedFrame?.inferredSourcePts).toBe("21664");
+      store.getState().syncPresentedFrame(key, 1.354, 41, video);
+
+      expect(store.getState().calibrationStatus).toBe("ready");
+      expect(store.getState().presentedFrame).toEqual({
+        mediaTime: 1.354,
+        inferredSourcePts: "21664",
+      });
+      // The next frame infers its own PTS.
+      store.getState().syncPresentedFrame(key, 1.388, 42, video);
+      expect(store.getState().calibrationStatus).toBe("ready");
+      expect(store.getState().presentedFrame?.inferredSourcePts).toBe("22208");
+
+      // No denial of the source stays: a new attach of it calibrates.
+      store.getState().detach(key, video);
+      store.getState().attach(remux, createFakeVideo());
+      expect(store.getState().calibrationStatus).toBe("calibrating");
+    });
+
+    // The time base of 1/25 s maps the last two callbacks of each case to one PTS. Each case
+    // that ends unavailable first passes a pair inside the tolerance, which the rule denied
+    // before ADR 083, so every case fails with the exact comparison.
+    it.each([
+      { lead: [0], last: SAME_PRESENTATION_TOLERANCE_SECONDS / 2, status: "ready" },
+      { lead: [0], last: SAME_PRESENTATION_TOLERANCE_SECONDS, status: "ready" },
+      {
+        lead: [0, SAME_PRESENTATION_TOLERANCE_SECONDS / 2],
+        last: (5 * SAME_PRESENTATION_TOLERANCE_SECONDS) / 2,
+        status: "unavailable",
+      },
+      {
+        lead: [0, 0.04],
+        last: 0.04 - SAME_PRESENTATION_TOLERANCE_SECONDS / 2,
+        status: "ready",
+      },
+      {
+        lead: [0, 0.04, 0.04 - SAME_PRESENTATION_TOLERANCE_SECONDS / 2],
+        last: 0.04 - (5 * SAME_PRESENTATION_TOLERANCE_SECONDS) / 2,
+        status: "unavailable",
+      },
+    ])(
+      "applies the duplicate PTS rule only to callbacks further apart than the tolerance: $lead, $last",
+      ({ lead, last, status }) => {
+        const store = createPlaybackStore();
+        const video = createFakeVideo();
+        store.getState().attach(sourceA, video);
+        store.getState().syncReady(identityA, video);
+        lead.forEach((mediaTime, index) => {
+          store.getState().syncPresentedFrame(identityA, mediaTime, index + 1, video);
+        });
+        expect(store.getState().calibrationStatus).toBe("ready");
+
+        store.getState().syncPresentedFrame(identityA, last, lead.length + 1, video);
+        expect(store.getState().calibrationStatus).toBe(status);
+      },
+    );
 
     it.each([Number.NaN, Infinity, -1])(
       "makes calibration unavailable for invalid RVFC mediaTime %s",
@@ -2047,7 +2129,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       store.getState().attach(sourceA, video);
       store.getState().syncReady(identityA, video);
       store.getState().syncPresentedFrame(identityA, 0.0, 1, video);
-      store.getState().syncPresentedFrame(identityA, 0.00001, 2, video);
+      store.getState().syncPresentedFrame(identityA, 0.01, 2, video);
       expect(store.getState().calibrationStatus).toBe("unavailable");
 
       // Re-import of the same file: the element is detached and attached again
@@ -2097,7 +2179,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
 
       store.getState().attach(sourceA, videoA);
       store.getState().syncPresentedFrame(identityA, 0.0, 1, videoA);
-      store.getState().syncPresentedFrame(identityA, 0.00001, 2, videoA);
+      store.getState().syncPresentedFrame(identityA, 0.01, 2, videoA);
       expect(store.getState().calibrationStatus).toBe("unavailable");
 
       const videoB = createFakeVideo();
@@ -2111,7 +2193,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
 
       store.getState().attach(sourceA, video);
       store.getState().syncPresentedFrame(identityA, 0.0, 1, video);
-      store.getState().syncPresentedFrame(identityA, 0.00001, 2, video);
+      store.getState().syncPresentedFrame(identityA, 0.01, 2, video);
       expect(store.getState().calibrationStatus).toBe("unavailable");
 
       // The file changed on disk, so its revision key changed
@@ -14534,7 +14616,7 @@ describe("Recalibration (ADR 063)", () => {
       const store = createPlaybackStore();
       const video = attachLoaded(store);
       store.getState().syncPresentedFrame(key, 0, 1, video);
-      store.getState().syncPresentedFrame(key, 0.00001, 2, video);
+      store.getState().syncPresentedFrame(key, Number.NaN, 2, video);
       expect(store.getState().calibrationStatus).toBe("unavailable");
       expect(store.getState().canRecalibrate).toBe(false);
 

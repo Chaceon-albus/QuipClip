@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-08-31
 - Deciders: capric98
-- Amended by: ADR 039, ADR 046, ADR 052, ADR 063, ADR 074, ADR 075
+- Amended by: ADR 039, ADR 046, ADR 052, ADR 063, ADR 074, ADR 075, ADR 083
 
 ## Context
 
@@ -101,6 +101,11 @@ V1 precise PTS editing supports a source only under these assumptions:
 If distinct RVFC `mediaTime` values infer the same source PTS, QuipClip disables precise
 editing for that source. It does not synthesize a frame ordinal. An increased
 `presentedFrames` counter alone does not prove that the presentation timestamp changed.
+
+(Changed on 2026-12-16.) This rule does not read two successive callbacks whose `mediaTime`
+values are not more than 0.1 ms apart as distinct presentations (ADR 083). WebKit on macOS can
+report one frame two times, 1e-7 seconds apart, after a seek that ends while the element plays.
+Each callback still infers its own PTS.
 
 Calibration has three states: `calibrating`, `ready`, and `unavailable`. Missing RVFC
 support, missing `videoStartPts`, invalid timing metadata, an unsafe numeric conversion,

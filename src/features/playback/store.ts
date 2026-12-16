@@ -464,6 +464,30 @@ function playbackStopWindowSeconds(fps: Rational | null): number {
 export const ANCHOR_TOLERANCE_SECONDS = 1.0;
 
 /**
+ * Largest distance in seconds between the mediaTime values of two successive frame callbacks
+ * that the duplicate PTS rule of ADR 003 does not read as two distinct frames
+ * (syncPresentedFrame, ADR 083). A pair that infers one PTS and lies this close does not deny
+ * precise editing. Each callback still infers its own PTS, as before.
+ *
+ * WebKit on macOS can report one frame two times with two different values after a seek that
+ * ends while the element plays. The first callback gives the target of the seek, cut down to
+ * the time scale of WebKit, 1e-7 seconds. A later callback can give the time of the frame. When
+ * the target is the start of the frame, and the double of the target lies just below it, the
+ * two values are 1e-7 seconds apart, and they infer the same PTS. Before this tolerance, that
+ * pair denied precise editing for the source until the page loaded again.
+ *
+ * The value is 0.1 ms. It is 1000 times the time scale of WebKit. It is also far below the
+ * interval between two real frames: 1 ms at 1000 fps, and 4 ms for the shortest frames that
+ * ADR 046 describes.
+ *
+ * The rule compares the difference of the two double values with the double of 0.1 ms. Two
+ * decimal times that lie exactly 0.1 ms apart can lie a little more or a little less than that
+ * as doubles, for example 0.08 and 0.0801, so such a pair can fall on either side. The measured
+ * pairs lie 1e-7 seconds apart, far from this limit.
+ */
+export const SAME_PRESENTATION_TOLERANCE_SECONDS = 1e-4;
+
+/**
  * The playback rate of the muted play that shows the first frame (`primeFirstFrame`).
  *
  * At a quarter of the normal rate, each frame stays on screen four times as long. A frame callback
@@ -4958,9 +4982,14 @@ export function createPlaybackStore(
           return;
         }
 
-        // Detect duplicate inferred PTS on a distinct presented frame
+        // Detect duplicate inferred PTS on a distinct presented frame. Two callbacks that are not
+        // further apart than the tolerance are not distinct frames for this rule: WebKit can
+        // report one frame two times with two values after a seek that ends while the element
+        // plays (ADR 083).
         const isDistinctPresentation =
-          lastPresentedMediaTime !== null && mediaTime !== lastPresentedMediaTime;
+          lastPresentedMediaTime !== null &&
+          Math.abs(mediaTime - lastPresentedMediaTime) >
+            SAME_PRESENTATION_TOLERANCE_SECONDS;
 
         if (isDistinctPresentation && inferredPts === lastInferredPts) {
           // Distinct RVFC presented frames inferred the same source PTS -> disable precision.

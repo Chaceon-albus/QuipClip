@@ -104,6 +104,7 @@ document summarizes them and shows how the parts fit together.
 | [`080-let-a-preset-turn-on-adjust-and-seed-h264-with-flac.md`](../.agents/decisions/080-let-a-preset-turn-on-adjust-and-seed-h264-with-flac.md)                         | A preset can turn on Adjust, and a seed writes H.264 and 24-bit FLAC into MKV              |
 | [`081-open-the-main-window-at-a-size-that-a-16-9-picture-fills.md`](../.agents/decisions/081-open-the-main-window-at-a-size-that-a-16-9-picture-fills.md)               | The main window opens at a size where a 16:9 picture fills the preview area                |
 | [`082-open-the-main-window-at-the-width-of-the-transport-bar.md`](../.agents/decisions/082-open-the-main-window-at-the-width-of-the-transport-bar.md)                   | The main window opens at 1098 by 981, which shows the whole transport bar                  |
+| [`083-let-the-duplicate-pts-rule-skip-callbacks-within-0-1-ms.md`](../.agents/decisions/083-let-the-duplicate-pts-rule-skip-callbacks-within-0-1-ms.md)                 | Two frame callbacks within 0.1 ms are not two frames for the duplicate PTS rule            |
 
 ## Shape
 
