@@ -2033,8 +2033,9 @@ describe("timeline viewport module", () => {
 
     it("always writes a real page, on the left and on the right", () => {
       const scrollLeftPx = 1000;
-      // 1024 is the narrowest window, where the lead is 102.4px.
-      for (const widthPx of [1024, 1096, 1920]) {
+      // 1235 is the narrowest window (ADR 084), where the lead is 123.5px. 1024 was the
+      // narrowest window before it, where the lead is 102.4px.
+      for (const widthPx of [1024, 1096, 1235, 1920]) {
         const laneWidthPx = 4 * (widthPx - TIMELINE_GUTTER_WIDTH_PX);
         const leadPx = Math.max(
           TIMELINE_GUTTER_WIDTH_PX,

@@ -23,8 +23,9 @@
 //!
 //! For a picture of `16 × unit` by `9 × unit` logical pixels, the window is
 //! `16 × unit + OUTSIDE_WIDTH` wide and `9 × unit + OUTSIDE_HEIGHT` high ([`fitted_size`]).
-//! [`startup_size`] takes the smallest unit whose window shows the whole transport bar
-//! ([`TRANSPORT_BAR_FULL_WIDTH`], ADR 082). That size is the same on each screen that holds it.
+//! [`startup_size`] takes the smallest unit whose window shows the whole transport bar with
+//! Play in the middle ([`TRANSPORT_BAR_FULL_WIDTH`], ADR 082, ADR 084). That size is the same
+//! on each screen that holds it.
 //!
 //! # The numbers of the frontend
 //!
@@ -87,17 +88,21 @@ const OUTSIDE_HEIGHT: f64 = TITLE_BAR_HEIGHT
     + DEFAULT_TIMELINE_HEIGHT
     + STATUS_BAR_HEIGHT;
 
-/// The narrowest window, in logical pixels, in which the transport bar shows each of its
-/// controls and the duration of the segment (`SegmentDurationReadout.tsx`) with no part cut
-/// off (ADR 082).
+/// The narrowest window, in logical pixels, in which each control of the transport bar and the
+/// duration of the segment (`SegmentDurationReadout.tsx`) stay inside their column of the bar
+/// (ADR 082). The minimum width of the main window in each configuration file is this value
+/// (ADR 084).
 ///
-/// The duration shows at the right end of the bar after a Mark In. A measurement of each segment
-/// number from 1 to 99999 in a browser on macOS found the widest readout up to segment 9999:
-/// "Segment 2000 duration" in English, in a bar of 1094 pixels. A number of five digits needs
-/// up to 1102. When the window opens at its full width of 1098, such a readout can be cut off
-/// by up to 4 pixels. These widths are text widths, so no test can compare this constant with a
-/// source. A change to the controls of the bar needs a new measurement.
-const TRANSPORT_BAR_FULL_WIDTH: f64 = 1094.0;
+/// Play is alone in the centre column of the bar, and the two outer columns always have the
+/// same width, so Play is in the middle at each width. The right column ends with the duration
+/// after a Mark In, and it needs the most room. A measurement of each segment number from 1 to
+/// 99999 in a browser on macOS found the widest readout up to segment 9999: "Segment 2000
+/// duration" in English, in a bar of 1235 pixels. A number of five digits needs a bar of up to
+/// 1250. The two columns give up the missing width in equal parts, so such a readout goes past
+/// its column by up to 7.5 pixels at the minimum width, into the padding of 16 pixels at the end
+/// of the bar, and it still shows in full. These widths are text widths, so no test can compare
+/// this constant with a source. A change to the controls of the bar needs a new measurement.
+const TRANSPORT_BAR_FULL_WIDTH: f64 = 1235.0;
 
 /// Returns the size of the window whose preview frame holds a picture of `16 × unit` by
 /// `9 × unit` logical pixels, with no band at any side.
@@ -239,9 +244,10 @@ pub fn create<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
 mod tests {
     use super::*;
 
-    /// The minimum size of the main window in every configuration file.
+    /// The minimum size of the main window in every configuration file. The width is the full
+    /// width of the transport bar (ADR 084).
     const MINIMUM: LogicalSize<f64> = LogicalSize {
-        width: 1024.0,
+        width: TRANSPORT_BAR_FULL_WIDTH,
         height: 640.0,
     };
 
@@ -280,48 +286,58 @@ mod tests {
         (unit >= 1.0 && unit.fract() == 0.0 && fitted_size(unit) == window).then_some(unit)
     }
 
-    /// The size at start on each screen that holds it: unit 67.
+    /// The size at start on each screen that holds it: unit 76.
     const STARTUP: LogicalSize<f64> = LogicalSize {
-        width: 1098.0,
-        height: 981.0,
+        width: 1242.0,
+        height: 1062.0,
     };
 
     #[test]
     fn the_window_holds_26_by_378_pixels_that_are_not_picture() {
         assert_eq!(OUTSIDE_WIDTH, 26.0);
         assert_eq!(OUTSIDE_HEIGHT, 378.0);
-        assert_eq!(fitted_size(67.0), STARTUP);
+        assert_eq!(fitted_size(76.0), STARTUP);
     }
 
     #[test]
     fn the_size_at_start_is_the_narrowest_fitted_size_that_shows_the_transport_bar() {
-        // Unit 66 is 1082 wide, which cuts off the end of the widest measured duration readout.
-        assert!(fitted_size(66.0).width < TRANSPORT_BAR_FULL_WIDTH);
-        assert!(fitted_size(67.0).width >= TRANSPORT_BAR_FULL_WIDTH);
-        assert_eq!(unit_of(startup(1920.0, 1032.0)), Some(67.0));
+        // Unit 75 is 1226 wide, which puts the end of the widest measured duration readout past
+        // its column when Play is in the middle.
+        assert!(fitted_size(75.0).width < TRANSPORT_BAR_FULL_WIDTH);
+        assert!(fitted_size(76.0).width >= TRANSPORT_BAR_FULL_WIDTH);
+        assert_eq!(unit_of(startup(1920.0, 1200.0)), Some(76.0));
     }
 
     #[test]
     fn a_larger_minimum_height_raises_the_unit() {
-        // (1000 - 378) / 9 = 69.1, so the minimum height needs unit 70.
-        let minimum = size(1024.0, 1000.0);
+        // (1100 - 378) / 9 = 80.2, so the minimum height needs unit 81.
+        let minimum = size(MINIMUM.width, 1100.0);
         assert_eq!(
             startup_size(size(1920.0, 1200.0), minimum),
-            Some(fitted_size(70.0))
+            Some(fitted_size(81.0))
         );
-        assert_eq!(fitted_size(70.0), size(1146.0, 1008.0));
+        assert_eq!(fitted_size(81.0), size(1322.0, 1107.0));
     }
 
     #[test]
-    fn a_full_hd_screen_gets_a_window_that_a_16_9_picture_fills() {
-        // 1920 by 1080 at a scale of 1, less a task bar of 48.
-        let window = startup(1920.0, 1032.0);
+    fn a_screen_of_1920_by_1200_gets_a_window_that_a_16_9_picture_fills() {
+        // 1920 by 1200 at a scale of 1, less a task bar of 48.
+        let window = startup(1920.0, 1152.0);
         assert_eq!(window, STARTUP);
         // The content box of the frame: the preview area less the border of the frame.
         let picture_width = window.width - OUTSIDE_WIDTH;
         let picture_height = window.height - OUTSIDE_HEIGHT;
-        assert_eq!((picture_width, picture_height), (1072.0, 603.0));
+        assert_eq!((picture_width, picture_height), (1216.0, 684.0));
         assert_eq!(picture_width * 9.0, picture_height * 16.0);
+    }
+
+    #[test]
+    fn a_full_hd_screen_cuts_the_height_to_its_work_area() {
+        // 1920 by 1080 at a scale of 1, less a task bar of 48 on Windows, or less a menu bar of
+        // 25 on macOS. The window keeps the width of the transport bar, and the picture shows
+        // with a band at each side.
+        assert_eq!(startup(1920.0, 1032.0), size(1242.0, 1032.0));
+        assert_eq!(startup(1920.0, 1055.0), size(1242.0, 1055.0));
     }
 
     #[test]
@@ -332,37 +348,39 @@ mod tests {
 
     #[test]
     fn a_screen_that_holds_the_size_only_with_no_margin_gets_it() {
-        assert_eq!(startup(1098.0, 981.0), STARTUP);
-        assert_eq!(startup(1098.4, 981.9), STARTUP);
+        assert_eq!(startup(1242.0, 1062.0), STARTUP);
+        assert_eq!(startup(1242.4, 1062.9), STARTUP);
     }
 
     #[test]
     fn a_narrow_screen_cuts_the_width_to_its_work_area() {
-        // A portrait screen of 1080 by 1920. The picture is then limited by the width, and the
-        // preview area shows a band above and below it.
-        assert_eq!(startup(1080.0, 1872.0), size(1080.0, 981.0));
+        // A work area between the minimum width and the width at start.
+        assert_eq!(startup(1240.0, 1200.0), size(1240.0, 1062.0));
     }
 
     #[test]
     fn a_fraction_of_a_pixel_in_the_work_area_gives_whole_pixels() {
         // 1920 by 1032 physical pixels at a scale of 1.25.
         let window = startup(1536.0, 825.6);
-        assert_eq!(window, size(1098.0, 825.0));
+        assert_eq!(window, size(1242.0, 825.0));
     }
 
     #[test]
     fn a_low_screen_keeps_the_width_at_the_height_of_its_work_area() {
         // A notebook screen of 1512 by 982 with the menu bar and the Dock.
-        assert_eq!(startup(1512.0, 870.0), size(1098.0, 870.0));
-        assert_eq!(startup(1512.0, 944.0), size(1098.0, 944.0));
-        assert_eq!(startup(1512.0, 980.0), size(1098.0, 980.0));
+        assert_eq!(startup(1512.0, 870.0), size(1242.0, 870.0));
+        assert_eq!(startup(1512.0, 944.0), size(1242.0, 944.0));
+        // A work area one pixel lower than the size at start.
+        assert_eq!(startup(1920.0, 1061.0), size(1242.0, 1061.0));
     }
 
     #[test]
     fn a_screen_below_the_minimum_size_gets_the_minimum_size() {
-        assert_eq!(startup(1280.0, 600.0), size(1098.0, 640.0));
-        assert_eq!(startup(1000.0, 700.0), size(1024.0, 700.0));
-        assert_eq!(startup(800.0, 500.0), size(1024.0, 640.0));
+        assert_eq!(startup(1280.0, 600.0), size(1242.0, 640.0));
+        assert_eq!(startup(1000.0, 700.0), size(1235.0, 700.0));
+        assert_eq!(startup(800.0, 500.0), size(1235.0, 640.0));
+        // A portrait screen of 1080 by 1920 gets a window wider than its work area.
+        assert_eq!(startup(1080.0, 1872.0), size(1235.0, 1062.0));
     }
 
     #[test]
@@ -397,7 +415,7 @@ mod tests {
         ] {
             // The width of the transport bar still sets the unit.
             assert_eq!(
-                startup_size(size(1920.0, 1032.0), minimum),
+                startup_size(size(1920.0, 1152.0), minimum),
                 Some(STARTUP),
                 "minimum {minimum:?}"
             );
@@ -487,6 +505,9 @@ mod tests {
 
     #[test]
     fn every_configuration_has_the_minimum_size_of_these_tests() {
+        // The minimum width is the full width of the transport bar. In a narrower window, the
+        // widest duration readout would go past its column (ADR 084).
+        assert_eq!(MINIMUM.width, TRANSPORT_BAR_FULL_WIDTH);
         for source in CONFIGURATIONS {
             let window = main_window_config(source);
             assert_eq!(window["minWidth"].as_f64(), Some(MINIMUM.width));

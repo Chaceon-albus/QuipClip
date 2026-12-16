@@ -158,8 +158,8 @@ export function StatusBar() {
   // item, such as `1920 × 1080 · 29.97 fps`.
   //
   // The footer is a size container, so the text of the least important items collapses
-  // first when the bar is narrow. The window is never narrower than 1024px, and at that
-  // width every item shows its text. Below 56rem (896px), the ready or pending FFmpeg label
+  // first when the bar is narrow. The window is never narrower than 1235px (ADR 084), and
+  // at that width every item shows its text. Below 56rem (896px), the ready or pending FFmpeg label
   // becomes a status dot. Below 48rem (768px), the playback-position chip and a warning
   // FFmpeg chip keep only their icons. A collapsed label stays in the accessibility tree as
   // `sr-only` text, so the accessible name of each item does not change.

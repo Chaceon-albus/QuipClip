@@ -514,25 +514,22 @@ export function TransportBar() {
   const playProgramStateId = useId();
 
   /*
-   * The bar is three columns. The play group sits in the centre column, so the group is in the
-   * middle of the window at every width. The left column holds the history and the mark
-   * groups, packed against the play group, and the right column holds the segment group and
-   * the mute toggle with the volume slider, packed the same way, and the segment duration at
-   * its right end. The duration takes the free space of that column, so it moves no other
-   * control when it shows or hides. The two outer columns are one fraction each, so they are
-   * always of equal width, which is what keeps the centre column centred. At the minimum
-   * window width of 1024 px, each outer column is 410 px wide. The left one holds 375 px of
-   * controls in English and 388 px in Chinese. The right one holds 274 px of controls, and
-   * 404 px with the widest duration label, "New segment duration", in English, and 376 px in
-   * Chinese. The volume slider takes 84 px of that, its 80 px and the 4 px gap after the
-   * toggle. The Export Frame button (ADR 069) adds 56 px to the right column, its 40 px and
-   * the 16 px gap after it; those figures do not count it. A column never shrinks below its
-   * content, so a longer label moves the play group off the centre and does not make the
-   * controls overlap.
+   * The bar is three columns, and Play is alone in the centre column. The two outer columns
+   * are one fraction each, with no minimum from their content (`minmax(0, 1fr)`). They always
+   * have the same width, so Play is in the middle of the window at every width, and no
+   * content of an outer column moves it (ADR 084). The left column holds the history and the
+   * mark groups and ends with Previous step. The right column starts with Next step and Play
+   * Program, and then holds the segment group, Export Frame, the mute toggle with the volume
+   * slider, and the segment duration at its right end. The duration takes the free space of
+   * that column, so it moves no other control when it shows or hides.
    *
-   * The Play Program button at the right end of the play group (ADR 074) is not in those
-   * figures. With it, Play is 24 px to the left of the middle of the window, half of that
-   * button and its gap, and each outer column is 24 px narrower.
+   * Content that is wider than its column goes past the column, so the minimum width of the
+   * window holds the widest content: 1235 px (`TRANSPORT_BAR_FULL_WIDTH` in
+   * `src-tauri/src/main_window.rs`). At that width each outer column is 571.5 px wide. The left
+   * one holds 431 px of controls in English and 444 px in Chinese. The right one holds 434 px
+   * of controls. With the widest duration up to segment 9999, "Segment 2000 duration" in
+   * English, it holds 571.2 px. In Chinese the duration is narrower, and the right column holds
+   * 544 px with it.
    *
    * Every button is 40 px high, and Play is 44 px. A button with its label under the icon
    * takes the 40 px row size, with the flex direction and the padding changed for the stack,
@@ -546,7 +543,7 @@ export function TransportBar() {
    * (`src-tauri/src/main_window.rs`, ADR 081), and `startupWindowSize.test.ts` compares the two.
    */
   return (
-    <section className="grid h-[72px] shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-4 border-y border-border bg-background px-4 select-none">
+    <section className="grid h-[72px] shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 border-y border-border bg-background px-4 select-none">
       <div className="flex items-center justify-end gap-4">
         {/* Group 1: History (Undo / Redo with icon over label) */}
         <div className="flex items-center gap-1">
@@ -747,12 +744,12 @@ export function TransportBar() {
         </div>
 
         <Separator orientation="vertical" className="h-8 bg-border" />
-      </div>
 
-      {/* Group 3: Playback Controls (Previous / Next nominal step, Play/Pause, Play Program),
-          in the centre column. The two step buttons repeat while they are held
-          (FrameStepButton). */}
-      <div className="flex items-center gap-2">
+        {/* Group 3: Playback Controls (Previous / Next nominal step, Play/Pause, Play
+            Program). Play is alone in the centre column, so it is in the middle of the bar.
+            Previous step ends the left column and Next step starts the right one, each with
+            the gap of the bar from Play. The two step buttons repeat while they are held
+            (FrameStepButton). */}
         <FrameStepButton
           delta={-1}
           disabled={isStepDisabled}
@@ -762,113 +759,115 @@ export function TransportBar() {
         >
           <ChevronLeft className="size-4" />
         </FrameStepButton>
-
-        {/* The two glyphs share one grid cell, and the one of the other state is transparent
-            and a little smaller. A change of state cross-fades them, so the glyph does not
-            jump, and the name changes at once. Reduced motion keeps the fade and drops the
-            scale: a change of opacity is not motion (stepFadeModel). The button is the one
-            transport control that shows its press with a movement as well as a colour, a 4%
-            scale while it is enabled, because it is the main control of the bar. Reduced
-            motion drops that scale too. A scale moves nothing around the button. */}
-        <Tooltip>
-          <TooltipTrigger asChild>
-            {/* The span is the tooltip trigger while the button is disabled, as for the edit
-                buttons, so the reason of a decode stall can show. */}
-            <span className="inline-flex">
-              <Button
-                size="tool-icon-lg"
-                disabled={playButton.disabled}
-                onMouseDown={preventFocusOnMouseDown}
-                onClick={pressPlay}
-                className="shadow-xs transition-[color,background-color,border-color,box-shadow,opacity,scale] motion-safe:enabled:active:scale-[0.96]"
-                aria-label={playLabel}
-                aria-describedby={playReasonId}
-                aria-keyshortcuts={playShortcut?.aria}
-              >
-                <span className="grid place-items-center">
-                  <Play
-                    className={cn(
-                      PLAY_GLYPH_CLASS,
-                      playButton.showsPause
-                        ? PLAY_GLYPH_HIDDEN_CLASS
-                        : PLAY_GLYPH_SHOWN_CLASS,
-                    )}
-                  />
-                  <Pause
-                    className={cn(
-                      PLAY_GLYPH_CLASS,
-                      playButton.showsPause
-                        ? PLAY_GLYPH_SHOWN_CLASS
-                        : PLAY_GLYPH_HIDDEN_CLASS,
-                    )}
-                  />
-                </span>
-              </Button>
-              <span id={playReasonId} className="sr-only">
-                {playReasonText}
-              </span>
-            </span>
-          </TooltipTrigger>
-          <ShortcutTooltipContent
-            label={playLabel}
-            keys={playShortcut?.keys}
-            reason={playReasonText}
-          />
-        </Tooltip>
-
-        <FrameStepButton
-          delta={1}
-          disabled={isStepDisabled}
-          label={t("transport.action.nextStep")}
-          shortcut={nextStepShortcut}
-          reason={reasonText(stepReason)}
-        >
-          <ChevronRight className="size-4" />
-        </FrameStepButton>
-
-        {/* Play Program (ADR 074): a click plays the segments of the export in the export
-            order, and a click with Shift plays only the joins. The button is a toggle: it is
-            pressed from the start of a run to its end, also between two parts and while a clip
-            loads, and a click then ends the run. The name stays the same in both states, and
-            the state line of the run is the second line of the tooltip and the description of
-            the button, as the other states of the bar are. The span is the tooltip trigger
-            while the button is disabled, as for the edit buttons. */}
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <span className="inline-flex">
-              <Button
-                variant="tool-ghost"
-                size="tool-icon"
-                disabled={isPlayProgramDisabled}
-                onMouseDown={preventFocusOnMouseDown}
-                onClick={pressPlayProgram}
-                className="aria-pressed:bg-muted aria-pressed:text-foreground aria-pressed:hover:bg-secondary-hover aria-pressed:active:bg-[color-mix(in_oklab,var(--secondary-hover),var(--foreground)_5%)]"
-                aria-label={t("transport.action.playProgram")}
-                aria-pressed={hasProgramRun}
-                aria-describedby={playProgramStateId}
-                aria-keyshortcuts={
-                  [playProgramShortcut?.aria, playJoinsShortcut?.aria]
-                    .filter((value) => value !== undefined && value !== "")
-                    .join(" ") || undefined
-                }
-              >
-                <ListVideo className="size-4" />
-              </Button>
-              {/* A live region, so assistive technology reads each new part of a run. */}
-              <span id={playProgramStateId} className="sr-only" role="status">
-                {programStateText}
-              </span>
-            </span>
-          </TooltipTrigger>
-          <ShortcutTooltipContent
-            label={t("transport.action.playProgram")}
-            keys={playProgramShortcut?.keys}
-            reason={programStateText ?? t("transport.action.playJoinsHint")}
-          />
-        </Tooltip>
       </div>
 
+      {/* The two glyphs share one grid cell, and the one of the other state is transparent
+          and a little smaller. A change of state cross-fades them, so the glyph does not
+          jump, and the name changes at once. Reduced motion keeps the fade and drops the
+          scale: a change of opacity is not motion (stepFadeModel). The button is the one
+          transport control that shows its press with a movement as well as a colour, a 4%
+          scale while it is enabled, because it is the main control of the bar. Reduced
+          motion drops that scale too. A scale moves nothing around the button. */}
+      <Tooltip>
+        <TooltipTrigger asChild>
+          {/* The span is the tooltip trigger while the button is disabled, as for the edit
+              buttons, so the reason of a decode stall can show. */}
+          <span className="inline-flex">
+            <Button
+              size="tool-icon-lg"
+              disabled={playButton.disabled}
+              onMouseDown={preventFocusOnMouseDown}
+              onClick={pressPlay}
+              className="shadow-xs transition-[color,background-color,border-color,box-shadow,opacity,scale] motion-safe:enabled:active:scale-[0.96]"
+              aria-label={playLabel}
+              aria-describedby={playReasonId}
+              aria-keyshortcuts={playShortcut?.aria}
+            >
+              <span className="grid place-items-center">
+                <Play
+                  className={cn(
+                    PLAY_GLYPH_CLASS,
+                    playButton.showsPause
+                      ? PLAY_GLYPH_HIDDEN_CLASS
+                      : PLAY_GLYPH_SHOWN_CLASS,
+                  )}
+                />
+                <Pause
+                  className={cn(
+                    PLAY_GLYPH_CLASS,
+                    playButton.showsPause
+                      ? PLAY_GLYPH_SHOWN_CLASS
+                      : PLAY_GLYPH_HIDDEN_CLASS,
+                  )}
+                />
+              </span>
+            </Button>
+            <span id={playReasonId} className="sr-only">
+              {playReasonText}
+            </span>
+          </span>
+        </TooltipTrigger>
+        <ShortcutTooltipContent
+          label={playLabel}
+          keys={playShortcut?.keys}
+          reason={playReasonText}
+        />
+      </Tooltip>
+
       <div className="flex items-center justify-start gap-4">
+        <div className="flex items-center gap-2">
+          <FrameStepButton
+            delta={1}
+            disabled={isStepDisabled}
+            label={t("transport.action.nextStep")}
+            shortcut={nextStepShortcut}
+            reason={reasonText(stepReason)}
+          >
+            <ChevronRight className="size-4" />
+          </FrameStepButton>
+
+          {/* Play Program (ADR 074): a click plays the segments of the export in the export
+              order, and a click with Shift plays only the joins. The button is a toggle: it is
+              pressed from the start of a run to its end, also between two parts and while a clip
+              loads, and a click then ends the run. The name stays the same in both states, and
+              the state line of the run is the second line of the tooltip and the description of
+              the button, as the other states of the bar are. The span is the tooltip trigger
+              while the button is disabled, as for the edit buttons. */}
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span className="inline-flex">
+                <Button
+                  variant="tool-ghost"
+                  size="tool-icon"
+                  disabled={isPlayProgramDisabled}
+                  onMouseDown={preventFocusOnMouseDown}
+                  onClick={pressPlayProgram}
+                  className="aria-pressed:bg-muted aria-pressed:text-foreground aria-pressed:hover:bg-secondary-hover aria-pressed:active:bg-[color-mix(in_oklab,var(--secondary-hover),var(--foreground)_5%)]"
+                  aria-label={t("transport.action.playProgram")}
+                  aria-pressed={hasProgramRun}
+                  aria-describedby={playProgramStateId}
+                  aria-keyshortcuts={
+                    [playProgramShortcut?.aria, playJoinsShortcut?.aria]
+                      .filter((value) => value !== undefined && value !== "")
+                      .join(" ") || undefined
+                  }
+                >
+                  <ListVideo className="size-4" />
+                </Button>
+                {/* A live region, so assistive technology reads each new part of a run. */}
+                <span id={playProgramStateId} className="sr-only" role="status">
+                  {programStateText}
+                </span>
+              </span>
+            </TooltipTrigger>
+            <ShortcutTooltipContent
+              label={t("transport.action.playProgram")}
+              keys={playProgramShortcut?.keys}
+              reason={programStateText ?? t("transport.action.playJoinsHint")}
+            />
+          </Tooltip>
+        </div>
+
         <Separator orientation="vertical" className="h-8 bg-border" />
 
         {/* Group 4: Current segment (Finish / Delete, icon over label) */}

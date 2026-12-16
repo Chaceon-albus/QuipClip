@@ -4,6 +4,7 @@
 - Date: 2026-12-16
 - Deciders: capric98
 - Amends: ADR 081
+- Amended by: ADR 084
 
 ## Context
 
@@ -71,6 +72,14 @@ The size at start is the window of the smallest whole unit that is not narrower 
 not smaller than the minimum size of the configuration. That is unit 67, a window of 1098 by
 981 with a picture of 1072 by 603. `TRANSPORT_BAR_FULL_WIDTH` in
 `src-tauri/src/main_window.rs` holds 1094, the width for the widest readout up to segment 9999.
+
+(Changed on 2026-12-16.) ADR 084 keeps Play in the middle of the transport bar at each width.
+`TRANSPORT_BAR_FULL_WIDTH` and the minimum width of the window are now 1235, so the minimum
+size is 1235 by 640, and the window cannot be narrower than the bar. The size at start and the
+configured size are unit 76, a window of 1242 by 1062. The rule of this section does not
+change. The widths, the minimum size and the configured size in the rest of this record are
+those before ADR 084. A readout that this record calls cut off by up to 4 pixels went into the
+padding of 16 pixels at the end of the bar, and it still showed in full.
 
 A larger screen gets the same size. On a screen that does not hold it, each axis is cut to the
 work area, and then raised to the minimum size of 1024 by 640. ADR 081 left a margin of 24

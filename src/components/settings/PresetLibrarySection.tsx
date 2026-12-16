@@ -173,8 +173,8 @@ function FieldLabel({ htmlFor, children }: { htmlFor: string; children: ReactNod
  *
  * In the open list the span is a flex item too, because `SelectItem` makes the text span of
  * each item a flex container. The list shows the full label only because it grows to the width
- * of its widest item, and the minimum window width of 1024 px leaves room for that. In a window
- * too narrow for the list, the label in the list gets an ellipsis as well.
+ * of its widest item. In a window too narrow for the list, the label in the list gets an
+ * ellipsis as well.
  */
 function EncoderOptionLabel({ children }: { children: ReactNode }) {
   return <span className="truncate">{children}</span>;

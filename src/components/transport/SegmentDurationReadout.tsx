@@ -46,10 +46,10 @@ function useSettledDuration(presented: SegmentDurationValue): string | null {
  * Both lines keep to the right edge, and the duration has monospace tabular figures and the
  * width of the timecode placeholder of the source, so the digits do not move while the value
  * counts. The block is the last item of the column and takes the free space on its left
- * (`ml-auto`). In a bar that is wide enough for side columns of equal width, it moves no other
- * control when it shows or hides. In a narrower bar, such as the window at start (ADR 082), the
- * controls move to the left while it shows. The size of the window at start depends on the
- * width of this block (`TRANSPORT_BAR_FULL_WIDTH` in `src-tauri/src/main_window.rs`).
+ * (`ml-auto`). The width of the column does not depend on its content, so the block moves no
+ * other control when it shows or hides (ADR 084). The minimum width of the window and the size
+ * of the window at start depend on the width of this block (`TRANSPORT_BAR_FULL_WIDTH` in
+ * `src-tauri/src/main_window.rs`).
  */
 function DurationBlock({
   label,
