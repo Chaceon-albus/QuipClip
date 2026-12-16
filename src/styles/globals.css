@@ -612,7 +612,8 @@
  *
  * A modal overlay starts below this height, and a dialog centres in the area under it
  * (`components/ui/dialog.tsx`, `ConfirmDialog`). The user can therefore still move the main
- * window while a dialog is open. */
+ * window while a dialog is open. The frame of a file drag also starts below this height
+ * (`DropOverlay.tsx`), so it does not enclose the title bar or the macOS window buttons. */
 :root {
   --title-bar-height: 0px;
 }

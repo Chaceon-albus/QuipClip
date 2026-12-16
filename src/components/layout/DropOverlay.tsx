@@ -5,11 +5,18 @@ import { presentDropOverlay } from "./fileDropPresenter";
 import { useFileDropOpen } from "./useFileDropOpen";
 
 /**
- * The frame that covers the window while the user drags a file over it, and the listener
- * that opens the file on a drop.
+ * The frame that covers the window under the title bar while the user drags a file over the
+ * window, and the listener that opens the file on a drop.
  *
  * Mount it once, in the application shell. It holds the drag state itself, so a drag renders
  * this component and not the shell around it.
+ *
+ * The frame starts below the title bar (`--title-bar-height` in `globals.css`), as the scrim
+ * of a modal dialog does. It therefore does not enclose the title bar, or the macOS window
+ * buttons that the system draws over the bar (ADR 020). The card of the message centres in
+ * the area under the bar, as a dialog does. The frame only shows the drag: the drag-drop
+ * events of the web view decide the drop, so a drop on the title bar follows the same rules
+ * as a drop anywhere else in the window.
  *
  * A screen reader can skip a live region that mounts with its text already in it. The
  * status element therefore stays mounted for the life of the component, and only its text
@@ -47,7 +54,7 @@ export function DropOverlay() {
         <div
           aria-hidden="true"
           className={cn(
-            "pointer-events-none fixed inset-0 z-40 m-2 grid animate-in place-items-center rounded-xl border-2 border-dashed duration-(--motion-base) ease-enter fade-in-0",
+            "pointer-events-none fixed inset-x-0 top-(--title-bar-height) bottom-0 z-40 m-2 grid animate-in place-items-center rounded-xl border-2 border-dashed duration-(--motion-base) ease-enter fade-in-0",
             supported
               ? "border-primary bg-primary/10"
               : "border-destructive bg-destructive/10",
