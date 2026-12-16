@@ -103,6 +103,7 @@ document summarizes them and shows how the parts fit together.
 | [`079-place-the-cue-pcm-after-a-jump-of-the-audio-timestamps.md`](../.agents/decisions/079-place-the-cue-pcm-after-a-jump-of-the-audio-timestamps.md)                   | The PCM of the step cue follows a jump of the audio timestamps of more than 5 ms           |
 | [`080-let-a-preset-turn-on-adjust-and-seed-h264-with-flac.md`](../.agents/decisions/080-let-a-preset-turn-on-adjust-and-seed-h264-with-flac.md)                         | A preset can turn on Adjust, and a seed writes H.264 and 24-bit FLAC into MKV              |
 | [`081-open-the-main-window-at-a-size-that-a-16-9-picture-fills.md`](../.agents/decisions/081-open-the-main-window-at-a-size-that-a-16-9-picture-fills.md)               | The main window opens at a size where a 16:9 picture fills the preview area                |
+| [`082-open-the-main-window-at-the-width-of-the-transport-bar.md`](../.agents/decisions/082-open-the-main-window-at-the-width-of-the-transport-bar.md)                   | The main window opens at 1098 by 981, which shows the whole transport bar                  |
 
 ## Shape
 
@@ -141,9 +142,11 @@ Rust owns every operation that touches the file system, starts a process, or dow
 file. The frontend owns presentation and the edit state.
 
 Rust also builds the main window. No configuration file creates it. The setup hook builds it
-at a size where a 16:9 picture fills the preview area, as far as the work area of the primary
-monitor allows. `src-tauri/src/main_window.rs` computes that size from the fixed heights of
-the shell, and a frontend test compares the two sides. See ADR 081.
+at the narrowest size that shows the whole transport bar. A 16:9 picture fills the preview
+area at that size. The work area of the primary monitor can make the window smaller.
+`src-tauri/src/main_window.rs` computes the size from the fixed heights of the shell and a
+measured width of the transport bar. A frontend test compares the heights with their sources.
+See ADR 081 and ADR 082.
 
 ## Localization
 

@@ -23,7 +23,8 @@
 //!
 //! For a picture of `16 × unit` by `9 × unit` logical pixels, the window is
 //! `16 × unit + OUTSIDE_WIDTH` wide and `9 × unit + OUTSIDE_HEIGHT` high ([`fitted_size`]).
-//! [`startup_size`] takes the largest unit that the work area of the screen holds.
+//! [`startup_size`] takes the smallest unit whose window shows the whole transport bar
+//! ([`TRANSPORT_BAR_FULL_WIDTH`], ADR 082). That size is the same on each screen that holds it.
 //!
 //! # The numbers of the frontend
 //!
@@ -86,14 +87,17 @@ const OUTSIDE_HEIGHT: f64 = TITLE_BAR_HEIGHT
     + DEFAULT_TIMELINE_HEIGHT
     + STATUS_BAR_HEIGHT;
 
-/// The largest unit of the size at start. It gives a picture of 1280 by 720 in a window of
-/// 1306 by 1098. A larger screen gets no larger window: the size at start is a size to begin
-/// with, and the user makes the window larger when the work needs it.
-const MAX_PICTURE_UNIT: f64 = 80.0;
-
-/// The part of each axis of the work area that the size at start leaves free, in logical
-/// pixels. The window is centred, so half of it shows at each side.
-const SCREEN_MARGIN: f64 = 24.0;
+/// The narrowest window, in logical pixels, in which the transport bar shows each of its
+/// controls and the duration of the segment (`SegmentDurationReadout.tsx`) with no part cut
+/// off (ADR 082).
+///
+/// The duration shows at the right end of the bar after a Mark In. A measurement of each segment
+/// number from 1 to 99999 in a browser on macOS found the widest readout up to segment 9999:
+/// "Segment 2000 duration" in English, in a bar of 1094 pixels. A number of five digits needs
+/// up to 1102. When the window opens at its full width of 1098, such a readout can be cut off
+/// by up to 4 pixels. These widths are text widths, so no test can compare this constant with a
+/// source. A change to the controls of the bar needs a new measurement.
+const TRANSPORT_BAR_FULL_WIDTH: f64 = 1094.0;
 
 /// Returns the size of the window whose preview frame holds a picture of `16 × unit` by
 /// `9 × unit` logical pixels, with no band at any side.
@@ -102,14 +106,6 @@ fn fitted_size(unit: f64) -> LogicalSize<f64> {
         PICTURE_WIDTH_UNITS * unit + OUTSIDE_WIDTH,
         PICTURE_HEIGHT_UNITS * unit + OUTSIDE_HEIGHT,
     )
-}
-
-/// Returns the largest whole unit whose fitted size is not larger than the given size. The
-/// result is less than 1 when no picture fits.
-fn largest_unit_in(width: f64, height: f64) -> f64 {
-    ((width - OUTSIDE_WIDTH) / PICTURE_WIDTH_UNITS)
-        .min((height - OUTSIDE_HEIGHT) / PICTURE_HEIGHT_UNITS)
-        .floor()
 }
 
 /// Returns the smallest whole unit whose fitted size is not smaller than the given size. It is
@@ -124,18 +120,14 @@ fn smallest_unit_for(width: f64, height: f64) -> f64 {
 /// Returns the size of the main window at start, in logical pixels, or `None` when the work
 /// area is not a size: an axis that is not finite or is less than one pixel.
 ///
-/// The result is the fitted size ([`fitted_size`]) of the largest unit that these three limits
-/// allow:
+/// The result is the fitted size ([`fitted_size`]) of the smallest unit whose window is not
+/// narrower than [`TRANSPORT_BAR_FULL_WIDTH`] and not smaller than the minimum size. A larger
+/// screen gets no larger window: the size at start is a size to begin with, and the user makes
+/// the window larger when the work needs it.
 ///
-/// - The window leaves [`SCREEN_MARGIN`] of each axis of the work area free.
-/// - The unit is not more than [`MAX_PICTURE_UNIT`].
-/// - The window is not smaller than the minimum size.
-///
-/// When no unit satisfies the three, the screen is too small for a window that the picture
-/// fills, or it holds one only with no margin. The result is then the smallest fitted size
-/// that the minimum size allows, with each axis cut to the work area and then raised to the
-/// minimum size. A window with a cut height shows the picture with a band at each side. The
-/// narrow width keeps that band small.
+/// Each axis of that size is cut to the work area and then raised to the minimum size. A
+/// screen that holds the fitted size keeps it whole. A window with a cut height and the full
+/// width shows the picture with a band at each side.
 ///
 /// The width and the height of the result are whole numbers when those of the minimum size
 /// are.
@@ -168,23 +160,13 @@ pub(crate) fn startup_size(
         0.0
     };
 
-    let smallest_unit = smallest_unit_for(minimum_width, minimum_height);
-    let unit = largest_unit_in(
-        work_area.width - SCREEN_MARGIN,
-        work_area.height - SCREEN_MARGIN,
-    )
-    .min(MAX_PICTURE_UNIT);
-    if unit >= smallest_unit {
-        return Some(fitted_size(unit));
-    }
-
-    let smallest = fitted_size(smallest_unit);
+    let fitted = fitted_size(smallest_unit_for(
+        minimum_width.max(TRANSPORT_BAR_FULL_WIDTH),
+        minimum_height,
+    ));
     Some(LogicalSize::new(
-        smallest
-            .width
-            .min(work_area.width.floor())
-            .max(minimum_width),
-        smallest
+        fitted.width.min(work_area.width.floor()).max(minimum_width),
+        fitted
             .height
             .min(work_area.height.floor())
             .max(minimum_height),
@@ -298,71 +280,87 @@ mod tests {
         (unit >= 1.0 && unit.fract() == 0.0 && fitted_size(unit) == window).then_some(unit)
     }
 
+    /// The size at start on each screen that holds it: unit 67.
+    const STARTUP: LogicalSize<f64> = LogicalSize {
+        width: 1098.0,
+        height: 981.0,
+    };
+
     #[test]
     fn the_window_holds_26_by_378_pixels_that_are_not_picture() {
         assert_eq!(OUTSIDE_WIDTH, 26.0);
         assert_eq!(OUTSIDE_HEIGHT, 378.0);
-        assert_eq!(fitted_size(80.0), size(1306.0, 1098.0));
+        assert_eq!(fitted_size(67.0), STARTUP);
+    }
+
+    #[test]
+    fn the_size_at_start_is_the_narrowest_fitted_size_that_shows_the_transport_bar() {
+        // Unit 66 is 1082 wide, which cuts off the end of the widest measured duration readout.
+        assert!(fitted_size(66.0).width < TRANSPORT_BAR_FULL_WIDTH);
+        assert!(fitted_size(67.0).width >= TRANSPORT_BAR_FULL_WIDTH);
+        assert_eq!(unit_of(startup(1920.0, 1032.0)), Some(67.0));
+    }
+
+    #[test]
+    fn a_larger_minimum_height_raises_the_unit() {
+        // (1000 - 378) / 9 = 69.1, so the minimum height needs unit 70.
+        let minimum = size(1024.0, 1000.0);
+        assert_eq!(
+            startup_size(size(1920.0, 1200.0), minimum),
+            Some(fitted_size(70.0))
+        );
+        assert_eq!(fitted_size(70.0), size(1146.0, 1008.0));
     }
 
     #[test]
     fn a_full_hd_screen_gets_a_window_that_a_16_9_picture_fills() {
         // 1920 by 1080 at a scale of 1, less a task bar of 48.
         let window = startup(1920.0, 1032.0);
-        assert_eq!(window, size(1146.0, 1008.0));
+        assert_eq!(window, STARTUP);
         // The content box of the frame: the preview area less the border of the frame.
         let picture_width = window.width - OUTSIDE_WIDTH;
         let picture_height = window.height - OUTSIDE_HEIGHT;
-        assert_eq!((picture_width, picture_height), (1120.0, 630.0));
+        assert_eq!((picture_width, picture_height), (1072.0, 603.0));
         assert_eq!(picture_width * 9.0, picture_height * 16.0);
     }
 
     #[test]
-    fn the_window_leaves_the_margin_of_the_work_area_free() {
-        // A unit of 70 needs 1008 + 24 = 1032 of height, and a unit of 71 needs 1041.
-        assert_eq!(startup(1920.0, 1040.0), fitted_size(70.0));
-        assert_eq!(startup(1920.0, 1041.0), fitted_size(71.0));
+    fn a_large_screen_gets_the_same_size() {
+        assert_eq!(startup(2560.0, 1392.0), STARTUP);
+        assert_eq!(startup(5120.0, 2880.0), STARTUP);
     }
 
     #[test]
-    fn a_large_screen_gets_the_largest_unit_and_no_more() {
-        assert_eq!(startup(2560.0, 1392.0), fitted_size(MAX_PICTURE_UNIT));
-        assert_eq!(startup(5120.0, 2880.0), fitted_size(MAX_PICTURE_UNIT));
+    fn a_screen_that_holds_the_size_only_with_no_margin_gets_it() {
+        assert_eq!(startup(1098.0, 981.0), STARTUP);
+        assert_eq!(startup(1098.4, 981.9), STARTUP);
     }
 
     #[test]
-    fn a_narrow_screen_limits_the_unit_by_its_width() {
-        // A portrait screen of 1080 by 1920: (1080 - 24 - 26) / 16 = 64.375.
-        assert_eq!(startup(1080.0, 1872.0), fitted_size(64.0));
+    fn a_narrow_screen_cuts_the_width_to_its_work_area() {
+        // A portrait screen of 1080 by 1920. The picture is then limited by the width, and the
+        // preview area shows a band above and below it.
+        assert_eq!(startup(1080.0, 1872.0), size(1080.0, 981.0));
     }
 
     #[test]
     fn a_fraction_of_a_pixel_in_the_work_area_gives_whole_pixels() {
         // 1920 by 1032 physical pixels at a scale of 1.25.
         let window = startup(1536.0, 825.6);
-        assert_eq!(window, size(1034.0, 825.0));
+        assert_eq!(window, size(1098.0, 825.0));
     }
 
     #[test]
-    fn a_screen_that_holds_the_smallest_fitted_size_only_with_no_margin_gets_it() {
-        // The smallest unit at a minimum width of 1024 is 63: a window of 1034 by 945. With
-        // the margin it needs a height of 969.
-        assert_eq!(fitted_size(63.0), size(1034.0, 945.0));
-        assert_eq!(startup(1512.0, 969.0), fitted_size(63.0));
-        assert_eq!(startup(1512.0, 968.0), fitted_size(63.0));
-        assert_eq!(startup(1512.0, 945.0), fitted_size(63.0));
-    }
-
-    #[test]
-    fn a_small_screen_gets_the_narrowest_fitted_width_at_the_height_of_its_work_area() {
+    fn a_low_screen_keeps_the_width_at_the_height_of_its_work_area() {
         // A notebook screen of 1512 by 982 with the menu bar and the Dock.
-        assert_eq!(startup(1512.0, 870.0), size(1034.0, 870.0));
-        assert_eq!(startup(1512.0, 944.0), size(1034.0, 944.0));
+        assert_eq!(startup(1512.0, 870.0), size(1098.0, 870.0));
+        assert_eq!(startup(1512.0, 944.0), size(1098.0, 944.0));
+        assert_eq!(startup(1512.0, 980.0), size(1098.0, 980.0));
     }
 
     #[test]
     fn a_screen_below_the_minimum_size_gets_the_minimum_size() {
-        assert_eq!(startup(1280.0, 600.0), size(1034.0, 640.0));
+        assert_eq!(startup(1280.0, 600.0), size(1098.0, 640.0));
         assert_eq!(startup(1000.0, 700.0), size(1024.0, 700.0));
         assert_eq!(startup(800.0, 500.0), size(1024.0, 640.0));
     }
@@ -397,13 +395,19 @@ mod tests {
             size(-1024.0, -640.0),
             size(f64::NAN, f64::INFINITY),
         ] {
-            // The picture fills a window of any unit, so a small screen gets a small unit.
+            // The width of the transport bar still sets the unit.
             assert_eq!(
-                startup_size(size(700.0, 700.0), minimum),
-                Some(fitted_size(33.0)),
+                startup_size(size(1920.0, 1032.0), minimum),
+                Some(STARTUP),
                 "minimum {minimum:?}"
             );
-            // A screen below the smallest unit still gets a window of one pixel or more.
+            // A small screen cuts each axis to its work area, and nothing raises it again.
+            assert_eq!(
+                startup_size(size(700.0, 700.0), minimum),
+                Some(size(700.0, 700.0)),
+                "minimum {minimum:?}"
+            );
+            // A screen below one unit still gets a window of one pixel or more.
             assert_eq!(
                 startup_size(size(1.5, 1.5), minimum),
                 Some(size(1.0, 1.0)),
@@ -432,10 +436,9 @@ mod tests {
                 if height >= MINIMUM.height {
                     assert!(window.height <= height, "{label}");
                 }
-                match unit_of(window) {
-                    Some(unit) => assert!(unit <= MAX_PICTURE_UNIT, "{label}"),
-                    // Only a screen too small for the smallest fitted size gets another size.
-                    None => assert!(width < 1034.0 || height < 945.0, "{label}"),
+                // Only a screen too small for the size at start gets another size.
+                if window != STARTUP {
+                    assert!(width < STARTUP.width || height < STARTUP.height, "{label}");
                 }
                 height += 37.4;
             }
@@ -492,16 +495,16 @@ mod tests {
     }
 
     #[test]
-    fn the_configured_size_is_a_fitted_size_above_the_minimum() {
-        // The fallback is a size that a 16:9 picture fills, so a start with no monitor report
-        // shows the same layout on a screen that holds it.
+    fn the_configured_size_is_the_size_at_start() {
+        // The fallback is the size at start, so a start with no monitor report shows the same
+        // layout on a screen that holds it.
         for source in CONFIGURATIONS {
             let window = main_window_config(source);
             let configured = size(
                 window["width"].as_f64().expect("a configured width"),
                 window["height"].as_f64().expect("a configured height"),
             );
-            assert_eq!(unit_of(configured), Some(64.0), "{configured:?}");
+            assert_eq!(configured, STARTUP);
             assert!(configured.width >= MINIMUM.width);
             assert!(configured.height >= MINIMUM.height);
         }
