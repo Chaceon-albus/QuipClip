@@ -903,7 +903,7 @@ normative copy. `cargo test` is part of that gate when a unit changed any file u
 `macos-latest`, for every push to `main` and every pull request. The release workflow runs
 the same checks on each release tag.
 
-TypeScript is held at 5.9, because `typescript-eslint` caps its peer range below 6.1.
+TypeScript is held at 6.0, because `typescript-eslint` caps its peer range below 6.1.
 
 ## Version and release
 

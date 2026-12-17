@@ -17,7 +17,7 @@ one after another (ADR 052). Multi-track is out of scope and stays out of scope.
 | State           | Zustand                                     |
 | Package manager | pnpm                                        |
 
-Hold TypeScript at 5.9. `typescript-eslint` caps its peer range below 6.1.
+Hold TypeScript at 6.0. `typescript-eslint` caps its peer range below 6.1.
 
 ## Layout
 
