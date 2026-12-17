@@ -15,11 +15,12 @@ edition = "2021"
 # stabilised after the declared version becomes a build failure.
 #
 # Tauri 2.13 needs 1.92 and tauri-plugin-dialog 2.9 needs 1.94. `resolver = "3"` makes
-# `cargo update` prefer the versions that declare this floor or a lower one, so the lock file
-# keeps Tauri at 2.12 and the dialog plugin at 2.8. package.json holds `@tauri-apps/api` and
+# `cargo update` prefer the versions that declare this floor or a lower one. It sets no upper
+# limit of its own, so the lock file keeps Tauri at 2.12 and the dialog plugin at 2.8 only while
+# their newer minor versions need a newer Rust. package.json holds `@tauri-apps/api` and
 # `@tauri-apps/plugin-dialog` on the same minor versions with `~`, because the Tauri CLI stops a
-# build when one of them and its crate differ in major or minor version. `@tauri-apps/cli`
-# stays on the minor version of `tauri` too, so the CLI and the crates come from one release.
+# build when one of them and its crate differ in major or minor version. `@tauri-apps/cli` stays
+# on the minor version of `tauri` too.
 rust-version = "1.90"
 resolver = "3"
 
@@ -61,6 +62,14 @@ reqwest = { version = "0.13", default-features = false, features = ["native-tls"
 sha2 = "0.10"
 tokio = { version = "1", default-features = false, features = ["sync"] }
 zip = { version = "9.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# The code does not use `hyper-util`. `reqwest` reads the proxy of the system through it. On
+# Windows, hyper-util 0.1.22 reads a proxy setting with one entry for each protocol, such as
+# `http=proxy:8080;https=proxy:8080`, as an HTTPS connection to the proxy for HTTPS addresses.
+# Such a proxy expects plain HTTP, so the TLS handshake fails and the download stops. When no
+# HTTPS_PROXY variable is set, 0.1.21 cannot parse that value, so it uses ALL_PROXY or connects
+# directly, as QuipClip 0.2.2 does. This exact version holds 0.1.21 until a release corrects the
+# parser. reqwest already depends on hyper-util, so this line adds no second copy of it.
+hyper-util = { version = "=0.1.21", default-features = false }
 
 # The meter of ITU-R BS.1770-4 that measures the integrated loudness and the true peak of the audio
 # of an export (ADR 061). A meter in Rust gives the same values with each build of FFmpeg that a
