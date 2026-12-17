@@ -6,14 +6,22 @@ version = "0.2.2"
 description = "Mark in and out points on a video, then export the segments joined in order."
 authors = ["capric98"]
 edition = "2021"
-# The floor is 1.90 because the Tauri 2.12 crates declare it. Layer 2 of
+# The floor stays at 1.90 by choice, which is what the Tauri 2.12 crates declare. Layer 2 of
 # `fsutil::replace_file` sets a lower floor of its own: it needs the POSIX-semantics path
 # `fs::rename` gained in 1.85 (ADR 015), in rust-lang/rust#131072. An older toolchain builds and
 # loses it with no diagnostic. Cite the pull request so a later reader can re-check that floor
 # without a Windows machine. Declaring `rust-version` also switches on
 # `clippy::incompatible_msrv` crate-wide, so under `-D warnings` any future use of a std API
 # stabilised after the declared version becomes a build failure.
+#
+# Tauri 2.13 needs 1.92 and tauri-plugin-dialog 2.9 needs 1.94. `resolver = "3"` makes
+# `cargo update` prefer the versions that declare this floor or a lower one, so the lock file
+# keeps Tauri at 2.12 and the dialog plugin at 2.8. package.json holds `@tauri-apps/api` and
+# `@tauri-apps/plugin-dialog` on the same minor versions with `~`, because the Tauri CLI stops a
+# build when one of them and its crate differ in major or minor version. `@tauri-apps/cli`
+# stays on the minor version of `tauri` too, so the CLI and the crates come from one release.
 rust-version = "1.90"
+resolver = "3"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -45,8 +53,10 @@ percent-encoding = "2"
 # (aws-lc-sys). HTTP/2, charset and decompression stay off, because the download reads one
 # binary body over HTTP/1.1. `zip` reads only stored and deflate entries, through flate2 (already
 # built for png) with its zlib-rs backend, both pure Rust. `sha2` checks each archive against the
-# manifest, and `tokio` gives the `Notify` that cancels a read. tauri already builds `sha2` 0.10
-# and `tokio` 1, so these two add no package.
+# manifest, and `tokio` gives the `Notify` that cancels a read. tauri already builds `tokio` 1, so
+# it adds no package. `sha2` 0.10 adds no package to the lock file either, because wry depends on
+# it, but wry builds it only for Android. tauri-codegen 2.7.5 and later build `sha2` 0.11 at build
+# time. So on macOS and Windows, only this crate builds `sha2` 0.10 and its dependencies.
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy"] }
 sha2 = "0.10"
 tokio = { version = "1", default-features = false, features = ["sync"] }

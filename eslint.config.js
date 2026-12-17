@@ -46,6 +46,11 @@ export default tseslint.config(
     files: ["src/components/ui/**"],
     rules: {
       "react-refresh/only-export-components": "off",
+      // shadcn writes `import * as React from "react"`. Since 8.74, typescript-eslint does not
+      // count JSX as a use of `React` under the automatic JSX runtime, so in the components
+      // that use the namespace only in types this rule reports the import. A new
+      // `shadcn add` writes the same import.
+      "@typescript-eslint/consistent-type-imports": "off",
     },
   },
   {
