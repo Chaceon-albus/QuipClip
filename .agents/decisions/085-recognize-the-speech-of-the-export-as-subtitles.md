@@ -1,0 +1,712 @@
+# 085. Recognize the speech of the export as subtitles
+
+- Status: Accepted
+- Date: 2026-12-18
+- Deciders: capric98
+- Amends: ADR 017, ADR 018, ADR 026, ADR 038, ADR 057, ADR 074
+
+## Context
+
+The user asked for subtitles that QuipClip makes from the speech of a video. The user chose
+these points:
+
+- QuipClip recognizes the speech on macOS in this record. Windows comes in a later record.
+- Two engines: the speech recognition of macOS, and the model Fun-ASR-Nano that the user
+  downloads in Settings. QuipClip does not bundle the model.
+- The feature is available when one of the two engines is available. When the user has
+  downloaded the model, Fun-ASR-Nano is the default engine. The user can change the engine in
+  Settings.
+- The recognition runs in a child process.
+- QuipClip builds the library that runs the model from its source, and links it into the
+  executable.
+- When the frame on the preview has a subtitle, the preview shows it.
+- The user can save the subtitles of the whole export as one file.
+- QuipClip has no other subtitle feature in this record.
+
+### Measurements
+
+A test on 2026-12-17 recognized the audio of one FLV recording of a live stream in Chinese. The
+recording was 2898.5 s long. The computer was an Apple M6 with 16 GB of memory and macOS 27.3.
+The test ran each engine on the whole audio at 16 kHz, mono. A transcript that a person checked
+did not exist, so the test compared the engines with each other and by reading.
+
+| Engine                                        | Time | Speed          | Peak RSS | GPU    |
+| --------------------------------------------- | ---- | -------------- | -------- | ------ |
+| SpeechTranscriber of macOS                    | 22 s | 133 × realtime | 199 MB   | 3.6 %  |
+| Fun-ASR-Nano-2512 Q8_0, transcribe.cpp, Metal | 53 s | 55 × realtime  | 442 MB   | 89.2 % |
+
+- The GPU column is the mean "Device Utilization %" of the GPU. With no work, it was 5 to 7 %.
+- SpeechTranscriber does its work in the system process `localspeechrecognition`. That process
+  used 25.6 s of CPU and 182 MB at its peak. The RSS in the table is the RSS of the test program.
+- transcribe.cpp maps the model file into memory. The RSS does not show all of the pages that
+  the GPU reads. The model file is 891 MB.
+- The Fun-ASR-Nano run used the libraries of the release `transcribe-native-0.6.0` of
+  transcribe.cpp. It cut the audio into 556 speech segments with the Silero VAD of
+  sherpa-onnx, each at most 15 s long, and recognized each segment.
+- In the six passages that the test read, Fun-ASR-Nano chose the correct word in more places
+  than SpeechTranscriber. For example, it wrote 返工 and 肾虚 where SpeechTranscriber wrote 返攻
+  and 身虚. The edit distance between the two transcripts was 10.4 % of their length, after the
+  removal of punctuation.
+- SpeechTranscriber gave a time range for each character of the Chinese text. It put a space in
+  front of each Chinese comma. It wrote no text in the parts with no speech.
+- Fun-ASR-Nano in transcribe.cpp gives no time inside a segment. In one segment it wrote
+  Japanese for a Chinese "嗯嗯嗯", with the language set to Chinese.
+- The `whisper` filter of FFmpeg 9.1 wrote text that nobody said in the first 40 s, which had
+  no speech. With its VAD option it ran at 0.04 × realtime.
+
+### Facts
+
+- **SpeechTranscriber** is part of the Speech framework of macOS 26 and later. It has a Swift
+  interface only. On the test computer it listed 45 locales, among them `zh-CN`, `en-US` and
+  `ja-JP`. `zh-CN` was installed. The test program had an Info.plist with
+  `NSSpeechRecognitionUsageDescription`. The authorization status was "not determined", macOS
+  asked nothing, and the recognition worked.
+- **transcribe.cpp** 0.6.0 (2026-12-07) is a C library on ggml, with the MIT licence. Its Rust
+  crates `transcribe-cpp-sys` and `transcribe-cpp` 0.6.0 are on crates.io with the MIT
+  licence. The sys crate holds the source of the library and its copy of ggml, and its build
+  script compiles them with CMake 3.16 or later. Its default feature `metal` turns on the Metal
+  backend. It links the library statically when the feature `shared` is off.
+- The library has a Silero VAD in two forms. The form for a whole clip gives speech segments.
+  The form for a stream gives the speech probability of each frame, and the caller makes the
+  segments. For Fun-ASR-Nano the library lists the languages `zh`, `en` and `ja`, and it has an
+  inverse text normalization.
+- ggml stops the process with `abort` when an internal check fails. In the test, a Metal
+  buffer that the sandbox refused stopped the test program in this way.
+- **The signature.** The macOS bundle has an ad-hoc signature (ADR 034). Tauri turns on the
+  hardened runtime by default, and the review of this record found the flags `adhoc,runtime`
+  on a release bundle. A test on 2026-12-18 signed a small program in the same way. It could
+  not load `libtranscribe.dylib` of the release: dyld refused it because the two files "have
+  different Team IDs". With the entitlement `com.apple.security.cs.disable-library-validation`,
+  the program loaded it. The Tauri configuration has one entitlements file for the bundle.
+- **The models.** `handy-computer` publishes the files that transcribe.cpp reads:
+
+  | File                          | Bytes       | SHA-256                                                            | Licence                  |
+  | ----------------------------- | ----------- | ------------------------------------------------------------------ | ------------------------ |
+  | `Fun-ASR-Nano-2512-Q8_0.gguf` | 891,271,072 | `ae53d84740fafc1ed5ab1703a3dde994926a2be3ea8bf0ec40588dfea44a245f` | FunASR Model License 1.1 |
+  | `silero-vad-v6.2-F32.gguf`    | 1,241,056   | `0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6` | MIT                      |
+
+  The FunASR Model Open Source License Agreement 1.1 of Alibaba Group lets a user use, copy,
+  modify and share the model. A user must name the source and the authors, and keep the model
+  name. The licensor can change the agreement.
+- **The hosts.** Each file is at
+  `https://huggingface.co/handy-computer/<repo>/resolve/main/<file>`. The user reported that
+  `hf-mirror.com` is reachable from mainland China. From the test computer, the same path on
+  `hf-mirror.com` redirected to `huggingface.co`, and the response gave the same size and the
+  same SHA-256.
+- **The audio of the export.** The loudness measurement of ADR 061 runs the audio of an export
+  request with no output file. That audio has the cuts, the silence and the order of the
+  export. In the audio process of an export with video (ADR 043), the chain of each piece cuts
+  its audio to the ticks of the piece at the sample rate of its source, and converts it to the
+  output format. The stand-in video of the piece has the frame count of the plan, which is the
+  duration of the piece at the output frame rate, rounded. `concat` then adds silence when the
+  video of a piece is longer than its audio (ADR 053). The start of a piece in that audio is
+  therefore not the sum of the durations of the pieces before it at their source time base.
+- The review of this record measured the start of the next piece with FFmpeg 9.1, an output of
+  25 frames per second, audio at 48000 Hz, and a conversion to 16000 Hz after the graph:
+
+  | Pieces before the next piece       | Start of the next piece |
+  | ---------------------------------- | ----------------------- |
+  | One piece of 500 ms (13 frames)    | 520 ms                  |
+  | One piece of 1/30 s (one frame)    | 33.375 ms               |
+  | Thirty pieces of 1/30 s (one each) | 1000 ms                 |
+
+  In each case the length of a piece was the longer of its audio and its video, where the video
+  of n frames lasted n frames when n was 2 or more, and lasted 0 for one frame. This agrees with
+  `concat`, which estimates the end of a video stream from the mean duration of its frames, and
+  gives a stream of one frame no duration.
+- In the same test, the last piece of 500 ms with 13 frames gave 8000 samples at 16000 Hz, so
+  the audio ends at 500 ms. `concat` adds no silence after the last piece.
+- A chain that changes the sample rate can lose the samples of a very short piece. The review
+  measured the whole audio graph with FFmpeg 9.1: 30 short pieces of no video frame, then one
+  piece of 1 s.
+
+  | Source rate | Output rate | Each short piece    | Start of the last piece |
+  | ----------- | ----------- | ------------------- | ----------------------- |
+  | 8000 Hz     | 48000 Hz    | 16 samples, 2 ms    | 0 ms                    |
+  | 8000 Hz     | 48000 Hz    | 21 samples, 2.6 ms  | 0 ms                    |
+  | 96000 Hz    | 48000 Hz    | 40 samples, 0.4 ms  | 0 ms                    |
+  | 48000 Hz    | 8000 Hz     | 120 samples, 2.5 ms | 0 ms                    |
+
+  So each short piece lost all of its audio. A test of one chain, from 8000 Hz to 48000 Hz,
+  lost all of a piece of 2 ms, 0.5 ms of a piece of 3 ms, and nothing of a piece of 4 ms to
+  128 ms. No measurement found a loss in a piece longer than 3 ms. No measurement found a chain
+  that gave more samples than its piece, other than one sample of rounding. When the video of a
+  piece is longer than its audio, `concat` fills a loss with silence.
+
+## Decision
+
+### Scope
+
+This record adds these parts on macOS:
+
+1. The Speech tab of the Settings window: the state of each engine, the download and the
+   removal of the Fun-ASR-Nano model, and the choice of the engine.
+2. The item **Recognize Speech…** of the File menu. It recognizes the speech of the whole
+   export and keeps the result for the session.
+3. The subtitle on the preview.
+4. The item **Save Subtitles…** of the File menu. It writes the result as one SubRip (`.srt`)
+   file.
+
+On Windows, the File menu has neither item, the Settings window has no Speech tab, and the
+commands of this record give `unsupportedTarget`.
+
+### The engines
+
+| Id            | Engine                                   | Runs in               |
+| ------------- | ---------------------------------------- | --------------------- |
+| `appleSpeech` | SpeechTranscriber of macOS               | the Apple worker      |
+| `funAsrNano`  | Fun-ASR-Nano-2512 Q8_0 in transcribe.cpp | the transcribe worker |
+
+**The languages.** A recognition has one language: Chinese, English or Japanese.
+
+| Language | `appleSpeech` locale | `funAsrNano` code |
+| -------- | -------------------- | ----------------- |
+| Chinese  | `zh-CN`              | `zh`              |
+| English  | `en-US`              | `en`              |
+| Japanese | `ja-JP`              | `ja`              |
+
+**`appleSpeech` is available** when all of these are true:
+
+1. The version of macOS is 26.0 or later. Rust reads it from `kern.osproductversion`.
+2. The probe of the Apple worker succeeds, and `SpeechTranscriber.isAvailable` is true.
+3. `SpeechTranscriber.supportedLocale(equivalentTo:)` gives a locale for at least one of the
+   three locales.
+
+The probe reports, for each of the three locales, whether it is supported and whether it is
+installed. Rust runs at most one probe at a time, with a limit of 10 s. A request that comes
+while a probe runs gets the result of that probe. Rust keeps the last result for the life of
+the process. A request with `refresh` starts a new probe when no probe runs. The dialog of
+Recognize Speech asks for a refresh each time it opens, because macOS can install a locale at
+any time.
+
+**`funAsrNano` is available** when the model directory holds the completion file of the
+install, and that file names the two files and the SHA-256 of the manifest, and each of the two
+files has the size of the manifest. QuipClip computes the SHA-256 only at the install, because
+the model file is 891 MB.
+
+**The engine of a recognition.** The web view storage of the application holds the choice of
+the user, with one of the values `automatic`, `appleSpeech` and `funAsrNano`. The value
+`automatic` is the default, and it means `funAsrNano`. QuipClip uses the chosen engine when it
+is available. Otherwise it uses the other engine when that engine is available. When neither is
+available, the feature is not available.
+
+The Settings window changes the choice, and `broadcast_preference` gives the change to the main
+window. The command gains a fourth key, `speechEngine`, with its three values.
+
+The Speech tab shows one radio button for each engine. While the value is `automatic`, the tab
+selects the engine that QuipClip uses. A click on a radio button stores its engine. A radio
+button of an engine that is not available is disabled, and the tab says why.
+
+When an install of the model ends with success, and when a removal of the model ends, Rust sends
+the event `speech:engines-changed` to each window. A window then reads `speech_engine_status`
+again.
+
+### The model download
+
+`src-tauri/resources/speech-models.json` holds the manifest of the model, and the application
+embeds it when it compiles. The manifest names one model, `fun-asr-nano-2512-q8_0`, with:
+
+- The name that the user sees, the authors, and the licence with its URL.
+- Each of the two files of the table in Facts: its name, its size, its SHA-256 and its URLs.
+- The URLs of each file, in this order: `hf-mirror.com`, then `huggingface.co`.
+
+The model directory is `<local_data>/models/fun-asr-nano-2512-q8_0/`. `<local_data>` is
+`app_local_data_dir()` of Tauri, as in ADR 059.
+
+The download uses the rules of ADR 059, with these changes:
+
+- The files are not archives. QuipClip stores each file as it arrives, and extracts nothing.
+- The work directory is `<cache>/work/speech-model-install-<pid>-<n>/`.
+- QuipClip checks the size and the SHA-256 of each file while the bytes arrive, and at the end.
+- Before the first move, it deletes the completion file `installed.json` of the model
+  directory. Then it moves the VAD file and then the model file into the model directory with
+  `fsutil::replace_file_within`. Last, it writes `installed.json`, with the id of the model and
+  the name, the size and the SHA-256 of each file, through `fsutil`. A stop between these steps
+  leaves no completion file, so the model is not available.
+- No version check runs. The SHA-256 is the check.
+- The error codes are `unsupportedTarget`, `busy`, `alreadyInstalled`, `appDataUnavailable`,
+  `workDirectoryUnavailable`, `networkFailed`, `httpStatus`, `sizeMismatch`, `hashMismatch`,
+  `writeFailed`, `canceled` and `commandExecutionFailed`.
+
+The HTTP client is the client of ADR 059, with its limits, its redirects and its order of URLs.
+
+**The model lock.** Two processes of QuipClip can run at the same time (ADR 073). The lock of the
+model is therefore a lock of the system on the file
+`<local_data>/models/fun-asr-nano-2512-q8_0.lock`, outside the directory that Remove Model
+deletes. QuipClip takes it with no wait and never deletes the file:
+
+- A model install and a removal take an exclusive lock from their start to their end.
+- A recognition with `funAsrNano` takes a shared lock from its start to its end. It then checks
+  again that the model is available.
+- A lock that QuipClip cannot take gives `busy`.
+
+A model install can run at the same time as an install of FFmpeg.
+
+Only the Speech tab offers the download. It offers it when the model is not available. Before
+the download, a dialog shows the model name, the authors, the licence with the URL of its text,
+the download size, the two hosts and the directory. The URL is text that the user can select
+and copy, because the application registers no opener (ADR 029). QuipClip downloads nothing
+before the user agrees. A close or a reload of the Settings window cancels the download, as for
+FFmpeg.
+
+The tab also has **Remove Model**. A confirmation says that QuipClip deletes the model
+directory, and that the user can download the model again. The tab offers Remove Model also
+when the directory exists and the model is not available, so the user can delete a damaged
+install.
+
+### The library
+
+`src-tauri/Cargo.toml` gets the dependencies `transcribe-cpp = "=0.6.0"` and
+`transcribe-cpp-sys = "=0.6.0"` for macOS only, with their default features. The second one pins
+the crate that carries the C and C++ source. `Cargo.lock` holds both. The build of the sys crate
+compiles transcribe.cpp and ggml with Metal, and links them statically into the QuipClip
+executable. No library of transcribe.cpp is a file of the bundle, so library validation has
+nothing to refuse, and the bundle needs no entitlement. A build of QuipClip for macOS needs
+CMake. The build script of the sys crate takes a built library from the variable
+`TRANSCRIBE_DIR` in place of the source, and no workflow of this repository sets it.
+
+Only the transcribe worker calls the library. The main process never calls it.
+
+### The workers
+
+A recognition runs in a worker, a child process. A failure of ggml, of Metal or of the Speech
+framework then stops the worker, and QuipClip reports the failure.
+
+**The transcribe worker** is the QuipClip executable, started with the first argument
+`--speech-worker`. `main` checks that argument before it starts Tauri, and then runs only the
+worker. The worker:
+
+1. Loads the model with the Metal backend, and the VAD with the CPU backend. The documentation
+   of the VAD model says that Metal can change its probabilities.
+2. Reads the audio from stdin, and gives it to the stream form of the Silero VAD.
+3. Makes the speech segments from the probabilities of the frames:
+   - A segment starts at the first frame with a probability of 0.5 or more.
+   - It ends when the probability stays under 0.35 for 300 ms. The end is the start of that
+     run of frames.
+   - A segment shorter than 250 ms is dropped.
+   - When a segment reaches 10 s, it ends at the frame with the lowest probability in its last
+     3 s, and the next segment starts at the next frame. The VAD frame is 512 samples, 32 ms,
+     so a segment is at most 10 s plus one frame before the padding of the next rule.
+   - At the end of stdin, the worker calls the flush of the stream VAD, which scores the last
+     partial frame, and uses that probability. An open segment then ends at the last sample.
+   - Each segment gets 30 ms more at each end, but never past the middle of the gap to the next
+     segment, and never past the ends of the audio.
+4. Recognizes each segment with the language code, and with the inverse text normalization on.
+5. Keeps in memory only the audio of the open segment and of its padding, and not the whole
+   audio.
+
+No measurement ran with these rules or with segments of at most 10 s. The implementation
+compares their segments with the whole-clip form of the VAD on the audio of the test.
+
+With the argument `--version` after `--speech-worker`, the worker writes the version of the
+library on one line and exits. It loads no model.
+
+**The Apple worker** is a Swift program, `quipclip-speech-apple`. `build.rs` compiles it before
+it calls `tauri_build::try_build`:
+
+- The source is `src-tauri/speech-apple/`, with an Info.plist that has
+  `NSSpeechRecognitionUsageDescription`.
+- The compiler is `swiftc` of `xcrun`, with the target `<arch>-apple-macos26.0` of the build.
+  The build first reads the version of the SDK with `xcrun --show-sdk-version`, and it fails
+  with a clear message when the version is lower than 26.
+- The output is `src-tauri/binaries/quipclip-speech-apple-<target triple>`, which git ignores.
+  `tauri.macos.conf.json` lists `binaries/quipclip-speech-apple` in `bundle.externalBin`, so
+  the bundle has the program in `Contents/MacOS/`.
+- `build.rs` reruns when a file of `src-tauri/speech-apple/` changes.
+
+The Apple worker never asks for the authorization of speech recognition.
+
+- With `--version`, it writes its version on one line and exits.
+- With `--probe`, it writes the probe result on one line and exits.
+- With a locale, it recognizes the audio of stdin with `SpeechAnalyzer` and `SpeechTranscriber`,
+  with the attribute option `audioTimeRange`. When the locale is supported and not installed, it
+  asks `AssetInventory` to install it first. macOS then downloads the assets of the language.
+
+QuipClip starts the Apple worker only on macOS 26.0 or later.
+
+**The protocol of a recognition.** QuipClip writes the audio to the stdin of the worker as
+32-bit float samples, little-endian, mono, at 16000 Hz, with no header. It closes stdin at the
+end of the audio. The worker writes one JSON object on each line of stdout:
+
+| `kind`     | Fields                                   | Meaning                                    |
+| ---------- | ---------------------------------------- | ------------------------------------------ |
+| `segment`  | `start`, `end`, `text`, optional `spans` | Recognized text, with times in seconds     |
+| `progress` | `seconds`                                | The worker has finished the audio to there |
+| `finished` |                                          | The last line of a recognition that worked |
+| `failed`   | `code`, `detail`                         | The last line of a recognition that failed |
+
+A span has `start`, `end` and `text`. The Apple worker gives one span for each run of the
+attributed text that has a time range. The transcribe worker gives no span. A time is the time
+from the first sample of stdin. The `failed` code `modelLoadFailed` means that the transcribe
+worker could not load the model or the VAD.
+
+### The processes of a recognition
+
+A recognition runs the audio process of FFmpeg and a worker. Rust runs these threads, so that no
+pipe can block another:
+
+- One thread reads the WAV of FFmpeg and writes the samples to the stdin of the worker.
+- One thread reads the lines of the stdout of the worker. It refuses a line longer than 1 MiB
+  before it keeps more of it.
+- One thread for each process reads its stderr and keeps the last 64 KiB for the report of a
+  failure.
+- One supervisor waits for the two processes and for a cancel. It holds no lock while a thread
+  reads or writes a pipe.
+
+A recognition works only when all of these are true:
+
+1. FFmpeg exits with 0.
+2. The WAV is complete and has the format that the job asked for.
+3. The audio is at most 100 ms shorter than the expected length, less the sum of the bounds of
+   the pieces before the last piece. The expected length is the start of the last piece by the
+   rule of "The start of each piece", plus the audio of the last piece. `concat` adds no
+   silence after the last piece. The 100 ms are the tolerance of ADR 061.
+4. The worker writes `finished` and exits with 0.
+5. Each line of the worker is a JSON object of the table above.
+
+When one of these is false, or when a process fails, the supervisor kills the other process. The
+job then ends `failed`, and the main window keeps its last result.
+
+A failure and a cancel follow the rules of control that ADR 061 adds on 2026-11-22, for both
+processes: the job waits at most 2 s for each reader thread, a process that a kill does not end
+goes to a thread that kills and reaps it later, and a thread that reads a pipe that stays open
+stays behind. The job reads the cancel flag one last time before it frees the slot and the model
+lock and sends its end. A process or a thread that stays behind holds neither.
+
+### The audio of a recognition
+
+A recognition reads the audio of the whole export, as the loudness measurement does (ADR 061).
+The request has the fields of a request of the loudness measurement:
+
+- The sources with their revisions, the pieces, and the segment count, of the whole export
+  (ADR 066, ADR 067). A source with an override of its audio stream carries the override, as
+  the request of the measurement sends it (ADR 070). The page keeps the effective streams for
+  the key of the result, and does not send them.
+- The preset that the setup step of the export would use.
+- The streams `videoAndAudio`, also for a source with no audio.
+
+The job runs the preparation of the measurement. It passes the preset with no change, and the
+gain override 0 that the measurement passes to the plan (`adjusted_audio_gain_tenths_db`). The
+sample rate and the channels of the preset therefore stay, so the audio has the timing of the
+export. The job adds the output option `-ar 16000` to the audio process of ADR 043, and FFmpeg
+converts the audio to 16000 Hz. The `aformat` at the end of each chain always names the output
+rate, so this conversion happens after `concat`. The WAV keeps the channels of the export.
+
+The job reads the WAV and checks its format. It makes each mono sample as the mean of the
+samples of the channels at that time. It refuses a sample that is not finite with
+`audioFailed`, and it limits each mono sample to the range from -1 to 1, which transcribe.cpp
+requires. Then it writes the samples to the worker.
+
+The job does not use the option `-ac 1` of FFmpeg. With the default preset, the plan often
+names no channel layout, and FFmpeg can then make that mix in each chain, before `concat`. The
+review of this record measured two faults of that option: with two stereo sources of 16-bit PCM, at
+44100 Hz and 48000 Hz, the mix of the first piece was 3.01 dB lower than the mix of the second.
+With the same speech in both channels, 93 of 160,000 samples of the mix were out of the range
+from -1 to 1. The mean of the job sees the audio after `concat`, so all pieces get the same mix.
+
+The tests of the job cover the two sources at 44100 Hz and 48000 Hz (the two pieces have the
+same level), a stereo source with the same speech in both channels (no sample is out of range,
+and the count of samples stays), and a sample that is not finite.
+
+A time of the worker is therefore a time of the audio of the export. A plan in which no piece
+reads an audio stream fails with `noAudio`.
+
+**The start of each piece.** The job computes the start of each piece in the audio of the export
+from the plan, with the rule that the measurements of Facts agree with. The length of a piece is
+the longer of these two:
+
+- Its audio: its out tick less its in tick, divided by the sample rate of its source. For a
+  source with no audio stream, it is the length of its silence, divided by the output rate.
+- Its video: its frame count of the plan divided by the output frame rate, when the count is 2
+  or more. It is 0 when the count is 1 or 0.
+
+The start of a piece is the sum of the lengths of the pieces before it. The end of a piece is
+the start of the next piece. The end of the last piece is the end of the audio that the job
+read. `finished` gives the starts in the order of the pieces of the request, and the length of
+the audio.
+
+The rule does not know the samples that a chain loses, so the starts are approximate. `concat`
+makes a piece as long as the longer of its video and of the audio that its chain gave. A loss
+therefore moves the later starts by at most the **bound** of the piece: its audio less its
+video, both as the rule counts them, when that is more than 0, plus one sample of the output
+rate. For a piece of fewer than 2 output frames, the bound is the length of its audio. In the
+measurements of this record, only chains of 3 ms or less lost samples.
+
+Only the preview uses the starts. The cues and the SubRip file use the times of the worker,
+which are times of the audio that FFmpeg wrote. QuipClip accepts the error of the preview.
+
+The tests of the job compare the starts with the output of FFmpeg for: pieces of two sample
+rates, a piece of a source with no audio stream, a piece of one output frame, a piece of no
+output frame, 30 joins, and the four cases of short pieces in Facts. A start that is later or
+earlier than the output of FFmpeg by more than the sum of the bounds of the pieces before it,
+plus one sample at 16000 Hz for the conversion after the graph, fails the test. The tests also
+cover these cases of the review:
+
+- A first piece of 100 ms at 48000 Hz and 30000/1001 frames per second.
+- A first piece of 2 frames at 96000 Hz and 24 frames per second.
+- One piece of 1.6 s at 1 frame per second, for condition 3.
+- 250 pieces of 20 samples of a source at 8000 Hz, at 960 frames per second and 48000 Hz.
+- A piece with a video time base of 1/90000, In PTS 5 and Out PTS 9379, from a source at
+  8000 Hz, at 24 frames per second.
+- The default preset with a stereo source, for the mean of the channels.
+
+### The cues
+
+Rust makes the cues from the segments of the worker. The rules are the same for both engines:
+
+1. **Text.** It removes the spaces at the two ends, makes each run of spaces one space, and
+   removes each space next to a full-width punctuation mark or between two CJK characters.
+2. **Sentences.** It ends a sentence after `。`, `！`, `？` and `…`, and after `.`, `!` and
+   `?` when a space or the end of the text follows.
+3. **Width.** A CJK character or a full-width mark has the width 2, and each other character
+   the width 1. A sentence wider than 42 ends after the last `，`, `、`, `；`, `：`, `,`, `;` or
+   `:` that keeps it at 42 or less. With no such mark, it ends at the last space that keeps it
+   at 42 or less, and then at the width 42.
+4. **Times with spans.** A cue starts at the start of its first span and ends at the end of its
+   last span. A break of rule 2 or rule 3 inside a span moves to the end of that span.
+5. **Times without spans.** The cues of one segment share the time of the segment, in
+   proportion to their widths.
+6. **Order.** A cue that ends after the start of the next cue ends at that start. A cue with no
+   text, or with only punctuation, is removed. A cue ends at least 1 ms after its start.
+
+### The result
+
+The main window keeps the result of the last recognition for the session:
+
+- The engine and the language.
+- The key of the audio of the request, as the loudness cache of ADR 061 computes it
+  (`src/features/loudness/cache.ts`). The key holds the sources with their paths, revisions and
+  effective audio streams, the pieces, the sample rate, the channels, the streams and the frame
+  rate.
+- The pieces, in the order of the export. For each piece: the segment id, the clip id, the
+  source id, the In PTS and the Out PTS, as `resolveExportScope` gives them when the page makes
+  the request. The video time base of the source, from the sequence source of that source id
+  at the same time. The start and the end of the piece in the audio of the export, from
+  `finished`. The source id of a request can be an id that the page makes for the request, so
+  the result does not keep it.
+- The cues, with their times in the audio of the export.
+
+A new recognition that works replaces the result. A recognition that fails or that the user
+cancels keeps the result. The open of a project and Clear Timeline remove the result. The
+project file and the recovery file do not hold it.
+
+An edit of the segments does not remove the result. The result is **current** when the key of
+the audio of a request that the main window would make now is the key of the result. A change
+of a segment, of a source, of the audio stream of a source, or of the preset can therefore make
+the result not current.
+
+### The subtitle on the preview
+
+The preview shows a subtitle when the result exists and the preview knows the source PTS of the
+frame that it shows, while it plays and while it is paused:
+
+1. Find the piece of the frame:
+   - While Play Program or Play Joins plays (ADR 074), the playback state gives the piece of the
+     export from which the part that plays comes, with its position in the order of the export.
+     A head or a tail of Play Joins is a part of its piece. When the result is current, the
+     piece of the result is the piece at the same position. When the result is not current, it
+     is the piece of the result with the same segment id, clip id, source, In PTS and Out PTS.
+     The piece must hold the frame.
+   - Otherwise, it is the first piece of the result, in the order of the export, with the source
+     of the frame, an In PTS at or before the PTS of the frame, and an Out PTS after it.
+2. Compute the time `t` of the frame in the audio of the export: the start of the piece, plus
+   the PTS of the frame less the In PTS of the piece, at the video time base.
+3. Show the text of the cue that starts at or before `t` and ends after `t`.
+
+With no such piece or cue, the preview shows no subtitle. A cue that crosses a join shows on
+both sides of the join, as it does in the SubRip file. The subtitle is white text with a dark
+outline, centred near the bottom of the picture. Its size follows the height of the picture. It
+takes no pointer events, and assistive technology does not read it.
+
+The preview shows the subtitle also when the result is not current, because step 1 uses the
+source time.
+
+### Recognize Speech…
+
+The File menu of the title bar enables the item when media is open, as it enables Export. The
+item of the native menu stays enabled, and the page ignores it when no media is open, as
+ADR 026 does for the other native items. The item opens the Recognize Speech dialog:
+
+- When the export has no segment, when the settings give no preset that the setup step can use,
+  or when no engine is available, the dialog says why and offers no Recognize. With no engine,
+  it has a button that opens the Speech tab of Settings.
+- Otherwise the dialog shows the engine, the duration of the audio, and a language list. The
+  list holds the languages of the engine. For `appleSpeech`, it holds the supported locales,
+  and it says when macOS will download the assets of a locale.
+- The web view storage keeps the last language. The first default is Chinese when the interface
+  language is Chinese, and English otherwise. A language that the engine does not support
+  becomes the first language of the list.
+- The dialog updates the engine and the list when `speech:engines-changed` or a change of
+  `speechEngine` arrives while no recognition runs.
+- **Recognize** sends the engine and the language. Rust checks again that the engine is
+  available, and the recognition keeps both until it ends. When the engine stops working during
+  the recognition, the recognition fails. It does not change to the other engine.
+- While the job runs, the dialog shows the progress and has **Cancel**. A close of the dialog
+  also cancels the job.
+- The dialog is a modal dialog of the main window, so it joins the list of
+  `src/components/layout/titleBarModal.ts`: while it is open, the title bar still moves the
+  window, and the controls of the application on the bar take no pointer.
+- At the end, the dialog shows the count of cues and offers **Save Subtitles…**, with the rule
+  of the menu item: the button is enabled while the result is current, the dialog checks that
+  again at the click, and it updates the button when the settings or the timeline change.
+  After a failure it shows the error and offers Recognize again. After `modelLoadFailed`, it
+  also says that the user can remove the model in Settings and download it again.
+
+### Save Subtitles…
+
+The item is enabled when the result is current. The page sends the cues and a suggested file
+name: the name of the project or of the first source, with `.srt`. Rust opens the save dialog of
+the system with the filter SubRip (`*.srt`), so the page never gives a path.
+
+The menu item and the button of the dialog both run the call of `save_subtitles` through
+`trackSystemFileDialog` (`src/lib/systemFileDialog.ts`), as each other save dialog of the main
+window does. The items of the native menu that go to the main page then do nothing while the
+call runs.
+
+The command `save_subtitles` refuses more than 100,000 cues, a time that is not finite or is
+negative, a cue that does not end after its start, a cue that starts before the end of the cue
+before it, and a text of more than 1,000 characters or with a control character other than a
+line feed. It adds `.srt` to a chosen name that does not end with `.srt`, in any letter case.
+It writes the SubRip file:
+
+- UTF-8, with no byte order mark, with CRLF at the end of each line.
+- For each cue: its number from 1, the line `HH:MM:SS,mmm --> HH:MM:SS,mmm` with the times
+  rounded to the nearest millisecond, the text, and an empty line.
+
+It writes the file with `fsutil` (ADR 015), so a failure leaves the file that was there before.
+A cancel of the dialog gives `canceled`. A destination that `fsutil` refuses as read-only gives
+`permissionDenied`, as in the other commands that write a file. Another failure gives
+`writeFailed`, with the detail of the failure (ADR 011).
+
+### The commands
+
+| Command                       | Window   | Use                                                    |
+| ----------------------------- | -------- | ------------------------------------------------------ |
+| `speech_engine_status`        | both     | The state of each engine. `refresh` asks for a probe.  |
+| `start_speech_model_install`  | Settings | Starts the model install, with a channel               |
+| `cancel_speech_model_install` | Settings | Cancels it                                             |
+| `remove_speech_model`         | Settings | Deletes the model directory                            |
+| `start_speech_recognition`    | main     | Starts a recognition, with a channel                   |
+| `cancel_speech_recognition`   | main     | Cancels it                                             |
+| `save_subtitles`              | main     | Opens the save dialog and writes the SubRip file       |
+
+`start_speech_recognition` takes the `sequence` of the page, as the start command of the
+loudness measurement does, and returns the job id at once. The channel gives `progress` (the
+seconds done and the seconds of the audio), and then one end: `finished` with the cues, the
+starts of the pieces and the length of the audio, `failed` with a code, or `canceled`. One
+recognition runs at a time in the application. A second one gets `busy`.
+
+The start refuses a request with `invalidRequest`, `superseded` or `closed`, with the rules of
+the start of the loudness measurement (ADR 061). Its other error codes are the codes of the
+preparation of the loudness measurement, and `busy`, `engineUnavailable`, `noAudio`,
+`workerStartFailed`, `workerFailed`, `modelLoadFailed`, `audioFailed` and `canceled`.
+
+The jobs follow the rules of the loudness measurement for a page that loads again and for a
+window that closes: a close or a reload of the main window cancels the recognition, and a close
+or a reload of the Settings window cancels the model install.
+
+### Cancel and exit
+
+A cancel of a recognition kills the FFmpeg process and the worker, with the rules of control of
+"The processes of a recognition". The exit
+handler of ADR 017 signals the cancel of a recognition and of a model install, and kills a
+running probe of the Apple worker. It does not wait for them.
+
+### Changes to other records
+
+- ADR 017: the exit handler signals the cancel of a recognition and of a model install, and
+  kills a probe. It gives them no part of its budget.
+- ADR 018: `build.rs` holds a third `allow` of `Command::new`, for `xcrun` at compile time on
+  macOS. It runs inside cargo, never in the application.
+- ADR 026: the native File menu gains Recognize Speech and Save Subtitles. Both stay enabled,
+  and the page decides what a click does.
+- ADR 038: `broadcast_preference` takes a fourth key, `speechEngine`. The Settings window may
+  call `speech_engine_status` and the three commands of the model, and it has a section
+  `speech`. The main window may call `speech_engine_status`, the two commands of a recognition,
+  and `save_subtitles`.
+- ADR 074: the playback state of Play Program and Play Joins gives, for the part that plays,
+  the piece of the export from which it comes, and the position of that piece.
+- ADR 057: the cache gains `<cache>/work/speech-model-install-<pid>-<n>/`. The cleanup at start
+  removes each such directory of at least 24 hours that this process does not use. In the model
+  directory, it removes each temporary file of `fsutil` of at least 24 hours, as ADR 059 does in
+  `<local_data>/bin`. It does both only while it holds the exclusive lock of the model, which it
+  takes with no wait. When another process holds the lock, the cleanup skips both, because a
+  slow download of the other process can be older than 24 hours.
+
+### Checks of the bundle
+
+The macOS job of `release.yml` runs two commands in `Contents/MacOS/` of the bundle that it
+built, before the upload: the executable that `CFBundleExecutable` names (`quipclip`) with
+`--speech-worker --version`, and `quipclip-speech-apple --version`. Each must exit with
+0 and write one line, and the line of the first must name the library version 0.6.0. The check
+covers the start of both workers from the signed bundle. It does not cover Metal or the Speech
+framework, because a runner can lack them.
+
+**The notices.** The executable holds transcribe.cpp and the code that it vendors, such as ggml.
+`src-tauri/resources/licenses/transcribe-cpp.txt` holds the licence of transcribe.cpp 0.6.0 and
+each licence that its `THIRD-PARTY-LICENSES.md` names for code of the build.
+`tauri.macos.conf.json` adds the file to `bundle.resources`. The same job checks that the bundle
+holds the file before the upload.
+
+### Out of scope
+
+- Windows.
+- An edit of the cues, and a burn of the subtitles into the video.
+- A subtitle stream in the output of an export.
+- One file for each segment, and a recognition of a list of segments.
+- A recognition of a part of a source outside the segments of the export.
+- The result in the project file or in the recovery file.
+- A setting that hides the subtitle on the preview.
+- Other models, such as Qwen3-ASR, and other languages.
+
+## Rejected alternatives
+
+- **The `whisper` filter of FFmpeg.** It wrote text that nobody said, its VAD option was very
+  slow, and the FFmpeg that QuipClip downloads on macOS does not have it.
+- **sherpa-onnx.** In the test it ran on the CPU on macOS. Fun-ASR-Nano used 3.1 GB and
+  needed 114 s for the recording, against 0.44 GB and 53 s with transcribe.cpp on Metal.
+- **The libraries of the transcribe.cpp release in `Contents/Frameworks/`.** dyld refuses them
+  under the hardened runtime with an ad-hoc signature. The entitlement that allows them would
+  turn off library validation for the whole application, because the bundle has one
+  entitlements file. The user chose the build from source.
+- **transcribe.cpp in the main process.** A failure of ggml would stop QuipClip.
+- **The Speech framework in the main executable.** The executable must start on versions of
+  macOS before 26.
+- **A recognition of each source from its start to its end.** It recognizes much audio that no
+  segment uses, and it does not give the times of the export.
+- **The audio of the export at 16000 Hz in the graph.** A graph at another sample rate pads and
+  cuts the pieces at other sample boundaries, so the times differ from the times of the export.
+
+## Consequences
+
+- A user on macOS 26 or later can make subtitles with no download of QuipClip when the locale
+  is installed. When it is supported and not installed, macOS downloads its assets first. A
+  user on an earlier version must download the model, about 892 MB.
+- A build for macOS needs CMake and a Swift compiler with the SDK of macOS 26. A clean build
+  compiles transcribe.cpp and ggml, which takes some minutes. The executable grows by the
+  library.
+- The library in the bundle is a build of the source of 0.6.0, not the libraries that the test
+  measured.
+- While Fun-ASR-Nano runs, it uses most of the GPU. The preview and an export that run at the
+  same time can get slower.
+- The cues of Fun-ASR-Nano have times that this record computes from the widths of the text,
+  not from the audio. A cue can start or end a little before or after its words.
+- Fun-ASR-Nano can write text in another language than the language of the request.
+- A pause of Play Program ends the program run (ADR 074), so the paused frame uses the first
+  piece of the result with its source and time. When two pieces of the result read the same
+  source time, the subtitle can change or go at the pause.
+- After pieces of a few milliseconds from a source at another sample rate, the subtitle on the
+  preview can come early, by up to the bound of each such piece. The SubRip file does not have
+  this error.
+- The length check of a recognition uses its own expected length, less the bounds of the
+  pieces. Its limit can be higher or lower than the limit of ADR 061 for the same plan. The
+  checks find a process that fails, a WAV of another format or with a partial sample, and audio
+  that is shorter than condition 3 allows. A WAV that ends early, on a whole sample, inside that
+  margin passes.
+- The SubRip file has the times of an export with the preset that the setup step would use. An
+  export with another frame rate or sample rate can have other lengths at the joins.
+- The result is lost when QuipClip quits. The user recognizes the speech again.
+- QuipClip does not know if a later version of macOS asks for the authorization of speech
+  recognition. No test of this record covers a bundle that the user starts from the Finder.
+- The licensor of Fun-ASR-Nano can change its agreement. The dialog gives the URL of the text,
+  and QuipClip does not show a copy.

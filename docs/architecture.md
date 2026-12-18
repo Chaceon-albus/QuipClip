@@ -106,6 +106,7 @@ document summarizes them and shows how the parts fit together.
 | [`082-open-the-main-window-at-the-width-of-the-transport-bar.md`](../.agents/decisions/082-open-the-main-window-at-the-width-of-the-transport-bar.md)                   | The main window opens at the narrowest 16:9 size that shows the whole transport bar        |
 | [`083-let-the-duplicate-pts-rule-skip-callbacks-within-0-1-ms.md`](../.agents/decisions/083-let-the-duplicate-pts-rule-skip-callbacks-within-0-1-ms.md)                 | Two frame callbacks within 0.1 ms are not two frames for the duplicate PTS rule            |
 | [`084-keep-play-in-the-middle-of-the-transport-bar.md`](../.agents/decisions/084-keep-play-in-the-middle-of-the-transport-bar.md)                                       | Play stays in the middle of the transport bar, and the minimum width becomes 1235          |
+| [`085-recognize-the-speech-of-the-export-as-subtitles.md`](../.agents/decisions/085-recognize-the-speech-of-the-export-as-subtitles.md)                                 | On macOS, QuipClip recognizes the speech of the export, shows it, and saves it as SubRip   |
 
 ## Shape
 
