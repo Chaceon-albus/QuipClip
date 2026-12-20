@@ -212,10 +212,15 @@ Out point is not saved. **Save** replaces the project file, also when a second c
 saved the same file in the meantime.
 
 The title bar shows the name of the project file, with a dot before the name when the project
-has changes that are not saved. QuipClip asks before you quit, open a project, or clear the
-timeline when a project file has changes that are not saved, or when the timeline has segments
-and the project has no file. It cannot ask when the Dock of macOS, a logout, or the end of a
-Windows session ends QuipClip. A recovery file can keep the work then.
+has changes that are not saved. QuipClip asks you to save before you quit or open a project
+when a project file has changes that are not saved. When the project has no file and the
+timeline has segments, QuipClip tests whether an autosave holds the work. It asks you to save
+only when this test fails. A quit also asks you to save when a trim of a segment edge gets no
+result within 2 seconds.
+
+QuipClip asks before you clear the timeline when the timeline has segments, or when a project
+file has changes that are not saved. It cannot ask when the Dock of macOS, a logout, or the end
+of a Windows session ends QuipClip. An autosave can keep the work then.
 
 To open a project, press `Cmd+O` and select the project file, or drop the file on the window.
 The project replaces the timeline. If you select or drop a project file together with a video
@@ -232,31 +237,56 @@ that the project file holds.
 If you remove all the videos from the timeline, the project closes. After that, **Save** asks
 for a file name again.
 
-While a project file has changes that are not saved, QuipClip keeps a recovery file of the
-work. For a project with no file, it keeps one while the timeline has one or more segments.
-QuipClip writes the recovery file about 1 second after a change, so the last edits before an
-exit can be absent from it. At each start, QuipClip looks for recovery files of earlier
-sessions. When it finds one, it asks whether to restore the work. That can be so after a
-crash, a forced quit, the Dock Quit of macOS, a logout, or the end of a Windows session.
+QuipClip keeps the latest work of each project as an autosave in its data folder. It keeps
+an autosave while the timeline has one or more segments, or while a project file has changes
+that are not saved. QuipClip writes the autosave about 1 second after a change, so the last
+edits before an exit can be absent from it. An autosave does not hold an In point with no Out
+point, the selection, or the history of Undo.
 
-**Restore** opens the work as a project with no file. QuipClip looks for each video at its
-saved path, and it checks each video as the open of a project does. Until you save the
-restored project, **Save** and **Save As…** propose the name and the folder of the project file
-that the work had. The restored work can be older than that project file. To keep both, save
-it under a different name. Restored work with no segment has no recovery file, so save it
-before you quit. **Discard** removes the recovery file of the work that the prompt shows.
-**Not Now** closes the prompt and keeps each recovery file for a later start.
+**Autosaves to Keep** in the General tab of Settings sets the number of autosaves to keep: 5,
+10, 20, 50, or 100. The default is 20. When there are more autosaves than this number, QuipClip
+deletes older ones after each autosave. Some older autosaves can stay, such as one that
+QuipClip cannot read, so there can be more autosaves than this number.
 
-When you confirm a quit, QuipClip removes the recovery file of that session. A recovery file
-does not hold an In point with no Out point, the selection, or the history of Undo. When two
-copies of QuipClip run at the same time, only one of them has a recovery file: the copy that
-started first, until it quits.
+When you import videos into an empty timeline, QuipClip looks for autosaves that have one or
+more segments. An autosave matches when it uses one or more of the imported videos at the same
+path, and the video file still has the version that the autosave holds. An FLV file that a
+recorder wrote further can match too, when its earlier part did not change. When QuipClip finds
+a match, it asks whether to continue the earlier work. Select the work, and then click
+**Continue**.
+
+When the autosave is the saved state of its project file, and QuipClip can read that version of
+the file, QuipClip opens the project file. Else QuipClip opens the work as a project with no
+file. **Not Now** closes the prompt and keeps each autosave.
+
+When you open a project file, QuipClip looks for autosaves with changes to this version of the
+file that are not saved. It does not ask about the autosave of the current project, or about an
+autosave that you chose to delete. When it finds one, it asks about the newest one. **Continue
+Autosave** opens the work of the autosave with the project file, and the project then has
+changes that are not saved. **Open Saved File** opens the project file and then deletes that
+autosave.
+
+To see the autosaves, select **File** > **Autosaves…**. The list does not show the autosave of
+the current project. **Restore** opens the selected work as a project with no file. QuipClip
+looks for each video at its saved path, and it checks each video as the open of a project does.
+**Delete** asks first, and then deletes the selected autosave.
+
+If the restored work had a project file, **Save** and **Save As…** propose its name and folder
+until you save the project. The restored work can be older than that project file. To keep
+both, save it under a different name. Restored work with no segment has no autosave, so save it
+before you quit.
+
+A quit keeps the autosaves. When you click **Don’t Save** for a project in a quit, QuipClip tries
+to delete the autosave of that project before it exits. When you click **Don’t Save** before you
+open another project, QuipClip deletes the autosave after the other project opens. When the open
+stops, the work and its autosave stay. When two copies of QuipClip run at the same time, only
+one of them keeps autosaves, usually the copy that started first, until it quits.
 
 One export joins at most 256 parts and uses at most 85 source files. A segment that crosses
 the end of a video on the timeline gives one part for each video.
 
-Settings holds the `ffmpeg` path, the language, the theme, the timecode format, and the
-export presets.
+Settings holds the `ffmpeg` path, the language, the theme, the timecode format, the number of
+autosaves to keep, and the export presets.
 
 When a control has a key, its tooltip names the key. The table gives the main keys. `Cmd`
 is the macOS key. On Windows, use `Ctrl`.

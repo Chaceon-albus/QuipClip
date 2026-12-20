@@ -94,7 +94,7 @@ document summarizes them and shows how the parts fit together.
 | [`070-choose-the-audio-stream-of-a-source.md`](../.agents/decisions/070-choose-the-audio-stream-of-a-source.md)                                                         | The user can choose which audio stream of a source QuipClip reads                          |
 | [`071-release-no-msi-package-for-windows.md`](../.agents/decisions/071-release-no-msi-package-for-windows.md)                                                           | The Windows build makes only the NSIS installer, and no MSI package                        |
 | [`072-save-a-project-and-open-it-again.md`](../.agents/decisions/072-save-a-project-and-open-it-again.md)                                                               | The user saves a project file, and one Open action opens it and checks each source         |
-| [`073-recover-the-work-after-an-exit-that-did-not-ask.md`](../.agents/decisions/073-recover-the-work-after-an-exit-that-did-not-ask.md)                                 | A recovery file keeps the work of a session, and the next start offers it                  |
+| [`073-recover-the-work-after-an-exit-that-did-not-ask.md`](../.agents/decisions/073-recover-the-work-after-an-exit-that-did-not-ask.md)                                 | A recovery file keeps the work of a session (ADR 089 makes it autosaves)                   |
 | [`074-play-the-program-in-the-preview.md`](../.agents/decisions/074-play-the-program-in-the-preview.md)                                                                 | Play Program and Play Joins play the segments of the export in the preview                 |
 | [`075-send-the-whole-range-that-the-preview-asks-for.md`](../.agents/decisions/075-send-the-whole-range-that-the-preview-asks-for.md)                                   | The asset handler of the application sends a whole range, up to 64 MiB                     |
 | [`076-set-the-videotoolbox-seed-to-quality-60.md`](../.agents/decisions/076-set-the-videotoolbox-seed-to-quality-60.md)                                                 | The macOS hardware seed writes HEVC at `-q:v 60`, not 80                                   |
@@ -495,10 +495,10 @@ Before that, the exit closes the export queue: it refuses every later export and
 exports that wait, so no export starts during the wait (ADR 049).
 
 A close or a quit that would lose work asks first (ADR 027). The window close and the
-custom macOS Quit item both reach one frontend decision. It asks when segments, a pending In
-point, an active export or an unsaved preset draft would be lost, and otherwise it quits at
-once through the `confirm_quit` command. An import adds clips and replaces nothing, so it
-does not ask. Clear Timeline asks when segments exist (ADR 052). Exits that cannot be
+custom macOS Quit item both reach one frontend decision. It checks for work of the project
+that a quit would lose (ADR 089), an active or queued export, and an unsaved preset draft. When
+it finds one of them, it asks. Else it calls the `confirm_quit` command with no prompt. A quit
+drops a pending In point and does not ask about it (ADR 089). An import adds clips and replaces nothing, so it does not ask to save. Clear Timeline asks when segments exist (ADR 052). Exits that cannot be
 prevented, such as the Dock Quit or a logout, still cancel the export and wait.
 
 A dismissal of the export dialog during an active run hides the dialog. It does not cancel
@@ -854,28 +854,49 @@ compares each candidate file with the revision that the project saved, and it th
 file again. An FLV that grew passes when its saved part did not change (ADR 058), and it opens
 as that part. For each other file that changed, or that QuipClip does not find, the user
 locates the file, or the open stops. A project has a file only while the sequence has a clip.
-QuipClip asks before a quit, an open of a project or Clear Timeline drops the changes to save
-that ADR 072 defines. An exit that cannot ask (ADR 027) still loses them.
+Clear Timeline asks before it drops the changes to save that ADR 072 defines. Before a quit
+or an open of a project, QuipClip tests for work to lose (ADR 089). It asks to save a project
+file that is modified. For a project with no file, it asks when the timeline has segments and
+the autosave test fails. A quit also asks when a released trim gets no result within 2
+seconds. An exit that cannot ask (ADR 027)
+keeps only what the autosave wrote.
 
 The page parts of the project are in `src/features/project/`: the document builder and the
 content value (`document.ts`), the project of the session (`store.ts`), the save step
 (`saveStep.ts`) and the open step (`openStep.ts`). The quit guard
 (`src/components/layout/quitGuardController.ts`) runs the save prompt for a quit, for Clear
-Timeline and for an open, and it owns the open step of the page.
+Timeline and for an open. It also owns the open step of the page and the restore of an
+autosave.
 
-ADR 073 adds the recovery. While the project has changes to save, the page writes a recovery
-file into the application data directory, 1 second after a change. A quit that the user
-confirmed removes the file of its session. At each start, the page lists the recovery files of
-earlier sessions and offers them: Restore, Discard, or Not Now. A restore is an open that reads
-its document from the recovery file, and it leaves the project with no file. One process owns
-the recovery directory, so a second process of QuipClip that runs at the same time has no
-recovery until the owner ends.
+ADR 073 adds the recovery, and ADR 089 makes it a set of autosaves. The page keeps the latest
+work of each project as an entry in the recovery directory of the application data directory.
+While the project has work to keep, the page usually writes the entry 1 second after a
+change. The autosave test and the end of an open or a restore do not wait. One process
+owns the recovery directory, so a second process of QuipClip that runs at the same time has no
+autosave until the owner ends.
 
-The backend of the recovery is `src-tauri/src/recovery/`: the owner lock, the token of the
-page, `current.json` and the offers. The page parts are in `src/features/recovery/`: the
-clients of the commands, and the controller that writes `current.json` from the state of the
-session when its sync runs (`controller.ts`). The recovery prompt is `src/components/layout/RecoveryPromptDialog.tsx`
-with its controller, and the quit guard passes the token of the page to `confirm_quit`.
+A quit that the user confirmed keeps the entries, except the entries to remove. It also
+removes the entry of the project when that entry is stale, or when the user chose not to save
+the project. The backend has 1 second for these removals.
+
+There is no prompt at the start. After an import into an empty timeline, the match prompt
+offers the entries that have segments and at least one source that matches an imported video. The open of a project file
+offers the newest entry with changes to that version of the file that are not saved. The File
+menu item Autosaves… lists the entries, with Restore and Delete. Each of these excludes the
+entry of the project and the discarded entries.
+
+A restore is an open that reads its document from the entry, and it leaves the project with no
+file. The General tab of Settings sets the number of entries to keep.
+
+The backend of the autosave is in `src-tauri/src/recovery/`. It holds the owner lock, the
+token of the page and the migration of the files of ADR 073. Its folder `autosave/` holds the
+entries. The page parts are in `src/features/recovery/`, with the clients of the commands. The
+controller (`autosaveController.ts`) writes the entry of the project from the state of the
+session when its sync runs. The functions of `autosaveDecisions.ts` choose the entries of an
+open and of a match. The match prompt is
+`src/components/layout/MatchPromptDialog.tsx`, and the Autosaves dialog is
+`src/components/layout/AutosavesDialog.tsx`, each with its controller. The quit guard passes
+the token of the page and the entries to remove to `confirm_quit`.
 
 The unreleased schema remains version 1 after this direct replacement. Old frame-grid
 version 1 files fail normal structural validation. QuipClip has no migration or legacy
