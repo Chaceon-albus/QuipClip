@@ -4,7 +4,7 @@
 - Date: 2026-10-02
 - Deciders: capric98
 - Amends: ADR 006, ADR 011, ADR 013, ADR 020, ADR 021, ADR 024, ADR 026, ADR 027, ADR 031, ADR 032
-- Amended by: ADR 041, ADR 047, ADR 056, ADR 059, ADR 072
+- Amended by: ADR 041, ADR 047, ADR 056, ADR 059, ADR 072, ADR 090
 
 ## Context
 
@@ -77,7 +77,9 @@ document and the label of the window that wrote it. A window ignores its own eve
 takes a document only when its revision is newer, and it holds the document back while a request
 of its own is in flight. A draft that was built on an older revision than another window's write
 goes out with its old revision, so Rust refuses it with `settingsConflict` (ADR 013) and does not
-overwrite the other write.
+overwrite the other write. (Changed on 2026-12-20: a draft that was built before a Restore or a
+Reset of the same window succeeded, and that waits behind it in the queue, goes out with its old
+revision too, ADR 090.)
 
 The theme, the language and the timecode format send `preferences:changed` with the key and the
 value. The receiver applies the value and writes no storage, so the event does not come back.

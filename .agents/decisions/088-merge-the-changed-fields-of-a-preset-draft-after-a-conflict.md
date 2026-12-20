@@ -4,6 +4,7 @@
 - Date: 2026-12-20
 - Deciders: capric98
 - Amends: ADR 013
+- Amended by: ADR 090
 
 ## Context
 
@@ -100,7 +101,9 @@ applies the rule.
   not hold. When the preset comes back in a later document, the merge compares against the base
   that stayed. While the document does not hold the preset, the editor disables each action
   that acts on the stored preset, such as Set as Default, and the controller refuses such an
-  action. Save stays available.
+  action. Save stays available. (Changed on 2026-12-20: Save is off while the library holds
+  `MAX_PRESETS` presets, because the save must add the preset. A draft whose preset the
+  document holds can still be saved at the limit, ADR 090.)
 
 Restore Built-in Presets uses this rule in place of its own. It no longer keeps a dirty draft
 whole, and it no longer discards a dirty draft whose preset is missing.
@@ -205,7 +208,9 @@ has no settings document, so it does not show this text after a refused write.
 - When both copies change the same unit, the next save keeps the value of this copy, and the
   value of the other copy for that unit is lost. The editor shows the merged result before that
   save.
-- A preset that the other copy deleted comes back when this copy saves its draft.
+- A preset that the other copy deleted comes back when this copy saves its draft. (Changed on
+  2026-12-20: when the library already holds `MAX_PRESETS` presets, Save is off until a preset is
+  deleted, ADR 090.)
 - The controller reads the status of the store, so a document that the store publishes during a
   save does not change the draft until the store confirms or rolls it back.
 - `reportError` of the store sets the status `error` and keeps the document. When it runs during

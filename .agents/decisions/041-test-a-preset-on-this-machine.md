@@ -4,7 +4,7 @@
 - Date: 2026-10-02
 - Deciders: capric98
 - Amends: ADR 006, ADR 016, ADR 038
-- Amended by: ADR 049, ADR 054, ADR 057
+- Amended by: ADR 049, ADR 054, ADR 057, ADR 090
 
 ## Context
 
@@ -98,6 +98,8 @@ oldest goes first. A damaged file is a miss, and a write replaces the file atomi
 The two sources of a result are the stored results that Rust returns and the tests that the
 window ran. A test that the window ran covers a draft and a result that Rust did not store. A
 stored result applies only while the fields that reach the test equal those of the saved preset.
+(Changed on 2026-12-20: they must also equal those of the preset that Rust read for the result,
+which each entry of `preset_test_results` now holds, ADR 090.)
 
 A result belongs to one binary. The window makes the key of the binary from its path and its
 version, and only from a probe that finished. A probe of the same binary therefore does not

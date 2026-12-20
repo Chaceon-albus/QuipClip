@@ -111,6 +111,7 @@ document summarizes them and shows how the parts fit together.
 | [`087-let-a-preset-choose-the-streams-that-the-export-starts-with.md`](../.agents/decisions/087-let-a-preset-choose-the-streams-that-the-export-starts-with.md)         | A preset chooses the streams that the switches of the export dialog start with             |
 | [`088-merge-the-changed-fields-of-a-preset-draft-after-a-conflict.md`](../.agents/decisions/088-merge-the-changed-fields-of-a-preset-draft-after-a-conflict.md)         | After a conflict, the preset editor keeps the changed fields and takes the rest from disk  |
 | [`089-keep-the-latest-work-of-each-project-as-an-autosave.md`](../.agents/decisions/089-keep-the-latest-work-of-each-project-as-an-autosave.md)                         | Each project keeps its latest work as an autosave, and an import or an open offers it      |
+| [`090-handle-three-cases-of-a-newer-settings-document.md`](../.agents/decisions/090-handle-three-cases-of-a-newer-settings-document.md)                                 | Stale saves behind a Restore fail, re-adding a preset needs room, results match fields     |
 
 ## Shape
 
@@ -677,6 +678,12 @@ the value of the user, and every other field takes the value from the disk. The 
 and the audio bitrate count as one field. The draft stays unsaved, so the user checks the result
 and saves again. When the merged draft is equal to the preset on the disk and the extra
 parameters field holds no text that is not applied, no unsaved change remains.
+
+When a Restore or a Reset of a window succeeds, a save of that window that waits behind it in the
+queue and was built on the document from before it goes out with its old revision, and Rust
+refuses it (ADR 090). Save stays off for a draft whose preset is no longer in a full library,
+because the save must add the preset again. Each stored test result carries the
+preset that Rust read for it, and it shows only for a preset with the same tested fields.
 
 A damaged file fails the read, and a save refuses to write over a file it could not read.
 Losing a preset library is not the same as losing a cache entry. A separate permissive
