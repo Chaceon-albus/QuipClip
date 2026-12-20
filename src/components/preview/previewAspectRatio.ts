@@ -9,6 +9,20 @@
  * The ratio comes from `videoWidth` and `videoHeight` of the element. They are the size of
  * the displayed picture, with the rotation and the pixel aspect ratio of the source already
  * applied, so the pane does not read the probe for them.
+ *
+ * When the preview area is whole CSS pixels and the web view has CSS `round()`, the fit
+ * snaps the frame to whole CSS pixels, and the area centres it on whole CSS pixels. The fit
+ * alone is seldom a whole number of pixels. The web view can draw the picture of a video
+ * element as a separate layer, and it paints the border of the frame. When another draw path
+ * draws that layer again, it can round a fraction of a pixel to another device pixel than the
+ * border, and the picture then moves against the border. The snap removes the fraction from
+ * the frame. It changes the frame by less than 2px on an axis, so the frame ratio can differ
+ * a little from the picture ratio. While the frame has the picture ratio, the element fills
+ * the frame with the picture (`previewVideoObjectFit`). The picture then covers the content
+ * box of the frame. That box is on whole device pixels under three conditions: a preview
+ * area of whole CSS pixels, CSS `round()` in the web view, and a display scale that is a
+ * whole number, such as 1 or 2. At a scale such as 1.25, the engine can draw the 1px border
+ * of the frame thinner, and the content box is then not always on whole pixels.
  */
 
 import type { CSSProperties } from "react";
@@ -199,6 +213,46 @@ export function previewPictureBox(
   return pictureRatio > frameRatio
     ? { widthPercent: 100, heightPercent: (100 * frameRatio) / pictureRatio }
     : { widthPercent: (100 * pictureRatio) / frameRatio, heightPercent: 100 };
+}
+
+/** The `object-fit` of the video element in the frame. */
+export type PreviewVideoObjectFit = "fill" | "contain";
+
+/**
+ * Returns the `object-fit` of the video element, which fills the content box of the frame.
+ *
+ * - `fill` when the frame has the ratio of the picture: the picture ratio is a positive finite
+ *   number inside the limits, so `previewFrameAspectRatio` returns it as it is. The snap of
+ *   `preview-frame-fit` changes the frame by less than 2px on an axis, so the content box can
+ *   have a ratio a little different from the picture. `fill` then changes the size of the
+ *   picture by less than 2px on an axis. That is a small fraction of the frame, except in a
+ *   very small frame. The picture covers the whole content box, so it is on whole device
+ *   pixels when the content box is: a preview area of whole CSS pixels, CSS `round()` in the
+ *   web view, and a display scale that is a whole number, such as 1 or 2. With `contain`, a
+ *   content box of another ratio can get bars of a fraction of a pixel at two sides, and the
+ *   picture can then start at a fraction of a pixel again.
+ * - `contain` in each other case: no picture ratio yet, which gives the 16:9 default frame, a
+ *   picture ratio that is not a positive finite number, or a picture ratio outside the
+ *   limits. The bars keep the shape of the picture.
+ *
+ * The rule agrees with `previewPictureBox`: `fill` exactly when that box is the whole frame
+ * because the two ratios are the same.
+ *
+ * @param state The frame ratio state of the pane, the source of `previewFrameAspectRatio`.
+ * @param frameRatio The ratio of the frame, from `previewFrameAspectRatio`.
+ */
+export function previewVideoObjectFit(
+  state: PreviewFrameRatioState,
+  frameRatio: number,
+): PreviewVideoObjectFit {
+  const { pictureRatio } = state;
+  // A ratio equal to a positive finite picture ratio is a positive finite number too.
+  return pictureRatio !== null &&
+    Number.isFinite(pictureRatio) &&
+    pictureRatio > 0 &&
+    pictureRatio === frameRatio
+    ? "fill"
+    : "contain";
 }
 
 /**

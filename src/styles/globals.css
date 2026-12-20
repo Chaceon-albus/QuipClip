@@ -1057,25 +1057,68 @@
  * frame with no bar. The area takes its size from the layout and not from the frame, so a
  * new ratio moves nothing outside the frame, and a resize of the window runs no script.
  *
+ * The frame then snaps to whole CSS pixels when the preview area is whole CSS pixels and the
+ * engine has CSS round(). The fit is seldom a whole number of pixels, and the area centres
+ * the frame, so the frame and the picture in it would start at a fraction of a pixel. The
+ * web view can draw the picture of a video element as a separate layer, and it paints the
+ * border. When another draw path draws that layer again, it can round the fraction to
+ * another device pixel than the border, and the picture then moves against the border. The
+ * snap removes the fraction from the frame. On each axis, the frame is the area less an
+ * even number of whole pixels, so the free space at each side is whole pixels too. The snap
+ * takes the largest such frame that is not larger than the fit, with one exception. When
+ * the free space at each side is a whole number of pixels plus at most 1/64px, the snap
+ * counts it as that whole number. Thus a rounding error in the fit takes no pixel off a
+ * frame that fills the area on that axis. In that case the frame is up to 1/32px larger
+ * than the fit. This can occur at any size, not only where the frame fills the area. The
+ * frame is never larger than the area. The snap takes less than 2px off an axis. An engine
+ * with no CSS round() keeps the fit.
+ *
+ * At a display scale that is a whole number, such as 1 or 2, a whole CSS pixel is whole
+ * device pixels, and the 1px border is 1 CSS pixel. The content box of the frame, where the
+ * video element lies, is then on whole device pixels too. At a scale such as 1.25, a whole
+ * CSS pixel is not a whole device pixel, and the engine can draw the border thinner, such as
+ * 0.8 CSS pixels. At such a scale the content box is not always on whole pixels.
+ *
  * The size of the main window at start repeats the border (src-tauri/src/main_window.rs,
- * ADR 081), and startupWindowSize.test.ts compares the two. */
+ * ADR 081), and startupWindowSize.test.ts compares the two. The full start size is 1242 by
+ * 1062 (ADR 084). The window gets that size when the work area holds it. At that size and
+ * the default timeline height, a 16:9 frame fills the area on both axes, so the snap does
+ * not change it. A smaller work area cuts the window, and the snap can then take less than
+ * 2px off an axis, as at any other size. */
 @utility preview-frame-fit {
   /* The 1px border at each side. */
   --preview-frame-edges: 2px;
-  width: calc(
+  /* The fit on each axis, before the snap. */
+  --preview-frame-fit-width: calc(
     min(
         100cqw - var(--preview-frame-edges),
         (100cqh - var(--preview-frame-edges)) * var(--preview-ar)
       ) +
       var(--preview-frame-edges)
   );
-  height: calc(
+  --preview-frame-fit-height: calc(
     min(
         100cqh - var(--preview-frame-edges),
         (100cqw - var(--preview-frame-edges)) / var(--preview-ar)
       ) +
       var(--preview-frame-edges)
   );
+  width: var(--preview-frame-fit-width);
+  height: var(--preview-frame-fit-height);
+
+  /* The snap. The declarations hold var(), so an engine with no round() would drop them only
+   * when it computes the value, and the frame would lose its size. The feature test keeps
+   * them from such an engine. */
+  @supports (width: round(up, 1px, 1px)) {
+    width: calc(
+      100cqw - 2 *
+        round(up, (100cqw - var(--preview-frame-fit-width)) / 2 - 1px / 64, 1px)
+    );
+    height: calc(
+      100cqh - 2 *
+        round(up, (100cqh - var(--preview-frame-fit-height)) / 2 - 1px / 64, 1px)
+    );
+  }
 }
 
 /* The notification area of the preview (PreviewPane). It starts 0.75rem below the top of the

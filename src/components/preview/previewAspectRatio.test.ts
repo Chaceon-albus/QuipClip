@@ -8,6 +8,7 @@ import {
   previewFrameStyle,
   previewPictureBox,
   previewPictureBoxStyle,
+  previewVideoObjectFit,
   readPictureAspectRatio,
   stepPreviewFrameRatio,
   type PreviewFrameRatioState,
@@ -293,5 +294,85 @@ describe("previewPictureBoxStyle", () => {
       width: "100%",
       height: "50%",
     });
+  });
+});
+
+describe("previewVideoObjectFit", () => {
+  /** The object-fit of the element in the frame that the pane gives the picture. */
+  const fitOf = (ratio: number | null) =>
+    previewVideoObjectFit(
+      withRatio(ratio),
+      previewFrameAspectRatio(withRatio(ratio), picture),
+    );
+
+  it("fills the frame while the picture ratio is inside the limits", () => {
+    for (const ratio of [
+      9 / 16,
+      1,
+      4 / 3,
+      16 / 9,
+      2.39,
+      1920 / 804,
+      MIN_PREVIEW_ASPECT_RATIO,
+      MAX_PREVIEW_ASPECT_RATIO,
+    ]) {
+      expect(fitOf(ratio)).toBe("fill");
+    }
+  });
+
+  it("keeps bars until the element reports a picture size", () => {
+    // The frame is the 16:9 default, which is not a picture ratio.
+    expect(fitOf(null)).toBe("contain");
+    expect(previewVideoObjectFit(withRatio(null), DEFAULT_PREVIEW_ASPECT_RATIO)).toBe(
+      "contain",
+    );
+  });
+
+  it("keeps bars for a picture ratio outside the limits", () => {
+    expect(fitOf(1 / 8)).toBe("contain");
+    expect(fitOf(1 / 10)).toBe("contain");
+    expect(fitOf(8)).toBe("contain");
+    expect(fitOf(10)).toBe("contain");
+  });
+
+  it("keeps bars for a picture ratio that is not a positive finite number", () => {
+    for (const ratio of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(fitOf(ratio)).toBe("contain");
+      // Also when the frame ratio that the caller passes is the same value.
+      expect(previewVideoObjectFit(withRatio(ratio), ratio)).toBe("contain");
+    }
+  });
+
+  it("keeps bars when the frame ratio is not the picture ratio", () => {
+    expect(previewVideoObjectFit(withRatio(16 / 9), 9 / 16)).toBe("contain");
+    expect(previewVideoObjectFit(withRatio(9 / 16), DEFAULT_PREVIEW_ASPECT_RATIO)).toBe(
+      "contain",
+    );
+  });
+
+  it("fills only where the picture box is the whole frame", () => {
+    const full = { widthPercent: 100, heightPercent: 100 };
+    for (const ratio of [
+      null,
+      Number.NaN,
+      1 / 10,
+      MIN_PREVIEW_ASPECT_RATIO,
+      9 / 16,
+      1,
+      16 / 9,
+      MAX_PREVIEW_ASPECT_RATIO,
+      10,
+    ]) {
+      const state = withRatio(ratio);
+      const frameRatio = previewFrameAspectRatio(state, picture);
+      const box = previewPictureBox(state, frameRatio);
+      const fit = previewVideoObjectFit(state, frameRatio);
+      if (fit === "fill") {
+        expect(box).toStrictEqual(full);
+      }
+      if (box.widthPercent < 100 || box.heightPercent < 100) {
+        expect(fit).toBe("contain");
+      }
+    }
   });
 });

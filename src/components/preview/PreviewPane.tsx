@@ -104,6 +104,7 @@ import {
   previewFrameStyle,
   previewPictureBox,
   previewPictureBoxStyle,
+  previewVideoObjectFit,
   stepPreviewFrameRatio,
 } from "./previewAspectRatio";
 import { formatSupportedVideoFormats } from "./previewEmptyState";
@@ -856,6 +857,10 @@ export function PreviewPane() {
   const pictureBoxStyle = previewPictureBoxStyle(
     previewPictureBox(frameRatio, frameAspectRatio),
   );
+  // The picture fills the frame while the frame has its ratio. It then covers the content box
+  // of the snapped frame (`preview-frame-fit`), which is on whole device pixels under the
+  // conditions that `previewVideoObjectFit` names. It keeps its shape with bars otherwise.
+  const videoObjectFit = previewVideoObjectFit(frameRatio, frameAspectRatio);
 
   // The picture check of the mounted video element. The ref callback clears it when the
   // element leaves the tree: on a source change, on the decode-failure panel, and on unmount.
@@ -1702,7 +1707,10 @@ export function PreviewPane() {
                     aria-label={t("preview.videoPlayerLabel", {
                       fileName: media.fileName,
                     })}
-                    className="h-full w-full object-contain"
+                    className={cn(
+                      "h-full w-full",
+                      videoObjectFit === "fill" ? "object-fill" : "object-contain",
+                    )}
                     onPlay={(e) => {
                       if (acceptsEventsOf(e.currentTarget)) {
                         syncPlay(sourceRevisionKey, e.currentTarget);
