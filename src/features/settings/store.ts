@@ -26,8 +26,17 @@
  * this store took revision 6 from the other window, would otherwise go out as revision 6 and
  * replace the other window's write with no conflict. So the store keeps a floor: the revision
  * of the newest document that it took from outside its own writes, by an adoption or by a
- * read. A document built below the floor goes out with its own revision, and Rust refuses it
- * with `settingsConflict`, which re-reads the file as any conflict does.
+ * read, or that a Restore or a Reset of this window returned. A document built below the floor
+ * goes out with its own revision, and Rust refuses it with `settingsConflict`, which re-reads
+ * the file as any conflict does.
+ *
+ * A Restore and a Reset raise the floor because they publish no document before Rust answers
+ * (ADR 090). Rust builds the document of a Restore from the file, and the document of a Reset
+ * from fresh seeds. A save that the window builds while one of them is in flight builds on the
+ * document from before it, and lacks its result. A re-base would send that save, which waits
+ * behind the Restore or the Reset in the queue, as the next write after it, and replace its
+ * result with no conflict. A save built on the document that they published re-bases as
+ * before. A Restore or a Reset that fails does not move the floor.
  */
 
 import { useStore } from "zustand";
@@ -89,7 +98,7 @@ export function createSettingsStore(
   // it settles and that document would replace the adopted one.
   let pendingRequests = 0;
   // The re-base floor (see the module comment), or null before the store took any document
-  // from outside its own writes.
+  // from outside its own writes, or from a Restore or a Reset.
   let rebaseFloor: number | null = null;
   // Counts the adopted documents, so that a request can tell whether an adoption happened
   // while it was in flight.
@@ -104,6 +113,14 @@ export function createSettingsStore(
       lastConfirmedSettings === null ||
       lastConfirmedSettings.revision !== settings.revision
     ) {
+      rebaseFloor = settings.revision;
+    }
+  };
+
+  // A document that a Restore or a Reset returned. It raises the floor to its revision, and a
+  // floor that is already higher stays (see the module comment).
+  const noteRestoredOrReset = (settings: Settings): void => {
+    if (rebaseFloor === null || settings.revision > rebaseFloor) {
       rebaseFloor = settings.revision;
     }
   };
@@ -295,8 +312,10 @@ export function createSettingsStore(
           // cross-process conflict still fails, which is the whole point of the token.
           //
           // A document built below the re-base floor predates a write that this window did
-          // not make, so it goes out with its own revision and Rust refuses it. A re-base
-          // there would replace the other write with no conflict.
+          // not make, or a Restore or a Reset of this window. Those two publish no document
+          // before Rust answers, so a document built while one was in flight lacks its result.
+          // The document goes out with its own revision and Rust refuses it. A re-base there
+          // would replace the other write with no conflict.
           const confirmed = lastConfirmedSettings;
           const payload =
             confirmed !== null && (rebaseFloor === null || next.revision >= rebaseFloor)
@@ -358,6 +377,7 @@ export function createSettingsStore(
         try {
           const restored = await restoreDefaultPresetsFn();
           const validated = validateSettings(restored);
+          noteRestoredOrReset(validated);
           const newest = newestSince(validated, adoptionsAtStart);
           lastConfirmedSettings = newest;
 
@@ -403,6 +423,7 @@ export function createSettingsStore(
         try {
           const resetDoc = await resetSettingsFn();
           const validated = validateSettings(resetDoc);
+          noteRestoredOrReset(validated);
           const newest = newestSince(validated, adoptionsAtStart);
           lastConfirmedSettings = newest;
 

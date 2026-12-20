@@ -870,6 +870,14 @@ describe("Settings Store", () => {
           onDisk = { ...next, revision: onDisk.revision + 1 };
           return onDisk;
         },
+        // A Restore or a Reset that succeeds: Rust builds the document from the file it reads,
+        // with no revision from the front end, and stores it at the next revision. The fake
+        // leaves out the comparison that Rust makes itself, against another read of the file,
+        // when it writes the document.
+        writeFromFile: (build: (current: Settings) => Settings): Settings => {
+          onDisk = { ...build(onDisk), revision: onDisk.revision + 1 };
+          return onDisk;
+        },
       };
     }
 
@@ -1099,6 +1107,222 @@ describe("Settings Store", () => {
       expect(disk.read().revision).toBe(8);
       expect(disk.read().ffmpegPath).toBe("/mine");
       expect(disk.read().activePresetId).toBeUndefined();
+    });
+
+    describe("a write that a Restore or a Reset makes stale (ADR 090)", () => {
+      const seed = createValidPreset();
+      const custom = createValidPreset({ id: "custom-p", name: "P" });
+
+      // The Restore of Rust: it puts the seed back over the edited copy, and it keeps every
+      // other preset and the FFmpeg path.
+      const restoreSeeds = (current: Settings): Settings => ({
+        ...current,
+        presets: current.presets.map((preset) =>
+          preset.id === seed.id ? seed : preset,
+        ),
+      });
+
+      // The Reset of Rust: fresh seeds, with the revision count continued.
+      const resetToSeeds = (): Settings =>
+        createValidSettings({ presets: [seed], activePresetId: seed.id });
+
+      /** A file at revision 5, with an edited seed, a custom preset, and an FFmpeg path. */
+      function createLibraryDisk() {
+        return createDisk(
+          createValidSettings({
+            revision: 5,
+            ffmpegPath: "/opt/ffmpeg",
+            presets: [{ ...seed, name: "Edited seed" }, custom],
+          }),
+        );
+      }
+
+      it("refuses a save built while a Restore was in flight, instead of overwriting the restored document", async () => {
+        const disk = createLibraryDisk();
+        const pendingRestore = deferred<void>();
+        const restoreDefaultPresets = vi.fn(async () => {
+          await pendingRestore.promise;
+          return disk.writeFromFile(restoreSeeds);
+        });
+        const store = createSettingsStore({
+          saveSettings: disk.saveSettings,
+          loadSettings: disk.loadSettings,
+          restoreDefaultPresets,
+        });
+        // The window reads the file at revision 5, so the floor is already 5. The Restore must
+        // raise a floor that it finds, not only set a floor that is absent.
+        await store.getState().loadSettings();
+        expect(store.getState().settings?.revision).toBe(5);
+
+        // 1. Another copy changes preset P and saves. It sends no event to this copy.
+        disk.writeFromOtherWindow({
+          ...disk.read(),
+          presets: [disk.read().presets[0], { ...custom, name: "P of copy B" }],
+        });
+
+        // 2. This window restores the built-in presets.
+        const restoring = store.getState().restoreDefaultPresets();
+        await Promise.resolve();
+
+        // 3. Before the Restore answers, the FFmpeg section clears the path. It builds the
+        // document from the one that the store shows, which is from before the Restore.
+        const shown = store.getState().settings ?? disk.read();
+        expect(shown.revision).toBe(5);
+        const saving = store
+          .getState()
+          .saveSettings({ ...shown, ffmpegPath: undefined });
+
+        // 4. Rust answers the Restore, and then the save goes out.
+        pendingRestore.resolve();
+        const restored = await restoring;
+        const result = await saving;
+
+        expect(restored?.revision).toBe(7);
+        expect(restored?.presets).toEqual([seed, { ...custom, name: "P of copy B" }]);
+        // The save went out with its own revision, and Rust refused it. A re-base onto
+        // revision 7 would have replaced the restored presets and the change of copy B.
+        expect(result).toBeNull();
+        expect(disk.saveSettings).toHaveBeenLastCalledWith(
+          expect.objectContaining({ revision: 5 }),
+        );
+        expect(disk.read()).toEqual(restored);
+        expect(store.getState().error?.code).toBe("settingsConflict");
+
+        // The store reads the file again and shows the restored document, with the error.
+        await vi.waitFor(() => {
+          expect(disk.loadSettings).toHaveBeenCalledTimes(2);
+          expect(store.getState().settings).toEqual(restored);
+        });
+        expect(store.getState().status).toBe("error");
+        expect(store.getState().error?.code).toBe("settingsConflict");
+      });
+
+      it("refuses a save built while a Reset was in flight, instead of overwriting the reset document", async () => {
+        const disk = createLibraryDisk();
+        const pendingReset = deferred<void>();
+        const resetSettings = vi.fn(async () => {
+          await pendingReset.promise;
+          return disk.writeFromFile(resetToSeeds);
+        });
+        const store = createSettingsStore({
+          saveSettings: disk.saveSettings,
+          loadSettings: disk.loadSettings,
+          resetSettings,
+        });
+        // The floor is 5 from the read, as in the Restore test above.
+        await store.getState().loadSettings();
+        expect(store.getState().settings?.revision).toBe(5);
+
+        const resetting = store.getState().resetSettings();
+        await Promise.resolve();
+
+        const shown = store.getState().settings ?? disk.read();
+        expect(shown.revision).toBe(5);
+        const saving = store
+          .getState()
+          .saveSettings({ ...shown, ffmpegPath: undefined });
+
+        pendingReset.resolve();
+        const reset = await resetting;
+        const result = await saving;
+
+        expect(reset?.revision).toBe(6);
+        expect(result).toBeNull();
+        expect(disk.saveSettings).toHaveBeenLastCalledWith(
+          expect.objectContaining({ revision: 5 }),
+        );
+        expect(disk.read()).toEqual(reset);
+        expect(store.getState().error?.code).toBe("settingsConflict");
+
+        await vi.waitFor(() => {
+          expect(disk.loadSettings).toHaveBeenCalledTimes(2);
+          expect(store.getState().settings).toEqual(reset);
+        });
+        expect(store.getState().status).toBe("error");
+        expect(store.getState().error?.code).toBe("settingsConflict");
+      });
+
+      it("re-bases a save built on the document that the Restore published", async () => {
+        const disk = createLibraryDisk();
+        const store = createSettingsStore(
+          {
+            saveSettings: disk.saveSettings,
+            loadSettings: disk.loadSettings,
+            restoreDefaultPresets: vi.fn(() =>
+              Promise.resolve(disk.writeFromFile(restoreSeeds)),
+            ),
+          },
+          { status: "ready", settings: disk.read() },
+        );
+
+        const restored = await store.getState().restoreDefaultPresets();
+        expect(restored?.revision).toBe(6);
+        const shown = store.getState().settings ?? disk.read();
+        expect(shown).toEqual(restored);
+
+        // Two edits inside one round trip, both built on the restored document (ADR 013,
+        // test 4d). The second one goes out with the revision of the first one's result.
+        const first = store
+          .getState()
+          .saveSettings({ ...shown, activePresetId: undefined });
+        const optimistic = store.getState().settings ?? shown;
+        expect(optimistic.revision).toBe(6);
+        const second = store
+          .getState()
+          .saveSettings({ ...optimistic, ffmpegPath: undefined });
+        await Promise.all([first, second]);
+
+        expect(disk.saveSettings.mock.calls.map(([sent]) => sent.revision)).toEqual([
+          6, 7,
+        ]);
+        expect(store.getState().status).toBe("ready");
+        expect(store.getState().error).toBeNull();
+        expect(disk.read().revision).toBe(8);
+        expect(disk.read().presets).toEqual(restored?.presets);
+        expect(disk.read().ffmpegPath).toBeUndefined();
+        expect(disk.read().activePresetId).toBeUndefined();
+      });
+
+      it("leaves the floor when a Restore fails, so a save built during it re-bases as before", async () => {
+        const disk = createLibraryDisk();
+        const pendingRestore = deferred<Settings>();
+        const store = createSettingsStore(
+          {
+            saveSettings: disk.saveSettings,
+            loadSettings: disk.loadSettings,
+            restoreDefaultPresets: vi.fn(() => pendingRestore.promise),
+          },
+          { status: "ready", settings: disk.read() },
+        );
+
+        // A save of this window is in flight, and the Restore waits behind it.
+        const first = store
+          .getState()
+          .saveSettings({ ...disk.read(), activePresetId: undefined });
+        const restoring = store.getState().restoreDefaultPresets();
+
+        // A save built during the Restore, on the optimistic document of the first save.
+        const shown = store.getState().settings ?? disk.read();
+        expect(shown.revision).toBe(5);
+        const second = store
+          .getState()
+          .saveSettings({ ...shown, ffmpegPath: undefined });
+
+        pendingRestore.reject(new SettingsError({ code: "permissionDenied" }));
+        await Promise.all([first, restoring, second]);
+
+        // The failed Restore did not move the floor, so the second save went out with the
+        // revision of the first save's result, and Rust took it.
+        expect(disk.saveSettings.mock.calls.map(([sent]) => sent.revision)).toEqual([
+          5, 6,
+        ]);
+        expect(disk.read().revision).toBe(7);
+        expect(disk.read().ffmpegPath).toBeUndefined();
+        expect(disk.read().activePresetId).toBeUndefined();
+        expect(store.getState().status).toBe("ready");
+        expect(store.getState().error).toBeNull();
+        expect(disk.loadSettings).not.toHaveBeenCalled();
+      });
     });
   });
 
