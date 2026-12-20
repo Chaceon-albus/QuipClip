@@ -4,11 +4,11 @@
  *
  * Every close request and every exit request that Rust held back reach `requestQuit`. When
  * nothing would be lost, it calls `confirm_quit` at once. Otherwise it opens the quit prompt.
- * When the project has changes to save, that prompt is the save prompt, with Save, Don't Save
- * and Cancel. The Open action and a drop reach `requestOpen` with all the files of one request
- * (ADR 072, "One Open action"). Videos join the sequence as clips, and an import asks nothing,
- * because it replaces nothing (ADR 052). One project file goes to the open step of the page,
- * which asks with the save prompt of the open when the project has changes to save. A project
+ * When the project has work to lose (ADR 089), that prompt is the save prompt, with Save, Don't
+ * Save and Cancel. The Open action and a drop reach `requestOpen` with all the files of one
+ * request (ADR 072, "One Open action"). Videos join the sequence as clips, and an import asks
+ * nothing, because it replaces nothing (ADR 052). One project file goes to the open step of the
+ * page, which asks with the save prompt of the open when the project has work to lose. A project
  * file with other videos or project files opens nothing, and a message says why. Clear Timeline
  * reaches `requestClear`, which asks first when the project has a file and is modified, or when
  * the sequence has segments.
@@ -23,7 +23,7 @@
  * With no save step running, the first decision is made in the same call. The open of a project
  * is a flow too, from the moment `requestOpen` gives the project file to the open step until the
  * open ends. Its save prompt is a part of that flow, and the open step runs the save of its Save
- * button itself (`confirmDropContent`). One flow runs at a time:
+ * button itself (`confirmWorkToLose`). One flow runs at a time:
  *
  * - A quit request while a quit flow runs does nothing, so a second close request never stacks a
  *   second dialog. A quit request drops a Clear Timeline flow: that flow then never clears, also
@@ -38,34 +38,39 @@
  *
  * When the user confirms a quit dialog, the quit reads the losses again. It quits when the
  * dialog listed each loss (`isLossListed`), and it shows the dialog again otherwise. A loss can
- * appear while the dialog shows or while Save writes: an import that ended, or a preset draft of
- * the Settings window.
+ * appear while the dialog shows or while Save writes: an import that ended, a change of the
+ * content after "Don't Save" (ADR 089), or a preset draft of the Settings window.
  *
- * # The recovery (ADR 073)
+ * # The autosave (ADR 089)
  *
- * The restore of an offer (`requestRestore`) is an open: it runs as an open flow, with the save
- * prompt of an open, and a quit stops it before its step 8 (`cancel("quit")` of the open step).
+ * Each read of the losses of a quit first brings the main window forward. It then waits, for
+ * 2 seconds at most, until a trim that the user released has its result: a trim gets its frame
+ * only while the window shows. A trim that still waits then makes the project a loss. Else the
+ * read runs the autosave test, and it reads the losses in the same step as the end of the test.
+ * When a save step runs at the end of either wait, the flow waits for it, and reads again; a save
+ * that failed during either wait ends the flow with its error. The read that would quit tests
+ * again that no trim waits, and calls `confirm_quit` in the same step, with the token of the
+ * session and the entries that `discardAutosaves` names. From that call the autosave puts no
+ * command in its line. When `confirm_quit` resolves, the autosave closes. When it fails, the quit
+ * did not happen: the guard and the autosave work again.
  *
- * Before the quit flow reads the losses for the last time, the read after which it calls
- * `confirm_quit`, it waits until the recovery line is empty, for 2 seconds at most. With an empty
- * line it does not wait, so the decision stays in the same call. When the line is not empty, the
- * flow waits, and then it reads the losses again: a change that came during the wait is in that
- * read. It calls `confirm_quit` with the token of the recovery session in the same step as that
- * read. From that call the recovery puts no command in its line. When `confirm_quit` resolves,
- * the recovery closes. When it fails, the quit did not happen: the guard and the recovery work
- * again.
+ * The open of a project file with an expected entry (`requestOpenProject`) and the restore of an
+ * entry (`requestRestore`) are opens: each runs as an open flow, with the save prompt of an open,
+ * and a quit stops it before its step 8 (`cancel("quit")` of the open step). The match prompt
+ * starts them. The guard tells the match prompt the report of each import of a request that can
+ * match (`subscribeMatchingImports`).
  *
  * The guard runs in the main window. An unsaved preset draft lives in the Settings window,
  * which reports its name to this window (`settingsWindowDraft.ts`). A quit can start while
- * the Settings window has the focus, for example from `Cmd+Q`, so the quit prompt brings the
- * main window forward first.
+ * the Settings window has the focus, for example from `Cmd+Q`, so the read of the losses brings
+ * the main window forward first.
  *
  * Every way to close reaches the same decision: the close button of the window, `Cmd+W`, and
  * an exit request all call `requestQuit`, which reads the input at each decision. The input
  * holds the queued exports, so each of them asks while exports wait (ADR 049).
  */
 
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWindow, type Window } from "@tauri-apps/api/window";
 import { createStore, type StoreApi } from "zustand/vanilla";
 import {
   exportQueueStore,
@@ -75,6 +80,7 @@ import {
 import { audioOverrideStore } from "@/features/media/audioOverrideStore";
 import { mediaStore } from "@/features/media/store";
 import { ImportMediaError } from "@/features/media/types";
+import { segmentTrimSession } from "@/components/timeline/segmentTrimSession";
 import { projectContentOf } from "@/features/project/document";
 import {
   hasChangesToSaveNow,
@@ -83,18 +89,24 @@ import {
 import { classifyOpenPaths } from "@/features/project/openPaths";
 import { hasProjectExtension } from "@/features/project/paths";
 import type {
+  OpenProjectOptions,
   OpenProjectResult,
   ProjectOpenStep,
-  RestoreOffer,
+  RestoreEntry,
+  RestoreProjectOptions,
   RestoreProjectResult,
 } from "@/features/project/openStep";
 import { projectSaveStep } from "@/features/project/saveAction";
 import { projectSaveErrorStore } from "@/features/project/saveErrorStore";
 import type { ProjectSaveError, ProjectSaveStep } from "@/features/project/saveStep";
 import { isProjectModified, projectStore } from "@/features/project/store";
-import type { RecoveryController } from "@/features/recovery/controller";
-import { recoveryController } from "@/features/recovery/pageController";
-import { importClips, runInImportLine } from "@/features/sequence/importClips";
+import type { AutosaveController } from "@/features/recovery/autosaveController";
+import { autosaveController } from "@/features/recovery/pageController";
+import {
+  importClips,
+  runInImportLine,
+  type ImportClipsReport,
+} from "@/features/sequence/importClips";
 import { settingsWindowDraftStore } from "@/features/settings/settingsWindowDraft";
 import { timelineStore } from "@/features/timeline";
 import { BACKEND_COMMANDS, invokeCommand } from "@/lib/ipc";
@@ -104,11 +116,14 @@ import {
   decideClear,
   decideQuit,
   isLossListed,
+  isProjectLossListed,
   timelineWorkOf,
   type ClearPrompt,
   type ProjectLoss,
   type QuitGuardInput,
   type QuitLoss,
+  type QuitProjectLoss,
+  type QuitReadFacts,
 } from "./quitGuard";
 
 /** The confirmation that the dialog shows, or null when it is closed. */
@@ -117,23 +132,20 @@ export type QuitGuardPrompt =
   | { readonly kind: "clear"; readonly change: ClearPrompt }
   /**
    * The save prompt of the open of a project (ADR 072). `restore` is true for the save prompt of a
-   * restore (ADR 073), and absent for an open.
+   * restore (ADR 089, "Continue an entry"), and absent for an open.
    */
   | { readonly kind: "open"; readonly project: ProjectLoss; readonly restore?: true };
 
-/** The longest wait of the quit for an empty recovery line, in milliseconds (ADR 073). */
-export const QUIT_RECOVERY_LINE_WAIT_MS = 2000;
+/**
+ * The longest wait of a read of the losses of a quit for a released trim that waits for its
+ * result, in milliseconds (ADR 089).
+ */
+export const QUIT_TRIM_WAIT_MS = 2000;
 
-/** The parts of the recovery controller that the guard uses (ADR 073). */
-export type QuitGuardRecovery = Pick<
-  RecoveryController,
-  | "token"
-  | "isLineEmpty"
-  | "whenLineEmpty"
-  | "suspend"
-  | "close"
-  | "readOffer"
-  | "finishRestore"
+/** The parts of the autosave controller that the guard uses (ADR 089). */
+export type QuitGuardAutosave = Pick<
+  AutosaveController,
+  "token" | "suspend" | "close" | "runAutosaveTest" | "quitDiscardList"
 >;
 
 export interface QuitGuardState {
@@ -157,21 +169,30 @@ export interface QuitGuardDependencies {
   queueStore?: StoreApi<QuitGuardQueueState>;
   /**
    * Asks Rust to end the application, with the token of the recovery session of the page, or
-   * null when the page has none (ADR 073). The promise can resolve before the application ends,
-   * because Rust only queues the exit, and it can also never settle.
+   * null when the page has none (ADR 073), and the entries that the backend removes (ADR 089,
+   * `discardAutosaves`). The promise can resolve before the application ends, because Rust only
+   * queues the exit, and it can also never settle.
    */
-  confirmQuit?: (token: string | null) => Promise<unknown>;
+  confirmQuit?: (
+    token: string | null,
+    discardAutosaves: readonly string[],
+  ) => Promise<unknown>;
   /**
-   * The recovery controller of the page (ADR 073): the quit waits for its line and gives its token
-   * to `confirm_quit`, and a restore reads an offer and finishes through it. Defaults to
-   * `recoveryController`.
+   * The autosave controller of the page (ADR 089): the quit runs its autosave test, gives its
+   * token and its entries to discard to `confirm_quit`, and suspends it. Defaults to
+   * `autosaveController`.
    */
-  recovery?: QuitGuardRecovery;
+  autosave?: QuitGuardAutosave;
   /**
-   * Imports files as clips from a junction of the sequence, or at the end for null. Defaults to
-   * `importClips` (ADR 052).
+   * Imports files as clips from a junction of the sequence, or at the end for null. `match` is true
+   * for a request that can match (ADR 089): the import then gives its report to the listeners of
+   * `subscribeMatchingImports` through `report`. Defaults to `importClips` (ADR 052).
    */
-  importPaths?: (paths: readonly string[], index: number | null) => Promise<unknown>;
+  importPaths?: (
+    paths: readonly string[],
+    index: number | null,
+    report: ((report: ImportClipsReport) => void) | null,
+  ) => Promise<unknown>;
   /**
    * Makes the open step of the page (ADR 072). The guard calls it one time, and passes the
    * function that shows the save prompt of the open. Defaults to `createPageOpenStep`.
@@ -185,6 +206,19 @@ export interface QuitGuardDependencies {
    */
   waitForTrimCommit?: () => Promise<void> | null;
   /**
+   * True while a released trim of a segment edge waits for its result. The read that would quit
+   * tests it again, in the same step as `confirm_quit` (ADR 089). Defaults to the view of the trim
+   * session of the page.
+   */
+  isTrimWaiting?: () => boolean;
+  /**
+   * Reads the number of the trims of a segment edge that the user released, which only
+   * increases. The decision of each read of the quit reads it, so an answer to a prompt that
+   * listed a trim that waits does not cover a trim released after the prompt showed (ADR 089).
+   * Defaults to `getReleaseCount` of the trim session of the page.
+   */
+  readTrimReleases?: () => number;
+  /**
    * Shows the error of an Open action that opened nothing: a project file with other files.
    * Defaults to the error of the media store, the place of the error of an import. The guard
    * calls it in a turn of its own in the line of the imports, after each import that runs or
@@ -197,8 +231,8 @@ export interface QuitGuardDependencies {
    */
   clearTimeline?: () => void;
   /**
-   * Brings the main window forward when the quit prompt opens. Defaults to `setFocus` of the
-   * current Tauri window, best effort.
+   * Brings the main window forward at each read of the losses of a quit (ADR 089), and when the
+   * quit prompt opens. Defaults to `bringWindowForward` of the current Tauri window, best effort.
    */
   focusWindow?: () => void;
   /**
@@ -209,11 +243,12 @@ export interface QuitGuardDependencies {
   /** Shows the error of a save that failed. Defaults to the save error store. */
   reportSaveError?: (error: ProjectSaveError) => void;
   /**
-   * Reads the save error that shows now, or null. The quit flow compares it before and after it
-   * waits for a save step, so a save error that came during the wait ends the quit. Defaults to
-   * the error of the save error store.
+   * Reads the number of the save errors that were reported since the start of the page, which
+   * only increases. The quit flow compares it before and after each wait, so a save that failed
+   * during the wait ends the quit, also when the user closed its error dialog before the wait
+   * ended (ADR 072, ADR 089). Defaults to `failures` of the save error store.
    */
-  readSaveError?: () => unknown;
+  readSaveFailures?: () => number;
 }
 
 export interface QuitGuard {
@@ -242,18 +277,40 @@ export interface QuitGuard {
    * starts or ends, and the quit that starts or fails. The guard tells it after the call that
    * changed it, in a microtask, so a listener never sees a step in the middle of a change, such as
    * the moment between the end of a flow and the start of the quit flow that takes its place.
-   * The recovery prompt waits for it (ADR 073). Answers the function that removes the listener.
+   * The match prompt waits for it (ADR 089). Answers the function that removes the listener.
    */
   subscribe: (listener: () => void) => () => void;
   /**
-   * Restores `offer` (ADR 073, "The restore") with the open step, as an open flow until the step
-   * ends: the restore first waits for a released trim that waits for its commit, the save prompt
-   * of an open shows when the session has changes to save, Clear Timeline and each Open request
-   * do nothing while it runs, and a quit stops it before step 8 (`canceled` by `quit`). The save
-   * step of the page reports a save of the save prompt that failed. Answers `blocked`, and starts
-   * nothing, while a prompt is open, while a flow runs, or after the quit started.
+   * Calls `listener` with the report of each import of a request that can match (ADR 089): the
+   * videos of `requestOpen`, not those of `requestVideos`. The report comes at the end of the turn
+   * of the import, in the same step as its last change. Answers the function that removes the
+   * listener.
    */
-  requestRestore: (offer: RestoreOffer) => Promise<RestoreProjectResult>;
+  subscribeMatchingImports: (
+    listener: (report: ImportClipsReport) => void,
+  ) => () => void;
+  /**
+   * Restores `entry` (ADR 089, "Continue an entry") with the open step, as an open flow until the
+   * step ends: the restore first waits for a released trim that waits for its commit, the save
+   * prompt of an open shows when the session has work to lose, Clear Timeline and each Open
+   * request do nothing while it runs, and a quit stops it before step 8 (`canceled` by `quit`).
+   * The save step of the page reports a save of the save prompt that failed. Answers `blocked`, and
+   * starts nothing, while a prompt is open, while a flow runs, or after the quit started.
+   */
+  requestRestore: (
+    entry: RestoreEntry,
+    options?: RestoreProjectOptions,
+  ) => Promise<RestoreProjectResult>;
+  /**
+   * Opens the project file at `path` with the open step and `options`, as an open flow until the
+   * step ends, as `requestOpen` does for one project file: Continue of the match prompt for an
+   * entry that its project file holds (ADR 089), with the entry as its expected entry. Answers
+   * `blocked`, and starts nothing, in the same cases as `requestRestore`.
+   */
+  requestOpenProject: (
+    path: string,
+    options?: OpenProjectOptions,
+  ) => Promise<OpenProjectResult>;
   /**
    * The files of one Open action or one drop, as one request (ADR 072, "One Open action"):
    *
@@ -261,7 +318,7 @@ export interface QuitGuard {
    *   `index`, or at the end for null or no index. An import replaces nothing, so it asks
    *   nothing.
    * - One project file and no video: it opens that project with the open step, and the step
-   *   asks first when the project has changes to save. The index has no effect. The error of a
+   *   asks first when the project has work to lose. The index has no effect. The error of a
    *   save that the save prompt ran shows in the save error dialog. The project dialog shows the
    *   other errors.
    * - Each other set with a project file: it opens nothing, and it reports `projectNotAlone`.
@@ -309,19 +366,16 @@ export function readQuitGuardInput(
   const timeline = timelineStore.getState();
   const exportState = exportStore.getState();
   const project = projectStore.getState();
+  const content = projectContentOf(timeline, audioOverrideStore.getState().overrides);
   return {
     // The stored marks, so a mark that the sequence cannot project still counts.
     timeline: timelineWorkOf(timeline),
     project: {
       hasChangesToSave: hasChangesToSaveNow(),
-      isModifiedFile:
-        project.file !== null &&
-        isProjectModified(
-          project,
-          projectContentOf(timeline, audioOverrideStore.getState().overrides),
-        ),
+      isModifiedFile: project.file !== null && isProjectModified(project, content),
       fileName: project.file?.name ?? null,
       identity: project.identity,
+      content,
     },
     exportStatus: exportState.status,
     exportTracking: exportState.tracking,
@@ -330,29 +384,73 @@ export function readQuitGuardInput(
   };
 }
 
-/** Invokes `confirm_quit` with arguments `{ token }`. A null token removes no recovery file. */
-async function invokeConfirmQuit(token: string | null): Promise<unknown> {
-  return await invokeCommand<unknown>(BACKEND_COMMANDS.CONFIRM_QUIT, { token });
+/**
+ * Invokes `confirm_quit` with arguments `{ token, discardAutosaves }` (ADR 089). A null token
+ * removes no entry.
+ */
+async function invokeConfirmQuit(
+  token: string | null,
+  discardAutosaves: readonly string[],
+): Promise<unknown> {
+  return await invokeCommand<unknown>(BACKEND_COMMANDS.CONFIRM_QUIT, {
+    token,
+    discardAutosaves,
+  });
+}
+
+/** True while a released trim of the trim session of the page waits for its result. */
+function isPageTrimWaiting(): boolean {
+  return segmentTrimSession.getView()?.phase === "committing";
 }
 
 /**
- * Gives the focus to the current window. A window that does not come forward still shows the
- * prompt, so a failure, and the missing Tauri shell of a test, change nothing.
+ * Brings `target` forward: it restores a minimized window, and then gives it the focus, as the
+ * menu actions do in the backend. A focus alone does not restore a minimized window. Each call
+ * is best effort: a window that does not come forward still shows the prompt, so a failure
+ * changes nothing, and the focus runs also after a failed restore.
  */
-function focusCurrentWindow(): void {
+export async function bringWindowForward(
+  target: Pick<Window, "unminimize" | "setFocus">,
+): Promise<void> {
   try {
-    void getCurrentWindow()
-      .setFocus()
-      .catch(() => {});
+    await target.unminimize();
   } catch {
-    // No Tauri window exists.
+    // Best effort.
+  }
+  try {
+    await target.setFocus();
+  } catch {
+    // Best effort.
   }
 }
 
-/** The quit flow. `confirmed` is the loss list of the last dialog that the user confirmed. */
+/**
+ * Brings the current window forward (`bringWindowForward`). The missing Tauri shell of a test
+ * changes nothing.
+ */
+function focusCurrentWindow(): void {
+  let current: Window;
+  try {
+    current = getCurrentWindow();
+  } catch {
+    // No Tauri window exists.
+    return;
+  }
+  void bringWindowForward(current);
+}
+
+/** The quit flow. */
 interface QuitFlow {
   readonly kind: "quit";
+  /** The loss list of the last dialog that the user confirmed, or null. */
   confirmed: QuitLoss | null;
+  /**
+   * The project, as the save prompt showed it, for which the user chose "Don't Save" in this
+   * flow, or null (ADR 089). A later answer to a dialog that does not list the project keeps it,
+   * so a plain Quit for another loss does not end the answer. Save of the save prompt clears it:
+   * that is the newer answer for the project.
+   */
+  dontSave: QuitProjectLoss | null;
 }
 
 /**
@@ -365,9 +463,9 @@ interface ClearFlow {
 }
 
 /**
- * The open of a project, or the restore of an offer (ADR 073), from the request until the open
+ * The open of a project, or the restore of an entry (ADR 089), from the request until the open
  * step ends. `answer` settles the question of the save prompt while it shows
- * (`confirmDropContent` acts on the answer itself), and it is null otherwise. `restore` is true
+ * (`confirmWorkToLose` acts on the answer itself), and it is null otherwise. `restore` is true
  * for a restore.
  */
 interface OpenFlow {
@@ -384,8 +482,15 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
   const confirmQuit = dependencies.confirmQuit ?? invokeConfirmQuit;
   const importPaths =
     dependencies.importPaths ??
-    ((paths: readonly string[], index: number | null) => importClips(paths, index));
+    ((
+      paths: readonly string[],
+      index: number | null,
+      report: ((report: ImportClipsReport) => void) | null,
+    ) => importClips(paths, index, report === null ? {} : { onReport: report }));
   const waitForTrimCommit = dependencies.waitForTrimCommit ?? (() => whenTrimSettled());
+  const isTrimWaiting = dependencies.isTrimWaiting ?? isPageTrimWaiting;
+  const readTrimReleases =
+    dependencies.readTrimReleases ?? (() => segmentTrimSession.getReleaseCount());
   const reportOpenError =
     dependencies.reportOpenError ??
     ((error: ImportMediaError) => {
@@ -401,9 +506,9 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
       projectSaveErrorStore.getState().report(error);
     });
 
-  const readSaveError =
-    dependencies.readSaveError ?? (() => projectSaveErrorStore.getState().error);
-  const recovery = dependencies.recovery ?? recoveryController;
+  const readSaveFailures =
+    dependencies.readSaveFailures ?? (() => projectSaveErrorStore.getState().failures);
+  const autosave = dependencies.autosave ?? autosaveController;
 
   const store = createStore<QuitGuardState>()(() => ({ prompt: null }));
 
@@ -416,6 +521,16 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
   // value, so a flow that ended or that a quit dropped does nothing more. Only `setFlow` changes
   // it, so the listeners of `subscribe` hear each change.
   let flow: Flow | null = null;
+
+  /** The listeners of `subscribeMatchingImports`. */
+  const importListeners = new Set<(report: ImportClipsReport) => void>();
+
+  /** Gives the report of an import of a request that can match to each listener. */
+  function reportMatchingImport(report: ImportClipsReport): void {
+    for (const listener of [...importListeners]) {
+      listener(report);
+    }
+  }
 
   /** The listeners of `subscribe`, the last value of `canOpen` they heard, and the queued check. */
   const freeListeners = new Set<() => void>();
@@ -511,7 +626,7 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
 
   /**
    * Runs `start` as an open flow until it ends: the open of a project file, or the restore of an
-   * offer. The flow first waits for a released trim that waits for its commit
+   * entry. The flow first waits for a released trim that waits for its commit
    * (`waitForTrimCommit`). Only a quit drops an open flow, so a drop during that wait answers
    * `dropped` and `start` never runs. The save step of the page reports a save of the save prompt
    * that failed itself (`createPageOpenStep`), so a `stopped` result shows nothing more here. The
@@ -544,25 +659,27 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
   }
 
   /** Opens one project file with the open step, as an open flow until the step ends. */
-  function openProject(path: string): Promise<OpenProjectResult> {
-    return runOpenFlow(false, () => openStep.open(path), { status: "canceled" });
+  function openProject(
+    path: string,
+    options: OpenProjectOptions = {},
+  ): Promise<OpenProjectResult> {
+    return runOpenFlow(false, () => openStep.open(path, options), {
+      status: "canceled",
+    });
   }
 
   /**
-   * Restores one offer with the open step, as an open flow until the step ends (ADR 073). The
-   * open step reads the offer through the line of the recovery, and in its step 8 the recovery
-   * puts `finish_restore` in its line.
+   * Restores one entry with the open step, as an open flow until the step ends (ADR 089). The open
+   * step reads the entry through the autosave, and its step 8 makes the entry the entry of the
+   * project.
    */
-  function restoreOffer(offer: RestoreOffer): Promise<RestoreProjectResult> {
+  function restoreEntry(
+    entry: RestoreEntry,
+    options: RestoreProjectOptions,
+  ): Promise<RestoreProjectResult> {
     return runOpenFlow<RestoreProjectResult>(
       true,
-      () =>
-        openStep.restore(offer, {
-          readRecovery: (id) => recovery.readOffer(id),
-          onRestored: (id) => {
-            void recovery.finishRestore(id);
-          },
-        }),
+      () => openStep.restore(entry, options),
       { status: "canceled", by: "quit" },
     );
   }
@@ -579,22 +696,27 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
   }
 
   /**
-   * Calls `confirm_quit` with the token of the recovery session (ADR 073). The caller read the
-   * losses in the same step. From this call the recovery puts no command in its line. When the
-   * call resolves, the application is ending, and the recovery closes.
+   * Calls `confirm_quit` with the token of the recovery session (ADR 073) and the entries to
+   * discard (ADR 089). The caller read the losses in the same step. From this call the autosave
+   * puts no command in its line. When the call resolves, the application is ending, and the
+   * autosave closes.
+   *
+   * @param dontSaveHolds True when the user chose "Don't Save" for the project in this flow and
+   *   the answer still holds: `discardAutosaves` then names the entry of the project.
    */
-  function quit(): void {
+  function quit(dontSaveHolds: boolean): void {
     setFlow(null);
     setQuitting(true);
-    const token = recovery.token();
-    const resume = recovery.suspend();
-    confirmQuit(token).then(
+    const token = autosave.token();
+    const discardAutosaves = autosave.quitDiscardList(dontSaveHolds);
+    const resume = autosave.suspend();
+    confirmQuit(token, discardAutosaves).then(
       () => {
-        recovery.close();
+        autosave.close();
       },
       () => {
         // The application did not end, for example outside the Tauri shell. A later request
-        // runs the decision again, and the recovery works again.
+        // runs the decision again, and the autosave works again.
         setQuitting(false);
         resume();
       },
@@ -615,11 +737,10 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
       next(false);
       return;
     }
-    const errorBefore = readSaveError();
+    const failuresBefore = readSaveFailures();
     void saveStep.whenIdle().then(() => {
       if (flow === current) {
-        const errorAfter = readSaveError();
-        next(errorAfter !== null && errorAfter !== errorBefore);
+        next(saveFailedSince(failuresBefore));
       }
     });
   }
@@ -663,16 +784,48 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
   }
 
   /**
-   * Steps 1 to 3 of the quit flow: wait for the save step, read the losses, and quit or ask. The
-   * quit continues when nothing would be lost, or when the last dialog that the user confirmed
-   * listed each loss. A save error that was reported while the flow waited ends the flow.
-   *
-   * A read that would quit is the last read only with an empty recovery line (ADR 073). With a
-   * line that is not empty, the flow waits until the line is empty, for 2 seconds at most, and
-   * then runs these steps again with `lineWaited`: their read then decides, and a quit follows it
-   * in the same step. A read that shows a prompt is not the last read, so it waits for nothing.
+   * True when a save error was reported after `before`, a value of `readSaveFailures`: a save
+   * failed during a wait. The count does not go back when the user closes the error dialog.
    */
-  function runQuitFlow(current: QuitFlow, lineWaited = false): void {
+  function saveFailedSince(before: number): boolean {
+    return readSaveFailures() !== before;
+  }
+
+  /**
+   * Waits for a released trim that waits for its result, for `QUIT_TRIM_WAIT_MS` at most, and
+   * calls `next` with true when the trim still waits then (ADR 089). With no trim that waits, it
+   * calls `next` in the same call.
+   */
+  function afterTrimWait(next: (trimWaits: boolean) => void): void {
+    const trim = waitForTrimCommit();
+    if (trim === null) {
+      next(false);
+      return;
+    }
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        next(true);
+      }
+    }, QUIT_TRIM_WAIT_MS);
+    void trim.then(() => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        next(false);
+      }
+    });
+  }
+
+  /**
+   * One read of the losses of the quit flow (ADR 072, ADR 089): wait for the save step that runs,
+   * bring the main window forward, wait for a released trim, run the autosave test, and decide in
+   * the same step as the end of the test. A save error that was reported while the flow waited
+   * ends the flow. A save step that runs at the end of either wait makes the flow read again after
+   * it.
+   */
+  function readLosses(current: QuitFlow): void {
     afterSaveStep(current, (errorDuringWait) => {
       if (errorDuringWait) {
         // The save that the quit waited for failed, and its error shows. A quit now would hide
@@ -680,26 +833,79 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
         setFlow(null);
         return;
       }
-      const decision = decideQuit(readInput());
-      if (
-        !decision.ask ||
-        (current.confirmed !== null && isLossListed(decision.loss, current.confirmed))
-      ) {
-        if (!lineWaited && !recovery.isLineEmpty()) {
-          void recovery.whenLineEmpty(QUIT_RECOVERY_LINE_WAIT_MS).then(() => {
-            if (flow === current) {
-              runQuitFlow(current, true);
-            }
-          });
+      // A trim gets its frame only while the window shows (ADR 089).
+      focusWindow();
+      const failuresBefore = readSaveFailures();
+      /**
+       * The answer to a save at the end of a wait: true when the read goes on. A save that failed
+       * during the wait ends the flow, and a save that runs makes the flow read again after it.
+       */
+      const goesOn = (): boolean => {
+        if (flow !== current) {
+          return false;
+        }
+        if (saveFailedSince(failuresBefore)) {
+          setFlow(null);
+          return false;
+        }
+        if (saveStep.isRunning()) {
+          readLosses(current);
+          return false;
+        }
+        return true;
+      };
+      afterTrimWait((trimWaits) => {
+        if (!goesOn()) {
           return;
         }
-        store.setState({ prompt: null });
-        quit();
+        if (trimWaits) {
+          // The project is a loss, as when the autosave test fails.
+          decide(current, { holds: false, trimWaits: true });
+          return;
+        }
+        void autosave.runAutosaveTest((holds) => {
+          if (goesOn()) {
+            decide(current, { holds, trimWaits: false });
+          }
+        });
+      });
+    });
+  }
+
+  /**
+   * The decision of a read of the losses, in the same step as the end of its waits. The quit
+   * continues when nothing would be lost, or when the dialogs that the user answered cover each
+   * loss: the last dialog that the user confirmed, with the project of "Don't Save" in this flow
+   * when that dialog did not list a project. A trim that waits is covered only by a dialog that
+   * listed a trim that waits, with no trim released after it showed (`isLossListed`). The read
+   * that would quit tests again that no trim waits, and calls `confirm_quit` in the same step. A
+   * trim that started to wait during the autosave test makes the flow read again. Otherwise the
+   * quit prompt shows.
+   */
+  function decide(current: QuitFlow, waits: Omit<QuitReadFacts, "trimReleases">): void {
+    const facts: QuitReadFacts = { ...waits, trimReleases: readTrimReleases() };
+    const input = readInput();
+    const decision = decideQuit(input, facts);
+    const covered =
+      current.confirmed === null
+        ? null
+        : {
+            ...current.confirmed,
+            project: current.confirmed.project ?? current.dontSave,
+          };
+    if (!decision.ask || (covered !== null && isLossListed(decision.loss, covered))) {
+      if (!facts.trimWaits && isTrimWaiting()) {
+        readLosses(current);
         return;
       }
-      store.setState({ prompt: { kind: "quit", loss: decision.loss } });
-      focusWindow();
-    });
+      store.setState({ prompt: null });
+      // "Don't Save" holds while the project has the identity and the content that the save
+      // prompt showed (ADR 089), also after a later dialog for another loss.
+      quit(isProjectLossListed(input.project, current.dontSave));
+      return;
+    }
+    store.setState({ prompt: { kind: "quit", loss: decision.loss } });
+    focusWindow();
   }
 
   /**
@@ -752,11 +958,25 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
       };
     },
 
-    requestRestore: (offer) => {
+    subscribeMatchingImports: (listener) => {
+      importListeners.add(listener);
+      return () => {
+        importListeners.delete(listener);
+      };
+    },
+
+    requestRestore: (entry, options = {}) => {
       if (!isFree()) {
         return Promise.resolve({ status: "blocked" });
       }
-      return restoreOffer(offer);
+      return restoreEntry(entry, options);
+    },
+
+    requestOpenProject: (path, options = {}) => {
+      if (!isFree()) {
+        return Promise.resolve({ status: "blocked" });
+      }
+      return openProject(path, options);
     },
 
     requestQuit: () => {
@@ -765,7 +985,7 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
       }
       // ADR 072: a quit stops an open that is before step 8 first, as Cancel does. The project
       // dialog closes, and nothing of the session changes. A restore that the quit stops answers
-      // `canceled` by `quit` (ADR 073).
+      // `canceled` by `quit`, and its entry stays (ADR 089).
       if (openStep.isOpening()) {
         openStep.cancel("quit");
       }
@@ -778,9 +998,9 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
         dropFlow();
         store.setState({ prompt: null });
       }
-      const current: QuitFlow = { kind: "quit", confirmed: null };
+      const current: QuitFlow = { kind: "quit", confirmed: null, dontSave: null };
       setFlow(current);
-      runQuitFlow(current);
+      readLosses(current);
     },
 
     requestOpen: (paths, index = null) => {
@@ -792,7 +1012,8 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
       const request = classifyOpenPaths(typeof paths === "string" ? [paths] : paths);
       switch (request.kind) {
         case "videos":
-          return importPaths(request.paths, index);
+          // ADR 089: the videos of the Open action and of a drop can match.
+          return importPaths(request.paths, index, reportMatchingImport);
         case "project":
           // A project replaces the sequence, so the place of a drop has no effect.
           return openProject(request.path);
@@ -809,7 +1030,8 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
       if (paths.some((path) => path.trim().length > 0 && hasProjectExtension(path))) {
         return reportNotAlone();
       }
-      return importPaths(paths, null);
+      // ADR 089: the export dialog does not match its added videos.
+      return importPaths(paths, null, null);
     },
 
     requestClear: () => {
@@ -837,14 +1059,16 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
         if (prompt.loss.project === null) {
           // Quit of the plain dialog.
           current.confirmed = prompt.loss;
-          runQuitFlow(current);
+          readLosses(current);
           return;
         }
         // Save of the save prompt. The project is listed no more, so a project that still has
-        // changes to save after the write shows the prompt again.
+        // work to lose after the write shows the prompt again. Save is the newer answer for the
+        // project, so an earlier "Don't Save" ends.
+        current.dontSave = null;
         saveFromPrompt(current, () => {
           current.confirmed = { ...prompt.loss, project: null };
-          runQuitFlow(current);
+          readLosses(current);
         });
         return;
       }
@@ -884,7 +1108,8 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
       }
       if (shown.kind === "quit" && current.kind === "quit") {
         current.confirmed = shown.loss;
-        runQuitFlow(current);
+        current.dontSave = shown.loss.project;
+        readLosses(current);
         return;
       }
       if (shown.kind === "clear" && current.kind === "clear") {

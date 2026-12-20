@@ -270,11 +270,12 @@ export const en = {
   // and `clear.pendingIn` is one line of a list in the dialog, which shows only the lines that apply. Undo brings back
   // what Clear Timeline removes.
   //
-  // When the project has changes that are not saved, each dialog is the save prompt of ADR 072:
-  // it has `saveTitle`, a first line from `project`, and the buttons `save`, `dontSave` and
-  // Cancel. "Don't Save" closes the application or clears the timeline without a save. The open
-  // of a project file asks with the same prompt, with the title `open.saveTitle` and the one
-  // line from `project`. "Don't Save" then opens the other project without a save.
+  // When the project has work that a quit or an open would lose (ADR 089), and before Clear
+  // Timeline when the project file has changes that are not saved, each dialog is the save prompt
+  // of ADR 072: it has `saveTitle`, the lines from `project`, and the buttons `save`, `dontSave`
+  // and Cancel. "Don't Save" closes the application or clears the timeline without a save. The
+  // open of a project file asks with the same prompt, with the title `open.saveTitle` and the
+  // lines from `project`. "Don't Save" then opens the other project without a save.
   quitGuard: {
     quit: {
       title: "Quit QuipClip?",
@@ -297,13 +298,24 @@ export const en = {
         "Undo brings the videos and the segments back, but not the project file.",
     },
     // {{name}} is the name of the project file, such as "interview.qcproj". `noFile` is for a
-    // project that was never saved.
+    // project that was never saved. `notAutosaved` follows `noFile` in the save prompt of a quit
+    // or of an open: QuipClip keeps the work of a project with no file as an autosave, and the
+    // prompt shows only when that autosave failed or did not end in time (ADR 089), so QuipClip
+    // cannot confirm that the autosave holds the work. In the quit prompt, `trimWaits` says that
+    // QuipClip did not get the result of a released trim of a segment edge in time. It takes the
+    // place of `notAutosaved` after `noFile`, and it follows `file` for a file that is modified.
+    // `fileTrimWaits` says the same for a file that is not modified, and it is then the only line
+    // of the project. The prompt can stay open after the trim ends, so the text is in the past.
     project: {
       file: "“{{name}}” has changes that are not saved.",
       noFile: "The project has no file, so its segments are not saved.",
+      notAutosaved: "QuipClip could not confirm that the work is autosaved.",
+      trimWaits: "QuipClip did not get the result of a segment edge trim in time.",
+      fileTrimWaits:
+        "QuipClip did not get the result of a segment edge trim in “{{name}}” in time.",
     },
-    // `restoreSaveTitle` is the title of the save prompt before the restore of the work that
-    // QuipClip kept after an exit that did not ask (ADR 073).
+    // `restoreSaveTitle` is the title of the save prompt before the restore of an autosave
+    // (ADR 089).
     open: {
       saveTitle: "Save the project before you open another one?",
       restoreSaveTitle:
@@ -312,7 +324,6 @@ export const en = {
     save: "Save",
     dontSave: "Don’t Save",
     loss: {
-      pendingIn: "The pending In point will be lost.",
       export: "The export will stop.",
       // The exports that wait in the queue. The exit drops them before they start (ADR 049).
       queued_one: "{{count}} export in the queue will not start.",
@@ -1611,13 +1622,27 @@ export const en = {
   projectOpen: {
     title: "Open Project",
     failedTitle: "QuipClip could not open the project",
-    // The same dialog for the restore of the work that QuipClip kept after an exit that did not
-    // ask (ADR 073). The restore reads the recovery file, not the project file.
+    // The same dialog for the restore of an autosave (ADR 089). The restore reads the autosave,
+    // not the project file. `restoreLoading` also shows while "Continue Autosave" reads the
+    // autosave of a project file that the dialog already read.
     restoreTitle: "Restore Project",
     restoreFailedTitle: "QuipClip could not restore the project",
-    restoreLoading: "Reading the recovery file…",
-    loading: "Reading “{{name}}”…",
-    loadingNoName: "Reading the project…",
+    restoreLoading: "Reading the autosave…",
+    // The question when the project file has an autosave that is not saved and that a session
+    // wrote after it opened or saved this version of the file (ADR 089). The autosave can have
+    // the same content as the file, as after a change that the user reverted, so the message says
+    // "can have". {{name}} is the name of the project file. {{time}} is the date and the time of
+    // the autosave, in the format of the language. "Continue Autosave" opens the work of the
+    // autosave with the project file. "Open Saved File" opens the file and removes the autosave.
+    autosave: {
+      title: "Continue the autosave?",
+      message:
+        "“{{name}}” has an autosave from {{time}} that can have changes that are not in the file.",
+      continue: "Continue Autosave",
+      openSaved: "Open Saved File",
+    },
+    loading: "Opening “{{name}}”…",
+    loadingNoName: "Opening the project…",
     checking: "Checking file {{current}} of {{total}}: “{{name}}”",
     checkingAgain: "Checking file {{current}} of {{total}} again: “{{name}}”",
     // The line above the list: `locateIntro` while one or more rows are not found, and
@@ -1641,7 +1666,8 @@ export const en = {
     },
     // Why a row has no file. `unusable` is the first line when the file cannot be used. The
     // second line is then the message of its import error (`mediaError`) or one line of `fact`:
-    // the fact of the file that does not agree with the project file.
+    // the fact of the file that does not agree with the project. The project is the project file,
+    // or the document of an autosave for Continue Autosave and the restore (ADR 089).
     reason: {
       absent: "The file was not found.",
       changed:
@@ -1649,13 +1675,13 @@ export const en = {
       unusable: "QuipClip cannot use the file.",
       fact: {
         videoStreamIndex:
-          "The video stream of the file has another index than the project file says.",
+          "The video stream of the file has another index than the project says.",
         videoTimeBase:
-          "The video stream of the file has another time base than the project file says.",
+          "The video stream of the file has another time base than the project says.",
         videoStartPts:
-          "The video of the file starts at another time than the project file says.",
+          "The video of the file starts at another time than the project says.",
         videoEndPts:
-          "The video of the file ends at another time than the project file says.",
+          "The video of the file ends at another time than the project says.",
         audioStream: "The file does not have the audio track that the project uses.",
       },
     },
@@ -1663,7 +1689,9 @@ export const en = {
     // command that reads the project file that have no fitting message in
     // `projectSaveError.write`. `document` holds the problems of the project file before the
     // check of its video files. `sequence` holds the problems of the timeline that the video
-    // files give as they read now: a new read can give another length than the project file has.
+    // files give as they read now: a new read can give another length than the project has.
+    // `entriesDiffer` and `sequence` also show for the document of an autosave (ADR 089), so they
+    // say "the project" and not "the project file".
     error: {
       load: {
         pathNotFound: "The project file was not found.",
@@ -1706,40 +1734,43 @@ export const en = {
           "A segment of the project does not fit the video files as they read now.",
       },
       entriesDiffer:
-        "The project file lists the same video file two times with different information, so QuipClip did not open it.",
-      // The errors of the read of the recovery file of a restore (ADR 073). The other codes of
-      // that read use the messages of `load`. `notOwner`: another QuipClip process owns the
-      // recovery files, or the data folder of QuipClip is not known. `staleSession`: the
-      // recovery of this window ended, as after a reload of the window.
-      recovery: {
-        notFound: "QuipClip did not find the recovery file.",
-        readFailed: "QuipClip could not read the recovery file.",
-        renameFailed: "QuipClip could not rename a file in its recovery folder.",
+        "The project lists the same video file two times with different information, so QuipClip did not open it.",
+      // The errors of the read of an autosave (ADR 089): the restore of an entry, and Continue
+      // Autosave of the open of a project file. The other codes of that read use the messages of
+      // `load`. `notOwner`: another QuipClip process owns the autosaves, or the data folder of
+      // QuipClip is not known. `staleSession`: the autosave of this window ended, as after a
+      // reload of the window.
+      autosave: {
+        notFound: "QuipClip did not find the autosave.",
+        readFailed: "QuipClip could not read the autosave.",
+        renameFailed: "QuipClip could not rename a file in its autosave folder.",
         invalidFile:
-          "The recovery file is damaged, or it has a value that QuipClip does not accept.",
+          "The autosave is damaged, or it has a value that QuipClip does not accept.",
         unsupportedVersion:
-          "The recovery file has no version, or it has a version that this version of QuipClip does not read.",
+          "The autosave has no version, or it has a version that this version of QuipClip does not read.",
         notOwner:
-          "Another QuipClip process uses the recovery files, or QuipClip cannot find its data folder.",
+          "Another QuipClip process uses the autosaves, or QuipClip cannot find its data folder.",
         staleSession:
-          "The recovery of this window ended, so QuipClip cannot read the recovery file.",
+          "The autosave session of this window ended, so QuipClip cannot read the autosave.",
       },
     },
   },
-  // The recovery prompt (ADR 073). It shows at the start after QuipClip ended with no confirmed
-  // quit, such as after a crash, and offers the work that QuipClip kept. {{name}} is the name of
-  // the project file of that work, such as "interview.qcproj". `noFile` is for work whose project
-  // had no file. {{time}} is the date and the time of the write of the recovery file, in the format of the
-  // language of the interface, such as "11/27/26, 3:04 PM". Restore is the primary button,
-  // Discard deletes the kept work, and Not Now keeps it for the next start.
-  recovery: {
-    title: "Restore the work that was not saved?",
-    file: "QuipClip ended before the changes to “{{name}}” were saved. It kept that work.",
-    noFile:
-      "QuipClip ended before a project with no file was saved. It kept that work.",
-    savedAt: "Saved for recovery: {{time}}",
-    restore: "Restore",
-    discard: "Discard",
+  // The match prompt (ADR 089): after the import of videos into an empty timeline, it lists the
+  // autosaves that use one or more of those videos, the newest first. An autosave can use other
+  // videos too. Each row has the name of the project file of the autosave or `noFile`, then
+  // `savedAt` and `segments`. {{time}} is the date and the time of the autosave, in the format of
+  // the language. `list` is the accessible name of the list. "Continue" opens the selected work.
+  // "Not Now" closes the prompt and keeps each autosave.
+  matchPrompt: {
+    title: "Continue earlier work?",
+    intro:
+      "The autosaved work below uses one or more of the videos that you imported. Select the work to continue.",
+    list: "Autosaves",
+    noFile: "Project with no file",
+    savedAt: "Autosaved: {{time}}",
+    segments_one: "{{count}} segment",
+    segments_other: "{{count}} segments",
+    continue: "Continue",
     notNow: "Not Now",
   },
 } as const;

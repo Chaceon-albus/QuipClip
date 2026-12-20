@@ -4,7 +4,8 @@
  * The quit guard makes the one instance (`createQuitGuard`), because the save prompt of the open
  * is a form of its dialog, and a quit stops the open first. This module gives the parts of the
  * page that the step reads: the test for another dialog of the window, the file dialog of
- * "Locate…", the save step and the stale mark of the export open step.
+ * "Locate…", the save step, the stale mark of the export open step, and the autosave controller
+ * of the page (ADR 089).
  *
  * The save step that the page gives to the open step reports a save that failed itself, to the
  * save error dialog. So the error of a save that the save prompt of the open started always
@@ -21,6 +22,7 @@ import {
 } from "@/features/project/openStep";
 import { projectSaveStep } from "@/features/project/saveAction";
 import { projectSaveErrorStore } from "@/features/project/saveErrorStore";
+import { autosaveController } from "@/features/recovery/pageController";
 import type { ProjectSaveError, ProjectSaveStep } from "@/features/project/saveStep";
 import {
   segmentTrimSession,
@@ -95,8 +97,9 @@ export interface OtherDialogTests {
  * its first phase, so the dialog is not mounted then. The save prompt of the open shows only
  * after the first test, and the step tests again only after a save, when the prompt is closed.
  *
- * The recovery prompt (ADR 073) closes its store before it starts a restore, and the step tests
- * only after a wait of its own, so React has drawn that prompt closed by then.
+ * The match prompt (ADR 089) closes its store before it starts an open or a restore, and the step
+ * tests only after a wait of its own (the autosave test), so React has drawn that prompt closed
+ * by then.
  */
 export function isOtherDialogOpen(tests: OtherDialogTests = {}): boolean {
   const hasPageOverlay = tests.hasPageOverlay ?? (() => isPageOverlayOpen());
@@ -112,11 +115,12 @@ export function isOtherDialogOpen(tests: OtherDialogTests = {}): boolean {
  * sees the error, and it ends with no quit (unit 3a).
  */
 export function reportingSaveStep(
-  saveStep: Pick<ProjectSaveStep, "save" | "whenIdle">,
+  saveStep: Pick<ProjectSaveStep, "save" | "whenIdle" | "isRunning">,
   report: (error: ProjectSaveError) => void,
-): Pick<ProjectSaveStep, "save" | "whenIdle"> {
+): Pick<ProjectSaveStep, "save" | "whenIdle" | "isRunning"> {
   return {
     whenIdle: () => saveStep.whenIdle(),
+    isRunning: () => saveStep.isRunning(),
     save: (mode) =>
       saveStep.save(mode).then((result) => {
         if (result.status === "failed") {
@@ -184,6 +188,7 @@ export function createPageOpenStep(
         filterName: i18n.t("dialog.videoFilter"),
       }),
     staleExportOpenStep,
+    autosave: autosaveController,
     store: openProjectStore,
   });
 }

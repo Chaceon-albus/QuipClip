@@ -9,14 +9,18 @@ import {
   PROJECT_COMMAND_ERROR_CODES,
   ProjectCommandError,
 } from "@/features/project/types";
-import { RECOVERY_ERROR_CODES, RecoveryCommandError } from "@/features/recovery/types";
+import {
+  AUTOSAVE_ERROR_CODES,
+  AutosaveCommandError,
+  type AutosaveEntrySummary,
+} from "@/features/recovery/autosaveTypes";
 import { createI18nInstance } from "@/i18n";
 import { en } from "@/i18n/locales/en";
 import { zhCN } from "@/i18n/locales/zh-CN";
 import {
   DOCUMENT_REFUSED_MESSAGE_KEYS,
   PROJECT_LOAD_MESSAGE_KEYS,
-  RECOVERY_READ_MESSAGE_KEYS,
+  AUTOSAVE_READ_MESSAGE_KEYS,
   SEQUENCE_REFUSED_MESSAGE_KEYS,
   SOURCE_FACT_MESSAGE_KEYS,
   presentOpenError,
@@ -337,50 +341,50 @@ describe("presentOpenError", () => {
     );
   });
 
-  it("gives each code of read_recovery a message, and the text of the system as the detail", () => {
-    for (const code of RECOVERY_ERROR_CODES) {
+  it("gives each code of read_autosave a message, and the text of the system as the detail", () => {
+    for (const code of AUTOSAVE_ERROR_CODES) {
       const view = presentOpenError({
-        kind: "recoveryReadFailed",
+        kind: "autosaveReadFailed",
         status: "failed",
-        error: new RecoveryCommandError({ code, detail: "os error 5" }),
+        error: new AutosaveCommandError({ code, detail: "os error 5" }),
       });
-      expect(view.message).toEqual({ key: RECOVERY_READ_MESSAGE_KEYS[code] });
+      expect(view.message).toEqual({ key: AUTOSAVE_READ_MESSAGE_KEYS[code] });
       expect(view.detail).toBe("os error 5");
     }
   });
 
-  it("says that the recovery file was not found, or that it cannot be read (ADR 073)", () => {
+  it("says that the autosave was not found, or that it cannot be read (ADR 089)", () => {
     expect(
       presentOpenError({
-        kind: "recoveryReadFailed",
+        kind: "autosaveReadFailed",
         status: "failed",
-        error: new RecoveryCommandError({ code: "offerNotFound" }),
+        error: new AutosaveCommandError({ code: "entryNotFound" }),
       }),
     ).toEqual({
-      message: { key: "projectOpen.error.recovery.notFound" },
+      message: { key: "projectOpen.error.autosave.notFound" },
       detail: null,
     });
     expect(
       presentOpenError({
-        kind: "recoveryReadFailed",
+        kind: "autosaveReadFailed",
         status: "failed",
-        error: new RecoveryCommandError({ code: "readFailed", detail: "EIO" }),
+        error: new AutosaveCommandError({ code: "readFailed", detail: "EIO" }),
       }),
     ).toEqual({
-      message: { key: "projectOpen.error.recovery.readFailed" },
+      message: { key: "projectOpen.error.autosave.readFailed" },
       detail: "EIO",
     });
   });
 
-  it("says that the version of the recovery file is absent or not read (ADR 073)", async () => {
+  it("says that the version of the autosave is absent or not read (ADR 089)", async () => {
     expect(
       presentOpenError({
-        kind: "recoveryReadFailed",
+        kind: "autosaveReadFailed",
         status: "failed",
-        error: new RecoveryCommandError({ code: "unsupportedRecoveryVersion" }),
+        error: new AutosaveCommandError({ code: "unsupportedRecoveryVersion" }),
       }),
     ).toEqual({
-      message: { key: "projectOpen.error.recovery.unsupportedVersion" },
+      message: { key: "projectOpen.error.autosave.unsupportedVersion" },
       detail: null,
     });
     const english = await createI18nInstance({
@@ -391,20 +395,20 @@ describe("presentOpenError", () => {
       initialPreference: "zh-CN",
       storage: null,
     });
-    expect(english.t("projectOpen.error.recovery.unsupportedVersion")).toBe(
-      "The recovery file has no version, or it has a version that this version of QuipClip does not read.",
+    expect(english.t("projectOpen.error.autosave.unsupportedVersion")).toBe(
+      "The autosave has no version, or it has a version that this version of QuipClip does not read.",
     );
-    expect(chinese.t("projectOpen.error.recovery.unsupportedVersion")).toBe(
-      "恢复文件缺少版本信息，或者其版本不受此版本的 QuipClip 支持。",
+    expect(chinese.t("projectOpen.error.autosave.unsupportedVersion")).toBe(
+      "自动保存缺少版本信息，或者其版本不受此版本的 QuipClip 支持。",
     );
   });
 
-  it("puts the field of a document that is not valid in the detail of a recovery file", () => {
+  it("puts the field of a document that is not valid in the detail of an autosave", () => {
     expect(
       presentOpenError({
-        kind: "recoveryReadFailed",
+        kind: "autosaveReadFailed",
         status: "failed",
-        error: new RecoveryCommandError({
+        error: new AutosaveCommandError({
           code: "invalidRecoveryFile",
           project: new ProjectCommandError({
             code: "invalidProject",
@@ -414,37 +418,37 @@ describe("presentOpenError", () => {
         }),
       }),
     ).toEqual({
-      message: { key: "projectOpen.error.recovery.invalidFile" },
+      message: { key: "projectOpen.error.autosave.invalidFile" },
       detail: "clips[0].sourceId: x",
     });
   });
 
   it("gives a process that is not the owner and a session that ended a message each", () => {
     expect(
-      presentOpenError({ kind: "recoveryReadFailed", status: "notOwner", error: null }),
+      presentOpenError({ kind: "autosaveReadFailed", status: "notOwner", error: null }),
     ).toEqual({
-      message: { key: "projectOpen.error.recovery.notOwner" },
+      message: { key: "projectOpen.error.autosave.notOwner" },
       detail: null,
     });
     expect(
       presentOpenError({
-        kind: "recoveryReadFailed",
+        kind: "autosaveReadFailed",
         status: "staleSession",
         error: null,
       }),
     ).toEqual({
-      message: { key: "projectOpen.error.recovery.staleSession" },
+      message: { key: "projectOpen.error.autosave.staleSession" },
       detail: null,
     });
     // A failure with no error, which the open step never gives, has the message of an unknown
     // error.
     expect(
-      presentOpenError({ kind: "recoveryReadFailed", status: "failed", error: null }),
+      presentOpenError({ kind: "autosaveReadFailed", status: "failed", error: null }),
     ).toEqual({ message: { key: "projectOpen.error.load.unknown" }, detail: null });
   });
 });
 
-describe("presentProjectOpen for a restore (ADR 073)", () => {
+describe("presentProjectOpen for a restore (ADR 089)", () => {
   function restoreState(
     phase: OpenProjectState["phase"],
     projectPath: string | null = null,
@@ -452,7 +456,7 @@ describe("presentProjectOpen for a restore (ADR 073)", () => {
     return { phase, projectPath, mode: "restore" };
   }
 
-  it("has the title of a restore, and reads the recovery file with or without a name", () => {
+  it("has the title of a restore, and reads the autosave with or without a name", () => {
     for (const path of [null, "/p/cut.qcproj"]) {
       expect(presentProjectOpen(restoreState({ kind: "loading" }, path))).toEqual({
         kind: "loading",
@@ -495,16 +499,16 @@ describe("presentProjectOpen for a restore (ADR 073)", () => {
         restoreState({
           kind: "failed",
           error: {
-            kind: "recoveryReadFailed",
+            kind: "autosaveReadFailed",
             status: "failed",
-            error: new RecoveryCommandError({ code: "offerNotFound" }),
+            error: new AutosaveCommandError({ code: "offerNotFound" }),
           },
         }),
       ),
     ).toEqual({
       kind: "failed",
       title: { key: "projectOpen.restoreFailedTitle" },
-      message: { key: "projectOpen.error.recovery.notFound" },
+      message: { key: "projectOpen.error.autosave.notFound" },
       detail: null,
     });
   });
@@ -517,15 +521,19 @@ describe("the catalog messages of the project dialog", () => {
       ...Object.values(DOCUMENT_REFUSED_MESSAGE_KEYS),
       ...Object.values(SEQUENCE_REFUSED_MESSAGE_KEYS),
       ...Object.values(SOURCE_FACT_MESSAGE_KEYS),
-      ...Object.values(RECOVERY_READ_MESSAGE_KEYS),
+      ...Object.values(AUTOSAVE_READ_MESSAGE_KEYS),
       ...IMPORT_MEDIA_ERROR_CODES.map((code) => `mediaError.${code}`),
       "projectOpen.title",
       "projectOpen.failedTitle",
       "projectOpen.restoreTitle",
       "projectOpen.restoreFailedTitle",
       "projectOpen.restoreLoading",
-      "projectOpen.error.recovery.notOwner",
-      "projectOpen.error.recovery.staleSession",
+      "projectOpen.error.autosave.notOwner",
+      "projectOpen.error.autosave.staleSession",
+      "projectOpen.autosave.title",
+      "projectOpen.autosave.message",
+      "projectOpen.autosave.continue",
+      "projectOpen.autosave.openSaved",
       "projectOpen.loading",
       "projectOpen.loadingNoName",
       "projectOpen.checking",
@@ -568,13 +576,132 @@ describe("the catalog messages of the project dialog", () => {
     );
     expect(english.t("projectOpen.title")).toBe("Open Project");
     expect(chinese.t("projectOpen.title")).toBe("打开项目");
+    // The message of the open, before the check of the files.
+    expect(english.t("projectOpen.loading", { name: "cut.qcproj" })).toBe(
+      "Opening “cut.qcproj”…",
+    );
+    expect(chinese.t("projectOpen.loading", { name: "cut.qcproj" })).toBe(
+      "正在打开“cut.qcproj”…",
+    );
+    expect(english.t("projectOpen.loadingNoName")).toBe("Opening the project…");
+    expect(chinese.t("projectOpen.loadingNoName")).toBe("正在打开项目…");
+    // These texts also show for the document of an autosave (ADR 089), so they say "the
+    // project" and not "the project file".
+    const projectTexts = [
+      [
+        "projectOpen.reason.fact.videoStreamIndex",
+        "The video stream of the file has another index than the project says.",
+        "该文件视频流的索引与项目记录的索引不同。",
+      ],
+      [
+        "projectOpen.reason.fact.videoTimeBase",
+        "The video stream of the file has another time base than the project says.",
+        "该文件视频流的时间基与项目记录的时间基不同。",
+      ],
+      [
+        "projectOpen.reason.fact.videoStartPts",
+        "The video of the file starts at another time than the project says.",
+        "该文件视频的开始时间与项目记录的开始时间不同。",
+      ],
+      [
+        "projectOpen.reason.fact.videoEndPts",
+        "The video of the file ends at another time than the project says.",
+        "该文件视频的结束时间与项目记录的结束时间不同。",
+      ],
+      [
+        "projectOpen.error.entriesDiffer",
+        "The project lists the same video file two times with different information, so QuipClip did not open it.",
+        "项目两次列出同一个视频文件，但两处信息不同，因此未打开项目。",
+      ],
+    ] as const;
+    for (const [key, en, zh] of projectTexts) {
+      expect(english.t(key)).toBe(en);
+      expect(chinese.t(key)).toBe(zh);
+    }
     expect(english.t("projectOpen.locate")).toBe("Locate…");
-    // The texts of a restore (ADR 073).
+    // The texts of a restore (ADR 089).
     expect(english.t("projectOpen.restoreTitle")).toBe("Restore Project");
     expect(chinese.t("projectOpen.restoreTitle")).toBe("恢复项目");
-    expect(english.t("projectOpen.error.recovery.notFound")).toBe(
-      "QuipClip did not find the recovery file.",
+    expect(english.t("projectOpen.error.autosave.notFound")).toBe(
+      "QuipClip did not find the autosave.",
     );
-    expect(chinese.t("projectOpen.error.recovery.notFound")).toBe("未找到恢复文件。");
+    expect(chinese.t("projectOpen.error.autosave.notFound")).toBe("未找到自动保存。");
+    // The question of rule 1 of step 4 (ADR 089).
+    const question = { name: "cut.qcproj", time: "12/20/26, 3:04 PM" };
+    expect(english.t("projectOpen.autosave.message", question)).toBe(
+      "“cut.qcproj” has an autosave from 12/20/26, 3:04 PM that can have changes that are not in the file.",
+    );
+    expect(chinese.t("projectOpen.autosave.message", question)).toBe(
+      "“cut.qcproj”有一个保存于 12/20/26, 3:04 PM 的自动保存，其中可能包含文件中没有的更改。",
+    );
+    expect(english.t("projectOpen.autosave.continue")).toBe("Continue Autosave");
+    expect(chinese.t("projectOpen.autosave.continue")).toBe("继续自动保存的工作");
+    expect(english.t("projectOpen.error.autosave.staleSession")).toBe(
+      "The autosave session of this window ended, so QuipClip cannot read the autosave.",
+    );
+    expect(chinese.t("projectOpen.error.autosave.staleSession")).toBe(
+      "此窗口的自动保存会话已结束，因此无法读取该自动保存。",
+    );
+    expect(english.t("projectOpen.autosave.openSaved")).toBe("Open Saved File");
+  });
+});
+
+describe("presentProjectOpen for the question about an autosave (ADR 089)", () => {
+  const entry: AutosaveEntrySummary = {
+    id: "0123456789abcdef",
+    writtenAtMs: 1_766_000_000_000,
+    file: "/p/cut.qcproj",
+    fileRevision: "a".repeat(64),
+    proposedPath: null,
+    saved: false,
+    segmentCount: 2,
+    sourcePaths: ["/v/a.mp4"],
+  };
+
+  it("names the file and the time of the entry, with the formatter of the caller", () => {
+    const times: number[] = [];
+    const view = presentProjectOpen(
+      {
+        phase: { kind: "autosave", entry },
+        projectPath: "/p/cut.qcproj",
+        mode: "open",
+      },
+      (writtenAtMs) => {
+        times.push(writtenAtMs);
+        return "the time";
+      },
+    );
+    expect(view).toEqual({
+      kind: "autosave",
+      title: { key: "projectOpen.autosave.title" },
+      message: {
+        key: "projectOpen.autosave.message",
+        values: { name: "cut.qcproj", time: "the time" },
+      },
+    });
+    expect(times).toEqual([entry.writtenAtMs]);
+  });
+
+  it("says that it reads the autosave while Continue Autosave reads the entry", () => {
+    // The mode stays `open`: the title is the one of an open, and the file stays bound.
+    expect(
+      presentProjectOpen({
+        phase: { kind: "loading", autosave: true },
+        projectPath: "/p/cut.qcproj",
+        mode: "open",
+      }),
+    ).toEqual({
+      kind: "loading",
+      title: { key: "projectOpen.title" },
+      message: { key: "projectOpen.restoreLoading" },
+    });
+    // The load of the file itself names the file.
+    expect(
+      presentProjectOpen({
+        phase: { kind: "loading" },
+        projectPath: "/p/cut.qcproj",
+        mode: "open",
+      })?.message,
+    ).toEqual({ key: "projectOpen.loading", values: { name: "cut.qcproj" } });
   });
 });

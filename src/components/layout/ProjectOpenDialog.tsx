@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useStore } from "zustand";
 import { createConfirmFocusReturn } from "@/components/common/confirmDialogModel";
@@ -20,6 +20,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import type { OpenProjectState } from "@/features/project/openStep";
+import { getResolvedLanguage } from "@/i18n";
+import { formatAutosaveTime } from "./autosaveTime";
 import { fileMenuTrigger, openEnclosingDialog } from "./dialogFocusReturn";
 import {
   presentProjectOpen,
@@ -46,6 +48,14 @@ const handleCancel = () => {
 
 const handleConfirm = () => {
   openStep.confirm();
+};
+
+const handleContinueAutosave = () => {
+  openStep.continueAutosave();
+};
+
+const handleOpenSavedFile = () => {
+  openStep.openSavedFile();
 };
 
 /** Prevents the close of the dialog by a press outside it. */
@@ -121,8 +131,12 @@ function OpenRow({
  * The project dialog (ADR 072, "The open of a project"). It shows the store of the open step of
  * the page: the read of the project file, the check of each file with a progress, the list of
  * the files to locate with Open and Cancel, and the error of an open that failed with one button
- * that closes it. Mount it once, in the application shell. The restore of an offer (ADR 073) uses
+ * that closes it. Mount it once, in the application shell. The restore of an entry (ADR 089) uses
  * the same dialog, with its own titles (`presentProjectOpen`).
+ *
+ * When the project file has an autosave that is newer than the file (ADR 089, rule 1 of step 4),
+ * the dialog asks with Continue Autosave as the primary button, Open Saved File as the discard
+ * button, and Cancel. Cancel takes the focus when the question shows (ADR 031).
  *
  * It is a modal dialog of the main window: the title bar knows it (`titleBarModal.ts`), and the
  * test "a dialog of the window is open" sees its `role="dialog"` (`MODAL_LAYER_SELECTOR`). A
@@ -136,9 +150,10 @@ function OpenRow({
  * the quit prompt, keeps the focus.
  */
 export function ProjectOpenDialog() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const translate = t as Translate;
   const state = useStore(openStep.store);
+  const cancelRef = useRef<HTMLButtonElement>(null);
 
   // Keep the last state while the dialog plays its close animation, so its text does not
   // disappear before the dialog does.
@@ -146,8 +161,20 @@ export function ProjectOpenDialog() {
   if (state.phase.kind !== "idle" && state !== shownState) {
     setShownState(state);
   }
-  const view = presentProjectOpen(shownState);
+  const language = getResolvedLanguage(i18n);
+  const view = presentProjectOpen(shownState, (writtenAtMs) =>
+    formatAutosaveTime(writtenAtMs, language),
+  );
   const open = state.phase.kind !== "idle";
+  const asking = state.phase.kind === "autosave" ? state.phase.entry : null;
+
+  // The question of rule 1 gives the default focus to Cancel (ADR 031), also when the dialog
+  // showed the read of the file before it, so Enter never drops or replaces work by accident.
+  useEffect(() => {
+    if (asking !== null) {
+      cancelRef.current?.focus();
+    }
+  }, [asking]);
   const text = (message: ProjectOpenMessage) => translate(message.key, message.values);
   const [focusReturn] = useState(createConfirmFocusReturn);
 
@@ -211,6 +238,32 @@ export function ProjectOpenDialog() {
                   {t("common.close")}
                 </Button>
               }
+            />
+          ) : view?.kind === "autosave" ? (
+            <DialogActions
+              cancel={
+                <Button ref={cancelRef} variant="outline" onClick={handleCancel}>
+                  {t("common.cancel")}
+                </Button>
+              }
+              primary={
+                <Button onClick={handleContinueAutosave}>
+                  {t("projectOpen.autosave.continue")}
+                </Button>
+              }
+              extras={[
+                {
+                  key: "openSavedFile",
+                  role: "discard",
+                  // The step adds the entry to the entries to remove, so the button throws work
+                  // away (ADR 031).
+                  node: (
+                    <Button variant="destructive" onClick={handleOpenSavedFile}>
+                      {t("projectOpen.autosave.openSaved")}
+                    </Button>
+                  ),
+                },
+              ]}
             />
           ) : (
             <DialogActions

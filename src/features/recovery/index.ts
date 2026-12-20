@@ -5,7 +5,6 @@
 export * from "./types";
 export * from "./validation";
 export * from "./client";
-export * from "./controller";
 export * from "./autosaveTypes";
 export * from "./autosaveValidation";
 export * from "./autosaveClient";

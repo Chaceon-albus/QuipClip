@@ -40,7 +40,7 @@ export async function trackSystemFileDialog<T>(call: () => Promise<T>): Promise<
 
 /**
  * Calls `listener` after each change of the count: a dialog that opens, and a dialog that closes.
- * The recovery prompt (ADR 073) waits for the close. Answers the function that removes the
+ * The match prompt (ADR 089) waits for the close. Answers the function that removes the
  * listener.
  */
 export function subscribeSystemFileDialog(listener: () => void): () => void {

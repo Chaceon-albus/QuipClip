@@ -189,6 +189,9 @@ export const zhCN: TranslationCatalog = {
     project: {
       file: "“{{name}}”有未保存的更改。",
       noFile: "项目没有文件，因此其片段尚未保存。",
+      notAutosaved: "QuipClip 无法确认这些工作已自动保存。",
+      trimWaits: "QuipClip 未能及时获得片段边缘修剪的结果。",
+      fileTrimWaits: "QuipClip 未能及时获得“{{name}}”中片段边缘修剪的结果。",
     },
     open: {
       saveTitle: "是否在打开其他项目前保存当前项目？",
@@ -197,7 +200,6 @@ export const zhCN: TranslationCatalog = {
     save: "保存",
     dontSave: "不保存",
     loss: {
-      pendingIn: "待定的入点将丢失。",
       export: "导出将停止。",
       // Chinese selects the `other` plural category for every count, so it has no `_one` form.
       queued_other: "队列中的 {{count}} 个导出将不会开始。",
@@ -1138,9 +1140,16 @@ export const zhCN: TranslationCatalog = {
     failedTitle: "无法打开项目",
     restoreTitle: "恢复项目",
     restoreFailedTitle: "无法恢复项目",
-    restoreLoading: "正在读取恢复文件…",
-    loading: "正在读取“{{name}}”…",
-    loadingNoName: "正在读取项目…",
+    restoreLoading: "正在读取自动保存…",
+    autosave: {
+      title: "是否继续自动保存的工作？",
+      message:
+        "“{{name}}”有一个保存于 {{time}} 的自动保存，其中可能包含文件中没有的更改。",
+      continue: "继续自动保存的工作",
+      openSaved: "打开已保存的文件",
+    },
+    loading: "正在打开“{{name}}”…",
+    loadingNoName: "正在打开项目…",
     checking: "正在检查第 {{current}} 个文件（共 {{total}} 个）：“{{name}}”",
     checkingAgain: "正在再次检查第 {{current}} 个文件（共 {{total}} 个）：“{{name}}”",
     locateIntro:
@@ -1163,10 +1172,10 @@ export const zhCN: TranslationCatalog = {
       changed: "这不是项目保存时的那个文件：该文件已更改，或者是另一个文件。",
       unusable: "无法使用该文件。",
       fact: {
-        videoStreamIndex: "该文件视频流的索引与项目文件记录的索引不同。",
-        videoTimeBase: "该文件视频流的时间基与项目文件记录的时间基不同。",
-        videoStartPts: "该文件视频的开始时间与项目文件记录的开始时间不同。",
-        videoEndPts: "该文件视频的结束时间与项目文件记录的结束时间不同。",
+        videoStreamIndex: "该文件视频流的索引与项目记录的索引不同。",
+        videoTimeBase: "该文件视频流的时间基与项目记录的时间基不同。",
+        videoStartPts: "该文件视频的开始时间与项目记录的开始时间不同。",
+        videoEndPts: "该文件视频的结束时间与项目记录的结束时间不同。",
         audioStream: "该文件中没有项目所用的音轨。",
       },
     },
@@ -1199,27 +1208,29 @@ export const zhCN: TranslationCatalog = {
         layoutFailed: "按当前的读取结果，无法将项目的视频文件放置在同一条时间轴上。",
         invalidSegment: "按视频文件当前的读取结果，项目中的某个片段不再适用。",
       },
-      entriesDiffer: "项目文件两次列出同一个视频文件，但两处信息不同，因此未打开项目。",
-      recovery: {
-        notFound: "未找到恢复文件。",
-        readFailed: "无法读取恢复文件。",
-        renameFailed: "无法重命名恢复文件夹中的文件。",
-        invalidFile: "恢复文件已损坏，或者包含 QuipClip 不接受的值。",
+      entriesDiffer: "项目两次列出同一个视频文件，但两处信息不同，因此未打开项目。",
+      autosave: {
+        notFound: "未找到自动保存。",
+        readFailed: "无法读取自动保存。",
+        renameFailed: "无法重命名自动保存文件夹中的文件。",
+        invalidFile: "自动保存已损坏，或者包含 QuipClip 不接受的值。",
         unsupportedVersion:
-          "恢复文件缺少版本信息，或者其版本不受此版本的 QuipClip 支持。",
+          "自动保存缺少版本信息，或者其版本不受此版本的 QuipClip 支持。",
         notOwner:
-          "另一个 QuipClip 进程正在使用恢复文件，或者找不到 QuipClip 的数据文件夹。",
-        staleSession: "此窗口的恢复已结束，因此无法读取恢复文件。",
+          "另一个 QuipClip 进程正在使用自动保存，或者找不到 QuipClip 的数据文件夹。",
+        staleSession: "此窗口的自动保存会话已结束，因此无法读取该自动保存。",
       },
     },
   },
-  recovery: {
-    title: "是否恢复未保存的工作？",
-    file: "QuipClip 在保存对“{{name}}”的更改之前结束了运行，并保留了这些工作。",
-    noFile: "QuipClip 在保存一个没有文件的项目之前结束了运行，并保留了这些工作。",
-    savedAt: "恢复文件保存于：{{time}}",
-    restore: "恢复",
-    discard: "丢弃",
+  matchPrompt: {
+    title: "是否继续之前的工作？",
+    intro: "以下自动保存的工作使用了您导入的一个或多个视频。请选择要继续的工作。",
+    list: "自动保存",
+    noFile: "没有文件的项目",
+    savedAt: "自动保存于：{{time}}",
+    // Chinese selects the `other` plural category for every count, so it has no `_one` form.
+    segments_other: "{{count}} 个片段",
+    continue: "继续",
     notNow: "以后再说",
   },
 };

@@ -112,15 +112,15 @@ export interface NativeContextMenuState {
    * True while a menu closed with no choice, for the grace period from its close
    * (`NATIVE_CONTEXT_MENU_GRACE_MS`), unless its item event comes first (`chosen`). The popup
    * reply and the item event reach the page on two channels, in either order, so a choice can
-   * still come then. The recovery prompt (ADR 073) waits for it, so the item that the user chose
+   * still come then. The match prompt (ADR 089) waits for it, so the item that the user chose
    * never finds the prompt. The keyboard layer does not read it.
    */
   readonly isChoicePending: () => boolean;
   /** Marks a native context menu as open. */
   readonly open: () => NativeContextMenuMark;
   /**
-   * Calls `listener` after each mark that opens and each mark that closes. The recovery prompt
-   * (ADR 073) waits for the close of each menu. Answers the function that removes the listener.
+   * Calls `listener` after each mark that opens and each mark that closes. The match prompt
+   * (ADR 089) waits for the close of each menu. Answers the function that removes the listener.
    */
   readonly subscribe: (listener: () => void) => () => void;
   /** Removes the input listeners, for a hot reload of this module. */

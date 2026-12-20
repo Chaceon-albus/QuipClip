@@ -121,7 +121,7 @@ export async function openMediaFileDialog(
   // the menu would queue a second dialog behind the first one.
   //
   // The dialog counts as open until `openPaths` took the request, so a reader of the count, such
-  // as the recovery prompt (ADR 073), sees the dialog or the flow of the quit guard that the
+  // as the match prompt (ADR 089), sees the dialog or the flow of the quit guard that the
   // request starts, with no moment between them. The count ends at a Cancel, at an error of the
   // dialog, and when `openPaths` returned: its work goes on after the count.
   const outcome = await trackSystemFileDialog(async (): Promise<DialogOutcome> => {

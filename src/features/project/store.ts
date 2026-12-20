@@ -56,7 +56,8 @@ export type ProjectState = {
   readonly identity: number;
   /**
    * True from an open in which the user located a file at another path until the next save. The
-   * project is modified while it is set.
+   * project is modified while it is set. An open that continued an autosave of its file sets it
+   * too (ADR 089, "The open of a project file", Continue Autosave).
    */
   readonly located: boolean;
   /**
@@ -87,7 +88,10 @@ export type ProjectOpenCompletion = {
   readonly file: ProjectFile | null;
   /** The content of the session after the open. */
   readonly savedContent: ProjectContent;
-  /** True when the user located a file at another path than the `path` of its entry. */
+  /**
+   * True when the user located a file at another path than the `path` of its entry, or when the
+   * open continued an autosave of the file (ADR 089). The project is then modified.
+   */
   readonly located: boolean;
   /**
    * The revision of the bytes that `load_project` read (ADR 089). Absent: the project keeps no
@@ -96,9 +100,9 @@ export type ProjectOpenCompletion = {
   readonly revision?: string;
 };
 
-/** What the restore reports in its step 8 (ADR 073, "The restore"). */
+/** What the restore reports in its step 8 (ADR 089, "Continue an entry"). */
 export type ProjectRestoreCompletion = {
-  /** The `projectPath` of the offer: the proposed path of the project, or null. */
+  /** The `file` of the entry, or else its `proposedPath`: the proposed path of the project. */
   readonly proposedPath: string | null;
 };
 
@@ -123,10 +127,10 @@ export type ProjectActions = {
    */
   completeOpen: (completion: ProjectOpenCompletion) => void;
   /**
-   * Sets the project after a restore changed the session (ADR 073, "The restore", step 8). The
-   * restore calls it after `loadSequence` of the timeline store. The project gets no file, no
-   * revision, the empty content, no located mark and a new identity. It keeps the proposed path of the
-   * completion while the sequence has a clip, and no proposed path otherwise.
+   * Sets the project after a restore changed the session (ADR 089, "Continue an entry", step 8).
+   * The restore calls it after `loadSequence` of the timeline store. The project gets no file, no
+   * revision, the empty content, no located mark and a new identity. It keeps the proposed path of
+   * the completion while the sequence has a clip, and no proposed path otherwise.
    */
   completeRestore: (completion: ProjectRestoreCompletion) => void;
   /**
@@ -276,6 +280,27 @@ export function hasChangesToSave(
   segmentCount: number,
 ): boolean {
   return project.file === null ? segmentCount > 0 : isProjectModified(project, content);
+}
+
+/**
+ * True when the project has work to lose (ADR 089, "Work to lose"): it has a file and is modified,
+ * or it has no file, the sequence has one or more segments, and the autosave does not hold the
+ * work at the end of the autosave test. The quit and the open of a project ask for it. Clear
+ * Timeline keeps `hasChangesToSave`.
+ *
+ * @param content The content of the session now (`projectContentOf`).
+ * @param segmentCount The number of the segments on the sequence.
+ * @param holds True when the autosave holds the work at the end of the autosave test.
+ */
+export function hasWorkToLose(
+  project: Pick<ProjectState, "file" | "savedContent" | "located">,
+  content: ProjectContent,
+  segmentCount: number,
+  holds: boolean,
+): boolean {
+  return project.file === null
+    ? segmentCount > 0 && !holds
+    : isProjectModified(project, content);
 }
 
 /** The project of this page. */

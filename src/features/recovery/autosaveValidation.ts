@@ -4,13 +4,13 @@
  *
  * An answer of the wrong shape throws a `TypeError`. Each function builds new objects that list
  * every field, so an unknown field of the payload never reaches the page. Each answer must also
- * be consistent, with the rules of the recovery commands of ADR 073 (`validation.ts`): an error
+ * be consistent, with the rules of the recovery commands of ADR 073: an error
  * comes exactly with `refused` and `failed`, with a code that the command can answer, a process
  * that is not the owner says `notKnown` and lists no entry, and the fields of an entry agree with
  * each other and with what the backend checks of its document.
  *
- * The helpers are copies of the helpers of `validation.ts`, which goes when the autosave
- * replaces the recovery of ADR 073.
+ * The helpers keep the form of the helpers of the validation of ADR 073, which the autosave
+ * replaced.
  */
 
 import { ProjectCommandError } from "@/features/project/types";

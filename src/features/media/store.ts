@@ -93,7 +93,7 @@ export function createMediaStore(
       );
     },
 
-    importPath: async (path: string): Promise<ImportMediaResult | null> => {
+    importPath: async (path, options = {}): Promise<ImportMediaResult | null> => {
       const requestId = ++latestRequestId;
 
       // Enter loading state while strictly preserving any existing loaded media
@@ -110,6 +110,9 @@ export function createMediaStore(
         if (requestId !== latestRequestId) {
           return null;
         }
+        // The caller can need the facts of this answer, such as the match of ADR 089. The store
+        // keeps the facts of a known source all the same.
+        options.onAnswer?.(result);
 
         // A revision that the session has as a source keeps its facts (ADR 052, ADR 072): the
         // import answers with the facts of the result that the store has, not with the new

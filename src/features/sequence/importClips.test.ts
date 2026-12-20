@@ -1,11 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createMediaStore } from "@/features/media/store";
 import type { ImportMediaResult } from "@/features/media/types";
 import { createTimelineStore } from "@/features/timeline/store";
 import { canUndoEdit } from "@/components/layout/actionConditions";
 import { createAttachedMediaStore } from "./attachedMedia";
 import type { Pts, TickCount } from "@/types/project";
-import { importClips, runInImportLine } from "./importClips";
+import { importClips, runInImportLine, type ImportClipsReport } from "./importClips";
 
 const pts = (value: string) => value as Pts;
 const ticks = (value: string) => value as TickCount;
@@ -239,5 +239,72 @@ describe("importClips", () => {
     // With no new generation, the junction stays.
     await importClips(["/c"], 0, h.deps);
     expect(h.timeline.getState().clips[0]?.id).toBe("clip-4");
+  });
+});
+
+describe("the report of a request (ADR 089, The match at an import)", () => {
+  it("reports the clips that joined, in order, with the answers of this import, at the end of the turn", async () => {
+    const a = imported("/a");
+    const c = imported("/c");
+    const h = harness({ "/a": a, "/broken": new Error("probe"), "/c": c });
+    const reports: ImportClipsReport[] = [];
+    // The clips at the moment of the report: the end of the turn, after the last change.
+    let atReport: string[] = [];
+
+    const added = await importClips(["/a", "/broken", "/c"], null, {
+      ...h.deps,
+      onReport: (report) => {
+        reports.push(report);
+        atReport = h.timeline.getState().clips.map((clip) => clip.id);
+      },
+    });
+
+    expect(reports).toEqual([
+      {
+        startedEmpty: true,
+        added: [
+          { clip: added[0], answer: a },
+          { clip: added[1], answer: c },
+        ],
+      },
+    ]);
+    expect(atReport).toEqual(["clip-1", "clip-2"]);
+  });
+
+  it("says that the sequence had a clip at the start of the turn", async () => {
+    const h = harness({ "/a": imported("/a"), "/b": imported("/b") });
+    await importClips(["/a"], null, h.deps);
+    const onReport = vi.fn();
+
+    await importClips(["/b"], null, { ...h.deps, onReport });
+
+    expect(onReport).toHaveBeenCalledWith(
+      expect.objectContaining({ startedEmpty: false }),
+    );
+  });
+
+  it("reports the answer of import_media, not the facts that the media store kept", async () => {
+    const first = imported("/a");
+    // The same revision, probed again: the store keeps the facts of the first import.
+    const second: ImportMediaResult = {
+      ...first,
+      fingerprint: { start: "0", fnv1a64: "0123456789abcdef" },
+    };
+    const files: Record<string, ImportMediaResult> = { "/a": first };
+    const h = harness(files);
+    await importClips(["/a"], null, h.deps);
+    h.timeline.getState().clearTimeline();
+    files["/a"] = second;
+    const onReport = vi.fn();
+
+    await importClips(["/a"], null, { ...h.deps, onReport });
+
+    expect(h.media.getState().media).toEqual(first);
+    expect(onReport).toHaveBeenCalledWith({
+      startedEmpty: true,
+      added: [
+        { clip: expect.objectContaining({ id: "clip-2" }) as unknown, answer: second },
+      ],
+    });
   });
 });

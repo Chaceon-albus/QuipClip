@@ -268,6 +268,17 @@ export type MediaState = {
   error: ImportMediaError | null;
 };
 
+/** Options of one import of the media store. */
+export type ImportPathOptions = {
+  /**
+   * Called with the answer of `import_media` of this import, before the store keeps its facts,
+   * when the import is still the latest request. The store keeps the facts of a source that it
+   * has already (ADR 072), so this answer can differ from the answer of `importPath`. The match
+   * of ADR 089 sends the facts of this import.
+   */
+  onAnswer?: (result: ImportMediaResult) => void;
+};
+
 /**
  * Actions provided by the media store.
  */
@@ -282,7 +293,10 @@ export type MediaActions = {
    * entry of `sources` become that object. A new object, because its readers take a new media
    * object as a new open of the file.
    */
-  importPath: (path: string) => Promise<ImportMediaResult | null>;
+  importPath: (
+    path: string,
+    options?: ImportPathOptions,
+  ) => Promise<ImportMediaResult | null>;
   /**
    * Replaces every source of the session at once, for the open of a project (ADR 072, "What the
    * open changes"): `sources` are the sources of the document, by generated source ID, and `media`

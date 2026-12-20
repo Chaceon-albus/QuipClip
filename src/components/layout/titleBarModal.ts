@@ -39,8 +39,8 @@ export interface TitleBarModalInput {
   readonly saveErrorOpen: boolean;
   /** The project dialog of an open is open (`ProjectOpenDialog`, ADR 072). */
   readonly projectOpenOpen: boolean;
-  /** The recovery prompt is open (`RecoveryPromptDialog`, ADR 073). */
-  readonly recoveryPromptOpen: boolean;
+  /** The match prompt is open (`MatchPromptDialog`, ADR 089). */
+  readonly matchPromptOpen: boolean;
 }
 
 /** What the title bar changes while a modal dialog is open. */
@@ -59,14 +59,14 @@ export function presentTitleBarModal({
   quitPromptOpen,
   saveErrorOpen,
   projectOpenOpen,
-  recoveryPromptOpen,
+  matchPromptOpen,
 }: TitleBarModalInput): TitleBarModalView {
   if (
     exportDialogOpen ||
     quitPromptOpen ||
     saveErrorOpen ||
     projectOpenOpen ||
-    recoveryPromptOpen
+    matchPromptOpen
   ) {
     return {
       modalOpen: true,

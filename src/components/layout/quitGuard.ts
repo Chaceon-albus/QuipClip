@@ -1,18 +1,19 @@
 /**
  * Pure rules that decide whether a quit, or Clear Timeline, loses work (ADR 027, ADR 052,
- * ADR 072), and the text of the save prompt of the open of a project (ADR 072).
+ * ADR 072, ADR 089), and the text of the save prompt of the open of a project (ADR 072).
  *
- * A quit loses the changes of the project that are not saved, the pending In point of the
- * sequence, a live export, the exports that wait in the queue, and an unsaved preset draft. When
- * the project has changes to save, the quit dialog is the save prompt of ADR 072: it names the
- * file of the project, or it says that the project has no file, and it has Save, Don't Save and
- * Cancel. Otherwise the quit dialog is the plain dialog of ADR 027.
+ * A quit loses the work to lose of the project (ADR 089), a live export, the exports that wait in
+ * the queue, and an unsaved preset draft. The pending In point is not a loss of the quit (ADR
+ * 089). When the project has work to lose, the quit dialog is the save prompt of ADR 072: it
+ * names the file of the project, or it says that the project has no file, and it has Save, Don't
+ * Save and Cancel. Otherwise the quit dialog is the plain dialog of ADR 027.
  *
  * An import adds clips to the sequence and replaces nothing, so it asks nothing (ADR 052).
  * Clear Timeline removes every clip and every segment, and so it closes the project (ADR 072).
  * It is one edit: Undo brings the clips and the segments back, but not the file of the project.
  * It shows the save prompt when the project has a file and is modified. Otherwise it asks as
- * ADR 052 requires when segments exist.
+ * ADR 052 requires when segments exist. It still names the pending In point, and it runs no
+ * autosave test (ADR 089).
  *
  * The rules have no DOM, no React, no store and no Tauri runtime, so a test can run them in
  * node. They return catalog keys and values, and they do not call the i18n runtime. Each line
@@ -22,6 +23,7 @@
 
 import type { ExportQueueState, ExportStatus } from "@/features/export";
 import { isExportRunLive } from "@/features/export/runState";
+import type { ProjectContent } from "@/features/project/document";
 import { liveSegments, type TimelineTruth } from "@/features/timeline";
 
 /**
@@ -49,6 +51,11 @@ export interface ProjectWorkInput {
    * cover another one.
    */
   readonly identity: number;
+  /**
+   * The content of the session (`projectContentOf`). The answer to the save prompt of a quit holds
+   * only while the project has the identity and the content that the prompt showed (ADR 089).
+   */
+  readonly content: ProjectContent;
 }
 
 /** Everything that the quit decision and the clear decision read. */
@@ -67,24 +74,66 @@ export interface QuitGuardInput {
   readonly queuedExports: number;
 }
 
-/** The changes of the project that a quit would lose (ADR 072). */
+/** The work of the project that a quit or an open would lose (ADR 072, ADR 089). */
 export interface ProjectLoss {
   /** The name of the file of the project, or null for a project with no file. */
   readonly fileName: string | null;
 }
 
-/** The changes of the project that a quit would lose, with the identity of that project. */
+/**
+ * Why the project is a loss of a quit (ADR 089):
+ *
+ * - `modified`: the project has a file, and it is modified.
+ * - `notAutosaved`: the project has no file and one or more segments, and the autosave test did
+ *   not confirm that the autosave holds the work: the autosave failed, or it did not end in time.
+ * - `trimWaits`: a trim that the user released still waits for its result after the wait of the
+ *   quit.
+ */
+export type QuitProjectLossCause = "modified" | "notAutosaved" | "trimWaits";
+
+/** The work of the project that a quit would lose, with the identity and the content of it. */
 export interface QuitProjectLoss extends ProjectLoss {
-  /** The identity of the project whose changes these are (`ProjectWorkInput.identity`). */
+  /** The identity of the project whose work this is (`ProjectWorkInput.identity`). */
   readonly identity: number;
+  /** The content of the session at the read (`ProjectWorkInput.content`). */
+  readonly content: ProjectContent;
+  /** Why the project is a loss. */
+  readonly cause: QuitProjectLossCause;
+  /**
+   * True when the project has a file and the file is modified (`ProjectWorkInput.isModifiedFile`).
+   * A file that is not modified is a loss only while a trim waits, and the prompt then does not
+   * say that the file has changes that are not saved.
+   */
+  readonly modified: boolean;
+  /**
+   * The number of trims that the user released, at the read (`QuitReadFacts.trimReleases`). An
+   * answer covers a trim that waits only when its prompt listed a trim that waits with the same
+   * number (`isLossListed`).
+   */
+  readonly trimReleases: number;
+}
+
+/**
+ * The facts of the read of the losses of a quit that come from its waits (ADR 089), not from the
+ * stores.
+ */
+export interface QuitReadFacts {
+  /** True when the autosave holds the work at the end of the autosave test of this read. */
+  readonly holds: boolean;
+  /** True when a released trim still waits for its result after the wait of this read. */
+  readonly trimWaits: boolean;
+  /**
+   * The number of trims that the user released, read in the same step as the decision of this
+   * read (`SegmentTrimSession.getReleaseCount`). A trim released after a prompt showed makes
+   * the number larger than the number of that prompt.
+   */
+  readonly trimReleases: number;
 }
 
 /** What a quit would lose now. */
 export interface QuitLoss {
-  /** The changes of the project that are not saved, or null when it has no changes to save. */
+  /** The work to lose of the project, or null when it has no work to lose (ADR 089). */
   readonly project: QuitProjectLoss | null;
-  /** True when the timeline stores a pending In point. */
-  readonly pendingIn: boolean;
   /**
    * True while the export run is live (`isExportRunLive`): preparing, running, or publishing,
    * or failed while the store still tracks the run. A Stop request that failed gives that
@@ -188,18 +237,51 @@ export function timelineWorkOf(
 }
 
 /**
+ * The cause of the work to lose of the project at a read of the losses of a quit (ADR 089), or
+ * null when the project has no work to lose:
+ *
+ * - A trim that still waits makes the project a loss, as when the autosave test fails.
+ * - A project with a file has work to lose when it is modified.
+ * - A project with no file has work to lose when it has one or more segments and the autosave
+ *   does not hold the work.
+ */
+function quitProjectLossCause(
+  project: ProjectWorkInput,
+  facts: QuitReadFacts,
+): QuitProjectLossCause | null {
+  if (facts.trimWaits) {
+    return "trimWaits";
+  }
+  if (project.fileName !== null) {
+    return project.isModifiedFile ? "modified" : null;
+  }
+  // With no file, `hasChangesToSave` is true when the sequence has one or more segments.
+  return project.hasChangesToSave && !facts.holds ? "notAutosaved" : null;
+}
+
+/**
  * Decides whether a quit asks first, and what it would lose.
  *
- * The quit asks when the project has changes to save (ADR 072), when the timeline stores a
- * pending In point, or for a live export, one or more queued exports, or an unsaved preset
- * draft. Otherwise it continues at once.
+ * The quit asks when the project has work to lose (ADR 089), or for a live export, one or more
+ * queued exports, or an unsaved preset draft. Otherwise it continues at once. A pending In point
+ * is not a loss of the quit (ADR 089).
+ *
+ * @param facts The result of the autosave test and of the wait for a trim of this read.
  */
-export function decideQuit(input: QuitGuardInput): QuitDecision {
+export function decideQuit(input: QuitGuardInput, facts: QuitReadFacts): QuitDecision {
+  const cause = quitProjectLossCause(input.project, facts);
   const loss: QuitLoss = {
-    project: input.project.hasChangesToSave
-      ? { fileName: input.project.fileName, identity: input.project.identity }
-      : null,
-    pendingIn: input.timeline.hasPendingIn,
+    project:
+      cause === null
+        ? null
+        : {
+            fileName: input.project.fileName,
+            identity: input.project.identity,
+            content: input.project.content,
+            cause,
+            modified: input.project.fileName !== null && input.project.isModifiedFile,
+            trimReleases: facts.trimReleases,
+          },
     exportActive: isExportRunLive({
       status: input.exportStatus,
       tracking: input.exportTracking,
@@ -209,7 +291,6 @@ export function decideQuit(input: QuitGuardInput): QuitDecision {
   };
   const ask =
     loss.project !== null ||
-    loss.pendingIn ||
     loss.exportActive ||
     loss.queuedExports > 0 ||
     loss.unsavedPreset !== null;
@@ -221,21 +302,58 @@ export function decideQuit(input: QuitGuardInput): QuitDecision {
  * already accepted in that dialog (ADR 072). The quit reads the losses again after the user
  * confirms, and it asks again for a loss that the dialog did not list.
  *
- * - The project is covered when the dialog listed the project with the same identity (ADR 073).
- *   A project that closed and came back, as after the removal of the last clip and an Undo, or
- *   that an open or a restore gave, is another project, and the dialog did not show it.
- * - The pending In point and the live export are covered when the dialog listed them.
+ * - The project is covered when the dialog listed the project with the same identity (ADR 073)
+ *   and the same content (ADR 089). A project that closed and came back, as after the removal of
+ *   the last clip and an Undo, or that an open or a restore gave, is another project, and the
+ *   dialog did not show it. A change of the content after the dialog makes the answer to the
+ *   save prompt not hold, so the quit reads again and asks again for work to lose.
+ * - A project that is a loss because a trim waits (ADR 089) is covered only when the dialog also
+ *   listed a trim that waits, and no trim was released after the dialog showed (the same
+ *   `trimReleases`). The trim result is work that the dialog did not show otherwise, and a trim
+ *   released later does not change the identity or the content before its result.
+ * - The live export is covered when the dialog listed it.
  * - The queued exports are covered when their number is not larger than the listed number.
  * - The preset draft is covered when no draft holds edits, or the draft has the listed name.
  */
 export function isLossListed(next: QuitLoss, listed: QuitLoss): boolean {
   return (
-    (next.project === null ||
-      (listed.project !== null && listed.project.identity === next.project.identity)) &&
-    (!next.pendingIn || listed.pendingIn) &&
+    (next.project === null || isProjectLossCovered(next.project, listed.project)) &&
     (!next.exportActive || listed.exportActive) &&
     next.queuedExports <= listed.queuedExports &&
     (next.unsavedPreset === null || next.unsavedPreset === listed.unsavedPreset)
+  );
+}
+
+/**
+ * True when a dialog that listed the project loss `listed` covers the project loss `next`
+ * (`isLossListed`): the same identity and the same content, and for a trim that waits, a listed
+ * trim that waits with the same number of released trims.
+ */
+function isProjectLossCovered(
+  next: QuitProjectLoss,
+  listed: QuitProjectLoss | null,
+): boolean {
+  if (listed === null || !isProjectLossListed(next, listed)) {
+    return false;
+  }
+  return (
+    next.cause !== "trimWaits" ||
+    (listed.cause === "trimWaits" && listed.trimReleases === next.trimReleases)
+  );
+}
+
+/**
+ * True when a save prompt that listed `listed` covers the project loss `next`: the same identity
+ * and the same content (ADR 089). The answer "Don't Save" holds only then.
+ */
+export function isProjectLossListed(
+  next: Pick<QuitProjectLoss, "identity" | "content">,
+  listed: Pick<QuitProjectLoss, "identity" | "content"> | null,
+): boolean {
+  return (
+    listed !== null &&
+    listed.identity === next.identity &&
+    listed.content === next.content
   );
 }
 
@@ -261,9 +379,6 @@ export function decideClear(input: QuitGuardInput): ClearDecision {
 /** The lines of the losses other than the project, in a fixed order. */
 function otherLossLines(loss: QuitLoss): QuitGuardMessage[] {
   const lines: QuitGuardMessage[] = [];
-  if (loss.pendingIn) {
-    lines.push({ key: "quitGuard.loss.pendingIn" });
-  }
   if (loss.exportActive) {
     lines.push({ key: "quitGuard.loss.export" });
   }
@@ -289,12 +404,50 @@ function projectLine(fileName: string | null): QuitGuardMessage {
 }
 
 /**
+ * The line that says why the project is a loss (ADR 089), or none: a project with no file whose
+ * autosave QuipClip could not confirm, or a trim whose result QuipClip did not get in time.
+ */
+function causeLines(cause: QuitProjectLossCause): QuitGuardMessage[] {
+  switch (cause) {
+    case "trimWaits":
+      return [{ key: "quitGuard.project.trimWaits" }];
+    case "notAutosaved":
+      return [{ key: "quitGuard.project.notAutosaved" }];
+    default:
+      return [];
+  }
+}
+
+/**
+ * The lines of the project in the save prompt of a quit (ADR 072, ADR 089):
+ *
+ * - No file: the line of no file, then the line of the cause (`notAutosaved` or `trimWaits`).
+ * - A file that is modified: the line that names the file, then the line of a trim whose result
+ *   QuipClip did not get in time, when that is also true.
+ * - A file that is not modified, which is a loss only because of the trim: one line that names
+ *   the file and says that QuipClip did not get the result of the trim in time
+ *   (`fileTrimWaits`). The file has no changes that are not saved, so the line of the file
+ *   would be false.
+ */
+function projectLossLines(project: QuitProjectLoss): QuitGuardMessage[] {
+  if (project.fileName === null) {
+    return [projectLine(null), ...causeLines(project.cause)];
+  }
+  if (!project.modified) {
+    return project.cause === "trimWaits"
+      ? [{ key: "quitGuard.project.fileTrimWaits", values: { name: project.fileName } }]
+      : [];
+  }
+  return [projectLine(project.fileName), ...causeLines(project.cause)];
+}
+
+/**
  * Presents the quit dialog. It lists only the lines that apply, in a fixed order.
  *
- * With changes of the project to save, it is the save prompt (ADR 072): the first line names the
- * file of the project or says that the project has no file, Save is the primary button, and
- * "Don't Save" is the discard button. Save keeps the work, so it has no destructive style.
- * Otherwise it is the plain dialog of ADR 027, with a destructive Quit.
+ * With work of the project to lose, it is the save prompt (ADR 072): the lines of the project
+ * come first (`projectLossLines`), Save is the primary button, and "Don't Save" is the discard
+ * button. Save keeps the work, so it has no destructive style. Otherwise it is the plain dialog
+ * of ADR 027, with a destructive Quit.
  */
 export function presentQuitPrompt(loss: QuitLoss): QuitGuardPromptView {
   if (loss.project === null) {
@@ -308,7 +461,7 @@ export function presentQuitPrompt(loss: QuitLoss): QuitGuardPromptView {
   }
   return {
     title: { key: "quitGuard.quit.saveTitle" },
-    lines: [projectLine(loss.project.fileName), ...otherLossLines(loss)],
+    lines: [...projectLossLines(loss.project), ...otherLossLines(loss)],
     confirm: { key: "quitGuard.save" },
     destructive: false,
     discard: { key: "quitGuard.dontSave" },
@@ -317,11 +470,13 @@ export function presentQuitPrompt(loss: QuitLoss): QuitGuardPromptView {
 
 /**
  * Presents the save prompt of the open of a project (ADR 072, "Before the content is dropped").
- * The open asks only when the project has changes to save, so the prompt has only the save form:
- * its own title, the line that names the file of the project or says that the project has no
- * file, Save as the primary button and "Don't Save" as the discard button.
+ * The open asks only when the project has work to lose (ADR 089), so the prompt has only the save
+ * form: its own title, the line that names the file of the project or says that the project has
+ * no file, Save as the primary button and "Don't Save" as the discard button. A project with no
+ * file has work to lose only when the autosave test does not confirm that the autosave holds it,
+ * so its prompt also says that QuipClip could not confirm that the work is autosaved.
  *
- * A restore is an open (ADR 073, "The restore"), with the same prompt and its own title.
+ * A restore is an open (ADR 089, "Continue an entry"), with the same prompt and its own title.
  */
 export function presentOpenPrompt(
   project: ProjectLoss,
@@ -331,7 +486,10 @@ export function presentOpenPrompt(
     title: {
       key: restore ? "quitGuard.open.restoreSaveTitle" : "quitGuard.open.saveTitle",
     },
-    lines: [projectLine(project.fileName)],
+    lines: [
+      projectLine(project.fileName),
+      ...(project.fileName === null ? causeLines("notAutosaved") : []),
+    ],
     confirm: { key: "quitGuard.save" },
     destructive: false,
     discard: { key: "quitGuard.dontSave" },

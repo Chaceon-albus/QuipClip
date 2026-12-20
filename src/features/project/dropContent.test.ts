@@ -5,16 +5,21 @@ import { createTimelineStore } from "@/features/timeline/store";
 import type { Pts, TickCount } from "@/types/project";
 import { projectContentOf } from "./document";
 import {
-  confirmDropContent,
+  confirmWorkToLose,
   hasChangesToSaveNow,
+  hasWorkToLoseNow,
   type DropContentAnswer,
+  type WorkToLoseRead,
 } from "./dropContent";
 import { flush, held } from "./projectTestSupport";
 import type { ProjectSaveResult } from "./saveStep";
 import { createProjectStore } from "./store";
 
-/** A fake save step, a fake prompt and a fake test of the changes. */
-function harness(answers: DropContentAnswer[], changes: boolean[]) {
+const WORK: WorkToLoseRead = { kind: "read", workToLose: true };
+const NO_WORK: WorkToLoseRead = { kind: "read", workToLose: false };
+
+/** A fake save step, a fake prompt and a fake autosave test with its read. */
+function harness(answers: DropContentAnswer[], reads: WorkToLoseRead[]) {
   const calls: string[] = [];
   const saves: ProjectSaveResult[] = [];
   const saveStep = {
@@ -33,80 +38,122 @@ function harness(answers: DropContentAnswer[], changes: boolean[]) {
     calls.push("ask");
     return Promise.resolve(answers.shift() ?? "cancel");
   });
-  const hasChangesToSave = vi.fn(() => {
+  const test = vi.fn(() => {
     calls.push("test");
-    return changes.shift() ?? false;
+    return Promise.resolve(reads.shift() ?? NO_WORK);
   });
-  return { calls, saves, saveStep, ask, hasChangesToSave };
+  const beforeAsk = vi.fn(() => {
+    calls.push("beforeAsk");
+  });
+  return { calls, saves, saveStep, ask, test, beforeAsk };
 }
 
-describe("confirmDropContent", () => {
-  it("continues with no changes to save, and asks nothing", async () => {
-    const h = harness([], [false]);
-    await expect(confirmDropContent(h)).resolves.toEqual({ kind: "continue" });
+describe("confirmWorkToLose", () => {
+  it("continues with no work to lose, and asks nothing", async () => {
+    const h = harness([], [NO_WORK]);
+    await expect(confirmWorkToLose(h)).resolves.toEqual({
+      kind: "continue",
+      dontSave: false,
+    });
     expect(h.calls).toEqual(["whenIdle", "test"]);
   });
 
-  it("continues after Don't Save, and stops after Cancel", async () => {
-    const dontSave = harness(["dontSave"], [true]);
-    await expect(confirmDropContent(dontSave)).resolves.toEqual({ kind: "continue" });
+  it("continues with dontSave after Don't Save, and stops after Cancel", async () => {
+    const dontSave = harness(["dontSave"], [WORK]);
+    await expect(confirmWorkToLose(dontSave)).resolves.toEqual({
+      kind: "continue",
+      dontSave: true,
+    });
     expect(dontSave.saveStep.save).not.toHaveBeenCalled();
-    const cancel = harness(["cancel"], [true]);
-    await expect(confirmDropContent(cancel)).resolves.toEqual({
+    const cancel = harness(["cancel"], [WORK]);
+    await expect(confirmWorkToLose(cancel)).resolves.toEqual({
       kind: "stop",
       saveError: null,
     });
     expect(cancel.saveStep.save).not.toHaveBeenCalled();
   });
 
-  it("saves, tests again, and continues when no changes are left", async () => {
-    const h = harness(["save"], [true, false]);
-    await expect(confirmDropContent(h)).resolves.toEqual({ kind: "continue" });
-    expect(h.calls).toEqual(["whenIdle", "test", "ask", "save", "whenIdle", "test"]);
+  it("saves, tests again, and continues when no work is left", async () => {
+    const h = harness(["save"], [WORK, NO_WORK]);
+    await expect(confirmWorkToLose(h)).resolves.toEqual({
+      kind: "continue",
+      dontSave: false,
+    });
+    expect(h.calls).toEqual([
+      "whenIdle",
+      "test",
+      "beforeAsk",
+      "ask",
+      "save",
+      "whenIdle",
+      "test",
+    ]);
     expect(h.saveStep.save).toHaveBeenCalledWith("save");
   });
 
-  it("asks again while a save left changes", async () => {
-    const h = harness(["save", "save", "dontSave"], [true, true, true]);
-    await expect(confirmDropContent(h)).resolves.toEqual({ kind: "continue" });
+  it("asks again while a save left work to lose", async () => {
+    const h = harness(["save", "save", "dontSave"], [WORK, WORK, WORK]);
+    await expect(confirmWorkToLose(h)).resolves.toEqual({
+      kind: "continue",
+      dontSave: true,
+    });
     expect(h.ask).toHaveBeenCalledTimes(3);
     expect(h.saveStep.save).toHaveBeenCalledTimes(2);
   });
 
+  it("waits for a save that runs at the end of a test, and tests again (ADR 089)", async () => {
+    const h = harness([], [{ kind: "saveRuns" }, NO_WORK]);
+    await expect(confirmWorkToLose(h)).resolves.toEqual({
+      kind: "continue",
+      dontSave: false,
+    });
+    expect(h.calls).toEqual(["whenIdle", "test", "whenIdle", "test"]);
+  });
+
+  it("answers blocked and stale from the read at the end of a test, and asks nothing", async () => {
+    const blocked = harness(["dontSave"], [{ kind: "blocked" }]);
+    await expect(confirmWorkToLose(blocked)).resolves.toEqual({ kind: "blocked" });
+    const stale = harness(["dontSave"], [{ kind: "stale" }]);
+    await expect(confirmWorkToLose(stale)).resolves.toEqual({ kind: "stale" });
+    expect(blocked.ask).not.toHaveBeenCalled();
+    expect(stale.ask).not.toHaveBeenCalled();
+  });
+
   it("stops after a canceled save dialog, and after a failed save with its error", async () => {
-    const canceled = harness(["save"], [true]);
+    const canceled = harness(["save"], [WORK]);
     canceled.saves.push({ status: "canceled" });
-    await expect(confirmDropContent(canceled)).resolves.toEqual({
+    await expect(confirmWorkToLose(canceled)).resolves.toEqual({
       kind: "stop",
       saveError: null,
     });
-    const failed = harness(["save"], [true]);
+    const failed = harness(["save"], [WORK]);
     failed.saves.push({ status: "failed", error: { kind: "noClip" } });
-    await expect(confirmDropContent(failed)).resolves.toEqual({
+    await expect(confirmWorkToLose(failed)).resolves.toEqual({
       kind: "stop",
       saveError: { kind: "noClip" },
     });
   });
 
   it("waits for the save step that runs before it tests", async () => {
-    const h = harness([], [false]);
+    const h = harness([], [NO_WORK]);
     const running = held<void>();
     h.saveStep.whenIdle.mockReturnValueOnce(running.promise);
-    const result = confirmDropContent(h);
+    const result = confirmWorkToLose(h);
     await flush();
-    expect(h.hasChangesToSave).not.toHaveBeenCalled();
+    expect(h.test).not.toHaveBeenCalled();
     running.resolve();
-    await expect(result).resolves.toEqual({ kind: "continue" });
+    await expect(result).resolves.toEqual({ kind: "continue", dontSave: false });
   });
 });
 
-describe("hasChangesToSaveNow", () => {
-  it("reads the project, the content and the live segments", () => {
+describe("hasChangesToSaveNow and hasWorkToLoseNow", () => {
+  it("reads the project, the content, the live segments and the autosave test", () => {
     const timeline = createTimelineStore();
     const audioOverrides = createAudioOverrideStore();
     const project = createProjectStore({ sequenceHasClips: () => true });
     const stores = { timeline, audioOverrides, project };
     expect(hasChangesToSaveNow(stores)).toBe(false);
+    expect(hasWorkToLoseNow(false, stores)).toBe(false);
     const source: SequenceSource = {
       id: "a",
       videoTimeBase: { n: 1, d: 1000 },
@@ -128,26 +175,32 @@ describe("hasChangesToSaveNow", () => {
         },
       ],
     );
-    // No file and a segment.
+    // No file and a segment: changes to save, and work to lose only when the autosave does not
+    // hold it (ADR 089).
     expect(hasChangesToSaveNow(stores)).toBe(true);
+    expect(hasWorkToLoseNow(false, stores)).toBe(true);
+    expect(hasWorkToLoseNow(true, stores)).toBe(false);
     project.getState().completeOpen({
       file: { path: "/p.qcproj", name: "p.qcproj" },
       savedContent: projectContentOf(timeline.getState(), {}),
       located: false,
     });
     expect(hasChangesToSaveNow(stores)).toBe(false);
+    expect(hasWorkToLoseNow(false, stores)).toBe(false);
     timeline.getState().renameSegment("s1", "Changed");
     expect(hasChangesToSaveNow(stores)).toBe(true);
+    // A modified file is work to lose whatever the autosave holds.
+    expect(hasWorkToLoseNow(true, stores)).toBe(true);
   });
 });
 
-describe("confirmDropContent and a cancel", () => {
+describe("confirmWorkToLose and a cancel", () => {
   it("starts no save for an answer that comes after a cancel", async () => {
-    const h = harness([], [true]);
+    const h = harness([], [WORK]);
     const answer = held<DropContentAnswer>();
     h.ask.mockReturnValueOnce(answer.promise);
     let canceled = false;
-    const result = confirmDropContent({ ...h, isCanceled: () => canceled });
+    const result = confirmWorkToLose({ ...h, isCanceled: () => canceled });
     await flush();
     canceled = true;
     answer.resolve("save");
@@ -155,14 +208,13 @@ describe("confirmDropContent and a cancel", () => {
     expect(h.saveStep.save).not.toHaveBeenCalled();
   });
 
-  it("does not ask when the action was canceled before", async () => {
-    const h = harness(["save"], [true]);
-    await expect(confirmDropContent({ ...h, isCanceled: () => true })).resolves.toEqual(
-      {
-        kind: "stop",
-        saveError: null,
-      },
-    );
+  it("does not test or ask when the action was canceled before", async () => {
+    const h = harness(["save"], [WORK]);
+    await expect(confirmWorkToLose({ ...h, isCanceled: () => true })).resolves.toEqual({
+      kind: "stop",
+      saveError: null,
+    });
+    expect(h.test).not.toHaveBeenCalled();
     expect(h.ask).not.toHaveBeenCalled();
     expect(h.saveStep.save).not.toHaveBeenCalled();
   });

@@ -15,11 +15,29 @@
  * Only one open step runs at a time: each request takes a turn in the line of the imports (step
  * 1), so a second request waits for the end of the first one, and each import waits too.
  *
- * The restore (ADR 073, "The restore") is the same step with two differences. Step 4 reads the
- * document from an offer through the read function of the request, not with `load_project`, and
- * each source then has one candidate path. Step 8 leaves the project with no file and with the
- * `projectPath` of the offer as its proposed path, and then calls `onRestored` of the request in
- * the same call. The store says that the step is a restore (`mode`).
+ * ADR 089 changes steps 2, 4 and 8, with the autosave controller of the page:
+ *
+ * - Step 2 asks when the project has work to lose. It reads the work to lose only at the end of
+ *   an autosave test that ended while no save step ran, and it tests for another dialog in that
+ *   same step (`confirmWorkToLose`).
+ * - Step 4 sends `find_project_autosave` with the canonical path that `load_project` answered,
+ *   and decides with `chooseOpenEntry`. For rule 1 the project dialog asks: Continue Autosave
+ *   reads the entry and opens its document with the file bound and the project modified, and
+ *   Open Saved File drops the entry and decides again. An open that the match prompt started has
+ *   an expected entry, and it goes on as the restore of that entry when the file does not hold it
+ *   (`restoresExpectedEntry`).
+ * - Step 8 runs inside `beginStep8` and its `finish`, which make the chosen entry the entry of
+ *   the project and add the entries to remove. A step 8 that throws calls `abort`.
+ *
+ * The restore of an entry (ADR 089, "Continue an entry") is the same step with two differences.
+ * Step 4 reads the document from the entry with `read_autosave`, not with `load_project`, and each
+ * source then has one candidate path. Step 8 leaves the project with no file, with the `file` of
+ * the entry, or else its `proposedPath`, as its proposed path, and chooses the entry. A restore
+ * that stops before step 8 leaves the entry. The store says that the step is a restore (`mode`).
+ *
+ * A request can carry the test of a match (`holds`, ADR 089, "The match at an import"). The step
+ * runs it when its turn in the line of the imports starts, and in step 2 with the read of work to
+ * lose. When it fails, the step stops and changes nothing.
  */
 
 import { useStore } from "zustand";
@@ -46,12 +64,18 @@ import type {
   ImportMediaResult,
 } from "@/features/media/types";
 import { normalizeImportMediaError } from "@/features/media/validation";
+import type { AutosaveController } from "@/features/recovery/autosaveController";
+import {
+  chooseOpenEntry,
+  restoresExpectedEntry,
+} from "@/features/recovery/autosaveDecisions";
 import type {
-  RecoveryCommandError,
-  RecoveryOfferSummary,
-  RecoveryReadResult,
-} from "@/features/recovery/types";
-import { normalizeRecoveryCommandError } from "@/features/recovery/validation";
+  AutosaveCommandError,
+  AutosaveEntrySummary,
+  AutosaveFindResult,
+  AutosaveReadResult,
+} from "@/features/recovery/autosaveTypes";
+import { normalizeAutosaveCommandError } from "@/features/recovery/autosaveValidation";
 import { generateClipId, runInImportLine } from "@/features/sequence/importClips";
 import { sequencePlayback } from "@/features/sequence/playback";
 import type { SequenceSource } from "@/features/timeline/sequence";
@@ -68,9 +92,10 @@ import type { Clip, PersistedSource, Project, SequenceSegment } from "@/types/pr
 import { loadProject as loadProjectCommand } from "./client";
 import { checkProjectDocument, projectContentOf } from "./document";
 import {
-  confirmDropContent,
-  hasChangesToSaveNow,
+  confirmWorkToLose,
+  hasWorkToLoseNow,
   type DropContentAnswer,
+  type WorkToLoseRead,
 } from "./dropContent";
 import { directoryOfPath, fileNameOfPath, siblingPath } from "./paths";
 import type { ProjectSaveError, ProjectSaveStep } from "./saveStep";
@@ -116,13 +141,14 @@ export type OpenProjectError =
   /** `load_project` failed. */
   | { readonly kind: "loadFailed"; readonly error: ProjectCommandError }
   /**
-   * The read of the offer of a restore did not give a document (ADR 073, restore step 4).
-   * `error` is the error of the answer, or null for `notOwner` and `staleSession`.
+   * The read of an entry with `read_autosave` did not give a document (ADR 089, step 4 of a
+   * restore, and Continue Autosave). `error` is the error of the answer, or null for `notOwner`
+   * and `staleSession`.
    */
   | {
-      readonly kind: "recoveryReadFailed";
+      readonly kind: "autosaveReadFailed";
       readonly status: "notOwner" | "staleSession" | "failed";
-      readonly error: RecoveryCommandError | null;
+      readonly error: AutosaveCommandError | null;
     }
   /** The document fails the rules of the sequence (step 4, `checkProjectDocument`). */
   | { readonly kind: "documentRefused"; readonly problem: SequenceLoadProblem }
@@ -138,8 +164,18 @@ export type OpenProjectError =
 export type OpenProjectPhase =
   /** No dialog. */
   | { readonly kind: "idle" }
-  /** `load_project`, or the read of the offer of a restore, runs. */
-  | { readonly kind: "loading" }
+  /**
+   * `load_project`, `find_project_autosave`, or the read of an entry, runs. `autosave` is true
+   * while Continue Autosave reads the entry of a project file that the step already read (ADR
+   * 089): the mode stays `open`, and the dialog says that it reads the autosave, not the file.
+   */
+  | { readonly kind: "loading"; readonly autosave?: true }
+  /**
+   * Rule 1 of step 4 (ADR 089): the project file has `entry`, an autosave that is not saved and
+   * that is on the version that the step read. The dialog names the time of the entry, and asks
+   * with Continue Autosave (`continueAutosave`), Open Saved File (`openSavedFile`) and Cancel.
+   */
+  | { readonly kind: "autosave"; readonly entry: AutosaveEntrySummary }
   /**
    * The step checks a source: `sources` in step 5, `revisions` in step 7. `current` counts from 1
    * to `total`, and `fileName` names the file of that source.
@@ -165,15 +201,21 @@ export type OpenProjectPhase =
   /** The step stopped with an error. Close of the dialog is `cancel`. */
   | { readonly kind: "failed"; readonly error: OpenProjectError };
 
-/** `open` for the open of a project file, `restore` for the restore of an offer (ADR 073). */
+/** The phase while Continue Autosave reads the entry of rule 1 (ADR 089). */
+const CONTINUE_LOADING: OpenProjectPhase = { kind: "loading", autosave: true };
+
+/**
+ * `open` for the open of a project file, `restore` for the restore of an entry (ADR 089). An open
+ * that goes on as the restore of its expected entry becomes `restore` at that moment.
+ */
 export type OpenProjectMode = "open" | "restore";
 
 /** Public state of the open step store. */
 export interface OpenProjectState {
   readonly phase: OpenProjectPhase;
   /**
-   * While the dialog shows: the path that the open step received, or the `projectPath` of the
-   * offer of a restore. Null otherwise, and for an offer with no path.
+   * While the dialog shows: the path that the open step received, or for a restore the `file` of
+   * the entry, or else its `proposedPath`. Null otherwise, and for an entry with neither.
    */
   readonly projectPath: string | null;
   /** Whether the step that the dialog shows is an open or a restore. `open` while idle. */
@@ -198,8 +240,18 @@ export function createOpenProjectStore(): OpenProjectStore {
 export type OpenProjectResult =
   /** Step 8 changed the session. */
   | { readonly status: "opened"; readonly path: string }
+  /**
+   * Step 8 changed the session as the restore of the expected entry of the open (ADR 089): the
+   * file did not hold the entry, or the read of the file failed.
+   */
+  | { readonly status: "restored" }
   /** The user or the quit canceled the step before step 8. */
   | { readonly status: "canceled" }
+  /**
+   * The match of the request did not hold at the start of its turn or in step 2 (ADR 089), so the
+   * step changed nothing.
+   */
+  | { readonly status: "stale" }
   /**
    * Another dialog of the window was open at step 2, before the save prompt or after a save that
    * the prompt ran, so the step changed nothing.
@@ -216,9 +268,9 @@ export type OpenProjectResult =
 /** Who canceled an open step or a restore: Cancel of the user, or a request to quit. */
 export type OpenCancelReason = "user" | "quit";
 
-/** The result of a restore (ADR 073, "The restore"). */
+/** The result of a restore (ADR 089, "Continue an entry"). */
 export type RestoreProjectResult =
-  /** Step 8 changed the session, and `onRestored` ran. */
+  /** Step 8 changed the session, and chose the entry. */
   | { readonly status: "restored" }
   /**
    * A cancel stopped the restore before step 8, or a quit closed its error view. `by` says who
@@ -227,39 +279,68 @@ export type RestoreProjectResult =
   | { readonly status: "canceled"; readonly by: OpenCancelReason }
   /** Another dialog of the window was open at step 2, as for an open. */
   | { readonly status: "blocked" }
+  /** The match of the request did not hold, as for an open. */
+  | { readonly status: "stale" }
   /** The save prompt of step 2 stopped the restore, as for an open. */
   | { readonly status: "stopped"; readonly saveError: ProjectSaveError | null }
   /** The restore failed, and the user closed the dialog that showed the error. */
   | { readonly status: "failed"; readonly error: OpenProjectError };
 
-/** The offer that a restore reads: its `<id>` and its `projectPath` from the list. */
-export type RestoreOffer = Pick<RecoveryOfferSummary, "id" | "projectPath">;
+/** The entry that a restore reads: its `<id>`, and its `file` and `proposedPath` for the dialog. */
+export type RestoreEntry = Pick<AutosaveEntrySummary, "id" | "file" | "proposedPath">;
 
-/** The functions of the recovery that one restore calls. */
-export interface RestoreHooks {
+/** The options of the open of a project file. */
+export interface OpenProjectOptions {
   /**
-   * Reads the offer `id` with `read_recovery` and the token of the session (step 4). The recovery
-   * controller sends it in its line.
+   * The expected entry of an open that Continue of the match prompt started (ADR 089). Step 4
+   * goes on as the restore of this entry when the read of the file failed, when `load_project`
+   * answered another path than its `file`, or when it is not on the version that the step read.
    */
-  readonly readRecovery: (id: string) => Promise<RecoveryReadResult>;
+  readonly expected?: AutosaveEntrySummary;
   /**
-   * Called in step 8, in the same call, after the session changed, with the `<id>` of the offer.
-   * The recovery controller puts `finish_restore` in its line there. Never called before step 8.
+   * The test of the match of the request (ADR 089): true while the content of the project and the
+   * identifiers of the clips are the ones that the match kept. The step runs it when its turn
+   * starts and in step 2, and it stops with `stale` when the test fails.
    */
-  readonly onRestored: (id: string) => void;
+  readonly holds?: () => boolean;
 }
+
+/** The options of the restore of an entry. */
+export interface RestoreProjectOptions {
+  /** The test of the match of the request, as for an open (`OpenProjectOptions.holds`). */
+  readonly holds?: () => boolean;
+}
+
+/** The parts of the autosave controller that the open step uses (ADR 089). */
+export type OpenStepAutosave = Pick<
+  AutosaveController,
+  | "runAutosaveTest"
+  | "projectEntry"
+  | "isDiscarded"
+  | "findProjectAutosave"
+  | "readEntry"
+  | "beginStep8"
+>;
 
 /** The dependencies of the open step. */
 export interface ProjectOpenDependencies {
-  /** The save step of the page, for step 2 and its save prompt. */
-  readonly saveStep: Pick<ProjectSaveStep, "save" | "whenIdle">;
+  /**
+   * The save step of the page, for step 2 and its save prompt. Step 2 reads the work to lose only
+   * at the end of an autosave test that ended while no save step ran (`isRunning`).
+   */
+  readonly saveStep: Pick<ProjectSaveStep, "save" | "whenIdle" | "isRunning">;
   /** Shows the save prompt (ADR 072, "Before the content is dropped"). */
   readonly ask: () => Promise<DropContentAnswer>;
   /**
-   * True while another dialog of the window is open (step 2). The step tests it before the save
-   * prompt, and again after a save that the prompt ran.
+   * True while another dialog of the window is open (step 2). The step tests it at the end of
+   * each autosave test, in the same step as the read of the work to lose.
    */
   readonly isOtherDialogOpen: () => boolean;
+  /**
+   * The autosave controller of the page (ADR 089): the autosave test of step 2, the entries of a
+   * project file and the read of an entry in step 4, and the bracket of step 8.
+   */
+  readonly autosave: OpenStepAutosave;
   /** The file dialog of the system for "Locate…": one file, or null when the user cancels. */
   readonly pickFile: (defaultDirectory: string | null) => Promise<string | null>;
   /**
@@ -280,8 +361,11 @@ export interface ProjectOpenDependencies {
   readonly media?: MediaStore;
   readonly audioOverrides?: AudioOverrideStore;
   readonly project?: ProjectStore;
-  /** True when the project has changes to save now. Defaults to `hasChangesToSaveNow`. */
-  readonly hasChangesToSave?: () => boolean;
+  /**
+   * True when the project has work to lose now, with `holds`, the result of the autosave test
+   * that ended in the same step (ADR 089). Defaults to `hasWorkToLoseNow`.
+   */
+  readonly workToLose?: (holds: boolean) => boolean;
   /** Stops the playback. Defaults to the pause of the sequence playback. */
   readonly pausePlayback?: () => void;
   /** Drops each seek that waits. Defaults to `sequencePlayback.dropNavigation`. */
@@ -304,18 +388,36 @@ export interface ProjectOpenDependencies {
 export interface ProjectOpenStep {
   /** The store of what the project dialog shows. */
   readonly store: OpenProjectStore;
-  /** Opens the project file at `path` (steps 1 to 8). */
-  readonly open: (path: string) => Promise<OpenProjectResult>;
   /**
-   * Restores `offer` (ADR 073, "The restore"): the steps of an open, with the read of the offer
-   * through `hooks.readRecovery` in step 4. Step 8 leaves the project with no file and with the
-   * `projectPath` of the offer that the read gave as its proposed path, and then calls
-   * `hooks.onRestored` with the `<id>` of the offer.
+   * Opens the project file at `path` (steps 1 to 8), with the expected entry and the test of a
+   * match of `options` (ADR 089).
+   */
+  readonly open: (
+    path: string,
+    options?: OpenProjectOptions,
+  ) => Promise<OpenProjectResult>;
+  /**
+   * Restores `entry` (ADR 089, "Continue an entry"): the steps of an open, with the read of the
+   * entry with `read_autosave` in step 4. Step 8 leaves the project with no file, with the `file`
+   * of the entry that the read gave, or else its `proposedPath`, as its proposed path, and makes
+   * the entry the entry of the project.
    */
   readonly restore: (
-    offer: RestoreOffer,
-    hooks: RestoreHooks,
+    entry: RestoreEntry,
+    options?: RestoreProjectOptions,
   ) => Promise<RestoreProjectResult>;
+  /**
+   * Continue Autosave of the question of rule 1 (ADR 089): the step reads the entry, and opens its
+   * document with the file of the project. Answers false, and does nothing, while the dialog does
+   * not ask.
+   */
+  readonly continueAutosave: () => boolean;
+  /**
+   * Open Saved File of the question of rule 1 (ADR 089): the step drops the entry, which step 8
+   * removes, and decides again with rules 2 to 4. Answers false, and does nothing, while the
+   * dialog does not ask.
+   */
+  readonly openSavedFile: () => boolean;
   /**
    * "Locate…" of a row: shows the file dialog, and checks the chosen file (`locateFile`). It holds
    * the locate operation from before the dialog until the end of the checks, so another `locate`,
@@ -493,19 +595,32 @@ function isFound(row: Row): boolean {
   return row.found !== null;
 }
 
-/** What the main flow of a step waits for in the locating phase. */
+/**
+ * What the main flow of a step waits for: in the locating phase, and at the question of rule 1 of
+ * step 4 (ADR 089).
+ */
 type Action =
   | { readonly kind: "confirm" }
   | { readonly kind: "cancel" }
+  | { readonly kind: "continueAutosave" }
+  | { readonly kind: "openSavedFile" }
   | { readonly kind: "failed"; readonly error: OpenProjectError };
 
-/** What a step opens: a project file, or the offer of a restore. */
+/**
+ * What a step opens: a project file, with its expected entry or null, or an entry to restore.
+ * `holds` is the test of the match of the request, or null.
+ */
 type OpenSource =
-  | { readonly kind: "file"; readonly path: string }
+  | {
+      readonly kind: "file";
+      readonly path: string;
+      readonly expected: AutosaveEntrySummary | null;
+      readonly holds: (() => boolean) | null;
+    }
   | {
       readonly kind: "restore";
-      readonly offer: RestoreOffer;
-      readonly hooks: RestoreHooks;
+      readonly entry: RestoreEntry;
+      readonly holds: (() => boolean) | null;
     };
 
 /** The document of step 4 and the candidate paths of each of its sources. */
@@ -514,30 +629,46 @@ interface ReadDocument {
   readonly candidates: readonly (readonly string[])[];
 }
 
+/** What step 8 gives the project, after a step 4 that gave a document (ADR 089). */
+type ReadTarget =
+  /** The file of an open. */
+  | {
+      readonly target: "file";
+      /** The canonical path of the project file that `load_project` answered. */
+      readonly path: string;
+      /** The revision of the bytes that `load_project` read. */
+      readonly revision: string;
+      /** True after Continue Autosave: the project is modified after step 8. */
+      readonly continued: boolean;
+    }
+  /**
+   * No file: the restore of an entry, and an open that goes on as the restore of its expected
+   * entry. `path` is the proposed path: the `file` of the entry, or else its `proposedPath`.
+   */
+  | { readonly target: "restore"; readonly path: string | null };
+
 /** The result of step 4: the document, or the error that the dialog shows. */
 type ReadOutcome =
-  | {
+  | (ReadTarget & {
       readonly ok: true;
       readonly document: ReadDocument;
-      /** The canonical path of the project file, or the `projectPath` of the offer. */
-      readonly path: string | null;
-      /**
-       * The revision of the bytes that `load_project` read (ADR 089), or null for the offer of a
-       * restore.
-       */
-      readonly revision: string | null;
-    }
+      /** The entry that step 4 chose, or null for a new `<id>` (ADR 089). */
+      readonly chosen: string | null;
+      /** The entry that the user dropped with Open Saved File, or null. */
+      readonly dropped: string | null;
+    })
   | { readonly ok: false; readonly error: OpenProjectError };
 
 /** How one step ended. `open` and `restore` give the result of their entry from it. */
 type StepOutcome =
   /**
    * Step 8 changed the session. `path` is the canonical path of the project file of an open, and
-   * null for a restore.
+   * null when step 8 gave the project no file.
    */
   | { readonly status: "changed"; readonly path: string | null }
   | { readonly status: "canceled"; readonly by: OpenCancelReason }
   | { readonly status: "blocked" }
+  | { readonly status: "stale" }
   | { readonly status: "stopped"; readonly saveError: ProjectSaveError | null }
   /** `closedBy` says who closed the error view: a cancel of the user, or of a quit. */
   | {
@@ -566,6 +697,16 @@ interface WaitingRequest {
   readonly cancel: (by: OpenCancelReason) => void;
 }
 
+/**
+ * The proposed path of the project after the restore of `entry` (ADR 089, "Continue an entry"):
+ * the `file` of the entry, or else its `proposedPath`.
+ */
+function restorePathOf(
+  entry: Pick<AutosaveEntrySummary, "file" | "proposedPath">,
+): string | null {
+  return entry.file ?? entry.proposedPath;
+}
+
 /** The canceled outcome of `current`, with the reason of its cancel. */
 function canceledOf(current: Session): StepOutcome {
   return { status: "canceled", by: current.cancelReason ?? "user" };
@@ -587,9 +728,11 @@ export function createProjectOpenStep(
   const readSourceRevision =
     dependencies.readSourceRevision ??
     ((path, expected) => readSourceRevisionCommand(path, expected));
-  const hasChangesToSave =
-    dependencies.hasChangesToSave ??
-    (() => hasChangesToSaveNow({ timeline, audioOverrides, project }));
+  const autosave = dependencies.autosave;
+  const workToLose =
+    dependencies.workToLose ??
+    ((holds: boolean) =>
+      hasWorkToLoseNow(holds, { timeline, audioOverrides, project }));
   const pausePlayback =
     dependencies.pausePlayback ?? (() => sequencePlayback.store.getState().pause());
   const dropNavigation =
@@ -818,82 +961,223 @@ export function createProjectOpenStep(
   };
 
   /**
-   * Step 4 before the tests of the document: `load_project` for a project file, and the read of
-   * the offer for a restore (ADR 073). Neither function rejects.
+   * Reads the entry `id` with `read_autosave` (ADR 089). The controller does not reject: a
+   * rejection counts as a failed read.
    */
-  const readDocument = async (source: OpenSource): Promise<ReadOutcome> => {
-    if (source.kind === "file") {
-      try {
-        const loaded = await loadProject(source.path);
-        return {
-          ok: true,
-          document: { project: loaded.project, candidates: loaded.candidates },
-          path: loaded.path,
-          revision: loaded.revision,
-        };
-      } catch (error) {
-        return {
-          ok: false,
-          error: { kind: "loadFailed", error: normalizeProjectCommandError(error) },
-        };
+  const readEntryDocument = async (
+    id: string,
+  ): Promise<
+    | {
+        readonly ok: true;
+        readonly document: ReadDocument;
+        readonly summary: AutosaveEntrySummary;
       }
-    }
-    let read: RecoveryReadResult;
+    | { readonly ok: false; readonly error: OpenProjectError }
+  > => {
+    let read: AutosaveReadResult;
     try {
-      read = await source.hooks.readRecovery(source.offer.id);
+      read = await autosave.readEntry(id);
     } catch (error) {
       read = {
         owner: false,
         status: "failed",
-        error: normalizeRecoveryCommandError(error),
+        error: normalizeAutosaveCommandError(error),
       };
     }
-    if (read.status === "done" && read.offer !== undefined) {
+    if (read.status === "done" && read.entry !== undefined) {
       return {
         ok: true,
-        document: { project: read.offer.project, candidates: read.offer.candidates },
-        path: read.offer.projectPath,
-        revision: null,
+        document: { project: read.entry.project, candidates: read.entry.candidates },
+        summary: read.entry.summary,
       };
     }
-    // A `done` with no offer does not pass the validation of the client. It counts as a failure.
+    // A `done` with no entry does not pass the validation of the client. It counts as a failure.
     const status = read.status === "done" ? "failed" : read.status;
     return {
       ok: false,
       error: {
-        kind: "recoveryReadFailed",
+        kind: "autosaveReadFailed",
         status,
         error:
           status === "failed"
-            ? (read.error ?? normalizeRecoveryCommandError(null))
+            ? (read.error ?? normalizeAutosaveCommandError(null))
             : null,
       },
     };
   };
 
+  /**
+   * Step 4 of the restore of `entry` (ADR 089, "Continue an entry"): the read of the entry. The
+   * step chooses the entry, and step 8 gives the project no file and the proposed path of the
+   * entry that the read gave.
+   */
+  const readRestore = async (entry: RestoreEntry): Promise<ReadOutcome> => {
+    const read = await readEntryDocument(entry.id);
+    if (!read.ok) {
+      return read;
+    }
+    return {
+      ok: true,
+      target: "restore",
+      document: read.document,
+      path: restorePathOf(read.summary),
+      chosen: entry.id,
+      dropped: null,
+    };
+  };
+
+  /**
+   * Step 4 of the open of a project file (ADR 072, ADR 089): `load_project`, the test of the
+   * expected entry, `find_project_autosave` outside the line, and the rules of `chooseOpenEntry`.
+   * The project dialog asks for rule 1. Answers null when the step was canceled meanwhile.
+   *
+   * @param dontSave True when the user chose "Don't Save" in step 2: the entry of the project is
+   *   then not chosen.
+   */
+  const readFile = async (
+    current: Session,
+    source: Extract<OpenSource, { kind: "file" }>,
+    dontSave: boolean,
+  ): Promise<ReadOutcome | null> => {
+    let load:
+      | { readonly ok: true; readonly result: LoadProjectResult }
+      | { readonly ok: false; readonly error: ProjectCommandError };
+    try {
+      load = { ok: true, result: await loadProject(source.path) };
+    } catch (error) {
+      load = { ok: false, error: normalizeProjectCommandError(error) };
+    }
+    if (!alive(current)) {
+      return null;
+    }
+    const expected = source.expected;
+    if (
+      expected !== null &&
+      restoresExpectedEntry(
+        expected,
+        load.ok ? { path: load.result.path, revision: load.result.revision } : null,
+      )
+    ) {
+      // The file does not hold the expected entry of the match, or it could not be read: the
+      // step goes on as the restore of that entry, and step 8 gives the project no file.
+      store.setState({
+        phase: { kind: "loading" },
+        projectPath: restorePathOf(expected),
+        mode: "restore",
+      });
+      return readRestore(expected);
+    }
+    if (!load.ok) {
+      return { ok: false, error: { kind: "loadFailed", error: load.error } };
+    }
+    const loaded = load.result;
+    // The lookup does not change the entry of the project, so it does not wait in the line.
+    let find: AutosaveFindResult;
+    try {
+      find = await autosave.findProjectAutosave(loaded.path);
+    } catch (error) {
+      find = {
+        owner: false,
+        status: "failed",
+        entries: [],
+        error: normalizeAutosaveCommandError(error),
+      };
+    }
+    if (!alive(current)) {
+      return null;
+    }
+    const fileDocument: ReadDocument = {
+      project: loaded.project,
+      candidates: loaded.candidates,
+    };
+    const outcome = (
+      document: ReadDocument,
+      chosen: string | null,
+      dropped: string | null,
+      continued: boolean,
+    ): ReadOutcome => ({
+      ok: true,
+      target: "file",
+      document,
+      path: loaded.path,
+      revision: loaded.revision,
+      continued,
+      chosen,
+      dropped,
+    });
+    // The entry that the user dropped with Open Saved File, or null.
+    let declined: string | null = null;
+    for (;;) {
+      const choice = chooseOpenEntry({
+        find,
+        revision: loaded.revision,
+        projectEntry: autosave.projectEntry(),
+        isDiscarded: (id) => autosave.isDiscarded(id),
+        dontSave,
+        declined,
+      });
+      if (choice.kind === "choose") {
+        return outcome(fileDocument, choice.id, declined, false);
+      }
+      if (choice.kind === "new") {
+        return outcome(fileDocument, null, declined, false);
+      }
+      // Rule 1: the project dialog asks about the entry.
+      store.setState({ phase: { kind: "autosave", entry: choice.entry } });
+      const action = await waitForAction(current);
+      if (!alive(current)) {
+        return null;
+      }
+      if (action.kind === "openSavedFile") {
+        // Step 8 adds the entry to the entries to remove. The step decides with rules 2 to 4.
+        declined = choice.entry.id;
+        store.setState({ phase: { kind: "loading" } });
+        continue;
+      }
+      if (action.kind !== "continueAutosave") {
+        // Only Cancel comes here otherwise: the question has no other button.
+        return null;
+      }
+      // Continue Autosave: from step 5 on, the step uses the document of the entry, with the
+      // `path` of each source as its one candidate. Step 8 binds the file and its revision.
+      store.setState({ phase: CONTINUE_LOADING });
+      const read = await readEntryDocument(choice.entry.id);
+      if (!read.ok) {
+        return read;
+      }
+      return outcome(read.document, choice.entry.id, null, true);
+    }
+  };
+
   /** Steps 2 to 8 of one session. */
   const steps = async (current: Session, source: OpenSource): Promise<StepOutcome> => {
-    // Step 2.
-    await dependencies.saveStep.whenIdle();
-    if (!alive(current)) {
-      return canceledOf(current);
+    // ADR 089: the test of the match, when the turn of the request starts.
+    if (source.holds !== null && !source.holds()) {
+      return { status: "stale" };
     }
-    if (dependencies.isOtherDialogOpen()) {
-      return { status: "blocked" };
-    }
-    dependencies.staleExportOpenStep();
-    // True when Save of the save prompt started a save step.
-    let saveStarted = false;
-    const question = await confirmDropContent({
+
+    // Step 2 (ADR 089). The step reads work to lose only at the end of an autosave test that
+    // ended while no save step ran, and it tests for another dialog, and the match of the
+    // request, in that same step. A save of the save prompt waits for the file and can wait for
+    // the save dialog of the system, so the step tests again after it.
+    const question = await confirmWorkToLose({
       ask: dependencies.ask,
-      saveStep: {
-        whenIdle: () => dependencies.saveStep.whenIdle(),
-        save: (mode) => {
-          saveStarted = true;
-          return dependencies.saveStep.save(mode);
-        },
-      },
-      hasChangesToSave,
+      saveStep: dependencies.saveStep,
+      test: () =>
+        autosave.runAutosaveTest((holds): WorkToLoseRead => {
+          if (dependencies.saveStep.isRunning()) {
+            return { kind: "saveRuns" };
+          }
+          if (source.holds !== null && !source.holds()) {
+            return { kind: "stale" };
+          }
+          if (dependencies.isOtherDialogOpen()) {
+            return { kind: "blocked" };
+          }
+          return { kind: "read", workToLose: workToLose(holds) };
+        }),
+      // An Export request that started meanwhile would open its dialog over the save prompt.
+      beforeAsk: () => dependencies.staleExportOpenStep(),
       // A canceled open starts no save, whatever the prompt answers.
       isCanceled: () => !alive(current),
     });
@@ -903,15 +1187,10 @@ export function createProjectOpenStep(
     if (question.kind === "stop") {
       return { status: "stopped", saveError: question.saveError };
     }
-    // A save of the prompt waits for the file and can wait for the save dialog of the system.
-    // Another dialog, or a trim of a segment edge, can start in that time, so the step tests
-    // again before it shows the project dialog, and it changes nothing when one is open. With
-    // no save, the time after the first test held only the modal save prompt, which the user
-    // answered, and the closed prompt can still be in the document then, so the step does not
-    // test again.
-    if (saveStarted && dependencies.isOtherDialogOpen()) {
-      return { status: "blocked" };
+    if (question.kind === "blocked" || question.kind === "stale") {
+      return { status: question.kind };
     }
+    const dontSave = question.dontSave;
 
     // Steps 3 and 4. An Export request that started during the save prompt or its write can
     // still wait for its turn, and it would open its dialog over the project dialog. So the step
@@ -920,15 +1199,18 @@ export function createProjectOpenStep(
     dependencies.staleExportOpenStep();
     store.setState({
       phase: { kind: "loading" },
-      projectPath: source.kind === "file" ? source.path : source.offer.projectPath,
+      projectPath: source.kind === "file" ? source.path : restorePathOf(source.entry),
       mode: source.kind === "file" ? "open" : "restore",
     });
-    const read = await readDocument(source);
+    const read =
+      source.kind === "file"
+        ? await readFile(current, source, dontSave)
+        : await readRestore(source.entry);
+    if (read === null || !alive(current)) {
+      return canceledOf(current);
+    }
     if (!read.ok) {
       return fail(current, read.error);
-    }
-    if (!alive(current)) {
-      return canceledOf(current);
     }
     const loaded = read.document;
     const document = checkProjectDocument(loaded.project);
@@ -1016,36 +1298,48 @@ export function createProjectOpenStep(
       // position or a play intent into the element of the new sequence: no seek, no destination of
       // a seek, no replacement of the element and no play. The overrides change after the load, so
       // the preview takes them as the choice of a new attachment, with no reload that keeps a
-      // position (`audioStreamChangeEffect`).
+      // position (`audioStreamChangeEffect`). ADR 089: the autosave does not compare inside the
+      // block, and its `finish` makes the choice of step 4 the entry of the project at its end.
       session = null;
-      pausePlayback();
-      dropNavigation();
-      resetPlayback();
-      media.getState().replaceSources(next.mediaSources, next.firstMedia);
-      timeline.getState().loadSequence(next.clips, next.sources, next.segments);
-      audioOverrides.getState().replaceOverrides(next.overrides);
-      if (source.kind === "restore") {
-        // ADR 073: the restored project has no file, and keeps the path of the offer as its
-        // proposed path. The recovery puts `finish_restore` in its line in this same call.
-        project.getState().completeRestore({ proposedPath: read.path });
-        store.setState(IDLE);
-        source.hooks.onRestored(source.offer.id);
-        return { status: "changed", path: null };
+      const change = autosave.beginStep8();
+      try {
+        pausePlayback();
+        dropNavigation();
+        resetPlayback();
+        media.getState().replaceSources(next.mediaSources, next.firstMedia);
+        timeline.getState().loadSequence(next.clips, next.sources, next.segments);
+        audioOverrides.getState().replaceOverrides(next.overrides);
+        if (read.target === "restore") {
+          // ADR 089: the restored project has no file, and keeps the `file` of the entry, or else
+          // its `proposedPath`, as its proposed path.
+          project.getState().completeRestore({ proposedPath: read.path });
+        } else {
+          project.getState().completeOpen({
+            file:
+              next.clips.length === 0
+                ? null
+                : { path: read.path, name: fileNameOfPath(read.path) },
+            savedContent: projectContentOf(
+              timeline.getState(),
+              audioOverrides.getState().overrides,
+            ),
+            // ADR 089: after Continue Autosave the project is modified until the next save, as
+            // after an open in which the user located a file.
+            located: next.located || read.continued,
+            // ADR 089: the project keeps the revision of the bytes that step 4 read with its file.
+            revision: read.revision,
+          });
+        }
+        change.finish({ chosen: read.chosen, dontSave, dropped: read.dropped });
+      } catch (error) {
+        change.abort();
+        throw error;
       }
-      // `load_project` always gives the canonical path of the file.
-      const path = read.path ?? source.path;
-      project.getState().completeOpen({
-        file: next.clips.length === 0 ? null : { path, name: fileNameOfPath(path) },
-        savedContent: projectContentOf(
-          timeline.getState(),
-          audioOverrides.getState().overrides,
-        ),
-        located: next.located,
-        // ADR 089: the project keeps the revision of the bytes that step 4 read with its file.
-        revision: read.revision ?? undefined,
-      });
       store.setState(IDLE);
-      return { status: "changed", path };
+      return {
+        status: "changed",
+        path: read.target === "file" ? read.path : null,
+      };
     }
   };
 
@@ -1148,6 +1442,27 @@ export function createProjectOpenStep(
     );
   };
 
+  /**
+   * Gives a button of the question of rule 1 of step 4 (ADR 089) to the main flow. Answers false,
+   * and does nothing, while the dialog does not ask.
+   */
+  const answerAutosave = (kind: "continueAutosave" | "openSavedFile"): boolean => {
+    const current = session;
+    if (
+      current === null ||
+      !alive(current) ||
+      store.getState().phase.kind !== "autosave"
+    ) {
+      return false;
+    }
+    // The main flow leaves the question at once, so a second click finds no question.
+    store.setState({
+      phase: kind === "continueAutosave" ? CONTINUE_LOADING : { kind: "loading" },
+    });
+    signal(current, { kind });
+    return true;
+  };
+
   /** One request of an open or of a restore, from its turn in the line to its end (step 1). */
   const run = (source: OpenSource): Promise<StepOutcome> => {
     const requested = epoch;
@@ -1196,11 +1511,19 @@ export function createProjectOpenStep(
 
   return {
     store,
-    open: async (path) => {
-      const outcome = await run({ kind: "file", path });
+    open: async (path, options = {}) => {
+      const outcome = await run({
+        kind: "file",
+        path,
+        expected: options.expected ?? null,
+        holds: options.holds ?? null,
+      });
       switch (outcome.status) {
         case "changed":
-          return { status: "opened", path: outcome.path ?? path };
+          // A null path: the open went on as the restore of its expected entry (ADR 089).
+          return outcome.path === null
+            ? { status: "restored" }
+            : { status: "opened", path: outcome.path };
         case "canceled":
           // An open does not say who canceled it.
           return { status: "canceled" };
@@ -1211,15 +1534,18 @@ export function createProjectOpenStep(
           return outcome;
       }
     },
-    restore: async (offer, hooks) => {
-      const outcome = await run({ kind: "restore", offer, hooks });
+    restore: async (entry, options = {}) => {
+      const outcome = await run({
+        kind: "restore",
+        entry,
+        holds: options.holds ?? null,
+      });
       switch (outcome.status) {
         case "changed":
           return { status: "restored" };
         case "failed":
-          // A quit that closes the error view stops the restore (ADR 073): the caller then does
-          // not offer the work again in this life of the page. A close by the user is the end
-          // of a restore that failed.
+          // A quit that closes the error view stops the restore. A close by the user is the end
+          // of a restore that failed. In each case the entry stays (ADR 089).
           return outcome.closedBy === "quit"
             ? { status: "canceled", by: "quit" }
             : { status: "failed", error: outcome.error };
@@ -1227,6 +1553,8 @@ export function createProjectOpenStep(
           return outcome;
       }
     },
+    continueAutosave: () => answerAutosave("continueAutosave"),
+    openSavedFile: () => answerAutosave("openSavedFile"),
     locate: async (entryId) => {
       // The operation is held from before the file dialog until the end of the checks.
       const reserved = reserveLocate(entryId);

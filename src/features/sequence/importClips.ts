@@ -13,12 +13,36 @@ import { ImportMediaError, type ImportMediaResult } from "@/features/media/types
 import { timelineStore, type TimelineStore } from "@/features/timeline/store";
 import type { Clip } from "@/types/project";
 
+/** One clip that a request added, with the answer of `import_media` of its file. */
+export interface ImportedClip {
+  readonly clip: Clip;
+  /**
+   * The answer of `import_media` at this import: its path, size, time and fingerprint. The media
+   * store can keep the facts of an earlier import of the same source (ADR 072), and this answer
+   * does not change them.
+   */
+  readonly answer: ImportMediaResult;
+}
+
+/** What one request of `importClips` did, at the end of its turn in the line of the imports. */
+export interface ImportClipsReport {
+  /** True when the sequence had no clip at the start of the turn of the request (ADR 089). */
+  readonly startedEmpty: boolean;
+  /** The clips that joined the sequence, in the order of the import. */
+  readonly added: readonly ImportedClip[];
+}
+
 /** Dependencies of `importClips`, injected for tests. */
 export interface ImportClipsDependencies {
   readonly media?: MediaStore;
   readonly timeline?: TimelineStore;
   /** Makes a clip identifier. Defaults to a random UUID. */
   readonly generateClipId?: () => string;
+  /**
+   * Gets the report of the request at the end of its turn, in the same step as the last change of
+   * the import, before a later turn starts. The match of ADR 089 reads it.
+   */
+  readonly onReport?: (report: ImportClipsReport) => void;
 }
 
 /** Makes a clip identifier. Clip identifiers are never used again (ADR 052). */
@@ -78,12 +102,20 @@ async function importClipsNow(
   const media = dependencies.media ?? mediaStore;
   const timeline = dependencies.timeline ?? timelineStore;
   const generateId = dependencies.generateClipId ?? generateClipId;
-  const added: Clip[] = [];
+  const added: ImportedClip[] = [];
+  const startedEmpty = timeline.getState().clips.length === 0;
   let at = index;
   // The next import clears the error of a failed file, so the last failure shows again at the end.
   let failure: unknown = null;
   for (const path of paths) {
-    const result: ImportMediaResult | null = await media.getState().importPath(path);
+    // The answer of `import_media` of this import. The store can answer with the facts of an
+    // earlier import of the same source.
+    const fresh: { answer: ImportMediaResult | null } = { answer: null };
+    const result: ImportMediaResult | null = await media.getState().importPath(path, {
+      onAnswer: (answer) => {
+        fresh.answer = answer;
+      },
+    });
     if (result === null) {
       failure = media.getState().error ?? failure;
       continue;
@@ -105,11 +137,12 @@ async function importClipsNow(
     if (wasEmpty) {
       timeline.getState().setAttachedClip(clip.id);
     }
-    added.push(clip);
+    added.push({ clip, answer: fresh.answer ?? result });
     at = position + 1;
   }
   if (failure !== null && media.getState().error === null) {
     media.getState().reportError(failure);
   }
-  return added;
+  dependencies.onReport?.({ startedEmpty, added });
+  return added.map((item) => item.clip);
 }

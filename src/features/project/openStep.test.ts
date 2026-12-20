@@ -10,10 +10,12 @@ import {
   type ImportMediaResult,
   type ListedAudioStream,
 } from "@/features/media/types";
+import type { Step8Choice } from "@/features/recovery/autosaveController";
 import {
-  RecoveryCommandError,
-  type RecoveryReadResult,
-} from "@/features/recovery/types";
+  AutosaveCommandError,
+  type AutosaveEntrySummary,
+  type AutosaveReadResult,
+} from "@/features/recovery/autosaveTypes";
 import { importClips, runInImportLine } from "@/features/sequence/importClips";
 import type { SequenceSource } from "@/features/timeline/sequence";
 import { createTimelineStore } from "@/features/timeline/store";
@@ -29,10 +31,14 @@ import type { DropContentAnswer } from "./dropContent";
 import {
   createProjectOpenStep,
   type OpenProjectResult,
+  type RestoreEntry,
   type RestoreProjectResult,
 } from "./openStep";
 import {
+  createOpenStepAutosaveFake,
   entryOf,
+  FAKE_NEW_ENTRY,
+  FAKE_PROJECT_ENTRY,
   flush,
   held,
   mediaAt,
@@ -96,6 +102,39 @@ function loaded(project: Project, candidates?: string[][]): LoadProjectResult {
   };
 }
 
+/** The summary of an entry of the file of `loaded` on its version (ADR 089). */
+function summaryOf(
+  overrides: Partial<AutosaveEntrySummary> = {},
+): AutosaveEntrySummary {
+  return {
+    id: "00000000000000a1",
+    writtenAtMs: 1_700_000_000_000,
+    file: PROJECT_PATH,
+    fileRevision: REVISION,
+    proposedPath: null,
+    saved: false,
+    segmentCount: 1,
+    sourcePaths: [A.path, B.path],
+    ...overrides,
+  };
+}
+
+/** The answer of `read_autosave` for the entry `summary` with `project`: one candidate a source. */
+function readOf(summary: AutosaveEntrySummary, project: Project): AutosaveReadResult {
+  return {
+    owner: true,
+    status: "done",
+    entry: {
+      summary,
+      project,
+      candidates: project.sources.map((entry) => [entry.path]),
+    },
+  };
+}
+
+/** A document of the source A alone: one clip and no segment. */
+const A_ALONE = documentOf([A], [{ id: "d1", sourceId: "e1" }], []);
+
 const OLD = mediaAt("/session/old.mp4");
 const OLD_SOURCE: SequenceSource = {
   id: "old",
@@ -130,8 +169,13 @@ interface HarnessOptions {
     | MediaSourceRevisionDescriptor
   >;
   readonly answers?: DropContentAnswer[];
-  /** True, or a function that answers, when the project has changes to save. */
+  /** True, or a function that answers, when the project has work to lose. */
   readonly changes?: boolean | (() => boolean);
+  /**
+   * Work to lose as a function of what the autosave held at the end of its test (ADR 089). It
+   * takes the place of `changes`.
+   */
+  readonly workToLose?: (holds: boolean) => boolean;
   /** True, or a function that answers, when another dialog of the window is open. */
   readonly otherDialog?: boolean | (() => boolean);
   /** The imports of the media store, for `importClips`. */
@@ -216,7 +260,9 @@ function harness(options: HarnessOptions = {}) {
       ),
     ),
     whenIdle,
+    isRunning: vi.fn(() => false),
   };
+  const autosave = createOpenStepAutosaveFake();
   const answers = [...(options.answers ?? [])];
   const ask = vi.fn(() => {
     calls.push("ask");
@@ -281,10 +327,15 @@ function harness(options: HarnessOptions = {}) {
     media,
     audioOverrides,
     project,
-    hasChangesToSave: () =>
-      typeof options.changes === "function"
+    autosave: autosave.autosave,
+    workToLose: (holds) => {
+      if (options.workToLose !== undefined) {
+        return options.workToLose(holds);
+      }
+      return typeof options.changes === "function"
         ? options.changes()
-        : options.changes === true,
+        : options.changes === true;
+    },
     pausePlayback,
     dropNavigation,
     resetPlayback,
@@ -324,6 +375,7 @@ function harness(options: HarnessOptions = {}) {
     whenIdle,
     saveStep,
     saves,
+    autosave,
     ask,
     pickFile,
     staleExportOpenStep,
@@ -409,8 +461,16 @@ describe("the open step", () => {
 
     // The commands: the expected revision of each entry, and the second compare of step 7.
     expect(h.importMedia).toHaveBeenCalledWith(A.path, { size: 1000, mtime: A.mtime });
+    // ADR 089: step 8 makes the choice of step 4 the entry of the project at its end.
+    expect(h.autosave.finish).toHaveBeenCalledWith({
+      chosen: null,
+      dontSave: false,
+      dropped: null,
+    });
+    expect(h.autosave.abort).not.toHaveBeenCalled();
     expect(h.calls).toEqual([
-      "stale",
+      // With no save prompt, the step makes the open step of the export stale once, before the
+      // project dialog shows.
       "stale",
       "load",
       `import ${A.path}`,
@@ -1306,82 +1366,88 @@ describe("the open step", () => {
   });
 });
 
-describe("the restore of an offer", () => {
-  const OFFER = { id: "00000000000000ab", projectPath: "/old/stream.qcproj" };
-  /**
-   * The `projectPath` that the read gives. It is another path than the one of the list, so each
-   * test shows that the proposed path is the one of the read.
-   */
+describe("the restore of an entry (ADR 089)", () => {
+  /** The entry of the list. Its proposed path is another path than the one of the read. */
+  const ENTRY: RestoreEntry = {
+    id: "00000000000000ab",
+    file: null,
+    proposedPath: "/old/stream.qcproj",
+  };
+  /** The proposed path that the summary of the read gives. */
   const READ_PATH = "/read/stream.qcproj";
 
-  /** The answer of `read_recovery` for `project`: one candidate path for each source. */
-  function recovered(
+  /** The answer of `read_autosave` for `project`, with the `file` and the proposed path given. */
+  function entryRead(
     project: Project,
-    projectPath: string | null = READ_PATH,
-  ): RecoveryReadResult {
-    return {
-      owner: true,
-      status: "done",
-      offer: {
-        projectPath,
-        project,
-        candidates: project.sources.map((entry) => [entry.path]),
-      },
-    };
+    file: string | null = null,
+    proposedPath: string | null = READ_PATH,
+  ): AutosaveReadResult {
+    return readOf(
+      summaryOf({ id: ENTRY.id, file, fileRevision: null, proposedPath }),
+      project,
+    );
   }
 
-  /** The functions of one restore, which note their calls in the calls of the harness. */
-  function hooksOf(
+  /**
+   * Lets `read_autosave` answer `read`, and notes each read and the end of step 8 in the calls of
+   * the harness.
+   */
+  function readsWith(
     h: ReturnType<typeof harness>,
-    read: RecoveryReadResult | Held<RecoveryReadResult> | Error = recovered(
+    read: AutosaveReadResult | Held<AutosaveReadResult> | Error = entryRead(
       documentOf([A, B]),
     ),
   ) {
-    const readRecovery = vi.fn((id: string) => {
+    h.autosave.autosave.readEntry.mockImplementation((id: string) => {
       h.calls.push(`read ${id}`);
       if (read instanceof Error) {
         return Promise.reject(read);
       }
-      return isHeld<RecoveryReadResult>(read) ? read.promise : Promise.resolve(read);
+      return isHeld<AutosaveReadResult>(read) ? read.promise : Promise.resolve(read);
     });
-    const onRestored = vi.fn((id: string) => {
-      h.calls.push(`restored ${id}`);
+    h.autosave.finish.mockImplementation((choice: Step8Choice) => {
+      h.calls.push(`finish ${choice.chosen ?? "new"}`);
+      return choice.chosen ?? FAKE_NEW_ENTRY;
     });
-    return { readRecovery, onRestored };
   }
 
-  it("reads the document from the offer, and leaves the project with no file and the proposed path", async () => {
+  it("reads the entry, and leaves the project with no file and the proposed path of the read", async () => {
     const h = harness({ disk: diskOf(A, B) });
-    const hooks = hooksOf(h);
+    readsWith(h);
     const identity = h.project.getState().identity;
-    // What step 8 has done when it calls `onRestored`.
-    let atRestored: unknown = null;
-    hooks.onRestored.mockImplementation((id: string) => {
-      h.calls.push(`restored ${id}`);
-      atRestored = {
+    // What step 8 has done when it calls `finish`.
+    let atFinish: unknown = null;
+    h.autosave.finish.mockImplementation((choice: Step8Choice) => {
+      h.calls.push(`finish ${choice.chosen ?? "new"}`);
+      atFinish = {
         clips: h.timeline.getState().clips.map((clip) => clip.id),
         file: h.project.getState().file,
         proposedPath: h.project.getState().proposedPath,
-        phase: h.phase().kind,
       };
+      return choice.chosen ?? FAKE_NEW_ENTRY;
     });
 
-    const result: RestoreProjectResult = await h.step.restore(OFFER, hooks);
+    const result: RestoreProjectResult = await h.step.restore(ENTRY);
 
     expect(result).toEqual({ status: "restored" });
     expect(h.loadProject).not.toHaveBeenCalled();
-    expect(hooks.readRecovery).toHaveBeenCalledWith(OFFER.id);
-    expect(hooks.onRestored).toHaveBeenCalledTimes(1);
-    expect(atRestored).toEqual({
+    expect(h.autosave.autosave.findProjectAutosave).not.toHaveBeenCalled();
+    expect(h.autosave.autosave.readEntry).toHaveBeenCalledWith(ENTRY.id);
+    // Step 8 chooses the entry. No `finish_restore` exists any more.
+    expect(h.autosave.finish).toHaveBeenCalledWith({
+      chosen: ENTRY.id,
+      dontSave: false,
+      dropped: null,
+    });
+    expect(atFinish).toEqual({
       clips: ["new-clip-1", "new-clip-2"],
       file: null,
       proposedPath: READ_PATH,
-      phase: "idle",
     });
     const state = h.project.getState();
     expect(state.file).toBeNull();
     expect(state.fileRevision).toBeNull();
-    // The proposed path is the `projectPath` of the read, not the one of the list.
+    // The proposed path is the one of the read, not the one of the list.
     expect(state.proposedPath).toBe(READ_PATH);
     expect(state.savedContent).toBe(EMPTY_PROJECT_CONTENT);
     expect(state.located).toBe(false);
@@ -1392,12 +1458,11 @@ describe("the restore of an offer", () => {
     expect(
       h.timeline.getState().sequenceSegments.map((segment) => segment.name),
     ).toEqual(["Cross"]);
-    // Each step of an open, with the read in place of the load, and `onRestored` last.
+    // Each step of an open, with the read in place of the load, and the end of step 8 last.
     const generation = h.timeline.getState().generation;
     expect(h.calls).toEqual([
       "stale",
-      "stale",
-      `read ${OFFER.id}`,
+      `read ${ENTRY.id}`,
       `import ${A.path}`,
       `import ${B.path}`,
       `revision ${A.path}`,
@@ -1408,7 +1473,7 @@ describe("the restore of an offer", () => {
       "media",
       "sequence",
       `overrides at generation ${generation}`,
-      `restored ${OFFER.id}`,
+      `finish ${ENTRY.id}`,
     ]);
     expect(h.step.store.getState()).toEqual({
       phase: { kind: "idle" },
@@ -1418,27 +1483,32 @@ describe("the restore of an offer", () => {
   });
 
   it("says in the store that the step is a restore, with the path of the list, and proposes the path of the read", async () => {
-    const cases: [string | null, string | null][] = [
-      [OFFER.projectPath, READ_PATH],
-      [null, READ_PATH],
-      [OFFER.projectPath, null],
+    // The entry of the list, the `file` and the proposed path of the read, and the proposed path
+    // of the project after the restore: the `file` of the read, or else its proposed path.
+    const cases: [RestoreEntry, string | null, string | null, string | null][] = [
+      [ENTRY, null, READ_PATH, READ_PATH],
+      [
+        { ...ENTRY, file: "/old/cut.qcproj" },
+        "/read/cut.qcproj",
+        READ_PATH,
+        "/read/cut.qcproj",
+      ],
+      [{ ...ENTRY, proposedPath: null }, null, null, null],
     ];
-    for (const [listed, read] of cases) {
+    for (const [entry, file, proposedPath, after] of cases) {
       const h = harness({ disk: diskOf(A, B) });
-      const answer = held<RecoveryReadResult>();
-      const restoring = h.step.restore(
-        { ...OFFER, projectPath: listed },
-        hooksOf(h, answer),
-      );
+      const answer = held<AutosaveReadResult>();
+      readsWith(h, answer);
+      const restoring = h.step.restore(entry);
       await flush();
       expect(h.step.store.getState()).toEqual({
         phase: { kind: "loading" },
-        projectPath: listed,
+        projectPath: entry.file ?? entry.proposedPath,
         mode: "restore",
       });
-      answer.resolve(recovered(documentOf([A, B]), read));
+      answer.resolve(entryRead(documentOf([A, B]), file, proposedPath));
       await expect(restoring).resolves.toEqual({ status: "restored" });
-      expect(h.project.getState().proposedPath).toBe(read);
+      expect(h.project.getState().proposedPath).toBe(after);
     }
   });
 
@@ -1446,12 +1516,12 @@ describe("the restore of an offer", () => {
     const h = harness({
       disk: { ...diskOf(B), "/new/a.mp4": mediaForEntry(A, "/new/a.mp4") },
     });
-    const hooks = hooksOf(h);
-    const restoring = h.step.restore(OFFER, hooks);
+    readsWith(h);
+    const restoring = h.step.restore(ENTRY);
     await flush();
     expect(h.importMedia.mock.calls.map(([path]) => path)).toEqual([A.path, B.path]);
     expect(rowOf(h, "e1").failure).toEqual({ kind: "absent" });
-    expect(hooks.onRestored).not.toHaveBeenCalled();
+    expect(h.autosave.autosave.beginStep8).not.toHaveBeenCalled();
     await h.step.locateFile("e1", "/new/a.mp4");
     h.step.confirm();
     await expect(restoring).resolves.toEqual({ status: "restored" });
@@ -1466,32 +1536,36 @@ describe("the restore of an offer", () => {
 
   it("keeps no proposed path for a document with no clip", async () => {
     const h = harness();
-    const hooks = hooksOf(h, recovered(documentOf([], [], [])));
-    await expect(h.step.restore(OFFER, hooks)).resolves.toEqual({ status: "restored" });
+    readsWith(h, entryRead(documentOf([], [], [])));
+    await expect(h.step.restore(ENTRY)).resolves.toEqual({ status: "restored" });
     expect(h.timeline.getState().clips).toEqual([]);
     expect(h.project.getState()).toMatchObject({ file: null, proposedPath: null });
-    expect(hooks.onRestored).toHaveBeenCalledWith(OFFER.id);
+    expect(h.autosave.finish).toHaveBeenCalledWith({
+      chosen: ENTRY.id,
+      dontSave: false,
+      dropped: null,
+    });
   });
 
-  it("fails with the error of a read that gave no document", async () => {
-    const failure = new RecoveryCommandError({ code: "invalidRecoveryFile" });
-    const cases: [RecoveryReadResult | Error, unknown][] = [
+  it("fails with the error of a read that gave no document, and the entry stays", async () => {
+    const failure = new AutosaveCommandError({ code: "entryNotFound" });
+    const cases: [AutosaveReadResult | Error, unknown][] = [
       [
         { owner: true, status: "failed", error: failure },
-        { kind: "recoveryReadFailed", status: "failed", error: failure },
+        { kind: "autosaveReadFailed", status: "failed", error: failure },
       ],
       [
         { owner: false, status: "notOwner" },
-        { kind: "recoveryReadFailed", status: "notOwner", error: null },
+        { kind: "autosaveReadFailed", status: "notOwner", error: null },
       ],
       [
         { owner: false, status: "staleSession" },
-        { kind: "recoveryReadFailed", status: "staleSession", error: null },
+        { kind: "autosaveReadFailed", status: "staleSession", error: null },
       ],
       [
         new Error("ipc"),
         {
-          kind: "recoveryReadFailed",
+          kind: "autosaveReadFailed",
           status: "failed",
           error: expect.objectContaining({ code: "unknown" }) as unknown,
         },
@@ -1500,23 +1574,24 @@ describe("the restore of an offer", () => {
     for (const [read, error] of cases) {
       const h = harness({ disk: diskOf(A, B) });
       const before = h.snapshot();
-      const hooks = hooksOf(h, read);
-      const restoring = h.step.restore(OFFER, hooks);
+      readsWith(h, read);
+      const restoring = h.step.restore(ENTRY);
       await flush();
       expect(h.phase()).toEqual({ kind: "failed", error });
       expect(h.step.store.getState().mode).toBe("restore");
       h.step.cancel();
       await expect(restoring).resolves.toEqual({ status: "failed", error });
       expect(h.importMedia).not.toHaveBeenCalled();
-      expect(hooks.onRestored).not.toHaveBeenCalled();
+      // A restore that stops before step 8 leaves the entry.
+      expect(h.autosave.autosave.beginStep8).not.toHaveBeenCalled();
       expect(h.snapshot()).toEqual(before);
     }
   });
 
   it("answers a quit that closes the error view as a cancel of a quit, and a close of the user as a failure", async () => {
-    const failure = new RecoveryCommandError({ code: "readFailed" });
-    const read: RecoveryReadResult = { owner: true, status: "failed", error: failure };
-    const error = { kind: "recoveryReadFailed", status: "failed", error: failure };
+    const failure = new AutosaveCommandError({ code: "readFailed" });
+    const read: AutosaveReadResult = { owner: true, status: "failed", error: failure };
+    const error = { kind: "autosaveReadFailed", status: "failed", error: failure };
     for (const [reason, expected] of [
       ["quit", { status: "canceled", by: "quit" }],
       ["user", { status: "failed", error }],
@@ -1524,13 +1599,13 @@ describe("the restore of an offer", () => {
     ] as const) {
       const h = harness({ disk: diskOf(A, B) });
       const before = h.snapshot();
-      const hooks = hooksOf(h, read);
-      const restoring = h.step.restore(OFFER, hooks);
+      readsWith(h, read);
+      const restoring = h.step.restore(ENTRY);
       await flush();
       expect(h.phase()).toEqual({ kind: "failed", error });
       h.step.cancel(reason);
       await expect(restoring).resolves.toEqual(expected);
-      expect(hooks.onRestored).not.toHaveBeenCalled();
+      expect(h.autosave.autosave.beginStep8).not.toHaveBeenCalled();
       expect(h.snapshot()).toEqual(before);
     }
   });
@@ -1550,11 +1625,11 @@ describe("the restore of an offer", () => {
 
   it("fails for a document that fails the rules of the sequence", async () => {
     const h = harness({ disk: diskOf(A, B) });
-    const hooks = hooksOf(
+    readsWith(
       h,
-      recovered(documentOf([A, B], [...CLIPS, { id: "d1", sourceId: "e2" }])),
+      entryRead(documentOf([A, B], [...CLIPS, { id: "d1", sourceId: "e2" }])),
     );
-    const restoring = h.step.restore(OFFER, hooks);
+    const restoring = h.step.restore(ENTRY);
     await flush();
     expect(h.phase()).toMatchObject({
       kind: "failed",
@@ -1562,16 +1637,16 @@ describe("the restore of an offer", () => {
     });
     h.step.cancel();
     await expect(restoring).resolves.toMatchObject({ status: "failed" });
-    expect(hooks.onRestored).not.toHaveBeenCalled();
+    expect(h.autosave.autosave.beginStep8).not.toHaveBeenCalled();
   });
 
   it("changes nothing while another dialog of the window is open", async () => {
     const h = harness({ disk: diskOf(A, B), otherDialog: true });
     const before = h.snapshot();
-    const hooks = hooksOf(h);
-    await expect(h.step.restore(OFFER, hooks)).resolves.toEqual({ status: "blocked" });
-    expect(hooks.readRecovery).not.toHaveBeenCalled();
-    expect(hooks.onRestored).not.toHaveBeenCalled();
+    readsWith(h);
+    await expect(h.step.restore(ENTRY)).resolves.toEqual({ status: "blocked" });
+    expect(h.autosave.autosave.readEntry).not.toHaveBeenCalled();
+    expect(h.autosave.autosave.beginStep8).not.toHaveBeenCalled();
     expect(h.snapshot()).toEqual(before);
   });
 
@@ -1583,32 +1658,37 @@ describe("the restore of an offer", () => {
       answers: ["save"],
       otherDialog: saved,
     });
-    const hooks = hooksOf(h);
-    await expect(h.step.restore(OFFER, hooks)).resolves.toEqual({ status: "blocked" });
+    readsWith(h);
+    await expect(h.step.restore(ENTRY)).resolves.toEqual({ status: "blocked" });
     expect(h.saveStep.save).toHaveBeenCalledTimes(1);
-    expect(hooks.readRecovery).not.toHaveBeenCalled();
+    expect(h.autosave.autosave.readEntry).not.toHaveBeenCalled();
   });
 
-  it("makes the open step of the export stale before the prompt and before the dialog", async () => {
+  it("makes the open step of the export stale before the prompt and before the dialog, and step 8 knows Don't Save", async () => {
     const h = harness({ disk: diskOf(A, B), changes: true, answers: ["dontSave"] });
-    await expect(h.step.restore(OFFER, hooksOf(h))).resolves.toEqual({
-      status: "restored",
+    readsWith(h);
+    await expect(h.step.restore(ENTRY)).resolves.toEqual({ status: "restored" });
+    expect(h.calls.slice(0, 4)).toEqual(["stale", "ask", "stale", `read ${ENTRY.id}`]);
+    expect(h.autosave.finish).toHaveBeenCalledWith({
+      chosen: ENTRY.id,
+      dontSave: true,
+      dropped: null,
     });
-    expect(h.calls.slice(0, 4)).toEqual(["stale", "ask", "stale", `read ${OFFER.id}`]);
   });
 
   it("stops at Cancel of the save prompt, and at a save of the prompt that failed", async () => {
     const canceled = harness({ changes: true, answers: ["cancel"] });
-    const canceledHooks = hooksOf(canceled);
-    await expect(canceled.step.restore(OFFER, canceledHooks)).resolves.toEqual({
+    readsWith(canceled);
+    await expect(canceled.step.restore(ENTRY)).resolves.toEqual({
       status: "stopped",
       saveError: null,
     });
-    expect(canceledHooks.readRecovery).not.toHaveBeenCalled();
+    expect(canceled.autosave.autosave.readEntry).not.toHaveBeenCalled();
 
     const failed = harness({ changes: true, answers: ["save"] });
+    readsWith(failed);
     failed.saves.push({ status: "failed", error: { kind: "noClip" } });
-    await expect(failed.step.restore(OFFER, hooksOf(failed))).resolves.toEqual({
+    await expect(failed.step.restore(ENTRY)).resolves.toEqual({
       status: "stopped",
       saveError: { kind: "noClip" },
     });
@@ -1616,47 +1696,47 @@ describe("the restore of an offer", () => {
 
   it("tells a cancel of the user from a cancel of a quit, and changes nothing before step 8", async () => {
     for (const reason of ["user", "quit"] as const) {
-      // At the read of the offer.
+      // At the read of the entry.
       const atRead = harness({ disk: diskOf(A, B) });
       const before = atRead.snapshot();
-      const read = held<RecoveryReadResult>();
-      const hooks = hooksOf(atRead, read);
-      const restoring = atRead.step.restore(OFFER, hooks);
+      const read = held<AutosaveReadResult>();
+      readsWith(atRead, read);
+      const restoring = atRead.step.restore(ENTRY);
       await flush();
       atRead.step.cancel(reason);
       await expect(restoring).resolves.toEqual({ status: "canceled", by: reason });
-      read.resolve(recovered(documentOf([A, B])));
+      read.resolve(entryRead(documentOf([A, B])));
       await flush();
       expect(atRead.importMedia).not.toHaveBeenCalled();
-      expect(hooks.onRestored).not.toHaveBeenCalled();
+      expect(atRead.autosave.autosave.beginStep8).not.toHaveBeenCalled();
       expect(atRead.snapshot()).toEqual(before);
 
       // At the list of the files to locate.
       const atList = harness({ disk: diskOf(B) });
       const listBefore = atList.snapshot();
-      const listHooks = hooksOf(atList);
-      const listing = atList.step.restore(OFFER, listHooks);
+      readsWith(atList);
+      const listing = atList.step.restore(ENTRY);
       await flush();
       expect(atList.phase().kind).toBe("locating");
       atList.step.cancel(reason);
       await expect(listing).resolves.toEqual({ status: "canceled", by: reason });
-      expect(listHooks.onRestored).not.toHaveBeenCalled();
+      expect(atList.autosave.autosave.beginStep8).not.toHaveBeenCalled();
       expect(atList.snapshot()).toEqual(listBefore);
     }
   });
 
   it("says who canceled a restore that waits for its turn", async () => {
     const h = harness({ disk: diskOf(A, B) });
+    readsWith(h);
     const blocker = held<void>();
     void h.turn(() => blocker.promise);
-    const hooks = hooksOf(h);
-    const restoring = h.step.restore(OFFER, hooks);
+    const restoring = h.step.restore(ENTRY);
     await flush();
     h.step.cancel("quit");
     await expect(restoring).resolves.toEqual({ status: "canceled", by: "quit" });
     blocker.resolve();
     await flush();
-    expect(hooks.readRecovery).not.toHaveBeenCalled();
+    expect(h.autosave.autosave.readEntry).not.toHaveBeenCalled();
   });
 
   it("answers an open that a quit canceled as an open canceled", async () => {
@@ -1665,5 +1745,472 @@ describe("the restore of an offer", () => {
     await flush();
     h.step.cancel("quit");
     await expect(opening).resolves.toEqual({ status: "canceled" });
+  });
+});
+
+describe("step 2 and the autosave test (ADR 089)", () => {
+  it("asks nothing for a project with no file whose autosave holds the work", async () => {
+    // Work to lose for a project with no file with segments: the autosave does not hold it.
+    const h = harness({ disk: diskOf(A, B), workToLose: (holds) => !holds });
+    h.autosave.setHolds(true);
+
+    await expect(h.step.open(PROJECT_PATH)).resolves.toMatchObject({
+      status: "opened",
+    });
+
+    expect(h.ask).not.toHaveBeenCalled();
+    expect(h.autosave.tests).toHaveBeenCalledTimes(1);
+    expect(h.autosave.tests).toHaveBeenCalledWith(true);
+  });
+
+  it("asks when the autosave test fails", async () => {
+    const h = harness({
+      disk: diskOf(A, B),
+      workToLose: (holds) => !holds,
+      answers: ["dontSave"],
+    });
+
+    await expect(h.step.open(PROJECT_PATH)).resolves.toMatchObject({
+      status: "opened",
+    });
+
+    expect(h.ask).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for a save step that runs at the end of a test, and tests again", async () => {
+    const h = harness({ disk: diskOf(A, B) });
+    h.saveStep.isRunning.mockReturnValueOnce(true);
+
+    await expect(h.step.open(PROJECT_PATH)).resolves.toMatchObject({
+      status: "opened",
+    });
+
+    expect(h.autosave.tests).toHaveBeenCalledTimes(2);
+    expect(h.whenIdle).toHaveBeenCalledTimes(2);
+  });
+
+  it("tests again after a save of the save prompt", async () => {
+    const saved = () => h.saveStep.save.mock.calls.length > 0;
+    const h = harness({
+      disk: diskOf(A, B),
+      changes: () => !saved(),
+      answers: ["save"],
+    });
+
+    await expect(h.step.open(PROJECT_PATH)).resolves.toMatchObject({
+      status: "opened",
+    });
+
+    expect(h.autosave.tests).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("the test of the match in the open step (ADR 089)", () => {
+  const ENTRY: RestoreEntry = {
+    id: "00000000000000ab",
+    file: null,
+    proposedPath: null,
+  };
+
+  it("stops with stale and changes nothing when the match does not hold at the turn", async () => {
+    const h = harness({ disk: diskOf(A, B) });
+    const before = h.snapshot();
+
+    await expect(h.step.open(PROJECT_PATH, { holds: () => false })).resolves.toEqual({
+      status: "stale",
+    });
+    await expect(h.step.restore(ENTRY, { holds: () => false })).resolves.toEqual({
+      status: "stale",
+    });
+
+    expect(h.autosave.tests).not.toHaveBeenCalled();
+    expect(h.loadProject).not.toHaveBeenCalled();
+    expect(h.autosave.autosave.readEntry).not.toHaveBeenCalled();
+    expect(h.snapshot()).toEqual(before);
+    expect(h.phase()).toEqual({ kind: "idle" });
+  });
+
+  it("tests the match again in step 2, at the end of the autosave test", async () => {
+    const h = harness({ disk: diskOf(A, B) });
+    // The match holds when the turn starts. An edit lands during the autosave test.
+    const answers = [true, false];
+    const holds = vi.fn(() => answers.shift() ?? false);
+
+    await expect(h.step.open(PROJECT_PATH, { holds })).resolves.toEqual({
+      status: "stale",
+    });
+
+    expect(holds).toHaveBeenCalledTimes(2);
+    expect(h.autosave.tests).toHaveBeenCalledTimes(1);
+    expect(h.ask).not.toHaveBeenCalled();
+    expect(h.loadProject).not.toHaveBeenCalled();
+  });
+
+  it("goes on while the match holds", async () => {
+    const h = harness({ disk: diskOf(A, B) });
+    const holds = vi.fn(() => true);
+
+    await expect(h.step.open(PROJECT_PATH, { holds })).resolves.toMatchObject({
+      status: "opened",
+    });
+    expect(holds).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("step 4 and step 8 of the open of a project file (ADR 089)", () => {
+  /** Lets `find_project_autosave` answer `entries` for the file. */
+  function findAnswers(h: ReturnType<typeof harness>, entries: AutosaveEntrySummary[]) {
+    h.autosave.autosave.findProjectAutosave.mockResolvedValue({
+      owner: true,
+      status: "done",
+      entries,
+    });
+  }
+
+  it("looks for the entries of the canonical path, and chooses a new entry when it finds none (rule 4)", async () => {
+    const h = harness({ disk: diskOf(A, B) });
+    // The project as step 8 leaves it when it calls `finish`.
+    let atFinish: unknown = null;
+    h.autosave.finish.mockImplementation((choice: Step8Choice) => {
+      atFinish = h.project.getState().file;
+      return choice.chosen ?? FAKE_NEW_ENTRY;
+    });
+
+    await expect(h.step.open(PROJECT_PATH)).resolves.toEqual({
+      status: "opened",
+      path: PROJECT_PATH,
+    });
+
+    expect(h.autosave.autosave.findProjectAutosave).toHaveBeenCalledWith(PROJECT_PATH);
+    expect(h.autosave.autosave.beginStep8).toHaveBeenCalledTimes(1);
+    expect(h.autosave.finish).toHaveBeenCalledWith({
+      chosen: null,
+      dontSave: false,
+      dropped: null,
+    });
+    expect(atFinish).toEqual({ path: PROJECT_PATH, name: "cut.qcproj" });
+  });
+
+  it("chooses a new entry when the command failed", async () => {
+    const h = harness({ disk: diskOf(A, B) });
+    h.autosave.autosave.findProjectAutosave.mockRejectedValue(new Error("ipc"));
+
+    await expect(h.step.open(PROJECT_PATH)).resolves.toMatchObject({
+      status: "opened",
+    });
+
+    expect(h.autosave.finish).toHaveBeenCalledWith({
+      chosen: null,
+      dontSave: false,
+      dropped: null,
+    });
+  });
+
+  it("chooses the entry of the project on this version, and asks nothing (rule 2)", async () => {
+    const h = harness({ disk: diskOf(A, B) });
+    findAnswers(h, [
+      summaryOf({ id: FAKE_PROJECT_ENTRY }),
+      summaryOf({ id: "00000000000000a3", saved: true, writtenAtMs: 1 }),
+    ]);
+
+    await expect(h.step.open(PROJECT_PATH)).resolves.toMatchObject({
+      status: "opened",
+    });
+
+    expect(h.autosave.finish).toHaveBeenCalledWith({
+      chosen: FAKE_PROJECT_ENTRY,
+      dontSave: false,
+      dropped: null,
+    });
+  });
+
+  it("chooses the newest saved entry on this version, and leaves out the work of another version (rule 3)", async () => {
+    const h = harness({ disk: diskOf(A, B) });
+    findAnswers(h, [
+      // Not on this version: it stays an entry of its own, and nothing asks about it.
+      summaryOf({ id: "00000000000000a2", fileRevision: "f".repeat(64) }),
+      summaryOf({ id: "00000000000000a3", saved: true }),
+    ]);
+
+    await expect(h.step.open(PROJECT_PATH)).resolves.toMatchObject({
+      status: "opened",
+    });
+
+    expect(h.autosave.finish).toHaveBeenCalledWith({
+      chosen: "00000000000000a3",
+      dontSave: false,
+      dropped: null,
+    });
+  });
+
+  it("leaves out a discarded entry", async () => {
+    const h = harness({ disk: diskOf(A, B) });
+    findAnswers(h, [summaryOf()]);
+    h.autosave.autosave.isDiscarded.mockImplementation(
+      (id) => id === "00000000000000a1",
+    );
+
+    await expect(h.step.open(PROJECT_PATH)).resolves.toMatchObject({
+      status: "opened",
+    });
+
+    expect(h.autosave.autosave.readEntry).not.toHaveBeenCalled();
+    expect(h.autosave.finish).toHaveBeenCalledWith({
+      chosen: null,
+      dontSave: false,
+      dropped: null,
+    });
+  });
+
+  it("leaves out the entry of the project after Don't Save, and step 8 knows the answer", async () => {
+    const h = harness({ disk: diskOf(A, B), changes: true, answers: ["dontSave"] });
+    findAnswers(h, [summaryOf({ id: FAKE_PROJECT_ENTRY })]);
+
+    await expect(h.step.open(PROJECT_PATH)).resolves.toMatchObject({
+      status: "opened",
+    });
+
+    expect(h.autosave.finish).toHaveBeenCalledWith({
+      chosen: null,
+      dontSave: true,
+      dropped: null,
+    });
+  });
+
+  describe("the question of rule 1", () => {
+    const NEWER = summaryOf();
+    /** An older entry that is not saved, on the same version of the file. */
+    const OLDER = summaryOf({ id: "00000000000000a2", writtenAtMs: 1_600_000_000_000 });
+
+    it("asks about the newest entry that is not saved, and reads nothing before the answer", async () => {
+      const h = harness({ disk: diskOf(A, B) });
+      // The order of the answer does not decide: the time of each entry does.
+      findAnswers(h, [OLDER, NEWER]);
+
+      const opening = h.step.open(PROJECT_PATH);
+      await flush();
+
+      expect(h.step.store.getState()).toEqual({
+        phase: { kind: "autosave", entry: NEWER },
+        projectPath: PROJECT_PATH,
+        mode: "open",
+      });
+      expect(h.autosave.autosave.readEntry).not.toHaveBeenCalled();
+      expect(h.importMedia).not.toHaveBeenCalled();
+      // Only the question answers these. The step goes on with no question for the others.
+      expect(h.step.confirm()).toBe(false);
+      h.step.cancel();
+      await opening;
+    });
+
+    it("Continue Autosave opens the document of the newest entry, keeps the file bound, and marks the project modified", async () => {
+      const h = harness({ disk: diskOf(A, B) });
+      findAnswers(h, [OLDER, NEWER]);
+      const reading = held<AutosaveReadResult>();
+      h.autosave.autosave.readEntry.mockReturnValue(reading.promise);
+
+      const opening = h.step.open(PROJECT_PATH);
+      await flush();
+      expect(h.phase()).toEqual({ kind: "autosave", entry: NEWER });
+      expect(h.step.continueAutosave()).toBe(true);
+      // The question is gone, so a second click does nothing.
+      expect(h.step.continueAutosave()).toBe(false);
+      expect(h.step.openSavedFile()).toBe(false);
+      // The dialog says that it reads the autosave. The mode and the path of the open stay.
+      await flush();
+      expect(h.step.store.getState()).toEqual({
+        phase: { kind: "loading", autosave: true },
+        projectPath: PROJECT_PATH,
+        mode: "open",
+      });
+      reading.resolve(readOf(NEWER, A_ALONE));
+
+      await expect(opening).resolves.toEqual({ status: "opened", path: PROJECT_PATH });
+      expect(h.autosave.autosave.readEntry).toHaveBeenCalledWith(NEWER.id);
+      // The document of the entry, with the `path` of each source as its one candidate.
+      expect(h.importMedia.mock.calls.map(([path]) => path)).toEqual([A.path]);
+      expect(h.timeline.getState().clips).toHaveLength(1);
+      expect(h.timeline.getState().sequenceSegments).toEqual([]);
+      const state = h.project.getState();
+      expect(state.file).toEqual({ path: PROJECT_PATH, name: "cut.qcproj" });
+      expect(state.fileRevision).toBe(REVISION);
+      expect(state.located).toBe(true);
+      const content = projectContentOf(
+        h.timeline.getState(),
+        h.audioOverrides.getState().overrides,
+      );
+      expect(isProjectModified(state, content)).toBe(true);
+      expect(h.autosave.finish).toHaveBeenCalledWith({
+        chosen: NEWER.id,
+        dontSave: false,
+        dropped: null,
+      });
+    });
+
+    it("Open Saved File opens the file, decides again with rules 2 to 4, and step 8 removes the entry", async () => {
+      const h = harness({ disk: diskOf(A, B) });
+      const saved = summaryOf({ id: "00000000000000a3", saved: true, writtenAtMs: 1 });
+      findAnswers(h, [NEWER, saved]);
+
+      const opening = h.step.open(PROJECT_PATH);
+      await flush();
+      expect(h.phase()).toEqual({ kind: "autosave", entry: NEWER });
+      expect(h.step.openSavedFile()).toBe(true);
+
+      await expect(opening).resolves.toEqual({ status: "opened", path: PROJECT_PATH });
+      expect(h.autosave.autosave.readEntry).not.toHaveBeenCalled();
+      // The document of the file, which is not modified.
+      expect(h.timeline.getState().clips).toHaveLength(2);
+      const content = projectContentOf(
+        h.timeline.getState(),
+        h.audioOverrides.getState().overrides,
+      );
+      expect(isProjectModified(h.project.getState(), content)).toBe(false);
+      expect(h.autosave.finish).toHaveBeenCalledWith({
+        chosen: saved.id,
+        dontSave: false,
+        dropped: NEWER.id,
+      });
+    });
+
+    it("Open Saved File with no other entry chooses a new entry", async () => {
+      const h = harness({ disk: diskOf(A, B) });
+      findAnswers(h, [NEWER]);
+
+      const opening = h.step.open(PROJECT_PATH);
+      await flush();
+      h.step.openSavedFile();
+
+      await expect(opening).resolves.toMatchObject({ status: "opened" });
+      expect(h.autosave.finish).toHaveBeenCalledWith({
+        chosen: null,
+        dontSave: false,
+        dropped: NEWER.id,
+      });
+    });
+
+    it("Cancel stops the open, changes nothing, and leaves each entry", async () => {
+      const h = harness({ disk: diskOf(A, B) });
+      findAnswers(h, [NEWER]);
+      const before = h.snapshot();
+
+      const opening = h.step.open(PROJECT_PATH);
+      await flush();
+      expect(h.phase().kind).toBe("autosave");
+      h.step.cancel();
+
+      await expect(opening).resolves.toEqual({ status: "canceled" });
+      expect(h.snapshot()).toEqual(before);
+      expect(h.autosave.autosave.beginStep8).not.toHaveBeenCalled();
+      expect(h.autosave.autosave.readEntry).not.toHaveBeenCalled();
+      expect(h.step.continueAutosave()).toBe(false);
+    });
+
+    it("fails with the error of a read of the entry that gave no document", async () => {
+      const h = harness({ disk: diskOf(A, B) });
+      findAnswers(h, [NEWER]);
+      h.autosave.autosave.readEntry.mockResolvedValue({
+        owner: false,
+        status: "notOwner",
+      });
+
+      const opening = h.step.open(PROJECT_PATH);
+      await flush();
+      h.step.continueAutosave();
+      await flush();
+
+      const error = { kind: "autosaveReadFailed", status: "notOwner", error: null };
+      expect(h.phase()).toEqual({ kind: "failed", error });
+      h.step.cancel();
+      await expect(opening).resolves.toEqual({ status: "failed", error });
+      expect(h.autosave.autosave.beginStep8).not.toHaveBeenCalled();
+    });
+  });
+
+  it("aborts the change of step 8 when step 8 throws", async () => {
+    const h = harness({ disk: diskOf(A, B) });
+    h.pausePlayback.mockImplementation(() => {
+      throw new Error("pause failed");
+    });
+
+    await expect(h.step.open(PROJECT_PATH)).rejects.toThrow("pause failed");
+
+    expect(h.autosave.autosave.beginStep8).toHaveBeenCalledTimes(1);
+    expect(h.autosave.abort).toHaveBeenCalledTimes(1);
+    expect(h.autosave.finish).not.toHaveBeenCalled();
+  });
+});
+
+describe("the expected entry of an open that the match prompt started (ADR 089)", () => {
+  const EXPECTED = summaryOf({ id: "00000000000000a5", saved: true });
+
+  it("opens the file that holds the expected entry, with the rules of step 4", async () => {
+    const h = harness({ disk: diskOf(A, B) });
+    // An entry that is not saved, on the version of the file, and older than the expected entry:
+    // rule 1 asks about it, so the step does not take the expected entry at once.
+    const unsaved = summaryOf({ id: "00000000000000a6", writtenAtMs: 1 });
+    h.autosave.autosave.findProjectAutosave.mockResolvedValue({
+      owner: true,
+      status: "done",
+      entries: [EXPECTED, unsaved],
+    });
+
+    const opening = h.step.open(PROJECT_PATH, { expected: EXPECTED });
+    await flush();
+    expect(h.step.store.getState()).toEqual({
+      phase: { kind: "autosave", entry: unsaved },
+      projectPath: PROJECT_PATH,
+      mode: "open",
+    });
+    // Open Saved File: rule 3 then chooses the newest saved entry, here the expected one.
+    h.step.openSavedFile();
+
+    await expect(opening).resolves.toEqual({ status: "opened", path: PROJECT_PATH });
+    expect(h.autosave.autosave.readEntry).not.toHaveBeenCalled();
+    expect(h.project.getState().file?.path).toBe(PROJECT_PATH);
+    expect(h.autosave.finish).toHaveBeenCalledWith({
+      chosen: EXPECTED.id,
+      dontSave: false,
+      dropped: unsaved.id,
+    });
+  });
+
+  it("restores the expected entry when the file changed, when the path is another, or when the read failed", async () => {
+    const loads: (LoadProjectResult | ProjectCommandError)[] = [
+      { ...loaded(documentOf([A, B])), revision: "f".repeat(64) },
+      { ...loaded(documentOf([A, B])), path: "/elsewhere/cut.qcproj" },
+      new ProjectCommandError({ code: "invalidJson" }),
+    ];
+    for (const load of loads) {
+      const h = harness({ disk: diskOf(A, B), load });
+      const reading = held<AutosaveReadResult>();
+      h.autosave.autosave.readEntry.mockReturnValue(reading.promise);
+
+      const opening = h.step.open(PROJECT_PATH, { expected: EXPECTED });
+      await flush();
+      // The step says that it is a restore now, with the path of the entry.
+      expect(h.step.store.getState()).toEqual({
+        phase: { kind: "loading" },
+        projectPath: PROJECT_PATH,
+        mode: "restore",
+      });
+      reading.resolve(readOf(EXPECTED, A_ALONE));
+
+      await expect(opening).resolves.toEqual({ status: "restored" });
+      expect(h.autosave.autosave.readEntry).toHaveBeenCalledWith(EXPECTED.id);
+      expect(h.autosave.autosave.findProjectAutosave).not.toHaveBeenCalled();
+      // Step 8 gives the project no file, and the `file` of the entry as its proposed path.
+      expect(h.project.getState()).toMatchObject({
+        file: null,
+        fileRevision: null,
+        proposedPath: PROJECT_PATH,
+      });
+      expect(h.timeline.getState().clips).toHaveLength(1);
+      expect(h.autosave.finish).toHaveBeenCalledWith({
+        chosen: EXPECTED.id,
+        dontSave: false,
+        dropped: null,
+      });
+    }
   });
 });

@@ -43,7 +43,7 @@
  *
  * The item event reports the choice to the mark (`NativeContextMenuMark.chosen`). A mark that
  * closes with no choice keeps a choice pending for the grace period (`isChoicePending`), so the
- * recovery prompt (ADR 073) does not show between the popup reply and a late item event:
+ * match prompt (ADR 089) does not show between the popup reply and a late item event:
  *
  * - Item event first: the item runs at once, or the hand-off keeps it, and the mark records the
  *   choice. At the close, the item of the hand-off runs in the close listeners, and no choice is
@@ -278,9 +278,9 @@ export function createSegmentContextMenu(
             } else {
               select(action, target, entries);
             }
-            // The choice came: the mark keeps no choice pending after its close (ADR 073). The
-            // call comes after the item ran, or after the hand-off took the choice, so nothing
-            // that waits for the menu, such as the recovery prompt, shows before the item.
+            // The choice came: the mark keeps no choice pending after its close. The call comes
+            // after the item ran, or after the hand-off took the choice, so nothing that waits
+            // for the menu, such as the match prompt (ADR 089), shows before the item.
             mark.chosen();
           },
           onPopup: mark.showing,

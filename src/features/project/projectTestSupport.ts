@@ -1,9 +1,66 @@
 /**
- * Test support of the save step and the open step: imports, entries and held promises.
+ * Test support of the save step and the open step: imports, entries, held promises, and a fake of
+ * the autosave of the open step.
  */
 
+import { vi } from "vitest";
 import type { ImportMediaResult, MediaProbe } from "@/features/media/types";
+import type { Step8Change, Step8Choice } from "@/features/recovery/autosaveController";
+import type {
+  AutosaveFindResult,
+  AutosaveReadResult,
+} from "@/features/recovery/autosaveTypes";
 import type { FrameCount, PersistedSource, Pts, TickCount } from "@/types/project";
+import type { OpenStepAutosave } from "./openStep";
+
+/** The entry of the project of `createOpenStepAutosaveFake`. */
+export const FAKE_PROJECT_ENTRY = "00000000000000e0";
+
+/** The entry that `finish` of the fake makes the entry of the project when step 4 chose none. */
+export const FAKE_NEW_ENTRY = "00000000000000e1";
+
+/**
+ * A fake of the parts of the autosave controller that the open step uses (ADR 089). The autosave
+ * test reads at once, with `holds` false until `setHolds`. `find_project_autosave` answers no
+ * entry, and `read_autosave` answers `notOwner`, until a test changes them. Step 8 records its
+ * `finish` and its `abort`.
+ */
+export function createOpenStepAutosaveFake() {
+  let holds = false;
+  const finish = vi.fn(
+    (choice: Step8Choice): string => choice.chosen ?? FAKE_NEW_ENTRY,
+  );
+  const abort = vi.fn();
+  // A mock loses the type parameter of the test, so the test is a plain function that records
+  // each call with what the autosave held.
+  const tests = vi.fn((_holds: boolean) => undefined);
+  const autosave = {
+    runAutosaveTest: <T>(read: (holds: boolean) => T, _maxMs?: number): Promise<T> => {
+      tests(holds);
+      return Promise.resolve(read(holds));
+    },
+    projectEntry: vi.fn(() => FAKE_PROJECT_ENTRY),
+    isDiscarded: vi.fn((_id: string) => false),
+    findProjectAutosave: vi.fn((_file: string): Promise<AutosaveFindResult> =>
+      Promise.resolve({ owner: true, status: "done", entries: [] }),
+    ),
+    readEntry: vi.fn((_id: string): Promise<AutosaveReadResult> =>
+      Promise.resolve({ owner: false, status: "notOwner" }),
+    ),
+    beginStep8: vi.fn((): Step8Change => ({ staleAtStart: false, finish, abort })),
+  } satisfies OpenStepAutosave;
+  return {
+    autosave,
+    /** Each autosave test, with what the autosave held at its end. */
+    tests,
+    finish,
+    abort,
+    /** Sets whether the autosave holds the work at the end of each test. */
+    setHolds: (next: boolean) => {
+      holds = next;
+    },
+  };
+}
 
 /** A promise that the test settles. */
 export interface Held<T> {

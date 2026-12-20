@@ -611,6 +611,52 @@ describe("Media Store", () => {
       expect(again).toBe(changed);
       expect(Object.values(store.getState().sources)).toEqual([first, changed]);
     });
+
+    it("gives onAnswer the answer of this import, also when the store keeps other facts (ADR 089)", async () => {
+      const first = createFakeMediaResult("answer.mp4");
+      const second: ImportMediaResult = {
+        ...first,
+        fingerprint: { start: "0", fnv1a64: "0123456789abcdef" },
+      };
+      const importMediaMock = vi
+        .fn()
+        .mockResolvedValueOnce(first)
+        .mockResolvedValueOnce(second);
+      const store = createMediaStore({ importMedia: importMediaMock });
+      const onAnswer = vi.fn();
+
+      await store.getState().importPath(first.path, { onAnswer });
+      const again = await store.getState().importPath(first.path, { onAnswer });
+
+      expect(onAnswer.mock.calls).toEqual([[first], [second]]);
+      // The store answers with the facts that it kept.
+      expect(again).toEqual(first);
+    });
+
+    it("gives onAnswer nothing for a failure or for an answer that a later import replaced", async () => {
+      const late = createDeferred<ImportMediaResult>();
+      const importMediaMock = vi
+        .fn()
+        .mockReturnValueOnce(late.promise)
+        .mockResolvedValueOnce(createFakeMediaResult("newer.mp4"))
+        .mockRejectedValueOnce(new Error("probe failed"));
+      const store = createMediaStore({ importMedia: importMediaMock });
+      const onStale = vi.fn();
+      const onNewer = vi.fn();
+      const onFailure = vi.fn();
+
+      const stale = store
+        .getState()
+        .importPath("/media/late.mp4", { onAnswer: onStale });
+      await store.getState().importPath("/media/newer.mp4", { onAnswer: onNewer });
+      late.resolve(createFakeMediaResult("late.mp4"));
+      await expect(stale).resolves.toBeNull();
+      await store.getState().importPath("/media/broken.mp4", { onAnswer: onFailure });
+
+      expect(onStale).not.toHaveBeenCalled();
+      expect(onNewer).toHaveBeenCalledTimes(1);
+      expect(onFailure).not.toHaveBeenCalled();
+    });
   });
 
   describe("replaceSources (ADR 072)", () => {

@@ -486,6 +486,26 @@ describe("segmentTrimSession: the release", () => {
     expect(h.segmentA().outPts).toBe("180000");
   });
 
+  it("counts each release, also of a trim that then fails (ADR 089)", () => {
+    const h = createHarness();
+    expect(h.session.getReleaseCount()).toBe(0);
+    // A release with no trim that drags counts nothing.
+    h.session.release({ pts: pts("275000"), snap: null, writesAtOnce: false });
+    expect(h.session.getReleaseCount()).toBe(0);
+    beginOut(h);
+    expect(h.session.getReleaseCount()).toBe(0);
+    h.session.release({ pts: pts("275000"), snap: null, writesAtOnce: false });
+    // The count goes up at the release, while the trim waits for its frame.
+    expect(h.session.getView()?.phase).toBe("committing");
+    expect(h.session.getReleaseCount()).toBe(1);
+    h.timers.runAll();
+    expect(h.session.getNoticeCount()).toBe(1);
+    expect(h.session.getReleaseCount()).toBe(1);
+    beginOut(h);
+    h.session.release({ pts: pts("275000"), snap: null, writesAtOnce: false });
+    expect(h.session.getReleaseCount()).toBe(2);
+  });
+
   it("bounds a seek that never completes too", () => {
     const h = createHarness();
     beginOut(h);

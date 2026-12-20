@@ -18,7 +18,7 @@ const NONE_OPEN: TitleBarModalInput = {
   quitPromptOpen: false,
   saveErrorOpen: false,
   projectOpenOpen: false,
-  recoveryPromptOpen: false,
+  matchPromptOpen: false,
 };
 
 const DIALOGS = Object.keys(NONE_OPEN) as (keyof TitleBarModalInput)[];
@@ -53,8 +53,8 @@ describe("presentTitleBarModal", () => {
       barClass: "pointer-events-auto",
       appControlClass: "pointer-events-none",
     };
-    // The quit prompt opens above the export dialog, the project dialog and the recovery prompt,
-    // and the dialog of a save that failed can open above them (ADR 072, ADR 073).
+    // The quit prompt opens above the export dialog, the project dialog and the match prompt,
+    // and the dialog of a save that failed can open above them (ADR 072, ADR 089).
     const inputs = eachOpenInput();
     expect(inputs).toHaveLength(31);
     for (const input of inputs) {
@@ -62,9 +62,9 @@ describe("presentTitleBarModal", () => {
     }
   });
 
-  it("knows the recovery prompt alone (ADR 073)", () => {
+  it("knows the match prompt alone (ADR 089)", () => {
     expect(
-      presentTitleBarModal({ ...NONE_OPEN, recoveryPromptOpen: true }).modalOpen,
+      presentTitleBarModal({ ...NONE_OPEN, matchPromptOpen: true }).modalOpen,
     ).toBe(true);
   });
 });

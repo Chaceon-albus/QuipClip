@@ -3,8 +3,8 @@
  * locates").
  *
  * The dialog follows the store of the open step (`OpenProjectState`): the read of the project
- * file, the check of each file with its count, the list of the files to locate, and the error of
- * an open that failed. Each error and each reason of a row has one complete catalog message
+ * file, the question about an autosave of the file (ADR 089), the check of each file with its
+ * count, the list of the files to locate, and the error of an open that failed. Each error and each reason of a row has one complete catalog message
  * (ADR 011). A diagnostic text of the system goes in the details, unchanged, and never in the
  * sentence.
  *
@@ -24,8 +24,9 @@ import type {
   ProjectCommandError,
   ProjectCommandErrorCode,
 } from "@/features/project/types";
-import type { RecoveryErrorCode } from "@/features/recovery/types";
+import type { AutosaveErrorCode } from "@/features/recovery/autosaveTypes";
 import type { SequenceLoadProblem } from "@/features/timeline/sequenceLoad";
+import { formatAutosaveTime } from "./autosaveTime";
 
 /**
  * The catalog key of the message of each code of `load_project`. A code whose sentence of the
@@ -82,26 +83,29 @@ export const SEQUENCE_REFUSED_MESSAGE_KEYS = {
 } as const satisfies Record<SequenceLoadProblem["kind"], string>;
 
 /**
- * The catalog key of the message of each code of `read_recovery` (ADR 073, restore step 4). A
- * code whose message of `load_project` fits a restore reuses it. `read_recovery` never gives the
- * codes of a write, a removal or a document that a write sends; they use the message of an
- * unknown error. An offer id of the wrong form names no offer, so its message is that of a
- * missing offer.
+ * The catalog key of the message of each code of `read_autosave` (ADR 089, the restore of an entry
+ * and Continue Autosave). A code whose message of `load_project` fits reuses it. `read_autosave`
+ * never gives the codes of a write, a removal, a number to keep or a document that a write sends;
+ * they use the message of an unknown error. An identifier of the wrong form names no entry, so its
+ * message is that of a missing entry. The codes of an offer of ADR 073 read the same way.
  */
-export const RECOVERY_READ_MESSAGE_KEYS = {
-  invalidOfferId: "projectOpen.error.recovery.notFound",
-  offerNotFound: "projectOpen.error.recovery.notFound",
-  renameFailed: "projectOpen.error.recovery.renameFailed",
-  readFailed: "projectOpen.error.recovery.readFailed",
+export const AUTOSAVE_READ_MESSAGE_KEYS = {
+  invalidOfferId: "projectOpen.error.autosave.notFound",
+  offerNotFound: "projectOpen.error.autosave.notFound",
+  renameFailed: "projectOpen.error.autosave.renameFailed",
+  readFailed: "projectOpen.error.autosave.readFailed",
   writeFailed: "projectOpen.error.load.unknown",
   removeFailed: "projectOpen.error.load.unknown",
-  invalidRecoveryFile: "projectOpen.error.recovery.invalidFile",
-  unsupportedRecoveryVersion: "projectOpen.error.recovery.unsupportedVersion",
+  invalidRecoveryFile: "projectOpen.error.autosave.invalidFile",
+  unsupportedRecoveryVersion: "projectOpen.error.autosave.unsupportedVersion",
   documentRefused: "projectOpen.error.load.unknown",
   commandExecutionFailed: "projectOpen.error.load.commandExecutionFailed",
   missingRestoreState: "projectOpen.error.load.unknown",
+  invalidEntryId: "projectOpen.error.autosave.notFound",
+  entryNotFound: "projectOpen.error.autosave.notFound",
+  invalidKeepCount: "projectOpen.error.load.unknown",
   unknown: "projectOpen.error.load.unknown",
-} as const satisfies Record<RecoveryErrorCode, string>;
+} as const satisfies Record<AutosaveErrorCode, string>;
 
 /** The catalog key of each fact of a file that does not read as the project says. */
 export const SOURCE_FACT_MESSAGE_KEYS = {
@@ -154,6 +158,15 @@ export type ProjectOpenView =
   /** The read of the project file. */
   | {
       readonly kind: "loading";
+      readonly title: ProjectOpenMessage;
+      readonly message: ProjectOpenMessage;
+    }
+  /**
+   * The question about an autosave of the project file (ADR 089, rule 1 of step 4), with
+   * Continue Autosave, Open Saved File and Cancel. Cancel has the default focus.
+   */
+  | {
+      readonly kind: "autosave";
       readonly title: ProjectOpenMessage;
       readonly message: ProjectOpenMessage;
     }
@@ -235,26 +248,26 @@ export function presentOpenError(error: OpenProjectError): {
       };
     case "entriesDiffer":
       return { message: { key: "projectOpen.error.entriesDiffer" }, detail: null };
-    case "recoveryReadFailed":
-      return presentRecoveryReadError(error);
+    case "autosaveReadFailed":
+      return presentAutosaveReadError(error);
   }
 }
 
 /**
- * The message and the details of a read of the offer of a restore that failed (ADR 073). A
- * process that is not the owner and a session that ended have no error, and a message each. The
- * details hold the text of the system and, for a recovery file whose document is not valid, the
- * field of the document that the error names.
+ * The message and the details of a read of an entry that failed (ADR 089). A process that is not
+ * the owner and a session that ended have no error, and a message each. The details hold the text
+ * of the system and, for an entry whose document is not valid, the field of the document that the
+ * error names.
  */
-function presentRecoveryReadError(
-  error: Extract<OpenProjectError, { kind: "recoveryReadFailed" }>,
+function presentAutosaveReadError(
+  error: Extract<OpenProjectError, { kind: "autosaveReadFailed" }>,
 ): { readonly message: ProjectOpenMessage; readonly detail: string | null } {
   if (error.status === "notOwner") {
-    return { message: { key: "projectOpen.error.recovery.notOwner" }, detail: null };
+    return { message: { key: "projectOpen.error.autosave.notOwner" }, detail: null };
   }
   if (error.status === "staleSession") {
     return {
-      message: { key: "projectOpen.error.recovery.staleSession" },
+      message: { key: "projectOpen.error.autosave.staleSession" },
       detail: null,
     };
   }
@@ -264,7 +277,7 @@ function presentRecoveryReadError(
     error.error?.project === undefined ? null : loadDiagnostic(error.error.project),
   ].filter((line): line is string => line !== null);
   return {
-    message: { key: RECOVERY_READ_MESSAGE_KEYS[code] },
+    message: { key: AUTOSAVE_READ_MESSAGE_KEYS[code] },
     detail: lines.length === 0 ? null : lines.join("\n"),
   };
 }
@@ -339,11 +352,18 @@ export function presentOpenRow(row: OpenSourceRow, busy: boolean): ProjectOpenRo
  * The view of the project dialog for the state of the open step, or null while the dialog is
  * closed. A state with no path of a project file names no file in the read.
  *
- * A restore (ADR 073) has its own titles, and its read names the recovery file, which it reads,
- * and not the project file of the offer, which can be absent. Each other text of a restore is the
- * text of an open: no other text names the project file.
+ * A restore (ADR 089, "Continue an entry") has its own titles, and its read names the autosave,
+ * which it reads, and not the project file of the entry, which can be absent. Each other text of
+ * a restore is the text of an open: no other text names the project file.
+ *
+ * @param formatTime Gives the text of the time of an entry, for the question of rule 1 of step 4.
+ *   The default locale of the runtime by default.
  */
-export function presentProjectOpen(state: OpenProjectState): ProjectOpenView | null {
+export function presentProjectOpen(
+  state: OpenProjectState,
+  formatTime: (writtenAtMs: number) => string = (writtenAtMs) =>
+    formatAutosaveTime(writtenAtMs),
+): ProjectOpenView | null {
   const phase = state.phase;
   const restore = state.mode === "restore";
   const title = restore ? RESTORE_TITLE : TITLE;
@@ -354,15 +374,34 @@ export function presentProjectOpen(state: OpenProjectState): ProjectOpenView | n
       return {
         kind: "loading",
         title,
-        message: restore
-          ? { key: "projectOpen.restoreLoading" }
-          : state.projectPath === null
-            ? { key: "projectOpen.loadingNoName" }
-            : {
-                key: "projectOpen.loading",
-                values: { name: fileNameOfPath(state.projectPath) },
-              },
+        // A restore reads an autosave, and so does Continue Autosave of an open, which already
+        // read the file (ADR 089).
+        message:
+          restore || phase.autosave === true
+            ? { key: "projectOpen.restoreLoading" }
+            : state.projectPath === null
+              ? { key: "projectOpen.loadingNoName" }
+              : {
+                  key: "projectOpen.loading",
+                  values: { name: fileNameOfPath(state.projectPath) },
+                },
       };
+    case "autosave": {
+      // The entry of rule 1 always has the canonical path of the file. The path of the request
+      // is a fallback.
+      const path = phase.entry.file ?? state.projectPath;
+      return {
+        kind: "autosave",
+        title: { key: "projectOpen.autosave.title" },
+        message: {
+          key: "projectOpen.autosave.message",
+          values: {
+            name: path === null ? "" : fileNameOfPath(path),
+            time: formatTime(phase.entry.writtenAtMs),
+          },
+        },
+      };
+    }
     case "checking": {
       const total = Math.max(phase.total, 1);
       const done = Math.min(Math.max(phase.current - 1, 0), total);

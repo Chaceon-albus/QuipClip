@@ -152,6 +152,12 @@ export interface SegmentTrimSession {
    */
   readonly getNoticeCount: () => number;
   /**
+   * The number of trims that the user released. The count goes up at each release, before the
+   * trim writes, waits for its frame, or fails. The quit reads it to know whether a trim was
+   * released after its prompt showed (ADR 089).
+   */
+  readonly getReleaseCount: () => number;
+  /**
    * Subscribes to changes of the view, of the notice count, and of the armed edge press. The
    * button of Export Frame reads the armed press to show itself disabled (ADR 069).
    */
@@ -241,6 +247,7 @@ export function createSegmentTrimSession(
   let armedPress: SegmentTrimPress | null = null;
   let view: SegmentTrimView | null = null;
   let noticeCount = 0;
+  let releaseCount = 0;
   // The subscription, the timer and the phase of the bound of a trim that waits for its frame.
   // The bound follows the rule of the wait for the calibration anchor (`stepAnchorWait`): it
   // runs only while the document is visible, and each return to visible starts it again.
@@ -425,6 +432,8 @@ export function createSegmentTrimSession(
 
     getNoticeCount: () => noticeCount,
 
+    getReleaseCount: () => releaseCount,
+
     subscribe: (listener) => {
       listeners.add(listener);
       return () => {
@@ -491,6 +500,7 @@ export function createSegmentTrimSession(
       if (released === null) {
         return;
       }
+      releaseCount += 1;
       // The phase changes before any seek or write, so a sample that one of them causes finds
       // no dragging trim and sends no scrub seek after the release.
       setView(viewOf(released, "committing"));

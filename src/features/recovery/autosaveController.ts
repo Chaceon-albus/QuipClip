@@ -41,8 +41,7 @@
  *
  * The module has no React, DOM or Tauri dependency of its own: the clients, the stores, the clock,
  * the number to keep and the source of new identifiers are injected, so the tests need no
- * document. It copies the structure of `controller.ts` (ADR 073), which goes when the autosave
- * replaces it.
+ * document. It keeps the structure of the recovery controller of ADR 073, which it replaces.
  */
 
 import {
@@ -594,8 +593,8 @@ export function createAutosaveController(
   let written: AutosaveWrittenState = NOTHING;
   /**
    * The last refused state (rule 3) with the identity of the project of that state, or null. A
-   * refused state belongs to one project, as in `controller.ts`: after an open or a restore, the
-   * same content can have a document that the page can make.
+   * refused state belongs to one project, as in the recovery of ADR 073: after an open or a
+   * restore, the same content can have a document that the page can make.
    */
   let refused: { readonly state: AutosaveState; readonly identity: number } | null =
     null;

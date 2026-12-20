@@ -1229,7 +1229,7 @@ function setOpenStep(next: OpenStep | null): void {
 /**
  * True while an OPEN step of `runExportFlow` waits, before it opens the modal: it reads the
  * settings or checks the source. A step that `staleExportOpenStep` made stale does not count,
- * because it opens nothing. The recovery prompt (ADR 073) waits for it, so the export dialog
+ * because it opens nothing. The match prompt (ADR 089) waits for it, so the export dialog
  * never opens over the prompt.
  */
 export function isExportOpenStepWaiting(): boolean {

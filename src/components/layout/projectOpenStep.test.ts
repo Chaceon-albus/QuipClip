@@ -99,10 +99,12 @@ describe("reportingSaveStep", () => {
     ];
     const report = vi.fn();
     const whenIdle = vi.fn(() => Promise.resolve());
+    const isRunning = vi.fn(() => true);
     const step = reportingSaveStep(
       {
         save: vi.fn(() => Promise.resolve(results.shift() as ProjectSaveResult)),
         whenIdle,
+        isRunning,
       },
       report,
     );
@@ -114,6 +116,9 @@ describe("reportingSaveStep", () => {
 
     expect(report.mock.calls).toEqual([[error]]);
     expect(whenIdle).toHaveBeenCalledTimes(1);
+    // Step 2 of the open reads whether a save step runs at the end of each autosave test.
+    expect(step.isRunning()).toBe(true);
+    expect(isRunning).toHaveBeenCalledTimes(1);
   });
 });
 

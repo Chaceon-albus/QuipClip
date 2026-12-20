@@ -1308,6 +1308,7 @@ mod tests {
             "core:default",
             "core:window:allow-start-dragging",
             "core:window:allow-minimize",
+            "core:window:allow-unminimize",
             "core:window:allow-toggle-maximize",
             "core:window:allow-close",
             "core:window:allow-set-progress-bar",

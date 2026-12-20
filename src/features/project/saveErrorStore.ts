@@ -11,6 +11,12 @@ import type { ProjectSaveError } from "./saveStep";
 export interface ProjectSaveErrorState {
   /** The error that the dialog shows, or null while the dialog is closed. */
   readonly error: ProjectSaveError | null;
+  /**
+   * The number of the errors that `report` got since the store was made. It only increases, also
+   * when the user closes the dialog, so a flow that waits can tell that a save failed during its
+   * wait (ADR 089, "A quit").
+   */
+  readonly failures: number;
   /** Shows `error`. An error that shows already gives its place to the new one. */
   readonly report: (error: ProjectSaveError) => void;
   /** Closes the dialog. */
@@ -22,8 +28,9 @@ export type ProjectSaveErrorStore = StoreApi<ProjectSaveErrorState>;
 export function createProjectSaveErrorStore(): ProjectSaveErrorStore {
   return createStore<ProjectSaveErrorState>()((set) => ({
     error: null,
+    failures: 0,
     report: (error) => {
-      set({ error });
+      set((state) => ({ error, failures: state.failures + 1 }));
     },
     dismiss: () => {
       set({ error: null });

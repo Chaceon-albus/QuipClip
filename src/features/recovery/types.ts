@@ -1,15 +1,14 @@
 /**
- * Wire types of the recovery commands (ADR 073): `start_recovery`, `list_recovery_offers`,
- * `write_recovery`, `clear_recovery`, `read_recovery`, `discard_recovery` and
- * `finish_restore`. The Rust side is `src-tauri/src/recovery/mod.rs`.
+ * Wire types of the recovery commands (ADR 073) that the autosave of ADR 089 keeps: the session
+ * of `start_recovery`, and the statuses, the file states and the error codes that the autosave
+ * commands share (`autosaveTypes.ts`). The Rust side is `src-tauri/src/recovery/mod.rs`.
  */
 
-import type { LoadProjectResult, ProjectCommandError } from "@/features/project/types";
-import type { Project } from "@/types/project";
+import type { ProjectCommandError } from "@/features/project/types";
 
 /**
- * What `current.json` holds after `write_recovery`, `clear_recovery` or `finish_restore`
- * (`CurrentFile` in Rust).
+ * What an entry holds after a command that changes it (`CurrentFile` in Rust). The commands of
+ * ADR 073 answered it for `current.json`.
  *
  * - `written`: the state that this command wrote.
  * - `nothing`: no file.
@@ -28,7 +27,7 @@ export type RecoveryFileState = (typeof RECOVERY_FILE_STATES)[number];
  * - `staleSession`: the token is not the token of the session, or the recovery ended at a
  *   confirmed quit. The command changed nothing.
  * - `refused`: the backend refused the document, by a rule of a project file or by the size
- *   limit. Only `write_recovery` and `finish_restore` answer it.
+ *   limit. Only a command that writes a document, such as `write_autosave`, answers it.
  * - `failed`: a step failed. `error` says which.
  */
 export const RECOVERY_STATUSES = [
@@ -107,82 +106,4 @@ export class RecoveryCommandError extends Error {
 export type RecoveryStartResult = {
   /** The token of the recovery session of the page, as a decimal string. */
   token: string;
-};
-
-/**
- * The answer of `write_recovery`, `clear_recovery` and `finish_restore`. It has the two facts
- * also when the command failed.
- */
-export type RecoveryChangeResult = {
-  /** Whether the process is the owner of the recovery. */
-  owner: boolean;
-  status: RecoveryStatus;
-  /** What `current.json` holds after the command. */
-  current: RecoveryFileState;
-  /** Present for `refused` and `failed`. */
-  error?: RecoveryCommandError;
-};
-
-/** One offer of the list. */
-export type RecoveryOfferSummary = {
-  /** The identifier of the offer: 16 lowercase hexadecimal digits. */
-  id: string;
-  /** The time of the last write of the offer, in milliseconds since the Unix epoch. */
-  writtenAtMs: number;
-  /** The path of the project file of the work, or its proposed path, or null. */
-  projectPath: string | null;
-};
-
-/** The answer of `list_recovery_offers`. */
-export type RecoveryListResult = {
-  owner: boolean;
-  status: RecoveryStatusWithoutDocument;
-  /**
-   * False when the process is not the owner, or when a step failed: the directory could not be
-   * read, the rename of a `current.json` failed, or an offer could not be read. It is true
-   * exactly for `done`.
-   */
-  complete: boolean;
-  /** The valid offers, the newest first. */
-  offers: RecoveryOfferSummary[];
-  /** Present for `failed`. */
-  error?: RecoveryCommandError;
-};
-
-/**
- * The offer that `read_recovery` read. `candidates` has the type of the candidates of
- * `load_project`: one list for each source, here with one path, the `path` of the entry.
- */
-export type RecoveredOffer = {
-  projectPath: string | null;
-  /** The validated document. It has no `relPath`. */
-  project: Project;
-  candidates: LoadProjectResult["candidates"];
-};
-
-/** The answer of `read_recovery`. */
-export type RecoveryReadResult = {
-  owner: boolean;
-  status: RecoveryStatusWithoutDocument;
-  /** Present exactly for `done`. */
-  offer?: RecoveredOffer;
-  /** Present for `failed`. */
-  error?: RecoveryCommandError;
-};
-
-/** The answer of `discard_recovery`. */
-export type RecoveryDiscardResult = {
-  owner: boolean;
-  status: RecoveryStatusWithoutDocument;
-  /** Present for `failed`. */
-  error?: RecoveryCommandError;
-};
-
-/**
- * The recovery state that `write_recovery` and `finish_restore` send: the document, as a save
- * makes it, and the path of the project file, or its proposed path, or null.
- */
-export type RecoveryWork = {
-  projectPath: string | null;
-  project: Project;
 };

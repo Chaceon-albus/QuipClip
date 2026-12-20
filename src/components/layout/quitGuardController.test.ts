@@ -10,23 +10,31 @@ import {
   type ExportProgressEvent,
   type ExportSubmission,
 } from "@/features/export";
+import type { ProjectContent } from "@/features/project/document";
 import type { DropContentAnswer } from "@/features/project/dropContent";
 import {
   createOpenProjectStore,
   createProjectOpenStep,
+  type OpenProjectOptions,
   type OpenProjectResult,
   type ProjectOpenStep,
-  type RestoreHooks,
-  type RestoreOffer,
+  type RestoreEntry,
+  type RestoreProjectOptions,
   type RestoreProjectResult,
 } from "@/features/project/openStep";
-import { held, mediaAt, type Held } from "@/features/project/projectTestSupport";
+import {
+  createOpenStepAutosaveFake,
+  held,
+  mediaAt,
+  type Held,
+} from "@/features/project/projectTestSupport";
 import { createMediaStore } from "@/features/media/store";
 import { ImportMediaError, type ImportMediaResult } from "@/features/media/types";
-import { importClips } from "@/features/sequence/importClips";
+import { importClips, type ImportClipsReport } from "@/features/sequence/importClips";
 import { createTimelineStore } from "@/features/timeline/store";
 import type { LoadProjectResult } from "@/features/project/types";
 import type { ProjectSaveError, ProjectSaveResult } from "@/features/project/saveStep";
+import { createProjectSaveErrorStore } from "@/features/project/saveErrorStore";
 import { projectStore } from "@/features/project/store";
 import { settingsWindowDraftStore } from "@/features/settings/settingsWindowDraft";
 import type { Pts } from "@/types/project";
@@ -37,27 +45,46 @@ import {
   type QuitGuardInput,
 } from "./quitGuard";
 import {
+  bringWindowForward,
   createQuitGuard,
-  QUIT_RECOVERY_LINE_WAIT_MS,
+  QUIT_TRIM_WAIT_MS,
   readQuitGuardInput,
+  type QuitGuardAutosave,
   type QuitGuardDependencies,
   type QuitGuardQueueState,
-  type QuitGuardRecovery,
 } from "./quitGuardController";
-import { createRecoveryController } from "@/features/recovery/controller";
 import type {
-  RecoveryChangeResult,
-  RecoveryListResult,
-  RecoveryReadResult,
-} from "@/features/recovery/types";
+  AutosaveEntrySummary,
+  AutosaveReadResult,
+} from "@/features/recovery/autosaveTypes";
 import { createPresetDraft } from "@/features/settings/presetDocument";
+import { canShowMatchPrompt } from "./matchPromptController";
 import { createOpenAction } from "./openAction";
-import { canShowRecoveryPrompt } from "./recoveryPromptController";
 import {
   isSystemFileDialogOpen,
   subscribeSystemFileDialog,
 } from "@/lib/systemFileDialog";
 import { reportingSaveStep } from "./projectOpenStep";
+
+/** The content of the session in the inputs of these tests. */
+const CONTENT = "content-0" as ProjectContent;
+
+/** The facts of a read whose autosave test failed, with no trim that waits (ADR 089). */
+const FAILS = { holds: false, trimWaits: false, trimReleases: 0 } as const;
+
+/** The entry that the fake autosave names in `discardAutosaves` in each quit. */
+const TO_REMOVE = "00000000000000d1";
+
+/** The entry of the project of the fake autosave. */
+const PROJECT_ENTRY = "00000000000000e0";
+
+/** `input` with the content `content`, as after an edit of the session. */
+function withContent(input: QuitGuardInput, content: string): QuitGuardInput {
+  return {
+    ...input,
+    project: { ...input.project, content: content as ProjectContent },
+  };
+}
 
 function createInput(overrides: Partial<QuitGuardInput> = {}): QuitGuardInput {
   return {
@@ -67,6 +94,7 @@ function createInput(overrides: Partial<QuitGuardInput> = {}): QuitGuardInput {
       isModifiedFile: false,
       fileName: null,
       identity: 0,
+      content: CONTENT,
     },
     exportStatus: "idle",
     exportTracking: false,
@@ -86,6 +114,7 @@ const WITH_SEGMENTS = createInput({
     isModifiedFile: false,
     fileName: null,
     identity: 0,
+    content: CONTENT,
   },
 });
 
@@ -97,6 +126,7 @@ const MODIFIED_FILE = createInput({
     isModifiedFile: true,
     fileName: "cut.qcproj",
     identity: 0,
+    content: CONTENT,
   },
 });
 
@@ -108,6 +138,7 @@ const SAVED_FILE = createInput({
     isModifiedFile: false,
     fileName: "cut.qcproj",
     identity: 0,
+    content: CONTENT,
   },
 });
 
@@ -186,34 +217,48 @@ async function flush(): Promise<void> {
 }
 
 /**
- * A fake recovery controller (ADR 073). The line is empty until `setLineEmpty(false)`. Each
- * `whenLineEmpty` gives a held promise that the test settles. `suspend` answers `resume`.
+ * A fake autosave controller (ADR 089). The autosave test reads at once with `holds`, as with an
+ * empty line, until `deferTests`: each test then waits until the test settles it (`tests`).
+ * `suspend` answers `resume`. `quitDiscardList` names `TO_REMOVE`, and the entry of the project
+ * when the answer "Don't Save" holds.
  */
-function createRecoveryFake() {
-  let empty = true;
-  const lineWaits: Held<boolean>[] = [];
+function createAutosaveFake() {
+  let holds = false;
+  let deferred = false;
+  const tests: Held<void>[] = [];
+  // A mock loses the type parameter of the test, so the test is a plain function that records
+  // each call.
+  const testCalls = vi.fn((_maxMs: number | undefined) => undefined);
   const resume = vi.fn();
-  const recovery = {
+  const autosave = {
     token: vi.fn((): string | null => "9"),
-    isLineEmpty: vi.fn(() => empty),
-    whenLineEmpty: vi.fn((_maxMs: number) => {
-      const wait = held<boolean>();
-      lineWaits.push(wait);
-      return wait.promise;
-    }),
     suspend: vi.fn(() => resume),
     close: vi.fn(),
-    readOffer: vi.fn((_id: string): Promise<RecoveryReadResult> =>
-      Promise.resolve({ owner: false, status: "notOwner" }),
+    runAutosaveTest: <T>(read: (holds: boolean) => T, maxMs?: number): Promise<T> => {
+      testCalls(maxMs);
+      if (!deferred) {
+        return Promise.resolve(read(holds));
+      }
+      const wait = held<void>();
+      tests.push(wait);
+      return wait.promise.then(() => read(holds));
+    },
+    quitDiscardList: vi.fn((dontSaveHolds: boolean): string[] =>
+      dontSaveHolds ? [TO_REMOVE, PROJECT_ENTRY] : [TO_REMOVE],
     ),
-    finishRestore: vi.fn((_id: string) => Promise.resolve(null)),
-  } satisfies QuitGuardRecovery;
+  } satisfies QuitGuardAutosave;
   return {
-    recovery,
+    autosave,
     resume,
-    lineWaits,
-    setLineEmpty: (next: boolean) => {
-      empty = next;
+    tests,
+    testCalls,
+    /** Sets whether the autosave holds the work at the end of each test. */
+    setHolds: (next: boolean) => {
+      holds = next;
+    },
+    /** Each later test waits until the test settles it. */
+    deferTests: () => {
+      deferred = true;
     },
   };
 }
@@ -221,18 +266,24 @@ function createRecoveryFake() {
 function setup(input: QuitGuardInput, overrides: QuitGuardDependencies = {}) {
   let current = input;
   const confirmQuit = vi.fn(neverSettles);
-  const recoveryFake = createRecoveryFake();
-  const importPaths = vi.fn((_paths: readonly string[], _index: number | null) =>
-    Promise.resolve<unknown>(IMPORT_RESULT),
+  const autosaveFake = createAutosaveFake();
+  const importPaths = vi.fn(
+    (
+      _paths: readonly string[],
+      _index: number | null,
+      _report: ((report: ImportClipsReport) => void) | null,
+    ) => Promise.resolve<unknown>(IMPORT_RESULT),
   );
   const clearTimeline = vi.fn();
   const saveStep = createSaveStep();
-  // The save error that shows, as the save error store holds it.
-  let shownError: unknown = null;
+  // The save errors, in a store as the page has it.
+  const saveErrors = createProjectSaveErrorStore();
   const reportSaveError = vi.fn((error: ProjectSaveError) => {
-    shownError = error;
+    saveErrors.getState().report(error);
   });
   const focusWindow = vi.fn();
+  // The number of the trims that the user released (`readTrimReleases`).
+  let trimReleases = 0;
   const guard = createQuitGuard({
     readInput: () => current,
     confirmQuit,
@@ -240,26 +291,35 @@ function setup(input: QuitGuardInput, overrides: QuitGuardDependencies = {}) {
     clearTimeline,
     saveStep,
     reportSaveError,
-    readSaveError: () => shownError,
+    readSaveFailures: () => saveErrors.getState().failures,
+    readTrimReleases: () => trimReleases,
     focusWindow,
-    recovery: recoveryFake.recovery,
+    autosave: autosaveFake.autosave,
     ...overrides,
   });
   return {
     guard,
     confirmQuit,
-    recoveryFake,
+    autosaveFake,
     importPaths,
     clearTimeline,
     saveStep,
     reportSaveError,
     focusWindow,
-    /** Shows a save error, as an earlier save that failed does. */
-    showSaveError: (error: unknown) => {
-      shownError = error;
+    /** Shows a save error, as a save that failed does. */
+    showSaveError: (error: ProjectSaveError) => {
+      saveErrors.getState().report(error);
+    },
+    /** Closes the dialog of the save error, as the user does. */
+    dismissSaveError: () => {
+      saveErrors.getState().dismiss();
     },
     setInput: (next: QuitGuardInput) => {
       current = next;
+    },
+    /** Counts one more trim that the user released. */
+    releaseTrim: () => {
+      trimReleases += 1;
     },
   };
 }
@@ -286,7 +346,6 @@ describe("requestQuit", () => {
       kind: "quit",
       loss: {
         project: null,
-        pendingIn: false,
         exportActive: true,
         queuedExports: 0,
         unsavedPreset: "Archive",
@@ -295,16 +354,18 @@ describe("requestQuit", () => {
   });
 
   // A quit can start while the Settings window has the focus, for example from Cmd+Q.
-  it("brings the main window forward when the quit prompt opens, and only then", () => {
+  it("brings the main window forward at each read of the losses, and when the prompt opens (ADR 089)", () => {
     const focusWindow = vi.fn();
     const asking = setup(WITH_SEGMENTS, { focusWindow });
     asking.guard.requestQuit();
-    expect(focusWindow).toHaveBeenCalledTimes(1);
+    expect(focusWindow).toHaveBeenCalledTimes(2);
 
+    // A trim gets its frame only while the window shows, so the read that quits at once brings
+    // the window forward too.
     const quiet = vi.fn();
     const quitting = setup(createInput(), { focusWindow: quiet });
     quitting.guard.requestQuit();
-    expect(quiet).not.toHaveBeenCalled();
+    expect(quiet).toHaveBeenCalledTimes(1);
   });
 
   it("does not replace an open quit prompt on a second request", () => {
@@ -438,7 +499,11 @@ describe("requestOpen", () => {
 
     await expect(guard.requestOpen("/videos/next.mp4")).resolves.toBe(IMPORT_RESULT);
 
-    expect(importPaths).toHaveBeenCalledWith(["/videos/next.mp4"], null);
+    expect(importPaths).toHaveBeenCalledWith(
+      ["/videos/next.mp4"],
+      null,
+      expect.any(Function),
+    );
     expect(guard.store.getState().prompt).toBeNull();
   });
 
@@ -447,7 +512,11 @@ describe("requestOpen", () => {
 
     await guard.requestOpen(["/videos/a.mp4", "/videos/b.mp4"], 2);
 
-    expect(importPaths).toHaveBeenCalledWith(["/videos/a.mp4", "/videos/b.mp4"], 2);
+    expect(importPaths).toHaveBeenCalledWith(
+      ["/videos/a.mp4", "/videos/b.mp4"],
+      2,
+      expect.any(Function),
+    );
   });
 
   it("imports nothing while a prompt is open", async () => {
@@ -590,7 +659,6 @@ describe("the quit prompt for a live export after a failed Stop request", () => 
       kind: "quit",
       loss: {
         project: null,
-        pendingIn: false,
         exportActive: true,
         queuedExports: 0,
         unsavedPreset: null,
@@ -628,7 +696,7 @@ describe("readQuitGuardInput", () => {
     try {
       const input = readQuitGuardInput();
       expect(input).toMatchObject({ exportStatus: "failed", exportTracking: true });
-      expect(decideQuit(input).loss.exportActive).toBe(true);
+      expect(decideQuit(input, FAILS).loss.exportActive).toBe(true);
     } finally {
       exportStore.getState().reset();
     }
@@ -643,7 +711,7 @@ describe("readQuitGuardInput", () => {
     try {
       const input = readQuitGuardInput();
       expect(input.unsavedPresetName).toBe("Web 1080p");
-      expect(decideQuit(input).loss.unsavedPreset).toBe("Web 1080p");
+      expect(decideQuit(input, FAILS).loss.unsavedPreset).toBe("Web 1080p");
     } finally {
       settingsWindowDraftStore.setState({ unsavedPresetName: null });
     }
@@ -656,6 +724,7 @@ describe("readQuitGuardInput", () => {
       isModifiedFile: false,
       fileName: null,
       identity: projectStore.getState().identity,
+      content: expect.any(String) as unknown,
     });
     // The test writes the public state. The located mark makes the project modified.
     projectStore.setState({
@@ -668,6 +737,7 @@ describe("readQuitGuardInput", () => {
         isModifiedFile: true,
         fileName: "cut.qcproj",
         identity: projectStore.getState().identity,
+        content: expect.any(String) as unknown,
       });
       projectStore.setState({ located: false });
       // The empty sequence is the saved content, so the project is not modified.
@@ -676,6 +746,7 @@ describe("readQuitGuardInput", () => {
         isModifiedFile: false,
         fileName: "cut.qcproj",
         identity: projectStore.getState().identity,
+        content: expect.any(String) as unknown,
       });
     } finally {
       projectStore.getState().closeProject(false);
@@ -692,14 +763,21 @@ describe("the save prompt of the quit (ADR 072)", () => {
     expect(guard.store.getState().prompt).toEqual({
       kind: "quit",
       loss: {
-        project: { fileName: "cut.qcproj", identity: 0 },
-        pendingIn: false,
+        project: {
+          fileName: "cut.qcproj",
+          identity: 0,
+          content: CONTENT,
+          cause: "modified",
+          modified: true,
+          trimReleases: 0,
+        },
         exportActive: false,
         queuedExports: 0,
         unsavedPreset: null,
       },
     });
-    expect(focusWindow).toHaveBeenCalledTimes(1);
+    // Once for the read of the losses (ADR 089), and once when the prompt opens.
+    expect(focusWindow).toHaveBeenCalledTimes(2);
   });
 
   it("quits with no question for a saved project that is not modified", () => {
@@ -771,7 +849,6 @@ describe("the save prompt of the quit (ADR 072)", () => {
       kind: "quit",
       loss: {
         project: null,
-        pendingIn: false,
         exportActive: false,
         queuedExports: 0,
         unsavedPreset: "Archive",
@@ -857,7 +934,8 @@ describe("the save prompt of the quit (ADR 072)", () => {
 
     expect(saveStep.save).toHaveBeenCalledTimes(1);
     expect(guard.store.getState().prompt).toBeNull();
-    expect(focusWindow).toHaveBeenCalledTimes(1);
+    // Only the first read and its prompt brought the window forward.
+    expect(focusWindow).toHaveBeenCalledTimes(2);
   });
 
   it("asks again after a plain Quit when a loss appeared that the dialog did not list", () => {
@@ -872,7 +950,8 @@ describe("the save prompt of the quit (ADR 072)", () => {
       kind: "quit",
       loss: { unsavedPreset: "Archive", queuedExports: 1 },
     });
-    expect(focusWindow).toHaveBeenCalledTimes(2);
+    // Each of the two reads and each of the two prompts brought the window forward.
+    expect(focusWindow).toHaveBeenCalledTimes(4);
     guard.confirm();
     expect(confirmQuit).toHaveBeenCalledTimes(1);
   });
@@ -1346,7 +1425,7 @@ function createOpenStepFake() {
   const restores: Held<RestoreProjectResult>[] = [];
   const step: ProjectOpenStep = {
     store: createOpenProjectStore(),
-    open: vi.fn((_path: string) => {
+    open: vi.fn((_path: string, _options?: OpenProjectOptions) => {
       opening = true;
       const answer = held<OpenProjectResult>();
       results.push(answer);
@@ -1354,7 +1433,7 @@ function createOpenStepFake() {
         opening = false;
       });
     }),
-    restore: vi.fn((_offer: RestoreOffer, _hooks: RestoreHooks) => {
+    restore: vi.fn((_entry: RestoreEntry, _options?: RestoreProjectOptions) => {
       opening = true;
       const answer = held<RestoreProjectResult>();
       restores.push(answer);
@@ -1362,6 +1441,8 @@ function createOpenStepFake() {
         opening = false;
       });
     }),
+    continueAutosave: vi.fn(() => false),
+    openSavedFile: vi.fn(() => false),
     locate: vi.fn(() => Promise.resolve(false)),
     locateFile: vi.fn(() => Promise.resolve(false)),
     confirm: vi.fn(() => false),
@@ -1390,7 +1471,7 @@ describe("requestOpen with a project file (ADR 072, One Open action)", () => {
     });
 
     const request = guard.requestOpen(["/p/cut.qcproj"], 2);
-    expect(open.step.open).toHaveBeenCalledWith("/p/cut.qcproj");
+    expect(open.step.open).toHaveBeenCalledWith("/p/cut.qcproj", {});
     expect(importPaths).not.toHaveBeenCalled();
     open.results[0]?.resolve({ status: "opened", path: "/p/cut.qcproj" });
 
@@ -1579,7 +1660,8 @@ describe("requestVideos (ADR 024, ADR 072)", () => {
       IMPORT_RESULT,
     );
 
-    expect(importPaths).toHaveBeenCalledWith(["/v/a.mp4", "/v/b.mp4"], null);
+    // ADR 089: the export dialog does not match its added videos.
+    expect(importPaths).toHaveBeenCalledWith(["/v/a.mp4", "/v/b.mp4"], null, null);
   });
 
   it("opens no project and imports nothing for a request with a project file", async () => {
@@ -1795,7 +1877,7 @@ describe("a quit stops an open (ADR 072, The open of a project)", () => {
     expect(open.step.cancel).toHaveBeenCalledTimes(1);
     expect(guard.store.getState().prompt).toEqual({
       kind: "quit",
-      loss: decideQuit(MODIFIED_FILE).loss,
+      loss: decideQuit(MODIFIED_FILE, FAILS).loss,
     });
   });
 });
@@ -1810,12 +1892,17 @@ describe("the open of a project with the real open step", () => {
     const context = setup(input, {
       createOpenStep: (ask) =>
         createProjectOpenStep({
-          saveStep: { save: openSave, whenIdle: () => Promise.resolve() },
+          saveStep: {
+            save: openSave,
+            whenIdle: () => Promise.resolve(),
+            isRunning: () => false,
+          },
           ask,
           isOtherDialogOpen: () => false,
           pickFile: () => Promise.resolve(null),
           staleExportOpenStep: () => undefined,
-          hasChangesToSave: () => hasChanges,
+          workToLose: () => hasChanges,
+          autosave: createOpenStepAutosaveFake().autosave,
           loadProject,
           runInImportLine: (task) => task(),
         }),
@@ -1845,7 +1932,7 @@ describe("the open of a project with the real open step", () => {
     await expect(request).resolves.toEqual({ status: "canceled" });
     expect(guard.store.getState().prompt).toEqual({
       kind: "quit",
-      loss: decideQuit(WITH_SEGMENTS).loss,
+      loss: decideQuit(WITH_SEGMENTS, FAILS).loss,
     });
   });
 
@@ -1959,7 +2046,8 @@ describe("the open of a project with one save step for the guard and the open", 
           isOtherDialogOpen: () => false,
           pickFile: () => Promise.resolve(null),
           staleExportOpenStep: () => undefined,
-          hasChangesToSave: () => hasChanges,
+          workToLose: () => hasChanges,
+          autosave: createOpenStepAutosaveFake().autosave,
           loadProject,
           runInImportLine: (task) => task(),
         }),
@@ -2061,7 +2149,7 @@ describe("the open of a project waits for a trim that waits to commit (ADR 030, 
 
     trim.resolve();
     await flush();
-    expect(open.step.open).toHaveBeenCalledWith("/p/cut.qcproj");
+    expect(open.step.open).toHaveBeenCalledWith("/p/cut.qcproj", {});
     open.results[0]?.resolve({ status: "opened", path: "/p/cut.qcproj" });
     await expect(request).resolves.toEqual({ status: "opened", path: "/p/cut.qcproj" });
   });
@@ -2088,153 +2176,726 @@ describe("the open of a project waits for a trim that waits to commit (ADR 030, 
 
     const request = guard.requestOpen("/p/cut.qcproj");
     guard.requestQuit();
-    expect(guard.store.getState().prompt?.kind).toBe("quit");
+    // The quit waits for the same trim before it reads the losses (ADR 089).
+    expect(guard.store.getState().prompt).toBeNull();
 
     trim.resolve();
     await expect(request).resolves.toEqual({ status: "canceled" });
+    await flush();
+    expect(guard.store.getState().prompt?.kind).toBe("quit");
     expect(open.step.open).not.toHaveBeenCalled();
     expect(guard.store.getState().prompt?.kind).toBe("quit");
   });
 });
 
-describe("the quit and the recovery line (ADR 073)", () => {
-  it("gives confirm_quit the token, holds the recovery at the call, and closes it after", async () => {
+describe("the quit and the autosave (ADR 089)", () => {
+  it("gives confirm_quit the token and the entries to discard, holds the autosave at the call, and closes it after", async () => {
     let heldAtCall: number | null = null;
     let suspendCalls = (): number => 0;
-    const confirmQuit = vi.fn((_token: string | null) => {
+    const confirmQuit = vi.fn((_token: string | null, _discard: readonly string[]) => {
       // The hold comes first: no command can go out between the last read and the call.
       heldAtCall = suspendCalls();
       return Promise.resolve();
     });
-    const { guard, recoveryFake } = setup(createInput(), { confirmQuit });
-    suspendCalls = () => recoveryFake.recovery.suspend.mock.calls.length;
+    const { guard, autosaveFake } = setup(createInput(), { confirmQuit });
+    suspendCalls = () => autosaveFake.autosave.suspend.mock.calls.length;
 
     guard.requestQuit();
 
-    expect(confirmQuit).toHaveBeenCalledWith("9");
+    expect(confirmQuit).toHaveBeenCalledWith("9", [TO_REMOVE]);
+    expect(autosaveFake.autosave.quitDiscardList).toHaveBeenCalledWith(false);
     expect(heldAtCall).toBe(1);
-    expect(recoveryFake.recovery.suspend).toHaveBeenCalledTimes(1);
-    expect(recoveryFake.recovery.whenLineEmpty).not.toHaveBeenCalled();
     await flush();
-    expect(recoveryFake.recovery.close).toHaveBeenCalledTimes(1);
-    expect(recoveryFake.resume).not.toHaveBeenCalled();
+    expect(autosaveFake.autosave.close).toHaveBeenCalledTimes(1);
+    expect(autosaveFake.resume).not.toHaveBeenCalled();
   });
 
-  it("gives confirm_quit null when the recovery has no token", () => {
-    const { guard, confirmQuit, recoveryFake } = setup(createInput());
-    recoveryFake.recovery.token.mockReturnValue(null);
+  it("gives confirm_quit null when the autosave has no token", () => {
+    const { guard, confirmQuit, autosaveFake } = setup(createInput());
+    autosaveFake.autosave.token.mockReturnValue(null);
 
     guard.requestQuit();
 
-    expect(confirmQuit).toHaveBeenCalledWith(null);
+    expect(confirmQuit).toHaveBeenCalledWith(null, [TO_REMOVE]);
   });
 
-  it("lets the recovery work again when confirm_quit fails", async () => {
-    const { guard, recoveryFake } = setup(createInput(), {
+  it("lets the autosave work again when confirm_quit fails", async () => {
+    const { guard, autosaveFake } = setup(createInput(), {
       confirmQuit: () => Promise.reject(new Error("no shell")),
     });
 
     guard.requestQuit();
     await flush();
 
-    expect(recoveryFake.resume).toHaveBeenCalledTimes(1);
-    expect(recoveryFake.recovery.close).not.toHaveBeenCalled();
+    expect(autosaveFake.resume).toHaveBeenCalledTimes(1);
+    expect(autosaveFake.autosave.close).not.toHaveBeenCalled();
     expect(guard.canOpen()).toBe(true);
   });
 
-  it("waits for a line that is not empty, and then reads the losses again and quits", async () => {
-    const { guard, confirmQuit, recoveryFake } = setup(createInput());
-    recoveryFake.setLineEmpty(false);
+  it("quits with no prompt for a project with no file whose autosave holds the work", () => {
+    const { guard, confirmQuit, autosaveFake } = setup(WITH_SEGMENTS);
+    autosaveFake.setHolds(true);
+
+    guard.requestQuit();
+
+    expect(guard.store.getState().prompt).toBeNull();
+    expect(autosaveFake.testCalls).toHaveBeenCalledTimes(1);
+    // No "Don't Save" in this flow: the entry of the project stays for a later start.
+    expect(autosaveFake.autosave.quitDiscardList).toHaveBeenCalledWith(false);
+    expect(confirmQuit).toHaveBeenCalledWith("9", [TO_REMOVE]);
+  });
+
+  it("asks for a project with no file when the autosave test fails, and says so", () => {
+    const { guard, confirmQuit } = setup(WITH_SEGMENTS);
 
     guard.requestQuit();
 
     expect(confirmQuit).not.toHaveBeenCalled();
-    expect(recoveryFake.recovery.whenLineEmpty).toHaveBeenCalledWith(
-      QUIT_RECOVERY_LINE_WAIT_MS,
+    const prompt = guard.store.getState().prompt;
+    expect(prompt).toEqual({
+      kind: "quit",
+      loss: decideQuit(WITH_SEGMENTS, FAILS).loss,
+    });
+    if (prompt?.kind !== "quit") {
+      throw new Error("no quit prompt");
+    }
+    expect(prompt.loss.project?.cause).toBe("notAutosaved");
+    expect(presentQuitPrompt(prompt.loss).lines).toEqual([
+      { key: "quitGuard.project.noFile" },
+      { key: "quitGuard.project.notAutosaved" },
+    ]);
+  });
+
+  it("asks for a file that is modified also when the autosave holds the work", () => {
+    const { guard, confirmQuit, autosaveFake } = setup(MODIFIED_FILE);
+    autosaveFake.setHolds(true);
+
+    guard.requestQuit();
+
+    expect(confirmQuit).not.toHaveBeenCalled();
+    expect(guard.store.getState().prompt).toEqual({
+      kind: "quit",
+      loss: decideQuit(MODIFIED_FILE, FAILS).loss,
+    });
+  });
+
+  it("does not name a pending In point, and quits at once for it", () => {
+    const { guard, confirmQuit } = setup(
+      createInput({ timeline: { segmentCount: 0, hasPendingIn: true } }),
     );
+
+    guard.requestQuit();
+
     expect(guard.store.getState().prompt).toBeNull();
-    // The wait is a part of the quit flow.
+    expect(confirmQuit).toHaveBeenCalledTimes(1);
+  });
+
+  it("names the entry of the project in discardAutosaves after Don't Save that still holds", () => {
+    const { guard, confirmQuit, autosaveFake } = setup(WITH_SEGMENTS);
+
+    guard.requestQuit();
+    guard.discard();
+
+    expect(autosaveFake.autosave.quitDiscardList).toHaveBeenCalledWith(true);
+    expect(confirmQuit).toHaveBeenCalledWith("9", [TO_REMOVE, PROJECT_ENTRY]);
+  });
+
+  it("asks again after Don't Save when the content changed after the prompt showed", () => {
+    const { guard, confirmQuit, setInput } = setup(WITH_SEGMENTS);
+    guard.requestQuit();
+    expect(guard.store.getState().prompt?.kind).toBe("quit");
+
+    // An edit lands while the prompt shows, for example a trim that committed.
+    const changed = withContent(WITH_SEGMENTS, "content-1");
+    setInput(changed);
+    guard.discard();
+
+    expect(confirmQuit).not.toHaveBeenCalled();
+    expect(guard.store.getState().prompt).toEqual({
+      kind: "quit",
+      loss: decideQuit(changed, FAILS).loss,
+    });
+
+    // "Don't Save" for the content that shows now holds, and the quit names the entry.
+    guard.discard();
+    expect(confirmQuit).toHaveBeenCalledWith("9", [TO_REMOVE, PROJECT_ENTRY]);
+  });
+
+  it("does not name the entry of the project after Save, which lists no project", async () => {
+    const { guard, confirmQuit, autosaveFake, saveStep, setInput } =
+      setup(MODIFIED_FILE);
+    guard.requestQuit();
+    saveStep.answer(SAVED);
+    setInput(SAVED_FILE);
+
+    guard.confirm();
+    await flush();
+
+    expect(autosaveFake.autosave.quitDiscardList).toHaveBeenCalledWith(false);
+    expect(confirmQuit).toHaveBeenCalledWith("9", [TO_REMOVE]);
+  });
+
+  it("quits in the same step as the end of the autosave test", async () => {
+    const { guard, confirmQuit, autosaveFake } = setup(createInput());
+    autosaveFake.deferTests();
+
+    guard.requestQuit();
+
+    expect(confirmQuit).not.toHaveBeenCalled();
+    // The test is a part of the quit flow.
     expect(guard.canOpen()).toBe(false);
     guard.requestQuit();
-    expect(recoveryFake.recovery.whenLineEmpty).toHaveBeenCalledTimes(1);
+    expect(autosaveFake.testCalls).toHaveBeenCalledTimes(1);
 
-    recoveryFake.lineWaits[0]?.resolve(true);
+    autosaveFake.tests[0]?.resolve();
     await flush();
     expect(confirmQuit).toHaveBeenCalledTimes(1);
-    expect(recoveryFake.recovery.suspend).toHaveBeenCalledTimes(1);
+    expect(autosaveFake.autosave.suspend).toHaveBeenCalledTimes(1);
   });
 
-  it("quits after the bound of the wait, also when the line is still not empty", async () => {
-    const { guard, confirmQuit, recoveryFake } = setup(createInput());
-    recoveryFake.setLineEmpty(false);
-
-    guard.requestQuit();
-    recoveryFake.lineWaits[0]?.resolve(false);
-    await flush();
-
-    expect(confirmQuit).toHaveBeenCalledTimes(1);
-    expect(recoveryFake.recovery.whenLineEmpty).toHaveBeenCalledTimes(1);
-  });
-
-  it("shows the prompt for a loss that came during the wait, and quits on its confirm", async () => {
-    const { guard, confirmQuit, recoveryFake, setInput } = setup(createInput());
-    recoveryFake.setLineEmpty(false);
+  it("shows the prompt for a loss that came during the test, and tests again on its confirm", async () => {
+    const { guard, confirmQuit, autosaveFake, setInput } = setup(createInput());
+    autosaveFake.deferTests();
 
     guard.requestQuit();
     setInput(WITH_DRAFT);
-    recoveryFake.lineWaits[0]?.resolve(true);
+    autosaveFake.tests[0]?.resolve();
     await flush();
 
     expect(confirmQuit).not.toHaveBeenCalled();
     expect(guard.store.getState().prompt?.kind).toBe("quit");
 
-    // The confirmed read would quit, and the line is not empty again: the quit waits again.
+    // The confirm reads the losses again, with a new test.
     guard.confirm();
     expect(confirmQuit).not.toHaveBeenCalled();
-    recoveryFake.lineWaits[1]?.resolve(true);
+    autosaveFake.tests[1]?.resolve();
     await flush();
     expect(confirmQuit).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not wait in front of a read that shows a prompt", () => {
-    const { guard, recoveryFake } = setup(WITH_SEGMENTS);
-    recoveryFake.setLineEmpty(false);
-
-    guard.requestQuit();
-
-    expect(guard.store.getState().prompt?.kind).toBe("quit");
-    expect(recoveryFake.recovery.whenLineEmpty).not.toHaveBeenCalled();
-  });
-
-  it("quits in the same call on the confirm of a prompt while the line is empty", () => {
-    const { guard, confirmQuit, recoveryFake } = setup(WITH_DRAFT);
-
-    guard.requestQuit();
-    guard.confirm();
-
-    expect(confirmQuit).toHaveBeenCalledTimes(1);
-    expect(recoveryFake.recovery.whenLineEmpty).not.toHaveBeenCalled();
   });
 });
 
-const OFFER: RestoreOffer = { id: "00000000000000a1", projectPath: "/p/cut.qcproj" };
+describe("the quit and a trim that waits for its result (ADR 089)", () => {
+  it("brings the window forward, waits for the trim, and then tests and quits", async () => {
+    const trim = held<void>();
+    const focusWindow = vi.fn();
+    const { guard, confirmQuit, autosaveFake } = setup(WITH_SEGMENTS, {
+      focusWindow,
+      waitForTrimCommit: () => trim.promise,
+    });
+    autosaveFake.setHolds(true);
 
-describe("the restore is a flow of the guard (ADR 073)", () => {
-  it("restores with the open step and the hooks of the recovery", async () => {
-    const open = createOpenStepFake();
-    const { guard, recoveryFake } = setup(createInput(), {
-      createOpenStep: open.createOpenStep,
+    guard.requestQuit();
+
+    // The window comes forward before the wait, so the trim gets its frame.
+    expect(focusWindow).toHaveBeenCalledTimes(1);
+    expect(autosaveFake.testCalls).not.toHaveBeenCalled();
+    expect(confirmQuit).not.toHaveBeenCalled();
+    expect(guard.canOpen()).toBe(false);
+
+    trim.resolve();
+    await flush();
+    expect(autosaveFake.testCalls).toHaveBeenCalledTimes(1);
+    expect(confirmQuit).toHaveBeenCalledWith("9", [TO_REMOVE]);
+  });
+
+  it("makes the project a loss when the trim still waits after 2 s, and names the trim", async () => {
+    vi.useFakeTimers();
+    try {
+      const trim = held<void>();
+      const { guard, confirmQuit, autosaveFake } = setup(WITH_SEGMENTS, {
+        waitForTrimCommit: () => trim.promise,
+      });
+      // The autosave holds the work, but the trim that waits is not in it.
+      autosaveFake.setHolds(true);
+
+      guard.requestQuit();
+      await vi.advanceTimersByTimeAsync(QUIT_TRIM_WAIT_MS - 1);
+      expect(guard.store.getState().prompt).toBeNull();
+      expect(confirmQuit).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1);
+      const prompt = guard.store.getState().prompt;
+      expect(prompt).toEqual({
+        kind: "quit",
+        loss: decideQuit(WITH_SEGMENTS, {
+          holds: false,
+          trimWaits: true,
+          trimReleases: 0,
+        }).loss,
+      });
+      if (prompt?.kind !== "quit") {
+        throw new Error("no quit prompt");
+      }
+      expect(presentQuitPrompt(prompt.loss).lines).toEqual([
+        { key: "quitGuard.project.noFile" },
+        { key: "quitGuard.project.trimWaits" },
+      ]);
+      // The read gave the loss with no autosave test.
+      expect(autosaveFake.testCalls).not.toHaveBeenCalled();
+      expect(QUIT_TRIM_WAIT_MS).toBe(2000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("quits on Quit of the prompt of a trim that waits, as the user accepted the loss", async () => {
+    vi.useFakeTimers();
+    try {
+      const trim = held<void>();
+      const { guard, confirmQuit } = setup(WITH_SEGMENTS, {
+        waitForTrimCommit: () => trim.promise,
+      });
+
+      guard.requestQuit();
+      await vi.advanceTimersByTimeAsync(QUIT_TRIM_WAIT_MS);
+      expect(guard.store.getState().prompt?.kind).toBe("quit");
+
+      // The next read waits for the trim again, and the listed project covers its loss.
+      guard.discard();
+      await vi.advanceTimersByTimeAsync(QUIT_TRIM_WAIT_MS);
+      expect(confirmQuit).toHaveBeenCalledWith("9", [TO_REMOVE, PROJECT_ENTRY]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("asks again for a trim released after Don't Save, which then does not end in time", async () => {
+    // The order of the review: the quit of a modified project, Don't Save, a trim released while
+    // the next autosave test waits for a slow write, and a trim that then does not end in time.
+    // The identity and the content did not change yet, but the save prompt did not list the
+    // trim, so the answer does not cover it.
+    vi.useFakeTimers();
+    try {
+      let trimming = false;
+      const trim = held<void>();
+      const { guard, confirmQuit, autosaveFake, releaseTrim } = setup(MODIFIED_FILE, {
+        waitForTrimCommit: () => (trimming ? trim.promise : null),
+        isTrimWaiting: () => trimming,
+      });
+      autosaveFake.deferTests();
+
+      guard.requestQuit();
+      autosaveFake.tests[0]?.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(guard.store.getState().prompt).toEqual({
+        kind: "quit",
+        loss: decideQuit(MODIFIED_FILE, FAILS).loss,
+      });
+
+      guard.discard();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(autosaveFake.testCalls).toHaveBeenCalledTimes(2);
+      // The trim is released while the test waits.
+      trimming = true;
+      releaseTrim();
+      autosaveFake.tests[1]?.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      // The read that would quit sees the trim, and reads again.
+      expect(confirmQuit).not.toHaveBeenCalled();
+      expect(guard.store.getState().prompt).toBeNull();
+
+      await vi.advanceTimersByTimeAsync(QUIT_TRIM_WAIT_MS);
+      expect(confirmQuit).not.toHaveBeenCalled();
+      const prompt = guard.store.getState().prompt;
+      expect(prompt).toEqual({
+        kind: "quit",
+        loss: decideQuit(MODIFIED_FILE, {
+          holds: false,
+          trimWaits: true,
+          trimReleases: 1,
+        }).loss,
+      });
+      if (prompt?.kind !== "quit") {
+        throw new Error("no quit prompt");
+      }
+      expect(presentQuitPrompt(prompt.loss).lines).toEqual([
+        { key: "quitGuard.project.file", values: { name: "cut.qcproj" } },
+        { key: "quitGuard.project.trimWaits" },
+      ]);
+
+      // Don't Save of this prompt covers the same trim when it still waits.
+      guard.discard();
+      await vi.advanceTimersByTimeAsync(QUIT_TRIM_WAIT_MS);
+      expect(confirmQuit).toHaveBeenCalledWith("9", [TO_REMOVE, PROJECT_ENTRY]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("asks again when another trim was released after the prompt of a trim that waits", async () => {
+    vi.useFakeTimers();
+    try {
+      const trim = held<void>();
+      const { guard, confirmQuit, releaseTrim } = setup(WITH_SEGMENTS, {
+        waitForTrimCommit: () => trim.promise,
+      });
+      releaseTrim();
+
+      guard.requestQuit();
+      await vi.advanceTimersByTimeAsync(QUIT_TRIM_WAIT_MS);
+      expect(guard.store.getState().prompt?.kind).toBe("quit");
+
+      // A second trim is released after the prompt showed, and it does not end in time.
+      guard.discard();
+      releaseTrim();
+      await vi.advanceTimersByTimeAsync(QUIT_TRIM_WAIT_MS);
+      expect(confirmQuit).not.toHaveBeenCalled();
+      expect(guard.store.getState().prompt).toEqual({
+        kind: "quit",
+        loss: decideQuit(WITH_SEGMENTS, {
+          holds: false,
+          trimWaits: true,
+          trimReleases: 2,
+        }).loss,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reads again when a trim started to wait during the test, and quits after it", async () => {
+    let trimming = false;
+    const trim = held<void>();
+    const { guard, confirmQuit, autosaveFake } = setup(createInput(), {
+      waitForTrimCommit: () => (trimming ? trim.promise : null),
+      isTrimWaiting: () => trimming,
+    });
+    autosaveFake.deferTests();
+
+    guard.requestQuit();
+    // A trim is released during the test.
+    trimming = true;
+    autosaveFake.tests[0]?.resolve();
+    await flush();
+    expect(confirmQuit).not.toHaveBeenCalled();
+    expect(autosaveFake.testCalls).toHaveBeenCalledTimes(1);
+
+    trimming = false;
+    trim.resolve();
+    await flush();
+    expect(autosaveFake.testCalls).toHaveBeenCalledTimes(2);
+    autosaveFake.tests[1]?.resolve();
+    await flush();
+    expect(confirmQuit).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the quit and a save during its waits (ADR 089)", () => {
+  it("waits for a save that started during the test, and then reads again", async () => {
+    const { guard, confirmQuit, autosaveFake, saveStep } = setup(createInput());
+    autosaveFake.deferTests();
+
+    guard.requestQuit();
+    saveStep.run();
+    autosaveFake.tests[0]?.resolve();
+    await flush();
+    expect(confirmQuit).not.toHaveBeenCalled();
+    expect(autosaveFake.testCalls).toHaveBeenCalledTimes(1);
+
+    saveStep.finish();
+    await flush();
+    expect(autosaveFake.testCalls).toHaveBeenCalledTimes(2);
+    autosaveFake.tests[1]?.resolve();
+    await flush();
+    expect(confirmQuit).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for a save that started during the wait for a trim", async () => {
+    vi.useFakeTimers();
+    try {
+      const trim = held<void>();
+      const { guard, confirmQuit, autosaveFake, saveStep } = setup(createInput(), {
+        waitForTrimCommit: () => trim.promise,
+      });
+
+      guard.requestQuit();
+      saveStep.run();
+      trim.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(autosaveFake.testCalls).not.toHaveBeenCalled();
+      expect(confirmQuit).not.toHaveBeenCalled();
+
+      saveStep.finish();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(autosaveFake.testCalls).toHaveBeenCalledTimes(1);
+      expect(confirmQuit).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ends the quit when a save failed during the test, as a Save of the menu", async () => {
+    const { guard, confirmQuit, autosaveFake, saveStep, showSaveError } =
+      setup(createInput());
+    autosaveFake.deferTests();
+
+    guard.requestQuit();
+    // A save of the menu runs, fails, and reports its error during the test.
+    saveStep.run();
+    showSaveError(SAVE_ERROR);
+    saveStep.finish();
+    autosaveFake.tests[0]?.resolve();
+    await flush();
+
+    expect(confirmQuit).not.toHaveBeenCalled();
+    expect(guard.store.getState().prompt).toBeNull();
+    expect(guard.canOpen()).toBe(true);
+  });
+
+  it("ends the quit when a save failed during the wait for a trim", async () => {
+    const trim = held<void>();
+    const { guard, confirmQuit, autosaveFake, showSaveError } = setup(createInput(), {
+      waitForTrimCommit: () => trim.promise,
     });
 
-    const request = guard.requestRestore(OFFER);
-    expect(open.step.restore).toHaveBeenCalledTimes(1);
-    const [offer, hooks] = vi.mocked(open.step.restore).mock.calls[0] ?? [];
-    expect(offer).toBe(OFFER);
+    guard.requestQuit();
+    showSaveError(SAVE_ERROR);
+    trim.resolve();
+    await flush();
 
-    await hooks?.readRecovery(OFFER.id);
-    expect(recoveryFake.recovery.readOffer).toHaveBeenCalledWith(OFFER.id);
-    hooks?.onRestored(OFFER.id);
-    expect(recoveryFake.recovery.finishRestore).toHaveBeenCalledWith(OFFER.id);
+    expect(autosaveFake.testCalls).not.toHaveBeenCalled();
+    expect(confirmQuit).not.toHaveBeenCalled();
+    expect(guard.canOpen()).toBe(true);
+  });
+});
+
+describe("bringWindowForward", () => {
+  it("restores the window, and then gives it the focus", async () => {
+    const calls: string[] = [];
+    await bringWindowForward({
+      unminimize: () => {
+        calls.push("unminimize");
+        return Promise.resolve();
+      },
+      setFocus: () => {
+        calls.push("setFocus");
+        return Promise.resolve();
+      },
+    });
+    expect(calls).toEqual(["unminimize", "setFocus"]);
+  });
+
+  it("gives the focus after a restore that failed, and ends with no error", async () => {
+    const calls: string[] = [];
+    await expect(
+      bringWindowForward({
+        unminimize: () => {
+          calls.push("unminimize");
+          return Promise.reject(new Error("not allowed"));
+        },
+        setFocus: () => {
+          calls.push("setFocus");
+          throw new Error("no window");
+        },
+      }),
+    ).resolves.toBeUndefined();
+    expect(calls).toEqual(["unminimize", "setFocus"]);
+  });
+
+  it("gives the focus only after the restore ended", async () => {
+    const calls: string[] = [];
+    const restore = held<void>();
+    const done = bringWindowForward({
+      unminimize: () => {
+        calls.push("unminimize");
+        return restore.promise;
+      },
+      setFocus: () => {
+        calls.push("setFocus");
+        return Promise.resolve();
+      },
+    });
+    await flush();
+    expect(calls).toEqual(["unminimize"]);
+    restore.resolve();
+    await done;
+    expect(calls).toEqual(["unminimize", "setFocus"]);
+  });
+});
+
+describe("the answer Don't Save through later dialogs of the quit (ADR 089)", () => {
+  /** The session of WITH_SEGMENTS with a preset draft that the Settings window reported. */
+  const WITH_SEGMENTS_AND_DRAFT: QuitGuardInput = {
+    ...WITH_SEGMENTS,
+    unsavedPresetName: "Archive",
+  };
+
+  /**
+   * The quit up to the plain dialog of the order of the review: the first autosave test fails,
+   * the save prompt shows, a preset draft comes, the user chooses Don't Save, the next test holds
+   * the work, and the new preset loss gives the plain dialog.
+   */
+  function toPlainDialog() {
+    const context = setup(WITH_SEGMENTS);
+    const { guard, autosaveFake, setInput } = context;
+    guard.requestQuit();
+    expect(guard.store.getState().prompt).toEqual({
+      kind: "quit",
+      loss: decideQuit(WITH_SEGMENTS, FAILS).loss,
+    });
+    setInput(WITH_SEGMENTS_AND_DRAFT);
+    autosaveFake.setHolds(true);
+    guard.discard();
+    expect(guard.store.getState().prompt).toEqual({
+      kind: "quit",
+      loss: {
+        project: null,
+        exportActive: false,
+        queuedExports: 0,
+        unsavedPreset: "Archive",
+      },
+    });
+    expect(context.confirmQuit).not.toHaveBeenCalled();
+    return context;
+  }
+
+  it("keeps Don't Save through Quit of a plain dialog, and names the entry of the project", () => {
+    const { guard, confirmQuit, autosaveFake } = toPlainDialog();
+
+    guard.confirm();
+
+    expect(autosaveFake.autosave.quitDiscardList).toHaveBeenLastCalledWith(true);
+    expect(confirmQuit).toHaveBeenCalledWith("9", [TO_REMOVE, PROJECT_ENTRY]);
+  });
+
+  it("covers the project of Don't Save when the next test fails again", () => {
+    const { guard, confirmQuit, autosaveFake } = toPlainDialog();
+    autosaveFake.setHolds(false);
+
+    guard.confirm();
+
+    expect(guard.store.getState().prompt).toBeNull();
+    expect(confirmQuit).toHaveBeenCalledWith("9", [TO_REMOVE, PROJECT_ENTRY]);
+  });
+
+  it("ends the answer when the content changed after the save prompt", () => {
+    const held = toPlainDialog();
+    held.setInput(withContent(WITH_SEGMENTS_AND_DRAFT, "content-1"));
+
+    // The autosave holds the new content: the quit goes on, and the entry of the project stays.
+    held.guard.confirm();
+    expect(held.confirmQuit).toHaveBeenCalledWith("9", [TO_REMOVE]);
+
+    // The autosave does not hold the new content: the save prompt shows again.
+    const asking = toPlainDialog();
+    const changed = withContent(WITH_SEGMENTS_AND_DRAFT, "content-1");
+    asking.setInput(changed);
+    asking.autosaveFake.setHolds(false);
+    asking.guard.confirm();
+    expect(asking.confirmQuit).not.toHaveBeenCalled();
+    expect(asking.guard.store.getState().prompt).toEqual({
+      kind: "quit",
+      loss: decideQuit(changed, FAILS).loss,
+    });
+  });
+
+  it("ends the answer at Save of a later save prompt", async () => {
+    const { guard, confirmQuit, autosaveFake, saveStep, setInput } =
+      setup(WITH_SEGMENTS);
+    guard.requestQuit();
+    // Don't Save, but the content changed meanwhile: the save prompt shows again.
+    setInput(withContent(WITH_SEGMENTS, "content-1"));
+    guard.discard();
+    expect(guard.store.getState().prompt?.kind).toBe("quit");
+
+    // Save, and the project has its file after the write.
+    saveStep.answer(SAVED);
+    setInput(SAVED_FILE);
+    guard.confirm();
+    await flush();
+
+    expect(autosaveFake.autosave.quitDiscardList).toHaveBeenLastCalledWith(false);
+    expect(confirmQuit).toHaveBeenCalledWith("9", [TO_REMOVE]);
+  });
+});
+
+describe("a save that failed during a wait of the quit, with its error dialog closed (ADR 089)", () => {
+  it("ends the quit when the save failed during the autosave test", async () => {
+    const {
+      guard,
+      confirmQuit,
+      autosaveFake,
+      saveStep,
+      showSaveError,
+      dismissSaveError,
+    } = setup(SAVED_FILE);
+    autosaveFake.deferTests();
+
+    guard.requestQuit();
+    // Cmd+S: the save runs, fails, and the user closes its error before the test ends.
+    saveStep.run();
+    showSaveError(SAVE_ERROR);
+    saveStep.finish();
+    dismissSaveError();
+    autosaveFake.tests[0]?.resolve();
+    await flush();
+
+    expect(confirmQuit).not.toHaveBeenCalled();
+    expect(guard.store.getState().prompt).toBeNull();
+    expect(guard.canOpen()).toBe(true);
+  });
+
+  it("ends the quit when the save failed during the wait for a trim", async () => {
+    const trim = held<void>();
+    const { guard, confirmQuit, autosaveFake, showSaveError, dismissSaveError } = setup(
+      SAVED_FILE,
+      { waitForTrimCommit: () => trim.promise },
+    );
+
+    guard.requestQuit();
+    showSaveError(SAVE_ERROR);
+    dismissSaveError();
+    trim.resolve();
+    await flush();
+
+    expect(autosaveFake.testCalls).not.toHaveBeenCalled();
+    expect(confirmQuit).not.toHaveBeenCalled();
+    expect(guard.canOpen()).toBe(true);
+  });
+
+  it("ends the quit when the save step that it waited for failed", async () => {
+    const { guard, confirmQuit, saveStep, showSaveError, dismissSaveError } =
+      setup(SAVED_FILE);
+    saveStep.run();
+
+    guard.requestQuit();
+    showSaveError(SAVE_ERROR);
+    dismissSaveError();
+    saveStep.finish();
+    await flush();
+
+    expect(confirmQuit).not.toHaveBeenCalled();
+    expect(guard.canOpen()).toBe(true);
+  });
+});
+
+const ENTRY: RestoreEntry = {
+  id: "00000000000000a1",
+  file: null,
+  proposedPath: "/p/cut.qcproj",
+};
+
+/** A saved entry of a project file, as the match prompt gives it to Continue (ADR 089). */
+const SAVED_ENTRY: AutosaveEntrySummary = {
+  id: "00000000000000a2",
+  writtenAtMs: 1_700_000_000_000,
+  file: "/p/cut.qcproj",
+  fileRevision: "r1",
+  proposedPath: null,
+  saved: true,
+  segmentCount: 2,
+  sourcePaths: ["/v/a.mp4"],
+};
+
+describe("the restore is a flow of the guard (ADR 089)", () => {
+  it("restores with the open step and the options of the request", async () => {
+    const open = createOpenStepFake();
+    const { guard } = setup(createInput(), { createOpenStep: open.createOpenStep });
+    const holds = () => true;
+
+    const request = guard.requestRestore(ENTRY, { holds });
+    expect(open.step.restore).toHaveBeenCalledWith(ENTRY, { holds });
+    expect(guard.canOpen()).toBe(false);
 
     open.restores[0]?.resolve({ status: "restored" });
     await expect(request).resolves.toEqual({ status: "restored" });
@@ -2247,12 +2908,15 @@ describe("the restore is a flow of the guard (ADR 073)", () => {
       createOpenStep: open.createOpenStep,
     });
 
-    const request = guard.requestRestore(OFFER);
+    const request = guard.requestRestore(ENTRY);
     expect(guard.canOpen()).toBe(false);
     guard.requestClear();
     await guard.requestOpen("/v/a.mp4");
     await guard.requestOpen("/p/other.qcproj");
-    await expect(guard.requestRestore(OFFER)).resolves.toEqual({ status: "blocked" });
+    await expect(guard.requestRestore(ENTRY)).resolves.toEqual({ status: "blocked" });
+    await expect(guard.requestOpenProject("/p/other.qcproj")).resolves.toEqual({
+      status: "blocked",
+    });
 
     expect(clearTimeline).not.toHaveBeenCalled();
     expect(importPaths).not.toHaveBeenCalled();
@@ -2269,12 +2933,12 @@ describe("the restore is a flow of the guard (ADR 073)", () => {
     const { guard } = setup(WITH_SEGMENTS, { createOpenStep: open.createOpenStep });
 
     guard.requestClear();
-    await expect(guard.requestRestore(OFFER)).resolves.toEqual({ status: "blocked" });
+    await expect(guard.requestRestore(ENTRY)).resolves.toEqual({ status: "blocked" });
     guard.cancel();
 
     const quitting = setup(createInput(), { createOpenStep: open.createOpenStep });
     quitting.guard.requestQuit();
-    await expect(quitting.guard.requestRestore(OFFER)).resolves.toEqual({
+    await expect(quitting.guard.requestRestore(ENTRY)).resolves.toEqual({
       status: "blocked",
     });
 
@@ -2285,7 +2949,7 @@ describe("the restore is a flow of the guard (ADR 073)", () => {
     const open = createOpenStepFake();
     const { guard } = setup(MODIFIED_FILE, { createOpenStep: open.createOpenStep });
 
-    void guard.requestRestore(OFFER);
+    void guard.requestRestore(ENTRY);
     void open.ask();
 
     expect(guard.store.getState().prompt).toEqual({
@@ -2299,7 +2963,7 @@ describe("the restore is a flow of the guard (ADR 073)", () => {
     const open = createOpenStepFake();
     const { guard } = setup(MODIFIED_FILE, { createOpenStep: open.createOpenStep });
 
-    void guard.requestRestore(OFFER);
+    void guard.requestRestore(ENTRY);
     const answer = open.ask();
     guard.requestQuit();
 
@@ -2316,7 +2980,7 @@ describe("the restore is a flow of the guard (ADR 073)", () => {
       waitForTrimCommit: () => trim.promise,
     });
 
-    const request = guard.requestRestore(OFFER);
+    const request = guard.requestRestore(ENTRY);
     await flush();
     expect(open.step.restore).not.toHaveBeenCalled();
     expect(guard.canOpen()).toBe(false);
@@ -2335,7 +2999,7 @@ describe("the restore is a flow of the guard (ADR 073)", () => {
       waitForTrimCommit: () => trim.promise,
     });
 
-    void guard.requestRestore(OFFER);
+    void guard.requestRestore(ENTRY);
     trim.resolve();
     await flush();
 
@@ -2343,26 +3007,95 @@ describe("the restore is a flow of the guard (ADR 073)", () => {
   });
 });
 
-describe("a quit stops a restore with the real open step (ADR 073)", () => {
-  it("answers canceled by quit while the offer is read", async () => {
-    const reading = held<RecoveryReadResult>();
+describe("the open of a project file with an expected entry (ADR 089, The match at an import)", () => {
+  it("opens the file with the open step and the options of the request, as an open flow", async () => {
+    const open = createOpenStepFake();
+    const { guard, importPaths } = setup(createInput(), {
+      createOpenStep: open.createOpenStep,
+    });
+    const holds = () => true;
+
+    const request = guard.requestOpenProject("/p/cut.qcproj", {
+      expected: SAVED_ENTRY,
+      holds,
+    });
+    expect(open.step.open).toHaveBeenCalledWith("/p/cut.qcproj", {
+      expected: SAVED_ENTRY,
+      holds,
+    });
+    expect(guard.canOpen()).toBe(false);
+    expect(importPaths).not.toHaveBeenCalled();
+
+    open.results[0]?.resolve({ status: "restored" });
+    await expect(request).resolves.toEqual({ status: "restored" });
+    expect(guard.canOpen()).toBe(true);
+  });
+
+  it("starts nothing while a prompt shows", async () => {
+    const open = createOpenStepFake();
+    const { guard } = setup(WITH_SEGMENTS, { createOpenStep: open.createOpenStep });
+
+    guard.requestClear();
+    await expect(guard.requestOpenProject("/p/cut.qcproj")).resolves.toEqual({
+      status: "blocked",
+    });
+    expect(open.step.open).not.toHaveBeenCalled();
+  });
+});
+
+describe("the imports that can match (ADR 089)", () => {
+  const REPORT: ImportClipsReport = { startedEmpty: true, added: [] };
+
+  it("gives the report of an import of a video request to each listener", async () => {
+    const { guard, importPaths } = setup(createInput());
+    const listener = vi.fn();
+    const stop = guard.subscribeMatchingImports(listener);
+
+    await guard.requestOpen("/v/a.mp4");
+    const report = importPaths.mock.calls[0]?.[2];
+    report?.(REPORT);
+    expect(listener).toHaveBeenCalledWith(REPORT);
+
+    stop();
+    report?.(REPORT);
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks for no report of the videos that the export dialog adds", async () => {
+    const { guard, importPaths } = setup(createInput());
+
+    await guard.requestVideos(["/v/a.mp4"]);
+
+    expect(importPaths).toHaveBeenCalledWith(["/v/a.mp4"], null, null);
+  });
+});
+
+describe("a quit stops a restore with the real open step (ADR 089)", () => {
+  it("answers canceled by quit while the entry is read, and the entry stays", async () => {
+    const reading = held<AutosaveReadResult>();
+    const autosaveOfStep = createOpenStepAutosaveFake();
+    autosaveOfStep.autosave.readEntry.mockReturnValue(reading.promise);
     const context = setup(WITH_SEGMENTS, {
       createOpenStep: (ask) =>
         createProjectOpenStep({
-          saveStep: { save: vi.fn(), whenIdle: () => Promise.resolve() },
+          saveStep: {
+            save: vi.fn(),
+            whenIdle: () => Promise.resolve(),
+            isRunning: () => false,
+          },
           ask,
           isOtherDialogOpen: () => false,
           pickFile: () => Promise.resolve(null),
           staleExportOpenStep: () => undefined,
-          hasChangesToSave: () => false,
+          workToLose: () => false,
+          autosave: autosaveOfStep.autosave,
           runInImportLine: (task) => task(),
         }),
     });
-    context.recoveryFake.recovery.readOffer.mockReturnValue(reading.promise);
 
-    const request = context.guard.requestRestore(OFFER);
+    const request = context.guard.requestRestore(ENTRY);
     await flush();
-    expect(context.recoveryFake.recovery.readOffer).toHaveBeenCalledWith(OFFER.id);
+    expect(autosaveOfStep.autosave.readEntry).toHaveBeenCalledWith(ENTRY.id);
     expect(context.guard.openStep.store.getState()).toMatchObject({
       phase: { kind: "loading" },
       mode: "restore",
@@ -2372,6 +3105,8 @@ describe("a quit stops a restore with the real open step (ADR 073)", () => {
 
     await expect(request).resolves.toEqual({ status: "canceled", by: "quit" });
     expect(context.guard.store.getState().prompt?.kind).toBe("quit");
+    // A restore that stops before step 8 leaves the entry.
+    expect(autosaveOfStep.autosave.beginStep8).not.toHaveBeenCalled();
   });
 });
 
@@ -2398,7 +3133,7 @@ describe("subscribe", () => {
     await flush();
     expect(heard).toEqual([false, true]);
 
-    const request = guard.requestRestore(OFFER);
+    const request = guard.requestRestore(ENTRY);
     await flush();
     open.restores[0]?.resolve({
       status: "failed",
@@ -2430,21 +3165,21 @@ describe("subscribe", () => {
   });
 });
 
-describe("the quit covers only the project that the user answered for (ADR 073)", () => {
-  it("asks again when another project took the place of the listed one during the wait", async () => {
-    const { guard, confirmQuit, recoveryFake, setInput } = setup(MODIFIED_FILE);
+describe("the quit covers only the project that the user answered for (ADR 073, ADR 089)", () => {
+  it("asks again when another project took the place of the listed one during the test", async () => {
+    const { guard, confirmQuit, autosaveFake, setInput } = setup(MODIFIED_FILE);
     guard.requestQuit();
     expect(guard.store.getState().prompt).toEqual({
       kind: "quit",
-      loss: decideQuit(MODIFIED_FILE).loss,
+      loss: decideQuit(MODIFIED_FILE, FAILS).loss,
     });
 
-    // Don't Save. The line is not empty, so the quit waits for it.
-    recoveryFake.setLineEmpty(false);
+    // Don't Save. The test waits.
+    autosaveFake.deferTests();
     guard.discard();
     expect(confirmQuit).not.toHaveBeenCalled();
 
-    // During the wait the last clip goes and Undo brings it back: the session holds another
+    // During the test the last clip goes and Undo brings it back: the session holds another
     // project, with no file and with segments.
     const other = createInput({
       timeline: TWO_SEGMENTS,
@@ -2453,94 +3188,51 @@ describe("the quit covers only the project that the user answered for (ADR 073)"
         isModifiedFile: false,
         fileName: null,
         identity: 1,
+        content: CONTENT,
       },
     });
     setInput(other);
-    recoveryFake.lineWaits[0]?.resolve(true);
+    autosaveFake.tests[0]?.resolve();
     await flush();
 
     expect(confirmQuit).not.toHaveBeenCalled();
     expect(guard.store.getState().prompt).toEqual({
       kind: "quit",
-      loss: decideQuit(other).loss,
+      loss: decideQuit(other, FAILS).loss,
     });
   });
 
   it("quits after Don't Save when the project is still the listed one", async () => {
-    const { guard, confirmQuit, recoveryFake } = setup(MODIFIED_FILE);
+    const { guard, confirmQuit, autosaveFake } = setup(MODIFIED_FILE);
     guard.requestQuit();
-    recoveryFake.setLineEmpty(false);
+    autosaveFake.deferTests();
     guard.discard();
-    recoveryFake.lineWaits[0]?.resolve(true);
+    autosaveFake.tests[0]?.resolve();
     await flush();
 
-    expect(confirmQuit).toHaveBeenCalledTimes(1);
+    expect(confirmQuit).toHaveBeenCalledWith("9", [TO_REMOVE, PROJECT_ENTRY]);
+  });
+
+  it("does not name the entry of another project that took the place of the listed one", async () => {
+    const { guard, confirmQuit, autosaveFake, setInput } = setup(WITH_DRAFT);
+    guard.requestQuit();
+    autosaveFake.deferTests();
+    guard.confirm();
+    // A project that the user did not answer for, whose autosave holds it.
+    setInput({ ...WITH_DRAFT, project: { ...WITH_DRAFT.project, identity: 3 } });
+    autosaveFake.tests[0]?.resolve();
+    await flush();
+
+    expect(confirmQuit).toHaveBeenCalledWith("9", [TO_REMOVE]);
   });
 });
 
-describe("a hold of the recovery keeps its line through a quit that failed (ADR 073)", () => {
-  it("sends a finish_restore that waited when confirm_quit rejects", async () => {
-    vi.useFakeTimers();
-    try {
-      const listing = held<RecoveryListResult>();
-      const finishRestore = vi.fn((_token: string, _id: string, _state: unknown) =>
-        Promise.resolve<RecoveryChangeResult>({
-          owner: true,
-          status: "done",
-          current: "nothing",
-        }),
-      );
-      const recovery = createRecoveryController({
-        clients: {
-          startRecovery: () => Promise.resolve({ token: "5" }),
-          listRecoveryOffers: () => listing.promise,
-          finishRestore,
-        },
-      });
-      await recovery.start();
-      // The list runs, and a finish_restore waits behind it.
-      const finished = recovery.finishRestore(OFFER.id);
-      const order: string[] = [];
-      // The answer of confirm_quit stays pending until the test rejects it.
-      const confirming = held<unknown>();
-      const confirmQuit = vi.fn((_token: string | null) => {
-        order.push(`confirm ${String(recovery.isLineEmpty())}`);
-        return confirming.promise;
-      });
-      const { guard } = setup(createInput(), { recovery, confirmQuit });
-
-      guard.requestQuit();
-      expect(confirmQuit).not.toHaveBeenCalled();
-      // The wait for the line ends at its bound, and the quit holds the recovery.
-      await vi.advanceTimersByTimeAsync(QUIT_RECOVERY_LINE_WAIT_MS);
-      expect(order).toEqual(["confirm false"]);
-      expect(finishRestore).not.toHaveBeenCalled();
-
-      // The list answers while confirm_quit is pending: the hold, not the list, keeps the
-      // finish_restore in the line.
-      listing.resolve({ owner: true, status: "done", complete: true, offers: [] });
-      await flush();
-      expect(finishRestore).not.toHaveBeenCalled();
-      expect(recovery.isLineEmpty()).toBe(false);
-
-      // confirm_quit rejects: the hold ends, and the finish_restore goes out.
-      confirming.reject(new Error("no shell"));
-      await flush();
-      expect(finishRestore).toHaveBeenCalledWith("5", OFFER.id, null);
-      await expect(finished).resolves.toMatchObject({ status: "done" });
-      recovery.close();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-});
-
-describe("a project from the Open dialog reaches the guard before the recovery prompt can show (ADR 073)", () => {
+describe("a project from the Open dialog reaches the guard before the match prompt can show (ADR 089)", () => {
   it("leaves no moment between the end of the dialog and the start of the open flow", async () => {
     const open = createOpenStepFake();
     const { guard } = setup(createInput(), { createOpenStep: open.createOpenStep });
     const gate = () =>
-      canShowRecoveryPrompt({
+      canShowMatchPrompt({
         guardFree: guard.canOpen(),
         projectDialogOpen: false,
         saveErrorOpen: false,
@@ -2571,7 +3263,7 @@ describe("a project from the Open dialog reaches the guard before the recovery p
         await Promise.resolve();
         record();
       }
-      expect(open.step.open).toHaveBeenCalledWith("/p/cut.qcproj");
+      expect(open.step.open).toHaveBeenCalledWith("/p/cut.qcproj", {});
       expect(answers.length).toBeGreaterThan(2);
       expect(answers.every((answer) => !answer)).toBe(true);
 

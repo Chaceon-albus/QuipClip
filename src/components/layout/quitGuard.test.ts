@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { EXPORT_STATUSES, isExportRunLive, type ExportStatus } from "@/features/export";
 import type { SequenceSource } from "@/features/timeline/sequence";
+import type { ProjectContent } from "@/features/project/document";
 import { createTimelineStore } from "@/features/timeline/store";
 import type { TimelineState } from "@/features/timeline/types";
 import { createI18nInstance } from "@/i18n";
@@ -16,9 +17,40 @@ import {
   type ProjectWorkInput,
   type QuitGuardInput,
   type QuitLoss,
+  type QuitProjectLoss,
+  type QuitProjectLossCause,
+  type QuitReadFacts,
   timelineWorkOf,
   type TimelineWorkInput,
 } from "./quitGuard";
+
+/** The content of the session in the inputs of these tests. */
+const CONTENT = "content-0" as ProjectContent;
+
+/** The facts of a read whose autosave test failed, with no trim that waits (ADR 089). */
+const FAILS: QuitReadFacts = { holds: false, trimWaits: false, trimReleases: 0 };
+
+/** The facts of a read whose autosave test held the work (ADR 089). */
+const HOLDS: QuitReadFacts = { holds: true, trimWaits: false, trimReleases: 0 };
+
+/** The facts of a read after which a released trim still waits (ADR 089). */
+const TRIM_WAITS: QuitReadFacts = { holds: false, trimWaits: true, trimReleases: 0 };
+
+/**
+ * The loss of the project named `fileName`, with the cause of a read whose autosave test failed:
+ * `modified` for a file and `notAutosaved` for no file. `modified` is true by default only for
+ * the cause `modified`. No trim was released before the read by default.
+ */
+function projectLoss(
+  fileName: string | null,
+  identity: number,
+  cause: QuitProjectLossCause = fileName === null ? "notAutosaved" : "modified",
+  content: ProjectContent = CONTENT,
+  modified: boolean = cause === "modified",
+  trimReleases = 0,
+): QuitProjectLoss {
+  return { fileName, identity, content, cause, modified, trimReleases };
+}
 
 function createTimeline(overrides: Partial<TimelineWorkInput> = {}): TimelineWorkInput {
   return { segmentCount: 0, hasPendingIn: false, ...overrides };
@@ -30,6 +62,7 @@ const SAVED_PROJECT: ProjectWorkInput = {
   isModifiedFile: false,
   fileName: null,
   identity: 0,
+  content: CONTENT,
 };
 
 /** A project with no file whose sequence has segments (the test of ADR 027). */
@@ -38,6 +71,7 @@ const UNSAVED_SEGMENTS: ProjectWorkInput = {
   isModifiedFile: false,
   fileName: null,
   identity: 0,
+  content: CONTENT,
 };
 
 /** A project with a file that is modified (ADR 072). */
@@ -46,6 +80,7 @@ const MODIFIED_FILE: ProjectWorkInput = {
   isModifiedFile: true,
   fileName: "interview.qcproj",
   identity: 0,
+  content: CONTENT,
 };
 
 function createInput(overrides: Partial<QuitGuardInput> = {}): QuitGuardInput {
@@ -62,7 +97,6 @@ function createInput(overrides: Partial<QuitGuardInput> = {}): QuitGuardInput {
 
 const NOTHING_LOST: QuitLoss = {
   project: null,
-  pendingIn: false,
   exportActive: false,
   queuedExports: 0,
   unsavedPreset: null,
@@ -154,26 +188,32 @@ describe("timelineWorkOf", () => {
       segments: 2,
       pendingIn: true,
     });
-    // A stored pending In with no projected PTS asks before a quit.
+    // A stored pending In is not a loss of the quit (ADR 089).
     expect(
-      decideQuit(createInput({ timeline: { segmentCount: 0, hasPendingIn: true } })),
-    ).toEqual({ ask: true, loss: { ...NOTHING_LOST, pendingIn: true } });
+      decideQuit(
+        createInput({ timeline: { segmentCount: 0, hasPendingIn: true } }),
+        FAILS,
+      ),
+    ).toEqual({ ask: false, loss: NOTHING_LOST });
   });
 });
 
 describe("decideQuit", () => {
   it("continues at once when nothing would be lost", () => {
-    expect(decideQuit(createInput())).toEqual({ ask: false, loss: NOTHING_LOST });
+    expect(decideQuit(createInput(), FAILS)).toEqual({
+      ask: false,
+      loss: NOTHING_LOST,
+    });
   });
 
-  it("asks when the project has changes to save, and names its file or no file (ADR 072)", () => {
-    expect(decideQuit(createInput({ project: UNSAVED_SEGMENTS }))).toEqual({
+  it("asks when the project has work to lose, and names its file or no file (ADR 072, ADR 089)", () => {
+    expect(decideQuit(createInput({ project: UNSAVED_SEGMENTS }), FAILS)).toEqual({
       ask: true,
-      loss: { ...NOTHING_LOST, project: { fileName: null, identity: 0 } },
+      loss: { ...NOTHING_LOST, project: projectLoss(null, 0) },
     });
-    expect(decideQuit(createInput({ project: MODIFIED_FILE }))).toEqual({
+    expect(decideQuit(createInput({ project: MODIFIED_FILE }), FAILS)).toEqual({
       ask: true,
-      loss: { ...NOTHING_LOST, project: { fileName: "interview.qcproj", identity: 0 } },
+      loss: { ...NOTHING_LOST, project: projectLoss("interview.qcproj", 0) },
     });
   });
 
@@ -187,23 +227,65 @@ describe("decideQuit", () => {
           isModifiedFile: false,
           fileName: "cut.qcproj",
           identity: 0,
+          content: CONTENT,
         },
       }),
+      FAILS,
     );
     expect(decision).toEqual({ ask: false, loss: NOTHING_LOST });
   });
 
-  it("asks when the timeline stores a pending In point", () => {
+  it("does not ask for a pending In point (ADR 089)", () => {
     const decision = decideQuit(
       createInput({ timeline: createTimeline({ hasPendingIn: true }) }),
+      FAILS,
     );
-    expect(decision).toEqual({ ask: true, loss: { ...NOTHING_LOST, pendingIn: true } });
+    expect(decision).toEqual({ ask: false, loss: NOTHING_LOST });
+  });
+
+  it("asks nothing for a project with no file whose autosave holds the work (ADR 089)", () => {
+    expect(decideQuit(createInput({ project: UNSAVED_SEGMENTS }), HOLDS)).toEqual({
+      ask: false,
+      loss: NOTHING_LOST,
+    });
+    // A file that is modified is work to lose whatever the autosave holds.
+    expect(decideQuit(createInput({ project: MODIFIED_FILE }), HOLDS)).toEqual({
+      ask: true,
+      loss: { ...NOTHING_LOST, project: projectLoss("interview.qcproj", 0) },
+    });
+  });
+
+  it("makes the project a loss while a trim waits, as when the test fails (ADR 089)", () => {
+    expect(decideQuit(createInput({ project: UNSAVED_SEGMENTS }), TRIM_WAITS)).toEqual({
+      ask: true,
+      loss: { ...NOTHING_LOST, project: projectLoss(null, 0, "trimWaits") },
+    });
+    expect(
+      decideQuit(
+        createInput({
+          timeline: createTimeline({ segmentCount: 1 }),
+          project: { ...SAVED_PROJECT, fileName: "cut.qcproj" },
+        }),
+        TRIM_WAITS,
+      ),
+    ).toEqual({
+      ask: true,
+      loss: { ...NOTHING_LOST, project: projectLoss("cut.qcproj", 0, "trimWaits") },
+    });
+    // A file that is modified keeps that fact with the cause of the trim.
+    expect(decideQuit(createInput({ project: MODIFIED_FILE }), TRIM_WAITS)).toEqual({
+      ask: true,
+      loss: {
+        ...NOTHING_LOST,
+        project: projectLoss("interview.qcproj", 0, "trimWaits", CONTENT, true),
+      },
+    });
   });
 
   it("asks exactly while an export is preparing, running, or publishing, with no tracked run", () => {
     const active: readonly ExportStatus[] = ["preparing", "running", "publishing"];
     for (const exportStatus of EXPORT_STATUSES) {
-      const decision = decideQuit(createInput({ exportStatus }));
+      const decision = decideQuit(createInput({ exportStatus }), FAILS);
       const isActive = active.includes(exportStatus);
       expect(decision.ask).toBe(isActive);
       expect(decision.loss.exportActive).toBe(isActive);
@@ -211,24 +293,27 @@ describe("decideQuit", () => {
   });
 
   it("asks for queued exports alone", () => {
-    expect(decideQuit(createInput({ queuedExports: 1 }))).toEqual({
+    expect(decideQuit(createInput({ queuedExports: 1 }), FAILS)).toEqual({
       ask: true,
       loss: { ...NOTHING_LOST, queuedExports: 1 },
     });
-    expect(decideQuit(createInput({ queuedExports: 0 })).ask).toBe(false);
+    expect(decideQuit(createInput({ queuedExports: 0 }), FAILS).ask).toBe(false);
   });
 
   it("asks for a failure while the store still tracks the run", () => {
     // A Stop request failed, and the backend still encodes. A quit stops that run (ADR 017).
     expect(
-      decideQuit(createInput({ exportStatus: "failed", exportTracking: true })),
+      decideQuit(createInput({ exportStatus: "failed", exportTracking: true }), FAILS),
     ).toEqual({ ask: true, loss: { ...NOTHING_LOST, exportActive: true } });
   });
 
   it("follows isExportRunLive for the export loss, in every status and tracking", () => {
     for (const exportStatus of EXPORT_STATUSES) {
       for (const exportTracking of [false, true]) {
-        const decision = decideQuit(createInput({ exportStatus, exportTracking }));
+        const decision = decideQuit(
+          createInput({ exportStatus, exportTracking }),
+          FAILS,
+        );
         const live = isExportRunLive({
           status: exportStatus,
           tracking: exportTracking,
@@ -240,30 +325,32 @@ describe("decideQuit", () => {
   });
 
   it("asks when a preset draft holds unsaved edits, also with an empty name", () => {
-    expect(decideQuit(createInput({ unsavedPresetName: "Web 1080p" }))).toEqual({
+    expect(decideQuit(createInput({ unsavedPresetName: "Web 1080p" }), FAILS)).toEqual({
       ask: true,
       loss: { ...NOTHING_LOST, unsavedPreset: "Web 1080p" },
     });
-    expect(decideQuit(createInput({ unsavedPresetName: "" }))).toEqual({
+    expect(decideQuit(createInput({ unsavedPresetName: "" }), FAILS)).toEqual({
       ask: true,
       loss: { ...NOTHING_LOST, unsavedPreset: "" },
     });
   });
 
   it("reports every loss together", () => {
-    const decision = decideQuit({
-      timeline: createTimeline({ segmentCount: 2, hasPendingIn: true }),
-      project: MODIFIED_FILE,
-      exportStatus: "running",
-      exportTracking: true,
-      unsavedPresetName: "Archive",
-      queuedExports: 2,
-    });
+    const decision = decideQuit(
+      {
+        timeline: createTimeline({ segmentCount: 2, hasPendingIn: true }),
+        project: MODIFIED_FILE,
+        exportStatus: "running",
+        exportTracking: true,
+        unsavedPresetName: "Archive",
+        queuedExports: 2,
+      },
+      FAILS,
+    );
     expect(decision).toEqual({
       ask: true,
       loss: {
-        project: { fileName: "interview.qcproj", identity: 0 },
-        pendingIn: true,
+        project: projectLoss("interview.qcproj", 0),
         exportActive: true,
         queuedExports: 2,
         unsavedPreset: "Archive",
@@ -274,8 +361,7 @@ describe("decideQuit", () => {
 
 describe("isLossListed", () => {
   const ALL: QuitLoss = {
-    project: { fileName: "interview.qcproj", identity: 0 },
-    pendingIn: true,
+    project: projectLoss("interview.qcproj", 0),
     exportActive: true,
     queuedExports: 2,
     unsavedPreset: "Archive",
@@ -289,15 +375,12 @@ describe("isLossListed", () => {
 
   it("covers the project when the dialog listed the project, whatever its file", () => {
     expect(
-      isLossListed(
-        { ...NOTHING_LOST, project: { fileName: null, identity: 0 } },
-        NOTHING_LOST,
-      ),
+      isLossListed({ ...NOTHING_LOST, project: projectLoss(null, 0) }, NOTHING_LOST),
     ).toBe(false);
     expect(
       isLossListed(
-        { ...NOTHING_LOST, project: { fileName: "other.qcproj", identity: 0 } },
-        { ...NOTHING_LOST, project: { fileName: null, identity: 0 } },
+        { ...NOTHING_LOST, project: projectLoss("other.qcproj", 0) },
+        { ...NOTHING_LOST, project: projectLoss(null, 0) },
       ),
     ).toBe(true);
   });
@@ -305,41 +388,106 @@ describe("isLossListed", () => {
   it("covers the project only when the dialog listed the project with the same identity (ADR 073)", () => {
     const listed: QuitLoss = {
       ...NOTHING_LOST,
-      project: { fileName: "cut.qcproj", identity: 4 },
+      project: projectLoss("cut.qcproj", 4),
     };
     expect(
-      isLossListed(
-        { ...NOTHING_LOST, project: { fileName: "cut.qcproj", identity: 4 } },
-        listed,
-      ),
+      isLossListed({ ...NOTHING_LOST, project: projectLoss("cut.qcproj", 4) }, listed),
     ).toBe(true);
     // The project closed and came back, as after the removal of the last clip and an Undo: the
     // dialog did not show the project that the session holds now.
     expect(
-      isLossListed(
-        { ...NOTHING_LOST, project: { fileName: null, identity: 5 } },
-        listed,
-      ),
+      isLossListed({ ...NOTHING_LOST, project: projectLoss(null, 5) }, listed),
     ).toBe(false);
     expect(
-      isLossListed(
-        { ...NOTHING_LOST, project: { fileName: "cut.qcproj", identity: 5 } },
-        listed,
-      ),
+      isLossListed({ ...NOTHING_LOST, project: projectLoss("cut.qcproj", 5) }, listed),
     ).toBe(false);
   });
 
   it("puts the identity of the project into the loss", () => {
     expect(
-      decideQuit(createInput({ project: { ...MODIFIED_FILE, identity: 7 } })).loss
-        .project,
-    ).toEqual({ fileName: "interview.qcproj", identity: 7 });
+      decideQuit(createInput({ project: { ...MODIFIED_FILE, identity: 7 } }), FAILS)
+        .loss.project,
+    ).toEqual(projectLoss("interview.qcproj", 7));
   });
 
-  it("covers the pending In point and the live export only when the dialog listed them", () => {
-    expect(isLossListed({ ...NOTHING_LOST, pendingIn: true }, NOTHING_LOST)).toBe(
+  it("covers the project only while it has the content that the dialog listed (ADR 089)", () => {
+    const listed: QuitLoss = { ...NOTHING_LOST, project: projectLoss(null, 4) };
+    expect(
+      isLossListed({ ...NOTHING_LOST, project: projectLoss(null, 4) }, listed),
+    ).toBe(true);
+    // "Don't Save", then a change of the content: the answer does not hold any more.
+    const changed = projectLoss(null, 4, "notAutosaved", "content-1" as ProjectContent);
+    expect(isLossListed({ ...NOTHING_LOST, project: changed }, listed)).toBe(false);
+    // A trim that waits is work that the dialog did not show: the answer does not cover it,
+    // although the identity and the content did not change yet.
+    expect(
+      isLossListed(
+        { ...NOTHING_LOST, project: projectLoss(null, 4, "trimWaits") },
+        listed,
+      ),
+    ).toBe(false);
+  });
+
+  it("covers a trim that waits only when the dialog listed it, with no trim released after it (ADR 089)", () => {
+    const trimLoss = (fileName: string | null, releases: number): QuitProjectLoss =>
+      projectLoss(fileName, 4, "trimWaits", CONTENT, false, releases);
+    const listed: QuitLoss = { ...NOTHING_LOST, project: trimLoss(null, 2) };
+    // The same trim still waits: the answer covers it.
+    expect(isLossListed({ ...NOTHING_LOST, project: trimLoss(null, 2) }, listed)).toBe(
+      true,
+    );
+    // A trim was released after the dialog showed: the answer does not cover it.
+    expect(isLossListed({ ...NOTHING_LOST, project: trimLoss(null, 3) }, listed)).toBe(
       false,
     );
+    // A change of the content still ends the answer.
+    expect(
+      isLossListed(
+        {
+          ...NOTHING_LOST,
+          project: projectLoss(
+            null,
+            4,
+            "trimWaits",
+            "content-1" as ProjectContent,
+            false,
+            2,
+          ),
+        },
+        listed,
+      ),
+    ).toBe(false);
+    // The dialog listed the modified file but no trim that waits: a later trim is not covered.
+    const listedFile: QuitLoss = {
+      ...NOTHING_LOST,
+      project: projectLoss("cut.qcproj", 4, "modified", CONTENT, true, 2),
+    };
+    expect(
+      isLossListed(
+        {
+          ...NOTHING_LOST,
+          project: projectLoss("cut.qcproj", 4, "trimWaits", CONTENT, true, 2),
+        },
+        listedFile,
+      ),
+    ).toBe(false);
+    // A dialog that listed a trim that waits covers the project when the trim ended and the
+    // project is a loss for another cause, with the same identity and content.
+    expect(
+      isLossListed({ ...NOTHING_LOST, project: projectLoss(null, 4) }, listed),
+    ).toBe(true);
+  });
+
+  it("puts the number of released trims of the read into the loss (ADR 089)", () => {
+    expect(
+      decideQuit(createInput({ project: UNSAVED_SEGMENTS }), {
+        ...TRIM_WAITS,
+        trimReleases: 3,
+      }).loss.project,
+    ).toEqual(projectLoss(null, 0, "trimWaits", CONTENT, false, 3));
+  });
+
+  it("covers the live export only when the dialog listed it", () => {
     expect(isLossListed({ ...NOTHING_LOST, exportActive: true }, NOTHING_LOST)).toBe(
       false,
     );
@@ -407,6 +555,7 @@ describe("decideClear", () => {
             isModifiedFile: false,
             fileName: "cut.qcproj",
             identity: 0,
+            content: CONTENT,
           },
         }),
       ),
@@ -444,7 +593,6 @@ describe("presentQuitPrompt", () => {
   it("lists every line that applies, in a fixed order", () => {
     const view = presentQuitPrompt({
       project: null,
-      pendingIn: true,
       exportActive: true,
       queuedExports: 2,
       unsavedPreset: "Archive",
@@ -452,7 +600,6 @@ describe("presentQuitPrompt", () => {
     expect(view).toEqual({
       title: { key: "quitGuard.quit.title" },
       lines: [
-        { key: "quitGuard.loss.pendingIn" },
         { key: "quitGuard.loss.export" },
         { key: "quitGuard.loss.queued", values: { count: 2 } },
         { key: "quitGuard.loss.preset", values: { name: "Archive" } },
@@ -463,11 +610,10 @@ describe("presentQuitPrompt", () => {
     });
   });
 
-  it("is the save prompt when the project has changes to save (ADR 072)", () => {
+  it("is the save prompt when the project has work to lose (ADR 072)", () => {
     expect(
       presentQuitPrompt({
-        project: { fileName: "interview.qcproj", identity: 0 },
-        pendingIn: true,
+        project: projectLoss("interview.qcproj", 0),
         exportActive: true,
         queuedExports: 2,
         unsavedPreset: "Archive",
@@ -476,7 +622,6 @@ describe("presentQuitPrompt", () => {
       title: { key: "quitGuard.quit.saveTitle" },
       lines: [
         { key: "quitGuard.project.file", values: { name: "interview.qcproj" } },
-        { key: "quitGuard.loss.pendingIn" },
         { key: "quitGuard.loss.export" },
         { key: "quitGuard.loss.queued", values: { count: 2 } },
         { key: "quitGuard.loss.preset", values: { name: "Archive" } },
@@ -486,10 +631,44 @@ describe("presentQuitPrompt", () => {
       destructive: false,
       discard: { key: "quitGuard.dontSave" },
     });
+    // A project with no file: QuipClip could not confirm that the work is autosaved (ADR 089).
     expect(
-      presentQuitPrompt({ ...NOTHING_LOST, project: { fileName: null, identity: 0 } })
+      presentQuitPrompt({ ...NOTHING_LOST, project: projectLoss(null, 0) }).lines,
+    ).toEqual([
+      { key: "quitGuard.project.noFile" },
+      { key: "quitGuard.project.notAutosaved" },
+    ]);
+  });
+
+  it("says that QuipClip did not get the result of a trim in time (ADR 089)", () => {
+    // No file: the line of no file, then the trim line.
+    expect(
+      presentQuitPrompt({ ...NOTHING_LOST, project: projectLoss(null, 0, "trimWaits") })
         .lines,
-    ).toEqual([{ key: "quitGuard.project.noFile" }]);
+    ).toEqual([
+      { key: "quitGuard.project.noFile" },
+      { key: "quitGuard.project.trimWaits" },
+    ]);
+    // A file that is modified: the line of the file, then the trim line.
+    expect(
+      presentQuitPrompt({
+        ...NOTHING_LOST,
+        project: projectLoss("cut.qcproj", 0, "trimWaits", CONTENT, true),
+      }).lines,
+    ).toEqual([
+      { key: "quitGuard.project.file", values: { name: "cut.qcproj" } },
+      { key: "quitGuard.project.trimWaits" },
+    ]);
+    // A file that is not modified has no changes that are not saved: one line that names the
+    // file and the trim.
+    expect(
+      presentQuitPrompt({
+        ...NOTHING_LOST,
+        project: projectLoss("cut.qcproj", 0, "trimWaits"),
+      }).lines,
+    ).toEqual([
+      { key: "quitGuard.project.fileTrimWaits", values: { name: "cut.qcproj" } },
+    ]);
   });
 
   it("lists only the lines that apply", () => {
@@ -618,13 +797,16 @@ describe("presentOpenPrompt (ADR 072)", () => {
     });
   });
 
-  it("says that a project with no file has no file", () => {
+  it("says that a project with no file has no file, and that QuipClip could not autosave it", () => {
+    // The open asks for a project with no file only when the autosave does not hold its work
+    // (ADR 089).
     expect(presentOpenPrompt({ fileName: null }).lines).toEqual([
       { key: "quitGuard.project.noFile" },
+      { key: "quitGuard.project.notAutosaved" },
     ]);
   });
 
-  it("has the title of a restore before a restore, and the same lines and buttons (ADR 073)", () => {
+  it("has the title of a restore before a restore, and the same lines and buttons (ADR 089)", () => {
     const open = presentOpenPrompt({ fileName: "interview.qcproj" });
     expect(presentOpenPrompt({ fileName: "interview.qcproj" }, true)).toEqual({
       ...open,
@@ -642,7 +824,16 @@ describe("quit guard catalog messages", () => {
     ) => string;
 
     expect(t("quitGuard.quit.title")).toBe("Quit QuipClip?");
-    expect(t("quitGuard.loss.pendingIn")).toBe("The pending In point will be lost.");
+    // ADR 089: the lines of a project with no file and of a trim that waits.
+    expect(t("quitGuard.project.notAutosaved")).toBe(
+      "QuipClip could not confirm that the work is autosaved.",
+    );
+    expect(t("quitGuard.project.trimWaits")).toBe(
+      "QuipClip did not get the result of a segment edge trim in time.",
+    );
+    expect(t("quitGuard.project.fileTrimWaits", { name: "cut.qcproj" })).toBe(
+      "QuipClip did not get the result of a segment edge trim in “cut.qcproj” in time.",
+    );
     expect(t("quitGuard.loss.export")).toBe("The export will stop.");
     expect(t("quitGuard.loss.preset", { name: "Archive" })).toBe(
       "The unsaved changes to “Archive” will be lost.",
@@ -692,6 +883,15 @@ describe("quit guard catalog messages", () => {
     ) => string;
 
     expect(t("quitGuard.quit.title")).toBe("退出 QuipClip？");
+    expect(t("quitGuard.project.notAutosaved")).toBe(
+      "QuipClip 无法确认这些工作已自动保存。",
+    );
+    expect(t("quitGuard.project.trimWaits")).toBe(
+      "QuipClip 未能及时获得片段边缘修剪的结果。",
+    );
+    expect(t("quitGuard.project.fileTrimWaits", { name: "cut.qcproj" })).toBe(
+      "QuipClip 未能及时获得“cut.qcproj”中片段边缘修剪的结果。",
+    );
     expect(t("quitGuard.loss.preset", { name: "Archive" })).toBe(
       "对“Archive”的未保存更改将丢失。",
     );
