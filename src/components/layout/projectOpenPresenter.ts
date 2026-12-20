@@ -87,11 +87,9 @@ export const SEQUENCE_REFUSED_MESSAGE_KEYS = {
  * and Continue Autosave). A code whose message of `load_project` fits reuses it. `read_autosave`
  * never gives the codes of a write, a removal, a number to keep or a document that a write sends;
  * they use the message of an unknown error. An identifier of the wrong form names no entry, so its
- * message is that of a missing entry. The codes of an offer of ADR 073 read the same way.
+ * message is that of a missing entry.
  */
 export const AUTOSAVE_READ_MESSAGE_KEYS = {
-  invalidOfferId: "projectOpen.error.autosave.notFound",
-  offerNotFound: "projectOpen.error.autosave.notFound",
   renameFailed: "projectOpen.error.autosave.renameFailed",
   readFailed: "projectOpen.error.autosave.readFailed",
   writeFailed: "projectOpen.error.load.unknown",
@@ -100,7 +98,6 @@ export const AUTOSAVE_READ_MESSAGE_KEYS = {
   unsupportedRecoveryVersion: "projectOpen.error.autosave.unsupportedVersion",
   documentRefused: "projectOpen.error.load.unknown",
   commandExecutionFailed: "projectOpen.error.load.commandExecutionFailed",
-  missingRestoreState: "projectOpen.error.load.unknown",
   invalidEntryId: "projectOpen.error.autosave.notFound",
   entryNotFound: "projectOpen.error.autosave.notFound",
   invalidKeepCount: "projectOpen.error.load.unknown",

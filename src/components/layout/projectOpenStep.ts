@@ -97,9 +97,9 @@ export interface OtherDialogTests {
  * its first phase, so the dialog is not mounted then. The save prompt of the open shows only
  * after the first test, and the step tests again only after a save, when the prompt is closed.
  *
- * The match prompt (ADR 089) closes its store before it starts an open or a restore, and the step
- * tests only after a wait of its own (the autosave test), so React has drawn that prompt closed
- * by then.
+ * The match prompt and the Autosaves dialog (ADR 089) close their stores before they start an open
+ * or a restore, and the step tests only after a wait of its own (the autosave test), so React has
+ * drawn them closed by then.
  */
 export function isOtherDialogOpen(tests: OtherDialogTests = {}): boolean {
   const hasPageOverlay = tests.hasPageOverlay ?? (() => isPageOverlayOpen());

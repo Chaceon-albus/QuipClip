@@ -240,9 +240,10 @@ pub fn run() {
         if let Ok(directory) = app.path().app_log_dir() {
             cue_trace::set_directory(directory);
         }
-        // The recovery of ADR 073, in the directory `recovery` of the data directory that holds
-        // the settings file (ADR 013). With no data directory, the process is never the owner.
-        // The commands and the page load share it, so the managed value is the `Arc`.
+        // The recovery of ADR 073 and its autosave entries (ADR 089), in the directory
+        // `recovery` of the data directory that holds the settings file (ADR 013). With no data
+        // directory, the process is never the owner. The commands and the page load share it,
+        // so the managed value is the `Arc`.
         let recovery_directory = app
             .path()
             .app_data_dir()
@@ -274,12 +275,6 @@ pub fn run() {
             commands::project::save_project,
             commands::quit::confirm_quit,
             commands::recovery::start_recovery,
-            commands::recovery::list_recovery_offers,
-            commands::recovery::write_recovery,
-            commands::recovery::clear_recovery,
-            commands::recovery::read_recovery,
-            commands::recovery::discard_recovery,
-            commands::recovery::finish_restore,
             commands::recovery::list_autosaves,
             commands::recovery::write_autosave,
             commands::recovery::remove_autosave,
@@ -1176,16 +1171,9 @@ mod tests {
         "load_project",
         "save_project",
         "confirm_quit",
-        // The recovery after an exit that did not ask (ADR 073). No other window holds them.
-        // The clients are in `features/recovery/client.ts`.
+        // The session of the recovery (ADR 073, `features/recovery/client.ts`) and the autosave
+        // entries (ADR 089, `features/recovery/autosaveClient.ts`). No other window holds them.
         "start_recovery",
-        "list_recovery_offers",
-        "write_recovery",
-        "clear_recovery",
-        "read_recovery",
-        "discard_recovery",
-        "finish_restore",
-        // The autosave entries (ADR 089). No other window holds them either.
         "list_autosaves",
         "write_autosave",
         "remove_autosave",
@@ -1284,12 +1272,6 @@ mod tests {
             "load_project",
             "save_project",
             "start_recovery",
-            "list_recovery_offers",
-            "write_recovery",
-            "clear_recovery",
-            "read_recovery",
-            "discard_recovery",
-            "finish_restore",
             "list_autosaves",
             "write_autosave",
             "remove_autosave",

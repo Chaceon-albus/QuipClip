@@ -9,6 +9,7 @@ import { runSaveProjectAction } from "@/features/project/saveAction";
 import { openSettingsWindow } from "@/features/settings/settingsWindowClient";
 import { timelineStore, timelineViewportStore } from "@/features/timeline";
 import { i18n } from "@/i18n";
+import { autosavesDialog } from "./autosavesDialogPage";
 import { openExportFlow } from "./exportFlowController";
 import { readFrameExportSnapshot } from "./frameExportSnapshot";
 import { isPageOverlayOpen } from "./nativeContextMenuState";
@@ -146,6 +147,11 @@ export function runShortcutCommand(command: ShortcutCommand): void {
     case "saveProject":
       // Save or Save As (ADR 072). The action shows the error of a save that failed.
       void runSaveProjectAction(command.mode);
+      return;
+    case "openAutosaves":
+      // The Autosaves dialog (ADR 089), as the Autosaves item of the title bar menu opens it. It
+      // does not open while the quit guard takes no request, as the Open action does nothing then.
+      autosavesDialog.open();
       return;
     case "export":
       // The call of the Export button of the title bar.

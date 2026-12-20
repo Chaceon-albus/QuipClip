@@ -38,7 +38,7 @@ describe("recovery answer validation", () => {
     const local = normalizeRecoveryCommandError(new TypeError("Invalid shape"));
     expect(local.code).toBe("unknown");
     expect(local.detail).toBeUndefined();
-    const known = new RecoveryCommandError({ code: "offerNotFound" });
+    const known = new RecoveryCommandError({ code: "removeFailed" });
     expect(normalizeRecoveryCommandError(known)).toBe(known);
   });
 });

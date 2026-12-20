@@ -401,6 +401,7 @@ describe("the start of the autosave controller", () => {
     await expect(h.controller.listEntries()).resolves.toMatchObject({
       status: "staleSession",
       entries: [],
+      answeredCount: 0,
     });
     await expect(h.controller.findProjectAutosave(FILE.path)).resolves.toMatchObject({
       status: "staleSession",
@@ -987,6 +988,8 @@ describe("the entries to remove", () => {
     expect(matched.entries.map((entry) => entry.summary.id)).toEqual([Y]);
     const listed = await h.controller.listEntries();
     expect(listed.entries.map((entry) => entry.id)).toEqual([Y]);
+    // The count of the backend keeps the discarded entry (the Autosaves dialog reads it).
+    expect(listed.answeredCount).toBe(2);
   });
 
   it("never makes a discarded entry the entry of the project again", async () => {

@@ -1433,7 +1433,7 @@ describe("the restore of an entry (ADR 089)", () => {
     expect(h.loadProject).not.toHaveBeenCalled();
     expect(h.autosave.autosave.findProjectAutosave).not.toHaveBeenCalled();
     expect(h.autosave.autosave.readEntry).toHaveBeenCalledWith(ENTRY.id);
-    // Step 8 chooses the entry. No `finish_restore` exists any more.
+    // Step 8 chooses the entry.
     expect(h.autosave.finish).toHaveBeenCalledWith({
       chosen: ENTRY.id,
       dontSave: false,

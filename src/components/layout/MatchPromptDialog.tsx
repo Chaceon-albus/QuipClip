@@ -8,6 +8,7 @@ import {
   toFocusCandidate,
 } from "@/components/common/focusCandidate";
 import { isInOpenDialog } from "@/components/common/focusTarget";
+import { radioRowTabStop } from "@/components/common/radioRowTabStop";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -47,8 +48,9 @@ const keepOpen = (event: Event) => {
  * It is a modal dialog of the main window: the title bar knows it (`titleBarModal.ts`), and the
  * test "a dialog of the window is open" sees its `role="dialog"` (`MODAL_LAYER_SELECTOR`). The
  * list is a group of radio buttons, not a `listbox`, which would count as a modal layer of its own
- * for that test. The arrow keys select a row. The controller `matchPrompt` decides when it shows,
- * and the presenter `presentMatchPrompt` gives its text.
+ * for that test. The arrow keys select a row. Only the radio button of the selected row is in the
+ * Tab order (`radioRowTabStop`), so the loop of the focus trap comes back to it. The controller
+ * `matchPrompt` decides when it shows, and the presenter `presentMatchPrompt` gives its text.
  *
  * The dialog has no Radix trigger, so it owns the focus return, as the project dialog does. When
  * Continue starts an open, the project dialog keeps the focus.
@@ -80,6 +82,7 @@ export function MatchPromptDialog() {
       : presentMatchPrompt(shownEntries, selected, (writtenAtMs) =>
           formatAutosaveTime(writtenAtMs, language),
         );
+  const tabStop = view === null ? null : radioRowTabStop(view.rows);
 
   const handleOpenChange = (open: boolean) => {
     if (!open && entries !== null) {
@@ -140,6 +143,7 @@ export function MatchPromptDialog() {
                   name="match-prompt-entry"
                   className="mt-1"
                   value={row.id}
+                  tabIndex={row.id === tabStop ? 0 : -1}
                   checked={row.selected}
                   onChange={() => {
                     matchPrompt.select(row.id);

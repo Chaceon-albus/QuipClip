@@ -180,7 +180,11 @@ const INACTIVE_SNAPSHOTS: readonly [string, ShortcutSnapshot][] = [
 ];
 
 /** The actions whose control carries no source condition. */
-const SOURCE_FREE_ACTIONS: readonly ShortcutAction[] = ["openMedia", "openSettings"];
+const SOURCE_FREE_ACTIONS: readonly ShortcutAction[] = [
+  "openMedia",
+  "openAutosaves",
+  "openSettings",
+];
 
 /**
  * The actions whose control needs open media only: Export, and the zoom, which is view state
@@ -2978,6 +2982,27 @@ describe("planShortcutCommand", () => {
           kind: "openSettings",
         });
       }
+    });
+
+    it("opens the Autosaves dialog in every state, as the Open action (ADR 089)", () => {
+      // The dialog itself does nothing while the quit guard takes no request. The plan has no
+      // condition and no trim lock, as Open has none.
+      for (const snapshot of [
+        createSnapshot(),
+        ...INACTIVE_SNAPSHOTS.map(([, s]) => s),
+        { ...createSnapshot(), isTrimDragging: true },
+        { ...createSnapshot(), isTrimArmed: true },
+      ]) {
+        expect(planShortcutCommand("openAutosaves", snapshot)).toEqual({
+          kind: "openAutosaves",
+        });
+        expect(planMenuItemCommand("openAutosaves", snapshot)).toEqual({
+          kind: "openAutosaves",
+        });
+      }
+      expect(planControlCommand("openAutosaves", true, createSnapshot())).toBeNull();
+      expect(TRIM_LOCKED_ACTIONS.has("openAutosaves")).toBe(false);
+      expect(EDGE_PRESS_LOCKED_ACTIONS.has("openAutosaves")).toBe(false);
     });
 
     it("exports whenever media is open, as the Export button does", () => {

@@ -59,6 +59,7 @@ export const SHORTCUT_ACTIONS = [
   "openMedia",
   "saveProject",
   "saveProjectAs",
+  "openAutosaves",
   "export",
   "exportSelectedSegments",
   "exportFrame",
@@ -78,10 +79,13 @@ export type ShortcutAction = (typeof SHORTCUT_ACTIONS)[number];
  *
  * - `saveProjectAs`: Save As…, an item of the File menus (ADR 072). `primary` with Shift and S
  *   is Export Frame (ADR 069).
+ * - `openAutosaves`: Autosaves…, an item of the File menus that opens the Autosaves dialog
+ *   (ADR 089).
  * - `exportSelectedSegments`: Export Selected Segments, an item of the menu of a segment.
  */
 export const UNBOUND_SHORTCUT_ACTIONS = [
   "saveProjectAs",
+  "openAutosaves",
   "exportSelectedSegments",
 ] as const satisfies readonly ShortcutAction[];
 

@@ -24,11 +24,12 @@
  * the gate of the recovery prompt of ADR 073. Otherwise it waits, and it shows when each of them
  * ended. It needs no polling: only while an answer waits and the prompt cannot show, it subscribes
  * to each source that can end the wait (`watch`): the quit guard (`subscribe`), the project
- * dialog, the dialog of a save that failed, the export dialog, an open step of the export that
- * waits, the trim session, the file dialogs of the system, the native context menus, and the
- * document for each other modal layer (`MODAL_LAYER_SELECTOR`, with a `MutationObserver` on the
- * body). Each notification queues one test in a microtask, so a test never sees a store in the
- * middle of a change, such as the moment between the end of a flow and the start of the next one.
+ * dialog, the dialog of a save that failed, the export dialog, the Autosaves dialog, an open step
+ * of the export that waits, the trim session, the file dialogs of the system, the native context
+ * menus, and the document for each other modal layer (`MODAL_LAYER_SELECTOR`, with a
+ * `MutationObserver` on the body). Each notification queues one test in a microtask, so a test
+ * never sees a store in the middle of a change, such as the moment between the end of a flow and
+ * the start of the next one.
  *
  * Three hand-offs would otherwise leave a moment in which the prompt could show and take the place
  * of what the user asked for:
@@ -80,6 +81,10 @@ import { autosaveController } from "@/features/recovery/pageController";
 import type { ImportClipsReport } from "@/features/sequence/importClips";
 import { liveSegments, timelineStore } from "@/features/timeline/store";
 import { subscribeSystemFileDialog } from "@/lib/systemFileDialog";
+import {
+  autosavesDialogStore,
+  isAutosavesDialogOpen,
+} from "./autosavesDialogController";
 import {
   isExportOpenStepWaiting,
   subscribeExportOpenStep,
@@ -520,6 +525,8 @@ export interface MatchPromptFacts {
   readonly saveErrorOpen: boolean;
   /** The export dialog shows. */
   readonly exportDialogOpen: boolean;
+  /** The Autosaves dialog shows (ADR 089). */
+  readonly autosavesDialogOpen: boolean;
   /**
    * An open step of the export waits before it opens the export dialog, as while it checks the
    * source (`isExportOpenStepWaiting`).
@@ -547,6 +554,7 @@ export function canShowMatchPrompt(facts: MatchPromptFacts): boolean {
     !facts.projectDialogOpen &&
     !facts.saveErrorOpen &&
     !facts.exportDialogOpen &&
+    !facts.autosavesDialogOpen &&
     !facts.exportOpenStepWaiting &&
     !facts.nativeMenuOpen &&
     !facts.otherDialogOpen
@@ -602,6 +610,7 @@ function pageMatchPromptDependencies(): MatchPromptDependencies {
         projectDialogOpen: quitGuard.openStep.store.getState().phase.kind !== "idle",
         saveErrorOpen: projectSaveErrorStore.getState().error !== null,
         exportDialogOpen: exportPanelStore.getState().open,
+        autosavesDialogOpen: isAutosavesDialogOpen(autosavesDialogStore.getState()),
         exportOpenStepWaiting: isExportOpenStepWaiting(),
         nativeMenuOpen:
           nativeContextMenuState.isOpen() || nativeContextMenuState.isChoicePending(),
@@ -614,6 +623,7 @@ function pageMatchPromptDependencies(): MatchPromptDependencies {
           (next) => quitGuard.openStep.store.subscribe(next),
           (next) => projectSaveErrorStore.subscribe(next),
           (next) => exportPanelStore.subscribe(next),
+          (next) => autosavesDialogStore.subscribe(next),
           subscribeExportOpenStep,
           (next) => segmentTrimSession.subscribe(next),
           subscribeSystemFileDialog,

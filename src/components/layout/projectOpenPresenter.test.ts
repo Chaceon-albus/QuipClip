@@ -501,7 +501,7 @@ describe("presentProjectOpen for a restore (ADR 089)", () => {
           error: {
             kind: "autosaveReadFailed",
             status: "failed",
-            error: new AutosaveCommandError({ code: "offerNotFound" }),
+            error: new AutosaveCommandError({ code: "entryNotFound" }),
           },
         }),
       ),

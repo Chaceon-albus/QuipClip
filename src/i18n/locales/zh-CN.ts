@@ -23,6 +23,7 @@ export const zhCN: TranslationCatalog = {
       openMedia: "打开…",
       save: "保存",
       saveAs: "另存为…",
+      autosaves: "自动保存…",
       export: "导出…",
     },
     action: {
@@ -470,6 +471,10 @@ export const zhCN: TranslationCatalog = {
       frames: "帧（HH:MM:SS:FF）",
       milliseconds: "毫秒（HH:MM:SS.mmm）",
       hint: "帧率可变或未知的源始终显示毫秒。",
+    },
+    autosaveCount: {
+      label: "保留的自动保存数量",
+      hint: "自动保存的数量超过此数量时，QuipClip 会在每次自动保存后删除较早的自动保存。",
     },
     waveformCache: {
       label: "波形缓存",
@@ -1232,5 +1237,27 @@ export const zhCN: TranslationCatalog = {
     segments_other: "{{count}} 个片段",
     continue: "继续",
     notNow: "以后再说",
+  },
+  autosaves: {
+    title: "自动保存",
+    intro: "QuipClip 会保留每个最近项目的最新工作。请选择要恢复的工作。",
+    loading: "正在读取自动保存…",
+    empty: "没有可恢复的自动保存。",
+    unavailable: "自动保存当前不可用。",
+    incomplete: "QuipClip 无法读取部分自动保存。",
+    noFile: "没有文件的项目",
+    savedAt: "自动保存于：{{time}}",
+    // Chinese selects the `other` plural category for every count, so it has no `_one` form.
+    segments_other: "{{count}} 个片段",
+    sources_other: "{{count}} 个视频：{{names}}",
+    restore: "恢复",
+    delete: "删除",
+    deleteConfirm: {
+      title: "是否删除此自动保存？",
+      file: "QuipClip 将删除“{{name}}”的自动保存（{{time}}）。此操作无法撤销。",
+      noFile:
+        "此项目没有文件。QuipClip 将删除该项目在 {{time}} 的自动保存。此操作无法撤销。",
+      confirm: "删除",
+    },
   },
 };

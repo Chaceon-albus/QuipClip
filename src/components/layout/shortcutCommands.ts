@@ -335,6 +335,8 @@ export type ShortcutCommand =
   | { readonly kind: "openMedia" }
   /** Save (`save`) or Save As (`saveAs`) of the project (ADR 072). */
   | { readonly kind: "saveProject"; readonly mode: "save" | "saveAs" }
+  /** Opens the Autosaves dialog (ADR 089). */
+  | { readonly kind: "openAutosaves" }
   | { readonly kind: "export" }
   | {
       readonly kind: "exportSelectedSegments";
@@ -1233,6 +1235,11 @@ export function planShortcutCommand(
       return canSaveProject(timeline.clips.length)
         ? { kind: "saveProject", mode: action === "saveProject" ? "save" : "saveAs" }
         : null;
+
+    case "openAutosaves":
+      // The Autosaves dialog (ADR 089) has the conditions of the Open action: none here. The
+      // dialog does not open while the quit guard takes no request (`autosavesDialog.open`).
+      return { kind: "openAutosaves" };
 
     case "export":
       return canExportMedia(hasMedia) ? { kind: "export" } : null;

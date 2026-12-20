@@ -813,7 +813,7 @@ fn the_files_of_adr_073_become_entries_at_the_first_command() {
 }
 
 #[test]
-fn each_autosave_command_migrates_and_no_command_of_adr_073_does() {
+fn each_autosave_command_migrates_the_files_of_adr_073() {
     let commands: [(&str, fn(&Recovery, &str)); 6] = [
         ("list", |recovery, token| {
             recovery.list_autosaves(token);
@@ -845,33 +845,6 @@ fn each_autosave_command_migrates_and_no_command_of_adr_073_does() {
         assert!(!directory.current().exists(), "{name}");
         assert!(entry_ids(&directory).len() >= 2, "{name}");
     }
-
-    // The list of ADR 073 renames `current.json` of another session to an offer, as before, and
-    // it makes no entry.
-    let directory = TestDirectory::new();
-    put_recovery_file(&directory.offer(A), None, 1_000);
-    put_recovery_file(&directory.current(), None, 2_000);
-    let (recovery, token) = new_recovery(&directory);
-    assert_eq!(recovery.list_offers(&token).offers.len(), 2);
-    assert!(entry_ids(&directory).is_empty());
-    assert!(directory.offer(A).is_file());
-}
-
-#[test]
-fn a_current_file_of_this_session_becomes_an_entry_too() {
-    let directory = TestDirectory::new();
-    let recovery = Arc::new(Recovery::new(Some(directory.recovery())));
-    let token = session_token(&recovery);
-    // The page of ADR 073 wrote `current.json` with this token.
-    recovery.write(&token, Some("/old.qcproj"), project_value());
-    assert!(directory.current().is_file());
-
-    let list = recovery.list_autosaves(&token);
-    assert_eq!(list.entries.len(), 1);
-    assert!(!directory.current().exists());
-    // The end has no `current.json` of the session to remove, and it leaves the entry.
-    assert_eq!(recovery.end(Some(&token)), EndOutcome::NothingToRemove);
-    assert_eq!(entry_ids(&directory), [list.entries[0].id.clone()]);
 }
 
 #[cfg(unix)]
@@ -2168,7 +2141,7 @@ fn the_end_of_an_old_page_removes_nothing() {
         EndOutcome::NotTheSession
     );
     assert_eq!(entry_ids(&directory), [A]);
-    // The new page names no entry and wrote no `current.json`.
+    // The new page names no entry.
     let new = session_token(&recovery);
     assert_eq!(
         recovery.end_discarding(Some(&new), &[]),
@@ -2193,20 +2166,6 @@ fn the_end_of_a_process_that_is_not_the_owner_removes_nothing() {
         EndOutcome::NothingToRemove
     );
     assert_eq!(entry_ids(&directory), [A]);
-}
-
-#[test]
-fn the_end_removes_current_json_of_the_session_and_the_named_entries_together() {
-    let directory = TestDirectory::new();
-    let recovery = Arc::new(Recovery::new(Some(directory.recovery())));
-    let token = session_token(&recovery);
-    recovery.write(&token, None, project_value());
-    put_entry(&directory, A, plain_work(), 1_000);
-    assert_eq!(
-        recovery.end_discarding(Some(&token), &[A.to_owned(), B.to_owned()]),
-        EndOutcome::Removed
-    );
-    assert!(file_names(&directory).is_empty());
 }
 
 #[test]
@@ -2262,7 +2221,6 @@ fn the_end_tries_each_refused_removal_in_turn_until_its_budget_ends() {
 
     let started = Instant::now();
     let outcome = recovery.remove_at_end(
-        crate::recovery::parse_token(&token).unwrap(),
         &[A.to_owned(), B.to_owned()],
         Instant::now() + Duration::from_millis(100),
         refuse_a,

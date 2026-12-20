@@ -10,7 +10,7 @@ import type { ProjectCommandError } from "@/features/project/types";
  * What an entry holds after a command that changes it (`CurrentFile` in Rust). The commands of
  * ADR 073 answered it for `current.json`.
  *
- * - `written`: the state that this command wrote.
+ * - `written`: the work that this command wrote.
  * - `nothing`: no file.
  * - `notKnown`: a step failed and the backend cannot say, or the process is not the owner.
  */
@@ -45,8 +45,6 @@ export type RecoveryStatusWithoutDocument = Exclude<RecoveryStatus, "refused">;
 
 /** Error codes of the Rust recovery commands (`RecoveryErrorCode` in Rust). */
 export const BACKEND_RECOVERY_ERROR_CODES = [
-  "invalidOfferId",
-  "offerNotFound",
   "renameFailed",
   "readFailed",
   "writeFailed",
@@ -55,8 +53,6 @@ export const BACKEND_RECOVERY_ERROR_CODES = [
   "unsupportedRecoveryVersion",
   "documentRefused",
   "commandExecutionFailed",
-  // `finish_restore` came with no `state` argument. Only an explicit null means "nothing".
-  "missingRestoreState",
 ] as const;
 
 export type BackendRecoveryErrorCode = (typeof BACKEND_RECOVERY_ERROR_CODES)[number];

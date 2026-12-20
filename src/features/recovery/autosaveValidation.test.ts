@@ -160,8 +160,8 @@ describe("the change answer of write_autosave and remove_autosave", () => {
       [failed("removeFailed"), "write"],
       [failed("readFailed"), "write"],
       [failed("entryNotFound"), "remove"],
-      [failed("invalidOfferId"), "write"],
-      [failed("missingRestoreState"), "write"],
+      [failed("invalidRecoveryFile"), "write"],
+      [failed("unsupportedRecoveryVersion"), "write"],
       // Rust sends documentRefused only with refused.
       [failed("documentRefused", true, { code: "tooLarge" }), "write"],
       // Only commandExecutionFailed comes with no owner, and it never comes with the owner.

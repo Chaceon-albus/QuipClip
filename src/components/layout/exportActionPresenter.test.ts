@@ -254,19 +254,22 @@ describe("the export action keys", () => {
     }
   });
 
-  it("list the items of the File menu, with Save and Save As after the Open item (ADR 072)", () => {
+  it("list the items of the File menu, with Save and Save As after the Open item (ADR 072) and Autosaves after Save As (ADR 089)", () => {
     for (const catalog of [en, zhCN]) {
       expect(Object.keys(catalog.titleBar.menu)).toEqual([
         "file",
         "openMedia",
         "save",
         "saveAs",
+        "autosaves",
         "export",
       ]);
     }
     expect(en.titleBar.menu.save).toBe("Save");
     expect(en.titleBar.menu.saveAs).toBe("Save As…");
+    expect(en.titleBar.menu.autosaves).toBe("Autosaves…");
     expect(zhCN.titleBar.menu.save).toBe("保存");
     expect(zhCN.titleBar.menu.saveAs).toBe("另存为…");
+    expect(zhCN.titleBar.menu.autosaves).toBe("自动保存…");
   });
 });

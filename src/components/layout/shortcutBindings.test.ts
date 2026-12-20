@@ -413,10 +413,12 @@ describe("shortcutBindings", () => {
       }
     });
 
-    it("names Save As and Export Selected Segments as the actions with no binding (ADR 067)", () => {
+    it("names Save As, Autosaves and Export Selected Segments as the actions with no binding (ADR 067)", () => {
       // ADR 072: primary with Shift and S stays Export Frame (ADR 069), so Save As has no key.
+      // ADR 089: the item that opens the Autosaves dialog has no key either.
       expect(UNBOUND_SHORTCUT_ACTIONS).toStrictEqual([
         "saveProjectAs",
+        "openAutosaves",
         "exportSelectedSegments",
       ]);
       for (const action of UNBOUND_SHORTCUT_ACTIONS) {

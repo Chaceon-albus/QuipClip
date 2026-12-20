@@ -9,7 +9,13 @@ import {
 } from "@/components/ui/select";
 import { createLanguageMenuController } from "@/components/layout/languageMenuController";
 import {
+  AUTOSAVE_COUNTS,
+  isAutosaveCount,
+  useAutosaveCountPreference,
+} from "@/features/settings/autosaveCountPreference";
+import {
   broadcastLanguagePreference,
+  changeAutosaveCount,
   changeThemePreference,
   changeTimecodeFormat,
 } from "@/features/settings/preferenceSync";
@@ -43,6 +49,7 @@ export function GeneralSection() {
       <LanguageField />
       <AppearanceField />
       <TimecodeField />
+      <AutosaveCountField />
       <WaveformCacheField />
     </section>
   );
@@ -185,6 +192,52 @@ function TimecodeField() {
       </Select>
       <p id={hintId} className="text-xs text-muted-foreground">
         {t("settings.timecode.hint")}
+      </p>
+    </div>
+  );
+}
+
+/**
+ * The number of autosaves to keep (ADR 089, "The number to keep"): a choice of 5, 10, 20, 50 and
+ * 100, with 20 by default. Like the timecode format, it lives in web view storage and not in the
+ * settings file. A change applies at once in this window, and it goes to the main window
+ * (`preferenceSync.ts`), which sends it with each write of an autosave.
+ */
+function AutosaveCountField() {
+  const { t } = useTranslation();
+  const triggerId = useId();
+  const hintId = useId();
+  const count = useAutosaveCountPreference((state) => state.count);
+
+  const handleCountChange = (value: string) => {
+    if (isAutosaveCount(value)) {
+      changeAutosaveCount(value);
+    }
+  };
+
+  return (
+    <div className="space-y-1">
+      <label htmlFor={triggerId} className="text-xs font-medium text-muted-foreground">
+        {t("settings.autosaveCount.label")}
+      </label>
+      <Select value={count} onValueChange={handleCountChange}>
+        <SelectTrigger
+          id={triggerId}
+          aria-describedby={hintId}
+          className="w-64 max-w-full"
+        >
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {AUTOSAVE_COUNTS.map((value) => (
+            <SelectItem key={value} value={value}>
+              {value}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      <p id={hintId} className="text-xs text-muted-foreground">
+        {t("settings.autosaveCount.hint")}
       </p>
     </div>
   );

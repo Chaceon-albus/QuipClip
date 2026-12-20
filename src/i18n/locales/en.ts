@@ -24,6 +24,9 @@ export const en = {
       // opens the save dialog.
       save: "Save",
       saveAs: "Save As…",
+      // The item after Save As that opens the Autosaves dialog (ADR 089), the list of the
+      // autosaves of QuipClip. It has the ellipsis, because it always opens a dialog.
+      autosaves: "Autosaves…",
       export: "Export…",
     },
     action: {
@@ -754,6 +757,15 @@ export const en = {
       frames: "Frames (HH:MM:SS:FF)",
       milliseconds: "Milliseconds (HH:MM:SS.mmm)",
       hint: "A source with a variable or unknown frame rate always shows milliseconds.",
+    },
+    // The number of autosaves that QuipClip keeps (ADR 089). The choice shows the numbers 5, 10,
+    // 20, 50 and 100, with no text. The default is 20. `hint` is the line under the choice. After
+    // each autosave, QuipClip deletes older autosaves when there are more than this number. It
+    // keeps some older autosaves, such as one with unsaved changes of the same project file or one
+    // that it cannot read, so `hint` says "older ones" and not "the oldest ones".
+    autosaveCount: {
+      label: "Autosaves to Keep",
+      hint: "When there are more autosaves than this number, QuipClip deletes older ones after each autosave.",
     },
     // The cache of the waveforms that the clip menu shows (ADR 056). {{size}} and {{limit}} are
     // sizes such as "12.4 MB", {{count}} the number of cached waveforms. `clear` deletes them
@@ -1772,5 +1784,45 @@ export const en = {
     segments_other: "{{count}} segments",
     continue: "Continue",
     notNow: "Not Now",
+  },
+  // The Autosaves dialog (ADR 089). The item "Autosaves…" of the File menu opens it. It lists the
+  // autosaves of QuipClip, the newest first, but not the autosave of the open project. `title` is
+  // also the accessible name of the list. The line under the title is one of these messages:
+  // `intro` while the list has rows, `empty` when no autosave is left to restore, `loading` while
+  // QuipClip reads the autosaves, and `unavailable` when another QuipClip process uses the
+  // autosaves or when the read failed. `incomplete` is a line under the list when QuipClip read
+  // only some autosaves. Each row has the name of the project file of the autosave or `noFile`,
+  // then `savedAt`, `segments` and `sources`. {{time}} is the date and the time of the autosave,
+  // in the format of the language. In `sources`, {{count}} is the number of videos, and {{names}}
+  // is the list of their file names in the list format of the language, such as "a.mp4, b.mp4,
+  // and c.mp4". A row with no video has no `sources` line. "Restore" closes the dialog and restores the selected work. "Delete"
+  // asks with `deleteConfirm` first.
+  autosaves: {
+    title: "Autosaves",
+    intro:
+      "QuipClip keeps the latest work of each recent project. Select the work to restore.",
+    loading: "Reading the autosaves…",
+    empty: "There is no autosave to restore.",
+    unavailable: "The autosaves are not available now.",
+    incomplete: "QuipClip could not read some autosaves.",
+    noFile: "Project with no file",
+    savedAt: "Autosaved: {{time}}",
+    segments_one: "{{count}} segment",
+    segments_other: "{{count}} segments",
+    sources_one: "{{count}} video: {{names}}",
+    sources_other: "{{count}} videos: {{names}}",
+    restore: "Restore",
+    delete: "Delete",
+    // The confirm of Delete. Cancel has the default focus. {{name}} is the name of the project
+    // file of the autosave, such as "interview.qcproj". `noFile` is for a project with no file;
+    // "its autosave" is the autosave of that project. {{time}} is the date and the time of the
+    // autosave, in the format of the language.
+    deleteConfirm: {
+      title: "Delete the autosave?",
+      file: "QuipClip will delete the autosave of “{{name}}” from {{time}}. You cannot undo this.",
+      noFile:
+        "This project has no file. QuipClip will delete its autosave from {{time}}. You cannot undo this.",
+      confirm: "Delete",
+    },
   },
 } as const;

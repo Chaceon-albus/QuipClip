@@ -10,9 +10,8 @@
 //! commands, and the end of the recovery at a confirmed quit. That end also removes the entries
 //! that the quit names ([`Recovery::end_discarding`]).
 //!
-//! The first step of each command of this module is the migration of the files of ADR 073: each
-//! offer `offer-<id>.json` and `current.json` get the name of an entry. The commands of ADR 073
-//! do not run it, so a page that still calls them keeps its files.
+//! The first step of each command of this module is the migration of the files of ADR 073 that an
+//! earlier build wrote: each offer `offer-<id>.json` and `current.json` get the name of an entry.
 //!
 //! A step that reads a file outside the directory, such as the revision of the project file of
 //! an entry or the file of a source, runs after the command lock is released. So a slow share cannot
@@ -177,8 +176,7 @@ impl<T> EntriesAnswer<T> {
 }
 
 /// The entry that `read_autosave` read. `candidates` has the shape of the candidates of
-/// `load_project`: one list for each source, here with one path, the `path` of the source, as
-/// `read_recovery` gives them (ADR 073).
+/// `load_project`: one list for each source, here with one path, the `path` of the source.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutosaveEntry {
@@ -339,15 +337,15 @@ impl ProjectRevisions {
 }
 
 impl Recovery {
-    /// `list_autosaves`: removes the temporary files that a write leaves, of an entry or of
-    /// `current.json`, removes each entry that is not valid, and lists the valid entries, the
-    /// newest first.
+    /// `list_autosaves`: removes the temporary files that a write leaves, of an entry or of the
+    /// `current.json` of an earlier build, removes each entry that is not valid, and lists the
+    /// valid entries, the newest first.
     pub fn list_autosaves(&self, token: &str) -> AutosaveListAnswer {
-        let mut entered = match self.enter(token) {
+        let entered = match self.enter(token) {
             Ok(entered) => entered,
             Err((owner, status)) => return AutosaveListAnswer::closed(owner, status),
         };
-        if let Err(error) = migrate(&mut entered) {
+        if let Err(error) = migrate(&entered) {
             return AutosaveListAnswer::failed(error);
         }
         let scanned = scan_entries(entered.directory, self.project_limit, true, |found| {
@@ -391,7 +389,7 @@ impl Recovery {
         keep: &serde_json::Value,
         work: serde_json::Value,
     ) -> ChangeAnswer {
-        let mut entered = match self.enter(token) {
+        let entered = match self.enter(token) {
             Ok(entered) => entered,
             Err((owner, status)) => return ChangeAnswer::closed(owner, status),
         };
@@ -407,7 +405,7 @@ impl Recovery {
                 RecoveryError::new(RecoveryErrorCode::InvalidKeepCount),
             );
         };
-        if let Err(error) = migrate(&mut entered) {
+        if let Err(error) = migrate(&entered) {
             return ChangeAnswer::failed(CurrentFile::NotKnown, error);
         }
         match entry::encode_work(work, self.project_limit) {
@@ -458,7 +456,7 @@ impl Recovery {
 
     /// `remove_autosave`: removes the entry `id`. An entry that is already gone is a success.
     pub fn remove_autosave(&self, token: &str, id: &str) -> ChangeAnswer {
-        let mut entered = match self.enter(token) {
+        let entered = match self.enter(token) {
             Ok(entered) => entered,
             Err((owner, status)) => return ChangeAnswer::closed(owner, status),
         };
@@ -468,7 +466,7 @@ impl Recovery {
                 RecoveryError::new(RecoveryErrorCode::InvalidEntryId),
             );
         }
-        if let Err(error) = migrate(&mut entered) {
+        if let Err(error) = migrate(&entered) {
             return ChangeAnswer::failed(CurrentFile::NotKnown, error);
         }
         match remove_if_present(&entered.directory.join(entry::entry_file_name(id))) {
@@ -483,7 +481,7 @@ impl Recovery {
     /// `read_autosave`: reads and validates the entry `id`, and answers its summary, its
     /// document and the candidates of its sources.
     pub fn read_autosave(&self, token: &str, id: &str) -> AutosaveReadAnswer {
-        let mut entered = match self.enter(token) {
+        let entered = match self.enter(token) {
             Ok(entered) => entered,
             Err((owner, status)) => return AutosaveReadAnswer::closed(owner, status),
         };
@@ -492,7 +490,7 @@ impl Recovery {
                 RecoveryErrorCode::InvalidEntryId,
             ));
         }
-        if let Err(error) = migrate(&mut entered) {
+        if let Err(error) = migrate(&entered) {
             return AutosaveReadAnswer::failed(error);
         }
         let read = entry::read(
@@ -544,11 +542,11 @@ impl Recovery {
     /// [`CheckedEntry`]). The caller checks the files of the sources, and
     /// [`SourceMatchPlan::finish`] makes the answer.
     pub fn plan_source_match(&self, token: &str, paths: &[String]) -> SourceMatchPlan {
-        let mut entered = match self.enter(token) {
+        let entered = match self.enter(token) {
             Ok(entered) => entered,
             Err((owner, status)) => return SourceMatchPlan::closed(owner, status),
         };
-        if let Err(error) = migrate(&mut entered) {
+        if let Err(error) = migrate(&entered) {
             return SourceMatchPlan::failed(error);
         }
         let wanted: HashSet<&str> = paths.iter().map(String::as_str).collect();
@@ -601,11 +599,11 @@ impl Recovery {
     /// page compares the `fileRevision` of each with the revision that `load_project` answered.
     /// The command reads no file outside the directory.
     pub fn find_project_autosave(&self, token: &str, file: &str) -> FindAnswer {
-        let mut entered = match self.enter(token) {
+        let entered = match self.enter(token) {
             Ok(entered) => entered,
             Err((owner, status)) => return EntriesAnswer::closed(owner, status),
         };
-        if let Err(error) = migrate(&mut entered) {
+        if let Err(error) = migrate(&entered) {
             return EntriesAnswer::failed(error);
         }
         let scanned = scan_entries(entered.directory, self.project_limit, false, |found| {
@@ -705,9 +703,8 @@ fn revision_now(file: &str) -> Option<String> {
     project::read_file_revision(opened).ok()
 }
 
-/// Gives the files of ADR 073 the names of entries (ADR 089). It is the first step of each
-/// command of this module, in place of the step of ADR 073 that gives `current.json` the name of
-/// an offer.
+/// Gives the files of ADR 073 that an earlier build left the names of entries (ADR 089). It is
+/// the first step of each command of this module.
 ///
 /// - Each offer `offer-<id>.json` gets the name `entry-<id>.json`, or the name of an entry with
 ///   a new identifier when that name exists.
@@ -716,7 +713,7 @@ fn revision_now(file: &str) -> Option<String> {
 /// A rename keeps the time of the last write of the file, so the time of the entry is the time
 /// of the offer. Only a file is a file of ADR 073. When a step fails, the migration stops, and
 /// the command changes nothing more and answers `renameFailed`.
-fn migrate(entered: &mut Entered<'_>) -> Result<(), RecoveryError> {
+fn migrate(entered: &Entered<'_>) -> Result<(), RecoveryError> {
     let rename_failed =
         |error: &io::Error| RecoveryError::io(RecoveryErrorCode::RenameFailed, error);
     let directory = entered.directory;
@@ -751,9 +748,6 @@ fn migrate(entered: &mut Entered<'_>) -> Result<(), RecoveryError> {
         Ok(metadata) if metadata.is_file() => {
             let target = new_entry_path(directory).map_err(|error| rename_failed(&error))?;
             fs::rename(&current, &target).map_err(|error| rename_failed(&error))?;
-            // The file is an entry now, so the end of the recovery has no `current.json` of
-            // this session to remove.
-            entered.state.writer = None;
         }
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -789,8 +783,8 @@ fn new_entry_path(directory: &Path) -> io::Result<PathBuf> {
 /// reads the next entry, so a command never holds the documents of all the entries at once.
 ///
 /// With `clean`, as `list_autosaves` does, it also removes each temporary file that a write of
-/// an entry or of `current.json` left, and each entry that is not valid. It removes no other
-/// file that it does not know. Without `clean`, it changes no file.
+/// an entry, or of the `current.json` of an earlier build, left, and each entry that is not
+/// valid. It removes no other file that it does not know. Without `clean`, it changes no file.
 ///
 /// The outer error is a directory that could not be read. A failure of one entry goes to
 /// [`Scanned::error`], and the scan goes on: an entry that could not be read stays, and so does

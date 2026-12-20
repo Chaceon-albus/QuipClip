@@ -122,8 +122,8 @@ struct EntryFileIn {
 }
 
 /// The work that `write_autosave` writes, as the page sends it: `{ file, fileRevision,
-/// proposedPath, saved, project }`. The core reads it from the JSON of the page itself, so work of a wrong shape is a
-/// refused document, as a state of a wrong shape is in `finish_restore` (ADR 073).
+/// proposedPath, saved, project }`. The core reads it from the JSON of the page itself, so work
+/// of a wrong shape is a refused document.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WorkIn {

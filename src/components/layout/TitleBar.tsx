@@ -46,6 +46,10 @@ import { splitFileName } from "@/lib/fileName";
 import { isMacOS } from "@/lib/platform";
 import { TITLE_BAR_FILE_MENU_MARKER, TITLE_BAR_MARKER } from "@/lib/titleBar";
 import { cn } from "@/lib/utils";
+import {
+  autosavesDialogStore,
+  isAutosavesDialogOpen,
+} from "./autosavesDialogController";
 import { presentExportAction, type ExportActionLabel } from "./exportActionPresenter";
 import { openExportFlow } from "./exportFlowController";
 import { quitGuard } from "./quitGuardController";
@@ -147,6 +151,7 @@ export function TitleBar() {
     matchPrompt.store,
     (state) => state.entries !== null,
   );
+  const autosavesOpen = useStore(autosavesDialogStore, isAutosavesDialogOpen);
   // While a dialog of this window is open, the bar takes the pointer for the window drag and
   // the window buttons, and the File menu and Export do not (`titleBarModal.ts`).
   const modal = presentTitleBarModal({
@@ -155,6 +160,7 @@ export function TitleBar() {
     saveErrorOpen,
     projectOpenOpen,
     matchPromptOpen,
+    autosavesOpen,
   });
   // The key names come from the binding table (ADR 026). Save As has no key (ADR 072).
   const shortcutOf = useShortcutLabels();
@@ -266,6 +272,12 @@ export function TitleBar() {
 
   const handleSaveAs = () => {
     runMenuAction("saveProjectAs");
+  };
+
+  // The Autosaves dialog (ADR 089). The item is always enabled, as Open is: the dialog does not
+  // open in the cases in which the Open action does nothing (`autosavesDialog.open`).
+  const handleAutosaves = () => {
+    runMenuAction("openAutosaves");
   };
 
   const handleMinimize = () => {
@@ -387,6 +399,10 @@ export function TitleBar() {
             </DropdownMenuItem>
             <DropdownMenuItem disabled={!canSaveAs} onClick={handleSaveAs}>
               {t("titleBar.menu.saveAs")}
+            </DropdownMenuItem>
+            {/* The list of the autosaves (ADR 089). It has no key. */}
+            <DropdownMenuItem onClick={handleAutosaves}>
+              {t("titleBar.menu.autosaves")}
             </DropdownMenuItem>
             <DropdownMenuSeparator />
             <DropdownMenuItem

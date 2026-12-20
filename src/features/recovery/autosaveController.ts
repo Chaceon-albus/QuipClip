@@ -133,6 +133,16 @@ export type AutosaveState =
 /** The written state: what the entry of the project holds, as far as the page knows. */
 export type AutosaveWrittenState = AutosaveState | { readonly kind: "notKnown" };
 
+/**
+ * The answer of `listEntries`: the answer of `list_autosaves` with no discarded entry.
+ * `answeredCount` is the number of entries that the backend answered, the discarded entries
+ * included, so a reader can tell a list that gave no entry from a list whose entries are all
+ * discarded (ADR 089, "The Autosaves dialog").
+ */
+export type AutosaveListAnswer = AutosaveListResult & {
+  readonly answeredCount: number;
+};
+
 /** The clients of the commands. Each one defaults to the client of `autosaveClient.ts`. */
 export interface AutosaveClients {
   readonly startRecovery: () => Promise<RecoveryStartResult>;
@@ -292,11 +302,12 @@ export interface AutosaveController {
    */
   readonly readEntry: (id: string) => Promise<AutosaveReadResult>;
   /**
-   * Puts `list_autosaves` in the line, and answers its answer with no discarded entry. With no
-   * token, during a hold, or after `close` or a stale token, it sends nothing and answers
-   * `staleSession`.
+   * Puts `list_autosaves` in the line, and answers its answer with no discarded entry.
+   * `answeredCount` gives the number of entries that the backend answered, the discarded entries
+   * included. With no token, during a hold, or after `close` or a stale token, it sends nothing
+   * and answers `staleSession`.
    */
-  readonly listEntries: () => Promise<AutosaveListResult>;
+  readonly listEntries: () => Promise<AutosaveListAnswer>;
   /**
    * Sends `find_project_autosave` for the canonical path `file`, outside the line, and answers its
    * answer with no discarded entry. With no token, during a hold, or after `close` or a stale
@@ -348,8 +359,14 @@ function staleEntries(): AutosaveFindResult & AutosaveMatchResult {
 }
 
 /** The answer of a list that the controller did not send. */
-function staleList(): AutosaveListResult {
-  return { owner: false, status: "staleSession", complete: false, entries: [] };
+function staleList(): AutosaveListAnswer {
+  return {
+    owner: false,
+    status: "staleSession",
+    complete: false,
+    entries: [],
+    answeredCount: 0,
+  };
 }
 
 /**
@@ -485,7 +502,7 @@ type LineEntry =
     }
   | {
       readonly kind: "list";
-      readonly done: (result: AutosaveListResult) => void;
+      readonly done: (result: AutosaveListAnswer) => void;
     };
 
 /** The answer of a change command that rejected. */
@@ -1058,7 +1075,7 @@ export function createAutosaveController(
     return result;
   };
 
-  const runList = async (current: string): Promise<AutosaveListResult> => {
+  const runList = async (current: string): Promise<AutosaveListAnswer> => {
     let result: AutosaveListResult;
     try {
       result = await clients.listAutosaves(current);
@@ -1068,7 +1085,11 @@ export function createAutosaveController(
     if (result.status === "staleSession") {
       stop();
     }
-    return { ...result, entries: result.entries.filter((e) => !discarded.has(e.id)) };
+    return {
+      ...result,
+      entries: result.entries.filter((e) => !discarded.has(e.id)),
+      answeredCount: result.entries.length,
+    };
   };
 
   /** Runs one entry of the line. It never rejects. */

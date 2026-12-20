@@ -115,6 +115,7 @@ describe("parseNativeMenuAction", () => {
     expect(parseNativeMenuAction("openMedia")).toBe("openMedia");
     expect(parseNativeMenuAction("saveProject")).toBe("saveProject");
     expect(parseNativeMenuAction("saveProjectAs")).toBe("saveProjectAs");
+    expect(parseNativeMenuAction("openAutosaves")).toBe("openAutosaves");
     expect(parseNativeMenuAction("export")).toBe("export");
     expect(parseNativeMenuAction("exportFrame")).toBe("exportFrame");
   });
@@ -139,6 +140,12 @@ describe("planNativeMenuCommand", () => {
   it("opens media with no condition", () => {
     expect(planNativeMenuCommand("openMedia", FREE, createSnapshot(null))).toEqual({
       kind: "openMedia",
+    });
+  });
+
+  it("opens the Autosaves dialog with no condition, as Open (ADR 089)", () => {
+    expect(planNativeMenuCommand("openAutosaves", FREE, createSnapshot(null))).toEqual({
+      kind: "openAutosaves",
     });
   });
 
@@ -293,6 +300,7 @@ describe("the command items of the Rust menu", () => {
     expect(labels.get("openMedia")).toBe(en.titleBar.menu.openMedia);
     expect(labels.get("saveProject")).toBe(en.titleBar.menu.save);
     expect(labels.get("saveProjectAs")).toBe(en.titleBar.menu.saveAs);
+    expect(labels.get("openAutosaves")).toBe(en.titleBar.menu.autosaves);
     expect(labels.get("export")).toBe(en.titleBar.menu.export);
     // The title bar has no Export Frame item. The label is the name of the action in the
     // transport bar, with the ellipsis of an item that opens a dialog (ADR 069).

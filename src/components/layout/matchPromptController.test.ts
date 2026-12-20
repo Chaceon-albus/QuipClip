@@ -444,6 +444,7 @@ describe("when the match prompt shows (ADR 089)", () => {
       projectDialogOpen: false,
       saveErrorOpen: false,
       exportDialogOpen: false,
+      autosavesDialogOpen: false,
       exportOpenStepWaiting: false,
       nativeMenuOpen: false,
       otherDialogOpen: false,
