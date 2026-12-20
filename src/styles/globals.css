@@ -432,10 +432,11 @@
   /* ---------------------------------------------------------
    * Scroll bar
    *
-   * The thumb of the Windows scroll bar (the `::-webkit-scrollbar` rules below). macOS draws
-   * the system scroll bar. At rest the thumb keeps 3.09:1 against the timeline background,
-   * the lowest surface under a scroll bar, and 3.57:1 against a dialog. Hover and a drag use
-   * --muted-foreground, 5.08:1 against the timeline background.
+   * The thumb of the styled scroll bar (the `::-webkit-scrollbar` rules below). Every scroll
+   * bar of Windows is styled. On macOS, only the scroll bar of the timeline is styled, and
+   * the others are system scroll bars. At rest the thumb keeps 3.09:1 against the timeline
+   * background, the lowest surface under a scroll bar, and 3.57:1 against a dialog. Hover
+   * and a drag use --muted-foreground, 5.08:1 against the timeline background.
    * --------------------------------------------------------- */
 
   --scrollbar-thumb: oklch(0.62 0.012 205);
@@ -871,19 +872,32 @@
     @apply font-sans;
   }
 
-  /* The scroll bars of Windows. Without these rules, WebView2 draws the classic scroll bar,
+  /* The styled scroll bars. Without these rules, WebView2 draws the classic scroll bar,
    * which is wide, has arrow buttons and does not take the palette. These rules draw a thin
    * one in the palette instead: an 8px lane with a transparent track, and a round thumb that
    * is 6px wide at rest and fills the lane on hover and during a drag. The lane is the hit
    * area of the thumb.
    *
-   * macOS takes none of these rules. WKWebView then draws the system scroll bar, which
-   * follows the system setting (overlay or always visible) and the `color-scheme` of the
-   * element. Linux takes the Windows branch (`data-platform`, `src/lib/platform.ts`).
+   * On Windows, every element takes these rules. Linux takes the Windows branch
+   * (`data-platform`, `src/lib/platform.ts`).
+   *
+   * On macOS, only the scroll container of the timeline (`data-timeline-scroller`,
+   * TimelinePanel) takes these rules (ADR 086). WKWebView draws a styled scroll bar as a
+   * classic scroll bar: it takes the 8px lane, and its thumb shows at all times while the
+   * content overflows, with every system setting. With the default system setting and a
+   * trackpad, the system scroll bar is an overlay scroll bar. It fades out after a zoom and
+   * comes back only when the view scrolls, so the user could not find it to move the view.
+   * Every other element on macOS takes none of these rules. WKWebView draws the system
+   * scroll bar there, which follows the system setting (overlay or always visible) and the
+   * `color-scheme` of the element.
    *
    * A change of the lane changes the height of the track row of the timeline, which always
    * shows its horizontal scroll bar (TimelinePanel). */
-  :is(:root[data-platform="windows"], :root[data-platform="windows"] *) {
+  :is(
+    :root[data-platform="windows"],
+    :root[data-platform="windows"] *,
+    :root[data-platform="macos"] :where([data-timeline-scroller])
+  ) {
     &::-webkit-scrollbar {
       width: 8px;
       height: 8px;

@@ -1433,18 +1433,22 @@ export function TimelinePanel({
        * nothing overflows. With `auto`, a scrollbar that takes layout height appeared at the
        * first zoom and the track row became shorter by its height. With `scroll`, the panel
        * always gives that height to the scrollbar, so the rows keep one height at every zoom
-       * factor. The height depends on the platform:
+       * factor.
        *
-       * - Windows: the `::-webkit-scrollbar` rules in globals.css make it a classic
-       *   scrollbar of 8px in WebView2. When nothing overflows, it has no thumb. Its track is
-       *   transparent, so the strip shows the timeline background of the section.
-       * - macOS: WKWebView draws the system scrollbar and follows the system setting. An
-       *   overlay scrollbar takes no height and shows over the bottom of the track row while
-       *   the view scrolls. A legacy scrollbar (Show scroll bars: Always) takes 15px and draws
-       *   its own track, also when nothing overflows.
+       * The scrollbar is the styled scrollbar of globals.css on every platform. Windows
+       * styles every scrollbar. On macOS, `data-timeline-scroller` gives the style to this
+       * element only (ADR 086). The web view draws a styled scrollbar as a classic scrollbar
+       * of 8px, so the track row has one height on Windows and on macOS, with every system
+       * setting. While the content overflows, the thumb shows at all times. When nothing
+       * overflows, it has no thumb. Its track is transparent, so the strip shows the
+       * timeline background of the section. This element does not use the system scrollbar
+       * of macOS: with the default system setting and a trackpad, that is an overlay
+       * scrollbar that fades out after a zoom and comes back only when the view scrolls, so
+       * the user could not find it to move the view.
        *
-       * scrollbar-gutter cannot do this: it reserves space only at the inline-start and
-       * inline-end edges, which hold the vertical scrollbar in a horizontal writing mode.
+       * scrollbar-gutter cannot reserve that height: it reserves space only at the
+       * inline-start and inline-end edges, which hold the vertical scrollbar in a horizontal
+       * writing mode.
        *
        * overscroll-behavior-x: contain stops a horizontal flick at the content edge from
        * engaging the web view's rubber-band or back gesture.
@@ -1455,6 +1459,7 @@ export function TimelinePanel({
        */}
       <div
         ref={scrollRef}
+        data-timeline-scroller=""
         onScroll={handleScroll}
         className="flex min-h-0 flex-1 flex-col overflow-x-scroll overflow-y-hidden overscroll-x-contain"
         style={{ scrollPaddingLeft: TIMELINE_GUTTER_WIDTH_PX }}

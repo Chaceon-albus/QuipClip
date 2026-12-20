@@ -32,9 +32,10 @@ export const DEFAULT_TIMELINE_HEIGHT_PX = 180;
  * The smallest height of the timeline area, in CSS pixels.
  *
  * It holds the 1px top border, the 28px ruler, the track row and the horizontal scroll bar.
- * With the thickest scroll bar, the 15px legacy scroll bar of macOS, the track row is 64px, and
- * a segment in it is 40px tall: the two lines of its label take 31px of that. The default is
- * nine keyboard steps (`TIMELINE_HEIGHT_STEP_PX`) above this value.
+ * The scroll bar is 8px on every platform and with every system setting (ADR 086), so the
+ * track row is 71px, and a segment in it is 47px tall. Its label takes 30.25px of that: a top
+ * padding of 4px, and two lines of 11px and 10px text at a line height of 1.25 (SegmentLayer).
+ * The default is nine keyboard steps (`TIMELINE_HEIGHT_STEP_PX`) above this value.
  */
 export const MIN_TIMELINE_HEIGHT_PX = 108;
 

@@ -107,6 +107,7 @@ document summarizes them and shows how the parts fit together.
 | [`083-let-the-duplicate-pts-rule-skip-callbacks-within-0-1-ms.md`](../.agents/decisions/083-let-the-duplicate-pts-rule-skip-callbacks-within-0-1-ms.md)                 | Two frame callbacks within 0.1 ms are not two frames for the duplicate PTS rule            |
 | [`084-keep-play-in-the-middle-of-the-transport-bar.md`](../.agents/decisions/084-keep-play-in-the-middle-of-the-transport-bar.md)                                       | Play stays in the middle of the transport bar, and the minimum width becomes 1235          |
 | [`085-recognize-the-speech-of-the-export-as-subtitles.md`](../.agents/decisions/085-recognize-the-speech-of-the-export-as-subtitles.md)                                 | On macOS, QuipClip recognizes the speech of the export, shows it, and saves it as SubRip   |
+| [`086-style-the-scroll-bar-of-the-timeline-on-macos.md`](../.agents/decisions/086-style-the-scroll-bar-of-the-timeline-on-macos.md)                                     | On macOS, the timeline takes the thin scroll bar, with a thumb while the view overflows    |
 
 ## Shape
 

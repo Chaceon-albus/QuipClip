@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-09-21
 - Deciders: capric98
-- Amended by: ADR 038, ADR 049, ADR 072, ADR 081
+- Amended by: ADR 038, ADR 049, ADR 072, ADR 081, ADR 086
 
 ## Context
 
@@ -159,4 +159,7 @@ label "Open…".
 - (Added on 2026-09-24.) `<html>` carries `data-platform`, `macos` or `windows`, from the
   platform test, before the first render. On Windows only, the scroll bars are thin and
   follow the theme, because WebView2 draws classic scroll bars that ignore it. macOS keeps
-  the system scroll bars, which follow the system setting.
+  the system scroll bars, which follow the system setting. (Changed on 2026-12-19.) The
+  horizontal scroll bar of the timeline is the one exception on macOS: it takes the thin
+  scroll bar of Windows. Its lane is always there, and its thumb shows while the timeline
+  is wider than the view (ADR 086).
