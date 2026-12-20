@@ -27,6 +27,7 @@ function createPreset(id: string, overrides: Partial<Preset> = {}): Preset {
     id,
     name: `Preset ${id}`,
     container: "mp4",
+    defaultStreams: "videoAndAudio",
     videoEncoder: "libx264",
     audioEncoder: "aac",
     audioBitrate: 320,
@@ -53,7 +54,7 @@ function viewAfter(
   act: (controller: ReturnType<typeof createPresetLibraryController>) => void = () =>
     undefined,
 ): PresetLibraryView {
-  const settings: Settings = { schemaVersion: 4, revision: 7, presets };
+  const settings: Settings = { schemaVersion: 5, revision: 7, presets };
   const controller = createPresetLibraryController({ getSettings: () => settings });
   act(controller);
   return controller.getView();

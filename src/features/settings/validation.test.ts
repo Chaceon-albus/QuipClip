@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { EXPORT_STREAMS } from "@/features/export/types";
 import {
   AUDIO_CHANNEL_SETTINGS,
   BACKEND_SETTINGS_ERROR_CODES,
@@ -36,6 +37,7 @@ function createValidPreset(overrides: Partial<Preset> = {}): Preset {
     id: "default-h264-mp4",
     name: "H.264 MP4",
     container: "mp4",
+    defaultStreams: "videoAndAudio",
     videoEncoder: "libx264",
     audioEncoder: "aac",
     audioBitrate: 320,
@@ -311,6 +313,29 @@ describe("Settings Validation & Normalization", () => {
       );
     });
 
+    it("takes each value of the schema-5 default streams, and refuses an absent or other value", () => {
+      // ADR 087: the closed set of the `streams` field of an export request.
+      for (const defaultStreams of EXPORT_STREAMS) {
+        expect(isPreset({ ...createValidPreset(), defaultStreams })).toBe(true);
+      }
+      const preset: Record<string, unknown> = { ...createValidPreset() };
+      delete preset.defaultStreams;
+      expect(isPreset(preset)).toBe(false);
+      for (const defaultStreams of [
+        "both",
+        "VideoAndAudio",
+        "video_only",
+        "",
+        null,
+        1,
+        true,
+        { video: true, audio: false },
+        ["videoOnly"],
+      ]) {
+        expect(isPreset({ ...createValidPreset(), defaultStreams })).toBe(false);
+      }
+    });
+
     it("rejects an option list that is not a list of name and value strings", () => {
       for (const videoOptions of [
         "preset slow",
@@ -521,7 +546,7 @@ describe("Settings Validation & Normalization", () => {
   describe("isSettings", () => {
     it("accepts valid settings with presets and optional keys absent", () => {
       const settings: Settings = {
-        schemaVersion: 4,
+        schemaVersion: 5,
         revision: 0,
         presets: [createValidPreset()],
       };
@@ -530,7 +555,7 @@ describe("Settings Validation & Normalization", () => {
 
     it("accepts valid settings with all optional keys populated", () => {
       const settings: Settings = {
-        schemaVersion: 4,
+        schemaVersion: 5,
         revision: 12,
         ffmpegPath: "/usr/local/bin/ffmpeg",
         presets: [createValidPreset()],
@@ -541,7 +566,7 @@ describe("Settings Validation & Normalization", () => {
 
     it("accepts a dangling activePresetId that names no preset", () => {
       const settingsWithDanglingId = {
-        schemaVersion: 4,
+        schemaVersion: 5,
         revision: 0,
         presets: [createValidPreset({ id: "preset-a" })],
         activePresetId: "non-existent-preset-id",
@@ -549,7 +574,7 @@ describe("Settings Validation & Normalization", () => {
       expect(isSettings(settingsWithDanglingId)).toBe(true);
 
       const emptyPresetsWithDanglingId = {
-        schemaVersion: 4,
+        schemaVersion: 5,
         revision: 0,
         presets: [],
         activePresetId: "orphan-id",
@@ -559,7 +584,7 @@ describe("Settings Validation & Normalization", () => {
 
     it("rejects presets: 'nope'", () => {
       const invalid = {
-        schemaVersion: 4,
+        schemaVersion: 5,
         revision: 0,
         presets: "nope",
       };
@@ -568,7 +593,7 @@ describe("Settings Validation & Normalization", () => {
 
     it("rejects ffmpegPath: 3", () => {
       const invalid = {
-        schemaVersion: 4,
+        schemaVersion: 5,
         revision: 0,
         presets: [],
         ffmpegPath: 3,
@@ -576,30 +601,31 @@ describe("Settings Validation & Normalization", () => {
       expect(isSettings(invalid)).toBe(false);
     });
 
-    it("rejects schemaVersion other than 4", () => {
-      // Rust returns a version-1, version-2 or version-3 file as version 4, so such a document
-      // never crosses the command boundary.
+    it("rejects schemaVersion other than 5", () => {
+      // Rust returns a file of version 1 to 4 as version 5, so such a document never crosses
+      // the command boundary.
       expect(isSettings({ schemaVersion: 1, revision: 0, presets: [] })).toBe(false);
       expect(isSettings({ schemaVersion: 2, revision: 0, presets: [] })).toBe(false);
       expect(isSettings({ schemaVersion: 3, revision: 0, presets: [] })).toBe(false);
-      expect(isSettings({ schemaVersion: 5, revision: 0, presets: [] })).toBe(false);
+      expect(isSettings({ schemaVersion: 4, revision: 0, presets: [] })).toBe(false);
+      expect(isSettings({ schemaVersion: 6, revision: 0, presets: [] })).toBe(false);
       expect(isSettings({ schemaVersion: 0, revision: 0, presets: [] })).toBe(false);
-      expect(isSettings({ schemaVersion: "4", revision: 0, presets: [] })).toBe(false);
+      expect(isSettings({ schemaVersion: "5", revision: 0, presets: [] })).toBe(false);
     });
 
     it("requires revision, so a document this build did not write is rejected", () => {
       // Rust always serializes the key (ADR 013), so an absent `revision` means the document
       // did not come from this build. Accepting it would let a save go out with no
       // compare-and-swap token.
-      expect(isSettings({ schemaVersion: 4, presets: [] })).toBe(false);
-      expect(isSettings({ schemaVersion: 4, revision: undefined, presets: [] })).toBe(
+      expect(isSettings({ schemaVersion: 5, presets: [] })).toBe(false);
+      expect(isSettings({ schemaVersion: 5, revision: undefined, presets: [] })).toBe(
         false,
       );
     });
 
     it("rejects a revision that is not a u32 counter", () => {
       for (const revision of [-1, 1.5, 4_294_967_296, "1", null, Number.NaN]) {
-        expect(isSettings({ schemaVersion: 4, revision, presets: [] })).toBe(false);
+        expect(isSettings({ schemaVersion: 5, revision, presets: [] })).toBe(false);
       }
     });
 
@@ -607,14 +633,14 @@ describe("Settings Validation & Normalization", () => {
       // No revision is invalid: this is a counter, not a format version, and it wraps at the
       // top of the u32 range rather than saturating.
       for (const revision of [0, 1, 4_294_967_295]) {
-        expect(isSettings({ schemaVersion: 4, revision, presets: [] })).toBe(true);
+        expect(isSettings({ schemaVersion: 5, revision, presets: [] })).toBe(true);
       }
     });
 
     it("rejects non-string activePresetId", () => {
       expect(
         isSettings({
-          schemaVersion: 4,
+          schemaVersion: 5,
           revision: 0,
           presets: [],
           activePresetId: 123,
@@ -624,7 +650,7 @@ describe("Settings Validation & Normalization", () => {
 
     it("rejects if any preset is invalid", () => {
       const invalid = {
-        schemaVersion: 4,
+        schemaVersion: 5,
         revision: 0,
         presets: [createValidPreset(), { ...createValidPreset(), container: "webm" }],
       };
@@ -642,14 +668,14 @@ describe("Settings Validation & Normalization", () => {
     it("accepts valid load settings results", () => {
       expect(
         isLoadSettingsResult({
-          settings: { schemaVersion: 4, revision: 0, presets: [] },
+          settings: { schemaVersion: 5, revision: 0, presets: [] },
           seeded: true,
         }),
       ).toBe(true);
 
       expect(
         isLoadSettingsResult({
-          settings: { schemaVersion: 4, revision: 3, presets: [createValidPreset()] },
+          settings: { schemaVersion: 5, revision: 3, presets: [createValidPreset()] },
           seeded: false,
         }),
       ).toBe(true);
@@ -658,14 +684,14 @@ describe("Settings Validation & Normalization", () => {
     it("rejects invalid load settings results", () => {
       expect(
         isLoadSettingsResult({
-          settings: { schemaVersion: 5, revision: 0, presets: [] },
+          settings: { schemaVersion: 6, revision: 0, presets: [] },
           seeded: true,
         }),
       ).toBe(false);
 
       expect(
         isLoadSettingsResult({
-          settings: { schemaVersion: 4, revision: 0, presets: [] },
+          settings: { schemaVersion: 5, revision: 0, presets: [] },
           seeded: "true",
         }),
       ).toBe(false);
@@ -700,18 +726,18 @@ describe("Settings Validation & Normalization", () => {
 
   describe("Throwing validators", () => {
     it("validateSettings returns valid settings or throws TypeError", () => {
-      const valid: Settings = { schemaVersion: 4, revision: 0, presets: [] };
+      const valid: Settings = { schemaVersion: 5, revision: 0, presets: [] };
       expect(validateSettings(valid)).toBe(valid);
 
       expect(() =>
-        validateSettings({ schemaVersion: 5, revision: 0, presets: [] }),
+        validateSettings({ schemaVersion: 6, revision: 0, presets: [] }),
       ).toThrow(TypeError);
       expect(() => validateSettings(null)).toThrow(TypeError);
     });
 
     it("validateLoadSettingsResult returns valid result or throws TypeError", () => {
       const valid = {
-        settings: { schemaVersion: 4, revision: 0, presets: [] } as Settings,
+        settings: { schemaVersion: 5, revision: 0, presets: [] } as Settings,
         seeded: true,
       };
       expect(validateLoadSettingsResult(valid)).toBe(valid);

@@ -5,6 +5,7 @@
  * Returns translation keys and values without calling the i18n runtime.
  */
 
+import { EXPORT_STREAMS, type ExportStreams } from "@/features/export/types";
 import type { CodecKind, FfmpegState } from "@/features/ffmpeg/types";
 import {
   AUDIO_SAMPLE_RATE_CHOICES,
@@ -914,6 +915,63 @@ export function presentAudioChannelsSelect(): AudioChannelsSelectView {
       { value: "mono", labelKey: "settings.preset.audioChannelsMono" },
     ],
   };
+}
+
+/** View model for one entry in the default streams `<Select>` (ADR 087). */
+export type DefaultStreamsOptionView = {
+  value: ExportStreams;
+  labelKey:
+    | "settings.preset.defaultStreamsVideoAndAudio"
+    | "settings.preset.defaultStreamsVideoOnly"
+    | "settings.preset.defaultStreamsAudioOnly";
+};
+
+/** View model for the default streams `<Select>` of the General group (ADR 087). */
+export type DefaultStreamsSelectView = {
+  options: DefaultStreamsOptionView[];
+  /** The hint under the select, which its `aria-describedby` names. */
+  hintKey: "settings.preset.defaultStreamsHint";
+};
+
+/** The label of each default streams value. */
+const DEFAULT_STREAMS_LABEL_KEYS: Readonly<
+  Record<ExportStreams, DefaultStreamsOptionView["labelKey"]>
+> = {
+  videoAndAudio: "settings.preset.defaultStreamsVideoAndAudio",
+  videoOnly: "settings.preset.defaultStreamsVideoOnly",
+  audioOnly: "settings.preset.defaultStreamsAudioOnly",
+};
+
+/**
+ * Builds the options of the default streams `<Select>`: the values of the `streams` field of an
+ * export request (`EXPORT_STREAMS`), in their order.
+ */
+export function presentDefaultStreamsSelect(): DefaultStreamsSelectView {
+  return {
+    options: EXPORT_STREAMS.map((value) => ({
+      value,
+      labelKey: DEFAULT_STREAMS_LABEL_KEYS[value],
+    })),
+    hintKey: "settings.preset.defaultStreamsHint",
+  };
+}
+
+/**
+ * The note at the top of the Video or the Audio group of the editor (ADR 087): the key of the
+ * note when the default streams of the preset leave that stream off, and else null.
+ *
+ * The group and its fields stay editable with the note, because the export dialog can turn the
+ * stream on, and the export then encodes it with the settings of the group. The exception is a
+ * copy of the source audio (ADR 048), which applies none of the settings of the Audio group.
+ */
+export function presentStreamOffByDefaultNote(
+  defaultStreams: ExportStreams,
+  kind: "video" | "audio",
+): "settings.preset.videoOffByDefault" | "settings.preset.audioOffByDefault" | null {
+  if (kind === "video") {
+    return defaultStreams === "audioOnly" ? "settings.preset.videoOffByDefault" : null;
+  }
+  return defaultStreams === "videoOnly" ? "settings.preset.audioOffByDefault" : null;
 }
 
 /** View model for one entry in the pixel format `<Select>`. */

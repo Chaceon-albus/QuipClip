@@ -747,7 +747,11 @@ export interface ExportSetupProps {
   blocker: SetupBlockerView | null;
   /** Callback fired when the user selects a different preset from the dropdown. */
   onSelect: (presetId: string) => void;
-  /** The stream switches as the user set them for this session (ADR 036). */
+  /**
+   * The effective stream switches (ADR 036, ADR 087): the choice of the session for the selected
+   * preset, or the default streams of that preset until the store takes them. Every part of the
+   * step that reads the streams reads this choice.
+   */
   streamChoice: ExportStreamChoice;
   /**
    * Callback fired when the user turns a stream on or off. A locked switch does not call it,
@@ -1052,8 +1056,14 @@ export function ExportSetup({
     ids: adjustDescriptionIds,
   };
   const audioMode = resolveExportAudioMode(copyAudio, copyOffered, adjustGain);
+  // The mark of the shown preset weighs the effective streams, and the mark of each other preset
+  // weighs its own default streams, which the step applies when the user selects it (ADR 087).
   const options = settings
-    ? presentPresetOptions(settings, ffmpegState, numberFormatter, streams)
+    ? presentPresetOptions(settings, ffmpegState, numberFormatter, {
+        shownPresetId: selectedPreset?.id ?? null,
+        shownStreams: streams,
+        hasAudio: sourceHasAudio(outputSource),
+      })
     : [];
   const selectedOption =
     options.find((option) => option.id === selectedPresetId) ?? null;

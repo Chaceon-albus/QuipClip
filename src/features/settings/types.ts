@@ -4,17 +4,18 @@
  * Implements wire contract for settings commands and on-disk settings schema (ADR 013).
  */
 
+import type { ExportStreams } from "@/features/export/types";
 import type { Rational, Resolution } from "@/types/project";
 
 /**
  * The canonical schema version for settings.json.
  *
  * Version 2 adds `pixelFormat`, `videoOptions`, and `audioOptions` to each preset. Version 3
- * adds `audioGainTenthsDb` (ADR 054). Version 4 adds `adjustAudioGainByDefault` (ADR 080). Rust
- * still reads a version-1, version-2 or version-3 file, and returns it as version 4, so this
- * build never sees an earlier version.
+ * adds `audioGainTenthsDb` (ADR 054). Version 4 adds `adjustAudioGainByDefault` (ADR 080).
+ * Version 5 adds `defaultStreams` (ADR 087). Rust still reads a file of version 1 to 4, and
+ * returns it as version 5, so this build never sees an earlier version.
  */
-export const SETTINGS_SCHEMA_VERSION = 4;
+export const SETTINGS_SCHEMA_VERSION = 5;
 
 /**
  * Output container formats supported by export presets.
@@ -101,6 +102,17 @@ export type Preset = {
   id: string;
   name: string;
   container: PresetContainer;
+  /**
+   * The streams that the switches of the export setup step start with for this preset (ADR
+   * 087). The values are the closed set of the `streams` field of an export request
+   * (`EXPORT_STREAMS`, ADR 036). Rust checks the value wherever it reads a preset (the settings
+   * file, and the requests of an export, a preset test and a loudness measurement), but no plan
+   * or command reads it. The export plan uses the top-level `streams` of the request, which can
+   * differ: an `audioOnly` preset with the video turned on sends `defaultStreams: "audioOnly"`
+   * and `streams: "videoAndAudio"`. The preset holds the settings of both streams whatever its
+   * default.
+   */
+  defaultStreams: ExportStreams;
   videoEncoder: string;
   audioEncoder: string;
   /**
@@ -145,12 +157,12 @@ export type Preset = {
 };
 
 /**
- * Application settings document stored at `<app_data>/settings.json` (schema version 4).
+ * Application settings document stored at `<app_data>/settings.json` (schema version 5).
  *
  * `ffmpegPath` and `activePresetId` are absent when unset, never null.
  */
 export type Settings = {
-  schemaVersion: 4;
+  schemaVersion: 5;
   /**
    * The compare-and-swap token Rust uses to refuse a save built on a document another
    * window or another copy of QuipClip has already replaced (ADR 013).

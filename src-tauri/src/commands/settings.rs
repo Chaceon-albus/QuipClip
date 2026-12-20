@@ -482,6 +482,7 @@ mod tests {
             id: id.to_owned(),
             name: "H.264 MP4".to_owned(),
             container: settings::Container::Mp4,
+            default_streams: crate::ffmpeg::export::ExportStreams::VideoAndAudio,
             video_encoder: "libx264".to_owned(),
             audio_encoder: "aac".to_owned(),
             audio_bitrate: None,

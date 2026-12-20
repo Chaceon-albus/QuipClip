@@ -4,6 +4,7 @@
  * Implements defensive boundary checks matching Rust wire types and ADR 013.
  */
 
+import { isExportStreams } from "@/features/export/validation";
 import type { Rational } from "@/types/project";
 import {
   AUDIO_CHANNEL_SETTINGS,
@@ -188,6 +189,8 @@ export function isPreset(value: unknown): value is Preset {
     typeof p.name === "string" &&
     p.name.trim().length > 0 &&
     isPresetContainer(p.container) &&
+    // The closed set of the `streams` field of an export request (ADR 087).
+    isExportStreams(p.defaultStreams) &&
     typeof p.videoEncoder === "string" &&
     p.videoEncoder.trim().length > 0 &&
     typeof p.audioEncoder === "string" &&

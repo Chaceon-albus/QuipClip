@@ -28,6 +28,7 @@ function createPreset(id: string, name: string): Preset {
     id,
     name,
     container: "mp4",
+    defaultStreams: "videoAndAudio",
     videoEncoder: "libx264",
     audioEncoder: "aac",
     audioBitrate: 320,
@@ -112,7 +113,7 @@ describe("presentDeletePresetConfirm", () => {
     for (const active of presets) {
       const view = presentDeletePresetConfirm(presets, active.id, active.id);
       const settings: Settings = {
-        schemaVersion: 4,
+        schemaVersion: 5,
         revision: 0,
         presets,
         activePresetId: active.id,

@@ -266,9 +266,9 @@ export function validatePresetTestedPayload(
  *
  * The fields that reach it are the fields `build_test_arguments` reads in Rust: the container,
  * the two encoders, the audio bitrate, the sample rate, the channels and the gain, the quality,
- * the pixel format, and the two option lists. The id, the name, the default of the Adjust
- * switch, the resolution and the frame rate do not, so two presets that differ only in those
- * share a result, as they share a cache entry in Rust.
+ * the pixel format, and the two option lists. The id, the name, the default streams, the
+ * default of the Adjust switch, the resolution and the frame rate do not, so two presets that
+ * differ only in those share a result, as they share a cache entry in Rust.
  *
  * The type names every field of `Preset`, the optional ones included, so a new field fails the
  * type check until it gets a decision here, and the decision must follow the Rust command.
@@ -279,6 +279,9 @@ const TEST_FIELDS: {
   id: null,
   name: null,
   container: (preset) => preset.container,
+  // The setup step reads it to set its stream switches (ADR 087). No command reads it, and the
+  // test encodes both streams whatever it holds, because the step can turn on either stream.
+  defaultStreams: null,
   videoEncoder: (preset) => preset.videoEncoder,
   audioEncoder: (preset) => preset.audioEncoder,
   audioBitrate: (preset) => preset.audioBitrate ?? null,

@@ -18,6 +18,7 @@ function createPreset(id: string, overrides: Partial<Preset> = {}): Preset {
     id,
     name: `Preset ${id}`,
     container: "mp4",
+    defaultStreams: "videoAndAudio",
     videoEncoder: "libx264",
     audioEncoder: "aac",
     audioBitrate: 320,
@@ -48,7 +49,7 @@ const TEST_REVISION = 7;
 
 function createSettings(overrides: Partial<Settings> = {}): Settings {
   return {
-    schemaVersion: 4,
+    schemaVersion: 5,
     revision: TEST_REVISION,
     presets: [],
     ...overrides,
@@ -164,7 +165,7 @@ describe("FfmpegPathController", () => {
 
       expect(result).toBe(true);
       const sent = saveSettings.mock.calls[0]?.[0] as Settings;
-      expect(sent.schemaVersion).toBe(4);
+      expect(sent.schemaVersion).toBe(5);
       expect(sent.presets).toBe(presets);
       expect(sent.activePresetId).toBe("p1");
       expect(sent.ffmpegPath).toBe("/opt/ffmpeg/bin/ffmpeg");
@@ -728,7 +729,7 @@ describe("FfmpegPathController", () => {
       const sent = saveSettings.mock.calls[0]?.[0] as Settings;
       expect("ffmpegPath" in sent).toBe(false);
       expect(sent).toStrictEqual({
-        schemaVersion: 4,
+        schemaVersion: 5,
         revision: TEST_REVISION,
         presets: [],
         activePresetId: "p1",
@@ -753,7 +754,7 @@ describe("FfmpegPathController", () => {
       const sent = saveSettings.mock.calls[0]?.[0] as Settings;
       expect("ffmpegPath" in sent).toBe(false);
       expect(sent).toStrictEqual({
-        schemaVersion: 4,
+        schemaVersion: 5,
         revision: TEST_REVISION,
         presets: [],
       });

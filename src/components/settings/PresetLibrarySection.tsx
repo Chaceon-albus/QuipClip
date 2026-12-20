@@ -24,6 +24,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import type { ExportStreams } from "@/features/export/types";
 import { useFfmpegStore } from "@/features/ffmpeg";
 import type { FfmpegState } from "@/features/ffmpeg/types";
 import { PRESET_NAME_SLOT } from "@/features/settings/presetNaming";
@@ -101,6 +102,7 @@ import {
   presentAudioSampleRateSelect,
   presentAudioSampleRateValue,
   presentContainer,
+  presentDefaultStreamsSelect,
   presentEncoderSelect,
   presentFrameRateInvalid,
   presentFrameRateSelect,
@@ -115,6 +117,7 @@ import {
   presentResolutionInvalid,
   presentResolutionSelect,
   presentSaveBlockedSummary,
+  presentStreamOffByDefaultNote,
   type MessageView,
   type NumberInputView,
 } from "./presetPresenter";
@@ -313,6 +316,11 @@ function PresetEditor({
     numberFormatter,
   );
   const channelsSelect = presentAudioChannelsSelect();
+  // The default streams of the export dialog, and the note of a group whose stream the default
+  // leaves off (ADR 087). The group stays editable with the note.
+  const defaultStreamsSelect = presentDefaultStreamsSelect();
+  const videoOffNoteKey = presentStreamOffByDefaultNote(draft.defaultStreams, "video");
+  const audioOffNoteKey = presentStreamOffByDefaultNote(draft.defaultStreams, "audio");
   const gainInput = presentAudioGainInput(view.audioGainText);
   const resolutionSelect = presentResolutionSelect();
   const frameRateSelect = presentFrameRateSelect(numberFormatter);
@@ -357,6 +365,8 @@ function PresetEditor({
     nameError: `${idBase}-name-error`,
     container: `${idBase}-container`,
     containerError: `${idBase}-container-error`,
+    defaultStreams: `${idBase}-default-streams`,
+    defaultStreamsHint: `${idBase}-default-streams-hint`,
     videoEncoder: `${idBase}-video-encoder`,
     videoEncoderReason: `${idBase}-video-encoder-reason`,
     videoEncoderCustom: `${idBase}-video-encoder-custom`,
@@ -485,9 +495,44 @@ function PresetEditor({
           messages={issueGroups.container}
           translate={translate}
         />
+
+        {/* The default of the stream switches of the export dialog (ADR 087). */}
+        <FieldLabel htmlFor={ids.defaultStreams}>
+          {t("settings.preset.defaultStreamsLabel")}
+        </FieldLabel>
+        <Select
+          value={draft.defaultStreams}
+          onValueChange={(val) => controller.setDefaultStreams(val as ExportStreams)}
+        >
+          <SelectTrigger
+            id={ids.defaultStreams}
+            aria-describedby={ids.defaultStreamsHint}
+            className="w-full min-w-0"
+          >
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {defaultStreamsSelect.options.map((option) => (
+              <SelectItem key={option.value} value={option.value}>
+                {translate(option.labelKey)}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <p
+          id={ids.defaultStreamsHint}
+          className="col-start-2 text-xs text-muted-foreground"
+        >
+          {translate(defaultStreamsSelect.hintKey)}
+        </p>
       </FormGroup>
 
       <FormGroup legend={t("settings.preset.groupVideo")}>
+        {videoOffNoteKey !== null ? (
+          <p className="col-span-2 text-xs text-muted-foreground">
+            {translate(videoOffNoteKey)}
+          </p>
+        ) : null}
         {/* Video Encoder */}
         <FieldLabel htmlFor={ids.videoEncoder}>
           {t("settings.preset.videoEncoderLabel")}
@@ -816,6 +861,11 @@ function PresetEditor({
       </FormGroup>
 
       <FormGroup legend={t("settings.preset.groupAudio")}>
+        {audioOffNoteKey !== null ? (
+          <p className="col-span-2 text-xs text-muted-foreground">
+            {translate(audioOffNoteKey)}
+          </p>
+        ) : null}
         {/* Audio Encoder */}
         <FieldLabel htmlFor={ids.audioEncoder}>
           {t("settings.preset.audioEncoderLabel")}

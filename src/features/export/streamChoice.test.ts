@@ -8,13 +8,17 @@ import {
   bindStreamChoiceToMedia,
   createExportStreamChoiceStore,
   exportOutputExtension,
+  exportStreamChoiceOf,
   exportStreamChoiceStore,
   presetAdjustGainBasis,
+  presetStreamsBasis,
   resolveAdjustGain,
   resolveExportStreams,
+  resolveStreamChoice,
   sourceHasAudio,
   type AdjustGainBasis,
   type ExportStreamChoice,
+  type StreamsBasis,
 } from "./streamChoice";
 import { EXPORT_STREAMS } from "./types";
 
@@ -398,6 +402,340 @@ describe("the default of the Adjust switch (ADR 080)", () => {
   });
 });
 
+describe("the default of the stream switches (ADR 087)", () => {
+  const MUSIC_AUDIO: StreamsBasis = { presetId: "music", defaultStreams: "audioOnly" };
+  const MUSIC_VIDEO: StreamsBasis = { presetId: "music", defaultStreams: "videoOnly" };
+  const MUSIC_BOTH: StreamsBasis = {
+    presetId: "music",
+    defaultStreams: "videoAndAudio",
+  };
+  const H264_BOTH: StreamsBasis = { presetId: "h264", defaultStreams: "videoAndAudio" };
+  const SILENT_VIDEO: StreamsBasis = {
+    presetId: "silent",
+    defaultStreams: "videoOnly",
+  };
+
+  it("reads the basis of a preset from its id and its default", () => {
+    expect(
+      presetStreamsBasis({ id: "music", defaultStreams: "audioOnly" }),
+    ).toStrictEqual(MUSIC_AUDIO);
+    expect(
+      presetStreamsBasis({ id: "h264", defaultStreams: "videoAndAudio" }),
+    ).toStrictEqual(H264_BOTH);
+  });
+
+  it("turns each default into the switches that resolve to it", () => {
+    expect(exportStreamChoiceOf("videoAndAudio")).toStrictEqual(BOTH_EXPORT_STREAMS);
+    expect(exportStreamChoiceOf("videoOnly")).toStrictEqual(VIDEO_ONLY);
+    expect(exportStreamChoiceOf("audioOnly")).toStrictEqual(AUDIO_ONLY);
+    for (const streams of EXPORT_STREAMS) {
+      expect(resolveExportStreams(exportStreamChoiceOf(streams), true)).toBe(streams);
+    }
+  });
+
+  it("resolves to the default of a preset whose default the store did not take", () => {
+    // A store after a reset holds no basis, so each preset gives its own default.
+    const reset = { choice: BOTH_EXPORT_STREAMS, streamsBasis: null };
+    expect(resolveStreamChoice(reset, MUSIC_AUDIO)).toStrictEqual(AUDIO_ONLY);
+    expect(resolveStreamChoice(reset, SILENT_VIDEO)).toStrictEqual(VIDEO_ONLY);
+    expect(resolveStreamChoice(reset, H264_BOTH)).toStrictEqual(BOTH_EXPORT_STREAMS);
+    // A store that took the default of another preset: the choice of that preset, also a turn
+    // by the user, does not apply to the shown preset.
+    expect(
+      resolveStreamChoice({ choice: VIDEO_ONLY, streamsBasis: H264_BOTH }, MUSIC_AUDIO),
+    ).toStrictEqual(AUDIO_ONLY);
+    // Another default of the same preset.
+    expect(
+      resolveStreamChoice(
+        { choice: BOTH_EXPORT_STREAMS, streamsBasis: MUSIC_AUDIO },
+        MUSIC_VIDEO,
+      ),
+    ).toStrictEqual(VIDEO_ONLY);
+    // An equal basis that is another object is the same basis.
+    expect(
+      resolveStreamChoice(
+        { choice: BOTH_EXPORT_STREAMS, streamsBasis: MUSIC_AUDIO },
+        { presetId: "music", defaultStreams: "audioOnly" },
+      ),
+    ).toStrictEqual(BOTH_EXPORT_STREAMS);
+  });
+
+  it("resolves to the choice of the store for its own basis, and with no preset", () => {
+    expect(
+      resolveStreamChoice(
+        { choice: BOTH_EXPORT_STREAMS, streamsBasis: MUSIC_AUDIO },
+        MUSIC_AUDIO,
+      ),
+    ).toStrictEqual(BOTH_EXPORT_STREAMS);
+    expect(
+      resolveStreamChoice({ choice: AUDIO_ONLY, streamsBasis: H264_BOTH }, H264_BOTH),
+    ).toStrictEqual(AUDIO_ONLY);
+    expect(
+      resolveStreamChoice({ choice: VIDEO_ONLY, streamsBasis: null }, null),
+    ).toStrictEqual(VIDEO_ONLY);
+    expect(
+      resolveStreamChoice({ choice: AUDIO_ONLY, streamsBasis: MUSIC_AUDIO }, null),
+    ).toStrictEqual(AUDIO_ONLY);
+  });
+
+  it("resolves to the choice of the store while the save panel freezes it", () => {
+    expect(
+      resolveStreamChoice(
+        { choice: VIDEO_ONLY, streamsBasis: H264_BOTH },
+        MUSIC_AUDIO,
+        true,
+      ),
+    ).toStrictEqual(VIDEO_ONLY);
+    expect(
+      resolveStreamChoice(
+        { choice: BOTH_EXPORT_STREAMS, streamsBasis: null },
+        MUSIC_AUDIO,
+        true,
+      ),
+    ).toStrictEqual(BOTH_EXPORT_STREAMS);
+    expect(
+      resolveStreamChoice(
+        { choice: VIDEO_ONLY, streamsBasis: H264_BOTH },
+        MUSIC_AUDIO,
+        false,
+      ),
+    ).toStrictEqual(AUDIO_ONLY);
+  });
+
+  it("takes the default of the first preset after a reset", () => {
+    const store = createExportStreamChoiceStore();
+    expect(store.getState().streamsBasis).toBeNull();
+    store.getState().adoptStreamsDefault(MUSIC_AUDIO);
+    expect(store.getState()).toMatchObject({
+      choice: AUDIO_ONLY,
+      streamsBasis: MUSIC_AUDIO,
+    });
+  });
+
+  it("takes the default of a preset once, so that a turn by the user stays", () => {
+    const store = createExportStreamChoiceStore();
+    store.getState().adoptStreamsDefault(MUSIC_AUDIO);
+
+    // The user turns the video on. The same default again changes nothing, also as another
+    // object, as at a later opening of the dialog with the same preset.
+    store
+      .getState()
+      .setStream("video", true, { presetId: "music", defaultStreams: "audioOnly" });
+    expect(store.getState().choice).toStrictEqual(BOTH_EXPORT_STREAMS);
+    const listener = vi.fn();
+    const unsubscribe = store.subscribe(listener);
+    store
+      .getState()
+      .adoptStreamsDefault({ presetId: "music", defaultStreams: "audioOnly" });
+    expect(store.getState().choice).toStrictEqual(BOTH_EXPORT_STREAMS);
+    expect(listener).not.toHaveBeenCalled();
+    unsubscribe();
+
+    // Another preset gives its default, and the first preset then gives its default again.
+    store.getState().adoptStreamsDefault(SILENT_VIDEO);
+    expect(store.getState()).toMatchObject({
+      choice: VIDEO_ONLY,
+      streamsBasis: SILENT_VIDEO,
+    });
+    store.getState().adoptStreamsDefault(MUSIC_AUDIO);
+    expect(store.getState()).toMatchObject({
+      choice: AUDIO_ONLY,
+      streamsBasis: MUSIC_AUDIO,
+    });
+
+    // A changed default of the same preset is a new basis, and it discards a turn by the user.
+    store.getState().setStream("video", true, MUSIC_AUDIO);
+    store.getState().adoptStreamsDefault(MUSIC_BOTH);
+    expect(store.getState()).toMatchObject({
+      choice: BOTH_EXPORT_STREAMS,
+      streamsBasis: MUSIC_BOTH,
+    });
+    store.getState().adoptStreamsDefault(MUSIC_VIDEO);
+    expect(store.getState()).toMatchObject({
+      choice: VIDEO_ONLY,
+      streamsBasis: MUSIC_VIDEO,
+    });
+  });
+
+  it("gives the default of another preset with the same default, and discards a turn", () => {
+    // The store took the default of a video-and-audio preset, and the user turned the audio off.
+    const store = createExportStreamChoiceStore();
+    store.getState().adoptStreamsDefault(H264_BOTH);
+    store.getState().setStream("audio", false, H264_BOTH);
+    expect(store.getState()).toMatchObject({
+      choice: VIDEO_ONLY,
+      streamsBasis: H264_BOTH,
+    });
+    // The step shows another preset with the same default. The basis names another preset, so
+    // the switches show its default before the store takes it.
+    expect(resolveStreamChoice(store.getState(), MUSIC_BOTH)).toStrictEqual(
+      BOTH_EXPORT_STREAMS,
+    );
+    store.getState().adoptStreamsDefault(MUSIC_BOTH);
+    expect(store.getState()).toMatchObject({
+      choice: BOTH_EXPORT_STREAMS,
+      streamsBasis: MUSIC_BOTH,
+    });
+  });
+
+  it("starts a turn before the store took the default from that default, and records the basis", () => {
+    // The store holds the default of an earlier video-only preset: the video on and the audio
+    // off.
+    const store = createExportStreamChoiceStore(
+      VIDEO_ONLY,
+      false,
+      false,
+      null,
+      SILENT_VIDEO,
+    );
+    // The step shows the audio-only preset, whose default the store did not take yet. Its
+    // switches show the audio only, and the user turns the video on. A turn that started from
+    // the choice of the store would leave the audio off.
+    expect(resolveStreamChoice(store.getState(), MUSIC_AUDIO)).toStrictEqual(
+      AUDIO_ONLY,
+    );
+    store.getState().setStream("video", true, MUSIC_AUDIO);
+    expect(store.getState()).toMatchObject({
+      choice: BOTH_EXPORT_STREAMS,
+      streamsBasis: MUSIC_AUDIO,
+    });
+    // The adoption that follows keeps the turn.
+    store.getState().adoptStreamsDefault(MUSIC_AUDIO);
+    expect(store.getState().choice).toStrictEqual(BOTH_EXPORT_STREAMS);
+
+    // A turn of the audio off before the store took the default of a video-and-audio preset
+    // starts from both streams, and not from the choice of the store.
+    const other = createExportStreamChoiceStore(
+      VIDEO_ONLY,
+      false,
+      false,
+      null,
+      SILENT_VIDEO,
+    );
+    other.getState().setStream("audio", false, MUSIC_BOTH);
+    expect(other.getState()).toMatchObject({
+      choice: VIDEO_ONLY,
+      streamsBasis: MUSIC_BOTH,
+    });
+    other.getState().setStream("video", false, MUSIC_BOTH);
+    expect(other.getState().choice).toStrictEqual(VIDEO_ONLY);
+    // A turn that leaves the shown switches as they are still records the basis.
+    const same = createExportStreamChoiceStore(
+      BOTH_EXPORT_STREAMS,
+      false,
+      false,
+      null,
+      H264_BOTH,
+    );
+    same.getState().setStream("video", true, SILENT_VIDEO);
+    expect(same.getState()).toMatchObject({
+      choice: VIDEO_ONLY,
+      streamsBasis: SILENT_VIDEO,
+    });
+  });
+
+  it("keeps the last stream of the shown switches on", () => {
+    // The store holds both streams for another preset. The shown preset gives the audio only,
+    // so a turn of the audio off would leave no stream, and it does nothing.
+    const store = createExportStreamChoiceStore(
+      BOTH_EXPORT_STREAMS,
+      false,
+      false,
+      null,
+      H264_BOTH,
+    );
+    const listener = vi.fn();
+    store.subscribe(listener);
+    store.getState().setStream("audio", false, MUSIC_AUDIO);
+    expect(store.getState()).toMatchObject({
+      choice: BOTH_EXPORT_STREAMS,
+      streamsBasis: H264_BOTH,
+    });
+    expect(listener).not.toHaveBeenCalled();
+
+    // After the adoption, the same rule holds for the choice of the store.
+    store.getState().adoptStreamsDefault(MUSIC_AUDIO);
+    store.getState().setStream("audio", false, MUSIC_AUDIO);
+    expect(store.getState().choice).toStrictEqual(AUDIO_ONLY);
+  });
+
+  it("keeps the basis of a turn without one, and notifies no listener for no change", () => {
+    const store = createExportStreamChoiceStore();
+    store.getState().adoptStreamsDefault(H264_BOTH);
+    store.getState().setStream("audio", false);
+    expect(store.getState()).toMatchObject({
+      choice: VIDEO_ONLY,
+      streamsBasis: H264_BOTH,
+    });
+    const listener = vi.fn();
+    store.subscribe(listener);
+    store.getState().setStream("audio", false, H264_BOTH);
+    store.getState().setStream("video", true, H264_BOTH);
+    expect(listener).not.toHaveBeenCalled();
+  });
+
+  it("keeps the copy of the audio when it takes a default (ADR 048)", () => {
+    const store = createExportStreamChoiceStore();
+    store.getState().setCopyAudio(true);
+    store.getState().adoptStreamsDefault(SILENT_VIDEO);
+    expect(store.getState()).toMatchObject({ choice: VIDEO_ONLY, copyAudio: true });
+    // The user turns the audio on again: the copy applies again where the step offers it.
+    store.getState().setStream("audio", true, SILENT_VIDEO);
+    expect(store.getState()).toMatchObject({
+      choice: BOTH_EXPORT_STREAMS,
+      copyAudio: true,
+    });
+  });
+
+  it("keeps the streams basis and the Adjust basis independent", () => {
+    const store = createExportStreamChoiceStore();
+    const flacOn: AdjustGainBasis = { presetId: "music", byDefault: true };
+    store.getState().adoptStreamsDefault(MUSIC_AUDIO);
+    store.getState().adoptAdjustGainDefault(flacOn);
+    store.getState().setStream("video", true, MUSIC_AUDIO);
+    store.getState().setAdjustGain(false, flacOn);
+
+    // A changed default of the Adjust switch does not change the stream switches.
+    store.getState().adoptAdjustGainDefault({ presetId: "music", byDefault: false });
+    expect(store.getState()).toMatchObject({
+      choice: BOTH_EXPORT_STREAMS,
+      streamsBasis: MUSIC_AUDIO,
+    });
+    // A changed default of the streams does not change the Adjust switch.
+    store.getState().setAdjustGain(true, { presetId: "music", byDefault: false });
+    store.getState().adoptStreamsDefault(MUSIC_VIDEO);
+    expect(store.getState()).toMatchObject({
+      choice: VIDEO_ONLY,
+      adjustGain: true,
+      adjustGainBasis: { presetId: "music", byDefault: false },
+    });
+  });
+
+  it("clears the basis at a reset, so that the next preset gives its default again", () => {
+    const store = createExportStreamChoiceStore();
+    store.getState().adoptStreamsDefault(MUSIC_AUDIO);
+    store.getState().setStream("video", true, MUSIC_AUDIO);
+    store.getState().reset();
+    expect(store.getState()).toMatchObject({
+      choice: BOTH_EXPORT_STREAMS,
+      streamsBasis: null,
+    });
+    expect(resolveStreamChoice(store.getState(), MUSIC_AUDIO)).toStrictEqual(
+      AUDIO_ONLY,
+    );
+    // A store with a basis and nothing else to reset still clears the basis.
+    const both = createExportStreamChoiceStore(
+      BOTH_EXPORT_STREAMS,
+      false,
+      false,
+      null,
+      H264_BOTH,
+    );
+    both.getState().reset();
+    expect(both.getState().streamsBasis).toBeNull();
+  });
+});
+
 describe("bindStreamChoiceToMedia", () => {
   it("turns both streams on when another file opens", async () => {
     const media = createMediaStore({
@@ -458,6 +796,26 @@ describe("bindStreamChoiceToMedia", () => {
     expect(choice.getState().adjustGainBasis).toBeNull();
     // The preset gives its default again for the new media.
     expect(resolveAdjustGain(choice.getState(), flac)).toBe(true);
+  });
+
+  it("clears the default of the stream switches when the media changes (ADR 087)", async () => {
+    const media = createMediaStore({
+      importMedia: () => Promise.resolve(createMediaResult("clip.mp4", STEREO)),
+    });
+    const choice = createExportStreamChoiceStore();
+    bindStreamChoiceToMedia(media, choice);
+    const music: StreamsBasis = { presetId: "music", defaultStreams: "audioOnly" };
+
+    await media.getState().importPath("/media/clip.mp4");
+    choice.getState().adoptStreamsDefault(music);
+    choice.getState().setStream("video", true, music);
+    await media.getState().importPath("/media/clip.mp4");
+    expect(choice.getState()).toMatchObject({
+      choice: BOTH_EXPORT_STREAMS,
+      streamsBasis: null,
+    });
+    // The preset gives its default again for the new media.
+    expect(resolveStreamChoice(choice.getState(), music)).toStrictEqual(AUDIO_ONLY);
   });
 
   it("turns both streams on when the same file opens again, and when the media closes", async () => {

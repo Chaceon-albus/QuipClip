@@ -31,6 +31,8 @@ import {
   presentAudioSampleRateSelect,
   presentAudioSampleRateValue,
   presentContainer,
+  presentDefaultStreamsSelect,
+  presentStreamOffByDefaultNote,
   groupIssuesByField,
   joinDescribedBy,
   presentEncoderOption,
@@ -71,6 +73,7 @@ import {
 } from "@/features/settings/ffmpegOptionSyntax";
 import { createPresetDraft } from "@/features/settings/presetDocument";
 import { QUALITY_KINDS } from "@/features/settings/types";
+import { EXPORT_STREAMS } from "@/features/export/types";
 
 /**
  * Resolves a dotted translation key path (e.g. "settings.field.tooLong") against a nested
@@ -105,6 +108,7 @@ describe("presetPresenter", () => {
       id: "preset-1",
       name: "Default Preset",
       container: "mp4",
+      defaultStreams: "videoAndAudio",
       videoEncoder: "libx264",
       audioEncoder: "aac",
       audioBitrate: 320,
@@ -212,6 +216,7 @@ describe("presetPresenter", () => {
       id: "preset-1",
       name: "Default Preset",
       container: "mp4",
+      defaultStreams: "videoAndAudio",
       videoEncoder: "libx264",
       audioEncoder: "aac",
       audioBitrate: 320,
@@ -539,6 +544,7 @@ describe("presetPresenter", () => {
       id: "preset-1",
       name: "Default Preset",
       container: "mp4",
+      defaultStreams: "videoAndAudio",
       videoEncoder: "libx264",
       audioEncoder: "aac",
       audioSampleRate: "source",
@@ -600,6 +606,7 @@ describe("presetPresenter", () => {
       id: "preset-1",
       name: "Default Preset",
       container: "mp4",
+      defaultStreams: "videoAndAudio",
       videoEncoder: "libx264",
       audioEncoder: "aac",
       audioSampleRate: "source",
@@ -1213,6 +1220,7 @@ describe("presetPresenter", () => {
         id,
         name: `Preset ${id}`,
         container: "mp4",
+        defaultStreams: "videoAndAudio",
         videoEncoder: "libx264",
         audioEncoder: "aac",
         audioBitrate: 320,
@@ -1481,6 +1489,85 @@ describe("presetPresenter", () => {
         labelKey: "settings.preset.audioSampleRateValue",
         labelValues: { value: "88.2" },
       });
+    });
+  });
+
+  describe("presentDefaultStreamsSelect (ADR 087)", () => {
+    it("offers the values of the export request in their order, with the hint", () => {
+      const result = presentDefaultStreamsSelect();
+      expect(result.options).toEqual([
+        {
+          value: "videoAndAudio",
+          labelKey: "settings.preset.defaultStreamsVideoAndAudio",
+        },
+        { value: "videoOnly", labelKey: "settings.preset.defaultStreamsVideoOnly" },
+        { value: "audioOnly", labelKey: "settings.preset.defaultStreamsAudioOnly" },
+      ]);
+      expect(result.options.map((option) => option.value)).toEqual([...EXPORT_STREAMS]);
+      expect(result.hintKey).toBe("settings.preset.defaultStreamsHint");
+    });
+  });
+
+  describe("presentStreamOffByDefaultNote (ADR 087)", () => {
+    it("notes the group of a stream that the default leaves off, and no other group", () => {
+      expect(presentStreamOffByDefaultNote("videoAndAudio", "video")).toBeNull();
+      expect(presentStreamOffByDefaultNote("videoAndAudio", "audio")).toBeNull();
+      expect(presentStreamOffByDefaultNote("videoOnly", "video")).toBeNull();
+      expect(presentStreamOffByDefaultNote("videoOnly", "audio")).toBe(
+        "settings.preset.audioOffByDefault",
+      );
+      expect(presentStreamOffByDefaultNote("audioOnly", "video")).toBe(
+        "settings.preset.videoOffByDefault",
+      );
+      expect(presentStreamOffByDefaultNote("audioOnly", "audio")).toBeNull();
+    });
+
+    it("names keys that hold the text of ADR 087 in both catalogs", () => {
+      const keys = [
+        "settings.preset.defaultStreamsLabel",
+        presentDefaultStreamsSelect().hintKey,
+        ...presentDefaultStreamsSelect().options.map((option) => option.labelKey),
+        "settings.preset.videoOffByDefault",
+        "settings.preset.audioOffByDefault",
+      ];
+      for (const key of keys) {
+        expect(typeof resolveCatalogKey(en, key), key).toBe("string");
+        expect(typeof resolveCatalogKey(zhCN, key), key).toBe("string");
+      }
+      expect(resolveCatalogKey(en, "settings.preset.defaultStreamsLabel")).toBe(
+        "Default Streams",
+      );
+      expect(resolveCatalogKey(zhCN, "settings.preset.defaultStreamsLabel")).toBe(
+        "默认导出内容",
+      );
+      expect(
+        presentDefaultStreamsSelect().options.map((option) => [
+          resolveCatalogKey(en, option.labelKey),
+          resolveCatalogKey(zhCN, option.labelKey),
+        ]),
+      ).toEqual([
+        ["Video and Audio", "视频和音频"],
+        ["Video Only", "仅视频"],
+        ["Audio Only", "仅音频"],
+      ]);
+      expect(resolveCatalogKey(en, "settings.preset.defaultStreamsHint")).toBe(
+        "The export dialog selects these streams for this preset. You can change them in the dialog before you export.",
+      );
+      expect(resolveCatalogKey(zhCN, "settings.preset.defaultStreamsHint")).toBe(
+        "导出对话框会为此预设预先选择这些流。导出前，仍可在对话框中更改。",
+      );
+      expect(resolveCatalogKey(en, "settings.preset.videoOffByDefault")).toBe(
+        "This preset does not export video by default. If you turn on the switch next to “Video” in the export dialog, the export encodes the video with these settings.",
+      );
+      expect(resolveCatalogKey(zhCN, "settings.preset.videoOffByDefault")).toBe(
+        "此预设默认不导出视频。如果在导出对话框中打开“视频”旁的开关，导出会按以下设置编码视频。",
+      );
+      expect(resolveCatalogKey(en, "settings.preset.audioOffByDefault")).toBe(
+        "This preset does not export audio by default. If you turn on the switch next to “Audio” in the export dialog, the export encodes the audio with these settings, unless it copies the source audio.",
+      );
+      expect(resolveCatalogKey(zhCN, "settings.preset.audioOffByDefault")).toBe(
+        "此预设默认不导出音频。如果在导出对话框中打开“音频”旁的开关，除直接复制源音频外，导出会按以下设置编码音频。",
+      );
     });
   });
 

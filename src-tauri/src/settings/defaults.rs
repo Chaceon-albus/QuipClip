@@ -26,6 +26,9 @@
 //! Every seed but [`DEFAULT_H264_FLAC_MKV_ID`] writes AAC at 320 kbps, at the sample rate and
 //! with the channels of the source, into MP4.
 //!
+//! Every seed has [`Preset::default_streams`] [`ExportStreams::VideoAndAudio`], so the export
+//! setup step starts with both of its stream switches on (ADR 087).
+//!
 //! [`DEFAULT_H264_FLAC_MKV_ID`] writes the video of the H.264 seed and 24-bit FLAC, at the sample
 //! rate and with the channels of the source, into MKV (ADR 080). It is the only seed whose
 //! [`Preset::adjust_audio_gain_by_default`] is true, so the export setup step turns its Adjust
@@ -66,6 +69,7 @@ use super::{
     AudioChannels, AudioSampleRateSetting, Container, FrameRateSetting, Preset, PresetOption,
     Quality, QualityKind, ResolutionSetting, Settings, CURRENT_SCHEMA_VERSION,
 };
+use crate::ffmpeg::export::ExportStreams;
 
 /// The id of the default H.264-in-MP4 seed. [`seeded_settings`] selects this as the initial
 /// `activePresetId`.
@@ -114,9 +118,10 @@ fn options(pairs: &[(&str, &str)]) -> Vec<PresetOption> {
         .collect()
 }
 
-/// Build one seed: MP4, AAC at [`SEED_AUDIO_BITRATE_KBPS`] at the rate and with the channels
-/// of the source, no gain and the Adjust switch off by default, the resolution and the frame
-/// rate of the source, no audio options, and the video settings given.
+/// Build one seed: MP4, both streams by default (ADR 087), AAC at [`SEED_AUDIO_BITRATE_KBPS`] at
+/// the rate and with the channels of the source, no gain and the Adjust switch off by default,
+/// the resolution and the frame rate of the source, no audio options, and the video settings
+/// given.
 fn seed(
     id: &str,
     name: &str,
@@ -129,6 +134,7 @@ fn seed(
         id: id.to_owned(),
         name: name.to_owned(),
         container: Container::Mp4,
+        default_streams: ExportStreams::VideoAndAudio,
         video_encoder: video_encoder.to_owned(),
         audio_encoder: "aac".to_owned(),
         audio_bitrate: Some(SEED_AUDIO_BITRATE_KBPS),
@@ -362,8 +368,8 @@ mod tests {
     use crate::ffmpeg::export::graph_file::{GraphFile, GraphFileOption};
     use crate::ffmpeg::export::{
         build_arguments, build_audio_arguments, build_audio_graph, build_plan, encoder_graph,
-        ExportPlan, ExportStreams, InputAssignment, PathFacts, PathIdentity, PlanRequest,
-        PlanSource, SegmentBoundary,
+        ExportPlan, InputAssignment, PathFacts, PathIdentity, PlanRequest, PlanSource,
+        SegmentBoundary,
     };
     use crate::ffmpeg::{AudioProbe, MediaProbe};
     use crate::settings::{
@@ -430,6 +436,27 @@ mod tests {
         let mut every = seeded_settings();
         every.presets = every_platform_seed();
         assert!(validate_settings(&every).is_ok());
+    }
+
+    #[test]
+    fn every_seed_of_every_platform_starts_with_both_streams() {
+        // ADR 087. Restore writes a seed again by id, so it also gives a seed both streams again.
+        for preset in every_platform_seed() {
+            assert_eq!(
+                preset.default_streams,
+                ExportStreams::VideoAndAudio,
+                "{}",
+                preset.id
+            );
+        }
+        for preset in seeded_settings().presets {
+            assert_eq!(
+                preset.default_streams,
+                ExportStreams::VideoAndAudio,
+                "{}",
+                preset.id
+            );
+        }
     }
 
     #[test]
@@ -1094,10 +1121,10 @@ mod tests {
         )
         .unwrap();
         let before = load(&directory.path).unwrap().settings;
-        assert_eq!(before.schema_version, 4);
+        assert_eq!(before.schema_version, 5);
 
         let restored = restore_default_presets(&directory.path).unwrap();
-        assert_eq!(restored.schema_version, 4);
+        assert_eq!(restored.schema_version, 5);
         assert_eq!(restored.revision, before.revision + 1);
         assert_eq!(restored.ffmpeg_path, before.ffmpeg_path);
         // Restore keeps the active preset, which is the user's own here.

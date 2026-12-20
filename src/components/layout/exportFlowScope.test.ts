@@ -52,6 +52,7 @@ function createPreset(): Preset {
     id: "default",
     name: "Default",
     container: "mp4",
+    defaultStreams: "videoAndAudio",
     videoEncoder: "libx264",
     audioEncoder: "aac",
     audioBitrate: 320,
@@ -69,7 +70,7 @@ function createPreset(): Preset {
 }
 
 const SETTINGS: Settings = {
-  schemaVersion: 4,
+  schemaVersion: 5,
   revision: 7,
   activePresetId: "default",
   presets: [createPreset()],

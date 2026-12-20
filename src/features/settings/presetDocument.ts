@@ -32,7 +32,8 @@ export const DEFAULT_CUSTOM_FRAME_RATE: Rational = { n: 30, d: 1 };
  * Builds a new export preset draft with sensible defaults for immediate creation.
  *
  * The defaults follow the H.264 seed in `src-tauri/src/settings/defaults.rs`: mp4 container,
- * libx264 video encoder, aac audio encoder, 320 kbps audio bitrate, source sample rate,
+ * both streams by default (ADR 087), libx264 video encoder, aac audio encoder, 320 kbps audio
+ * bitrate, source sample rate,
  * source audio channels, no audio gain (ADR 054), the Adjust switch off by default (ADR 080),
  * CRF 20, source resolution, source frame rate (ADR 023), and the yuv420p pixel format. A new
  * preset starts with no encoder options, so the user adds the options that the chosen encoder
@@ -46,6 +47,7 @@ export function createPresetDraft(id: string, name: string): Preset {
     id,
     name,
     container: "mp4",
+    defaultStreams: "videoAndAudio",
     videoEncoder: "libx264",
     audioEncoder: "aac",
     audioBitrate: DEFAULT_AUDIO_BITRATE_KBPS,

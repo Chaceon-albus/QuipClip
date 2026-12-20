@@ -4,7 +4,7 @@
 - Date: 2026-10-02
 - Deciders: capric98
 - Amends: ADR 014, ADR 016, ADR 023, ADR 024, ADR 025
-- Amended by: ADR 043, ADR 048, ADR 061
+- Amended by: ADR 043, ADR 048, ADR 061, ADR 087
 
 ## Context
 
@@ -175,7 +175,10 @@ or the audio. With a source that has no audio, the audio switch is off and locke
 switch is locked with a tooltip that names the missing audio, and the request asks for the video
 only. The switches do not change while the save panel is open, because the request already holds
 the choice. The choice lasts for the session, and it goes back to both streams when the open media
-changes. Nothing stores it.
+changes. Nothing stores it. (Changed on 2026-12-19: the field `defaultStreams` of the preset
+gives the default of the two switches, ADR 087. A turn of a switch by the user lasts until the
+step shows another preset, a changed default of the same preset, or the first preset after a
+change of the media.)
 
 The container row, the size estimate, the blockers and the marks of the encoders follow the
 choice. The MOV preset with FLAC or Opus is blocked only when the export writes both streams,

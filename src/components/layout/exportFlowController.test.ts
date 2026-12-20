@@ -97,6 +97,7 @@ function createPreset(overrides: Partial<Preset> = {}): Preset {
     id: "default",
     name: "Default",
     container: "mp4",
+    defaultStreams: "videoAndAudio",
     videoEncoder: "libx264",
     audioEncoder: "aac",
     audioBitrate: 320,
@@ -119,7 +120,7 @@ function createPreset(overrides: Partial<Preset> = {}): Preset {
  */
 function createSettings(presets: Preset[], activePresetId?: string): Settings {
   return {
-    schemaVersion: 4,
+    schemaVersion: 5,
     revision: 7,
     activePresetId: activePresetId ?? presets[0]?.id,
     presets,

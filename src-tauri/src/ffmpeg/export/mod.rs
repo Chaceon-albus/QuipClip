@@ -134,6 +134,11 @@ use std::path::PathBuf;
 /// Each variant names its wire string explicitly, rather than through `rename_all`, so the
 /// frontend's parity test can read the strings from this file
 /// (`src/features/export/types.test.ts`), as it reads the error codes below.
+///
+/// [`crate::settings::Preset::default_streams`] holds one of these values as the default of the
+/// switches of the export dialog (ADR 087). The request still carries the choice that the dialog
+/// resolved, which can differ from that default. The type has no `Default`, so the request
+/// field stays required.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExportStreams {
     /// The video, and the audio when the source has an audio stream.

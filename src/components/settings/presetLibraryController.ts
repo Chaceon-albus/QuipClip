@@ -51,6 +51,7 @@ import {
 // serialized write queue (ADR 013). Taking that export by mistake would let this controller's
 // whole-document writes race the store's own writes and silently revert the settings file.
 import { settingsStore } from "@/features/settings/store";
+import type { ExportStreams } from "@/features/export/types";
 import type {
   Preset,
   PresetAudioChannels,
@@ -408,6 +409,18 @@ export class PresetLibraryController {
    */
   setContainer(container: PresetContainer): void {
     this.updateDraft({ container });
+  }
+
+  /**
+   * Sets the streams that the export setup step starts with for the draft (ADR 087). The draft
+   * keeps the settings of both streams: the step can turn on a stream that the default leaves
+   * off, and the export then encodes it with those settings. The exception is a copy of the
+   * source audio (ADR 048), which applies none of the audio settings.
+   *
+   * No-op when there is no draft.
+   */
+  setDefaultStreams(defaultStreams: ExportStreams): void {
+    this.updateDraft({ defaultStreams });
   }
 
   /**

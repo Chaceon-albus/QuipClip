@@ -121,6 +121,12 @@ QuipClip searches for the programs in this order:
 6. Select a preset and the streams.
 7. Click **Export…**, and select where to save the file.
 
+A preset sets the streams that the export dialog selects first: the video and the audio, the
+video only, or the audio only. To change this default, set **Default Streams** in the preset in
+Settings. You can change the streams in the export dialog before you click **Export…**. When you
+turn on a stream that the preset does not export by default, the export uses the settings of the
+preset for that stream. A copy of the source audio uses none of these settings.
+
 The "Gain" row shows when the export writes audio and **Copy audio** is off. To adjust the
 gain of the audio, set **Adjust** to on before you click **Export…**. The switch is at the end
 of the "Gain" row. QuipClip then measures the integrated loudness (I) and the true peak (TP) of

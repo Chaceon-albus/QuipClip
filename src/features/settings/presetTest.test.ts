@@ -28,6 +28,7 @@ function preset(overrides: Partial<Preset> = {}): Preset {
     id: "default-h264-mp4",
     name: "H.264 MP4",
     container: "mp4",
+    defaultStreams: "videoAndAudio",
     videoEncoder: "libx264",
     audioEncoder: "aac",
     audioBitrate: 320,
@@ -241,6 +242,8 @@ describe("presetTestFingerprint", () => {
     id: "copy",
     name: "My copy",
     container: "mkv",
+    // The default streams reach no command, and the test encodes both streams (ADR 087).
+    defaultStreams: "audioOnly",
     videoEncoder: "libx265",
     audioEncoder: "libopus",
     audioBitrate: 96,

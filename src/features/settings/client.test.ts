@@ -26,6 +26,7 @@ function createValidPreset(overrides: Partial<Preset> = {}): Preset {
     id: "default-h264-mp4",
     name: "H.264 MP4",
     container: "mp4",
+    defaultStreams: "videoAndAudio",
     videoEncoder: "libx264",
     audioEncoder: "aac",
     audioBitrate: 320,
@@ -53,7 +54,7 @@ const TEST_REVISION = 7;
 
 function createValidSettings(overrides: Partial<Settings> = {}): Settings {
   return {
-    schemaVersion: 4,
+    schemaVersion: 5,
     revision: TEST_REVISION,
     ffmpegPath: undefined,
     presets: [createValidPreset()],

@@ -39,7 +39,9 @@ import {
   selectExportQueueRows,
   showExportStoreTarget,
   presetAdjustGainBasis,
+  presetStreamsBasis,
   resolveAdjustGain,
+  resolveStreamChoice,
   sourceHasAudio,
   useExportComposeStore,
   useExportOutputActionStore,
@@ -495,9 +497,24 @@ export function ExportDialog({
     settings?.presets.find((preset) => preset.id === effectivePresetId) ?? null;
   // The stream switches of the setup step, and the streams that the export writes with them
   // (ADR 036). The choice lasts for the session and turns both streams on again when the media
-  // changes (`exportStreamChoiceStore`). The setup step resolves the same streams for its
+  // changes (`exportStreamChoiceStore`). The switches start from the default of the selected
+  // preset (ADR 087). Until the store takes that default (the effect below), the step shows the
+  // default. While the save panel is open, the step adopts no default, the switches take no turn,
+  // and the step shows the choice of the store. The request keeps the streams that the step
+  // showed at Export. An import that ends while the save panel is open still resets the store
+  // (ADR 087 states this limit). This effective choice is the only choice that the step reads:
+  // the switches, the summary, the copy of the audio, the blocker, the measurement of Adjust, the
+  // size estimate and the request. The setup step resolves the same streams from it for its
   // summary.
-  const streamChoice = useExportStreamChoice((state) => state.choice);
+  const storedStreamChoice = useExportStreamChoice((state) => state.choice);
+  const storedStreamsBasis = useExportStreamChoice((state) => state.streamsBasis);
+  const streamsBasis =
+    selectedPreset === null ? null : presetStreamsBasis(selectedPreset);
+  const streamChoice = resolveStreamChoice(
+    { choice: storedStreamChoice, streamsBasis: storedStreamsBasis },
+    streamsBasis,
+    frame.choosingDestination,
+  );
   const setStream = useExportStreamChoice((state) => state.setStream);
   const probe = useAttachedMediaStore((state) => state.media?.probe ?? null);
   // The scope of the setup step that the dialog shows (ADR 067): the scope of the compose target
@@ -571,6 +588,28 @@ export function ExportDialog({
     basisByDefault,
     storedAdjustGainBasis,
     adoptAdjustGainDefault,
+  ]);
+  // The store takes the default streams of the preset that the setup step shows (ADR 087), by
+  // the rules of the Adjust default above. The two bases are independent, so each effect gives
+  // only its own basis.
+  const adoptStreamsDefault = useExportStreamChoice(
+    (state) => state.adoptStreamsDefault,
+  );
+  const streamsBasisPresetId = streamsBasis?.presetId ?? null;
+  const streamsBasisDefault = streamsBasis?.defaultStreams ?? "videoAndAudio";
+  useEffect(() => {
+    if (showsSetup && streamsBasisPresetId !== null) {
+      adoptStreamsDefault({
+        presetId: streamsBasisPresetId,
+        defaultStreams: streamsBasisDefault,
+      });
+    }
+  }, [
+    showsSetup,
+    streamsBasisPresetId,
+    streamsBasisDefault,
+    storedStreamsBasis,
+    adoptStreamsDefault,
   ]);
   const adjustActive =
     open &&
@@ -1224,7 +1263,7 @@ export function ExportDialog({
             blocker={blocker}
             onSelect={setRequestedPresetId}
             streamChoice={streamChoice}
-            onStreamChange={setStream}
+            onStreamChange={(kind, on) => setStream(kind, on, streamsBasis)}
             copyAudio={copyAudio}
             onCopyAudioChange={setCopyAudio}
             adjustGain={adjustGain}

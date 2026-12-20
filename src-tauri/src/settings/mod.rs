@@ -2,9 +2,9 @@
 //!
 //! ADR 013 defines the on-disk shape: `<app_data>/settings.json`, holding an optional ffmpeg
 //! path, a list of export presets, and an optional active preset id. This build writes schema
-//! version 4. It still reads version 1, the version of the first release, version 2, the
-//! version of v0.1.1, and version 3, the version of v0.2.0 and v0.2.1; see
-//! [`CURRENT_SCHEMA_VERSION`]. The top of this module holds the pure
+//! version 5. It still reads version 1, the version of the first release, version 2, the
+//! version of v0.1.1, version 3, the version of v0.2.0 and v0.2.1, and version 4, the version of
+//! v0.2.2; see [`CURRENT_SCHEMA_VERSION`]. The top of this module holds the pure
 //! parts of that decision -- the serde types and [`validate_settings`] -- with no file I/O. The
 //! bottom half holds
 //! loading, saving, seeding, restore, reset, the permissive ffmpeg-path accessor, and the
@@ -12,6 +12,7 @@
 
 pub mod defaults;
 
+use crate::ffmpeg::export::ExportStreams;
 use crate::project::Resolution;
 use crate::time::Rational;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
@@ -36,7 +37,10 @@ use std::sync::{Mutex, PoisonError};
 ///
 /// Version 4 adds [`Preset::adjust_audio_gain_by_default`] (ADR 080). v0.2.0 and v0.2.1 write
 /// version 3, and their `Preset` also refuses an unknown key.
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+///
+/// Version 5 adds [`Preset::default_streams`] (ADR 087). v0.2.2 writes version 4, and its
+/// `Preset` also refuses an unknown key.
+pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 
 /// The settings schema of the first release, which [`load`] still reads.
 ///
@@ -62,6 +66,14 @@ pub const SECOND_RELEASE_SCHEMA_VERSION: u32 = 2;
 /// releases did (ADR 061). [`load`] then holds the document at [`CURRENT_SCHEMA_VERSION`], and
 /// the next save writes that version.
 pub const THIRD_RELEASE_SCHEMA_VERSION: u32 = 3;
+
+/// The settings schema of v0.2.2, which [`load`] still reads.
+///
+/// A version-4 preset holds no [`Preset::default_streams`] key. The key reads as
+/// [`ExportStreams::VideoAndAudio`], so the export setup step starts with both of its stream
+/// switches on for such a preset, as that release did (ADR 036). [`load`] then holds the document
+/// at [`CURRENT_SCHEMA_VERSION`], and the next save writes that version.
+pub const FOURTH_RELEASE_SCHEMA_VERSION: u32 = 4;
 
 /// The largest number of presets [`validate_settings`] accepts.
 pub const MAX_PRESETS: usize = 100;
@@ -422,8 +434,9 @@ const JAVASCRIPT_MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 pub struct Settings {
     /// The schema version this document claims. Must equal [`CURRENT_SCHEMA_VERSION`] to
     /// pass [`validate_settings`]. [`load`] reads a document at
-    /// [`FIRST_RELEASE_SCHEMA_VERSION`], [`SECOND_RELEASE_SCHEMA_VERSION`] or
-    /// [`THIRD_RELEASE_SCHEMA_VERSION`] and returns it at the current version.
+    /// [`FIRST_RELEASE_SCHEMA_VERSION`], [`SECOND_RELEASE_SCHEMA_VERSION`],
+    /// [`THIRD_RELEASE_SCHEMA_VERSION`] or [`FOURTH_RELEASE_SCHEMA_VERSION`] and returns it at the
+    /// current version.
     pub schema_version: u32,
     /// The compare-and-swap token [`save`] uses to refuse a save built on a document another
     /// process has already replaced; see ADR 013.
@@ -465,9 +478,9 @@ pub struct Settings {
     pub active_preset_id: Option<String>,
 }
 
-/// One export preset: an identity, a container, two encoder names, four audio output
-/// settings, a quality control, three video output settings, and two lists of encoder
-/// options.
+/// One export preset: an identity, a container, the default streams, two encoder names, four
+/// audio output settings, a quality control, three video output settings, and two lists of
+/// encoder options.
 ///
 /// The three audio fields arrived with ADR 023, after documents without them already existed.
 /// Each one therefore reads an absent key as the behaviour from before ADR 023 -- no `-b:a`,
@@ -483,6 +496,10 @@ pub struct Settings {
 ///
 /// The default of the Adjust switch arrived with schema version 4 (ADR 080). An earlier document
 /// does not hold it, and the absent key reads as false, which keeps the switch off as before.
+///
+/// The default of the stream switches arrived with schema version 5 (ADR 087). An earlier
+/// document does not hold it, and the absent key reads as [`ExportStreams::VideoAndAudio`], which
+/// keeps both switches on as before.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Preset {
@@ -492,6 +509,22 @@ pub struct Preset {
     pub name: String,
     /// The output container. The render layer of ADR 004 selects a muxer from this value.
     pub container: Container,
+    /// The streams that the switches of the export setup step start with for this preset (ADR
+    /// 087): the three values of the `streams` field of an export request (ADR 036). One value,
+    /// not two booleans, so a preset cannot hold a default with both streams off.
+    ///
+    /// Rust deserializes and checks this field wherever it reads a preset: the settings file, and
+    /// the requests of an export, of the test of a preset (ADR 041) and of a loudness
+    /// measurement. No plan or command reads it. The export plan uses the top-level `streams` of
+    /// the request, which can differ: an `audioOnly` preset with the video turned on sends
+    /// `defaultStreams: "audioOnly"` and `streams: "videoAndAudio"`. The preset holds the
+    /// settings of both streams whatever its default, because the step can turn on a stream
+    /// that the default leaves off.
+    ///
+    /// A read refuses an unknown string, as for [`Self::container`]. An absent key reads as
+    /// [`ExportStreams::VideoAndAudio`]. A save always writes the key.
+    #[serde(default = "default_streams")]
+    pub default_streams: ExportStreams,
     /// The ffmpeg video encoder name, validated to reach `-c:v` as a codec name only.
     pub video_encoder: String,
     /// The ffmpeg audio encoder name, validated to reach `-c:a` as a codec name only.
@@ -575,6 +608,13 @@ pub struct Preset {
 /// needs one to build a `String`.
 fn default_pixel_format() -> String {
     DEFAULT_PIXEL_FORMAT.to_owned()
+}
+
+/// The value an absent `defaultStreams` key reads as: both streams, the start of the switches
+/// before ADR 087. A function, because [`ExportStreams`] has no `Default`: the `streams` field
+/// of an export request must stay required.
+const fn default_streams() -> ExportStreams {
+    ExportStreams::VideoAndAudio
 }
 
 /// One encoder option of a preset: a name, without its leading `-`, and its value.
@@ -1684,9 +1724,10 @@ pub struct LoadedSettings {
 /// read before the full document deserializes, exactly as `project::load` does, so a document
 /// from a later build is reported by its version rather than as an opaque JSON error.
 ///
-/// A document at [`FIRST_RELEASE_SCHEMA_VERSION`], [`SECOND_RELEASE_SCHEMA_VERSION`] or
-/// [`THIRD_RELEASE_SCHEMA_VERSION`] is returned at [`CURRENT_SCHEMA_VERSION`], with the defaults
-/// of the keys the later versions added. The file stays as it is until a save.
+/// A document at [`FIRST_RELEASE_SCHEMA_VERSION`], [`SECOND_RELEASE_SCHEMA_VERSION`],
+/// [`THIRD_RELEASE_SCHEMA_VERSION`] or [`FOURTH_RELEASE_SCHEMA_VERSION`] is returned at
+/// [`CURRENT_SCHEMA_VERSION`], with the defaults of the keys the later versions added. The file
+/// stays as it is until a save.
 ///
 /// This takes no lock; see [`SETTINGS_LOCK`] for why.
 pub fn load(app_data_directory: &Path) -> Result<LoadedSettings, SettingsFileError> {
@@ -1713,12 +1754,15 @@ pub fn load(app_data_directory: &Path) -> Result<LoadedSettings, SettingsFileErr
     let mut settings: Settings = serde_json::from_slice(&bytes)?;
     // A document of an earlier release reads as the current version. Its presets have none of
     // the keys that the later versions added, and the defaults of those keys keep the export of
-    // its own version (see `FIRST_RELEASE_SCHEMA_VERSION`, `SECOND_RELEASE_SCHEMA_VERSION` and
-    // `THIRD_RELEASE_SCHEMA_VERSION`). Nothing is written here: the next save writes the current
-    // version.
+    // its own version (see `FIRST_RELEASE_SCHEMA_VERSION`, `SECOND_RELEASE_SCHEMA_VERSION`,
+    // `THIRD_RELEASE_SCHEMA_VERSION` and `FOURTH_RELEASE_SCHEMA_VERSION`). Nothing is written
+    // here: the next save writes the current version.
     if matches!(
         settings.schema_version,
-        FIRST_RELEASE_SCHEMA_VERSION | SECOND_RELEASE_SCHEMA_VERSION | THIRD_RELEASE_SCHEMA_VERSION
+        FIRST_RELEASE_SCHEMA_VERSION
+            | SECOND_RELEASE_SCHEMA_VERSION
+            | THIRD_RELEASE_SCHEMA_VERSION
+            | FOURTH_RELEASE_SCHEMA_VERSION
     ) {
         settings.schema_version = CURRENT_SCHEMA_VERSION;
     }
@@ -1932,8 +1976,9 @@ pub fn reset(app_data_directory: &Path) -> Result<Settings, SettingsFileError> {
 /// check mirrors [`validate_settings`]'s own [`SettingsValidationError::InvalidFfmpegPath`]
 /// rule, so this permissive probe never reports a path the strict [`load`] would reject.
 ///
-/// Every version up to the current one is read, so a version-1, version-2 or version-3 file that
-/// no save has upgraded yet still gives its path. The key has the same meaning in every version.
+/// Every version up to the current one is read, so a version-1, version-2, version-3 or version-4
+/// file that no save has upgraded yet still gives its path. The key has the same meaning in every
+/// version.
 ///
 /// This exists so that ffmpeg discovery survives a damaged preset. Without it, one malformed
 /// preset entry anywhere in `presets` would fail strict deserialization of the whole
@@ -1959,6 +2004,55 @@ pub fn configured_ffmpeg_path(app_data_directory: &Path) -> Option<PathBuf> {
     }
     Some(PathBuf::from(ffmpeg_path))
 }
+
+/// A settings file in the shape v0.2.2 writes: schema version 4, a configured ffmpeg path, the
+/// H.264 seed, and the FLAC seed with the Adjust switch on by default. Each preset holds the
+/// default of the Adjust switch and no default of the stream switches.
+#[cfg(test)]
+pub(crate) const VERSION_4_FIXTURE: &str = r#"{
+  "schemaVersion": 4,
+  "revision": 30,
+  "ffmpegPath": "/opt/homebrew/bin/ffmpeg",
+  "presets": [
+    {
+      "id": "default-h264-mp4",
+      "name": "H.264 MP4",
+      "container": "mp4",
+      "videoEncoder": "libx264",
+      "audioEncoder": "aac",
+      "audioBitrate": 320,
+      "audioSampleRate": "source",
+      "audioChannels": "source",
+      "audioGainTenthsDb": 0,
+      "adjustAudioGainByDefault": false,
+      "quality": { "kind": "crf", "value": 20 },
+      "resolution": "source",
+      "frameRate": "source",
+      "pixelFormat": "yuv420p",
+      "videoOptions": [{ "name": "preset", "value": "slow" }],
+      "audioOptions": []
+    },
+    {
+      "id": "default-h264-flac-mkv",
+      "name": "H.264 FLAC MKV",
+      "container": "mkv",
+      "videoEncoder": "libx264",
+      "audioEncoder": "flac",
+      "audioSampleRate": "source",
+      "audioChannels": "source",
+      "audioGainTenthsDb": 0,
+      "adjustAudioGainByDefault": true,
+      "quality": { "kind": "crf", "value": 20 },
+      "resolution": "source",
+      "frameRate": "source",
+      "pixelFormat": "yuv420p",
+      "videoOptions": [{ "name": "preset", "value": "slow" }],
+      "audioOptions": [{ "name": "bits_per_raw_sample", "value": "24" }]
+    }
+  ],
+  "activePresetId": "default-h264-flac-mkv"
+}
+"#;
 
 /// A settings file in the shape v0.2.0 and v0.2.1 write: schema version 3, a configured ffmpeg
 /// path, a preset with the id of a seed, and one FLAC preset of the user's own with a gain. Each
@@ -2127,6 +2221,7 @@ mod tests {
             id: id.to_owned(),
             name: "H.264 MP4".to_owned(),
             container: Container::Mp4,
+            default_streams: ExportStreams::VideoAndAudio,
             video_encoder: "libx264".to_owned(),
             audio_encoder: "aac".to_owned(),
             audio_bitrate: None,
@@ -2196,7 +2291,7 @@ mod tests {
         };
 
         let value = serde_json::to_value(&settings).unwrap();
-        assert_eq!(value["schemaVersion"], serde_json::json!(4));
+        assert_eq!(value["schemaVersion"], serde_json::json!(5));
         assert_eq!(value["revision"], serde_json::json!(7));
         assert_eq!(
             value["presets"][0]["videoEncoder"],
@@ -2984,20 +3079,21 @@ mod tests {
 
     #[test]
     fn rejects_a_schema_version_other_than_the_current_one() {
-        // Versions 1 to 3 too: `load` upgrades such a document before it validates, so only a
+        // Versions 1 to 4 too: `load` upgrades such a document before it validates, so only a
         // caller that sends one of them reaches this check with it, and a save never writes it.
-        for found in [0, 1, 2, 3, 5] {
+        for found in [0, 1, 2, 3, 4, 6] {
             let mut settings = sample_settings(vec![]);
             settings.schema_version = found;
             assert_eq!(
                 validate_settings(&settings),
-                Err(SettingsValidationError::SchemaVersion { found, expected: 4 })
+                Err(SettingsValidationError::SchemaVersion { found, expected: 5 })
             );
         }
-        assert_eq!(CURRENT_SCHEMA_VERSION, 4);
+        assert_eq!(CURRENT_SCHEMA_VERSION, 5);
         assert_eq!(FIRST_RELEASE_SCHEMA_VERSION, 1);
         assert_eq!(SECOND_RELEASE_SCHEMA_VERSION, 2);
         assert_eq!(THIRD_RELEASE_SCHEMA_VERSION, 3);
+        assert_eq!(FOURTH_RELEASE_SCHEMA_VERSION, 4);
     }
 
     #[test]
@@ -3113,6 +3209,53 @@ mod tests {
             assert!(
                 serde_json::from_value::<Preset>(value).is_err(),
                 "accepted {adjust}"
+            );
+        }
+    }
+
+    // -- The schema-5 preset field: the default of the stream switches (ADR 087). --
+
+    #[test]
+    fn a_preset_without_the_streams_key_starts_with_both_streams() {
+        let preset: Preset = serde_json::from_value(pre_adr_023_preset_json()).unwrap();
+        assert_eq!(preset.default_streams, ExportStreams::VideoAndAudio);
+        assert_eq!(default_streams(), ExportStreams::VideoAndAudio);
+    }
+
+    #[test]
+    fn a_saved_preset_always_writes_the_streams_key_and_reads_each_value_back() {
+        for (streams, wire) in [
+            (ExportStreams::VideoAndAudio, "videoAndAudio"),
+            (ExportStreams::VideoOnly, "videoOnly"),
+            (ExportStreams::AudioOnly, "audioOnly"),
+        ] {
+            let mut preset = sample_preset("preset-1");
+            preset.default_streams = streams;
+            let value = serde_json::to_value(&preset).unwrap();
+            assert_eq!(value["defaultStreams"], serde_json::json!(wire));
+            assert_eq!(serde_json::from_value::<Preset>(value).unwrap(), preset);
+            // The same value checks as a whole document, whatever the default.
+            assert!(validate_settings(&sample_settings(vec![preset])).is_ok());
+        }
+    }
+
+    #[test]
+    fn the_streams_key_refuses_an_unknown_value() {
+        for streams in [
+            serde_json::json!("both"),
+            serde_json::json!("VideoAndAudio"),
+            serde_json::json!("video_only"),
+            serde_json::json!(""),
+            serde_json::json!(1),
+            serde_json::json!(true),
+            serde_json::json!({ "video": true, "audio": false }),
+            serde_json::Value::Null,
+        ] {
+            let mut value = pre_adr_023_preset_json();
+            value["defaultStreams"] = streams.clone();
+            assert!(
+                serde_json::from_value::<Preset>(value).is_err(),
+                "accepted {streams}"
             );
         }
     }
@@ -3903,13 +4046,13 @@ mod tests {
         let settings = sample_settings(vec![]);
         let mut value = serde_json::to_value(&settings).unwrap();
 
-        value["schemaVersion"] = serde_json::json!(5);
+        value["schemaVersion"] = serde_json::json!(6);
         fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         assert!(matches!(
             load(&directory.path),
             Err(SettingsFileError::FutureSchemaVersion {
-                found: 5,
-                supported: 4
+                found: 6,
+                supported: 5
             })
         ));
 
@@ -3920,7 +4063,7 @@ mod tests {
             Err(SettingsFileError::Validation(
                 SettingsValidationError::SchemaVersion {
                     found: 0,
-                    expected: 4
+                    expected: 5
                 }
             ))
         ));
@@ -3929,7 +4072,7 @@ mod tests {
     // -- The read of a version-1 file. --
 
     #[test]
-    fn a_version_1_file_loads_as_version_4_with_the_defaults_and_writes_nothing() {
+    fn a_version_1_file_loads_as_version_5_with_the_defaults_and_writes_nothing() {
         let directory = TestDirectory::new();
         let path = directory.path.join(SETTINGS_FILE_NAME);
         fs::write(&path, VERSION_1_FIXTURE).unwrap();
@@ -3948,6 +4091,12 @@ mod tests {
             assert!(preset.audio_options.is_empty(), "{}", preset.id);
             assert_eq!(preset.audio_gain_tenths_db, 0, "{}", preset.id);
             assert!(!preset.adjust_audio_gain_by_default, "{}", preset.id);
+            assert_eq!(
+                preset.default_streams,
+                ExportStreams::VideoAndAudio,
+                "{}",
+                preset.id
+            );
         }
         // Every version-1 value survives the read as it was.
         let prores = &settings.presets[3];
@@ -3972,18 +4121,18 @@ mod tests {
     }
 
     #[test]
-    fn a_save_over_a_version_1_file_writes_version_4_at_the_next_revision() {
+    fn a_save_over_a_version_1_file_writes_version_5_at_the_next_revision() {
         let directory = TestDirectory::new();
         let path = directory.path.join(SETTINGS_FILE_NAME);
         fs::write(&path, VERSION_1_FIXTURE).unwrap();
 
         let loaded = load(&directory.path).unwrap().settings;
         let saved = save(&directory.path, &loaded).unwrap();
-        assert_eq!(saved.schema_version, 4);
+        assert_eq!(saved.schema_version, 5);
         assert_eq!(saved.revision, 8);
 
         let on_disk: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(on_disk["schemaVersion"], serde_json::json!(4));
+        assert_eq!(on_disk["schemaVersion"], serde_json::json!(5));
         assert_eq!(on_disk["revision"], serde_json::json!(8));
         for preset in on_disk["presets"].as_array().unwrap() {
             assert_eq!(preset["pixelFormat"], serde_json::json!("yuv420p"));
@@ -3991,6 +4140,7 @@ mod tests {
             assert_eq!(preset["audioOptions"], serde_json::json!([]));
             assert_eq!(preset["audioGainTenthsDb"], serde_json::json!(0));
             assert_eq!(preset["adjustAudioGainByDefault"], serde_json::json!(false));
+            assert_eq!(preset["defaultStreams"], serde_json::json!("videoAndAudio"));
         }
         assert_eq!(load(&directory.path).unwrap().settings, saved);
 
@@ -4007,7 +4157,7 @@ mod tests {
 
     #[test]
     fn a_save_refuses_a_document_that_claims_version_1() {
-        // The interface sends the document it loaded, which is at version 4. A document that
+        // The interface sends the document it loaded, which is at version 5. A document that
         // still claims version 1 did not come from this build, and the file stays as it was.
         let directory = TestDirectory::new();
         let path = directory.path.join(SETTINGS_FILE_NAME);
@@ -4020,7 +4170,7 @@ mod tests {
             error,
             SettingsFileError::Validation(SettingsValidationError::SchemaVersion {
                 found: 1,
-                expected: 4
+                expected: 5
             })
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), VERSION_1_FIXTURE);
@@ -4029,7 +4179,7 @@ mod tests {
     // -- The read of a version-2 file. --
 
     #[test]
-    fn a_version_2_file_loads_as_version_4_with_no_gain_and_writes_nothing() {
+    fn a_version_2_file_loads_as_version_5_with_no_gain_and_writes_nothing() {
         let directory = TestDirectory::new();
         let path = directory.path.join(SETTINGS_FILE_NAME);
         fs::write(&path, VERSION_2_FIXTURE).unwrap();
@@ -4051,6 +4201,12 @@ mod tests {
         for preset in &settings.presets {
             assert_eq!(preset.audio_gain_tenths_db, 0, "{}", preset.id);
             assert!(!preset.adjust_audio_gain_by_default, "{}", preset.id);
+            assert_eq!(
+                preset.default_streams,
+                ExportStreams::VideoAndAudio,
+                "{}",
+                preset.id
+            );
         }
         // Every version-2 value survives the read as it was.
         let hevc = &settings.presets[1];
@@ -4065,21 +4221,22 @@ mod tests {
     }
 
     #[test]
-    fn a_save_over_a_version_2_file_writes_version_4_with_the_gain_key() {
+    fn a_save_over_a_version_2_file_writes_version_5_with_the_gain_key() {
         let directory = TestDirectory::new();
         let path = directory.path.join(SETTINGS_FILE_NAME);
         fs::write(&path, VERSION_2_FIXTURE).unwrap();
 
         let loaded = load(&directory.path).unwrap().settings;
         let saved = save(&directory.path, &loaded).unwrap();
-        assert_eq!(saved.schema_version, 4);
+        assert_eq!(saved.schema_version, 5);
         assert_eq!(saved.revision, 13);
 
         let on_disk: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(on_disk["schemaVersion"], serde_json::json!(4));
+        assert_eq!(on_disk["schemaVersion"], serde_json::json!(5));
         for preset in on_disk["presets"].as_array().unwrap() {
             assert_eq!(preset["audioGainTenthsDb"], serde_json::json!(0));
             assert_eq!(preset["adjustAudioGainByDefault"], serde_json::json!(false));
+            assert_eq!(preset["defaultStreams"], serde_json::json!("videoAndAudio"));
         }
         assert_eq!(load(&directory.path).unwrap().settings, saved);
     }
@@ -4097,7 +4254,7 @@ mod tests {
             error,
             SettingsFileError::Validation(SettingsValidationError::SchemaVersion {
                 found: 2,
-                expected: 4
+                expected: 5
             })
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), VERSION_2_FIXTURE);
@@ -4106,7 +4263,7 @@ mod tests {
     // -- The read of a version-3 file. --
 
     #[test]
-    fn a_version_3_file_loads_as_version_4_with_adjust_off_and_writes_nothing() {
+    fn a_version_3_file_loads_as_version_5_with_adjust_off_and_writes_nothing() {
         let directory = TestDirectory::new();
         let path = directory.path.join(SETTINGS_FILE_NAME);
         fs::write(&path, VERSION_3_FIXTURE).unwrap();
@@ -4121,6 +4278,12 @@ mod tests {
         assert_eq!(settings.presets.len(), 2);
         for preset in &settings.presets {
             assert!(!preset.adjust_audio_gain_by_default, "{}", preset.id);
+            assert_eq!(
+                preset.default_streams,
+                ExportStreams::VideoAndAudio,
+                "{}",
+                preset.id
+            );
         }
         // Every version-3 value survives the read as it was.
         let flac = &settings.presets[1];
@@ -4136,20 +4299,21 @@ mod tests {
     }
 
     #[test]
-    fn a_save_over_a_version_3_file_writes_version_4_with_the_adjust_key() {
+    fn a_save_over_a_version_3_file_writes_version_5_with_the_adjust_key() {
         let directory = TestDirectory::new();
         let path = directory.path.join(SETTINGS_FILE_NAME);
         fs::write(&path, VERSION_3_FIXTURE).unwrap();
 
         let loaded = load(&directory.path).unwrap().settings;
         let saved = save(&directory.path, &loaded).unwrap();
-        assert_eq!(saved.schema_version, 4);
+        assert_eq!(saved.schema_version, 5);
         assert_eq!(saved.revision, 22);
 
         let on_disk: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(on_disk["schemaVersion"], serde_json::json!(4));
+        assert_eq!(on_disk["schemaVersion"], serde_json::json!(5));
         for preset in on_disk["presets"].as_array().unwrap() {
             assert_eq!(preset["adjustAudioGainByDefault"], serde_json::json!(false));
+            assert_eq!(preset["defaultStreams"], serde_json::json!("videoAndAudio"));
         }
         assert_eq!(
             on_disk["presets"][1]["audioGainTenthsDb"],
@@ -4171,10 +4335,98 @@ mod tests {
             error,
             SettingsFileError::Validation(SettingsValidationError::SchemaVersion {
                 found: 3,
-                expected: 4
+                expected: 5
             })
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), VERSION_3_FIXTURE);
+    }
+
+    // -- The read of a version-4 file. --
+
+    #[test]
+    fn a_version_4_file_loads_as_version_5_with_both_streams_and_writes_nothing() {
+        let directory = TestDirectory::new();
+        let path = directory.path.join(SETTINGS_FILE_NAME);
+        fs::write(&path, VERSION_4_FIXTURE).unwrap();
+
+        let loaded = load(&directory.path).unwrap();
+        assert!(!loaded.seeded);
+        let settings = loaded.settings;
+        assert_eq!(settings.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(settings.revision, 30);
+        assert_eq!(
+            settings.ffmpeg_path.as_deref(),
+            Some("/opt/homebrew/bin/ffmpeg")
+        );
+        assert_eq!(
+            settings.active_preset_id.as_deref(),
+            Some("default-h264-flac-mkv")
+        );
+        assert_eq!(settings.presets.len(), 2);
+        for preset in &settings.presets {
+            assert_eq!(
+                preset.default_streams,
+                ExportStreams::VideoAndAudio,
+                "{}",
+                preset.id
+            );
+        }
+        // Every version-4 value survives the read as it was.
+        let flac = &settings.presets[1];
+        assert_eq!(flac.container, Container::Mkv);
+        assert_eq!(flac.audio_encoder, "flac");
+        assert!(flac.adjust_audio_gain_by_default);
+        assert_eq!(
+            flac.audio_options,
+            vec![option("bits_per_raw_sample", "24")]
+        );
+        assert!(!settings.presets[0].adjust_audio_gain_by_default);
+
+        // The read wrote nothing.
+        assert_eq!(fs::read_to_string(&path).unwrap(), VERSION_4_FIXTURE);
+        assert_eq!(fs::read_dir(&directory.path).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_save_over_a_version_4_file_writes_version_5_with_the_streams_key() {
+        let directory = TestDirectory::new();
+        let path = directory.path.join(SETTINGS_FILE_NAME);
+        fs::write(&path, VERSION_4_FIXTURE).unwrap();
+
+        let loaded = load(&directory.path).unwrap().settings;
+        let saved = save(&directory.path, &loaded).unwrap();
+        assert_eq!(saved.schema_version, 5);
+        assert_eq!(saved.revision, 31);
+
+        let on_disk: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["schemaVersion"], serde_json::json!(5));
+        for preset in on_disk["presets"].as_array().unwrap() {
+            assert_eq!(preset["defaultStreams"], serde_json::json!("videoAndAudio"));
+        }
+        assert_eq!(
+            on_disk["presets"][1]["adjustAudioGainByDefault"],
+            serde_json::json!(true)
+        );
+        assert_eq!(load(&directory.path).unwrap().settings, saved);
+    }
+
+    #[test]
+    fn a_save_refuses_a_document_that_claims_version_4() {
+        let directory = TestDirectory::new();
+        let path = directory.path.join(SETTINGS_FILE_NAME);
+        fs::write(&path, VERSION_4_FIXTURE).unwrap();
+        let mut stale = load(&directory.path).unwrap().settings;
+        stale.schema_version = FOURTH_RELEASE_SCHEMA_VERSION;
+
+        let error = save(&directory.path, &stale).unwrap_err();
+        assert!(matches!(
+            error,
+            SettingsFileError::Validation(SettingsValidationError::SchemaVersion {
+                found: 4,
+                expected: 5
+            })
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), VERSION_4_FIXTURE);
     }
 
     #[test]
@@ -4188,7 +4440,7 @@ mod tests {
         );
 
         let saved = save(&directory.path, &load(&directory.path).unwrap().settings).unwrap();
-        assert_eq!(saved.schema_version, 4);
+        assert_eq!(saved.schema_version, 5);
         assert_eq!(
             configured_ffmpeg_path(&directory.path),
             Some(PathBuf::from("/opt/homebrew/bin"))
@@ -4204,6 +4456,12 @@ mod tests {
         assert_eq!(
             configured_ffmpeg_path(&directory.path),
             Some(PathBuf::from("/opt/homebrew/bin"))
+        );
+
+        fs::write(&path, VERSION_4_FIXTURE).unwrap();
+        assert_eq!(
+            configured_ffmpeg_path(&directory.path),
+            Some(PathBuf::from("/opt/homebrew/bin/ffmpeg"))
         );
     }
 
@@ -4238,7 +4496,7 @@ mod tests {
         assert_eq!(configured_ffmpeg_path(&directory.path), None);
 
         let future = serde_json::json!({
-            "schemaVersion": 5,
+            "schemaVersion": CURRENT_SCHEMA_VERSION + 1,
             "ffmpegPath": "/opt/homebrew/bin/ffmpeg",
             "presets": [],
         });
@@ -4308,7 +4566,9 @@ mod tests {
         let mut edited_default = defaults::default_presets().remove(0);
         edited_default.name = "Edited name".to_owned();
         edited_default.quality.value = 63;
-        let user_preset = sample_preset("user-preset");
+        edited_default.default_streams = ExportStreams::AudioOnly;
+        let mut user_preset = sample_preset("user-preset");
+        user_preset.default_streams = ExportStreams::VideoOnly;
 
         let mut settings = sample_settings(vec![edited_default.clone(), user_preset.clone()]);
         settings.active_preset_id = Some(user_preset.id.clone());
@@ -4323,15 +4583,18 @@ mod tests {
             .unwrap();
         assert_eq!(restored_default, &defaults::default_presets()[0]);
         assert_ne!(restored_default.name, "Edited name");
+        // The seed starts with both streams again (ADR 087).
+        assert_eq!(
+            restored_default.default_streams,
+            ExportStreams::VideoAndAudio
+        );
         assert_eq!(
             restored.presets[0].id, edited_default.id,
             "the seed must replace the edited default in place, keeping display order"
         );
 
-        assert!(restored
-            .presets
-            .iter()
-            .any(|preset| preset.id == user_preset.id));
+        // The preset of the user keeps its own default streams.
+        assert!(restored.presets.contains(&user_preset));
         assert_eq!(restored.active_preset_id, Some(user_preset.id));
         assert_eq!(load(&directory.path).unwrap().settings, restored);
     }

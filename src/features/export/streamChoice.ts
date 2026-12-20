@@ -2,12 +2,23 @@
  * The choice of the output streams in the export setup step (ADR 036), and of a copy of the
  * audio (ADR 048).
  *
- * The setup step shows one switch for the video and one for the audio. Both are on by
- * default, and the user can turn one off but never both. Where the step offers a copy of the
- * audio (`canCopyAudio`), a third switch asks for it, and it is off by default. The choice lasts
- * for the session: it is not a field of the preset, and nothing stores it in the settings file
- * or in the web view. `bindStreamChoiceToMedia` turns both streams on and the copy off again
- * each time the open media changes, so a choice made for one file never applies to the next.
+ * The setup step shows one switch for the video and one for the audio. The user can turn one
+ * off but never both. Where the step offers a copy of the audio (`canCopyAudio`), a third switch
+ * asks for it, and it is off by default. The choice lasts for the session, and nothing stores it
+ * in the settings file or in the web view. `bindStreamChoiceToMedia` turns both streams on and
+ * the copy off again each time the open media changes, so a choice made for one file never
+ * applies to the next.
+ *
+ * A preset gives the default of the two stream switches, its `defaultStreams` (ADR 087). The
+ * store keeps the default that the switches started from, as the id of the preset and its
+ * default (`streamsBasis`). When the setup step shows a preset whose default the store did not
+ * take, the switches are the default of that preset (`resolveStreamChoice`), and the step gives
+ * the default to the store (`adoptStreamsDefault`). This occurs for another preset, for a changed
+ * default of the same preset, and for the first preset after the media changed. A turn of a
+ * switch by the user applies to the switches that the step shows, and it lasts until one of
+ * these occurs. The reset of the media turns both streams on and clears the basis, so the next
+ * preset gives its default again. A default does not change the copy of the audio: the copy
+ * keeps its choice while the step does not offer it (ADR 048).
  *
  * The Adjust switch of the Gain row (ADR 061) lasts for the session in the same way. An Adjust
  * switch that is on needs an encode of the audio, so the store never holds it and the copy both
@@ -22,6 +33,10 @@
  * preset, and for the first preset after the media changed. A turn of the switch by the user
  * lasts until one of these occurs. The reset of the media turns the switch off and clears the
  * basis, so the next preset gives its default again.
+ *
+ * The streams basis and the Adjust basis are independent: a changed `defaultStreams` does not
+ * change the Adjust switch, and a changed `adjustAudioGainByDefault` does not change the stream
+ * switches. Another preset gives both of its defaults.
  */
 
 import { useStore } from "zustand";
@@ -70,6 +85,18 @@ export function resolveExportStreams(
   return choice.video ? "videoAndAudio" : "audioOnly";
 }
 
+/** The switches of the setup step for `streams`: the inverse of `resolveExportStreams`. */
+export function exportStreamChoiceOf(streams: ExportStreams): ExportStreamChoice {
+  switch (streams) {
+    case "videoAndAudio":
+      return BOTH_EXPORT_STREAMS;
+    case "videoOnly":
+      return { video: true, audio: false };
+    case "audioOnly":
+      return { video: false, audio: true };
+  }
+}
+
 /**
  * The file extension of the output, with no dot.
  *
@@ -85,6 +112,54 @@ export function exportOutputExtension(
     return container;
   }
   return container === "mkv" ? "mka" : "m4a";
+}
+
+/**
+ * The preset default that the stream switches of the store started from (ADR 087): the id of
+ * the preset and its `defaultStreams`.
+ */
+export type StreamsBasis = Readonly<{
+  presetId: string;
+  defaultStreams: ExportStreams;
+}>;
+
+/** The default of the stream switches for `preset` (ADR 087). */
+export function presetStreamsBasis(
+  preset: Pick<Preset, "id" | "defaultStreams">,
+): StreamsBasis {
+  return { presetId: preset.id, defaultStreams: preset.defaultStreams };
+}
+
+/** True when both are null, or both name the same preset and the same default. */
+function sameStreamsBasis(a: StreamsBasis | null, b: StreamsBasis | null): boolean {
+  if (a === null || b === null) {
+    return a === b;
+  }
+  return a.presetId === b.presetId && a.defaultStreams === b.defaultStreams;
+}
+
+/**
+ * The stream switches that the setup step shows for the preset of `basis` (ADR 087): the choice
+ * of the store when the store took the default of that preset, and else the default of the
+ * preset. With no preset (`basis` null), it is the choice of the store.
+ *
+ * While `frozen` is true, it is the choice of the store. The setup step freezes the switches
+ * while the save panel is open: the step adopts no default then, and the switches take no turn
+ * (ADR 036). The request keeps the streams that the step showed at Export. An import that ends
+ * while the save panel is open still resets the store (ADR 087 states this limit).
+ *
+ * The result is the effective choice of the step: the switches, the summary, the copy of the
+ * audio, the blocker, the measurement of Adjust, the size estimate and the request all read it.
+ */
+export function resolveStreamChoice(
+  state: Pick<ExportStreamChoiceState, "choice" | "streamsBasis">,
+  basis: StreamsBasis | null,
+  frozen = false,
+): ExportStreamChoice {
+  if (frozen || basis === null || sameStreamsBasis(state.streamsBasis, basis)) {
+    return state.choice;
+  }
+  return exportStreamChoiceOf(basis.defaultStreams);
 }
 
 /**
@@ -131,7 +206,17 @@ export function resolveAdjustGain(
 }
 
 export type ExportStreamChoiceState = {
+  /**
+   * The stream switches as the store holds them. The setup step shows them while the store holds
+   * the streams basis of the shown preset, while it shows no preset, and while the save panel is
+   * open (`resolveStreamChoice`).
+   */
   choice: ExportStreamChoice;
+  /**
+   * The preset default that `choice` started from (ADR 087), or null after a reset and before the
+   * setup step showed a preset. `resolveStreamChoice` reads it.
+   */
+  streamsBasis: StreamsBasis | null;
   /**
    * True when the user asked for a copy of the audio. It asks for a copy only while the setup
    * step offers one (`resolveExportAudioMode`), so it can stay true while the step offers none,
@@ -153,10 +238,16 @@ export type ExportStreamChoiceState = {
 
 export type ExportStreamChoiceActions = {
   /**
-   * Turns one stream on or off. A change that would turn off the last stream that is on does
-   * nothing, so at least one stream stays on.
+   * Turns one stream on or off. The turn applies to the switches that the setup step shows for
+   * the preset of `basis` (`resolveStreamChoice`): before the store took the default of that
+   * preset, the turn starts from that default. A `basis` also becomes `streamsBasis`, so that the
+   * turn lasts for the preset that the step shows (ADR 087). Without `basis`, the turn applies to
+   * the choice of the store and keeps its basis.
+   *
+   * A change that would turn off the last stream that is on does nothing, so at least one stream
+   * stays on.
    */
-  setStream: (kind: ExportStreamKind, on: boolean) => void;
+  setStream: (kind: ExportStreamKind, on: boolean, basis?: StreamsBasis | null) => void;
   /** Asks for a copy of the audio, or for an encode. A copy does nothing while Adjust is on. */
   setCopyAudio: (on: boolean) => void;
   /**
@@ -172,8 +263,14 @@ export type ExportStreamChoiceActions = {
    */
   adoptAdjustGainDefault: (basis: AdjustGainBasis) => void;
   /**
+   * Takes the default of the preset of `basis` (ADR 087) when the store did not take it already:
+   * the stream switches become the default. The copy of the audio keeps its choice (ADR 048). A
+   * basis that the store holds already changes nothing, so a turn by the user stays.
+   */
+  adoptStreamsDefault: (basis: StreamsBasis) => void;
+  /**
    * Turns both streams on, and the copy of the audio and the Adjust switch off, and clears the
-   * default that the switch started from.
+   * defaults that the switches started from.
    */
   reset: () => void;
 };
@@ -186,23 +283,34 @@ export function createExportStreamChoiceStore(
   initialCopyAudio = false,
   initialAdjustGain = false,
   initialAdjustGainBasis: AdjustGainBasis | null = null,
+  initialStreamsBasis: StreamsBasis | null = null,
 ): StoreApi<ExportStreamChoiceStoreState> {
   return createStore<ExportStreamChoiceStoreState>()((set, get) => ({
     choice: initialChoice,
+    streamsBasis: initialStreamsBasis,
     // The two are never on together, whatever the caller passes.
     copyAudio: initialCopyAudio && !initialAdjustGain,
     adjustGain: initialAdjustGain,
     adjustGainBasis: initialAdjustGainBasis,
-    setStream: (kind, on) => {
-      const current = get().choice;
-      if (current[kind] === on) {
-        return;
-      }
-      const next: ExportStreamChoice = { ...current, [kind]: on };
+    setStream: (kind, on, basis) => {
+      const state = get();
+      const nextBasis = basis === undefined ? state.streamsBasis : basis;
+      // The switches that the step shows for the preset of the basis: the default of that
+      // preset until the store takes it.
+      const shown = resolveStreamChoice(state, nextBasis);
+      const next: ExportStreamChoice =
+        shown[kind] === on ? shown : { ...shown, [kind]: on };
       if (!next.video && !next.audio) {
         return;
       }
-      set({ choice: next });
+      if (
+        next.video === state.choice.video &&
+        next.audio === state.choice.audio &&
+        sameStreamsBasis(state.streamsBasis, nextBasis)
+      ) {
+        return;
+      }
+      set({ choice: next, streamsBasis: nextBasis });
     },
     setCopyAudio: (on) => {
       const { copyAudio, adjustGain } = get();
@@ -238,17 +346,28 @@ export function createExportStreamChoiceStore(
         copyAudio: copyAudio && !basis.byDefault,
       });
     },
+    adoptStreamsDefault: (basis) => {
+      if (sameStreamsBasis(get().streamsBasis, basis)) {
+        return;
+      }
+      set({
+        choice: exportStreamChoiceOf(basis.defaultStreams),
+        streamsBasis: basis,
+      });
+    },
     reset: () => {
-      const { choice, copyAudio, adjustGain, adjustGainBasis } = get();
+      const { choice, streamsBasis, copyAudio, adjustGain, adjustGainBasis } = get();
       if (
         !choice.video ||
         !choice.audio ||
+        streamsBasis !== null ||
         copyAudio ||
         adjustGain ||
         adjustGainBasis !== null
       ) {
         set({
           choice: BOTH_EXPORT_STREAMS,
+          streamsBasis: null,
           copyAudio: false,
           adjustGain: false,
           adjustGainBasis: null,
@@ -262,7 +381,7 @@ export type ExportStreamChoiceStore = ReturnType<typeof createExportStreamChoice
 
 /**
  * Turns both streams of `choice` on, and its copy of the audio and its Adjust switch off, and
- * clears the default that the switch started from, again each time the media of `source`
+ * clears the defaults that the switches started from, again each time the media of `source`
  * changes: another file opens, the same file opens again, or the media closes. The
  * media store makes a new media object only for each of these. Returns the function that ends
  * the binding.

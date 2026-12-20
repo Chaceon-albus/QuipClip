@@ -8,13 +8,14 @@ import type { Settings } from "./types";
 
 function createSettings(overrides: Partial<Settings> = {}): Settings {
   return {
-    schemaVersion: 4,
+    schemaVersion: 5,
     revision: 4,
     presets: [
       {
         id: "default-h264-mp4",
         name: "H.264 MP4",
         container: "mp4",
+        defaultStreams: "videoAndAudio",
         videoEncoder: "libx264",
         audioEncoder: "aac",
         audioBitrate: 320,
@@ -81,7 +82,7 @@ describe("validateSettingsChangedPayload", () => {
     ).toBeNull();
     expect(
       validateSettingsChangedPayload({
-        settings: { ...settings, schemaVersion: 5 },
+        settings: { ...settings, schemaVersion: 6 },
         origin: "main",
       }),
     ).toBeNull();

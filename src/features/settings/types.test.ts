@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
+import { EXPORT_STREAMS, type ExportStreams } from "@/features/export/types";
 import {
   AUDIO_CHANNEL_SETTINGS,
   BACKEND_SETTINGS_ERROR_CODES,
@@ -10,6 +11,7 @@ import {
   SETTINGS_ERROR_CODES,
   SETTINGS_SCHEMA_VERSION,
   SettingsError,
+  type Preset,
 } from "./types";
 
 declare global {
@@ -43,11 +45,23 @@ function readRustQualityKinds(): string[] {
 
 describe("Settings Types & Wire Constants", () => {
   describe("Schema Version", () => {
-    it("pins the schema version to 4, the version Rust writes", () => {
-      expect(SETTINGS_SCHEMA_VERSION).toBe(4);
+    it("pins the schema version to 5, the version Rust writes", () => {
+      expect(SETTINGS_SCHEMA_VERSION).toBe(5);
       expect(readRustSettingsSource()).toContain(
-        "pub const CURRENT_SCHEMA_VERSION: u32 = 4;",
+        "pub const CURRENT_SCHEMA_VERSION: u32 = 5;",
       );
+    });
+  });
+
+  describe("Default Streams", () => {
+    // ADR 087: the field takes the closed set of the `streams` field of an export request.
+    // `features/export/types.test.ts` reads that set from the Rust `ExportStreams` enum.
+    it("types the field with the set of the export request, in TypeScript and in Rust", () => {
+      expectTypeOf<Preset["defaultStreams"]>().toEqualTypeOf<ExportStreams>();
+      expect(EXPORT_STREAMS).toEqual(["videoAndAudio", "videoOnly", "audioOnly"]);
+      const source = readRustSettingsSource();
+      expect(source).toContain("pub default_streams: ExportStreams,");
+      expect(source).toContain("use crate::ffmpeg::export::ExportStreams;");
     });
   });
 

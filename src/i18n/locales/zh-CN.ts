@@ -608,6 +608,16 @@ export const zhCN: TranslationCatalog = {
       groupOptions: "额外参数",
       nameLabel: "名称",
       containerLabel: "容器",
+      defaultStreamsLabel: "默认导出内容",
+      defaultStreamsVideoAndAudio: "视频和音频",
+      defaultStreamsVideoOnly: "仅视频",
+      defaultStreamsAudioOnly: "仅音频",
+      defaultStreamsHint:
+        "导出对话框会为此预设预先选择这些流。导出前，仍可在对话框中更改。",
+      videoOffByDefault:
+        "此预设默认不导出视频。如果在导出对话框中打开“视频”旁的开关，导出会按以下设置编码视频。",
+      audioOffByDefault:
+        "此预设默认不导出音频。如果在导出对话框中打开“音频”旁的开关，除直接复制源音频外，导出会按以下设置编码音频。",
       videoEncoderLabel: "视频编码器",
       audioEncoderLabel: "音频编码器",
       audioBitrateLabel: "音频比特率",

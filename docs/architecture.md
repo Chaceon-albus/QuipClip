@@ -108,6 +108,7 @@ document summarizes them and shows how the parts fit together.
 | [`084-keep-play-in-the-middle-of-the-transport-bar.md`](../.agents/decisions/084-keep-play-in-the-middle-of-the-transport-bar.md)                                       | Play stays in the middle of the transport bar, and the minimum width becomes 1235          |
 | [`085-recognize-the-speech-of-the-export-as-subtitles.md`](../.agents/decisions/085-recognize-the-speech-of-the-export-as-subtitles.md)                                 | On macOS, QuipClip recognizes the speech of the export, shows it, and saves it as SubRip   |
 | [`086-style-the-scroll-bar-of-the-timeline-on-macos.md`](../.agents/decisions/086-style-the-scroll-bar-of-the-timeline-on-macos.md)                                     | On macOS, the timeline takes the thin scroll bar, with a thumb while the view overflows    |
+| [`087-let-a-preset-choose-the-streams-that-the-export-starts-with.md`](../.agents/decisions/087-let-a-preset-choose-the-streams-that-the-export-starts-with.md)         | A preset chooses the streams that the switches of the export dialog start with             |
 
 ## Shape
 
@@ -470,6 +471,14 @@ active saves that preset as the active preset, and a failed save does not stop t
 The request carries the whole selected preset, and the run reads no preset from the settings
 file (ADR 024).
 
+The summary of the setup step has a switch for the video and a switch for the audio (ADR 036).
+The request carries the streams of the two switches in `streams`. A preset gives the default of
+the switches (ADR 087). The switches take that default for another preset, for a changed default
+of the same preset, and for the first preset after the media changes. A turn by the user lasts
+until then. A preset always holds the settings of both streams, and a stream that the user turns
+on encodes with the settings of the preset. A copy of the source audio (ADR 048) uses none of
+them.
+
 One export runs at a time. A second request waits in the queue of `ExportRegistry`, and the
 registry starts it when the exports before it end (ADR 049). An export journal gives each export
 event a sequence number. A page that loaded again reads the batch with `export_queue_snapshot`,
@@ -643,6 +652,10 @@ loads with the gain 0.
 ADR 080 adds, at schema version 4, a flag that turns on the Adjust switch of the export setup
 step for the preset. No command reads it. A version 1, version 2 or version 3 file loads with the
 flag off. The seed `default-h264-flac-mkv` has the flag on.
+
+ADR 087 adds, at schema version 5, the default streams of the preset: `videoAndAudio`,
+`videoOnly` or `audioOnly`. No command reads it. A file of version 1 to 4 loads with
+`videoAndAudio`, and each seed has that value.
 
 A missing file seeds presets in memory and writes them on the first save. The seeded
 identifiers are constants. The restore action replaces a seeded preset by identifier and

@@ -15,6 +15,10 @@ import {
   type ExportScopeSegment,
 } from "@/features/export/scope";
 import {
+  exportStreamChoiceOf,
+  resolveExportStreams,
+} from "@/features/export/streamChoice";
+import {
   formatAudioSampleRateKHz,
   presentContainer,
   presentPresetEncoderMark,
@@ -1153,14 +1157,45 @@ export type PresetOptionView = {
   encoderMark: PresetEncoderMarkView | null;
 };
 
+/** The streams that the encoder mark of each item of the preset select weighs (ADR 087). */
+export type PresetOptionStreams = {
+  /** The id of the preset that the step shows, or null when it shows none. */
+  shownPresetId: string | null;
+  /** The streams that the export writes with the shown preset: the effective choice. */
+  shownStreams: ExportStreams;
+  /** True when the sources of the export can give an audio stream (`sourceHasAudio`). */
+  hasAudio: boolean;
+};
+
+/**
+ * The streams that the encoder mark of `preset` in the preset select weighs (ADR 087).
+ *
+ * For the preset that the step shows, these are the streams of the effective choice. For each
+ * other preset, they are the default streams of that preset, because the step applies that
+ * default when the user selects it. Both follow the rule for sources without audio of
+ * `resolveExportStreams`.
+ */
+export function presetOptionStreams(
+  preset: Pick<Preset, "id" | "defaultStreams">,
+  streams: PresetOptionStreams,
+): ExportStreams {
+  if (preset.id === streams.shownPresetId) {
+    return streams.shownStreams;
+  }
+  return resolveExportStreams(
+    exportStreamChoiceOf(preset.defaultStreams),
+    streams.hasAudio,
+  );
+}
+
 /**
  * Presents the items of the preset select, in the order of the library.
  *
  * Each item carries what a row of the preset list in Settings shows: the name, the Default
  * badge, the summary line of `presentPresetRowSummary`, and the encoder mark. The select and
  * the list therefore describe a preset the same way. The mark weighs only the encoders of the
- * streams that the export writes (`presentSetupEncoderMark`), so with both streams it is the
- * mark of the list row.
+ * streams that the export writes with that preset (`presentSetupEncoderMark`,
+ * `presetOptionStreams`), so with both streams it is the mark of the list row.
  *
  * An `activePresetId` that names no preset marks no item. The step then selects the first
  * preset (`resolveSetupPresetId`), but that preset is not the default preset.
@@ -1169,14 +1204,18 @@ export function presentPresetOptions(
   settings: Pick<Settings, "presets" | "activePresetId">,
   ffmpegState: Pick<FfmpegState, "status" | "results">,
   formatter: Intl.NumberFormat,
-  streams: ExportStreams,
+  streams: PresetOptionStreams,
 ): PresetOptionView[] {
   return settings.presets.map((preset) => ({
     id: preset.id,
     name: preset.name,
     isDefault: preset.id === settings.activePresetId,
     summary: presentPresetRowSummary(preset, formatter),
-    encoderMark: presentSetupEncoderMark(ffmpegState, preset, streams),
+    encoderMark: presentSetupEncoderMark(
+      ffmpegState,
+      preset,
+      presetOptionStreams(preset, streams),
+    ),
   }));
 }
 

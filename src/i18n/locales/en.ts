@@ -906,6 +906,19 @@ export const en = {
       groupOptions: "Extra Parameters",
       nameLabel: "Name",
       containerLabel: "Container",
+      // The default of the stream switches of the export dialog for the preset (ADR 087). The
+      // two notes name "Video" and "Audio", the headings of the export summary that the
+      // switches sit next to (groupVideo and groupAudio above).
+      defaultStreamsLabel: "Default Streams",
+      defaultStreamsVideoAndAudio: "Video and Audio",
+      defaultStreamsVideoOnly: "Video Only",
+      defaultStreamsAudioOnly: "Audio Only",
+      defaultStreamsHint:
+        "The export dialog selects these streams for this preset. You can change them in the dialog before you export.",
+      videoOffByDefault:
+        "This preset does not export video by default. If you turn on the switch next to “Video” in the export dialog, the export encodes the video with these settings.",
+      audioOffByDefault:
+        "This preset does not export audio by default. If you turn on the switch next to “Audio” in the export dialog, the export encodes the audio with these settings, unless it copies the source audio.",
       videoEncoderLabel: "Video Encoder",
       audioEncoderLabel: "Audio Encoder",
       audioBitrateLabel: "Audio Bitrate",

@@ -31,6 +31,7 @@ function createPreset(overrides: Partial<Preset> = {}): Preset {
     id: "default-preset",
     name: "Default Preset",
     container: "mp4",
+    defaultStreams: "videoAndAudio",
     videoEncoder: "libx264",
     audioEncoder: "aac",
     audioBitrate: 320,

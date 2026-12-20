@@ -2130,6 +2130,7 @@ mod tests {
             id: "preset-1".to_owned(),
             name: "Test preset".to_owned(),
             container: Container::Mp4,
+            default_streams: ExportStreams::VideoAndAudio,
             video_encoder: "libx264".to_owned(),
             audio_encoder: "aac".to_owned(),
             audio_bitrate: None,

@@ -3052,6 +3052,7 @@ pub(crate) mod tests {
             id: id.to_owned(),
             name: "Test preset".to_owned(),
             container: Container::Mp4,
+            default_streams: ExportStreams::VideoAndAudio,
             video_encoder: "libx264".to_owned(),
             audio_encoder: "aac".to_owned(),
             audio_bitrate: None,
@@ -4403,6 +4404,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_default_streams_of_the_preset_do_not_stand_for_the_streams_of_the_request() {
+        // ADR 087: the setup step resolved `streams`, and a turn of a switch can make it differ
+        // from the default of the preset. The request carries both, unchanged.
+        let mut value = request_json(Some(serde_json::json!("videoAndAudio")));
+        value["preset"]["defaultStreams"] = serde_json::json!("audioOnly");
+        let wire = serde_json::from_value::<ExportRequestWire>(value).unwrap();
+        assert_eq!(wire.streams, ExportStreams::VideoAndAudio);
+        assert_eq!(wire.preset.default_streams, ExportStreams::AudioOnly);
+
+        // The preset of the request refuses an unknown default, as the settings file does.
+        let mut value = request_json(Some(serde_json::json!("videoAndAudio")));
+        value["preset"]["defaultStreams"] = serde_json::json!("audio");
+        assert!(serde_json::from_value::<ExportRequestWire>(value).is_err());
+    }
+
+    #[test]
     fn a_duration_mismatch_carries_both_durations_as_named_values_and_nothing_else_does() {
         let mismatch = ExportCommandError {
             measured_duration_us: Some(9_500_000),
@@ -4943,7 +4960,7 @@ pub(crate) mod tests {
             &settings::load(&directory.path).unwrap().settings,
         )
         .unwrap();
-        assert_eq!(upgraded.schema_version, 4);
+        assert_eq!(upgraded.schema_version, 5);
         assert_eq!(command(&prepare()), (from_version_1, graph_of_version_1));
     }
 

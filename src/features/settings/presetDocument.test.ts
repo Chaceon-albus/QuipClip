@@ -23,6 +23,7 @@ function createPreset(id: string, overrides: Partial<Preset> = {}): Preset {
     id,
     name: `Preset ${id}`,
     container: "mp4",
+    defaultStreams: "videoAndAudio",
     videoEncoder: "libx264",
     audioEncoder: "aac",
     audioBitrate: 320,
@@ -53,7 +54,7 @@ const TEST_REVISION = 7;
 
 function createSettings(overrides: Partial<Settings> = {}): Settings {
   return {
-    schemaVersion: 4,
+    schemaVersion: 5,
     revision: TEST_REVISION,
     presets: [],
     ...overrides,
@@ -83,6 +84,8 @@ describe("createPresetDraft", () => {
       id: "new-preset",
       name: "New Preset",
       container: "mp4",
+      // Both streams by default, as every seed (ADR 087).
+      defaultStreams: "videoAndAudio",
       videoEncoder: "libx264",
       audioEncoder: "aac",
       audioBitrate: 320,
@@ -468,10 +471,10 @@ describe("schemaVersion", () => {
       activePresetId: "a",
     });
 
-    expect(addPreset(settings, createPreset("b")).schemaVersion).toBe(4);
-    expect(updatePreset(settings, createPreset("a")).schemaVersion).toBe(4);
-    expect(deletePreset(settings, "a").schemaVersion).toBe(4);
-    expect(setActivePreset(settings, null).schemaVersion).toBe(4);
+    expect(addPreset(settings, createPreset("b")).schemaVersion).toBe(5);
+    expect(updatePreset(settings, createPreset("a")).schemaVersion).toBe(5);
+    expect(deletePreset(settings, "a").schemaVersion).toBe(5);
+    expect(setActivePreset(settings, null).schemaVersion).toBe(5);
   });
 });
 

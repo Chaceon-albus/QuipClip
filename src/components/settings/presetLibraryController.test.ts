@@ -36,6 +36,7 @@ function createPreset(id: string, overrides: Partial<Preset> = {}): Preset {
     id,
     name: `Preset ${id}`,
     container: "mp4",
+    defaultStreams: "videoAndAudio",
     videoEncoder: "libx264",
     audioEncoder: "aac",
     audioBitrate: 320,
@@ -65,7 +66,7 @@ const TEST_REVISION = 7;
 
 function createSettings(overrides: Partial<Settings> = {}): Settings {
   return {
-    schemaVersion: 4,
+    schemaVersion: 5,
     revision: TEST_REVISION,
     presets: [],
     ...overrides,
@@ -779,6 +780,8 @@ describe("PresetLibraryController", () => {
       expect(view.selectedPresetId).toBe("id-1");
       expect(view.draft?.id).toBe("id-1");
       expect(view.draft?.name).toBe("New Preset");
+      // A new preset exports both streams by default (ADR 087).
+      expect(view.draft?.defaultStreams).toBe("videoAndAudio");
       expect(view.dirty).toBe(false);
       expect(view.pending).toBe(false);
     });
@@ -949,6 +952,7 @@ describe("PresetLibraryController", () => {
       const source = createPreset("p1", {
         name: "Main",
         container: "mkv",
+        defaultStreams: "audioOnly",
         videoEncoder: "libx265",
         audioEncoder: "flac",
         audioSampleRate: 48000,
@@ -977,6 +981,8 @@ describe("PresetLibraryController", () => {
       const copy = presets[2];
       expect(copy).toStrictEqual({ ...source, id: "id-1", name: "Main Copy" });
       expect("audioBitrate" in copy).toBe(false);
+      // The copy keeps the default streams of the source (ADR 087).
+      expect(copy.defaultStreams).toBe("audioOnly");
 
       // A deep copy: no nested object is shared with the source.
       expect(copy.quality).not.toBe(source.quality);
@@ -1697,6 +1703,95 @@ describe("PresetLibraryController", () => {
 
       expect(controller.getView().draft).toBeNull();
       expect(controller.getView().dirty).toBe(false);
+    });
+  });
+
+  describe("setDefaultStreams", () => {
+    it("sets the default streams of the draft and marks dirty (ADR 087)", () => {
+      const settings = createSettings({ presets: [createPreset("p1")] });
+      const controller = createPresetLibraryController({
+        getSettings: () => settings,
+        saveSettings: vi.fn(),
+      });
+
+      controller.select("p1");
+      expect(controller.getView().draft?.defaultStreams).toBe("videoAndAudio");
+      controller.setDefaultStreams("audioOnly");
+
+      let view = controller.getView();
+      expect(view.draft?.defaultStreams).toBe("audioOnly");
+      expect(view.dirty).toBe(true);
+      expect(view.issues).toEqual([]);
+
+      controller.setDefaultStreams("videoOnly");
+      view = controller.getView();
+      expect(view.draft?.defaultStreams).toBe("videoOnly");
+    });
+
+    it("keeps every setting of both streams", () => {
+      // The export dialog can turn on a stream that the default leaves off, and the export then
+      // encodes it with these settings, so no default clears them.
+      const source = createPreset("p1", {
+        container: "mkv",
+        videoEncoder: "libx265",
+        audioEncoder: "libopus",
+        audioBitrate: 160,
+        audioSampleRate: 48000,
+        audioChannels: "stereo",
+        audioGainTenthsDb: -15,
+        adjustAudioGainByDefault: true,
+        quality: { kind: "crf", value: 22 },
+        resolution: { w: 1280, h: 720 },
+        frameRate: { n: 24, d: 1 },
+        pixelFormat: "yuv420p10le",
+        videoOptions: [{ name: "preset", value: "slow" }],
+        audioOptions: [{ name: "application", value: "audio" }],
+      });
+      const settings = createSettings({ presets: [source] });
+      const controller = createPresetLibraryController({
+        getSettings: () => settings,
+        saveSettings: vi.fn(),
+      });
+
+      controller.select("p1");
+      for (const defaultStreams of [
+        "audioOnly",
+        "videoOnly",
+        "videoAndAudio",
+      ] as const) {
+        controller.setDefaultStreams(defaultStreams);
+        expect(controller.getView().draft).toStrictEqual({ ...source, defaultStreams });
+      }
+    });
+
+    it("still refuses MOV with Opus for a preset that exports the audio only", () => {
+      // ADR 087: the export dialog can turn the video on, so the rule of ADR 023 stays.
+      const settings = createSettings({
+        presets: [createPreset("p1", { container: "mkv", audioEncoder: "libopus" })],
+      });
+      const controller = createPresetLibraryController({
+        getSettings: () => settings,
+        saveSettings: vi.fn(),
+      });
+
+      controller.select("p1");
+      controller.setDefaultStreams("audioOnly");
+      controller.setContainer("mov");
+      expect(controller.getView().issues).toContainEqual({
+        field: "audioEncoder",
+        code: "containerMismatch",
+        values: { container: "mov", encoder: "libopus" },
+      });
+    });
+
+    it("is a no-op when there is no draft", () => {
+      const controller = createPresetLibraryController({
+        getSettings: () => null,
+        saveSettings: vi.fn(),
+      });
+
+      controller.setDefaultStreams("audioOnly");
+      expect(controller.getView().draft).toBeNull();
     });
   });
 
