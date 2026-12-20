@@ -9,12 +9,14 @@ import {
   defaultQualityValue,
   isValidEncoderName,
   MAX_PRESET_NAME_CHARS,
+  MAX_PRESETS,
 } from "@/features/settings/limits";
 import {
   PRESET_NAME_SLOT,
   type CopyNameForms,
   type PresetNameForms,
 } from "@/features/settings/presetNaming";
+import { createSettingsStore } from "@/features/settings/store";
 import type { Preset, Settings } from "@/features/settings/types";
 import {
   OUTPUT_CUSTOM_VALUE,
@@ -25,6 +27,7 @@ import {
   CUSTOM_ENCODER_VALUE,
   createPresetLibraryController,
   PresetLibraryController,
+  subscribeControllerToStore,
 } from "./presetLibraryController";
 
 /**
@@ -823,6 +826,174 @@ describe("PresetLibraryController", () => {
       expect(controller.getView().dirty).toBe(true);
       expect(controller.getView().optionsTextPending).toBe(true);
       expect(controller.getView().optionsText).toBe("-preset:v slow");
+    });
+  });
+
+  // ADR 090: a save of a dirty draft whose preset another copy deleted adds the preset again
+  // (ADR 088). When the library already holds MAX_PRESETS presets, Rust would refuse the
+  // document, so Save is off and `saveDraft` makes no write.
+  describe("a dirty draft whose preset is gone from a full library (ADR 090)", () => {
+    const others = (count: number): Preset[] =>
+      Array.from({ length: count }, (_, index) => createPreset(`other-${index}`));
+
+    /**
+     * A controller on a fake store, with "p" selected and renamed. `publish` stands for the
+     * store publishing a document and the view passing it on to `syncFromSettings`.
+     */
+    function openRenamedDraft() {
+      let settings = createSettings({ presets: [createPreset("p"), ...others(98)] });
+      const saveSettings = vi.fn((next: Settings): Promise<Settings | null> => {
+        settings = next;
+        return Promise.resolve(next);
+      });
+      const controller = createPresetLibraryController({
+        getSettings: () => settings,
+        getSettingsStatus: () => "ready",
+        saveSettings,
+      });
+      controller.select("p");
+      controller.setName("Renamed");
+      return {
+        controller,
+        saveSettings,
+        current: () => settings,
+        publish: (next: Settings) => {
+          settings = next;
+          controller.syncFromSettings(next, "ready");
+        },
+      };
+    }
+
+    it("turns Save off, and saveDraft makes no save call, when the library holds MAX_PRESETS", async () => {
+      const harness = openRenamedDraft();
+      expect(harness.controller.getView().canSave).toBe(true);
+      expect(harness.controller.getView().saveNeedsRoom).toBe(false);
+
+      // Another copy deletes "p" and fills the library.
+      harness.publish(createSettings({ revision: 8, presets: others(MAX_PRESETS) }));
+
+      const view = harness.controller.getView();
+      expect(view.draft?.name).toBe("Renamed");
+      expect(view.dirty).toBe(true);
+      expect(view.issues).toEqual([]);
+      expect(view.saveNeedsRoom).toBe(true);
+      expect(view.canSave).toBe(false);
+      expect(harness.controller.getSnapshot().canSave).toBe(false);
+
+      expect(await harness.controller.saveDraft()).toBe(false);
+      expect(await harness.controller.saveDraftBeforeLeaving()).toBe(false);
+      expect(harness.saveSettings).not.toHaveBeenCalled();
+      expect(harness.controller.getView().dirty).toBe(true);
+    });
+
+    it("adds the preset again when the library has room for it", async () => {
+      const harness = openRenamedDraft();
+      harness.publish(
+        createSettings({ revision: 8, presets: others(MAX_PRESETS - 1) }),
+      );
+
+      const view = harness.controller.getView();
+      expect(view.saveNeedsRoom).toBe(false);
+      expect(view.canSave).toBe(true);
+
+      expect(await harness.controller.saveDraft()).toBe(true);
+      expect(harness.saveSettings).toHaveBeenCalledTimes(1);
+      const saved = harness.current().presets;
+      expect(saved).toHaveLength(MAX_PRESETS);
+      expect(saved[MAX_PRESETS - 1]?.id).toBe("p");
+      expect(saved[MAX_PRESETS - 1]?.name).toBe("Renamed");
+    });
+
+    it("checks the document that the store holds when saveDraft is called", async () => {
+      let settings = createSettings({ presets: [createPreset("p"), ...others(98)] });
+      const saveSettings = vi.fn();
+      const controller = createPresetLibraryController({
+        getSettings: () => settings,
+        saveSettings,
+      });
+      controller.select("p");
+      controller.setName("Renamed");
+      expect(controller.getSnapshot().canSave).toBe(true);
+
+      // The store holds the full library, and no notification passed it on yet.
+      settings = createSettings({ revision: 8, presets: others(MAX_PRESETS) });
+
+      expect(await controller.saveDraft()).toBe(false);
+      expect(saveSettings).not.toHaveBeenCalled();
+    });
+
+    it("turns Save on again when a new document gives the library room, or holds the preset again", async () => {
+      const harness = openRenamedDraft();
+      const snapshots: boolean[] = [];
+      harness.controller.subscribe(() => {
+        snapshots.push(harness.controller.getSnapshot().canSave);
+      });
+
+      harness.publish(createSettings({ revision: 8, presets: others(MAX_PRESETS) }));
+      expect(harness.controller.getSnapshot().saveNeedsRoom).toBe(true);
+
+      // Another copy deletes a preset: the library has room again.
+      harness.publish(
+        createSettings({ revision: 9, presets: others(MAX_PRESETS - 1) }),
+      );
+      expect(harness.controller.getSnapshot().saveNeedsRoom).toBe(false);
+      expect(harness.controller.getSnapshot().canSave).toBe(true);
+
+      harness.publish(createSettings({ revision: 10, presets: others(MAX_PRESETS) }));
+      expect(harness.controller.getSnapshot().canSave).toBe(false);
+
+      // The preset comes back in a full library: a save updates it in place.
+      const returned = others(MAX_PRESETS - 1);
+      returned.splice(40, 0, createPreset("p"));
+      harness.publish(createSettings({ revision: 11, presets: returned }));
+      expect(harness.controller.getSnapshot().saveNeedsRoom).toBe(false);
+      expect(harness.controller.getSnapshot().canSave).toBe(true);
+      expect(harness.controller.getSnapshot().draft?.name).toBe("Renamed");
+
+      expect(snapshots).toEqual([false, true, false, true]);
+
+      expect(await harness.controller.saveDraft()).toBe(true);
+      expect(harness.saveSettings).toHaveBeenCalledTimes(1);
+      const saved = harness.current().presets;
+      expect(saved).toHaveLength(MAX_PRESETS);
+      expect(saved.map((preset) => preset.id)).toEqual(
+        returned.map((preset) => preset.id),
+      );
+      expect(saved[40]?.id).toBe("p");
+      expect(saved[40]?.name).toBe("Renamed");
+    });
+
+    it("hears each new document through the store subscription of ADR 088", () => {
+      const initial = createSettings({ presets: [createPreset("p"), ...others(98)] });
+      const store = createSettingsStore({}, { status: "ready", settings: initial });
+      const controller = createPresetLibraryController({
+        getSettings: () => store.getState().settings,
+        getSettingsStatus: () => store.getState().status,
+        saveSettings: vi.fn(),
+      });
+      const unsubscribe = subscribeControllerToStore(controller, store);
+      controller.select("p");
+      controller.setName("Renamed");
+      const listener = vi.fn();
+      controller.subscribe(listener);
+
+      store
+        .getState()
+        .adoptExternal(createSettings({ revision: 8, presets: others(MAX_PRESETS) }));
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(controller.getSnapshot().saveNeedsRoom).toBe(true);
+      expect(controller.getSnapshot().canSave).toBe(false);
+
+      store
+        .getState()
+        .adoptExternal(
+          createSettings({ revision: 9, presets: others(MAX_PRESETS - 1) }),
+        );
+      expect(listener).toHaveBeenCalledTimes(2);
+      expect(controller.getSnapshot().saveNeedsRoom).toBe(false);
+      expect(controller.getSnapshot().canSave).toBe(true);
+
+      unsubscribe();
     });
   });
 

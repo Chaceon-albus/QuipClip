@@ -143,6 +143,21 @@ function copyOptions(options: readonly PresetOption[]): PresetOption[] {
 }
 
 /**
+ * True when `settings` does not hold the preset of `draft` and has no room to add it, because
+ * `canAddPreset` is false for its preset count (ADR 090). See
+ * `PresetLibraryView.saveNeedsRoom`. False when there is no document or no draft.
+ */
+function lacksRoomForDraft(settings: Settings | null, draft: Preset | null): boolean {
+  if (settings === null || draft === null) {
+    return false;
+  }
+  return (
+    !settings.presets.some((preset) => preset.id === draft.id) &&
+    !canAddPreset(settings.presets.length)
+  );
+}
+
+/**
  * Snapshot of preset library state for the view layer to render.
  */
 export type PresetLibraryView = {
@@ -154,6 +169,15 @@ export type PresetLibraryView = {
   issues: PresetFieldIssue[];
   canAdd: boolean;
   canSave: boolean;
+
+  /**
+   * True when the document does not hold the preset of the draft and the library already holds
+   * `MAX_PRESETS` presets (ADR 090). A save would add the preset again (ADR 088), and Rust would
+   * refuse the document, so `canSave` is false. The line beside Save says why. The value
+   * follows each document that reaches the controller: a delete of another preset, or the
+   * return of the preset, makes it false again.
+   */
+  saveNeedsRoom: boolean;
   pending: boolean;
 
   /**
@@ -290,9 +314,13 @@ export interface PresetLibraryControllerOptions {
  * STALE-BASE HAZARD: `restoreDefaultPresets` publishes its restored document only after the
  * IPC call resolves, unlike `saveSettings`, which the store applies optimistically. A write
  * action (`saveDraft`, `addPreset`, `duplicatePreset`, `deletePreset`, `setActive`) called
- * WHILE a restore is in flight would compute its next document from the pre-restore library
- * and could overwrite the restore on disk. The view MUST disable every write action while
- * `view.pending` is true; `pending` is exposed on the view for exactly this purpose.
+ * WHILE a restore is in flight computes its next document from the pre-restore library. The
+ * store, not this controller, protects the restored document: a Restore that succeeds raises
+ * the re-base floor of the store, so that write goes out with its old revision, and Rust
+ * refuses it with `settingsConflict` (ADR 090). The view MUST still disable every write action
+ * while `view.pending` is true; `pending` is exposed on the view for exactly this purpose.
+ * Without that gate, the write is refused and the user sees the conflict error for an edit made
+ * in this window. The gate avoids that refusal.
  */
 export class PresetLibraryController {
   private readonly getSettingsFn: () => Settings | null;
@@ -411,6 +439,7 @@ export class PresetLibraryController {
   getView(): PresetLibraryView {
     const settings = this.getSettingsFn();
     const presets = settings?.presets ?? [];
+    const saveNeedsRoom = lacksRoomForDraft(settings, this.draft);
     return {
       presets,
       selectedPresetId: this.selectedPresetId,
@@ -422,7 +451,11 @@ export class PresetLibraryController {
       // A text that failed its import blocks the save until the user edits it, because the
       // save would import it again and fail again.
       canSave:
-        this.dirty && this.issues.length === 0 && this.optionsErrors.length === 0,
+        this.dirty &&
+        this.issues.length === 0 &&
+        this.optionsErrors.length === 0 &&
+        !saveNeedsRoom,
+      saveNeedsRoom,
       pending: this.pendingCount > 0,
       ready: settings !== null,
       videoEncoderIsCustom: this.videoEncoderIsCustom,
@@ -904,8 +937,11 @@ export class PresetLibraryController {
    * the save holds what the field shows.
    *
    * Performs no IPC and returns `false` when there is no draft, when the draft is not dirty,
-   * when the import of a pending text fails, when `issues` is non-empty, or when the settings
-   * document has not loaded yet. Clears
+   * when the import of a pending text fails, when `issues` is non-empty, when the settings
+   * document has not loaded yet, or when that document does not hold the preset of the draft
+   * and already holds `MAX_PRESETS` presets (`PresetLibraryView.saveNeedsRoom`, ADR 090). The
+   * last check reads the document that the store holds at the call, as the choice between an
+   * update and an add does, so a document that the view has not shown yet counts. Clears
    * `dirty` only when the write succeeds AND `this.draft` is still the draft this call
    * started with; a `null` result from `saveSettings` (the store's failure signal) does not
    * clear it, so the user's edit is not lost. The rule of ADR 088 then applies to the document
@@ -938,7 +974,7 @@ export class PresetLibraryController {
       return false;
     }
     const settings = this.getSettingsFn();
-    if (!settings) {
+    if (!settings || lacksRoomForDraft(settings, this.draft)) {
       return false;
     }
 

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { PromptFocusTarget } from "@/components/common/focusTarget";
+import { MAX_PRESETS } from "@/features/settings/limits";
 import type { Preset, Settings } from "@/features/settings/types";
 import { en } from "@/i18n/locales/en";
 import { zhCN } from "@/i18n/locales/zh-CN";
@@ -167,6 +168,37 @@ describe("presentPresetDraftStatus", () => {
       pending: true,
     };
     expect(presentPresetDraftStatus(view).pending).toBe(true);
+  });
+
+  // ADR 090: a save would add the preset again, and the full library has no room for it. The
+  // prompt for unsaved changes and Save and Close read this state, so their Save is off too.
+  it("reports canSave false for an edited draft whose preset is gone from a full library", () => {
+    let settings: Settings = { schemaVersion: 5, revision: 7, presets: [h264, mine] };
+    const controller = createPresetLibraryController({ getSettings: () => settings });
+    controller.select("mine");
+    controller.setContainer("mkv");
+    expect(presentPresetDraftStatus(controller.getView()).canSave).toBe(true);
+
+    settings = {
+      schemaVersion: 5,
+      revision: 8,
+      presets: Array.from({ length: MAX_PRESETS }, (_, index) =>
+        createPreset(`other-${index}`, `Other ${index}`),
+      ),
+    };
+    controller.syncFromSettings(settings, "ready");
+
+    const draftStatus = presentPresetDraftStatus(controller.getView());
+    expect(draftStatus).toStrictEqual({
+      dirty: true,
+      presetName: "My Preset",
+      canSave: false,
+      pending: false,
+    });
+    expect(presentUnsavedDraftPrompt(draftStatus)).toMatchObject({
+      saveDisabled: true,
+      choicesDisabled: false,
+    });
   });
 });
 

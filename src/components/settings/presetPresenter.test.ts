@@ -409,6 +409,56 @@ describe("presetPresenter", () => {
       });
     });
 
+    // ADR 090: a dirty draft whose preset is gone from a full library.
+    it("says that the limit is reached when the save needs room, with no problems", () => {
+      expect(presentSaveBlockedSummary([], [], true)).toStrictEqual({
+        key: "settings.preset.saveNeedsRoom",
+        values: { max: MAX_PRESETS },
+      });
+    });
+
+    it("says that the limit is reached in place of the count, also when the draft has problems", () => {
+      const errors: OptionSyntaxError[] = [
+        { code: "missingValue", line: 1, column: 1, values: { flag: "-g" } },
+      ];
+      expect(
+        presentSaveBlockedSummary([{ field: "name", code: "required" }], errors, true),
+      ).toStrictEqual({
+        key: "settings.preset.saveNeedsRoom",
+        values: { max: MAX_PRESETS },
+      });
+      expect(
+        presentSaveBlockedSummary([{ field: "name", code: "required" }], errors, false),
+      ).toStrictEqual({ key: "settings.preset.saveBlocked", values: { count: 2 } });
+    });
+
+    it.each([
+      [
+        "en",
+        "Limit of 100 presets reached. This preset is no longer in the list. Delete another preset before you save this one.",
+      ],
+      [
+        "zh-CN",
+        "已达到 100 个预设的上限。此预设已不在列表中。请先删除另一个预设，再保存此预设。",
+      ],
+    ] as const)(
+      "renders the line of the reached limit in %s",
+      async (language, expected) => {
+        const instance = await createI18nInstance({
+          initialPreference: language,
+          storage: null,
+          systemLanguages: [],
+        });
+        const summary = presentSaveBlockedSummary([], [], true);
+        expect(summary).not.toBeNull();
+        const translate = instance.t as unknown as (
+          key: string,
+          options?: Record<string, string | number>,
+        ) => string;
+        expect(translate(summary!.key, summary!.values)).toBe(expected);
+      },
+    );
+
     it.each([
       ["en", 1, "Fix 1 problem to save."],
       ["en", 3, "Fix 3 problems to save."],
@@ -2005,6 +2055,8 @@ describe("presetPresenter", () => {
       // the Duplicate action
       "settings.preset.duplicateBlockedUnsaved",
       "settings.preset.limitReached",
+      // the line beside Save for a deleted preset in a full library
+      "settings.preset.saveNeedsRoom",
       // audio preset controls
       "settings.preset.audioBitrateDefault",
       "settings.preset.audioBitrateValue",

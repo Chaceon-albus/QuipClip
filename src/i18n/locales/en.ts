@@ -903,6 +903,8 @@ export const en = {
       unsaved: "Unsaved changes",
       saveBlocked_one: "Fix {{count}} problem to save.",
       saveBlocked_other: "Fix {{count}} problems to save.",
+      saveNeedsRoom:
+        "Limit of {{max}} presets reached. This preset is no longer in the list. Delete another preset before you save this one.",
       unsavedPrompt: "“{{name}}” has unsaved changes.",
       discardConfirm: "Discard Changes",
       discardCancel: "Keep Editing",

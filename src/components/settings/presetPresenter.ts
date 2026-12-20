@@ -244,9 +244,14 @@ export function groupIssuesByField(
 
 /**
  * Presents the short line beside Save that says why Save is off, or `null` when the draft has
- * no issues and the extra parameters field holds no error.
+ * no issues, the extra parameters field holds no error, and `saveNeedsRoom` is false.
  *
- * `count` is the number of issues and errors, not the number of messages in
+ * When `saveNeedsRoom` is true (`PresetLibraryView.saveNeedsRoom`, ADR 090), the line says that
+ * the limit of `MAX_PRESETS` presets is reached and that the preset is no longer in the list,
+ * also when the draft has issues: each issue already shows at its field, and only this line
+ * says why the save cannot add the preset.
+ *
+ * Otherwise `count` is the number of issues and errors, not the number of messages in
  * `groupIssuesByField`: a `containerMismatch` issue shows under two fields, but it is one
  * problem to fix. The key is a plural family, so i18next selects the form for the count in
  * each language (ADR 011).
@@ -254,7 +259,11 @@ export function groupIssuesByField(
 export function presentSaveBlockedSummary(
   issues: readonly PresetFieldIssue[],
   optionsErrors: readonly OptionSyntaxError[] = [],
+  saveNeedsRoom = false,
 ): MessageView | null {
+  if (saveNeedsRoom) {
+    return { key: "settings.preset.saveNeedsRoom", values: { max: MAX_PRESETS } };
+  }
   const count = issues.length + optionsErrors.length;
   if (count === 0) {
     return null;
@@ -367,8 +376,11 @@ export function presentDuplicatePresetAction(
  *   change nothing.
  * - The document does not hold the preset of the draft. A dirty draft whose preset another
  *   copy deleted stays in the editor (ADR 088), and its preset can be the default only after a
- *   save adds it again. Save stays on. `PresetLibraryController.setActive` also refuses this
- *   state, and it refuses when no document has loaded. It does not check the two states above.
+ *   save adds it again. Save stays on while the library has room for the preset. When the
+ *   library holds `MAX_PRESETS` presets, Save is off too, until a delete makes room or the
+ *   preset comes back (`PresetLibraryView.saveNeedsRoom`, ADR 090).
+ *   `PresetLibraryController.setActive` also refuses this state, and it refuses when no
+ *   document has loaded. It does not check the two states above.
  */
 export function canSetDraftAsDefault(
   view: Pick<PresetLibraryView, "draft" | "presets" | "activePresetId" | "pending">,

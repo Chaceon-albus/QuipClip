@@ -1267,7 +1267,11 @@ function PresetEditorFooter({
     key: string,
     options?: Record<string, string | number>,
   ) => string;
-  const saveBlocked = presentSaveBlockedSummary(view.issues, view.optionsErrors);
+  const saveBlocked = presentSaveBlockedSummary(
+    view.issues,
+    view.optionsErrors,
+    view.saveNeedsRoom,
+  );
   const idBase = useId();
   const saveBlockedId = `${idBase}-save-blocked`;
 
@@ -1300,7 +1304,9 @@ function PresetEditorFooter({
             {t("settings.preset.unsaved")}
           </span>
         ) : null}
-        {/* Says why Save is off. Save names this line through `aria-describedby`. */}
+        {/* Says why Save is off: the count of problems, or the limit of presets with the
+            preset gone from the list (ADR 090). Save names this line through
+            `aria-describedby`. */}
         {saveBlocked ? (
           <span id={saveBlockedId} className="text-xs text-destructive-text">
             {translate(saveBlocked.key, saveBlocked.values)}

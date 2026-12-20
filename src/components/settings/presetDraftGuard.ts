@@ -23,7 +23,10 @@ export type PresetDraftStatus = {
   readonly dirty: boolean;
   /** The name that the prompts show for the draft, or null when there is no draft. */
   readonly presetName: string | null;
-  /** True when a save of the draft can start: the draft is dirty and has no issue. */
+  /**
+   * True when a save of the draft can start: the draft is dirty and has no issue, and the save
+   * does not need room that the library lacks (`PresetLibraryView.saveNeedsRoom`, ADR 090).
+   */
   readonly canSave: boolean;
   /** True while a write of the preset library is in flight. */
   readonly pending: boolean;
