@@ -188,11 +188,13 @@ export function createProjectSaveStep(
         error: normalizeProjectCommandError(error),
       });
     }
-    // Step 4: the project has the file only when its identity is still that of step 1.
+    // Step 4: the project has the file only when its identity is still that of step 1. It keeps
+    // the revision of the bytes that the save wrote with the file (ADR 089).
     const bound = project.getState().completeSave({
       file: { path: written.path, name: fileNameOfPath(written.path) },
       savedContent,
       identity,
+      revision: written.revision,
     });
     return { status: "saved", path: written.path, bound };
   };

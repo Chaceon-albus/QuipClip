@@ -416,6 +416,108 @@ describe("the proposed path of the project", () => {
   });
 });
 
+describe("the revision of the file of the project (ADR 089)", () => {
+  const R1 = "1".repeat(64);
+  const R2 = "2".repeat(64);
+
+  it("starts with no revision", () => {
+    expect(
+      createProjectStore({ sequenceHasClips: () => false }).getState().fileRevision,
+    ).toBeNull();
+  });
+
+  it("keeps the revision of a save with its file, and of each later save", () => {
+    const h = harness();
+    addClips(h.timeline);
+    const complete = (revision: string) =>
+      h.project.getState().completeSave({
+        file: FILE,
+        savedContent: contentOf(h.timeline),
+        identity: h.project.getState().identity,
+        revision,
+      });
+    expect(complete(R1)).toBe(true);
+    expect(h.project.getState().fileRevision).toBe(R1);
+    // A save of the same content that gives the file new bytes gives it a new revision.
+    expect(complete(R2)).toBe(true);
+    expect(h.project.getState().fileRevision).toBe(R2);
+    expect(isProjectModified(h.project.getState(), contentOf(h.timeline))).toBe(false);
+  });
+
+  it("keeps no revision for a completion that gives none", () => {
+    const h = harness();
+    addClips(h.timeline);
+    h.project.getState().completeSave({
+      file: FILE,
+      savedContent: contentOf(h.timeline),
+      identity: h.project.getState().identity,
+      revision: R1,
+    });
+    save(h);
+    expect(h.project.getState().fileRevision).toBeNull();
+  });
+
+  it("does not change the revision for a save that does not bind its file", () => {
+    const h = harness();
+    addClips(h.timeline);
+    const identity = h.project.getState().identity;
+    h.timeline.getState().clearTimeline();
+    expect(
+      h.project.getState().completeSave({
+        file: FILE,
+        savedContent: contentOf(h.timeline),
+        identity,
+        revision: R1,
+      }),
+    ).toBe(false);
+    expect(h.project.getState().fileRevision).toBeNull();
+  });
+
+  it("keeps the revision of an open with its file, and none for a document with no clip", () => {
+    const h = harness();
+    addClips(h.timeline);
+    h.project.getState().completeOpen({
+      file: FILE,
+      savedContent: contentOf(h.timeline),
+      located: false,
+      revision: R1,
+    });
+    expect(h.project.getState().fileRevision).toBe(R1);
+    const empty = harness();
+    empty.project.getState().completeOpen({
+      file: FILE,
+      savedContent: EMPTY_PROJECT_CONTENT,
+      located: false,
+      revision: R1,
+    });
+    expect(empty.project.getState().fileRevision).toBeNull();
+  });
+
+  it("goes with the file at a restore and at a close", () => {
+    const h = harness();
+    addClips(h.timeline);
+    h.project.getState().completeOpen({
+      file: FILE,
+      savedContent: contentOf(h.timeline),
+      located: false,
+      revision: R1,
+    });
+    h.project.getState().completeRestore({ proposedPath: null });
+    expect(h.project.getState().fileRevision).toBeNull();
+    h.project.getState().completeOpen({
+      file: FILE,
+      savedContent: contentOf(h.timeline),
+      located: false,
+      revision: R1,
+    });
+    h.timeline.getState().clearTimeline();
+    expect(h.project.getState().file).toBeNull();
+    expect(h.project.getState().fileRevision).toBeNull();
+    h.timeline.getState().undo();
+    expect(h.project.getState().fileRevision).toBeNull();
+  });
+});
+
 describe("isProjectModified and hasChangesToSave", () => {
   const A = "content-a" as ProjectContent;
   const B = "content-b" as ProjectContent;

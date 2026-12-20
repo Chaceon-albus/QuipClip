@@ -521,6 +521,11 @@ type ReadOutcome =
       readonly document: ReadDocument;
       /** The canonical path of the project file, or the `projectPath` of the offer. */
       readonly path: string | null;
+      /**
+       * The revision of the bytes that `load_project` read (ADR 089), or null for the offer of a
+       * restore.
+       */
+      readonly revision: string | null;
     }
   | { readonly ok: false; readonly error: OpenProjectError };
 
@@ -824,6 +829,7 @@ export function createProjectOpenStep(
           ok: true,
           document: { project: loaded.project, candidates: loaded.candidates },
           path: loaded.path,
+          revision: loaded.revision,
         };
       } catch (error) {
         return {
@@ -847,6 +853,7 @@ export function createProjectOpenStep(
         ok: true,
         document: { project: read.offer.project, candidates: read.offer.candidates },
         path: read.offer.projectPath,
+        revision: null,
       };
     }
     // A `done` with no offer does not pass the validation of the client. It counts as a failure.
@@ -1034,6 +1041,8 @@ export function createProjectOpenStep(
           audioOverrides.getState().overrides,
         ),
         located: next.located,
+        // ADR 089: the project keeps the revision of the bytes that step 4 read with its file.
+        revision: read.revision ?? undefined,
       });
       store.setState(IDLE);
       return { status: "changed", path };

@@ -394,6 +394,8 @@ describe("the open step", () => {
       path: PROJECT_PATH,
       name: "cut.qcproj",
     });
+    // ADR 089: the project keeps the revision of the bytes that `load_project` read.
+    expect(h.project.getState().fileRevision).toBe(REVISION);
     expect(h.project.getState().identity).toBeGreaterThan(identity);
     const content = projectContentOf(state, h.audioOverrides.getState().overrides);
     expect(h.project.getState().savedContent).toBe(content);
@@ -1378,6 +1380,7 @@ describe("the restore of an offer", () => {
     });
     const state = h.project.getState();
     expect(state.file).toBeNull();
+    expect(state.fileRevision).toBeNull();
     // The proposed path is the `projectPath` of the read, not the one of the list.
     expect(state.proposedPath).toBe(READ_PATH);
     expect(state.savedContent).toBe(EMPTY_PROJECT_CONTENT);

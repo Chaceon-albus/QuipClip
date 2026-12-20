@@ -16,6 +16,9 @@
  *   time an open or a restore changes the session. A step that waits for a file or a dialog notes
  *   the identity when it starts, and it changes the project afterward only when the identity is
  *   still the same.
+ * - A project with a file keeps the revision of that file: the revision of the bytes that the
+ *   last open read or the last save wrote (ADR 089). The autosave writes it with the entry of the
+ *   project. It is not content, so it does not make the project modified.
  * - A project with no file can have a proposed path: the path of the project file of the work
  *   that a restore gave back (ADR 073, "The restore"). Save and Save As propose its name and its
  *   directory. It is not content, so it does not make the project modified. It goes when the
@@ -38,6 +41,12 @@ export type ProjectFile = {
 export type ProjectState = {
   /** The file of the project, or null for a project with no file. */
   readonly file: ProjectFile | null;
+  /**
+   * The revision of the file of the project: the SHA-256 digest of the bytes that the last open
+   * read or the last save wrote, as 64 lowercase hexadecimal digits (ADR 089). Null with no
+   * file, and after a completion that gave no revision.
+   */
+  readonly fileRevision: string | null;
   /**
    * The content that the last save wrote, or that the last open read. The empty content for a
    * project with no file (`EMPTY_PROJECT_CONTENT`).
@@ -65,6 +74,11 @@ export type ProjectSaveCompletion = {
   readonly savedContent: ProjectContent;
   /** The identity that the step read in its step 1. */
   readonly identity: number;
+  /**
+   * The revision of the bytes that the backend wrote (`save_project`, ADR 089). Absent: the
+   * project keeps no revision.
+   */
+  readonly revision?: string;
 };
 
 /** What the open step reports in its step 8 (ADR 072, "What the open changes"). */
@@ -75,6 +89,11 @@ export type ProjectOpenCompletion = {
   readonly savedContent: ProjectContent;
   /** True when the user located a file at another path than the `path` of its entry. */
   readonly located: boolean;
+  /**
+   * The revision of the bytes that `load_project` read (ADR 089). Absent: the project keeps no
+   * revision.
+   */
+  readonly revision?: string;
 };
 
 /** What the restore reports in its step 8 (ADR 073, "The restore"). */
@@ -87,8 +106,9 @@ export type ProjectRestoreCompletion = {
 export type ProjectActions = {
   /**
    * Binds the file of a save whose write succeeded (ADR 072, Save step 4). When `identity` is
-   * still the identity of the project and the sequence has a clip, the project gets `file` and
-   * `savedContent`, the located mark and the proposed path go, and the call returns true.
+   * still the identity of the project and the sequence has a clip, the project gets `file`,
+   * `savedContent` and the revision, the located mark and the proposed path go, and the call
+   * returns true.
    * Otherwise the project does
    * not change, and the call returns false: the sequence was empty in the meantime, or an open
    * changed the session.
@@ -97,20 +117,21 @@ export type ProjectActions = {
   /**
    * Sets the project after the open step changed the session (ADR 072, open step 8). The open step
    * calls it after `loadSequence` of the timeline store. The identity changes, and the proposed
-   * path goes. While the sequence has no clip, the project gets no file, the empty content and no
+   * path goes. The project keeps the revision of the completion with its file. While the
+   * sequence has no clip, the project gets no file, no revision, the empty content and no
    * located mark, whatever the completion holds.
    */
   completeOpen: (completion: ProjectOpenCompletion) => void;
   /**
    * Sets the project after a restore changed the session (ADR 073, "The restore", step 8). The
-   * restore calls it after `loadSequence` of the timeline store. The project gets no file, the
-   * empty content, no located mark and a new identity. It keeps the proposed path of the
+   * restore calls it after `loadSequence` of the timeline store. The project gets no file, no
+   * revision, the empty content, no located mark and a new identity. It keeps the proposed path of the
    * completion while the sequence has a clip, and no proposed path otherwise.
    */
   completeRestore: (completion: ProjectRestoreCompletion) => void;
   /**
-   * Closes the project: no file, the empty content, no located mark and no proposed path. With
-   * `changeIdentity`, the identity changes too. `installProjectSequenceRule` calls it.
+   * Closes the project: no file, no revision, the empty content, no located mark and no proposed
+   * path. With `changeIdentity`, the identity changes too. `installProjectSequenceRule` calls it.
    */
   closeProject: (changeIdentity: boolean) => void;
 };
@@ -132,6 +153,7 @@ export function createProjectStore(
     dependencies.sequenceHasClips ?? (() => timelineStore.getState().clips.length > 0);
   return createStore<ProjectStoreState>()((set, get) => ({
     file: null,
+    fileRevision: null,
     savedContent: EMPTY_PROJECT_CONTENT,
     identity: 0,
     located: false,
@@ -143,6 +165,7 @@ export function createProjectStore(
       }
       set({
         file: { path: completion.file.path, name: completion.file.name },
+        fileRevision: completion.revision ?? null,
         savedContent: completion.savedContent,
         located: false,
         proposedPath: null,
@@ -155,6 +178,7 @@ export function createProjectStore(
       if (completion.file === null || !sequenceHasClips()) {
         set({
           file: null,
+          fileRevision: null,
           savedContent: EMPTY_PROJECT_CONTENT,
           located: false,
           proposedPath: null,
@@ -164,6 +188,7 @@ export function createProjectStore(
       }
       set({
         file: { path: completion.file.path, name: completion.file.name },
+        fileRevision: completion.revision ?? null,
         savedContent: completion.savedContent,
         located: completion.located,
         proposedPath: null,
@@ -174,6 +199,7 @@ export function createProjectStore(
     completeRestore: (completion) => {
       set({
         file: null,
+        fileRevision: null,
         savedContent: EMPTY_PROJECT_CONTENT,
         located: false,
         // A restore whose document has no clip leaves an empty sequence, which keeps no path.
@@ -186,6 +212,7 @@ export function createProjectStore(
       const state = get();
       const closed =
         state.file === null &&
+        state.fileRevision === null &&
         state.savedContent === EMPTY_PROJECT_CONTENT &&
         !state.located &&
         state.proposedPath === null;
@@ -194,6 +221,7 @@ export function createProjectStore(
       }
       set({
         file: null,
+        fileRevision: null,
         savedContent: EMPTY_PROJECT_CONTENT,
         located: false,
         proposedPath: null,

@@ -1,9 +1,9 @@
 /**
  * Carries the preferences that live in web view storage from one window to the other.
  *
- * The theme, the interface language and the timecode format are not part of the settings
- * file. Each window reads them from web view storage once, when it loads, and the General tab
- * of the Settings window changes them. Storage is shared, but no window hears a write of
+ * The theme, the interface language, the timecode format and the number of autosaves to keep
+ * (ADR 089) are not part of the settings file. Each window reads them from web view storage
+ * once, when it loads, and the General tab of the Settings window changes them. Storage is shared, but no window hears a write of
  * another, so the setter of each preference also calls `broadcast_preference` with the new
  * value. Rust checks the key and the value and sends `preferences:changed` to every window,
  * with the label of the calling window. The page holds no emit permission, because an emit
@@ -35,6 +35,11 @@ import {
 import { isThemePreference, type ThemePreference } from "@/lib/theme";
 import type { TimecodeFormat } from "@/lib/timecode";
 import { getCurrentWindowLabel, isForeignOrigin } from "@/lib/windowLabel";
+import {
+  autosaveCountPreferenceStore,
+  isAutosaveCount,
+  type AutosaveCount,
+} from "./autosaveCountPreference";
 import { themePreferenceStore } from "./themePreference";
 import { isTimecodeFormat, timecodePreferenceStore } from "./timecodePreference";
 
@@ -42,7 +47,8 @@ import { isTimecodeFormat, timecodePreferenceStore } from "./timecodePreference"
 export type PreferenceChange =
   | { readonly key: "theme"; readonly value: ThemePreference }
   | { readonly key: "language"; readonly value: LanguagePreference }
-  | { readonly key: "timecodeFormat"; readonly value: TimecodeFormat };
+  | { readonly key: "timecodeFormat"; readonly value: TimecodeFormat }
+  | { readonly key: "autosaveCount"; readonly value: AutosaveCount };
 
 /** The payload of `preferences:changed`. */
 export type PreferenceChangedPayload = PreferenceChange & {
@@ -84,6 +90,8 @@ export function validatePreferenceChangedPayload(
       return isTimecodeFormat(raw)
         ? { key: "timecodeFormat", value: raw, origin }
         : null;
+    case "autosaveCount":
+      return isAutosaveCount(raw) ? { key: "autosaveCount", value: raw, origin } : null;
     default:
       return null;
   }
@@ -143,6 +151,21 @@ export function changeTimecodeFormat(
 }
 
 /**
+ * Stores the number of autosaves to keep (ADR 089), applies it in this window, and sends it to
+ * the other windows.
+ */
+export function changeAutosaveCount(
+  count: AutosaveCount,
+  options?: PreferenceBroadcastOptions,
+): void {
+  if (!isAutosaveCount(count)) {
+    return;
+  }
+  autosaveCountPreferenceStore.getState().setCount(count);
+  broadcastPreferenceChange({ key: "autosaveCount", value: count }, options);
+}
+
+/**
  * Sends a language preference to the other windows. The language control stores and applies
  * it in this window first (`languageMenuController.ts`), and calls this only when that
  * succeeded.
@@ -159,11 +182,12 @@ export interface PreferenceTargets {
   readonly applyTheme: (preference: ThemePreference) => void;
   readonly applyLanguage: (preference: LanguagePreference) => void;
   readonly applyTimecodeFormat: (format: TimecodeFormat) => void;
+  readonly applyAutosaveCount: (count: AutosaveCount) => void;
 }
 
 /**
- * The targets of the application: the two preference stores, and the default i18next
- * instance. None of them writes storage or emits.
+ * The targets of the application: the preference stores, and the default i18next instance.
+ * None of them writes storage or emits.
  */
 export const APPLICATION_PREFERENCE_TARGETS: PreferenceTargets = {
   applyTheme: (preference) => {
@@ -177,6 +201,9 @@ export const APPLICATION_PREFERENCE_TARGETS: PreferenceTargets = {
   },
   applyTimecodeFormat: (format) => {
     timecodePreferenceStore.getState().adoptFormat(format);
+  },
+  applyAutosaveCount: (count) => {
+    autosaveCountPreferenceStore.getState().adoptCount(count);
   },
 };
 
@@ -194,6 +221,9 @@ export function applyPreferenceChange(
       return;
     case "timecodeFormat":
       targets.applyTimecodeFormat(change.value);
+      return;
+    case "autosaveCount":
+      targets.applyAutosaveCount(change.value);
       return;
   }
 }

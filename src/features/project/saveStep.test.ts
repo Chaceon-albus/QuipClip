@@ -112,7 +112,34 @@ describe("the save step", () => {
       path: "/canonical/out/cut.qcproj",
       name: "cut.qcproj",
     });
+    // ADR 089: the project keeps the revision of the bytes that the save wrote.
+    expect(h.project.getState().fileRevision).toBe(REVISION);
     expect(isProjectModified(h.project.getState(), h.content())).toBe(false);
+  });
+
+  it("keeps the revision of each save, also when the content did not change (ADR 089)", async () => {
+    const h = harness();
+    await h.step.save("save");
+    const other = REVISION.replace(/^e3/, "aa");
+    h.saveProject.mockResolvedValueOnce({
+      path: "/canonical/out/cut.qcproj",
+      revision: other,
+    });
+    await h.step.save("save");
+    expect(h.project.getState().fileRevision).toBe(other);
+  });
+
+  it("does not change the revision when the identity changed during the write", async () => {
+    const write = held<SaveProjectResult>();
+    const h = harness();
+    h.saveProject.mockReturnValueOnce(write.promise);
+    const saving = h.step.save("save");
+    await flush();
+    h.timeline.getState().clearTimeline();
+    write.resolve({ path: "/canonical/out/cut.qcproj", revision: REVISION });
+    await expect(saving).resolves.toMatchObject({ status: "saved", bound: false });
+    expect(h.project.getState().file).toBeNull();
+    expect(h.project.getState().fileRevision).toBeNull();
   });
 
   it("writes the file of the project with Save, and asks with Save As", async () => {

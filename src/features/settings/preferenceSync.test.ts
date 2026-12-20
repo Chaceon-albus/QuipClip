@@ -6,9 +6,15 @@ import { BACKEND_COMMANDS, type EventSubscribe, type InvokeFn } from "@/lib/ipc"
 import { THEME_PREFERENCES } from "@/lib/theme";
 import { TIMECODE_FORMATS } from "@/lib/timecode";
 import {
+  AUTOSAVE_COUNTS,
+  autosaveCountPreferenceStore,
+  createAutosaveCountPreferenceStore,
+} from "./autosaveCountPreference";
+import {
   applyPreferenceChange,
   broadcastLanguagePreference,
   broadcastPreferenceChange,
+  changeAutosaveCount,
   changeThemePreference,
   changeTimecodeFormat,
   startPreferenceSync,
@@ -41,6 +47,7 @@ const RUST_VALUES: Readonly<Record<string, readonly string[]>> = {
   theme: readRustValues("THEME_VALUES"),
   language: readRustValues("LANGUAGE_VALUES"),
   timecodeFormat: readRustValues("TIMECODE_FORMAT_VALUES"),
+  autosaveCount: readRustValues("AUTOSAVE_COUNT_VALUES"),
 };
 
 /**
@@ -90,6 +97,7 @@ function createTargets() {
     applyTheme: vi.fn<PreferenceTargets["applyTheme"]>(),
     applyLanguage: vi.fn<PreferenceTargets["applyLanguage"]>(),
     applyTimecodeFormat: vi.fn<PreferenceTargets["applyTimecodeFormat"]>(),
+    applyAutosaveCount: vi.fn<PreferenceTargets["applyAutosaveCount"]>(),
   } satisfies PreferenceTargets;
 }
 
@@ -101,6 +109,7 @@ async function flushPromises(): Promise<void> {
 afterEach(() => {
   themePreferenceStore.getState().setPreference("system");
   timecodePreferenceStore.getState().setFormat("frames");
+  autosaveCountPreferenceStore.getState().setCount("20");
 });
 
 describe("validatePreferenceChangedPayload", () => {
@@ -126,6 +135,13 @@ describe("validatePreferenceChangedPayload", () => {
         origin: "settings",
       }),
     ).toEqual({ key: "timecodeFormat", value: "milliseconds", origin: "settings" });
+    expect(
+      validatePreferenceChangedPayload({
+        key: "autosaveCount",
+        value: "50",
+        origin: "settings",
+      }),
+    ).toEqual({ key: "autosaveCount", value: "50", origin: "settings" });
   });
 
   it("refuses an unknown preference, a value it does not take, and a missing window", () => {
@@ -158,6 +174,15 @@ describe("validatePreferenceChangedPayload", () => {
         origin: "settings",
       }),
     ).toBeNull();
+    for (const value of ["1", "200", "020", "20.0", " 20", "", 20]) {
+      expect(
+        validatePreferenceChangedPayload({
+          key: "autosaveCount",
+          value,
+          origin: "settings",
+        }),
+      ).toBeNull();
+    }
     expect(
       validatePreferenceChangedPayload({ key: "theme", value: "dark" }),
     ).toBeNull();
@@ -174,6 +199,7 @@ describe("the values of each preference", () => {
     expect(RUST_VALUES.theme).toEqual([...THEME_PREFERENCES]);
     expect(RUST_VALUES.language).toEqual([...LANGUAGE_PREFERENCES]);
     expect(RUST_VALUES.timecodeFormat).toEqual([...TIMECODE_FORMATS]);
+    expect(RUST_VALUES.autosaveCount).toEqual([...AUTOSAVE_COUNTS]);
   });
 });
 
@@ -241,8 +267,47 @@ describe("changeThemePreference and changeTimecodeFormat", () => {
     const options = { invoke: tauri.invokeAs("settings") };
     changeThemePreference("blue" as never, options);
     changeTimecodeFormat("seconds" as never, options);
+    changeAutosaveCount("30" as never, options);
     expect(tauri.calls).toEqual([]);
     expect(themePreferenceStore.getState().preference).toBe("system");
+    expect(autosaveCountPreferenceStore.getState().count).toBe("20");
+  });
+});
+
+describe("changeAutosaveCount", () => {
+  it("applies the number to keep in this window and sends it (ADR 089)", () => {
+    const tauri = createTauri();
+    changeAutosaveCount("100", { invoke: tauri.invokeAs("settings") });
+    expect(autosaveCountPreferenceStore.getState().count).toBe("100");
+    expect(tauri.calls).toEqual([
+      {
+        label: "settings",
+        cmd: BACKEND_COMMANDS.BROADCAST_PREFERENCE,
+        args: { key: "autosaveCount", value: "100" },
+      },
+    ]);
+    expect(tauri.sent).toEqual([
+      { key: "autosaveCount", value: "100", origin: "settings" },
+    ]);
+  });
+
+  it("carries the number from the Settings window to the main window", async () => {
+    const tauri = createTauri();
+    const mainCount = createAutosaveCountPreferenceStore({ storage: null });
+    const stopMain = startPreferenceSync({
+      subscribe: tauri.subscribe,
+      ownLabel: "main",
+      targets: {
+        ...createTargets(),
+        applyAutosaveCount: (value) => {
+          mainCount.getState().adoptCount(value);
+        },
+      },
+    });
+    await flushPromises();
+    changeAutosaveCount("5", { invoke: tauri.invokeAs("settings") });
+    expect(mainCount.getState().count).toBe("5");
+    stopMain();
   });
 });
 
@@ -252,9 +317,11 @@ describe("applyPreferenceChange", () => {
     applyPreferenceChange({ key: "theme", value: "light" }, targets);
     applyPreferenceChange({ key: "language", value: "en" }, targets);
     applyPreferenceChange({ key: "timecodeFormat", value: "frames" }, targets);
+    applyPreferenceChange({ key: "autosaveCount", value: "10" }, targets);
     expect(targets.applyTheme).toHaveBeenCalledWith("light");
     expect(targets.applyLanguage).toHaveBeenCalledWith("en");
     expect(targets.applyTimecodeFormat).toHaveBeenCalledWith("frames");
+    expect(targets.applyAutosaveCount).toHaveBeenCalledWith("10");
   });
 });
 
@@ -300,6 +367,7 @@ describe("startPreferenceSync", () => {
         applyTimecodeFormat: (value) => {
           mainTimecode.getState().adoptFormat(value);
         },
+        applyAutosaveCount: vi.fn(),
       },
     });
     const stopSettings = startPreferenceSync({
@@ -366,9 +434,12 @@ describe("adopting a preference", () => {
   it("ignores a value that the preference does not take", () => {
     const theme = createThemePreferenceStore({ storage: null });
     const timecode = createTimecodePreferenceStore({ storage: null });
+    const count = createAutosaveCountPreferenceStore({ storage: null });
     theme.getState().adoptPreference("blue" as never);
     timecode.getState().adoptFormat("seconds" as never);
+    count.getState().adoptCount("7" as never);
     expect(theme.getState().preference).toBe("system");
     expect(timecode.getState().format).toBe("frames");
+    expect(count.getState().count).toBe("20");
   });
 });
