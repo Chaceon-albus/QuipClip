@@ -110,6 +110,7 @@ document summarizes them and shows how the parts fit together.
 | [`086-style-the-scroll-bar-of-the-timeline-on-macos.md`](../.agents/decisions/086-style-the-scroll-bar-of-the-timeline-on-macos.md)                                     | On macOS, the timeline takes the thin scroll bar, with a thumb while the view overflows    |
 | [`087-let-a-preset-choose-the-streams-that-the-export-starts-with.md`](../.agents/decisions/087-let-a-preset-choose-the-streams-that-the-export-starts-with.md)         | A preset chooses the streams that the switches of the export dialog start with             |
 | [`088-merge-the-changed-fields-of-a-preset-draft-after-a-conflict.md`](../.agents/decisions/088-merge-the-changed-fields-of-a-preset-draft-after-a-conflict.md)         | After a conflict, the preset editor keeps the changed fields and takes the rest from disk  |
+| [`089-keep-the-latest-work-of-each-project-as-an-autosave.md`](../.agents/decisions/089-keep-the-latest-work-of-each-project-as-an-autosave.md)                         | Each project keeps its latest work as an autosave, and an import or an open offers it      |
 
 ## Shape
 
