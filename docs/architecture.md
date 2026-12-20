@@ -906,7 +906,6 @@ shape detector for them.
 
 ```
 AGENTS.md              rules an agent follows here
-CLAUDE.md              imports AGENTS.md
 docs/architecture.md   this file
 docs/releasing.md      the steps of a release
 .agents/decisions/     one record per decision
