@@ -88,7 +88,18 @@ impl FileSource {
         limit: u64,
         cancel: Option<Arc<AtomicBool>>,
     ) -> io::Result<Self> {
-        let file = File::open(path)?;
+        Self::from_file_within(File::open(path)?, limit, cancel)
+    }
+
+    /// Read `file`, which the caller opened, as a file of at most `limit` bytes, as
+    /// [`Self::open_within`] reads the file at a path. A caller that must read one file in each
+    /// of several steps gives each step a clone of one open file, so a file that another program
+    /// renames over the path between two steps is not read (ADR 089).
+    pub fn from_file_within(
+        file: File,
+        limit: u64,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> io::Result<Self> {
         let len = file.metadata()?.len().min(limit);
         Ok(Self {
             file,

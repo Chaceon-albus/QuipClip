@@ -84,11 +84,15 @@ function documentOf(
   return { schemaVersion: 1, sources, clips, segments };
 }
 
+/** A revision of a project file: a SHA-256 digest in lowercase hex (ADR 089). */
+const REVISION = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 function loaded(project: Project, candidates?: string[][]): LoadProjectResult {
   return {
     path: PROJECT_PATH,
     project,
     candidates: candidates ?? project.sources.map((entry) => [entry.path]),
+    revision: REVISION,
   };
 }
 

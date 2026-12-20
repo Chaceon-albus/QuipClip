@@ -342,19 +342,31 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
 
+/** The form of the revision of a project file: a SHA-256 digest in lowercase hex (ADR 089). */
+const REVISION_PATTERN = /^[0-9a-f]{64}$/;
+
+function isRevision(value: unknown): value is string {
+  return typeof value === "string" && REVISION_PATTERN.test(value);
+}
+
 /**
- * Validates an answer of `load_project`: the canonical path, the document, and one list of
- * candidates for each source. Each list has one or two different paths, and its last path is the
- * `path` of its source: the relative candidate comes first.
+ * Validates an answer of `load_project`: the canonical path, the document, one list of
+ * candidates for each source, and the revision of the file (ADR 089). Each list has one or two
+ * different paths, and its last path is the `path` of its source: the relative candidate comes
+ * first.
  */
 export function validateLoadProjectResult(value: unknown): LoadProjectResult {
   const r = asRecord(value);
-  if (r === null || !hasExactKeys(r, ["path", "project", "candidates"])) {
-    fail("load answer must have exactly path, project and candidates");
+  if (r === null || !hasExactKeys(r, ["path", "project", "candidates", "revision"])) {
+    fail("load answer must have exactly path, project, candidates and revision");
   }
   if (!isNonEmptyString(r.path)) {
     fail("load answer path must be a non-empty string");
   }
+  if (!isRevision(r.revision)) {
+    fail("load answer revision must be 64 lowercase hexadecimal digits");
+  }
+  const revision = r.revision;
   const project = validateProjectDocument(r.project);
   const candidates = r.candidates;
   if (!Array.isArray(candidates) || candidates.length !== project.sources.length) {
@@ -375,14 +387,22 @@ export function validateLoadProjectResult(value: unknown): LoadProjectResult {
     }
     return [...list];
   });
-  return { path: r.path, project, candidates: lists };
+  return { path: r.path, project, candidates: lists, revision };
 }
 
-/** Validates an answer of `save_project`: the canonical path of the written file. */
+/**
+ * Validates an answer of `save_project`: the canonical path of the written file, and the
+ * revision of the bytes that the save wrote (ADR 089).
+ */
 export function validateSaveProjectResult(value: unknown): SaveProjectResult {
   const r = asRecord(value);
-  if (r === null || !hasExactKeys(r, ["path"]) || !isNonEmptyString(r.path)) {
-    fail("save answer must have exactly a non-empty string path");
+  if (
+    r === null ||
+    !hasExactKeys(r, ["path", "revision"]) ||
+    !isNonEmptyString(r.path) ||
+    !isRevision(r.revision)
+  ) {
+    fail("save answer must have exactly a non-empty string path and a revision");
   }
-  return { path: r.path };
+  return { path: r.path, revision: r.revision };
 }

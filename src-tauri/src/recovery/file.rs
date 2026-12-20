@@ -71,6 +71,22 @@ pub fn is_current_temporary_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix(CURRENT_TEMPORARY_PREFIX) else {
         return false;
     };
+    is_temporary_suffix(rest)
+}
+
+/// True when `name` is the whole name of a temporary file of a write of the file `file_name`,
+/// in the form `.<file_name>.tmp-<pid>-<sequence>` of [`is_current_temporary_name`]. The autosave
+/// entries of ADR 089 use it for their own names.
+#[must_use]
+pub(crate) fn is_temporary_name_of(name: &str, file_name: &str) -> bool {
+    name.strip_prefix('.')
+        .and_then(|rest| rest.strip_prefix(file_name))
+        .and_then(|rest| rest.strip_prefix(".tmp-"))
+        .is_some_and(is_temporary_suffix)
+}
+
+/// True when `rest` is `<pid>-<sequence>`, the end of the name of a temporary file.
+fn is_temporary_suffix(rest: &str) -> bool {
     let Some((pid, sequence)) = rest.split_once('-') else {
         return false;
     };
@@ -175,28 +191,54 @@ pub fn encode(
     project: serde_json::Value,
     project_limit: u64,
 ) -> Result<Vec<u8>, ProjectFileError> {
+    let document = prepare_document(project, project_limit)?;
+    let bytes = serde_json::to_vec(&RecoveryFileOut {
+        recovery_version: RECOVERY_VERSION,
+        project_path,
+        project: &document,
+    })?;
+    check_read_limit(&bytes, project_limit)?;
+    Ok(bytes)
+}
+
+/// The document that a recovery file or an autosave entry (ADR 089) holds, made from the
+/// document that the page sent, with the steps of [`encode`]: the steps of a project file, no
+/// `relPath`, the rules of a project file, and the size limit `project_limit` with the measure
+/// of a save.
+pub(crate) fn prepare_document(
+    project: serde_json::Value,
+    project_limit: u64,
+) -> Result<ProjectFile, ProjectFileError> {
     let mut document = project::document_from_value(project)?;
     for source in &mut document.sources {
         source.rel_path = None;
     }
     project::validate_project(&document)?;
     project::serialize_for_save(&document, project_limit)?;
-    let bytes = serde_json::to_vec(&RecoveryFileOut {
-        recovery_version: RECOVERY_VERSION,
-        project_path,
-        project: &document,
-    })?;
+    Ok(document)
+}
+
+/// Refuses the bytes of a whole file that a read would not accept: more than [`read_limit`].
+pub(crate) fn check_read_limit(bytes: &[u8], project_limit: u64) -> Result<(), ProjectFileError> {
     let limit = read_limit(project_limit);
     if bytes.len() as u64 > limit {
         return Err(ProjectFileError::TooLarge { limit });
     }
-    Ok(bytes)
+    Ok(())
 }
 
 /// Reads and validates the bytes of a recovery file.
 pub fn decode(bytes: &[u8]) -> Result<RecoveryContent, InvalidRecoveryFile> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| InvalidRecoveryFile::Shape)?;
+    decode_value(value)
+}
+
+/// [`decode`] for a file that was already read as JSON. An autosave entry of version 1 is such
+/// a file (ADR 089).
+pub(crate) fn decode_value(
+    value: serde_json::Value,
+) -> Result<RecoveryContent, InvalidRecoveryFile> {
     let version = value
         .as_object()
         .ok_or(InvalidRecoveryFile::Shape)?
@@ -206,8 +248,16 @@ pub fn decode(bytes: &[u8]) -> Result<RecoveryContent, InvalidRecoveryFile> {
         return Err(InvalidRecoveryFile::Version);
     }
     let raw = RecoveryFileIn::deserialize(value).map_err(|_| InvalidRecoveryFile::Shape)?;
-    let document =
-        project::document_from_value(raw.project).map_err(InvalidRecoveryFile::Document)?;
+    Ok(RecoveryContent {
+        project_path: raw.project_path,
+        project: read_document(raw.project)?,
+    })
+}
+
+/// Reads and validates the document of a recovery file or of an autosave entry (ADR 089) with
+/// the rules of a project file.
+pub(crate) fn read_document(value: serde_json::Value) -> Result<ProjectFile, InvalidRecoveryFile> {
+    let document = project::document_from_value(value).map_err(InvalidRecoveryFile::Document)?;
     // The writer never writes `relPath`, so a file that has one is not a recovery file of
     // this build.
     if document
@@ -219,10 +269,7 @@ pub fn decode(bytes: &[u8]) -> Result<RecoveryContent, InvalidRecoveryFile> {
     }
     project::validate_project(&document)
         .map_err(|error| InvalidRecoveryFile::Document(error.into()))?;
-    Ok(RecoveryContent {
-        project_path: raw.project_path,
-        project: document,
-    })
+    Ok(document)
 }
 
 /// Reads and validates the recovery file at `path`, and answers its content and the time of its
@@ -231,8 +278,29 @@ pub fn read(
     path: &Path,
     project_limit: u64,
 ) -> Result<(RecoveryContent, SystemTime), ReadRecoveryError> {
-    let limit = read_limit(project_limit);
+    let (bytes, modified) = read_bytes(path, project_limit)?;
+    let content = decode(&bytes).map_err(ReadRecoveryError::Invalid)?;
+    Ok((content, modified))
+}
+
+/// The bytes of the file at `path` and the time of its last write, for a recovery file. The read
+/// stops one byte after [`read_limit`], and a larger file is not valid. An autosave entry opens
+/// its file itself and uses [`read_file_bytes`] (ADR 089).
+pub(crate) fn read_bytes(
+    path: &Path,
+    project_limit: u64,
+) -> Result<(Vec<u8>, SystemTime), ReadRecoveryError> {
     let file = fs::File::open(path).map_err(ReadRecoveryError::Io)?;
+    read_file_bytes(file, project_limit)
+}
+
+/// [`read_bytes`] of a file that the caller opened. An autosave entry opens its file itself,
+/// with no link followed (ADR 089).
+pub(crate) fn read_file_bytes(
+    file: fs::File,
+    project_limit: u64,
+) -> Result<(Vec<u8>, SystemTime), ReadRecoveryError> {
+    let limit = read_limit(project_limit);
     let modified = file
         .metadata()
         .and_then(|metadata| metadata.modified())
@@ -244,6 +312,5 @@ pub fn read(
     if bytes.len() as u64 > limit {
         return Err(ReadRecoveryError::Invalid(InvalidRecoveryFile::TooLarge));
     }
-    let content = decode(&bytes).map_err(ReadRecoveryError::Invalid)?;
-    Ok((content, modified))
+    Ok((bytes, modified))
 }

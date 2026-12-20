@@ -8,6 +8,9 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
 }));
 
+/** A revision of a project file: a SHA-256 digest in lowercase hex (ADR 089). */
+const REVISION = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 function createProject(): Project {
   return {
     schemaVersion: 1,
@@ -28,6 +31,7 @@ describe("project clients", () => {
       path: "/Users/x/cut.qcproj",
       project: createProject(),
       candidates: [],
+      revision: REVISION,
     };
     const mockInvoke = vi.fn().mockResolvedValue(answer);
 
@@ -40,7 +44,9 @@ describe("project clients", () => {
   });
 
   it("saves a project with the path and the document, and answers the canonical path", async () => {
-    const mockInvoke = vi.fn().mockResolvedValue({ path: "/private/x/cut.qcproj" });
+    const mockInvoke = vi
+      .fn()
+      .mockResolvedValue({ path: "/private/x/cut.qcproj", revision: REVISION });
     const project = createProject();
 
     const result = await saveProject("/x/cut.qcproj", project, { invoke: mockInvoke });
@@ -49,11 +55,13 @@ describe("project clients", () => {
       path: "/x/cut.qcproj",
       project,
     });
-    expect(result).toEqual({ path: "/private/x/cut.qcproj" });
+    expect(result).toEqual({ path: "/private/x/cut.qcproj", revision: REVISION });
   });
 
   it("sends no relPath: the backend writes it (ADR 072)", async () => {
-    const mockInvoke = vi.fn().mockResolvedValue({ path: "/x/cut.qcproj" });
+    const mockInvoke = vi
+      .fn()
+      .mockResolvedValue({ path: "/x/cut.qcproj", revision: REVISION });
     const source = {
       id: "s1",
       path: "/x/clips/a.mp4",
@@ -108,6 +116,7 @@ describe("project clients", () => {
       path: "/x/cut.qcproj",
       project: { ...createProject(), renderSettings: {} },
       candidates: [],
+      revision: REVISION,
     });
     await expect(loadProject("/x/cut.qcproj", { invoke: load })).rejects.toMatchObject({
       code: "unknown",

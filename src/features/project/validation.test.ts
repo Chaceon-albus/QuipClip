@@ -96,11 +96,15 @@ function createDocument(): Record<string, unknown> {
   };
 }
 
+/** A revision of a project file: a SHA-256 digest in lowercase hex (ADR 089). */
+const REVISION = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 function createLoadAnswer(): Record<string, unknown> {
   return {
     path: "/Users/x/cut/cut.qcproj",
     project: createDocument(),
     candidates: [["/Users/x/live.flv"], ["D:\\clips\\b.mkv"]],
+    revision: REVISION,
   };
 }
 
@@ -375,6 +379,23 @@ describe("validateLoadProjectResult", () => {
     for (const path of ["", 3]) {
       cases.push({ ...createLoadAnswer(), path });
     }
+    // The answer of a build before ADR 089 has no revision.
+    const noRevision = createLoadAnswer();
+    delete noRevision.revision;
+    cases.push(noRevision);
+    for (const revision of [
+      "",
+      null,
+      1,
+      REVISION.toUpperCase(),
+      REVISION.slice(1),
+      `${REVISION}0`,
+      `${REVISION.slice(1)}g`,
+      ` ${REVISION.slice(1)}`,
+      "4-1700000000123456789",
+    ]) {
+      cases.push({ ...createLoadAnswer(), revision });
+    }
     for (const candidates of [
       // One list for each source.
       [["/Users/x/live.flv"]],
@@ -403,16 +424,25 @@ describe("validateLoadProjectResult", () => {
 });
 
 describe("validateSaveProjectResult", () => {
-  it("accepts exactly a non-empty path", () => {
-    expect(validateSaveProjectResult({ path: "/Users/x/cut.qcproj" })).toEqual({
+  it("accepts exactly a non-empty path and a revision", () => {
+    expect(
+      validateSaveProjectResult({ path: "/Users/x/cut.qcproj", revision: REVISION }),
+    ).toEqual({
       path: "/Users/x/cut.qcproj",
+      revision: REVISION,
     });
     for (const answer of [
       null,
       {},
-      { path: "" },
-      { path: 1 },
-      { path: "/a", extra: 1 },
+      { path: "", revision: REVISION },
+      { path: 1, revision: REVISION },
+      { path: "/a", revision: REVISION, extra: 1 },
+      // The answer of a build before ADR 089 has no revision.
+      { path: "/a" },
+      { path: "/a", revision: null },
+      { path: "/a", revision: REVISION.toUpperCase() },
+      { path: "/a", revision: REVISION.slice(2) },
+      { revision: REVISION },
     ]) {
       expect(() => validateSaveProjectResult(answer)).toThrow(TypeError);
     }

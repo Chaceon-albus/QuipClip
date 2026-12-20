@@ -18,9 +18,15 @@
 //! One lock of the backend puts the commands in an order. The page load and the end of the
 //! recovery at a confirmed quit do not wait for that lock to change the session or to end it.
 //!
+//! ADR 089 turns these files into autosave entries `entry-<id>.json`. The module
+//! [`autosave`] holds the entries and their commands. They share the owner, the session, the
+//! command lock and the end of the recovery of this module, and the end also removes the
+//! entries that a confirmed quit names.
+//!
 //! This module holds no Tauri type, so its tests run it on a temporary directory.
 //! `commands::recovery` gives it to the page.
 
+pub mod autosave;
 pub mod file;
 
 #[cfg(test)]
@@ -45,7 +51,8 @@ pub const END_BUDGET: Duration = Duration::from_secs(1);
 /// The longest pause between two tries of the end of the recovery.
 const END_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
-/// What `current.json` holds after a command that writes or removes it.
+/// What `current.json` holds after a command that writes or removes it, or what the entry of
+/// `write_autosave` and `remove_autosave` holds after the command (ADR 089).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CurrentFile {
@@ -83,18 +90,19 @@ pub enum RecoveryErrorCode {
     InvalidOfferId,
     /// The offer does not exist.
     OfferNotFound,
-    /// A `current.json` of another session could not get the name of an offer.
+    /// A `current.json` of another session could not get the name of an offer, or a file of
+    /// ADR 073 could not get the name of an autosave entry (ADR 089).
     RenameFailed,
-    /// The directory or a recovery file could not be read.
+    /// The directory, a recovery file or an autosave entry could not be read.
     ReadFailed,
-    /// `current.json` could not be written.
+    /// `current.json` or an autosave entry could not be written.
     WriteFailed,
-    /// `current.json` or an offer could not be removed.
+    /// `current.json`, an offer or an autosave entry could not be removed.
     RemoveFailed,
-    /// The offer is not a valid recovery file. `project` holds the error of its document when
-    /// the document is the cause.
+    /// The offer or the autosave entry is not valid. `project` holds the error of its document
+    /// when the document is the cause.
     InvalidRecoveryFile,
-    /// The offer has another `recoveryVersion` than this build reads.
+    /// The offer or the autosave entry has a `recoveryVersion` that this build does not read.
     UnsupportedRecoveryVersion,
     /// The backend refused the document. `project` holds the error of the project rules.
     DocumentRefused,
@@ -103,6 +111,14 @@ pub enum RecoveryErrorCode {
     /// `finish_restore` came with no `state` argument. An explicit null is the only form of
     /// "nothing to recover", so the command changed no file and kept the offer.
     MissingRestoreState,
+    /// The identifier of an autosave entry does not have the form of 16 lowercase hexadecimal
+    /// digits (ADR 089). The command changed nothing.
+    InvalidEntryId,
+    /// The autosave entry does not exist (ADR 089).
+    EntryNotFound,
+    /// The number of entries to keep of `write_autosave` is not in 1 to 100 (ADR 089). The
+    /// command changed nothing.
+    InvalidKeepCount,
 }
 
 /// A failure of a recovery command, with a stable code and the untranslated facts.
@@ -383,19 +399,21 @@ where
     Option::<String>::deserialize(deserializer)
 }
 
-/// What the end of the recovery at a confirmed quit did.
+/// What the end of the recovery at a confirmed quit did. The files to remove are `current.json`
+/// when the session wrote it, and each autosave entry that the quit names (ADR 089).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndOutcome {
     /// The quit carried no token or another token. Nothing ended, and nothing was removed.
     NotTheSession,
-    /// The recovery ended, and no `current.json` of the session was there to remove.
+    /// The recovery ended, and it had no file to remove: no `current.json` of the session and
+    /// no entry named, or the process is not the owner.
     NothingToRemove,
-    /// The recovery ended, and `current.json` of the session is gone.
+    /// The recovery ended, and each file to remove is gone.
     Removed,
     /// The recovery ended. A command still ran when the time ran out, so nothing was removed.
     CommandStillRan,
-    /// The recovery ended. The system refused the removal of `current.json` until the time ran
-    /// out.
+    /// The recovery ended. The system refused the removal of one or more files to remove until
+    /// the time ran out. Each other file to remove is gone.
     RemoveFailed,
     /// The recovery ended. The worker did not answer in the time, for example because a
     /// removal blocked in the file system. It goes on alone, and the quit does not wait for it.
@@ -825,25 +843,33 @@ impl Recovery {
 
     /// The end of the recovery at a confirmed quit (ADR 073), with [`END_BUDGET`].
     pub fn end(self: &Arc<Self>, token: Option<&str>) -> EndOutcome {
-        self.end_with(token, END_BUDGET, remove_if_present)
+        self.end_with(token, &[], END_BUDGET, remove_if_present)
+    }
+
+    /// The end of the recovery at a confirmed quit that also removes the autosave entries
+    /// `discard` (ADR 089), with [`END_BUDGET`] for all the removals. An identifier that does
+    /// not have the form of an entry names no file, and the end leaves it out.
+    pub fn end_discarding(self: &Arc<Self>, token: Option<&str>, discard: &[String]) -> EndOutcome {
+        self.end_with(token, discard, END_BUDGET, remove_if_present)
     }
 
     /// [`Recovery::end`] with the time `budget`, so a test can use a short one.
     pub fn end_within(self: &Arc<Self>, token: Option<&str>, budget: Duration) -> EndOutcome {
-        self.end_with(token, budget, remove_if_present)
+        self.end_with(token, &[], budget, remove_if_present)
     }
 
     /// The end of the recovery with the removal `remove`, so a test can make it block.
     ///
     /// With the token of the session, it ends the recovery at once on the thread of the caller,
     /// with no wait for a command that runs: each later command changes nothing. A worker
-    /// thread then waits for the command lock and removes `current.json` when a command with
-    /// that token wrote it. The caller waits for the worker until `budget` ends, and then
-    /// returns in each case, also when the file stays. So the caller never waits longer than
-    /// `budget`, also when a removal blocks in the file system.
+    /// thread then waits for the command lock, and removes `current.json` when a command with
+    /// that token wrote it, and each autosave entry of `discard`. The caller waits for the
+    /// worker until `budget` ends, and then returns in each case, also when a file stays. So the
+    /// caller never waits longer than `budget`, also when a removal blocks in the file system.
     fn end_with(
         self: &Arc<Self>,
         token: Option<&str>,
+        discard: &[String],
         budget: Duration,
         remove: fn(&Path) -> io::Result<()>,
     ) -> EndOutcome {
@@ -855,12 +881,20 @@ impl Recovery {
         }
         self.ended.store(true, Ordering::SeqCst);
         let deadline = Instant::now() + budget;
+        // Only an identifier of the right form makes a path (ADR 089).
+        let mut discard: Vec<String> = discard
+            .iter()
+            .filter(|id| autosave::entry::is_entry_id(id))
+            .cloned()
+            .collect();
+        discard.sort();
+        discard.dedup();
         let (sender, receiver) = mpsc::channel();
         let recovery = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("recovery-end".to_owned())
             .spawn(move || {
-                let outcome = recovery.remove_at_end(token, deadline, remove);
+                let outcome = recovery.remove_at_end(token, &discard, deadline, remove);
                 // The caller may have stopped to wait, so a failed send changes nothing.
                 let _ = sender.send(outcome);
                 // The log line comes from this thread, after the answer: a write to a standard
@@ -870,9 +904,7 @@ impl Recovery {
                     outcome,
                     EndOutcome::CommandStillRan | EndOutcome::RemoveFailed
                 ) {
-                    eprintln!(
-                        "recovery: the recovery file was not removed at the quit: {outcome:?}"
-                    );
+                    eprintln!("recovery: a file was not removed at the quit: {outcome:?}");
                 }
             });
         if spawned.is_err() {
@@ -885,24 +917,48 @@ impl Recovery {
     }
 
     /// The work of the end on the worker thread: the wait for the command lock, and the
-    /// removal of `current.json` of `token` with its tries. Each step tests `deadline` first.
+    /// removal of `current.json` of `token` and of the autosave entries `discard`, with their
+    /// tries. `discard` holds only identifiers of the right form. Each step tests `deadline`
+    /// first.
+    ///
+    /// A write of an entry holds the command lock until after its rename, so an entry that got
+    /// its name before the end is there when this step removes it. A write that reaches its
+    /// rename after the end does not give its file the name.
     fn remove_at_end(
         &self,
         token: u64,
+        discard: &[String],
         deadline: Instant,
         remove: fn(&Path) -> io::Result<()>,
     ) -> EndOutcome {
         let Some(mut state) = self.lock_commands_until(deadline) else {
             return EndOutcome::CommandStillRan;
         };
-        if state.writer != Some(token) || state.owner.is_none() {
+        if state.owner.is_none() {
             return EndOutcome::NothingToRemove;
         }
         let Some(directory) = self.directory.as_deref() else {
             return EndOutcome::NothingToRemove;
         };
-        if remove_until(&directory.join(CURRENT_FILE_NAME), deadline, remove) {
+        let own_current = state.writer == Some(token);
+        let mut paths = Vec::new();
+        if own_current {
+            paths.push(directory.join(CURRENT_FILE_NAME));
+        }
+        paths.extend(
+            discard
+                .iter()
+                .map(|id| directory.join(autosave::entry::entry_file_name(id))),
+        );
+        if paths.is_empty() {
+            return EndOutcome::NothingToRemove;
+        }
+        let gone = remove_all_until(&paths, deadline, remove);
+        // `current.json` is the first path when the session wrote it.
+        if own_current && gone[0] {
             state.writer = None;
+        }
+        if gone.iter().all(|gone| *gone) {
             EndOutcome::Removed
         } else {
             EndOutcome::RemoveFailed
@@ -1026,14 +1082,33 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 
 /// `remove`, tried again while it fails, until `deadline`. The deadline is tested before each
 /// try, so no try starts after it. True when the file is gone.
+#[cfg(test)]
 fn remove_until(path: &Path, deadline: Instant, remove: fn(&Path) -> io::Result<()>) -> bool {
+    remove_all_until(&[path.to_path_buf()], deadline, remove)[0]
+}
+
+/// `remove` for each of `paths`, each tried again while it fails, until `deadline`. Each round
+/// tries each file that is not gone yet once, so a file whose removal the system refuses does
+/// not take the time of the others. The deadline is tested before each try, so no try starts
+/// after it. The answer has one flag for each path: true when the file is gone.
+fn remove_all_until(
+    paths: &[PathBuf],
+    deadline: Instant,
+    remove: fn(&Path) -> io::Result<()>,
+) -> Vec<bool> {
+    let mut gone = vec![false; paths.len()];
     loop {
-        let now = Instant::now();
-        if now >= deadline {
-            return false;
+        for (path, gone) in paths.iter().zip(gone.iter_mut()) {
+            if *gone {
+                continue;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            *gone = remove(path).is_ok();
         }
-        if remove(path).is_ok() {
-            return true;
+        if gone.iter().all(|gone| *gone) || Instant::now() >= deadline {
+            return gone;
         }
         std::thread::sleep(
             END_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),

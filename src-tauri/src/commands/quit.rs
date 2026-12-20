@@ -79,13 +79,23 @@ pub fn should_prevent_exit(confirmed: bool, main_window_open: bool) -> bool {
 /// handler in `lib.rs` cancels a running export and waits its bounded time (ADR 017).
 ///
 /// `token` is the token of the recovery session of the page (ADR 073). With the token of the
-/// session, the recovery of the session ends first, and `current.json` of the session goes. That
-/// step returns within `recovery::END_BUDGET`, also when the file stays, so it holds the main
-/// thread for one second at most. With no token or another token, it removes nothing, and the
-/// quit is as before.
+/// session, the recovery of the session ends first, and `current.json` of the session goes.
+/// `discardAutosaves` names the autosave entries that the quit removes in the same step
+/// (ADR 089): an array of identifiers. That step returns within `recovery::END_BUDGET`, also
+/// when a file stays, so it holds the main thread for one second at most. With no token or
+/// another token, it removes nothing, and the quit is as before.
+///
+/// `discardAutosaves` is read as plain JSON, and an item that is not an identifier names no
+/// entry: a wrong item must not make the call fail, because the quit would then not happen.
 #[tauri::command]
-pub fn confirm_quit(app: AppHandle, gate: State<'_, QuitGate>, token: Option<String>) {
-    super::recovery::end_recovery(&app, token.as_deref());
+pub fn confirm_quit(
+    app: AppHandle,
+    gate: State<'_, QuitGate>,
+    token: Option<String>,
+    discard_autosaves: Option<serde_json::Value>,
+) {
+    let discard = super::recovery::discard_ids(discard_autosaves.as_ref());
+    super::recovery::end_recovery(&app, token.as_deref(), &discard);
     // The bit is set before the exit request, so the `ExitRequested` that the request raises
     // on the event loop thread always reads it as set.
     gate.confirm();

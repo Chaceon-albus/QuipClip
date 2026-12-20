@@ -1,7 +1,8 @@
 //! The preferences that live in web view storage, relayed from one window to the others.
 //!
-//! The theme, the interface language and the timecode format are not part of the settings
-//! file: each window reads them from web view storage when it loads. When the Settings window
+//! The theme, the interface language, the timecode format and the number of autosaves to keep
+//! are not part of the settings file: each window reads them from web view storage when it
+//! loads. When the Settings window
 //! changes one, the other windows must apply it too. The page could emit an event itself, but
 //! the emit permission of Tauri lets a page send any event to any window, including the quit
 //! request of ADR 027 and the menu actions. So the Settings window holds no emit permission,
@@ -31,12 +32,16 @@ const LANGUAGE_VALUES: &[&str] = &["system", "en", "zh-CN"];
 /// in `TIMECODE_FORMATS`.
 const TIMECODE_FORMAT_VALUES: &[&str] = &["frames", "milliseconds"];
 
+/// The values of the number of autosave entries to keep (ADR 089). The Settings window shows
+/// them on the General tab, and the main window sends the value with each `write_autosave`.
+const AUTOSAVE_COUNT_VALUES: &[&str] = &["5", "10", "20", "50", "100"];
+
 /// The payload of [`PREFERENCES_CHANGED_EVENT`]. `validatePreferenceChangedPayload` in
 /// `src/features/settings/preferenceSync.ts` reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreferenceChanged<'a> {
-    /// `theme`, `language` or `timecodeFormat`.
+    /// `theme`, `language`, `timecodeFormat` or `autosaveCount`.
     pub key: &'a str,
     /// One of the values of that key.
     pub value: &'a str,
@@ -66,6 +71,7 @@ fn values_of(key: &str) -> Option<&'static [&'static str]> {
         "theme" => Some(THEME_VALUES),
         "language" => Some(LANGUAGE_VALUES),
         "timecodeFormat" => Some(TIMECODE_FORMAT_VALUES),
+        "autosaveCount" => Some(AUTOSAVE_COUNT_VALUES),
         _ => None,
     }
 }
@@ -118,6 +124,7 @@ mod tests {
             ("theme", THEME_VALUES),
             ("language", LANGUAGE_VALUES),
             ("timecodeFormat", TIMECODE_FORMAT_VALUES),
+            ("autosaveCount", AUTOSAVE_COUNT_VALUES),
         ] {
             for value in values {
                 assert_eq!(validate_preference(key, value), Ok(()), "{key} {value}");
@@ -129,9 +136,19 @@ mod tests {
             ("language", "fr"),
             ("language", "zh"),
             ("timecodeFormat", "seconds"),
+            // Only the five numbers of ADR 089, in their plain decimal text.
+            ("autosaveCount", "1"),
+            ("autosaveCount", "0"),
+            ("autosaveCount", "200"),
+            ("autosaveCount", "020"),
+            ("autosaveCount", " 20"),
+            ("autosaveCount", "20.0"),
+            ("autosaveCount", ""),
             // A value of another key is not a value of this key.
             ("theme", "frames"),
             ("language", "dark"),
+            ("timecodeFormat", "20"),
+            ("autosaveCount", "system"),
         ] {
             assert_eq!(
                 validate_preference(key, value),

@@ -17,6 +17,9 @@ import { ProjectCommandError, type SaveProjectResult } from "./types";
 
 const pts = (value: string) => value as Pts;
 
+/** A revision of a project file: a SHA-256 digest in lowercase hex (ADR 089). */
+const REVISION = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 function sequenceSourceOf(id: string, media: ImportMediaResult): SequenceSource {
   return {
     id,
@@ -64,6 +67,7 @@ function harness(overrides: Partial<ProjectSaveDependencies> = {}) {
     (path: string, _project: Project): Promise<SaveProjectResult> =>
       Promise.resolve({
         path: path.startsWith("/canonical") ? path : `/canonical${path}`,
+        revision: REVISION,
       }),
   );
   const step = createProjectSaveStep({
@@ -262,7 +266,7 @@ describe("the save step", () => {
     // The sequence goes empty and comes back.
     h.timeline.getState().clearTimeline();
     h.timeline.getState().undo();
-    write.resolve({ path: "/canonical/out/cut.qcproj" });
+    write.resolve({ path: "/canonical/out/cut.qcproj", revision: REVISION });
     await expect(step).resolves.toEqual({
       status: "saved",
       path: "/canonical/out/cut.qcproj",
@@ -279,7 +283,7 @@ describe("the save step", () => {
     const step = h.step.save("save");
     await flush();
     h.timeline.getState().renameSegment("s1", "Later");
-    write.resolve({ path: "/canonical/out/cut.qcproj" });
+    write.resolve({ path: "/canonical/out/cut.qcproj", revision: REVISION });
     await step;
     // The document and the saved content are both the state from before the edit.
     const document = h.saveProject.mock.calls[0]?.[1];

@@ -15,6 +15,7 @@
 use super::cache::Revision;
 use super::head::FlvHead;
 use super::reader::{read_exact_at, ByteSource, FileSource};
+use std::fs::File;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
@@ -87,6 +88,13 @@ pub fn fingerprint(path: &Path, size: u64) -> Option<Fingerprint> {
     read_fingerprint(path, size)
 }
 
+/// The fingerprint of the first `size` bytes of the FLV that `file` reads, as [`fingerprint`]
+/// gives it for the file at a path. The caller opened `file`, so the bytes are those of that open
+/// file also when another program renames a file over its path (ADR 089).
+pub fn fingerprint_of_file(file: File, size: u64) -> Option<Fingerprint> {
+    fingerprint_of_source(FileSource::from_file_within(file, size, None).ok()?, size)
+}
+
 /// Keep `fingerprint` as the fingerprint of `revision`.
 pub fn keep(revision: &Revision, fingerprint: Fingerprint) {
     let mut kept = fingerprints();
@@ -122,7 +130,11 @@ pub fn verdict(revision: &Revision, path: &Path, size: u64, mtime: i64) -> Verdi
 
 /// The fingerprint of the first `size` bytes of the FLV at `path`.
 fn read_fingerprint(path: &Path, size: u64) -> Option<Fingerprint> {
-    let mut source = FileSource::open_within(path, size, None).ok()?;
+    fingerprint_of_source(FileSource::open_within(path, size, None).ok()?, size)
+}
+
+/// The fingerprint of the first `size` bytes of the FLV that `source` reads.
+fn fingerprint_of_source(mut source: FileSource, size: u64) -> Option<Fingerprint> {
     if source.len() < size {
         return None;
     }

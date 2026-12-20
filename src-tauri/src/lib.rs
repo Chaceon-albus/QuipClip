@@ -280,6 +280,12 @@ pub fn run() {
             commands::recovery::read_recovery,
             commands::recovery::discard_recovery,
             commands::recovery::finish_restore,
+            commands::recovery::list_autosaves,
+            commands::recovery::write_autosave,
+            commands::recovery::remove_autosave,
+            commands::recovery::read_autosave,
+            commands::recovery::match_source_autosaves,
+            commands::recovery::find_project_autosave,
             commands::window_border::set_window_border_theme,
             commands::settings::load_settings,
             commands::settings::save_settings,
@@ -1179,6 +1185,13 @@ mod tests {
         "read_recovery",
         "discard_recovery",
         "finish_restore",
+        // The autosave entries (ADR 089). No other window holds them either.
+        "list_autosaves",
+        "write_autosave",
+        "remove_autosave",
+        "read_autosave",
+        "match_source_autosaves",
+        "find_project_autosave",
         "set_window_border_theme",
         "load_settings",
         "save_settings",
@@ -1266,7 +1279,7 @@ mod tests {
             assert!(!SETTINGS_WINDOW_COMMANDS.contains(command), "{command}");
         }
         // Only the main window reads and writes a project file (ADR 072), and only the main
-        // window has the recovery (ADR 073).
+        // window has the recovery (ADR 073) and its autosave entries (ADR 089).
         for command in [
             "load_project",
             "save_project",
@@ -1277,6 +1290,12 @@ mod tests {
             "read_recovery",
             "discard_recovery",
             "finish_restore",
+            "list_autosaves",
+            "write_autosave",
+            "remove_autosave",
+            "read_autosave",
+            "match_source_autosaves",
+            "find_project_autosave",
         ] {
             assert!(MAIN_WINDOW_COMMANDS.contains(&command), "{command}");
             assert!(!SETTINGS_WINDOW_COMMANDS.contains(&command), "{command}");

@@ -98,10 +98,17 @@ export type LoadProjectResult = {
    * `path`. Equal paths appear once.
    */
   candidates: string[][];
+  /**
+   * The revision of the bytes that the load read: their SHA-256 digest, as 64 lowercase
+   * hexadecimal digits (ADR 089). Compare two revisions for equality only.
+   */
+  revision: string;
 };
 
 /** The answer of `save_project` (ADR 072). */
 export type SaveProjectResult = {
   /** The canonical path of the written project file. */
   path: string;
+  /** The revision of the bytes that the save wrote, as in {@link LoadProjectResult} (ADR 089). */
+  revision: string;
 };

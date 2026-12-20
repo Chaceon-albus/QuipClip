@@ -1334,6 +1334,7 @@ fn the_end_tries_a_refused_removal_again_until_its_budget_ends() {
     let budget = Duration::from_millis(100);
     let outcome = recovery.remove_at_end(
         parse_token(&token).unwrap(),
+        &[],
         Instant::now() + budget,
         refused_remove,
     );
@@ -1361,7 +1362,7 @@ fn a_removal_that_blocks_does_not_hold_the_end_past_its_budget() {
     recovery.write(&token, None, project_value());
 
     let started = Instant::now();
-    let outcome = recovery.end_with(Some(&token), END_BUDGET, blocking_remove);
+    let outcome = recovery.end_with(Some(&token), &[], END_BUDGET, blocking_remove);
     let elapsed = started.elapsed();
     assert_eq!(outcome, EndOutcome::TimedOut);
     assert!(elapsed >= END_BUDGET, "took {elapsed:?}");
@@ -1385,7 +1386,7 @@ fn the_end_tests_the_deadline_before_each_removal_and_before_the_lock() {
     let recovery = Recovery::new(None);
     assert!(recovery.lock_commands_until(past).is_none());
     assert_eq!(
-        recovery.remove_at_end(1, past, refused_remove),
+        recovery.remove_at_end(1, &[], past, refused_remove),
         EndOutcome::CommandStillRan
     );
 }

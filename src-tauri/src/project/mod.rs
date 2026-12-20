@@ -106,7 +106,7 @@ pub struct Source {
 ///   `"0"` itself. It is smaller than the size of the revision, and the size less `start` is
 ///   [`FINGERPRINT_MAX_LEN`] at most.
 /// - `fnv1a64` is the hash as exactly 16 lowercase hexadecimal digits.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct SourceFingerprint {
     pub start: String,
     pub fnv1a64: String,
@@ -662,22 +662,80 @@ struct SchemaEnvelope {
 /// Load and validate a project document from disk. A file of more than
 /// [`PROJECT_FILE_MAX_BYTES`] bytes is refused, and no more than one byte past that limit is read.
 pub fn load(path: impl AsRef<Path>) -> Result<ProjectFile, ProjectFileError> {
+    load_with_revision(path).map(|(project, _)| project)
+}
+
+/// [`load`] that also answers the revision of the file that it read (see [`file_revision`]).
+pub fn load_with_revision(
+    path: impl AsRef<Path>,
+) -> Result<(ProjectFile, String), ProjectFileError> {
     load_within(path.as_ref(), PROJECT_FILE_MAX_BYTES)
 }
 
-/// [`load`] with the limit `limit`, so a test can use a small one.
-fn load_within(path: &Path, limit: u64) -> Result<ProjectFile, ProjectFileError> {
+/// The revision of the bytes `bytes` of a project file (ADR 089): their SHA-256 digest, as 64
+/// lowercase hexadecimal digits. The page keeps it and compares two revisions for equality only:
+/// two revisions are equal exactly when the bytes are equal. This is the one place that makes
+/// the text.
+#[must_use]
+pub fn file_revision(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    Sha256::digest(bytes)
+        .iter()
+        .fold(String::with_capacity(64), |mut text, byte| {
+            let _ = write!(text, "{byte:02x}");
+            text
+        })
+}
+
+/// True when `text` has the form of a [`file_revision`]: exactly 64 lowercase hexadecimal
+/// digits.
+#[must_use]
+pub fn is_file_revision(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// The revision of the project file that `file` reads now: the [`file_revision`] of its bytes,
+/// read with the size limit of [`load`]. The caller opens the file, so it can check what it
+/// opened before the read (ADR 089). The file is not validated: only its bytes count. A file
+/// that cannot be read, or that is larger than the limit, is an error.
+pub fn read_file_revision(file: fs::File) -> Result<String, ProjectFileError> {
+    read_limited_from(file, PROJECT_FILE_MAX_BYTES).map(|bytes| file_revision(&bytes))
+}
+
+/// The bytes of the file at `path`. A file of more than `limit` bytes is refused, and no more
+/// than one byte past that limit is read.
+fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, ProjectFileError> {
+    read_limited_from(fs::File::open(path)?, limit)
+}
+
+/// The bytes that `reader` reads. More than `limit` bytes are refused, and no more than one
+/// byte past that limit is read.
+fn read_limited_from(reader: impl Read, limit: u64) -> Result<Vec<u8>, ProjectFileError> {
     let mut bytes = Vec::new();
-    fs::File::open(path)?
+    reader
         .take(limit.saturating_add(1))
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
         return Err(ProjectFileError::TooLarge { limit });
     }
+    Ok(bytes)
+}
+
+/// [`load_with_revision`] with the limit `limit`, so a test can use a small one.
+///
+/// The revision is the digest of exactly the bytes that the load read and validated, so a
+/// writer that changes the file during the read cannot give the document one revision and the
+/// bytes another.
+fn load_within(path: &Path, limit: u64) -> Result<(ProjectFile, String), ProjectFileError> {
+    let bytes = read_limited(path, limit)?;
     check_schema_envelope(serde_json::from_slice(&bytes)?)?;
     let project: ProjectFile = serde_json::from_slice(&bytes)?;
     validate_project(&project)?;
-    Ok(project)
+    Ok((project, file_revision(&bytes)))
 }
 
 /// Refuses a schema version that is newer than this build reads, before the document is read
@@ -729,12 +787,31 @@ pub fn save(
     save_within(path.as_ref(), project, PROJECT_FILE_MAX_BYTES)
 }
 
+/// [`save`] that also answers the revision of the file that it wrote: the [`file_revision`] of
+/// exactly the bytes of the write, not of a second read of `path`, which another writer can
+/// change after the rename.
+pub fn save_with_revision(
+    path: impl AsRef<Path>,
+    project: &ProjectFile,
+) -> Result<(ProjectFile, String), ProjectFileError> {
+    save_revision_within(path.as_ref(), project, PROJECT_FILE_MAX_BYTES)
+}
+
 /// [`save`] with the limit `limit`, so a test can use a small one.
 pub(crate) fn save_within(
     path: &Path,
     project: &ProjectFile,
     limit: u64,
 ) -> Result<ProjectFile, ProjectFileError> {
+    save_revision_within(path, project, limit).map(|(written, _)| written)
+}
+
+/// [`save_with_revision`] with the limit `limit`.
+fn save_revision_within(
+    path: &Path,
+    project: &ProjectFile,
+    limit: u64,
+) -> Result<(ProjectFile, String), ProjectFileError> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -747,7 +824,7 @@ pub(crate) fn save_within(
     validate_project(&written)?;
     let json = serialize_for_save(&written, limit)?;
     crate::fsutil::write_bytes_atomically(path, &json)?;
-    Ok(written)
+    Ok((written, file_revision(&json)))
 }
 
 /// Checks the rules of a project document (ADR 010, ADR 052, ADR 072). [`load`] and [`save`]
@@ -1800,6 +1877,71 @@ mod tests {
         assert!(!same_root(
             &RootKey::Other(r"\\?\Volume{1}"),
             &RootKey::Other(r"\\?\volume{1}")
+        ));
+    }
+
+    #[test]
+    fn the_revision_of_a_project_file_is_the_sha_256_digest_of_its_bytes() {
+        // The digests of FIPS 180-2.
+        assert_eq!(
+            file_revision(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            file_revision(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_ne!(file_revision(b"abc"), file_revision(b"abd"));
+
+        // The load and the save answer the digest of the bytes of the file.
+        let directory = TestDirectory::new();
+        let path = directory.path.join("revision.qcproj");
+        let example: ProjectFile = serde_json::from_str(EXAMPLE).unwrap();
+        let (_, saved) = save_with_revision(&path, &example).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(saved, file_revision(&bytes));
+        assert!(is_file_revision(&saved));
+        for wrong in [
+            String::new(),
+            saved[1..].to_owned(),
+            format!("{saved}0"),
+            saved.to_uppercase(),
+            format!("{}g", &saved[1..]),
+            format!(" {}", &saved[1..]),
+            "1-2".to_owned(),
+        ] {
+            assert!(!is_file_revision(&wrong), "{wrong:?}");
+        }
+        let (loaded, revision) = load_with_revision(&path).unwrap();
+        assert_eq!(revision, saved);
+        assert_eq!(
+            read_file_revision(fs::File::open(&path).unwrap()).unwrap(),
+            saved
+        );
+        assert_eq!(load(&path).unwrap(), loaded);
+
+        // A second save of the same document writes the same bytes: the same revision.
+        assert_eq!(save_with_revision(&path, &example).unwrap().1, saved);
+        // A save that fails answers no revision and leaves the file.
+        let mut refused = example;
+        refused.segments[0].out_pts = refused.segments[0].in_pts;
+        assert!(save_with_revision(&path, &refused).is_err());
+        assert_eq!(load_with_revision(&path).unwrap().1, saved);
+
+        // The revision of a file does not need a valid document, and it has the size limit.
+        fs::write(&path, b"not a project").unwrap();
+        assert_eq!(
+            read_file_revision(fs::File::open(&path).unwrap()).unwrap(),
+            file_revision(b"not a project")
+        );
+        assert!(matches!(
+            read_limited(&path, 12),
+            Err(ProjectFileError::TooLarge { limit: 12 })
+        ));
+        assert!(read_limited(&path, 13).is_ok());
+        assert!(matches!(
+            read_limited(&directory.path.join("gone.qcproj"), 13),
+            Err(ProjectFileError::Io(_))
         ));
     }
 

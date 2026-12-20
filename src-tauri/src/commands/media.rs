@@ -271,12 +271,24 @@ fn check_expected(
     media: &ValidatedMedia,
     expected: &ExpectedRevision,
 ) -> Result<ExpectedVerdict, ImportMediaError> {
-    fs::File::open(&media.path).map_err(|error| {
-        ImportMediaError::with_detail(ImportMediaErrorCode::MetadataFailed, error.to_string())
-    })?;
+    fs::File::open(&media.path).map_err(metadata_failed)?;
+    compare_expected(media.size, media.mtime, expected, |size| {
+        growth::fingerprint(&media.path, size)
+    })
+}
+
+/// The comparison of [`check_expected`] for a file that has the size `size` and the
+/// modification time `mtime`, and whose first `n` bytes have the fingerprint
+/// `fingerprint_of(n)`. Only a revision with a fingerprint reads the file.
+fn compare_expected(
+    size: u64,
+    mtime: i64,
+    expected: &ExpectedRevision,
+    fingerprint_of: impl FnOnce(u64) -> Option<growth::Fingerprint>,
+) -> Result<ExpectedVerdict, ImportMediaError> {
     let mismatch = || ImportMediaError::new(ImportMediaErrorCode::RevisionMismatch);
     let Some(text) = expected.fingerprint.as_ref() else {
-        return if media.size == expected.size && media.mtime == expected.mtime {
+        return if size == expected.size && mtime == expected.mtime {
             Ok(ExpectedVerdict::Same)
         } else {
             Err(mismatch())
@@ -284,12 +296,95 @@ fn check_expected(
     };
     let (start, hash) = project::parse_fingerprint(text, expected.size).ok_or_else(mismatch)?;
     let wanted = growth::Fingerprint::new(start, hash);
-    if media.size < expected.size || media.mtime < expected.mtime {
+    if size < expected.size || mtime < expected.mtime {
         return Err(mismatch());
     }
-    match growth::fingerprint(&media.path, expected.size) {
+    match fingerprint_of(expected.size) {
         Some(found) if found == wanted => Ok(ExpectedVerdict::Fingerprinted(wanted)),
         _ => Err(mismatch()),
+    }
+}
+
+fn metadata_failed(error: io::Error) -> ImportMediaError {
+    ImportMediaError::with_detail(ImportMediaErrorCode::MetadataFailed, error.to_string())
+}
+
+/// One media file, opened once, for several checks of an expected revision (ADR 089).
+///
+/// Each check reads the open file: the size and the modification time of the open file at the
+/// time of the check, and the bytes of the open file for a fingerprint. A file that another
+/// program renames over the path after the open therefore changes no check, and each check reads
+/// the same file. A program that writes the open file itself still changes what a later check
+/// reads.
+pub(crate) struct OpenedMedia {
+    file: fs::File,
+}
+
+impl OpenedMedia {
+    /// Opens the file at `path` for reading. The refusals are those of [`validate_media`], and
+    /// the open file must be a regular file too. A file that does not open is `metadataFailed`,
+    /// as in [`check_expected`].
+    pub(crate) fn open(path: &str) -> Result<Self, ImportMediaError> {
+        let media = validate_media(path)?;
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // O_NONBLOCK (0x0004) of <sys/fcntl.h> on macOS: a named pipe that another program
+            // puts at the path after the check of `validate_media` does not make the open wait
+            // for a writer, and the check of the type below refuses it. A read of a regular file
+            // does not change with O_NONBLOCK.
+            options.custom_flags(0x0004);
+        }
+        let opened = Self {
+            file: options.open(&media.path).map_err(metadata_failed)?,
+        };
+        opened.stat()?;
+        Ok(opened)
+    }
+
+    /// The size and the modification time of the open file now, with the refusals of
+    /// [`validate_media`] for a file that is not a regular file and for metadata outside the
+    /// safe-integer range.
+    fn stat(&self) -> Result<(u64, i64), ImportMediaError> {
+        let metadata = self.file.metadata().map_err(metadata_failed)?;
+        if !metadata.is_file() {
+            return Err(ImportMediaError::new(ImportMediaErrorCode::PathNotFile));
+        }
+        let size = metadata.len();
+        if size > JAVASCRIPT_MAX_SAFE_INTEGER as u64 {
+            return Err(ImportMediaError::new(ImportMediaErrorCode::UnsafeMetadata));
+        }
+        let mtime = unix_seconds(metadata.modified().map_err(metadata_failed)?)?;
+        Ok((size, mtime))
+    }
+
+    /// Whether the open file holds `expected` now, with the check of [`check_expected`]: the
+    /// verdict `Same` or `Grown` of ADR 072.
+    pub(crate) fn holds(&self, expected: &ExpectedRevision) -> bool {
+        let Ok((size, mtime)) = self.stat() else {
+            return false;
+        };
+        compare_expected(size, mtime, expected, |size| self.fingerprint(size)).is_ok()
+    }
+
+    /// Whether the open file is exactly `expected` now: [`Self::holds`] is true, and the file
+    /// has the size and the modification time of `expected`. With a fingerprint, `holds` alone
+    /// also takes a file that grew, so the size and the time are compared too.
+    pub(crate) fn is_exactly(&self, expected: &ExpectedRevision) -> bool {
+        let Ok((size, mtime)) = self.stat() else {
+            return false;
+        };
+        size == expected.size
+            && mtime == expected.mtime
+            && compare_expected(size, mtime, expected, |size| self.fingerprint(size)).is_ok()
+    }
+
+    /// The fingerprint of the first `size` bytes of the open file. Each read takes a clone of
+    /// the handle, which reads the same open file.
+    fn fingerprint(&self, size: u64) -> Option<growth::Fingerprint> {
+        growth::fingerprint_of_file(self.file.try_clone().ok()?, size)
     }
 }
 
@@ -332,6 +427,14 @@ fn read_source_revision_blocking(
         size: media.size,
         mtime: media.mtime,
     })
+}
+
+/// Whether `size` and `mtime` are inside the bounds that [`validate_media`] gives each revision
+/// that it reads: integers that JavaScript holds exactly. A revision outside them is the revision
+/// of no import (ADR 089).
+pub(crate) fn is_safe_revision(size: u64, mtime: i64) -> bool {
+    size <= JAVASCRIPT_MAX_SAFE_INTEGER as u64
+        && (-JAVASCRIPT_MAX_SAFE_INTEGER..=JAVASCRIPT_MAX_SAFE_INTEGER).contains(&mtime)
 }
 
 pub(crate) fn validate_media(path: &str) -> Result<ValidatedMedia, ImportMediaError> {

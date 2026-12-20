@@ -82,6 +82,10 @@ pub struct LoadedProject {
     /// resolved against the directory of the project file when the entry has one, and then the
     /// `path`. Equal paths appear once.
     pub candidates: Vec<Vec<String>>,
+    /// The revision of exactly the bytes that the load read (`project::file_revision`: their
+    /// SHA-256 digest, 64 lowercase hexadecimal digits, ADR 089). The page keeps it to compare
+    /// it with the revision of an autosave.
+    pub revision: String,
 }
 
 /// The answer of [`save_project`] (ADR 072).
@@ -90,6 +94,8 @@ pub struct LoadedProject {
 pub struct SavedProject {
     /// The canonical path of the written project file.
     pub path: String,
+    /// The revision of exactly the bytes that the save wrote (`project::file_revision`, ADR 089).
+    pub revision: String,
 }
 
 /// Load one validated project from an explicit file path.
@@ -102,8 +108,8 @@ pub async fn load_project(path: String) -> Result<LoadedProject, ProjectCommandE
 
 fn load_project_with(path: &str) -> Result<LoadedProject, ProjectCommandError> {
     let path = validate_load_path(path)?;
-    let document =
-        project::load(&path).map_err(|error| map_project_error(error, IoOperation::Read))?;
+    let (document, revision) = project::load_with_revision(&path)
+        .map_err(|error| map_project_error(error, IoOperation::Read))?;
     let directory = path
         .parent()
         .ok_or_else(|| ProjectCommandError::new(ProjectCommandErrorCode::InvalidPath))?;
@@ -116,6 +122,7 @@ fn load_project_with(path: &str) -> Result<LoadedProject, ProjectCommandError> {
         path: unicode_text(&path)?,
         project: document,
         candidates,
+        revision,
     })
 }
 
@@ -136,9 +143,11 @@ fn save_project_with(
     project: &ProjectFile,
 ) -> Result<SavedProject, ProjectCommandError> {
     let path = validate_save_path(path)?;
-    project::save(&path, project).map_err(|error| map_project_error(error, IoOperation::Write))?;
+    let (_, revision) = project::save_with_revision(&path, project)
+        .map_err(|error| map_project_error(error, IoOperation::Write))?;
     Ok(SavedProject {
         path: unicode_text(&path)?,
+        revision,
     })
 }
 
@@ -453,6 +462,54 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect::<Vec<_>>();
         assert_eq!(entries, vec![std::ffi::OsString::from("round-trip.qcproj")]);
+
+        // The save and the load answer the same revision for the same file, and it is the
+        // revision of the file at the path (ADR 089).
+        assert_eq!(saved.revision, loaded.revision);
+        assert_eq!(
+            saved.revision,
+            project::file_revision(&fs::read(&path).unwrap())
+        );
+        let value = serde_json::to_value(&saved).unwrap();
+        assert_eq!(value["revision"], saved.revision.as_str());
+        assert_eq!(value.as_object().unwrap().len(), 2);
+        let value = serde_json::to_value(&loaded).unwrap();
+        assert_eq!(value["revision"], loaded.revision.as_str());
+    }
+
+    #[test]
+    fn the_revision_of_a_project_file_follows_its_bytes() {
+        let directory = TestDirectory::new();
+        let path = directory.path.join("revision.qcproj");
+        let text = path.to_str().unwrap().to_owned();
+        let first = run(save_project(text.clone(), example_project())).unwrap();
+        // The same document writes the same bytes: the same revision.
+        let again = run(save_project(text.clone(), example_project())).unwrap();
+        assert_eq!(again.revision, first.revision);
+        assert_eq!(
+            run(load_project(text.clone())).unwrap().revision,
+            first.revision
+        );
+
+        // Another document writes other bytes: another revision.
+        let mut other = example_project();
+        other.segments[0].out_pts = Pts::new(30);
+        let second = run(save_project(text.clone(), other)).unwrap();
+        assert_ne!(second.revision, first.revision);
+        assert_eq!(
+            run(load_project(text.clone())).unwrap().revision,
+            second.revision
+        );
+
+        // Another program changes one byte of the file in place: another revision.
+        let mut bytes = fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] = b' ';
+        bytes.push(b'\n');
+        fs::write(&path, &bytes).unwrap();
+        let loaded = run(load_project(text)).unwrap();
+        assert_ne!(loaded.revision, second.revision);
+        assert_eq!(loaded.revision, project::file_revision(&bytes));
     }
 
     #[test]
@@ -718,7 +775,9 @@ mod tests {
         assert!(value["candidates"].is_array());
         assert!(value["project"]["sources"].is_array());
         assert!(value["path"].is_string());
-        assert_eq!(value.as_object().unwrap().len(), 3);
+        // The revision of the file (ADR 089).
+        assert!(value["revision"].is_string());
+        assert_eq!(value.as_object().unwrap().len(), 4);
     }
 
     #[test]
