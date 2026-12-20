@@ -2,9 +2,11 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ComponentProps,
   type ReactNode,
 } from "react";
@@ -45,6 +47,7 @@ import { OUTPUT_CUSTOM_VALUE } from "@/features/settings/videoOutputChoices";
 import { getResolvedLanguage } from "@/i18n";
 import { cn } from "@/lib/utils";
 import {
+  isDeleteConfirmDisabled,
   presentDeletePresetConfirm,
   presentRestoreDefaultsConfirm,
   type DeletePresetConfirmView,
@@ -65,6 +68,7 @@ import {
 } from "./presetDraftGuard";
 import {
   createPresetLibraryController,
+  subscribeControllerToStore,
   type PresetLibraryController,
   type PresetLibraryView,
 } from "./presetLibraryController";
@@ -91,6 +95,7 @@ import {
 import {
   CUSTOM_ENCODER_VALUE,
   MAX_PRESETS,
+  canSetDraftAsDefault,
   groupIssuesByField,
   joinDescribedBy,
   parseAudioBitrateValue,
@@ -1303,10 +1308,11 @@ function PresetEditorFooter({
         ) : null}
       </div>
 
+      {/* Off also while the document does not hold the preset of the draft (ADR 088). */}
       <Button
         variant="outline"
         size="sm"
-        disabled={view.pending || draft.id === view.activePresetId}
+        disabled={!canSetDraftAsDefault(view)}
         onClick={() => {
           void controller.setActive(draft.id);
         }}
@@ -1403,8 +1409,6 @@ export function PresetLibrarySection({
   const ffmpegState = useFfmpegStore(
     useShallow((state) => ({ status: state.status, results: state.results })),
   );
-  const [pendingView, setView] = useState<PresetLibraryView | null>(null);
-
   // What the user asked for while an edit is unsaved. The controller documents that `select`
   // discards a dirty draft without warning, and `addPreset` refuses to add over one, so both
   // leave the confirmation to the view; this holds the pending request until the user answers.
@@ -1450,15 +1454,18 @@ export function PresetLibrarySection({
   const [restoreConfirmOpen, setRestoreConfirmOpen] = useState(false);
   const restorePrompt = presentRestoreDefaultsConfirm();
 
-  const controller = useMemo(
-    () =>
-      createPresetLibraryController({
-        onChange: setView,
-      }),
-    [],
-  );
+  const controller = useMemo(() => createPresetLibraryController(), []);
 
-  const view = pendingView ?? controller.getView();
+  // An external store, not state that a callback sets: a change of the controller then renders
+  // before the next input event, also when an IPC continuation made it, such as a merge of the
+  // draft after a save of another copy (ADR 088). An input handler that combines a field on
+  // screen with the draft, such as one term of a custom frame rate or the extra parameters
+  // text, therefore never reads a field that still shows the value from before the change.
+  //
+  // The screen renders the snapshot of the last notification, which holds the confirmed
+  // library while a write is in flight. An event handler reads `controller.getView()`, which
+  // holds the document that the store holds now.
+  const view = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
 
   // Drop the pending request as soon as the draft is clean, derived during render the way
   // `PreviewPane` clears its decode error. A Save or a Cancel elsewhere in the editor clears
@@ -1468,13 +1475,6 @@ export function PresetLibrarySection({
   if (pendingLeave !== null && !view.dirty) {
     setPendingLeave(null);
   }
-
-  useEffect(() => {
-    controller.activate();
-    return () => {
-      controller.deactivate();
-    };
-  }, [controller]);
 
   // The tab opens on the default (active) preset, or on the first preset when no preset has
   // the active id (see `pickSessionSelection`). This runs once, when the library is first
@@ -1605,7 +1605,13 @@ export function PresetLibrarySection({
     }
   }, [leavePromptShown, leavePromptFocusRequests]);
 
-  useEffect(() => {
+  // A layout effect, so the window holds the new guard before the browser runs another task,
+  // such as a close request of the window. An edit of the draft renders synchronously, through
+  // `useSyncExternalStore`. This effect runs in that commit, and the state update of the window
+  // that it makes is flushed in the same commit, before the window's own layout effect gives the
+  // close handler the new decision (`SettingsWindow`). A passive effect could run after a queued
+  // close request, which would then read a clean guard for a draft that is dirty again.
+  useLayoutEffect(() => {
     onDraftChange?.(draftGuard);
   }, [onDraftChange, draftGuard]);
 
@@ -1619,21 +1625,7 @@ export function PresetLibrarySection({
     };
   }, [onDraftChange]);
 
-  useEffect(() => {
-    // Compare the settings slice rather than resubscribing to every store write. The store
-    // publishes pure lifecycle transitions ("loading", "saving", "ready") that leave
-    // `settings` referentially identical, and each of those would otherwise rebuild the
-    // draft for a field this controller never reads.
-    let previous = settingsStore.getState().settings;
-    controller.syncFromSettings(previous);
-    return settingsStore.subscribe((state) => {
-      if (state.settings === previous) {
-        return;
-      }
-      previous = state.settings;
-      controller.syncFromSettings(state.settings);
-    });
-  }, [controller]);
+  useEffect(() => subscribeControllerToStore(controller, settingsStore), [controller]);
 
   const focusRow = (id: string) => {
     findPresetRow(listRef.current, id)?.focus();
@@ -1991,7 +1983,8 @@ export function PresetLibrarySection({
       </div>
 
       {/* Each confirm button keeps the gate of the button that opened its dialog: the
-          controller requires every write to wait while `view.pending` is true. */}
+          controller requires every write to wait while `view.pending` is true. The delete
+          confirmation is also off while another copy deleted its preset. */}
       <ConfirmDialog
         open={deleteConfirm.open}
         onOpenChange={(open) => setDeleteConfirm((previous) => ({ ...previous, open }))}
@@ -2014,7 +2007,11 @@ export function PresetLibrarySection({
         confirmLabel={t("settings.preset.deleteDialog.confirm")}
         cancelLabel={t("common.cancel")}
         destructive
-        confirmDisabled={view.pending}
+        confirmDisabled={isDeleteConfirmDisabled(
+          view,
+          deleteConfirm.open,
+          deleteConfirm.prompt?.presetId ?? null,
+        )}
         onConfirm={() => {
           if (deleteConfirm.prompt) {
             void confirmDelete(deleteConfirm.prompt.presetId);

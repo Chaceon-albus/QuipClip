@@ -5,6 +5,7 @@ import type { Preset, Settings } from "@/features/settings/types";
 import { en } from "@/i18n/locales/en";
 import { zhCN } from "@/i18n/locales/zh-CN";
 import {
+  isDeleteConfirmDisabled,
   presentDeletePresetConfirm,
   presentRestoreDefaultsConfirm,
 } from "./presetConfirmPresenter";
@@ -138,6 +139,35 @@ describe("presentDeletePresetConfirm", () => {
         }
       }
     }
+  });
+});
+
+describe("isDeleteConfirmDisabled", () => {
+  const presets = [createPreset("a", "A"), createPreset("b", "B")];
+
+  it("enables the confirm button of an open confirmation whose preset the document holds", () => {
+    expect(isDeleteConfirmDisabled({ pending: false, presets }, true, "a")).toBe(false);
+  });
+
+  it("disables it while a write is in flight, open or closed", () => {
+    expect(isDeleteConfirmDisabled({ pending: true, presets }, true, "a")).toBe(true);
+    expect(isDeleteConfirmDisabled({ pending: true, presets }, false, "a")).toBe(true);
+  });
+
+  // ADR 088: another copy deleted the preset while the confirmation was open.
+  it("disables it while an open confirmation names a preset that the document does not hold", () => {
+    const others = [createPreset("b", "B")];
+    expect(
+      isDeleteConfirmDisabled({ pending: false, presets: others }, true, "a"),
+    ).toBe(true);
+    expect(isDeleteConfirmDisabled({ pending: false, presets }, true, null)).toBe(true);
+  });
+
+  it("leaves a closed confirmation on after its delete removed the preset", () => {
+    const others = [createPreset("b", "B")];
+    expect(
+      isDeleteConfirmDisabled({ pending: false, presets: others }, false, "a"),
+    ).toBe(false);
   });
 });
 

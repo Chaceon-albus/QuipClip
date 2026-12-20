@@ -1210,7 +1210,7 @@ export const en = {
     settingsUnreadable:
       "QuipClip could not read the existing settings file, so it did not overwrite the file.",
     settingsConflict:
-      "Another window or another copy of QuipClip saved the settings after this copy loaded them. QuipClip did not save your change, so that it does not replace the other change. The settings shown are now the ones on disk. Apply your change again.",
+      "Another window or another copy of QuipClip saved the settings after this copy loaded them. QuipClip did not save your change, so that it does not replace the other change. Check the settings. If your change is not there, apply it again. If the preset that you tried to save still has unsaved changes, check them before you save it again.",
     backupFailed: "QuipClip could not back up the existing settings file.",
     invalidPath: "The configured FFmpeg path is invalid.",
     commandExecutionFailed: "QuipClip could not run the settings command.",

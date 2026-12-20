@@ -109,6 +109,7 @@ document summarizes them and shows how the parts fit together.
 | [`085-recognize-the-speech-of-the-export-as-subtitles.md`](../.agents/decisions/085-recognize-the-speech-of-the-export-as-subtitles.md)                                 | On macOS, QuipClip recognizes the speech of the export, shows it, and saves it as SubRip   |
 | [`086-style-the-scroll-bar-of-the-timeline-on-macos.md`](../.agents/decisions/086-style-the-scroll-bar-of-the-timeline-on-macos.md)                                     | On macOS, the timeline takes the thin scroll bar, with a thumb while the view overflows    |
 | [`087-let-a-preset-choose-the-streams-that-the-export-starts-with.md`](../.agents/decisions/087-let-a-preset-choose-the-streams-that-the-export-starts-with.md)         | A preset chooses the streams that the switches of the export dialog start with             |
+| [`088-merge-the-changed-fields-of-a-preset-draft-after-a-conflict.md`](../.agents/decisions/088-merge-the-changed-fields-of-a-preset-draft-after-a-conflict.md)         | After a conflict, the preset editor keeps the changed fields and takes the rest from disk  |
 
 ## Shape
 
@@ -667,6 +668,14 @@ file sends `settings:changed`, and a window takes only a newer revision, so the 
 never overwrite each other. Tauri checks each command against the capability of the window
 that calls it, and the Settings window may call only the settings commands, the probe, the
 close of its own window, and the build info of its About tab (ADR 047).
+
+Two copies of QuipClip can edit the same preset. A save that is built on an older revision gets
+`settingsConflict`, and the store reads the file again (ADR 013). The preset editor then merges
+its unsaved draft onto the preset from the disk (ADR 088). A field that the user changed keeps
+the value of the user, and every other field takes the value from the disk. The audio encoder
+and the audio bitrate count as one field. The draft stays unsaved, so the user checks the result
+and saves again. When the merged draft is equal to the preset on the disk and the extra
+parameters field holds no text that is not applied, no unsaved change remains.
 
 A damaged file fails the read, and a save refuses to write over a file it could not read.
 Losing a preset library is not the same as losing a cache entry. A separate permissive

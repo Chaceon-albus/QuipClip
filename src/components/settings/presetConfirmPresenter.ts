@@ -73,6 +73,26 @@ export function presentDeletePresetConfirm(
 }
 
 /**
+ * True when the confirm button of the delete confirmation is off.
+ *
+ * - A write is in flight. The controller requires every write to wait while `pending` is true.
+ * - The confirmation is open, and the document no longer holds the preset `presetId`. Another
+ *   copy of QuipClip can delete the preset while the confirmation is open (ADR 088), and
+ *   `deletePreset` then refuses the delete. A closed confirmation keeps the first rule only: its
+ *   prompt stays while it animates out, also after the delete removed its preset.
+ */
+export function isDeleteConfirmDisabled(
+  view: { readonly pending: boolean; readonly presets: readonly Preset[] },
+  open: boolean,
+  presetId: string | null,
+): boolean {
+  if (view.pending) {
+    return true;
+  }
+  return open && !view.presets.some((preset) => preset.id === presetId);
+}
+
+/**
  * Presents the confirmation for restoring the default presets.
  *
  * The description does not say how many presets the restore writes. The seed table lives in

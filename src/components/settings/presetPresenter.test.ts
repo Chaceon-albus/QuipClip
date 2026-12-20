@@ -48,6 +48,7 @@ import {
   presentQualityKind,
   presentResolutionInvalid,
   presentDuplicatePresetAction,
+  canSetDraftAsDefault,
   presentFrameRateSelect,
   presentFrameRateTermInput,
   presentQualityValueInput,
@@ -434,6 +435,33 @@ describe("presetPresenter", () => {
         expect(translate(summary!.key, summary!.values)).toBe(expected);
       },
     );
+  });
+
+  describe("canSetDraftAsDefault", () => {
+    const draft = createPresetDraft("p", "P");
+    const ready = {
+      draft,
+      presets: [draft, createPresetDraft("q", "Q")],
+      activePresetId: "q",
+      pending: false,
+    };
+
+    it("enables Set as Default for a stored preset that is not the default", () => {
+      expect(canSetDraftAsDefault(ready)).toBe(true);
+    });
+
+    it("disables it with no draft, while a write is in flight, and for the default preset", () => {
+      expect(canSetDraftAsDefault({ ...ready, draft: null })).toBe(false);
+      expect(canSetDraftAsDefault({ ...ready, pending: true })).toBe(false);
+      expect(canSetDraftAsDefault({ ...ready, activePresetId: "p" })).toBe(false);
+    });
+
+    // ADR 088: a dirty draft whose preset another copy deleted stays in the editor.
+    it("disables it while the document does not hold the preset of the draft", () => {
+      expect(
+        canSetDraftAsDefault({ ...ready, presets: [createPresetDraft("q", "Q")] }),
+      ).toBe(false);
+    });
   });
 
   describe("presentDuplicatePresetAction", () => {

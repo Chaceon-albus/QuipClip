@@ -278,6 +278,22 @@ describe("presentDeletePresetAction", () => {
     });
     expect(presentDeletePresetAction(view).disabled).toBe(false);
   });
+
+  // ADR 088: a dirty draft whose preset another copy deleted stays, and Delete and Duplicate
+  // act on the stored preset.
+  it("disables Delete and Duplicate while the document does not hold the preset of a dirty draft", () => {
+    let settings: Settings = { schemaVersion: 5, revision: 7, presets };
+    const controller = createPresetLibraryController({ getSettings: () => settings });
+    controller.select("a");
+    controller.setName("Edited");
+    settings = { schemaVersion: 5, revision: 8, presets: [createPreset("b")] };
+    controller.syncFromSettings(settings, "ready");
+
+    const view = controller.getView();
+    expect(view.draft?.name).toBe("Edited");
+    expect(presentDeletePresetAction(view).disabled).toBe(true);
+    expect(presentDuplicateSelectedAction(view).disabled).toBe(true);
+  });
 });
 
 describe("presentDuplicateSelectedAction", () => {

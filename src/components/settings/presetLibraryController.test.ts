@@ -110,6 +110,19 @@ function createAcceptingStore(initial: Settings) {
 }
 
 /**
+ * Returns a reader of the current document and a `restoreDefaultPresets` mock that makes
+ * `restored` the current document, as the store publishes a restore before it resolves.
+ */
+function createRestoringStore(initial: Settings, restored: Settings) {
+  let settings = initial;
+  const restoreDefaultPresets = vi.fn().mockImplementation(() => {
+    settings = restored;
+    return Promise.resolve(restored);
+  });
+  return { getSettings: () => settings, restoreDefaultPresets };
+}
+
+/**
  * Creates a deferred promise helper to control async execution in tests, matching the helper
  * used by `languageMenuController.test.ts`.
  */
@@ -201,11 +214,9 @@ describe("PresetLibraryController", () => {
       const restored = createSettings({
         presets: [createPreset("p1", { name: "Seed name" })],
       });
-      const restoreDefaultPresets = vi.fn().mockResolvedValue(restored);
       const controller = createPresetLibraryController({
-        getSettings: () => settings,
+        ...createRestoringStore(settings, restored),
         saveSettings: vi.fn(),
-        restoreDefaultPresets,
       });
 
       controller.select("p1");
@@ -226,11 +237,9 @@ describe("PresetLibraryController", () => {
       const restored = createSettings({
         presets: [createPreset("p2")],
       });
-      const restoreDefaultPresets = vi.fn().mockResolvedValue(restored);
       const controller = createPresetLibraryController({
-        getSettings: () => settings,
+        ...createRestoringStore(settings, restored),
         saveSettings: vi.fn(),
-        restoreDefaultPresets,
       });
 
       controller.select("p1");
@@ -253,9 +262,8 @@ describe("PresetLibraryController", () => {
         presets: [createPreset("p1", { name: "Stored name" })],
       });
       const controller = createPresetLibraryController({
-        getSettings: () => settings,
+        ...createRestoringStore(settings, restored),
         saveSettings: vi.fn(),
-        restoreDefaultPresets: vi.fn().mockResolvedValue(restored),
       });
 
       controller.select("p1");
@@ -269,9 +277,9 @@ describe("PresetLibraryController", () => {
       expect(controller.getView().dirty).toBe(true);
     });
 
-    // The one condition that still replaces a dirty draft: there is no longer anything to
-    // save the edit back to.
-    it("replaces a dirty draft when the restore drops the selected preset", async () => {
+    // ADR 088: a dirty draft whose preset the restored document does not hold stays, and a
+    // save adds the preset again. The restore no longer discards the edit.
+    it("keeps a dirty draft when the restore drops the selected preset", async () => {
       const settings = createSettings({
         presets: [createPreset("p1"), createPreset("p2")],
       });
@@ -279,9 +287,8 @@ describe("PresetLibraryController", () => {
         presets: [createPreset("p2")],
       });
       const controller = createPresetLibraryController({
-        getSettings: () => settings,
+        ...createRestoringStore(settings, restored),
         saveSettings: vi.fn(),
-        restoreDefaultPresets: vi.fn().mockResolvedValue(restored),
       });
 
       controller.select("p1");
@@ -291,8 +298,9 @@ describe("PresetLibraryController", () => {
       const result = await controller.restoreDefaults();
 
       expect(result).toBe(true);
-      expect(controller.getView().draft).toBeNull();
-      expect(controller.getView().dirty).toBe(false);
+      expect(controller.getView().selectedPresetId).toBe("p1");
+      expect(controller.getView().draft?.name).toBe("Half-typed name");
+      expect(controller.getView().dirty).toBe(true);
     });
   });
 
@@ -373,12 +381,36 @@ describe("PresetLibraryController", () => {
       expect(result).toBe(false);
       expect(saveSettings).not.toHaveBeenCalled();
     });
+
+    // ADR 088: a dirty draft whose preset another copy deleted stays. A delete of that id would
+    // remove nothing and discard the draft.
+    it("refuses with no IPC an id that the document does not hold, and keeps the draft", async () => {
+      let settings = createSettings({
+        presets: [createPreset("p1"), createPreset("p2")],
+      });
+      const saveSettings = vi.fn();
+      const controller = createPresetLibraryController({
+        getSettings: () => settings,
+        saveSettings,
+      });
+      controller.select("p1");
+      controller.setName("Unsaved edit");
+      settings = createSettings({ presets: [createPreset("p2")] });
+      controller.syncFromSettings(settings);
+
+      expect(await controller.deletePreset("p1")).toBe(false);
+
+      expect(saveSettings).not.toHaveBeenCalled();
+      expect(controller.getView().draft?.name).toBe("Unsaved edit");
+      expect(controller.getView().dirty).toBe(true);
+    });
   });
 
   // RULE 3 -- a save landing mid-edit must not wipe the user's typing. syncFromSettings must
-  // return early, changing nothing, while dirty is true or a write is in flight.
+  // return early, changing nothing, while a write is in flight. A dirty draft keeps each field
+  // that the user changed, and takes the other fields from the document (ADR 088).
   describe("syncFromSettings", () => {
-    it("RULE 3: leaves a dirty draft untouched when the store delivers a different document", () => {
+    it("RULE 3: keeps the typing of a dirty draft, and takes the other fields of a new document", () => {
       const initial = createSettings({
         presets: [createPreset("p1", { name: "Original" })],
       });
@@ -391,13 +423,17 @@ describe("PresetLibraryController", () => {
       controller.updateDraft({ name: "User typing..." });
 
       const incoming = createSettings({
-        presets: [createPreset("p1", { name: "From disk" }), createPreset("p2")],
+        presets: [
+          createPreset("p1", { name: "From disk", container: "mkv" }),
+          createPreset("p2"),
+        ],
       });
       controller.syncFromSettings(incoming);
 
       const view = controller.getView();
       expect(view.dirty).toBe(true);
       expect(view.draft?.name).toBe("User typing...");
+      expect(view.draft?.container).toBe("mkv");
     });
 
     // This covers the `pendingCount > 0` half of RULE 3 specifically: the write below
@@ -580,8 +616,53 @@ describe("PresetLibraryController", () => {
       controller.select("p1");
       controller.updateDraft({ name: "Renamed" });
 
+      const pendingSeen: boolean[] = [];
+      controller.subscribe(() => {
+        pendingSeen.push(controller.getSnapshot().pending);
+      });
+
       await expect(controller.saveDraft()).rejects.toThrow("boom");
       expect(controller.getView().pending).toBe(false);
+      // The view hears that the write ended, so the screen does not keep `pending`.
+      expect(pendingSeen).toEqual([true, false]);
+      expect(controller.getSnapshot().pending).toBe(false);
+    });
+
+    it.each([
+      [
+        "addPreset",
+        (controller: PresetLibraryController) => controller.addPreset(NEW_NAME_FORMS),
+      ],
+      [
+        "deletePreset",
+        (controller: PresetLibraryController) => controller.deletePreset("p1"),
+      ],
+      [
+        "setActive",
+        (controller: PresetLibraryController) => controller.setActive("p1"),
+      ],
+      [
+        "restoreDefaults",
+        (controller: PresetLibraryController) => controller.restoreDefaults(),
+      ],
+    ])("notifies the end of %s when its write rejects", async (_name, run) => {
+      const settings = createSettings({
+        presets: [createPreset("p1"), createPreset("p2")],
+      });
+      const controller = createPresetLibraryController({
+        getSettings: () => settings,
+        saveSettings: vi.fn().mockRejectedValue(new Error("boom")),
+        restoreDefaultPresets: vi.fn().mockRejectedValue(new Error("boom")),
+      });
+      const pendingSeen: boolean[] = [];
+      controller.subscribe(() => {
+        pendingSeen.push(controller.getSnapshot().pending);
+      });
+
+      await expect(run(controller)).rejects.toThrow("boom");
+
+      expect(pendingSeen).toEqual([true, false]);
+      expect(controller.getSnapshot().pending).toBe(false);
     });
 
     it("returns false and leaves dirty true when saveSettings resolves null", async () => {
@@ -1408,6 +1489,33 @@ describe("PresetLibraryController", () => {
       );
     });
 
+    // ADR 088: the preset of a dirty draft that another copy deleted is not stored, so it cannot
+    // be the default until a save adds it again. `setActivePreset` would write an unchanged
+    // document and report a success.
+    it("refuses with no IPC an id that the document does not hold", async () => {
+      let settings = createSettings({
+        presets: [createPreset("p1"), createPreset("p2")],
+        activePresetId: "p2",
+      });
+      const saveSettings = vi.fn();
+      const controller = createPresetLibraryController({
+        getSettings: () => settings,
+        saveSettings,
+      });
+      controller.select("p1");
+      controller.setName("Unsaved edit");
+      settings = createSettings({
+        presets: [createPreset("p2")],
+        activePresetId: "p2",
+      });
+      controller.syncFromSettings(settings);
+
+      expect(await controller.setActive("p1")).toBe(false);
+
+      expect(saveSettings).not.toHaveBeenCalled();
+      expect(controller.getView().dirty).toBe(true);
+    });
+
     it("returns false and performs no IPC when there is no settings document", async () => {
       const saveSettings = vi.fn();
       const controller = createPresetLibraryController({
@@ -1422,57 +1530,172 @@ describe("PresetLibraryController", () => {
     });
   });
 
-  describe("lifecycle", () => {
-    it("emits no onChange while deactivated; the divergence is emitted on activate()", () => {
+  // `PresetLibrarySection` reads the controller through `useSyncExternalStore`: it renders
+  // `getSnapshot`, which returns the same object until the next notification. Its event
+  // handlers read `getView`, which builds the view from the document that the store holds now.
+  describe("subscribe, getSnapshot, and getView", () => {
+    it("returns the same snapshot between notifications, and a new snapshot after one", () => {
       const settings = createSettings({ presets: [createPreset("p1")] });
-      const onChange = vi.fn();
       const controller = createPresetLibraryController({
         getSettings: () => settings,
         saveSettings: vi.fn(),
-        onChange,
       });
-
-      controller.deactivate();
       controller.select("p1");
-      expect(onChange).not.toHaveBeenCalled();
 
-      controller.activate();
-      expect(onChange).toHaveBeenCalledTimes(1);
-      expect(onChange).toHaveBeenCalledWith(
-        expect.objectContaining({ selectedPresetId: "p1" }),
-      );
+      const first = controller.getSnapshot();
+      expect(controller.getSnapshot()).toBe(first);
+
+      controller.setName("Edited");
+      const second = controller.getSnapshot();
+      expect(second).not.toBe(first);
+      expect(second.draft?.name).toBe("Edited");
+      expect(controller.getSnapshot()).toBe(second);
+      expect(first.draft?.name).toBe("Preset p1");
     });
 
-    it("activate() twice in a row is safe (React StrictMode double-mount)", () => {
-      const onChange = vi.fn();
-      const controller = createPresetLibraryController({
-        getSettings: () => null,
-        saveSettings: vi.fn(),
-        onChange,
-      });
-
-      expect(() => {
-        controller.activate();
-        controller.activate();
-      }).not.toThrow();
-      expect(onChange).not.toHaveBeenCalled();
-    });
-
-    it("dispose() suppresses onChange like deactivate()", () => {
+    it("builds the first snapshot when the view first reads it", () => {
       const settings = createSettings({ presets: [createPreset("p1")] });
-      const onChange = vi.fn();
       const controller = createPresetLibraryController({
         getSettings: () => settings,
         saveSettings: vi.fn(),
-        onChange,
       });
 
-      controller.dispose();
-      controller.select("p1");
-      expect(onChange).not.toHaveBeenCalled();
+      const first = controller.getSnapshot();
+      expect(first.presets.map((preset) => preset.id)).toEqual(["p1"]);
+      expect(controller.getSnapshot()).toBe(first);
+    });
 
-      controller.activate();
-      expect(onChange).toHaveBeenCalledTimes(1);
+    it("keeps the snapshot when the store holds a new document, and getView reads that document", () => {
+      let settings = createSettings({ presets: [createPreset("p1")] });
+      const controller = createPresetLibraryController({
+        getSettings: () => settings,
+        saveSettings: vi.fn(),
+      });
+      const snapshot = controller.getSnapshot();
+
+      settings = createSettings({ presets: [createPreset("p1"), createPreset("p2")] });
+
+      expect(controller.getSnapshot()).toBe(snapshot);
+      expect(controller.getView().presets.map((preset) => preset.id)).toEqual([
+        "p1",
+        "p2",
+      ]);
+      expect(controller.getView()).not.toBe(controller.getView());
+    });
+
+    it("runs each listener once per notification, with the new snapshot ready, until it unsubscribes", () => {
+      const settings = createSettings({ presets: [createPreset("p1")] });
+      const controller = createPresetLibraryController({
+        getSettings: () => settings,
+        saveSettings: vi.fn(),
+      });
+      const seen: (string | null)[] = [];
+      const unsubscribe = controller.subscribe(() => {
+        seen.push(controller.getSnapshot().selectedPresetId);
+      });
+
+      controller.select("p1");
+      controller.select(null);
+      unsubscribe();
+      controller.select("p1");
+
+      expect(seen).toEqual(["p1", null]);
+      expect(controller.getSnapshot().selectedPresetId).toBe("p1");
+    });
+
+    // The store publishes the document of a save at once, before the write reaches the disk,
+    // and rolls it back when the write fails. The snapshot holds the library of the last
+    // notification, which the save sent before the store published its document. With no edit
+    // during the write, the screen keeps the confirmed library until the write settles: a test
+    // result does not move to a preset that is not saved yet.
+    it("keeps the presets of the last notification in the snapshot while a save is in flight", async () => {
+      let settings = createSettings({
+        presets: [createPreset("p1", { videoEncoder: "libx264" })],
+      });
+      const write = createDeferred<Settings | null>();
+      const controller = createPresetLibraryController({
+        getSettings: () => settings,
+        saveSettings: (next) => {
+          settings = next;
+          return write.promise;
+        },
+      });
+      controller.select("p1");
+      controller.chooseEncoder("video", "libx265");
+
+      const saving = controller.saveDraft();
+      expect(settings.presets[0].videoEncoder).toBe("libx265");
+      const during = controller.getSnapshot();
+      expect(during.pending).toBe(true);
+      expect(during.presets[0].videoEncoder).toBe("libx264");
+      expect(controller.getView().presets[0].videoEncoder).toBe("libx265");
+
+      write.resolve({ ...settings, revision: settings.revision + 1 });
+      expect(await saving).toBe(true);
+      const after = controller.getSnapshot();
+      expect(after.pending).toBe(false);
+      expect(after.presets[0].videoEncoder).toBe("libx265");
+    });
+
+    // The snapshot holds the library of the last notification, not the confirmed library. An
+    // edit during the write notifies, and the snapshot then holds the document that the store
+    // published for the write.
+    it("shows the document of the write in flight after an edit during the write", async () => {
+      let settings = createSettings({
+        presets: [createPreset("p1", { videoEncoder: "libx264" })],
+      });
+      const write = createDeferred<Settings | null>();
+      const controller = createPresetLibraryController({
+        getSettings: () => settings,
+        saveSettings: (next) => {
+          settings = next;
+          return write.promise;
+        },
+      });
+      controller.select("p1");
+      controller.chooseEncoder("video", "libx265");
+
+      const saving = controller.saveDraft();
+      expect(controller.getSnapshot().presets[0].videoEncoder).toBe("libx264");
+
+      controller.setName("Typed during the save");
+      const during = controller.getSnapshot();
+      expect(during.pending).toBe(true);
+      expect(during.presets[0].videoEncoder).toBe("libx265");
+      expect(during.draft?.name).toBe("Typed during the save");
+
+      write.resolve({ ...settings, revision: settings.revision + 1 });
+      expect(await saving).toBe(true);
+      expect(controller.getSnapshot().pending).toBe(false);
+    });
+
+    // A delete of the last preset: the row stays on screen while the write is in flight, so
+    // the confirmation can give the focus back to it.
+    it("keeps the deleted preset in the snapshot while the delete is in flight", async () => {
+      let settings = createSettings({
+        presets: [createPreset("p1")],
+        activePresetId: "p1",
+      });
+      const write = createDeferred<Settings | null>();
+      const controller = createPresetLibraryController({
+        getSettings: () => settings,
+        saveSettings: (next) => {
+          settings = next;
+          return write.promise;
+        },
+      });
+      controller.select("p1");
+
+      const deleting = controller.deletePreset("p1");
+      expect(settings.presets).toEqual([]);
+      expect(controller.getSnapshot().presets.map((preset) => preset.id)).toEqual([
+        "p1",
+      ]);
+      expect(controller.getView().presets).toEqual([]);
+
+      write.resolve({ ...settings, revision: settings.revision + 1 });
+      expect(await deleting).toBe(true);
+      expect(controller.getSnapshot().presets).toEqual([]);
     });
   });
 
@@ -2283,7 +2506,10 @@ describe("PresetLibraryController", () => {
       expect(controller.getView().audioGainText).toBe("0");
     });
 
-    it("shows the stored gain again after a save and the sync that follows it", async () => {
+    // ADR 088: a clean draft that equals the stored preset stays as it is, so neither the
+    // save nor a document that holds the same preset rewrites the typed text. A document whose
+    // preset differs loads the draft, and the input shows the stored gain.
+    it("keeps the typed text after a save, until a document changes the preset", async () => {
       let current = createSettings({ presets: [createPreset("p1")] });
       const controller = createPresetLibraryController({
         getSettings: () => current,
@@ -2296,11 +2522,18 @@ describe("PresetLibraryController", () => {
       controller.updateAudioGain("-1.50");
 
       expect(await controller.saveDraft()).toBe(true);
-      // The typed text stays until the document arrives, and it gives the stored gain.
       expect(controller.getView().audioGainText).toBe("-1.50");
       controller.syncFromSettings(current);
-      expect(controller.getView().audioGainText).toBe("-1.5");
+      expect(controller.getView().audioGainText).toBe("-1.50");
       expect(controller.getView().draft?.audioGainTenthsDb).toBe(-15);
+
+      const preset = current.presets[0];
+      controller.syncFromSettings({
+        ...current,
+        presets: [{ ...preset, audioGainTenthsDb: -30 }],
+      });
+      expect(controller.getView().audioGainText).toBe("-3");
+      expect(controller.getView().draft?.audioGainTenthsDb).toBe(-30);
     });
 
     it("forgets the typed text when the selected preset is deleted", async () => {

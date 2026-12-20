@@ -358,6 +358,31 @@ export function presentDuplicatePresetAction(
 }
 
 /**
+ * Answers whether Set as Default is on for the draft. The button is off in each state below.
+ *
+ * - There is no draft.
+ * - A write is in flight. Only the view checks this: every write action of the editor waits
+ *   while a write is in flight.
+ * - The preset of the draft is already the default. Only the view checks this: a write would
+ *   change nothing.
+ * - The document does not hold the preset of the draft. A dirty draft whose preset another
+ *   copy deleted stays in the editor (ADR 088), and its preset can be the default only after a
+ *   save adds it again. Save stays on. `PresetLibraryController.setActive` also refuses this
+ *   state, and it refuses when no document has loaded. It does not check the two states above.
+ */
+export function canSetDraftAsDefault(
+  view: Pick<PresetLibraryView, "draft" | "presets" | "activePresetId" | "pending">,
+): boolean {
+  const draft = view.draft;
+  return (
+    draft !== null &&
+    !view.pending &&
+    draft.id !== view.activePresetId &&
+    view.presets.some((preset) => preset.id === draft.id)
+  );
+}
+
+/**
  * Marks the two inputs of a pair field. When neither input fails alone, the pair fails only as
  * a whole, so both inputs are marked.
  */

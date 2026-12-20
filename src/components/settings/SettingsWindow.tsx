@@ -140,8 +140,11 @@ export function SettingsWindow() {
   const [tabFocusRequests, setTabFocusRequests] = useState(0);
 
   // A quit drops the draft, so the quit guard of the main window reads its name (ADR 027).
+  // A layout effect, so the report leaves in the commit of the edit, before this page runs
+  // another task. The report still crosses to the main window through Rust, so a quit that the
+  // main window handles first can miss it (see `reportSettingsWindowDraft`).
   const unsavedPresetName = presetDraft.dirty ? (presetDraft.presetName ?? "") : null;
-  useEffect(() => {
+  useLayoutEffect(() => {
     reportSettingsWindowDraft(unsavedPresetName);
   }, [unsavedPresetName]);
   useEffect(
@@ -262,8 +265,10 @@ export function SettingsWindow() {
   };
 
   // Closes only when the save succeeded and left nothing unsaved. A failed save keeps the
-  // window and the prompt open, and the error notice at the top of the scrolling body reports
-  // the failure. See `decidePromptSaveOutcome`.
+  // window open, and the error notice at the top of the scrolling body reports the failure.
+  // See `decidePromptSaveOutcome`. The prompt follows `dirty`: it stays open while the draft
+  // holds an unsaved change, and it closes when the draft is clean. A refused save can end with
+  // a clean draft, when the other copy made the same edit (ADR 088).
   const handleSaveAndClose = async () => {
     // The save disables every choice while it runs, and a disabled button drops the focus to
     // the document body. The message keeps the focus inside the prompt.

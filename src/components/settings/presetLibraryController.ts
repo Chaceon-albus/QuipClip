@@ -10,8 +10,12 @@
  * `src/features/settings/store.ts`). Adding a second queue, a second monotonic request id, or
  * a second rollback anchor here would mean two systems racing to own one file -- a bug, not
  * redundancy. This controller owns exactly one thing the store cannot know: the unsaved
- * draft. Everything else it reads from the settings document and writes through the store's
- * `saveSettings` action.
+ * draft, with the base that the draft started from. Everything else it reads from the
+ * settings document and writes through the store's `saveSettings` action.
+ *
+ * A document that another window or another copy of QuipClip saved can reach a dirty draft.
+ * The controller then merges the draft onto the preset of that document, by field, and keeps
+ * the fields that the user changed (ADR 088, `presetMerge.ts`).
  */
 
 import {
@@ -41,6 +45,11 @@ import {
   type PresetFieldIssue,
 } from "@/features/settings/limits";
 import {
+  mergePresetDraft,
+  presetsEqual,
+  presetValuesEqual,
+} from "@/features/settings/presetMerge";
+import {
   nextFreeCopyName,
   nextFreePresetName,
   type CopyNameForms,
@@ -50,15 +59,17 @@ import {
 // re-exports "./client", whose `saveSettings` is the raw IPC call that bypasses the store's
 // serialized write queue (ADR 013). Taking that export by mistake would let this controller's
 // whole-document writes race the store's own writes and silently revert the settings file.
-import { settingsStore } from "@/features/settings/store";
+import { settingsStore, type SettingsStore } from "@/features/settings/store";
 import type { ExportStreams } from "@/features/export/types";
 import type {
   Preset,
   PresetAudioChannels,
+  PresetOption,
   PresetAudioSampleRate,
   PresetContainer,
   QualityKind,
   Settings,
+  SettingsStatus,
 } from "@/features/settings/types";
 import {
   frameRateChoiceValue,
@@ -124,6 +135,11 @@ function clonePreset(preset: Preset): Preset {
     videoOptions: preset.videoOptions.map((option) => ({ ...option })),
     audioOptions: preset.audioOptions.map((option) => ({ ...option })),
   };
+}
+
+/** Copies an option list and each of its entries. */
+function copyOptions(options: readonly PresetOption[]): PresetOption[] {
+  return options.map((option) => ({ ...option }));
 }
 
 /**
@@ -212,7 +228,9 @@ export type PresetLibraryView = {
   /**
    * The value of the audio gain input (ADR 054). A loaded draft shows its gain in decibels
    * (`formatAudioGainField`). After an edit, it is the value that the input reported, until a
-   * draft loads again (a select, a cancel, a sync, a restore) or the selected preset is deleted.
+   * draft loads again (a select, a cancel, or a document whose preset is not equal to the clean
+   * draft), a merge gives the gain the stored value (ADR 088), or the selected preset is
+   * deleted.
    * The draft stores the gain that the value gives (`parseAudioGainField`), but the input never
    * shows that number, so a value that is not valid, such as "-15.97" or "1.0000000000000001",
    * stays as the user typed it, with its error under the field.
@@ -238,6 +256,14 @@ export interface PresetLibraryControllerOptions {
   getSettings?: () => Settings | null;
 
   /**
+   * Reads the status of the settings store. Defaults to the settings store's current status.
+   * The store publishes the document of a save with the status `saving` before the write ends,
+   * and rolls it back when the write fails, so the controller merges no document while the
+   * status is `saving` (ADR 088).
+   */
+  getSettingsStatus?: () => SettingsStatus;
+
+  /**
    * Persists a whole settings document through the store's serialized write queue.
    * Defaults to `settingsStore.getState().saveSettings`. Resolves `null` on failure; never
    * rejects.
@@ -255,11 +281,6 @@ export interface PresetLibraryControllerOptions {
    * Generates an id for a newly created preset. Defaults to `crypto.randomUUID`.
    */
   generateId?: () => string;
-
-  /**
-   * Callback invoked with the latest view whenever it changes while the controller is active.
-   */
-  onChange?: (view: PresetLibraryView) => void;
 }
 
 /**
@@ -275,19 +296,28 @@ export interface PresetLibraryControllerOptions {
  */
 export class PresetLibraryController {
   private readonly getSettingsFn: () => Settings | null;
+  private readonly getSettingsStatusFn: () => SettingsStatus;
   private readonly saveSettingsFn: (settings: Settings) => Promise<Settings | null>;
   private readonly restoreDefaultPresetsFn: () => Promise<Settings | null>;
   private readonly generateIdFn: () => string;
-  private readonly onChange?: (view: PresetLibraryView) => void;
 
-  private active = true;
-  private needsNotify = false;
+  // The listeners of `subscribe`, and the view that `getSnapshot` returns: the view that the
+  // last notification built. Null until the first `getSnapshot` or notification.
+  private readonly listeners = new Set<() => void>();
+  private snapshot: PresetLibraryView | null = null;
+
   private pendingCount = 0;
 
   private selectedPresetId: string | null = null;
   private draft: Preset | null = null;
   private dirty = false;
   private issues: PresetFieldIssue[] = [];
+
+  // The base of the draft (ADR 088): a copy of the stored preset that the draft started from.
+  // A load sets it, a save of the draft that succeeds sets it to the preset that the save
+  // wrote, and a merge sets it to the stored preset that the merge took. Null while there is
+  // no draft. A document that does not hold the preset of the draft keeps it.
+  private base: Preset | null = null;
 
   // Controller state, not derived from the draft: see `PresetLibraryView.videoEncoderIsCustom`.
   private videoEncoderIsCustom = false;
@@ -307,6 +337,13 @@ export class PresetLibraryController {
   private optionsErrors: OptionSyntaxError[] = [];
   private optionsNotes: OptionSyntaxNote[] = [];
 
+  // The text base (ADR 088): a copy of the two option lists of the draft, taken when the text
+  // of the extra parameters field becomes pending, that is, at the first change of the field
+  // after a load, an import, or a merge that rendered the field. The text holds both lists
+  // whole, so a list of the text that equals its list here is a list that the text did not
+  // change. Null while no text is pending.
+  private optionsTextBase: Pick<Preset, "videoOptions" | "audioOptions"> | null = null;
+
   // The typed text of the audio gain input, or null until the user edits it: see
   // `PresetLibraryView.audioGainText`.
   private audioGainText: string | null = null;
@@ -314,17 +351,62 @@ export class PresetLibraryController {
   constructor(options: PresetLibraryControllerOptions = {}) {
     this.getSettingsFn =
       options.getSettings ?? (() => settingsStore.getState().settings);
+    this.getSettingsStatusFn =
+      options.getSettingsStatus ?? (() => settingsStore.getState().status);
     this.saveSettingsFn =
       options.saveSettings ?? ((next) => settingsStore.getState().saveSettings(next));
     this.restoreDefaultPresetsFn =
       options.restoreDefaultPresets ??
       (() => settingsStore.getState().restoreDefaultPresets());
     this.generateIdFn = options.generateId ?? (() => crypto.randomUUID());
-    this.onChange = options.onChange;
   }
 
   /**
-   * Builds the current view snapshot for the UI to render.
+   * Adds `listener`, which runs after each change of the view, and returns the function that
+   * removes it. With `getSnapshot`, this is the external store that `PresetLibrarySection` reads
+   * through `useSyncExternalStore`.
+   *
+   * A change that `useSyncExternalStore` hears is a synchronous update, so React renders it
+   * before the next task. A change that the controller makes from an IPC continuation, such as
+   * a merge after a save of another copy (ADR 088), is therefore on screen before the next input
+   * event of the user. An input handler then never reads a field that the screen still showed
+   * with its value from before the change.
+   *
+   * An arrow function, so that the view can pass it without its object.
+   */
+  readonly subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  /**
+   * Returns the view to render: the view that the last notification built. It returns the same
+   * object until the next notification, as `useSyncExternalStore` requires. Before the first
+   * notification, the first call builds it.
+   *
+   * It does not read the store again, so it holds the library of the last notification. A
+   * write of this controller notifies before it calls the store, and the store publishes the
+   * document of a save at once, before the write reaches the disk. Until the next notification,
+   * the screen therefore keeps the library from before the write: the row of a preset that a
+   * delete removes stays, and a test result does not move to the preset of a save that can still
+   * fail. The next notification shows the library that the store then holds. That is usually
+   * the notification when the write settles. An edit of the draft while the write is in flight
+   * also notifies, and the screen then shows the document that the store published for the
+   * write, as it did before this snapshot existed.
+   *
+   * An arrow function, so that the view can pass it without its object.
+   */
+  readonly getSnapshot = (): PresetLibraryView => {
+    this.snapshot ??= this.getView();
+    return this.snapshot;
+  };
+
+  /**
+   * Builds the current view from the state of the controller and the current document of the
+   * store. Each call builds a new object. An event handler reads the view here, so it gets the
+   * library that the store holds now, also during a write. The screen renders `getSnapshot`.
    */
   getView(): PresetLibraryView {
     const settings = this.getSettingsFn();
@@ -735,11 +817,21 @@ export class PresetLibraryController {
    * changes no field until `applyOptionsText` imports it. The errors and the notes of the last
    * import no longer describe the text, so they clear.
    *
+   * The first change of the field after a load, an import, or a merge that rendered the field
+   * keeps a copy of the two option lists of the draft as the text base (ADR 088). A later change
+   * keeps that copy.
+   *
    * No-op when there is no draft.
    */
   setOptionsText(raw: string): void {
     if (!this.draft) {
       return;
+    }
+    if (!this.optionsTextPending) {
+      this.optionsTextBase = {
+        videoOptions: copyOptions(this.draft.videoOptions),
+        audioOptions: copyOptions(this.draft.audioOptions),
+      };
     }
     this.optionsText = raw;
     this.optionsTextPending = true;
@@ -753,9 +845,17 @@ export class PresetLibraryController {
    * Imports the text of the extra parameters field into the draft (`importOptionsText`).
    *
    * On success, the option lists of the draft and the fields that the text names take the
-   * imported values, the text becomes the canonical text of the new lists, and the notes of
-   * the import show. A flag such as `-crf` therefore leaves the text and shows in its field.
-   * On failure, the draft does not change, and the errors show.
+   * imported values, the text becomes the canonical text of the lists of the draft, and the
+   * notes of the import show. A flag such as `-crf` therefore leaves the text and shows in its
+   * field. On failure, the draft does not change, and the errors show. The checks and the notes
+   * of the import read the draft, so a field that the user changed while the text was pending,
+   * such as the quality kind, counts.
+   *
+   * One exception keeps a merge that ran while the text was pending (ADR 088). The text holds
+   * both option lists whole. A list of the text that equals that list of the text base is a list
+   * that the text did not change, and the draft then keeps the list that it held before the
+   * import, such as a list that the merge took from the disk. With no merge in between, the
+   * lists of the draft equal the text base, so the import gives the same draft as before.
    *
    * Returns true when the draft holds the text afterwards, which is also the case when no
    * text was pending. No-op that returns false when there is no draft.
@@ -774,11 +874,22 @@ export class PresetLibraryController {
       this.notify();
       return false;
     }
-    this.draft = result.preset;
+    const imported = { ...result.preset };
+    const textBase = this.optionsTextBase;
+    if (textBase !== null) {
+      if (presetValuesEqual(imported.videoOptions, textBase.videoOptions)) {
+        imported.videoOptions = copyOptions(this.draft.videoOptions);
+      }
+      if (presetValuesEqual(imported.audioOptions, textBase.audioOptions)) {
+        imported.audioOptions = copyOptions(this.draft.audioOptions);
+      }
+    }
+    this.draft = imported;
     this.issues = validatePresetFields(this.draft);
     this.dirty = true;
     this.optionsText = renderOptionsText(this.draft);
     this.optionsTextPending = false;
+    this.optionsTextBase = null;
     this.optionsErrors = [];
     this.optionsNotes = result.notes;
     this.notify();
@@ -796,8 +907,11 @@ export class PresetLibraryController {
    * when the import of a pending text fails, when `issues` is non-empty, or when the settings
    * document has not loaded yet. Clears
    * `dirty` only when the write succeeds AND `this.draft` is still the draft this call
-   * started with; a `null` result from `saveSettings` (the store's failure signal) leaves
-   * `dirty` true so the user's edit is not lost.
+   * started with; a `null` result from `saveSettings` (the store's failure signal) does not
+   * clear it, so the user's edit is not lost. The rule of ADR 088 then applies to the document
+   * that the store holds. When another copy saved the same edit, the merge can leave the draft
+   * equal to the stored preset, and the draft then becomes clean, because no unsaved change
+   * remains.
    *
    * The identity check guards against a stale completion: the user can `select` a different
    * preset (or keep typing into it) while this write is in flight, and a `dirty` clear that
@@ -805,6 +919,14 @@ export class PresetLibraryController {
    * `LanguageMenuController` guards its analogous race with a monotonic request id; this
    * controller only ever has one draft at a time, so comparing draft identity is enough --
    * a second request-id counter here would duplicate state the settings store already owns.
+   *
+   * A write that succeeds sets the base of the draft to the preset of the document that the store
+   * returned for it (ADR 088), also when an edit made while the write was in flight keeps the
+   * draft dirty. That document, not the draft that the write sent, is the base, because Rust can
+   * normalize a value, such as a frame rate of 60/2 to 30/1. A load of the draft while the write
+   * was in flight set the base itself, and the write then leaves it. When the write settles, the
+   * controller applies the rule of ADR 088 to the newest document of the store
+   * (`reconcileAfterWrite`).
    */
   async saveDraft(): Promise<boolean> {
     if (
@@ -821,6 +943,7 @@ export class PresetLibraryController {
     }
 
     const draft = this.draft;
+    const baseAtStart = this.base;
     const exists = settings.presets.some((preset) => preset.id === draft.id);
     const next = exists
       ? updatePreset(settings, draft)
@@ -831,20 +954,32 @@ export class PresetLibraryController {
     let saved: Settings | null;
     try {
       saved = await this.saveSettingsFn(next);
-    } finally {
-      this.pendingCount--;
+    } catch (error) {
+      this.endRejectedWrite();
+      throw error;
     }
+    this.pendingCount--;
 
     if (saved === null) {
+      this.reconcileAfterWrite();
       this.notify();
       return false;
     }
 
+    const written = saved.presets.find((preset) => preset.id === draft.id);
+    if (
+      this.base === baseAtStart &&
+      this.draft?.id === draft.id &&
+      written !== undefined
+    ) {
+      this.base = clonePreset(written);
+    }
     // Text typed into the extra parameters field while the write ran is not in the write, and
     // it does not replace `this.draft`, so the identity check alone would miss it.
     if (this.draft === draft && !this.optionsTextPending) {
       this.dirty = false;
     }
+    this.reconcileAfterWrite();
     this.notify();
     return true;
   }
@@ -856,7 +991,9 @@ export class PresetLibraryController {
    * Resolves true only when the write succeeded AND no unsaved edit remains, so the caller can
    * leave without losing work. An edit made while the write was in flight is not in the write,
    * so `saveDraft` keeps `dirty` true for it. This method then resolves false, and the caller
-   * stays on the draft. When `saveDraft` refuses or fails, this method resolves false too.
+   * stays on the draft. When `saveDraft` refuses or fails, this method resolves false too, also
+   * when the merge after a refused save made the draft clean (ADR 088). The switch or the close
+   * then does not run by itself, and the prompt closes because no unsaved change remains.
    */
   async saveDraftBeforeLeaving(): Promise<boolean> {
     const saved = await this.saveDraft();
@@ -945,10 +1082,14 @@ export class PresetLibraryController {
    * every later save fail until the application restarts.
    *
    * Clears the selection and the draft only when the deleted preset was the selected one.
+   *
+   * Refuses and performs no IPC when the document does not hold `id`. A dirty draft whose
+   * preset another copy deleted stays (ADR 088), and a delete would then discard it while it
+   * removes nothing.
    */
   async deletePreset(id: string): Promise<boolean> {
     const settings = this.getSettingsFn();
-    if (!settings) {
+    if (!settings || !settings.presets.some((preset) => preset.id === id)) {
       return false;
     }
 
@@ -959,32 +1100,38 @@ export class PresetLibraryController {
     let saved: Settings | null;
     try {
       saved = await this.saveSettingsFn(next);
-    } finally {
-      this.pendingCount--;
+    } catch (error) {
+      this.endRejectedWrite();
+      throw error;
     }
+    this.pendingCount--;
 
     if (saved === null) {
+      this.reconcileAfterWrite();
       this.notify();
       return false;
     }
 
     if (this.selectedPresetId === id) {
       this.selectedPresetId = null;
-      this.draft = null;
-      this.dirty = false;
-      this.issues = [];
-      this.audioGainText = null;
+      this.loadDraftFrom(null, null);
     }
+    this.reconcileAfterWrite();
     this.notify();
     return true;
   }
 
   /**
    * Sets the active preset id and writes the resulting document.
+   *
+   * Refuses and performs no IPC when the document does not hold `id`. `setActivePreset` would
+   * write an unchanged document for it, and report a success for a default that did not
+   * change. This happens for a dirty draft whose preset another copy deleted (ADR 088): the
+   * preset is not stored until a save adds it again.
    */
   async setActive(id: string): Promise<boolean> {
     const settings = this.getSettingsFn();
-    if (!settings) {
+    if (!settings || !settings.presets.some((preset) => preset.id === id)) {
       return false;
     }
 
@@ -995,9 +1142,12 @@ export class PresetLibraryController {
     let saved: Settings | null;
     try {
       saved = await this.saveSettingsFn(next);
-    } finally {
-      this.pendingCount--;
+    } catch (error) {
+      this.endRejectedWrite();
+      throw error;
     }
+    this.pendingCount--;
+    this.reconcileAfterWrite();
     this.notify();
     return saved !== null;
   }
@@ -1010,6 +1160,11 @@ export class PresetLibraryController {
    * document here and NEVER calls `saveSettings`. Rust already preserves `ffmpegPath` and
    * merges the built-in seeds into the existing library by id; rebuilding the document in this
    * controller and writing it would be exactly how a user's ffmpeg path gets silently erased.
+   *
+   * When the restore settles, the draft follows the rule of ADR 088, as after every write of
+   * this controller (`reconcileAfterWrite`): a clean draft loads from the newest document when
+   * the restore changed or removed its preset, a dirty draft merges a preset that the document
+   * changed, and a dirty draft whose preset the document does not hold stays as it is.
    */
   async restoreDefaults(): Promise<boolean> {
     this.pendingCount++;
@@ -1017,73 +1172,41 @@ export class PresetLibraryController {
     let restored: Settings | null;
     try {
       restored = await this.restoreDefaultPresetsFn();
-    } finally {
-      this.pendingCount--;
+    } catch (error) {
+      this.endRejectedWrite();
+      throw error;
     }
+    this.pendingCount--;
 
-    if (restored === null) {
-      this.notify();
-      return false;
-    }
-
-    // Reload the current selection against the restored document: a merge can change the
-    // values of the selected preset, or remove it entirely.
-    //
-    // RULE 3 applies here as it does in `syncFromSettings`: a restore merges the seeds by
-    // id and keeps every other preset, so it says nothing about the preset the user is
-    // editing, and reloading over a dirty draft would discard that edit with no prompt.
-    // The one condition that still replaces a dirty draft is the selected preset no longer
-    // being in the restored document, because there is then nothing left to save it to.
-    const selectedSurvives =
-      this.selectedPresetId !== null &&
-      restored.presets.some((preset) => preset.id === this.selectedPresetId);
-    if (!this.dirty || !selectedSurvives) {
-      this.loadDraftFrom(restored, this.selectedPresetId);
-    }
+    this.reconcileAfterWrite();
     this.notify();
-    return true;
+    return restored !== null;
   }
 
   /**
-   * Called by the React effect when the settings store's document changes.
+   * Called by the React effect when the settings store publishes a document, and when the
+   * store leaves the status `saving`. `status` is the status that the store published with
+   * `settings`, and it defaults to the current status of the store.
    *
-   * RULE 3: this returns EARLY, changing nothing, while `dirty` is true or a write is in
-   * flight. This mirrors `LanguageMenuController.handleLanguageChanged`'s `pendingCount > 0`
-   * guard: a save landing mid-edit must never overwrite the user's unsaved typing.
+   * This applies the rule of ADR 088 to `settings` (`reconcile`): a clean draft loads from it
+   * when its preset differs from the draft, and a dirty draft keeps the unsaved edits of the
+   * user and takes the other fields from it.
+   *
+   * RULE 3: this returns EARLY, changing nothing, while a write of this controller is in flight
+   * or the store is `saving`. This mirrors `LanguageMenuController.handleLanguageChanged`'s
+   * `pendingCount > 0` guard. The store publishes the document of a save before the write ends,
+   * and rolls it back when the write fails, so that document is not yet the file. A write of
+   * this controller applies the rule itself when it settles (`reconcileAfterWrite`).
    */
-  syncFromSettings(settings: Settings | null): void {
-    if (this.dirty || this.pendingCount > 0) {
+  syncFromSettings(
+    settings: Settings | null,
+    status: SettingsStatus = this.getSettingsStatusFn(),
+  ): void {
+    if (status === "saving" || this.pendingCount > 0) {
       return;
     }
-    this.loadDraftFrom(settings, this.selectedPresetId);
+    this.reconcile(settings);
     this.notify();
-  }
-
-  /**
-   * Activates the controller, re-enabling `onChange` callbacks and flushing any change that
-   * happened while deactivated.
-   */
-  activate(): void {
-    this.active = true;
-    if (this.needsNotify) {
-      this.needsNotify = false;
-      this.onChange?.(this.getView());
-    }
-  }
-
-  /**
-   * Deactivates the controller, suppressing `onChange` callbacks (e.g. on component unmount).
-   * Internal state still mutates normally; it reconciles on the next `activate()`.
-   */
-  deactivate(): void {
-    this.active = false;
-  }
-
-  /**
-   * Disposes the controller. Currently equivalent to `deactivate()`.
-   */
-  dispose(): void {
-    this.deactivate();
   }
 
   /**
@@ -1108,17 +1231,136 @@ export class PresetLibraryController {
     let saved: Settings | null;
     try {
       saved = await this.saveSettingsFn(next);
-    } finally {
-      this.pendingCount--;
+    } catch (error) {
+      this.endRejectedWrite();
+      throw error;
     }
+    this.pendingCount--;
 
     if (saved === null || this.dirty) {
+      this.reconcileAfterWrite();
       this.notify();
       return null;
     }
 
+    // The selection loads the new preset, which is the rule of ADR 088 for a clean draft.
     this.select(preset.id);
     return preset.id;
+  }
+
+  /**
+   * Applies the rule of ADR 088 to the newest document of the store when a write of this
+   * controller settles. It runs only when no other write of this controller is in flight and
+   * the store is not `saving`. Otherwise the write that settles last, or the confirmed document
+   * that the store publishes when it leaves `saving` (`syncFromSettings`), applies the rule.
+   *
+   * This covers a confirmed document that the store published while the write was in flight,
+   * which `syncFromSettings` ignored. An example is a document of the main window that holds a
+   * change of another copy, and that the store publishes again when it rolls back a refused
+   * save.
+   */
+  private reconcileAfterWrite(): void {
+    if (this.pendingCount > 0 || this.getSettingsStatusFn() === "saving") {
+      return;
+    }
+    this.reconcile(this.getSettingsFn());
+  }
+
+  /**
+   * Applies the rule of ADR 088 to a confirmed document:
+   *
+   * - A clean draft loads from the document (`loadDraftFrom`) when the document does not hold
+   *   the selected preset, or holds it with a value that is not equal to the draft. A clean
+   *   draft that equals the stored preset stays as it is, with the choices of the editor: a
+   *   write of this controller then does not close an open custom choice, clear the notes of an
+   *   import, or rewrite the typed text of the gain field.
+   * - A dirty draft whose preset the document holds is merged when that preset is not equal to
+   *   the base (`mergeDraft`). A dirty draft whose preset is equal to the base does not change.
+   * - "Equal" means equal as Rust stores the preset (`presetsEqual`): a frame rate compares by
+   *   its reduced fraction, so a draft of 60/2 equals the stored 30/1 that its save returned.
+   * - A dirty draft whose preset the document does not hold stays as it is, and so does the
+   *   base. A save then adds the preset again, and when the preset comes back in a later
+   *   document, the merge compares against the base that stayed.
+   *
+   * It does not notify. The caller notifies once.
+   */
+  private reconcile(settings: Settings | null): void {
+    const draft = this.draft;
+    if (!this.dirty || draft === null) {
+      const selectedId = this.selectedPresetId;
+      const selected =
+        selectedId === null
+          ? undefined
+          : settings?.presets.find((preset) => preset.id === selectedId);
+      if (draft !== null && selected !== undefined && presetsEqual(selected, draft)) {
+        return;
+      }
+      this.loadDraftFrom(settings, selectedId);
+      return;
+    }
+    const stored = settings?.presets.find((preset) => preset.id === draft.id);
+    const base = this.base;
+    if (stored === undefined || base === null || presetsEqual(stored, base)) {
+      return;
+    }
+    this.mergeDraft(draft, base, stored);
+  }
+
+  /**
+   * Merges the dirty draft onto `stored`, by merge unit (`mergePresetDraft`, ADR 088): each
+   * unit that the user did not change takes the stored value, and each unit that the user
+   * changed keeps the draft value.
+   *
+   * - A pending text of the extra parameters field is not imported. The field keeps its text,
+   *   its errors, and its text base (the copy of the option lists), and the merge compares the
+   *   draft without the text. Without
+   *   a pending text, the field shows the text of the merged draft, and its errors and notes
+   *   clear, as a load clears them.
+   * - A unit that takes the stored value resets the choices of the editor for it, as a load
+   *   does: the custom encoders, the custom resolution and frame rate, the custom pixel format,
+   *   and the typed text of the gain input.
+   * - The base becomes a copy of `stored`, and `issues` follow the merged draft, so a merged
+   *   pair that the editor refuses shows its issue.
+   * - Nothing is saved. The draft stays dirty while it differs from `stored` or a text is
+   *   pending. When it equals `stored` and no text is pending, it becomes clean, also after a
+   *   refused save of an edit that the other copy made too. The view then drops a prompt for
+   *   unsaved changes, and a switch or a close that the prompt held back does not run by itself.
+   */
+  private mergeDraft(draft: Preset, base: Preset, stored: Preset): void {
+    const merged = mergePresetDraft(draft, base, stored);
+    this.draft = merged.preset;
+    this.base = clonePreset(stored);
+    this.issues = validatePresetFields(this.draft);
+    for (const unit of merged.storedUnits) {
+      switch (unit) {
+        case "videoEncoder":
+          this.videoEncoderIsCustom = false;
+          break;
+        case "audioEncoder":
+          this.audioEncoderIsCustom = false;
+          break;
+        case "resolution":
+          this.resolutionIsCustom = false;
+          break;
+        case "frameRate":
+          this.frameRateIsCustom = false;
+          break;
+        case "pixelFormat":
+          this.pixelFormatIsCustom = false;
+          break;
+        case "audioGainTenthsDb":
+          this.audioGainText = null;
+          break;
+        default:
+          break;
+      }
+    }
+    if (!this.optionsTextPending) {
+      this.optionsText = renderOptionsText(this.draft);
+      this.optionsErrors = [];
+      this.optionsNotes = [];
+    }
+    this.dirty = this.optionsTextPending || !presetsEqual(this.draft, stored);
   }
 
   /**
@@ -1133,10 +1375,12 @@ export class PresetLibraryController {
         ? undefined
         : settings?.presets.find((candidate) => candidate.id === id);
     this.draft = preset ? clonePreset(preset) : null;
+    this.base = preset ? clonePreset(preset) : null;
     this.issues = preset ? validatePresetFields(preset) : [];
     this.dirty = false;
     this.optionsText = preset ? renderOptionsText(preset) : "";
     this.optionsTextPending = false;
+    this.optionsTextBase = null;
     this.optionsErrors = [];
     this.optionsNotes = [];
     // The gain input shows the loaded gain again.
@@ -1152,15 +1396,35 @@ export class PresetLibraryController {
   }
 
   /**
-   * Emits the current view through `onChange` when active; otherwise records that a
-   * reconciling notification is owed on the next `activate()`.
+   * Builds the snapshot from the current state and document, then runs each listener of
+   * `subscribe`. Every change of the state of the controller ends with a call of this method.
+   *
+   * The snapshot is built here, not when the view reads it, from the document that the store
+   * holds now, also a document that the store published for a write in flight. A document that
+   * the store publishes after this call, such as the document of a save that this controller
+   * starts next, then does not reach the screen before the next notification.
+   *
+   * With no listener, such as before the view mounts or after it unmounts, the snapshot still
+   * follows the state. `useSyncExternalStore` reads the snapshot again when it subscribes, so a
+   * change made while no listener was there still shows.
    */
   private notify(): void {
-    if (this.active) {
-      this.onChange?.(this.getView());
-      return;
+    this.snapshot = this.getView();
+    for (const listener of [...this.listeners]) {
+      listener();
     }
-    this.needsNotify = true;
+  }
+
+  /**
+   * Ends a write of this controller whose saver rejected. The saver of the store never rejects,
+   * but an injected one can. The write no longer counts as pending, the rule of ADR 088 applies
+   * to the newest document, as after a write that failed, and the view hears of it. The caller
+   * then lets the rejection through.
+   */
+  private endRejectedWrite(): void {
+    this.pendingCount--;
+    this.reconcileAfterWrite();
+    this.notify();
   }
 }
 
@@ -1171,4 +1435,36 @@ export function createPresetLibraryController(
   options: PresetLibraryControllerOptions = {},
 ): PresetLibraryController {
   return new PresetLibraryController(options);
+}
+
+/**
+ * Passes each document of `store` to `controller.syncFromSettings`, with the status that the
+ * store published it with. It passes the current document at once, and returns the function
+ * that ends the subscription. `PresetLibrarySection` calls it from an effect.
+ *
+ * It compares the settings slice rather than passing every store write. The store publishes
+ * pure lifecycle transitions ("loading", "saving", "ready") that leave `settings` referentially
+ * identical. The rule of ADR 088 would leave the draft as it is for each of them, so the filter
+ * only saves the redundant syncs and the notifications that they would send.
+ *
+ * The one transition that counts is the end of `saving`. The controller ignores a document
+ * that the store publishes while it is `saving` (ADR 088), so the document that the store holds
+ * when it leaves `saving` reaches the controller, also when it is the same object.
+ */
+export function subscribeControllerToStore(
+  controller: Pick<PresetLibraryController, "syncFromSettings">,
+  store: Pick<SettingsStore, "getState" | "subscribe">,
+): () => void {
+  let previous = store.getState().settings;
+  let previousStatus = store.getState().status;
+  controller.syncFromSettings(previous, previousStatus);
+  return store.subscribe((state) => {
+    const leftSaving = previousStatus === "saving" && state.status !== "saving";
+    previousStatus = state.status;
+    if (state.settings === previous && !leftSaving) {
+      return;
+    }
+    previous = state.settings;
+    controller.syncFromSettings(state.settings, state.status);
+  });
 }

@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-09-03
 - Deciders: capric98
-- Amended by: ADR 023, ADR 038, ADR 040, ADR 054, ADR 080, ADR 087
+- Amended by: ADR 023, ADR 038, ADR 040, ADR 054, ADR 080, ADR 087, ADR 088
 
 ## Context
 
@@ -177,6 +177,8 @@ than optional.
 **A conflict re-reads the file.** The refusal leaves the interface holding a revision the file
 has moved past, so without a re-read every later save in that session would conflict again. The
 store re-reads on that code alone, keeps the error visible, and reports what is now on screen.
+(Changed on 2026-12-20: the preset editor then merges its unsaved draft onto the preset that the
+re-read gives, and the text of the error changes, ADR 088.)
 
 ### A reset is exempt from the read-only refusal
 

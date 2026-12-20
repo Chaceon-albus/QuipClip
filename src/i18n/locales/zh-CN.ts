@@ -867,7 +867,7 @@ export const zhCN: TranslationCatalog = {
     futureSchemaVersion: "设置文件来自更高版本的 QuipClip。",
     settingsUnreadable: "无法读取现有设置文件，因此未覆盖它。",
     settingsConflict:
-      "在此副本加载设置之后，另一个窗口或另一个 QuipClip 副本保存了设置。QuipClip 未保存您的更改，以免它覆盖另一处更改。当前显示的设置已是磁盘上的设置。请重新应用您的更改。",
+      "在此副本加载设置之后，另一个窗口或另一个 QuipClip 副本保存了设置。QuipClip 未保存您的更改，以免它覆盖另一处更改。请检查当前设置。如果其中没有您的更改，请重新应用。如果您刚才尝试保存的预设仍有未保存的更改，请核对后再保存。",
     backupFailed: "无法备份现有设置文件。",
     invalidPath: "配置的 FFmpeg 路径无效。",
     commandExecutionFailed: "无法运行设置命令。",
