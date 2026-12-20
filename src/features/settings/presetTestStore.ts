@@ -13,7 +13,18 @@
  *
  * `selectPresetTestView` and `latestPresetTestResult` pick the newest of the two for a preset.
  * The stored result applies only while the fields of the preset that reach the test equal the
- * fields of the saved preset, so an edit of the encoder settings hides it until the next test.
+ * fields of the saved preset, so an edit of the encoder settings hides it until the next test
+ * (ADR 041).
+ *
+ * Each entry of `preset_test_results` holds the preset of the settings file that gave it, and
+ * `stored` keeps the fingerprint of that preset with the result. The stored result applies only
+ * while that fingerprint also equals the fingerprint of the preset (ADR 090). The document of
+ * this window and the file that a read found can differ: the window takes a new document before
+ * the read that the new revision starts returns, and another copy of QuipClip can write the file
+ * with no event to this copy. A result of other tested fields therefore does not show. When a
+ * read returns a result for the current fields, that result takes part again in the choice
+ * between the stored result and the tests of this window. `storedReading` tells whether a read
+ * is in flight, so the export setup can wait for it before it decides its test.
  *
  * # One binary at a time
  *
@@ -77,9 +88,21 @@ export type PresetTestRun =
 /** The state of the stored results: not read yet, being read, read, or not readable. */
 export type StoredPresetTestsStatus = "idle" | "loading" | "ready" | "error";
 
+/**
+ * One stored result, with the `presetTestFingerprint` of the preset of the settings file that
+ * gave it (`PresetTestEntry.preset`, ADR 090).
+ */
+export type StoredPresetTest = {
+  readonly result: PresetTestResult;
+  readonly fingerprint: string;
+};
+
 export type PresetTestState = {
-  /** The stored result of each saved preset that has one, by preset id. */
-  stored: Readonly<Record<string, PresetTestResult>>;
+  /**
+   * The stored result of each saved preset that has one, by preset id, with the fingerprint of
+   * the preset that the read found in the settings file.
+   */
+  stored: Readonly<Record<string, StoredPresetTest>>;
   /**
    * The state of the last read of `stored`. A read keeps the results of the read before it
    * on screen while it runs. A read that fails empties `stored`: no result is known then. A new
@@ -87,10 +110,28 @@ export type PresetTestState = {
    */
   storedStatus: StoredPresetTestsStatus;
   /**
-   * How many reads of `stored` published, a success or a failure. A view that must decide on
-   * the results of a read that it started compares the count with the count it saw before.
+   * The number of the newest read of `stored` that `refreshStored` started, or 0 before the
+   * first. `refreshStored` gives each read a number above every number before it, and sets this
+   * field when the read starts, before the IPC call. A view that must decide on a read that
+   * starts after a moment notes this number at that moment (ADR 090).
    */
-  storedReads: number;
+  storedReadStarted: number;
+  /**
+   * The number of the read whose outcome `stored` holds, a success or a failure, or 0 before the
+   * first. Only the newest read publishes, so this number only rises. A view that noted
+   * `storedReadStarted` at a moment waits until this number is higher: only then does `stored`
+   * hold a read that started after that moment, and not a read that was in flight before it.
+   */
+  storedReadPublished: number;
+  /**
+   * True while a read of `stored` that can still publish is in flight: from the synchronous
+   * start of `refreshStored` until the newest read publishes, a success or a failure. A read
+   * that a later read superseded leaves it true for the later read. `noteBinary` sets it false
+   * when it drops the read in flight, because that read publishes nothing; `storedStatus` is then
+   * `loading` until the next read for the new binary publishes, and the sync starts that read at
+   * once (`startPresetTestSync`). The export setup waits while it is true (ADR 090).
+   */
+  storedReading: boolean;
   /** The binary generation: 0 for the first binary, and one more for each later binary. */
   generation: number;
   /** The tests of this window, by `presetTestFingerprint` of the tested preset. */
@@ -112,8 +153,8 @@ export type PresetTestActions = {
   /**
    * Notes the binary that the capability probe located, as a key of its path and its version,
    * or null while none is known. A key other than the last known key raises the generation,
-   * empties `stored`, and drops the read in flight, and returns true. The first key and an
-   * unknown binary raise nothing.
+   * empties `stored`, drops the read in flight (and sets `storedReading` false), and returns
+   * true. The first key and an unknown binary raise nothing.
    */
   noteBinary: (key: string | null) => boolean;
 };
@@ -149,7 +190,9 @@ export function createPresetTestStore(
   return createStore<PresetTestStoreState>()((set, get) => ({
     stored: {},
     storedStatus: "idle",
-    storedReads: 0,
+    storedReadStarted: 0,
+    storedReadPublished: 0,
+    storedReading: false,
     generation: 0,
     runs: {},
 
@@ -157,30 +200,37 @@ export function createPresetTestStore(
       const read = ++latestRead;
       set((state) => ({
         storedStatus: state.storedStatus === "ready" ? "ready" : "loading",
+        storedReadStarted: read,
+        storedReading: true,
       }));
       try {
         const entries = await presetTestResultsFn();
         if (read !== latestRead) {
           return;
         }
-        const stored: Record<string, PresetTestResult> = {};
+        const stored: Record<string, StoredPresetTest> = {};
         for (const entry of entries) {
-          stored[entry.presetId] = entry.result;
+          stored[entry.presetId] = {
+            result: entry.result,
+            fingerprint: presetTestFingerprint(entry.preset),
+          };
         }
-        set((state) => ({
+        set({
           stored,
           storedStatus: "ready",
-          storedReads: state.storedReads + 1,
-        }));
+          storedReadPublished: read,
+          storedReading: false,
+        });
       } catch {
         if (read !== latestRead) {
           return;
         }
-        set((state) => ({
+        set({
           stored: {},
           storedStatus: "error",
-          storedReads: state.storedReads + 1,
-        }));
+          storedReadPublished: read,
+          storedReading: false,
+        });
       }
     },
 
@@ -238,12 +288,14 @@ export function createPresetTestStore(
       if (!raised) {
         return false;
       }
-      // The read in flight answers for the binary before.
+      // The read in flight answers for the binary before, so it publishes nothing. The number
+      // that this takes belongs to no read, so the next read gets a higher one.
       latestRead++;
       set((state) => ({
         generation: state.generation + 1,
         stored: {},
         storedStatus: state.storedStatus === "idle" ? "idle" : "loading",
+        storedReading: false,
       }));
       return true;
     },
@@ -298,22 +350,24 @@ function currentRun(
 
 /**
  * The stored result of `saved` when it applies to `preset`: `saved` is the stored preset with
- * the id of `preset`, or null when there is none, and the stored result applies while the two
- * have the same fingerprint.
+ * the id of `preset`, or null when there is none. The stored result applies while the two have
+ * the same fingerprint (ADR 041), and while the preset of the file that gave the result has that
+ * fingerprint too (ADR 090).
  */
 function storedResultFor(
   state: PresetTestSelection,
   preset: Preset,
   saved: Preset | null,
 ): PresetTestResult | null {
-  if (
-    saved === null ||
-    saved.id !== preset.id ||
-    presetTestFingerprint(saved) !== presetTestFingerprint(preset)
-  ) {
+  if (saved === null || saved.id !== preset.id) {
     return null;
   }
-  return state.stored[saved.id] ?? null;
+  const fingerprint = presetTestFingerprint(preset);
+  if (presetTestFingerprint(saved) !== fingerprint) {
+    return null;
+  }
+  const entry = state.stored[saved.id];
+  return entry !== undefined && entry.fingerprint === fingerprint ? entry.result : null;
 }
 
 /** The newest known result of a preset, and whether Rust stored it. */

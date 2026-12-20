@@ -161,34 +161,82 @@ describe("validatePresetTestResult", () => {
 });
 
 describe("validatePresetTestResults", () => {
-  it("reads the entries in their order", () => {
+  const a = preset({ id: "a" });
+  const b = preset({ id: "b", videoEncoder: "libx265" });
+
+  it("reads the entries in their order, each with the preset that gave it", () => {
     expect(
       validatePresetTestResults({
         results: [
-          { presetId: "a", result: { status: "passed", testedAt: TESTED_AT } },
-          { presetId: "b", result: { status: "timedOut", testedAt: TESTED_AT } },
+          {
+            presetId: "a",
+            preset: a,
+            result: { status: "passed", testedAt: TESTED_AT },
+          },
+          {
+            presetId: "b",
+            preset: b,
+            result: { status: "timedOut", testedAt: TESTED_AT },
+          },
         ],
       }),
     ).toEqual([
-      { presetId: "a", result: { status: "passed", testedAt: TESTED_AT } },
-      { presetId: "b", result: { status: "timedOut", testedAt: TESTED_AT } },
+      { presetId: "a", preset: a, result: { status: "passed", testedAt: TESTED_AT } },
+      { presetId: "b", preset: b, result: { status: "timedOut", testedAt: TESTED_AT } },
     ]);
     expect(validatePresetTestResults({ results: [] })).toEqual([]);
   });
 
   it("refuses a malformed list as a whole", () => {
-    const good = { presetId: "a", result: { status: "passed", testedAt: TESTED_AT } };
+    const good = {
+      presetId: "a",
+      preset: a,
+      result: { status: "passed", testedAt: TESTED_AT },
+    };
     const refused: unknown[] = [
       null,
       [],
       { results: null },
       { results: [null] },
-      { results: [{ presetId: "", result: good.result }] },
-      { results: [{ presetId: "a", result: { status: "nope", testedAt: TESTED_AT } }] },
+      { results: [{ ...good, presetId: "" }] },
+      { results: [{ ...good, result: { status: "nope", testedAt: TESTED_AT } }] },
       { results: [good, good] },
     ];
     for (const value of refused) {
       expect(validatePresetTestResults(value), JSON.stringify(value)).toBeNull();
+    }
+  });
+
+  // ADR 090: the window compares the tested fields of this preset with the preset on screen.
+  it("refuses the whole answer for an entry with a missing, invalid, or mismatched preset", () => {
+    const good = {
+      presetId: "b",
+      preset: b,
+      result: { status: "passed", testedAt: TESTED_AT },
+    };
+    const missing = { presetId: good.presetId, result: good.result };
+    const entries: unknown[] = [
+      missing,
+      { ...good, preset: null },
+      { ...good, preset: "b" },
+      { ...good, preset: { ...b, container: "avi" } },
+      { ...good, preset: { ...b, quality: { kind: "crf" } } },
+      { ...good, preset: { ...b, videoEncoder: "" } },
+      { ...good, preset: a },
+      { ...good, preset: { ...b, id: "" } },
+    ];
+    for (const entry of entries) {
+      expect(
+        validatePresetTestResults({ results: [entry] }),
+        JSON.stringify(entry),
+      ).toBeNull();
+      // One entry that is not valid makes the whole answer not valid.
+      expect(
+        validatePresetTestResults({
+          results: [{ presetId: "a", preset: a, result: good.result }, entry],
+        }),
+        JSON.stringify(entry),
+      ).toBeNull();
     }
   });
 });
@@ -391,8 +439,15 @@ describe("the client", () => {
   });
 
   it("reads the stored results from preset_test_results", async () => {
+    const stored = preset({ id: "a" });
     const invoke = vi.fn().mockResolvedValue({
-      results: [{ presetId: "a", result: { status: "failed", testedAt: TESTED_AT } }],
+      results: [
+        {
+          presetId: "a",
+          preset: stored,
+          result: { status: "failed", testedAt: TESTED_AT },
+        },
+      ],
     });
 
     const entries = await presetTestResults({
@@ -403,7 +458,11 @@ describe("the client", () => {
     });
 
     expect(entries).toEqual([
-      { presetId: "a", result: { status: "failed", testedAt: TESTED_AT } },
+      {
+        presetId: "a",
+        preset: stored,
+        result: { status: "failed", testedAt: TESTED_AT },
+      },
     ]);
     expect(invoke).toHaveBeenCalledWith(BACKEND_COMMANDS.PRESET_TEST_RESULTS);
 

@@ -198,8 +198,10 @@ export type EditorTestActionView = {
   disabled: boolean;
   /**
    * Why the button is off, shown in place of the status line, or null. A test runs the draft,
-   * so a draft that the editor could not save cannot be tested either: Rust validates it as a
-   * saved preset.
+   * and Rust validates it as a saved preset, so Test and Save share the validation of the
+   * fields: a draft whose fields the editor could not save cannot be tested either. The room
+   * check of a full library (`PresetLibraryView.saveNeedsRoom`, ADR 090) applies only to Save,
+   * so Test stays on in that state.
    */
   blocked: MessageView | null;
 };

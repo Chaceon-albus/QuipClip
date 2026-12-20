@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { decideSetupAutoTest } from "@/components/export/exportSetupPresenter";
 import type { UnlistenFn } from "@/lib/ipc";
 import {
   PresetTestError,
@@ -57,6 +58,16 @@ function response(value: PresetTestResult, stored = true): PresetTestResponse {
   return { result: value, stored };
 }
 
+/** An entry of `preset_test_results`: the result, with the preset of the file that gave it. */
+function entry(stored: Preset, value: PresetTestResult): PresetTestEntry {
+  return { presetId: stored.id, preset: stored, result: value };
+}
+
+/** The value that the store keeps for `entry(stored, value)`. */
+function kept(stored: Preset, value: PresetTestResult) {
+  return { result: value, fingerprint: presetTestFingerprint(stored) };
+}
+
 /** A promise with its two settle functions, for an IPC call that the test answers by hand. */
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -69,20 +80,26 @@ function deferred<T>() {
 }
 
 describe("refreshStored", () => {
-  it("publishes the stored results by preset id and counts the read", async () => {
+  it("publishes the stored results by preset id, with the number of the read", async () => {
+    const a = preset({ id: "a" });
     const store = createPresetTestStore({
-      presetTestResults: () =>
-        Promise.resolve([{ presetId: "a", result: result("passed", 100) }]),
+      presetTestResults: () => Promise.resolve([entry(a, result("passed", 100))]),
     });
     expect(store.getState().storedStatus).toBe("idle");
 
+    expect(store.getState().storedReadStarted).toBe(0);
+    expect(store.getState().storedReadPublished).toBe(0);
+
     const read = store.getState().refreshStored();
     expect(store.getState().storedStatus).toBe("loading");
+    // The number is set when the read starts, before Rust answers.
+    expect(store.getState().storedReadStarted).toBe(1);
+    expect(store.getState().storedReadPublished).toBe(0);
     await read;
 
-    expect(store.getState().stored).toEqual({ a: result("passed", 100) });
+    expect(store.getState().stored).toEqual({ a: kept(a, result("passed", 100)) });
     expect(store.getState().storedStatus).toBe("ready");
-    expect(store.getState().storedReads).toBe(1);
+    expect(store.getState().storedReadPublished).toBe(1);
   });
 
   it("lets only the newest read publish", async () => {
@@ -93,18 +110,22 @@ describe("refreshStored", () => {
 
     const older = store.getState().refreshStored();
     const newer = store.getState().refreshStored();
-    second.resolve([{ presetId: "new", result: result("passed", 200) }]);
+    expect(store.getState().storedReadStarted).toBe(2);
+    second.resolve([entry(preset({ id: "new" }), result("passed", 200))]);
     await newer;
-    first.resolve([{ presetId: "old", result: result("failed", 100) }]);
+    first.resolve([entry(preset({ id: "old" }), result("failed", 100))]);
     await older;
 
-    expect(store.getState().stored).toEqual({ new: result("passed", 200) });
-    expect(store.getState().storedReads).toBe(1);
+    expect(store.getState().stored).toEqual({
+      new: kept(preset({ id: "new" }), result("passed", 200)),
+    });
+    expect(store.getState().storedReadPublished).toBe(2);
   });
 
   it("keeps the earlier results on screen while a read runs, and empties them when it fails", async () => {
+    const a = preset({ id: "a" });
     const answers: Array<() => Promise<PresetTestEntry[]>> = [
-      () => Promise.resolve([{ presetId: "a", result: result("passed", 100) }]),
+      () => Promise.resolve([entry(a, result("passed", 100))]),
       () => Promise.reject(new PresetTestError("ffmpegPairMissing")),
     ];
     const store = createPresetTestStore({
@@ -114,12 +135,138 @@ describe("refreshStored", () => {
 
     const failing = store.getState().refreshStored();
     expect(store.getState().storedStatus).toBe("ready");
-    expect(store.getState().stored).toEqual({ a: result("passed", 100) });
+    expect(store.getState().stored).toEqual({ a: kept(a, result("passed", 100)) });
     await failing;
 
     expect(store.getState().storedStatus).toBe("error");
     expect(store.getState().stored).toEqual({});
-    expect(store.getState().storedReads).toBe(2);
+    expect(store.getState().storedReadPublished).toBe(2);
+  });
+
+  // ADR 090: a view that noted the newest started read decides only on a later read.
+  it("publishes a read that started before a moment with a number at or below the number noted then", async () => {
+    const before = deferred<PresetTestEntry[]>();
+    const after = deferred<PresetTestEntry[]>();
+    const answers = [before.promise, after.promise];
+    const store = createPresetTestStore({ presetTestResults: () => answers.shift()! });
+
+    const early = store.getState().refreshStored();
+    const noted = store.getState().storedReadStarted;
+    before.resolve([]);
+    await early;
+    expect(store.getState().storedReadPublished).toBeLessThanOrEqual(noted);
+
+    const late = store.getState().refreshStored();
+    expect(store.getState().storedReadStarted).toBeGreaterThan(noted);
+    after.resolve([]);
+    await late;
+    expect(store.getState().storedReadPublished).toBeGreaterThan(noted);
+  });
+});
+
+describe("storedReading (ADR 090)", () => {
+  it("is true from the start of a read until the newest read publishes", async () => {
+    const first = deferred<PresetTestEntry[]>();
+    const second = deferred<PresetTestEntry[]>();
+    const answers = [first.promise, second.promise];
+    const store = createPresetTestStore({ presetTestResults: () => answers.shift()! });
+    expect(store.getState().storedReading).toBe(false);
+
+    const older = store.getState().refreshStored();
+    expect(store.getState().storedReading).toBe(true);
+    const newer = store.getState().refreshStored();
+
+    // The superseded read settles first and publishes nothing, so the newer one still reads.
+    first.resolve([]);
+    await older;
+    expect(store.getState().storedReading).toBe(true);
+
+    second.resolve([]);
+    await newer;
+    expect(store.getState().storedReading).toBe(false);
+  });
+
+  it("ignores a superseded read that fails, and keeps waiting for the newer read", async () => {
+    const opening = deferred<PresetTestEntry[]>();
+    const older = deferred<PresetTestEntry[]>();
+    const newer = deferred<PresetTestEntry[]>();
+    const answers = [opening.promise, older.promise, newer.promise];
+    const store = createPresetTestStore({ presetTestResults: () => answers.shift()! });
+    const a = preset({ id: "a" });
+
+    const first = store.getState().refreshStored();
+    opening.resolve([entry(a, result("passed", 100))]);
+    await first;
+    const readAtOpen = store.getState().storedReadStarted;
+    const before = store.getState();
+    /** The decision of the setup step for `a`, opened after the first read. */
+    const decide = () => {
+      const state = store.getState();
+      return decideSetupAutoTest({
+        readAtOpen,
+        readPublished: state.storedReadPublished,
+        storedStatus: state.storedStatus,
+        storedReading: state.storedReading,
+        view: selectPresetTestView(state, a, a),
+        exportStatus: "idle",
+      });
+    };
+
+    const olderRun = store.getState().refreshStored();
+    const newerRun = store.getState().refreshStored();
+    // The older read fails while the newer one is in flight. It publishes nothing.
+    older.reject(new PresetTestError("ffmpegPairMissing"));
+    await olderRun;
+    expect(store.getState().storedReading).toBe(true);
+    expect(store.getState().storedReadPublished).toBe(before.storedReadPublished);
+    expect(store.getState().stored).toBe(before.stored);
+    expect(store.getState().storedStatus).toBe("ready");
+    expect(decide()).toBe("wait");
+
+    newer.resolve([entry(a, result("passed", 300))]);
+    await newerRun;
+    expect(store.getState().storedReading).toBe(false);
+    expect(store.getState().storedReadPublished).toBe(readAtOpen + 2);
+    expect(store.getState().stored).toEqual({ a: kept(a, result("passed", 300)) });
+    expect(decide()).toBe("skip");
+  });
+
+  it("is false after a read that failed", async () => {
+    const store = createPresetTestStore({
+      presetTestResults: () => Promise.reject(new PresetTestError("ffmpegPairMissing")),
+    });
+    const read = store.getState().refreshStored();
+    expect(store.getState().storedReading).toBe(true);
+    await read;
+    expect(store.getState().storedReading).toBe(false);
+    expect(store.getState().storedStatus).toBe("error");
+  });
+
+  it("is false when a new binary drops the read in flight, and true again for the next read", async () => {
+    const dropped = deferred<PresetTestEntry[]>();
+    const next = deferred<PresetTestEntry[]>();
+    const answers = [dropped.promise, next.promise];
+    const store = createPresetTestStore({ presetTestResults: () => answers.shift()! });
+    store.getState().noteBinary("old");
+    const droppedRun = store.getState().refreshStored();
+    expect(store.getState().storedReading).toBe(true);
+
+    // The dropped read publishes nothing, so it does not keep the flag true. The status keeps
+    // the setup step waiting until the read for the new binary publishes.
+    expect(store.getState().noteBinary("new")).toBe(true);
+    expect(store.getState().storedReading).toBe(false);
+    expect(store.getState().storedStatus).toBe("loading");
+    dropped.resolve([entry(preset(), result("passed", 200))]);
+    await droppedRun;
+    expect(store.getState().storedReading).toBe(false);
+    expect(store.getState().stored).toEqual({});
+
+    const reading = store.getState().refreshStored();
+    expect(store.getState().storedReading).toBe(true);
+    next.resolve([]);
+    await reading;
+    expect(store.getState().storedReading).toBe(false);
+    expect(store.getState().storedStatus).toBe("ready");
   });
 });
 
@@ -206,7 +353,7 @@ describe("a change of binary", () => {
     const store = createPresetTestStore({
       testPreset: () => Promise.resolve(response(result("passed", 300))),
       presetTestResults: () =>
-        Promise.resolve([{ presetId: preset().id, result: result("passed", 200) }]),
+        Promise.resolve([entry(preset(), result("passed", 200))]),
     });
     store.getState().noteBinary("old");
     await store.getState().refreshStored();
@@ -230,11 +377,15 @@ describe("a change of binary", () => {
     const pending = store.getState().refreshStored();
 
     store.getState().noteBinary("new");
-    read.resolve([{ presetId: preset().id, result: result("passed", 200) }]);
+    read.resolve([entry(preset(), result("passed", 200))]);
     await pending;
 
     expect(store.getState().stored).toEqual({});
-    expect(store.getState().storedReads).toBe(0);
+    expect(store.getState().storedReadPublished).toBe(0);
+    // The next read gets a number above the read that the switch dropped.
+    const next = store.getState().refreshStored();
+    expect(store.getState().storedReadStarted).toBeGreaterThan(1);
+    await next;
   });
 
   it("ignores the late result of a test that ran at the switch, and keeps the newer run", async () => {
@@ -303,7 +454,7 @@ describe("selecting what to show", () => {
   });
 
   it("shows the stored result of a saved preset as stored", () => {
-    const stored = { [saved.id]: result("failed", 100, "[error] x") };
+    const stored = { [saved.id]: kept(saved, result("failed", 100, "[error] x")) };
     expect(selectPresetTestView(state({ stored }), saved, saved)).toEqual({
       kind: "result",
       result: result("failed", 100, "[error] x"),
@@ -312,7 +463,7 @@ describe("selecting what to show", () => {
   });
 
   it("shows the stored result for a draft only while its tested fields are the stored ones", () => {
-    const stored = { [saved.id]: result("passed", 100) };
+    const stored = { [saved.id]: kept(saved, result("passed", 100)) };
     const renamed = preset({ name: "Renamed draft" });
     expect(selectPresetTestView(state({ stored }), renamed, saved).kind).toBe("result");
 
@@ -327,7 +478,7 @@ describe("selecting what to show", () => {
   });
 
   it("shows a run of this window while it runs, over every result", () => {
-    const stored = { [saved.id]: result("passed", 100) };
+    const stored = { [saved.id]: kept(saved, result("passed", 100)) };
     const runs = { [key]: { status: "running" as const, generation: 0 } };
     expect(selectPresetTestView(state({ stored, runs }), saved, saved)).toEqual({
       kind: "running",
@@ -342,21 +493,30 @@ describe("selecting what to show", () => {
     const own = { [key]: finished(result("failed", 200), false) };
     expect(
       selectPresetTestView(
-        state({ stored: { [saved.id]: result("passed", 100) }, runs: own }),
+        state({
+          stored: { [saved.id]: kept(saved, result("passed", 100)) },
+          runs: own,
+        }),
         saved,
         saved,
       ),
     ).toEqual({ kind: "result", result: result("failed", 200), stored: false });
     expect(
       selectPresetTestView(
-        state({ stored: { [saved.id]: result("passed", 300) }, runs: own }),
+        state({
+          stored: { [saved.id]: kept(saved, result("passed", 300)) },
+          runs: own,
+        }),
         saved,
         saved,
       ),
     ).toEqual({ kind: "result", result: result("passed", 300), stored: true });
     expect(
       latestPresetTestResult(
-        state({ stored: { [saved.id]: result("passed", 200) }, runs: own }),
+        state({
+          stored: { [saved.id]: kept(saved, result("passed", 200)) },
+          runs: own,
+        }),
         saved,
         saved,
       ),
@@ -384,14 +544,14 @@ describe("selecting what to show", () => {
     };
     expect(
       selectPresetTestView(
-        state({ stored: { [saved.id]: result("passed", 100) }, runs }),
+        state({ stored: { [saved.id]: kept(saved, result("passed", 100)) }, runs }),
         saved,
         saved,
       ),
     ).toEqual({ kind: "error", error });
     expect(
       selectPresetTestView(
-        state({ stored: { [saved.id]: result("passed", 200) }, runs }),
+        state({ stored: { [saved.id]: kept(saved, result("passed", 200)) }, runs }),
         saved,
         saved,
       ),
@@ -399,7 +559,7 @@ describe("selecting what to show", () => {
     // The other window tested later, and its stored result wins.
     expect(
       selectPresetTestView(
-        state({ stored: { [saved.id]: result("passed", 201) }, runs }),
+        state({ stored: { [saved.id]: kept(saved, result("passed", 201)) }, runs }),
         saved,
         saved,
       ),
@@ -407,6 +567,97 @@ describe("selecting what to show", () => {
     expect(selectPresetTestView(state({ runs }), saved, saved)).toEqual({
       kind: "error",
       error,
+    });
+  });
+});
+
+// ADR 090: each entry holds the preset of the file that gave it, and its result shows only for
+// a preset with the same tested fields.
+describe("a stored result of other tested fields (ADR 090)", () => {
+  const x264 = preset();
+  const x265 = preset({ videoEncoder: "libx265" });
+
+  async function storeAfterRead(entries: PresetTestEntry[]) {
+    const store = createPresetTestStore({
+      presetTestResults: () => Promise.resolve(entries),
+    });
+    await store.getState().refreshStored();
+    return store;
+  }
+
+  it("shows an entry whose preset differs only in fields that do not reach the test", async () => {
+    const store = await storeAfterRead([
+      entry(
+        preset({ name: "Renamed in the file", frameRate: { n: 25, d: 1 } }),
+        result("passed", 100),
+      ),
+    ]);
+    expect(selectPresetTestView(store.getState(), x264, x264)).toEqual({
+      kind: "result",
+      result: result("passed", 100),
+      stored: true,
+    });
+    expect(latestPresetTestResult(store.getState(), x264, x264)).toEqual(
+      result("passed", 100),
+    );
+  });
+
+  it("does not show an entry for the fields from before a change of the document of the window", async () => {
+    // The read returned the pass of libx264. The document of this window then changed the
+    // encoder to libx265, and the read that the new revision starts has not returned.
+    const store = await storeAfterRead([entry(x264, result("passed", 100))]);
+
+    expect(selectPresetTestView(store.getState(), x265, x265)).toEqual({
+      kind: "none",
+    });
+    expect(latestPresetTestResult(store.getState(), x265, x265)).toBeNull();
+    // The editor of a dirty draft that took the new encoder by the merge of ADR 088.
+    const draft = { ...x265, name: "Unsaved" };
+    expect(selectPresetTestView(store.getState(), draft, x265)).toEqual({
+      kind: "none",
+    });
+  });
+
+  it("does not show an entry that a newer file gave for the older fields of this window", async () => {
+    // Another copy wrote libx265 into the file and sent no event to this copy, whose document
+    // still holds libx264.
+    const store = await storeAfterRead([entry(x265, result("passed", 100))]);
+
+    expect(selectPresetTestView(store.getState(), x264, x264)).toEqual({
+      kind: "none",
+    });
+    expect(latestPresetTestResult(store.getState(), x264, x264)).toBeNull();
+  });
+
+  it("shows no result between a change of the encoder and the read for the new encoder", async () => {
+    const firstRead = deferred<PresetTestEntry[]>();
+    const secondRead = deferred<PresetTestEntry[]>();
+    const reads = [firstRead.promise, secondRead.promise];
+    const store = createPresetTestStore({ presetTestResults: () => reads.shift()! });
+
+    // P has a passing stored result for libx264.
+    const opening = store.getState().refreshStored();
+    firstRead.resolve([entry(x264, result("passed", 100))]);
+    await opening;
+    expect(latestPresetTestResult(store.getState(), x264, x264)).toEqual(
+      result("passed", 100),
+    );
+
+    // Another window changes the encoder of P to libx265, and this window takes the new
+    // document. The new revision starts a read. Until it returns, no result shows.
+    const reading = store.getState().refreshStored();
+    expect(selectPresetTestView(store.getState(), x265, x265)).toEqual({
+      kind: "none",
+    });
+    expect(latestPresetTestResult(store.getState(), x265, x265)).toBeNull();
+
+    // The read returns the stored result of libx265, and it shows.
+    secondRead.resolve([entry(x265, result("failed", 200, "[error] x"))]);
+    await reading;
+    expect(selectPresetTestView(store.getState(), x265, x265)).toEqual({
+      kind: "result",
+      result: result("failed", 200, "[error] x"),
+      stored: true,
     });
   });
 });

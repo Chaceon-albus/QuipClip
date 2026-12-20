@@ -13,6 +13,7 @@
 
 import { BACKEND_COMMANDS, invokeCommand, type BackendCommand } from "@/lib/ipc";
 import type { Preset } from "./types";
+import { isPreset } from "./validation";
 
 /** How a test ended, matching the Rust `PresetTestStatus` enum, in its order. */
 export const PRESET_TEST_STATUSES = [
@@ -64,6 +65,13 @@ export type PresetTestResponse = {
 /** The stored result of one preset of the settings document. */
 export type PresetTestEntry = {
   presetId: string;
+  /**
+   * The preset of the settings file that gave the entry, as Rust read it (ADR 090). Its `id` is
+   * `presetId`. The window can hold a document of another revision, so the result applies to a
+   * preset only when the fields that reach the test (`presetTestFingerprint`) are equal in this
+   * preset and in that preset.
+   */
+  preset: Preset;
   result: PresetTestResult;
 };
 
@@ -186,7 +194,9 @@ export function validatePresetTestResponse(value: unknown): PresetTestResponse |
 
 /**
  * Reads the result of `preset_test_results`, or returns null when it is not a list of entries
- * with a non-empty preset id and a valid result, each preset at most once.
+ * with a non-empty preset id, a valid preset (`isPreset`) whose `id` is that preset id, and a
+ * valid result, each preset at most once. One entry that is not valid makes the whole answer
+ * not valid (ADR 090).
  */
 export function validatePresetTestResults(value: unknown): PresetTestEntry[] | null {
   if (typeof value !== "object" || value === null) {
@@ -202,18 +212,20 @@ export function validatePresetTestResults(value: unknown): PresetTestEntry[] | n
     if (typeof item !== "object" || item === null) {
       return null;
     }
-    const { presetId, result } = item as Record<string, unknown>;
+    const { presetId, preset, result } = item as Record<string, unknown>;
     const validated = validatePresetTestResult(result);
     if (
       typeof presetId !== "string" ||
       presetId.length === 0 ||
       seen.has(presetId) ||
+      !isPreset(preset) ||
+      preset.id !== presetId ||
       validated === null
     ) {
       return null;
     }
     seen.add(presetId);
-    entries.push({ presetId, result: validated });
+    entries.push({ presetId, preset, result: validated });
   }
   return entries;
 }
@@ -350,7 +362,7 @@ export async function testPreset(
 
 /**
  * Invokes `preset_test_results` and returns the stored results of the presets of the settings
- * document, on the current binary.
+ * document, on the current binary, each with the preset that gave it.
  *
  * @throws PresetTestError when the backend rejects or returns a malformed result.
  */

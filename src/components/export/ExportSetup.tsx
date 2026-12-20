@@ -200,9 +200,12 @@ function SummaryRows({
  *
  * When the step opens, it reads the stored results, and it tests the selected preset once in
  * the background when that read finds no stored result for it (`decideSetupAutoTest`). It
- * decides once for each fingerprint of a preset on each binary, so a preset that the user selects
- * later is tested once as well. A background test is not announced; "Test Again" is. A result is
- * information: no state of it disables "Export…" (ADR 006).
+ * decides only on a read that started after it opened, not on a read that was in flight
+ * before. It decides once for each fingerprint of a preset on each binary, so a preset that the
+ * user selects later is tested once as well. It waits while a read of the stored results is in
+ * flight, such as the read that a new revision of the settings document starts (ADR 090). A
+ * background test is not announced; "Test Again" is. A result is information: no state of it
+ * disables "Export…" (ADR 006).
  */
 function PresetTestRow({
   preset,
@@ -217,7 +220,8 @@ function PresetTestRow({
       stored: state.stored,
       runs: state.runs,
       storedStatus: state.storedStatus,
-      storedReads: state.storedReads,
+      storedReadPublished: state.storedReadPublished,
+      storedReading: state.storedReading,
       generation: state.generation,
     })),
   );
@@ -227,11 +231,12 @@ function PresetTestRow({
   const statusId = useId();
   const { announcement, start } = usePresetTestAction();
 
-  // The count of published reads when the step opened. The read that the sync above starts is
-  // the first one with a higher count.
-  const readsAtOpenRef = useRef<number | null>(null);
-  if (readsAtOpenRef.current === null) {
-    readsAtOpenRef.current = presetTestStore.getState().storedReads;
+  // The number of the newest read that had started when the step opened. The read that the
+  // sync above starts gets a higher number. A read that was in flight before the step opened
+  // has this number or a lower one, so its result does not decide (ADR 090).
+  const readAtOpenRef = useRef<number | null>(null);
+  if (readAtOpenRef.current === null) {
+    readAtOpenRef.current = presetTestStore.getState().storedReadStarted;
   }
   // The presets that this opening decided about, by binary generation and fingerprint.
   const decidedRef = useRef(new Set<string>());
@@ -241,9 +246,10 @@ function PresetTestRow({
       return;
     }
     const decision = decideSetupAutoTest({
-      readsAtOpen: readsAtOpenRef.current ?? 0,
-      reads: testState.storedReads,
+      readAtOpen: readAtOpenRef.current ?? 0,
+      readPublished: testState.storedReadPublished,
       storedStatus: testState.storedStatus,
+      storedReading: testState.storedReading,
       view,
       exportStatus,
     });
@@ -258,7 +264,8 @@ function PresetTestRow({
     decisionKey,
     exportStatus,
     preset,
-    testState.storedReads,
+    testState.storedReadPublished,
+    testState.storedReading,
     testState.storedStatus,
     view,
   ]);

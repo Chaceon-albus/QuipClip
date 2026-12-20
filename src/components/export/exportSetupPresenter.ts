@@ -1282,9 +1282,17 @@ export type SetupAutoTestDecision = "wait" | "skip" | "run";
  * The step keeps one decision for each fingerprint of the preset on each binary, so a preset
  * that the user selects later is tested once too, and so is a preset after a change of binary.
  *
- * - `wait` until the read that the opening started has published (`reads` above
- *   `readsAtOpen`), and while a read for a new binary runs (`storedStatus` `loading`), so a
- *   result from an earlier opening or of the binary before never decides.
+ * - `wait` until a read that started after the opening has published (`readPublished` above
+ *   `readAtOpen`, the number of the newest read that had started when the step opened), while
+ *   a read for a new binary runs (`storedStatus` `loading`), and while a read of the stored
+ *   results is in flight (`storedReading`), so a result from an earlier opening or of the binary
+ *   before never decides. The read numbers, not a count of published reads, decide the first
+ *   rule: a read that was in flight when the step opened can publish before the read of the
+ *   opening starts, and it holds the file from before the opening (ADR 090). The last rule
+ *   covers a new revision of the document that changes the tested fields of the preset
+ *   (ADR 090): the stored result of the old fields no longer shows, and the revision starts a
+ *   read in the same call in which the settings store publishes it, so the step decides on the
+ *   result of that read.
  * - `skip` when the read failed, for example with no FFmpeg, when an export runs, when a test
  *   of the preset runs, and when the preset has a result that Rust stored.
  * - `run` otherwise: no result, a result that Rust did not store (an export overlapped it), or
@@ -1294,16 +1302,18 @@ export type SetupAutoTestDecision = "wait" | "skip" | "run";
  * preset and binary in that opening.
  */
 export function decideSetupAutoTest(input: {
-  readonly readsAtOpen: number;
-  readonly reads: number;
+  readonly readAtOpen: number;
+  readonly readPublished: number;
   readonly storedStatus: StoredPresetTestsStatus;
+  readonly storedReading: boolean;
   readonly view: PresetTestView;
   readonly exportStatus: ExportStatus;
 }): SetupAutoTestDecision {
   if (
-    input.reads <= input.readsAtOpen ||
+    input.readPublished <= input.readAtOpen ||
     input.storedStatus === "idle" ||
-    input.storedStatus === "loading"
+    input.storedStatus === "loading" ||
+    input.storedReading
   ) {
     return "wait";
   }

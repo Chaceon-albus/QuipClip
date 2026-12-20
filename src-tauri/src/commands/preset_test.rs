@@ -3,9 +3,11 @@
 //! `test_preset` runs the test of [`crate::ffmpeg::capabilities::preset_test`] for one preset
 //! object, which the Settings window sends as the draft in its editor, saved or not, and the
 //! export setup of the main window sends as the selected preset. Rust validates the preset with
-//! the validation of a saved preset first, so the editor cannot test a preset it could not save.
-//! `preset_test_results` reads the stored results for the presets of the settings document, on
-//! the binary that discovery finds now.
+//! the validation of a saved preset first, so Test and Save share the validation of the fields:
+//! the editor cannot test a preset whose fields it could not save. The room check of the library
+//! (ADR 090) applies only to Save, so a draft that a full library has no room for can still be
+//! tested. `preset_test_results` reads the stored results for the presets of the settings
+//! document, on the binary that discovery finds now.
 //!
 //! The test runs under the smoke-test lock of ADR 006, and never while an export runs (ADR 016):
 //! the two would compete for the encoder, and a test that competed reports a working preset as
@@ -108,17 +110,23 @@ impl PresetTestError {
 }
 
 /// The stored result of one preset of the settings document.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+///
+/// `preset` is the preset of the settings file that gave the entry, as this read found it
+/// (ADR 090). The window can hold a document of another revision, so it compares the fields
+/// that reach the test in this preset with the fields of the preset it shows, and it shows the
+/// result only when they are equal. It serializes in camelCase, as the settings document does.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PresetTestEntry {
     pub preset_id: String,
+    pub preset: Preset,
     pub result: PresetTestResult,
 }
 
 /// The result of [`preset_test_results`]: one entry for each preset of the settings document
 /// with a stored result on the current binary, in the order of the document. A preset with no
 /// stored result has no entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PresetTestResults {
     pub results: Vec<PresetTestEntry>,
@@ -196,7 +204,8 @@ pub async fn test_preset(
 }
 
 /// Read the stored results for the presets of the settings document, on the binary that
-/// discovery finds now.
+/// discovery finds now. Each entry holds the preset of the document that gave it
+/// ([`PresetTestEntry`]).
 #[tauri::command]
 pub async fn preset_test_results(app: AppHandle) -> Result<PresetTestResults, PresetTestError> {
     let app_data_directory = app
@@ -328,6 +337,7 @@ where
                 .find(|(stored_arguments, _)| *stored_arguments == arguments)
                 .map(|(_, result)| PresetTestEntry {
                     preset_id: preset.id.clone(),
+                    preset: preset.clone(),
                     result: result.clone(),
                 })
         })
@@ -335,8 +345,9 @@ where
     Ok(PresetTestResults { results })
 }
 
-/// Check `preset` with [`settings::validate_preset`], so a preset the editor could not save is
-/// not tested either.
+/// Check `preset` with [`settings::validate_preset`], so a preset whose fields the editor could
+/// not save is not tested either. This checks the preset alone, not the library: the room check
+/// of a full library (ADR 090) applies only to Save.
 fn validate_preset(preset: &Preset) -> Result<(), PresetTestError> {
     settings::validate_preset(preset)
         .map_err(|error| PresetTestError::with_detail(PresetTestErrorCode::InvalidPreset, error))
@@ -557,26 +568,41 @@ mod tests {
             serde_json::to_value(PresetTestError::new(PresetTestErrorCode::ExportRunning)).unwrap(),
             serde_json::json!({ "code": "exportRunning" })
         );
+        let h264 = seed("default-h264-mp4");
+        let results = serde_json::to_value(PresetTestResults {
+            results: vec![PresetTestEntry {
+                preset_id: "default-h264-mp4".to_owned(),
+                preset: h264.clone(),
+                result: PresetTestResult {
+                    status: PresetTestStatus::Passed,
+                    line: None,
+                    exit_code: None,
+                    tested_at: NOW,
+                },
+            }],
+        })
+        .unwrap();
+        // The preset of the entry has the wire shape of a preset of the settings document.
+        let mut document = serde_json::to_value(Settings {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            revision: 3,
+            ffmpeg_path: None,
+            presets: vec![h264],
+            active_preset_id: None,
+        })
+        .unwrap();
         assert_eq!(
-            serde_json::to_value(PresetTestResults {
-                results: vec![PresetTestEntry {
-                    preset_id: "default-h264-mp4".to_owned(),
-                    result: PresetTestResult {
-                        status: PresetTestStatus::Passed,
-                        line: None,
-                        exit_code: None,
-                        tested_at: NOW,
-                    },
-                }],
-            })
-            .unwrap(),
+            results,
             serde_json::json!({
                 "results": [{
                     "presetId": "default-h264-mp4",
+                    "preset": document["presets"][0].take(),
                     "result": { "status": "passed", "testedAt": NOW },
                 }],
             })
         );
+        assert_eq!(results["results"][0]["preset"]["videoEncoder"], "libx264");
+        assert!(results["results"][0]["preset"]["video_encoder"].is_null());
         assert_eq!(
             serde_json::to_value(PresetTested { origin: "settings" }).unwrap(),
             serde_json::json!({ "origin": "settings" })
@@ -898,6 +924,7 @@ mod tests {
         )
         .unwrap();
 
+        let renamed_copy = renamed.clone();
         let results = preset_test_results_with(
             &app_data,
             |_| loaded(vec![av1, h264.clone(), renamed, tuned]),
@@ -906,16 +933,20 @@ mod tests {
         )
         .unwrap();
 
+        // Each entry holds the preset of the document that gave it, so the copy holds its own
+        // id and name.
         assert_eq!(
             results,
             PresetTestResults {
                 results: vec![
                     PresetTestEntry {
                         preset_id: "default-h264-mp4".to_owned(),
+                        preset: h264.clone(),
                         result: warned.clone(),
                     },
                     PresetTestEntry {
                         preset_id: "copy".to_owned(),
+                        preset: renamed_copy,
                         result: warned,
                     },
                 ],

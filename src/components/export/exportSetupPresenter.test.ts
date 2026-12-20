@@ -5,15 +5,29 @@ import {
   presentPresetEncoderMark,
   presentPresetRowSummary,
 } from "@/components/settings/presetPresenter";
+import { subscribePresetTestSources } from "@/components/settings/presetTestSync";
 import type { ExportStreams } from "@/features/export/types";
+import type { UnlistenFn } from "@/lib/ipc";
+import { createFfmpegStore } from "@/features/ffmpeg/store";
 import type { FfmpegState } from "@/features/ffmpeg/types";
+import {
+  createPresetTestStore,
+  selectPresetTestView,
+  startPresetTestSync,
+} from "@/features/settings/presetTestStore";
+import { createSettingsStore } from "@/features/settings/store";
 import { SettingsError, type Preset, type Settings } from "@/features/settings/types";
 import { FRAME_RATE_CHOICES } from "@/features/settings/videoOutputChoices";
 import { en } from "@/i18n/locales/en";
 import { zhCN } from "@/i18n/locales/zh-CN";
 import { MILLISECONDS_TIMECODE_DISPLAY, type TimecodeDisplay } from "@/lib/timecode";
 import type { Pts, Rational, Segment } from "@/types/project";
-import { PresetTestError } from "@/features/settings/presetTest";
+import {
+  PresetTestError,
+  presetTestFingerprint,
+  type PresetTestEntry,
+  type PresetTestResult,
+} from "@/features/settings/presetTest";
 import {
   SUMMARY_FILE_NAME_MAX_GRAPHEMES,
   activeSourceDurationTicks,
@@ -1845,9 +1859,10 @@ describe("the preset test row of the setup step", () => {
 
 describe("decideSetupAutoTest", () => {
   const base = {
-    readsAtOpen: 3,
-    reads: 4,
+    readAtOpen: 3,
+    readPublished: 4,
     storedStatus: "ready" as const,
+    storedReading: false,
     view: { kind: "none" as const },
     exportStatus: "idle" as const,
   };
@@ -1874,11 +1889,19 @@ describe("decideSetupAutoTest", () => {
     ).toBe("run");
   });
 
-  it("waits for the read that this opening started, and for a read after a new binary", () => {
-    expect(decideSetupAutoTest({ ...base, reads: 3 })).toBe("wait");
-    expect(decideSetupAutoTest({ ...base, reads: 2 })).toBe("wait");
+  it("waits for a read that started after the opening, and for a read after a new binary", () => {
+    // The read whose outcome the store holds started before or at the opening.
+    expect(decideSetupAutoTest({ ...base, readPublished: 3 })).toBe("wait");
+    expect(decideSetupAutoTest({ ...base, readPublished: 2 })).toBe("wait");
     expect(decideSetupAutoTest({ ...base, storedStatus: "loading" })).toBe("wait");
     expect(decideSetupAutoTest({ ...base, storedStatus: "idle" })).toBe("wait");
+  });
+
+  it("waits while a read of the stored results is in flight (ADR 090)", () => {
+    expect(decideSetupAutoTest({ ...base, storedReading: true })).toBe("wait");
+    expect(
+      decideSetupAutoTest({ ...base, storedReading: true, view: storedPass }),
+    ).toBe("wait");
   });
 
   it("skips a preset that has a stored result or a test that runs", () => {
@@ -1889,6 +1912,193 @@ describe("decideSetupAutoTest", () => {
   it("skips when the stored results could not be read, and while an export runs", () => {
     expect(decideSetupAutoTest({ ...base, storedStatus: "error" })).toBe("skip");
     expect(decideSetupAutoTest({ ...base, exportStatus: "running" })).toBe("skip");
+  });
+});
+
+// ADR 090: a new revision of the document changes the tested fields of the preset of the step.
+// The stored result of the old fields no longer shows, and the read that the new revision starts
+// decides the test of the new fields.
+describe("the setup step after a new revision changes the tested fields of its preset", () => {
+  const x264 = createPreset({ id: "p", videoEncoder: "libx264" });
+  const x265 = createPreset({ id: "p", videoEncoder: "libx265" });
+  const TESTED_AT = 1_790_000_000;
+
+  /** Lets every queued promise and timer of the stores settle. */
+  function flush(): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  /**
+   * The stores of the main window: a settings store and the preset test store. Each read of the
+   * stored results waits until the test answers it. The fake Rust then returns a stored pass
+   * for each preset of the document whose tested fields are in `cache`, with that preset.
+   * `openStep` mounts a setup step, as `PresetTestRow` does: it notes the newest read that had
+   * started, and starts the sync on the two sources (`subscribePresetTestSources`). The event
+   * subscription of the sync resolves when the test calls `subscribed`, and the sync then
+   * starts the read of the opening.
+   */
+  function createMainWindow(cache: readonly Preset[]) {
+    const settings = createSettingsStore(
+      {},
+      {
+        status: "ready",
+        settings: {
+          schemaVersion: 5,
+          revision: 1,
+          presets: [x264],
+          activePresetId: "p",
+        },
+      },
+    );
+    const answers: Array<() => void> = [];
+    const store = createPresetTestStore({
+      presetTestResults: () => {
+        // Rust reads the file when the command runs.
+        const presets = settings.getState().settings?.presets ?? [];
+        return new Promise<PresetTestEntry[]>((resolve) => {
+          answers.push(() =>
+            resolve(
+              presets.flatMap((preset) =>
+                cache.some(
+                  (cached) =>
+                    presetTestFingerprint(cached) === presetTestFingerprint(preset),
+                )
+                  ? [{ presetId: preset.id, preset, result: pass() }]
+                  : [],
+              ),
+            ),
+          );
+        });
+      },
+    });
+    const openStep = () => {
+      const readAtOpen = store.getState().storedReadStarted;
+      let subscribed: () => void = () => undefined;
+      const subscription = new Promise<UnlistenFn>((resolve) => {
+        subscribed = () => resolve(() => undefined);
+      });
+      const stop = startPresetTestSync({
+        store,
+        subscribeTested: () => subscription,
+        ownLabel: "main",
+        subscribeSources: (handlers) =>
+          subscribePresetTestSources(handlers, {
+            settings,
+            ffmpeg: createFfmpegStore(),
+          }),
+      });
+      /** The decision of the step for `preset`, from the state that the step renders. */
+      const decide = (preset: Preset) => {
+        const state = store.getState();
+        return decideSetupAutoTest({
+          readAtOpen,
+          readPublished: state.storedReadPublished,
+          storedStatus: state.storedStatus,
+          storedReading: state.storedReading,
+          view: selectPresetTestView(state, preset, preset),
+          exportStatus: "idle",
+        });
+      };
+      return { decide, subscribed: () => subscribed(), stop };
+    };
+    /** Answers the reads in flight, and lets their results publish. */
+    const answerReads = async () => {
+      await flush();
+      for (const answer of answers.splice(0)) {
+        answer();
+      }
+      await flush();
+    };
+    return { settings, store, openStep, answerReads };
+  }
+
+  function pass(): PresetTestResult {
+    return { status: "passed", testedAt: TESTED_AT };
+  }
+
+  /** Another window changes the encoder of the preset to libx265, and this window adopts it. */
+  function changeEncoder(settings: ReturnType<typeof createMainWindow>["settings"]) {
+    settings.getState().adoptExternal({
+      schemaVersion: 5,
+      revision: 2,
+      presets: [x265],
+      activePresetId: "p",
+    });
+  }
+
+  it("waits for the read of the new revision, and skips the test when it finds a stored result", async () => {
+    const main = createMainWindow([x264, x265]);
+    const step = main.openStep();
+    step.subscribed();
+    expect(step.decide(x264)).toBe("wait");
+    await main.answerReads();
+    expect(step.decide(x264)).toBe("skip");
+
+    changeEncoder(main.settings);
+    // The read of the new revision is in flight, and the pass of libx264 no longer shows.
+    expect(main.store.getState().storedReading).toBe(true);
+    expect(selectPresetTestView(main.store.getState(), x265, x265)).toEqual({
+      kind: "none",
+    });
+    expect(step.decide(x265)).toBe("wait");
+
+    await main.answerReads();
+    expect(selectPresetTestView(main.store.getState(), x265, x265)).toEqual({
+      kind: "result",
+      result: pass(),
+      stored: true,
+    });
+    expect(step.decide(x265)).toBe("skip");
+    step.stop();
+  });
+
+  it("tests the new fields after the read of the new revision finds no stored result for them", async () => {
+    const main = createMainWindow([x264]);
+    const step = main.openStep();
+    step.subscribed();
+    await main.answerReads();
+    expect(step.decide(x264)).toBe("skip");
+
+    changeEncoder(main.settings);
+    expect(step.decide(x265)).toBe("wait");
+
+    await main.answerReads();
+    expect(step.decide(x265)).toBe("run");
+    step.stop();
+  });
+
+  it("decides on a read that started after a reopening, not on a read in flight before it", async () => {
+    const main = createMainWindow([x264, x265]);
+    const first = main.openStep();
+    first.subscribed();
+    await main.answerReads();
+    expect(first.decide(x264)).toBe("skip");
+
+    // A read for libx264 starts, such as for a test of the other window, and the step closes
+    // while it is in flight. The store of the window keeps the read.
+    void main.store.getState().refreshStored();
+    first.stop();
+
+    // The Settings window saves libx265, which has a stored pass. The main window adopts the
+    // document, and with no sync mounted, no read starts.
+    changeEncoder(main.settings);
+
+    // The step opens again. Its event subscription has not resolved, so its read has not
+    // started, and the read from before the opening publishes first.
+    const second = main.openStep();
+    await main.answerReads();
+    expect(main.store.getState().storedReading).toBe(false);
+    expect(selectPresetTestView(main.store.getState(), x265, x265)).toEqual({
+      kind: "none",
+    });
+    // That read holds the file from before the opening, so it does not decide.
+    expect(second.decide(x265)).toBe("wait");
+
+    // The read of the opening starts and finds the stored pass of libx265.
+    second.subscribed();
+    await main.answerReads();
+    expect(second.decide(x265)).toBe("skip");
+    second.stop();
   });
 });
 
