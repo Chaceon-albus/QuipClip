@@ -64,6 +64,8 @@ const APP_COMMANDS: &[&str] = &[
     "cancel_speech_model_install",
     "remove_speech_model",
     "speech_engine_status",
+    "start_speech_recognition",
+    "cancel_speech_recognition",
 ];
 
 fn main() {

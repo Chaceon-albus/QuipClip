@@ -133,6 +133,11 @@ pub fn run() {
         // result for the life of the process. The probe thread shares it with the command, so the
         // managed value is the `Arc`.
         .manage(Arc::new(speech::apple::service::ProbeService::for_worker()))
+        // The one slot of the recognitions of speech (ADR 085), apart from the other slots. The
+        // job threads share it with the commands, so the managed value is the `Arc`.
+        .manage(Arc::new(
+            speech::recognition::registry::RecognitionJobs::default(),
+        ))
         // The destination of the last published export. The show command reads the path from
         // here, so the web view names a run and never a path.
         .manage(commands::export_output::PublishedExports::default())
@@ -194,6 +199,13 @@ pub fn run() {
                 {
                     jobs.cancel_all(floor);
                 }
+                // And the recognition of speech of the old page (ADR 085).
+                if let Some(jobs) = webview
+                    .app_handle()
+                    .try_state::<Arc<speech::recognition::registry::RecognitionJobs>>()
+                {
+                    jobs.cancel_all(floor);
+                }
                 // The new page has a new recovery session, so each late command of the old page
                 // changes nothing (ADR 073). This only changes the token: it does not wait for a
                 // command that runs.
@@ -219,6 +231,7 @@ pub fn run() {
                 stop_preview_windows(window.app_handle());
                 stop_waveform_jobs(window.app_handle());
                 stop_loudness_jobs(window.app_handle());
+                stop_speech_recognition(window.app_handle());
                 if let Some(settings) = window
                     .app_handle()
                     .get_webview_window(SETTINGS_WINDOW_LABEL)
@@ -319,7 +332,9 @@ pub fn run() {
             commands::speech_model::start_speech_model_install,
             commands::speech_model::cancel_speech_model_install,
             commands::speech_model::remove_speech_model,
-            commands::speech_status::speech_engine_status
+            commands::speech_status::speech_engine_status,
+            commands::speech_recognition::start_speech_recognition,
+            commands::speech_recognition::cancel_speech_recognition
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -364,6 +379,7 @@ pub fn run() {
             stop_preview_windows(handle);
             stop_waveform_jobs(handle);
             stop_loudness_jobs(handle);
+            stop_speech_recognition(handle);
             stop_ffmpeg_install(handle);
             stop_speech_model_install(handle);
             stop_apple_speech_probe(handle);
@@ -377,6 +393,7 @@ pub fn run() {
             stop_preview_windows(handle);
             stop_waveform_jobs(handle);
             stop_loudness_jobs(handle);
+            stop_speech_recognition(handle);
             stop_ffmpeg_install(handle);
             stop_speech_model_install(handle);
             stop_apple_speech_probe(handle);
@@ -431,6 +448,19 @@ fn stop_waveform_jobs(handle: &tauri::AppHandle) {
 /// leaves is removed by the sweep of the export kind after 24 h.
 fn stop_loudness_jobs(handle: &tauri::AppHandle) {
     if let Some(jobs) = handle.try_state::<Arc<ffmpeg::loudness::registry::LoudnessJobs>>() {
+        jobs.close_for_exit();
+    }
+}
+
+/// Cancel the recognition of speech and refuse new ones (ADR 085, ADR 017 amendment). The cancel
+/// sends the kill to the audio process of FFmpeg and to the worker that the job holds, and does
+/// not wait for their end. A process that the job starts after the cancel gets the kill when the
+/// job takes it. A recognition writes no output file: it writes its work directory, and for an FLV
+/// source the shared keyframe cache (ADR 057), which it replaces in one atomic step. So the exit
+/// waits for nothing more and gives it no part of its budget. The system frees the shared lock of
+/// the model when the process of QuipClip ends.
+fn stop_speech_recognition(handle: &tauri::AppHandle) {
+    if let Some(jobs) = handle.try_state::<Arc<speech::recognition::registry::RecognitionJobs>>() {
         jobs.close_for_exit();
     }
 }
@@ -1270,6 +1300,10 @@ mod tests {
         // The state of the speech engines, for the Recognize Speech dialog (ADR 085,
         // `features/speech/client.ts`).
         "speech_engine_status",
+        // The recognition of speech of the export (`features/speech/recognition/client.ts`,
+        // ADR 085).
+        "start_speech_recognition",
+        "cancel_speech_recognition",
     ];
 
     /// The commands that the page of the Settings window calls: the settings file, its

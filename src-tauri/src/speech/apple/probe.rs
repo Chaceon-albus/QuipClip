@@ -16,10 +16,8 @@
 //! array and not an object, another locale or another order, and a locale that is installed and
 //! not supported. A refused output is a failed probe.
 
-use serde::de::{value::MapAccessDeserializer, Deserializer, MapAccess, Visitor};
+use crate::speech::json::Object;
 use serde::Deserialize;
-use std::fmt;
-use std::marker::PhantomData;
 
 /// The locales of the probe line, in their order: Chinese, English and Japanese (ADR 085, "The
 /// engines"). `workerLocales` of the worker holds the same list.
@@ -71,37 +69,6 @@ struct LocaleLine {
     locale: String,
     supported: bool,
     installed: bool,
-}
-
-/// A struct that is read from a JSON object only. The derived reader of serde also takes the
-/// fields in their order as a JSON array (`["probe",true,[...]]`), as
-/// `crate::project::SourceFingerprint` notes, and the worker never writes one.
-struct Object<T>(T);
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct ObjectOnly<T>(PhantomData<T>);
-
-        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectOnly<T> {
-            type Value = Object<T>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a JSON object")
-            }
-
-            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
-            }
-        }
-
-        deserializer.deserialize_map(ObjectOnly(PhantomData))
-    }
 }
 
 /// Reads the whole stdout of a probe. The error says why the output is not one probe line.

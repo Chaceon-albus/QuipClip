@@ -95,14 +95,18 @@ pub mod registry;
 pub mod verify;
 
 pub use arguments::{
-    build_arguments, build_audio_arguments, build_copy_arguments, build_frame_arguments,
-    build_measurement_arguments, check_command_line, encoder_graph, CopyOutput,
+    build_arguments, build_audio_arguments, build_audio_arguments_at, build_copy_arguments,
+    build_frame_arguments, build_measurement_arguments, build_measurement_arguments_at,
+    check_command_line, encoder_graph, CopyOutput,
 };
 pub use fsinspect::inspect_path;
 pub use graph::{build_audio_graph, build_filter_graph, build_video_graph};
 pub use inputs::{assign_inputs, InputAssignment, MAX_EXPORT_INPUTS};
 pub use output::PendingOutput;
-pub use plan::{build_plan, PathFacts, PathIdentity, PlanRequest, PlanSource, SegmentBoundary};
+pub use plan::{
+    build_plan, output_channel_count, PathFacts, PathIdentity, PlanRequest, PlanSource,
+    SegmentBoundary,
+};
 pub use process::{
     run_export_process, ExportProcessOutcome, ExportProcessRequest, ExportProcessStatus,
 };

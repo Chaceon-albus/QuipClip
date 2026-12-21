@@ -4,7 +4,7 @@
 - Date: 2026-09-06
 - Deciders: capric98
 - Amended by: ADR 027, ADR 043, ADR 046, ADR 049, ADR 050, ADR 055, ADR 056, ADR 059, ADR 061,
-  ADR 069
+  ADR 069, ADR 085
 
 ## Context
 
@@ -83,6 +83,13 @@ gone.
 (Added on 2026-11-05.) The same handler signals the cancel of the `ffmpeg` install of ADR 059,
 and it does not wait. The install writes into its `bin` directory only by a rename, so the
 handler gives it no part of the budget either.
+
+(Added on 2026-12-21.) The same handler signals the cancel of a recognition of speech and of the
+install of the speech model, and it kills a running probe of the Apple worker (ADR 085). It does
+not wait for them. A recognition writes no output file, and the system frees its shared lock of
+the model when QuipClip ends. The install changes a file of the model directory only by an atomic
+replace of `fsutil`, so a kill leaves at most a temporary file, which the cleanup at start removes
+(ADR 057). So the handler gives these jobs no part of the budget either.
 
 (Added on 2026-10-27.) Exports can wait in a queue (ADR 049). The handler first closes the
 queue: it refuses every later export and drops the exports that wait, with no event. Then it

@@ -13,6 +13,7 @@ import {
   effectiveStreamsDiffer,
   exportSourceIds,
   measurementScope,
+  recognitionScope,
   resolveEffectiveStreams,
   type ExportRequestParts,
 } from "./exportFlowController";
@@ -360,6 +361,33 @@ describe("the scope of the measurement (ADR 061)", () => {
   it("is null when no request can be built", () => {
     expect(measurementScope(parts({ segments: [] }))).toBeNull();
     expect(measurementScope(parts({ media: null }))).toBeNull();
+  });
+});
+
+describe("the scope of a recognition of speech (ADR 085)", () => {
+  it("is the scope of the measurement of the whole export, with video and audio", () => {
+    const whole = measurementScope(parts({ streams: "videoAndAudio" }));
+    // The streams of the parts and a scope of ADR 067 do not count: an empty list of segments
+    // builds no request, and the recognition reads the whole export.
+    const scope = recognitionScope(
+      parts({ streams: "audioOnly", scope: { kind: "list", record: [] } }),
+    );
+    expect(measurementScope(parts({ scope: { kind: "list", record: [] } }))).toBeNull();
+    expect(scope).toEqual(whole);
+    expect(scope?.streams).toBe("videoAndAudio");
+    expect(scope?.pieces).toHaveLength(2);
+  });
+
+  it("is null when the request cannot be built", () => {
+    expect(recognitionScope(parts({ segments: [] }))).toBeNull();
+  });
+
+  it("keeps the revision of each source, also after the user accepted a changed file", () => {
+    const scope = recognitionScope(parts({ skipSourceRevisionCheck: true }));
+    expect(scope?.sources[0].expectedRevision).toEqual({ size: 100, mtime: 7 });
+    expect(
+      measurementScope(parts({ skipSourceRevisionCheck: true }))?.sources[0],
+    ).not.toHaveProperty("expectedRevision");
   });
 });
 

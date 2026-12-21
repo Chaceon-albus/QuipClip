@@ -4,7 +4,7 @@
 - Date: 2026-11-22
 - Deciders: capric98
 - Amends: ADR 016, ADR 017, ADR 024, ADR 036, ADR 043, ADR 048, ADR 049, ADR 054
-- Amended by: ADR 070, ADR 080
+- Amended by: ADR 070, ADR 080, ADR 085
 
 ## Context
 
@@ -409,6 +409,9 @@ therefore never shorter. When the audio is shorter, the job ends `failed` with `
 - The job reads the cancel flag one last time before it frees the slot and sends the end
   message. A cancel before that read turns the message into `canceled`. A cancel after it cannot
   change the message. The page ignores the end of a measurement that it canceled.
+- (Changed on 2026-12-21.) The job also reads the cancel flag one last time when the system
+  refuses its thread. A cancel before that read gives `canceled`. Before this change, that case
+  gave `failed` with `commandExecutionFailed`.
 - After a cancel, the run waits neither for the exit of its process nor for its error output. It
   kills the process, and a process that has not ended goes to a thread that kills and reaps it.
 - The exit kills the process of the run. A probe of the preparation is not a process of the run:

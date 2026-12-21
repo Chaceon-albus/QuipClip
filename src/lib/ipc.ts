@@ -59,6 +59,12 @@ export const BACKEND_COMMANDS = {
   BUILD_INFO: "build_info",
   /** The state of each speech engine (ADR 085, `src/features/speech/client.ts`). */
   SPEECH_ENGINE_STATUS: "speech_engine_status",
+  /**
+   * The recognition of the speech of the export (ADR 085,
+   * `src/features/speech/recognition/client.ts`).
+   */
+  START_SPEECH_RECOGNITION: "start_speech_recognition",
+  CANCEL_SPEECH_RECOGNITION: "cancel_speech_recognition",
 } as const;
 
 export type BackendCommand = (typeof BACKEND_COMMANDS)[keyof typeof BACKEND_COMMANDS];

@@ -1,5 +1,6 @@
-//! The pure parts of a recognition (ADR 085): the parts that need no process, no thread, no file
-//! and no command. The job of a recognition calls them.
+//! A recognition of the speech of the export (ADR 085).
+//!
+//! The pure parts need no process, no thread, no file and no command:
 //!
 //! - [`mix`] makes the mono samples that a worker reads from the WAV of the audio process: the mean
 //!   of the channels at each time, limited to the range from -1 to 1 ("The audio of a
@@ -11,13 +12,24 @@
 //! - [`cues`] makes the cues from the segments of a worker ("The cues"), with the punctuation of
 //!   Unicode from [`punctuation`].
 //!
-//! The production code of the module holds no platform code, so it compiles on each target. Only
-//! the test code of `starts_measured` has a path for each platform.
+//! The other parts run a recognition, which `commands::speech_recognition` starts:
+//!
+//! - [`engine`] checks that the engine of a request is available, and makes the command of its
+//!   worker.
+//! - [`registry`] holds the one slot of the recognitions.
+//! - [`job`] runs the audio process of FFmpeg and the worker, and checks the conditions of a
+//!   recognition that worked.
+//!
+//! The production code of the pure parts holds no platform code. [`job`] has one path for each
+//! platform: the end of a process that the system holds no more (`ECHILD`) exists only on Unix.
 
 pub mod cues;
+pub mod engine;
 pub mod frame_rate;
+pub mod job;
 pub mod mix;
 pub mod punctuation;
+pub mod registry;
 pub mod starts;
 
 #[cfg(test)]

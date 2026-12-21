@@ -47,19 +47,47 @@ use super::apple::probe::{ProbeReport, LOCALES};
 use super::apple::service::ProbeOutcome;
 use super::apple::version::MacosVersion;
 use super::model::completion::ModelState;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// The most bytes of the `detail` of `probeFailed`. A longer cause is cut at a character and
 /// ends with `…`.
 pub const MAX_DETAIL: usize = 1024;
 
 /// A language of a recognition (ADR 085, "The engines"), with the code of its ISO 639-1 name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Language {
     Zh,
     En,
     Ja,
+}
+
+impl Language {
+    /// The place of the language in [`LOCALES`] and in the locales of a probe report.
+    #[must_use]
+    pub fn index(self) -> usize {
+        match self {
+            Self::Zh => 0,
+            Self::En => 1,
+            Self::Ja => 2,
+        }
+    }
+
+    /// The locale of the language that the Apple worker takes.
+    #[must_use]
+    pub fn locale(self) -> &'static str {
+        LOCALES[self.index()]
+    }
+
+    /// The code of the language that the transcribe worker takes.
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Zh => "zh",
+            Self::En => "en",
+            Self::Ja => "ja",
+        }
+    }
 }
 
 /// The languages in the order of [`LOCALES`].
@@ -250,6 +278,18 @@ mod tests {
             || ModelState::Missing,
         );
         (status.apple_speech, probed.get())
+    }
+
+    #[test]
+    fn each_language_has_its_place_its_locale_its_code_and_its_name() {
+        for (place, language) in LANGUAGES.into_iter().enumerate() {
+            assert_eq!(language.index(), place);
+            assert_eq!(language.locale(), LOCALES[place]);
+            let name = serde_json::to_value(language).unwrap();
+            assert_eq!(name, language.code());
+            assert_eq!(serde_json::from_value::<Language>(name).unwrap(), language);
+        }
+        assert!(serde_json::from_value::<Language>(serde_json::json!("de")).is_err());
     }
 
     #[test]

@@ -8,29 +8,30 @@
 //! ([`job::run`]). The progress and the end go to the page through the channel of the request, as
 //! the envelope of ADR 056 does.
 //!
-//! The measurement measures what the encoder of the export would receive, with a gain of 0:
+//! The measurement measures the output of the graph of the export, with a gain of 0, before any
+//! conversion that FFmpeg adds in front of the encoder (ADR 061):
 //!
 //! - With video, the audio process of ADR 043, with its graph and its command.
 //! - Without video, the graph of the one process, with `[a]` mapped to the WAV output of the audio
-//!   process ([`build_measurement_arguments`]).
+//!   process ([`build_measurement_arguments_at`](crate::ffmpeg::export::build_measurement_arguments_at)).
 //! - With video and no piece that reads an audio stream, no process. The encoder generates
 //!   silence, which has no gain (ADR 054), and the measurement ends complete with no values.
 //!
-//! The preparation is the preparation of an export with no destination ([`prepare_plan_with`]): it
-//! skips the checks of the output path and reserves no output file.
+//! The preparation is the preparation of an export with no destination
+//! ([`prepare_plan_with`](super::export::prepare_plan_with)): it skips the checks of the output
+//! path and reserves no output file.
 
+use super::audio_job::{
+    parse_object, prepare_audio_with, spawn_job, system_thread,
+    AudioPreparation as MeasurementPreparation, JobEnds, Places, PreparedAudio, StartJobThread,
+};
 use super::export::{
-    discover_for_export, prepare_on_helper, prepare_plan_with, validate_request_preset,
-    write_graph, ExportCommandError, ExportPieceWire, ExportSourceWire, GraphFileProbe,
-    PlanPreparation, PlanScope, PreparationLimits, PreparationStage, PreparationStageCell,
-    PreparedPlan,
+    discover_for_export, prepare_on_helper, validate_request_preset, ExportCommandError,
+    ExportPieceWire, ExportSourceWire, PlanScope, PreparationLimits,
 };
 use crate::app_cache::work::WorkDirectory;
-use crate::ffmpeg::export::graph_file::{probe_graph_file_option, GraphFile, AUDIO_GRAPH_FILE};
-use crate::ffmpeg::export::{
-    build_audio_arguments, build_audio_graph, build_measurement_arguments, check_command_line,
-    encoder_graph, ExportAudioMode, ExportErrorCode, ExportStreams,
-};
+use crate::ffmpeg::export::graph_file::probe_graph_file_option;
+use crate::ffmpeg::export::{ExportAudioMode, ExportErrorCode, ExportStreams};
 use crate::ffmpeg::loudness::job::{
     self, EndCode, EndMessage, LoudnessSink, Progress, RunOutcome, RunRequest,
 };
@@ -46,10 +47,19 @@ use crate::settings::Preset;
 use crate::time::Rational;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, State};
+
+// The tests of this module name these items through `super::*`. The steps that used them moved
+// to `audio_job`.
+#[cfg(test)]
+use super::export::PreparationStageCell;
+#[cfg(test)]
+use crate::ffmpeg::export::graph_file::AUDIO_GRAPH_FILE;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 /// The request of [`start_loudness_measurement`]: the fields of an export request that decide its
 /// audio (ADR 061), and the number of the request. It has no output path and no audio mode.
@@ -148,13 +158,6 @@ impl LoudnessSink for ChannelSink {
     }
 }
 
-/// The directories of the application that the preparation needs. A directory that the
-/// application cannot resolve ends the measurement with the code of the export preparation.
-struct Places {
-    app_data: Result<PathBuf, ExportErrorCode>,
-    cache: Result<PathBuf, ExportErrorCode>,
-}
-
 /// Everything that the job of one measurement owns.
 struct MeasurementJob {
     request: StartLoudnessRequest,
@@ -177,16 +180,7 @@ pub async fn start_loudness_measurement(
 ) -> Result<StartLoudnessResult, LoudnessStartError> {
     let request = parse_request(request)?;
     check_request(&request)?;
-    let places = Places {
-        app_data: app
-            .path()
-            .app_data_dir()
-            .map_err(|_| ExportErrorCode::AppDataUnavailable),
-        cache: app
-            .path()
-            .app_cache_dir()
-            .map_err(|_| ExportErrorCode::WorkDirectoryUnavailable),
-    };
+    let places = Places::of(&app);
     let handle = jobs.begin(request.sequence).map_err(refused)?;
     let job_id = handle.id;
     let job = MeasurementJob {
@@ -195,6 +189,7 @@ pub async fn start_loudness_measurement(
         preview_windows: preview_windows.inner().clone(),
     };
     spawn_measurement(
+        system_thread,
         jobs.inner().clone(),
         handle,
         Arc::new(ChannelSink(channel)),
@@ -203,17 +198,21 @@ pub async fn start_loudness_measurement(
     Ok(StartLoudnessResult { job_id })
 }
 
-/// Run `measure` on a thread of its own, and send its end message exactly once.
+/// Run `measure` on a thread of its own, and send its end message exactly once, with the rules of
+/// [`spawn_job`]:
 ///
 /// - A panic in `measure` ends the measurement as failed with `commandExecutionFailed`.
-/// - A cancel that came before the end message wins: the measurement ends as canceled, whatever
-///   `measure` gave. A cancel after the last read of the flag cannot change the message, as a
-///   cancel at the end of an export cannot (ADR 016).
+/// - A cancel that came before the last read of the cancel flag wins: the measurement ends as
+///   canceled, whatever `measure` gave. A cancel after that read cannot change the message, also
+///   when it comes before the end message goes, as a cancel at the end of an export cannot
+///   (ADR 016).
 /// - The slot is free before the end message goes. The page starts its next measurement when the
 ///   end arrives, and that start must find the slot free.
-/// - A thread that the system refuses frees the slot and ends the measurement as failed with
-///   `commandExecutionFailed`, before the command answers.
+/// - A thread that the system refuses ends the measurement before the command answers, after the
+///   last read of the flag and after the slot is free: as canceled when a cancel came before that
+///   read, else as failed with `commandExecutionFailed` (ADR 061).
 fn spawn_measurement<Measure>(
+    start: StartJobThread,
     jobs: Arc<LoudnessJobs>,
     handle: Arc<JobHandle>,
     sink: Arc<dyn LoudnessSink>,
@@ -221,69 +220,45 @@ fn spawn_measurement<Measure>(
 ) where
     Measure: FnOnce(&JobHandle, &dyn LoudnessSink) -> EndMessage + Send + 'static,
 {
-    let spawned = {
-        let jobs = jobs.clone();
-        let handle = handle.clone();
-        let sink = sink.clone();
-        std::thread::Builder::new()
-            .name("loudness-measure".to_owned())
-            .spawn(move || {
-                let message = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    measure(&handle, sink.as_ref())
-                }))
-                .unwrap_or_else(|payload| {
-                    let detail = payload
-                        .downcast_ref::<&str>()
-                        .map(|text| (*text).to_owned())
-                        .or_else(|| payload.downcast_ref::<String>().cloned());
-                    EndMessage::failed(
-                        EndCode::Preparation(ExportErrorCode::CommandExecutionFailed),
-                        detail,
-                    )
-                });
-                let message = if handle.is_canceled() {
-                    EndMessage::canceled()
-                } else {
-                    message
-                };
-                jobs.finish(handle.id);
-                sink.end(&message);
-            })
-    };
-    if let Err(error) = spawned {
-        jobs.finish(handle.id);
-        sink.end(&EndMessage::failed(
-            EndCode::Preparation(ExportErrorCode::CommandExecutionFailed),
-            Some(error.to_string()),
-        ));
-    }
+    let ender = Arc::clone(&sink);
+    spawn_job(
+        start,
+        "loudness-measure",
+        jobs,
+        handle,
+        JobEnds {
+            canceled: EndMessage::canceled,
+            failed: |detail| {
+                EndMessage::failed(
+                    EndCode::Preparation(ExportErrorCode::CommandExecutionFailed),
+                    detail,
+                )
+            },
+        },
+        (),
+        move |message: &EndMessage| ender.end(message),
+        move |handle, ()| measure(handle, sink.as_ref()),
+    );
 }
 
 /// Cancel the measurement `job_id`. The cancel sends the kill and does not wait. The job still
-/// sends its end message, as `canceled`.
+/// sends its one end message: `canceled` when the cancel came before the last read of the flag,
+/// else the end that the job had.
 #[tauri::command(async)]
 pub fn cancel_loudness_measurement(jobs: State<'_, Arc<LoudnessJobs>>, job_id: u64) {
     jobs.cancel(job_id);
 }
 
-/// Decode the request of [`start_loudness_measurement`]. No request, a value that is not a JSON
-/// object, and an object of the wrong shape are `invalidRequest`, with the fault as its
-/// diagnostic (ADR 011). The check of the object comes first, because serde also reads a struct
-/// from an array of its fields in their order.
+/// Decode the request of [`start_loudness_measurement`] ([`parse_object`]). No request, a value
+/// that is not a JSON object, and an object of the wrong shape are `invalidRequest`, with the
+/// fault as its diagnostic (ADR 011).
 fn parse_request(
     value: Option<serde_json::Value>,
 ) -> Result<StartLoudnessRequest, LoudnessStartError> {
-    let invalid = |detail: String| LoudnessStartError {
+    parse_object(value).map_err(|detail| LoudnessStartError {
         code: LoudnessStartErrorCode::InvalidRequest,
         detail: Some(detail),
-    };
-    let Some(value) = value else {
-        return Err(invalid("the command has no request".to_owned()));
-    };
-    if !value.is_object() {
-        return Err(invalid("the request is not a JSON object".to_owned()));
-    }
-    serde_json::from_value(value).map_err(|error| invalid(error.to_string()))
+    })
 }
 
 /// The checks of a request that need no read outside the process. A request that fails one holds
@@ -330,19 +305,6 @@ fn run_measurement(handle: &JobHandle, job: MeasurementJob, sink: &dyn LoudnessS
     finish_measurement(handle, prepared, sink, job::run)
 }
 
-/// The plain data [`prepare_measurement_with`] needs. The fields mean what the fields of
-/// `PrepareRequest` with the same names mean.
-#[derive(Clone, Copy)]
-struct MeasurementPreparation<'a> {
-    scope: PlanScope<'a>,
-    app_data_directory: &'a Path,
-    cache_directory: &'a Path,
-    cancel: &'a AtomicBool,
-    preview_windows: &'a PreviewWindows,
-    stage: &'a PreparationStageCell,
-    graph_file: &'a GraphFileProbe<'a>,
-}
-
 /// What a measurement runs after its preparation.
 #[derive(Debug)]
 struct PreparedMeasurement {
@@ -357,11 +319,13 @@ struct PreparedMeasurement {
     work: WorkDirectory,
 }
 
-/// Do every step that a measurement needs before its process starts.
-///
-/// The steps up to the plan are the steps of an export, with no destination
-/// ([`prepare_plan_with`]). Then the option probe of ADR 055, the graph file, and the command,
-/// which [`check_command_line`] checks as the export checks its commands.
+/// Do every step that a measurement needs before its process starts ([`prepare_audio_with`]):
+/// the steps of an export with no destination, then the option probe of ADR 055, the graph file,
+/// and the command, which `check_command_line` checks as the export checks its commands. The
+/// measurement reads the output of the graph of the export, at the rate and in the layout of the
+/// plan, so its command adds no `-ar`. It does not read the conversion that FFmpeg can add in
+/// front of an encoder that does not take that rate or layout: ADR 061 notes that a source at
+/// 44100 Hz reaches `libopus` at 48000 Hz.
 fn prepare_measurement_with<Discover, Probe, FirstPacket, RateAt, Gaps>(
     preparation: MeasurementPreparation<'_>,
     discover: Discover,
@@ -378,85 +342,25 @@ where
     RateAt: FnMut(&Path, &Path, u64, u32, &AtomicBool) -> Result<Option<u32>, ProbeError>,
     Gaps: FnMut(&Path, &Path, &AudioGapRead<'_>, &AtomicBool) -> Result<AudioFrames, ProbeError>,
 {
-    let MeasurementPreparation {
-        scope,
-        app_data_directory,
-        cache_directory,
-        cancel,
-        preview_windows,
-        stage,
-        graph_file,
-    } = preparation;
-    let canceled = || cancel.load(Ordering::SeqCst);
-    let PreparedPlan {
+    let PreparedAudio {
+        ffmpeg,
         plan,
-        inputs,
-        executables,
+        arguments,
         work,
-    } = prepare_plan_with(
-        PlanPreparation {
-            scope,
-            destination: None,
-            app_data_directory,
-            cache_directory,
-            cancel,
-            preview_windows,
-            stage,
-        },
+        channels: _,
+    } = prepare_audio_with(
+        preparation,
+        None,
         discover,
         probe,
         first_audio_packet,
         audio_sample_rate_at,
         audio_gaps,
     )?;
-    let expected_duration = plan.total_duration;
-    let with_video = plan.video.is_some();
-    // A plan with video in which no piece reads an audio stream has no audio process: the
-    // encoder generates the silence. A plan without video always has audio, because check 13 of
-    // the plan refuses one without an audio stream that holds packets.
-    if (with_video && !plan.separate_audio_process()) || plan.audio.is_none() {
-        return Ok(PreparedMeasurement {
-            ffmpeg: executables.ffmpeg,
-            arguments: None,
-            expected_duration,
-            work,
-        });
-    }
-
-    // Before the probe, which starts a process and can take up to 10 s.
-    if canceled() {
-        return Err(ExportCommandError::new(ExportErrorCode::Canceled));
-    }
-    stage.enter(PreparationStage::GraphFile);
-    let option =
-        graph_file(&executables.ffmpeg, &work, cancel).map_err(|error| match error.detail {
-            Some(detail) => ExportCommandError::with_detail(error.code, detail),
-            None => ExportCommandError::new(error.code),
-        })?;
-    stage.enter(PreparationStage::Arguments);
-    let file = GraphFile {
-        option,
-        name: AUDIO_GRAPH_FILE,
-    };
-    let (graph, arguments) = if with_video {
-        (
-            build_audio_graph(&plan, &inputs),
-            build_audio_arguments(&plan, &inputs, file),
-        )
-    } else {
-        (
-            encoder_graph(&plan, &inputs),
-            build_measurement_arguments(&plan, &inputs, file),
-        )
-    };
-    write_graph(&work, AUDIO_GRAPH_FILE, &graph)?;
-    check_command_line(&arguments).map_err(|detail| {
-        ExportCommandError::with_detail(ExportErrorCode::FfmpegSpawnFailed, detail)
-    })?;
     Ok(PreparedMeasurement {
-        ffmpeg: executables.ffmpeg,
-        arguments: Some(arguments),
-        expected_duration,
+        ffmpeg,
+        arguments,
+        expected_duration: plan.total_duration,
         work,
     })
 }
@@ -1162,10 +1066,24 @@ mod tests {
     fn end_of(
         measure: impl FnOnce(&JobHandle, &dyn LoudnessSink) -> EndMessage + Send + 'static,
     ) -> (EndMessage, Option<u64>) {
+        end_with(system_thread, false, measure)
+    }
+
+    /// [`end_of`], with the threads of `start`, and with a cancel before the start when `cancel`
+    /// is true.
+    fn end_with(
+        start: StartJobThread,
+        cancel: bool,
+        measure: impl FnOnce(&JobHandle, &dyn LoudnessSink) -> EndMessage + Send + 'static,
+    ) -> (EndMessage, Option<u64>) {
         let jobs = Arc::new(LoudnessJobs::default());
         let handle = jobs.begin(1).unwrap();
+        if cancel {
+            handle.signal();
+        }
         let (sender, receiver) = std::sync::mpsc::channel();
         spawn_measurement(
+            start,
             jobs.clone(),
             handle,
             Arc::new(Ends {
@@ -1184,6 +1102,26 @@ mod tests {
         ));
         assert_eq!(jobs.running(), None);
         end
+    }
+
+    #[test]
+    fn a_refused_thread_ends_the_measurement_canceled_after_a_cancel() {
+        use crate::commands::audio_job::tests::refused;
+        let measure =
+            |_: &JobHandle, _: &dyn LoudnessSink| -> EndMessage { unreachable!("no thread") };
+        let (end, running) = end_with(refused, false, measure);
+        assert_eq!(
+            end,
+            EndMessage::failed(
+                EndCode::Preparation(ExportErrorCode::CommandExecutionFailed),
+                Some("no thread".to_owned()),
+            )
+        );
+        assert_eq!(running, None);
+        // ADR 061: the last read of the flag also comes when the thread is refused.
+        let (end, running) = end_with(refused, true, measure);
+        assert_eq!(end, EndMessage::canceled());
+        assert_eq!(running, None);
     }
 
     #[test]

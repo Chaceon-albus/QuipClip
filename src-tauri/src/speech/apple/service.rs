@@ -358,6 +358,13 @@ impl ProbeService {
         }
     }
 
+    /// The result of the last probe that ended, or `None` when no probe ended yet. This starts no
+    /// probe and waits for none: a probe that runs now gives its result to a later call. A
+    /// recognition reads it before it starts the Apple worker (ADR 085, "The commands").
+    pub fn last_outcome(&self) -> Option<ProbeOutcome> {
+        self.lock().last.clone()
+    }
+
     /// The exit of the application (ADR 017, ADR 085): reserve no probe after this, and kill the
     /// process of the worker that the service knows. The service knows a process only after its
     /// publish. A probe that passed its look at the exit before this call can start its process
@@ -949,6 +956,23 @@ mod tests {
                 2
             ]
         );
+    }
+
+    #[test]
+    fn the_last_outcome_starts_no_probe_and_gives_the_result_of_the_last_one() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (_, log) = kept_log();
+        let service = Arc::new(
+            ProbeService::new(failing_launch(Arc::clone(&calls)), PROBE_LIMIT).with_log(log),
+        );
+        // No probe ended yet, and the read starts none.
+        assert_eq!(service.last_outcome(), None);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let first = service.outcome(false);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(service.last_outcome(), Some(first));
+        assert_eq!(service.last_outcome(), service.last_outcome());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

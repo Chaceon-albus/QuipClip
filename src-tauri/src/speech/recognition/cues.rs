@@ -53,13 +53,16 @@
 //!   must end 1 ms after its start and that end is after the start of the next cue, the next cue
 //!   starts at that end. So the first of two cues with the same start lasts 1 ms, the second
 //!   starts 1 ms later, and the cues never overlap, as the SubRip file of `save_subtitles` requires.
+//!   Rule 6 keeps each cue that it moves, also a cue that it moves past [`MAX_TIME_MS`].
 //!
 //! A time of a cue is a whole millisecond, because the SubRip file writes whole milliseconds and
 //! rule 6 counts 1 ms: a cue that lasts at least 1 ms here lasts at least 1 ms in the file. A time
 //! is the nearest millisecond of the `f64` value of seconds that the line gave. A decimal value
 //! that lies halfway between two milliseconds can have an `f64` value just under the half, so
 //! `0.5005` gives 500 ms. A time that is not more than 0, or that is NaN, becomes 0. A time
-//! later than [`MAX_TIME_MS`] becomes [`MAX_TIME_MS`].
+//! later than [`MAX_TIME_MS`] becomes [`MAX_TIME_MS`]. Rule 6 can still move a time past the cap,
+//! and the run of a recognition then fails (`job::run`), because the page requires a safe
+//! integer.
 //!
 //! The scans of the text of a segment take time in proportion to its length. Rule 2 reads each
 //! character of a sentence once. After `。` it reads all of a run of `.`, `!` and `?`, however
@@ -71,16 +74,20 @@
 //! starts, costs O(c log c) for c cues.
 
 use super::punctuation::is_punctuation;
+use crate::speech::json::objects;
 use serde::Deserialize;
 use std::ops::Range;
 
 /// The widest cue of rule 3, in the widths of that rule.
 pub const MAX_WIDTH: usize = 42;
 
-/// The cap on the times that come from a worker, in milliseconds: 2^53 ms, more than 285,000
-/// years. A later time of a worker becomes this time. Rule 6 can start a cue later than the cap,
-/// by 1 ms for each cue before it at most, and a `u64` holds that.
-pub const MAX_TIME_MS: u64 = 1 << 53;
+/// The cap on the times of the cues, in milliseconds: 2^53 - 1 ms, the largest safe integer of
+/// JavaScript (`Number.MAX_SAFE_INTEGER`), which the page requires of a time, and more than
+/// 285,000 years. A later time of a worker becomes this time. Rule 6 can move a cue past the cap:
+/// a cue with n cues before it starts at most n ms after the cap and ends at most n + 1 ms after
+/// it, which a `u64` holds. The run of a recognition fails with `workerFailed` when a cue ends
+/// after the cap (`job::run`).
+pub const MAX_TIME_MS: u64 = (1 << 53) - 1;
 
 /// An inclusive range of code points.
 type CodePoints = (char, char);
@@ -200,6 +207,8 @@ pub struct Segment {
     /// The whole text of the segment.
     pub text: String,
     /// The spans of the text, in the order of the text, or `None` when the line has no `spans`.
+    /// Each span must be a JSON object ([`objects`]).
+    #[serde(default, deserialize_with = "objects")]
     pub spans: Option<Vec<Span>>,
 }
 
@@ -280,7 +289,7 @@ fn milliseconds(seconds: f64) -> u64 {
         MAX_TIME_MS
     } else {
         // `as` gives 0 for NaN and for a value less than 0, and converts a whole number from 0 to
-        // 2^53 exactly.
+        // `MAX_TIME_MS` exactly.
         milliseconds as u64
     }
 }
@@ -623,6 +632,8 @@ fn order(mut cues: Vec<Cue>) -> Vec<Cue> {
         if let Some(next_start) = cues.get(index + 1).map(|next| next.start_ms) {
             cues[index].end_ms = cues[index].end_ms.min(next_start);
         }
+        // A cue with `index` cues before it starts at most `index` ms after the cap, so it ends
+        // at most `index` + 1 ms after the cap.
         let minimum = cues[index].start_ms.saturating_add(1);
         cues[index].end_ms = cues[index].end_ms.max(minimum);
     }
@@ -1432,6 +1443,40 @@ mod tests {
         assert_eq!(
             make_cues(&[segment(-5.0, 1e300, "a")]),
             [cue(0, MAX_TIME_MS, "a")]
+        );
+        // The cap is the largest safe integer of the page.
+        assert_eq!(MAX_TIME_MS, 9_007_199_254_740_991);
+        assert_eq!(milliseconds(9_007_199_254_740.0), 9_007_199_254_740_000);
+        assert_eq!(milliseconds(9.1e12), MAX_TIME_MS);
+    }
+
+    #[test]
+    fn rule_6_keeps_a_cue_that_it_moves_past_the_cap() {
+        // The job fails such a run, so no text is lost without a word.
+        assert_eq!(
+            order(vec![
+                cue(MAX_TIME_MS - 1, MAX_TIME_MS, "a"),
+                cue(MAX_TIME_MS - 1, MAX_TIME_MS, "b"),
+                cue(MAX_TIME_MS, MAX_TIME_MS, "c"),
+            ]),
+            [
+                cue(MAX_TIME_MS - 1, MAX_TIME_MS, "a"),
+                cue(MAX_TIME_MS, MAX_TIME_MS + 1, "b"),
+                cue(MAX_TIME_MS + 1, MAX_TIME_MS + 2, "c"),
+            ]
+        );
+        // A cue with no cue before it ends at most 1 ms after the cap: a segment at the cap
+        // lasts 1 ms past it, and a symbol stays.
+        assert_eq!(
+            make_cues(&[segment(1e13, 1.1e13, "♪")]),
+            [cue(MAX_TIME_MS, MAX_TIME_MS + 1, "♪")]
+        );
+        // A cue with n cues before it ends at most n + 1 ms after the cap.
+        let at_cap = |text: &str| cue(MAX_TIME_MS, MAX_TIME_MS, text);
+        let moved = order(vec![at_cap("a"), at_cap("b"), at_cap("c")]);
+        assert_eq!(
+            moved.iter().map(|cue| cue.end_ms).collect::<Vec<_>>(),
+            [MAX_TIME_MS + 1, MAX_TIME_MS + 2, MAX_TIME_MS + 3]
         );
     }
 

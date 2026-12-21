@@ -701,7 +701,7 @@ fn plan_audio(
 ) -> Result<(PlannedAudio, Vec<Option<SourceAudio>>), ExportErrorCode> {
     let mut source_audio = Vec::with_capacity(sources.len());
     let mut highest_rate: Option<u32> = None;
-    let mut widest: Option<&AudioProbe> = None;
+    let mut first: Option<&AudioProbe> = None;
     let mut layouts_differ = false;
     for source in sources {
         let Some(audio) = source.probe.audio.as_ref() else {
@@ -712,17 +712,13 @@ fn plan_audio(
             .sample_rate
             .ok_or(ExportErrorCode::SourceAudioRateUnknown)?;
         highest_rate = Some(highest_rate.map_or(sample_rate, |rate| rate.max(sample_rate)));
-        match widest {
-            None => widest = Some(audio),
-            Some(chosen) => {
-                if (&chosen.channel_layout, chosen.channels)
+        match first {
+            None => first = Some(audio),
+            Some(first) => {
+                if (&first.channel_layout, first.channels)
                     != (&audio.channel_layout, audio.channels)
                 {
                     layouts_differ = true;
-                }
-                // Strictly more, so an earlier source wins a tie.
-                if audio.channels.unwrap_or(0) > chosen.channels.unwrap_or(0) {
-                    widest = Some(audio);
                 }
             }
         }
@@ -734,7 +730,7 @@ fn plan_audio(
                 .then(|| silence_layout(preset.audio_channels, audio)),
         }));
     }
-    let (Some(highest_rate), Some(widest)) = (highest_rate, widest) else {
+    let (Some(highest_rate), Some(widest)) = (highest_rate, widest_audio(sources)) else {
         // The caller plans audio only when a source has an audio stream.
         return Err(ExportErrorCode::SourceHasNoAudio);
     };
@@ -780,6 +776,48 @@ fn plan_audio(
         },
         source_audio,
     ))
+}
+
+/// The audio stream of the source with the most channels among `sources`, the earlier source on a
+/// tie, or `None` when no source has an audio stream. A stream whose count ffprobe does not report
+/// counts as 0 channels.
+fn widest_audio<'a>(sources: &'a [PlanSource<'_>]) -> Option<&'a AudioProbe> {
+    sources
+        .iter()
+        .filter_map(|source| source.probe.audio.as_ref())
+        .fold(None, |widest: Option<&AudioProbe>, audio| match widest {
+            // Strictly more, so an earlier source wins a tie.
+            Some(chosen) if audio.channels.unwrap_or(0) <= chosen.channels.unwrap_or(0) => {
+                Some(chosen)
+            }
+            _ => Some(audio),
+        })
+}
+
+/// The count of channels of the audio that each chain of a plan with `audio` ends in, from the
+/// probes of its `sources`, or `None` when the probes do not give it. A recognition of speech
+/// checks the WAV of its audio process against it (ADR 085).
+///
+/// - The preset values `mono` and `stereo` have 1 and 2 channels.
+/// - The preset value `source` with [`PlannedAudio::output_layout`] has the layout of
+///   [`silence_layout`] for the widest source ([`silence_channel_count`]).
+/// - The preset value `source` without it has the layout that each source with an audio stream
+///   shares (`plan_audio`), so the count of that layout, as ffprobe reports it. `None` when
+///   ffprobe reports no count for it.
+#[must_use]
+pub fn output_channel_count(sources: &[PlanSource<'_>], audio: &PlannedAudio) -> Option<u32> {
+    match audio.output_channels {
+        AudioChannels::Mono => Some(1),
+        AudioChannels::Stereo => Some(2),
+        AudioChannels::Source => {
+            let widest = widest_audio(sources)?;
+            if audio.output_layout.is_some() {
+                silence_channel_count(widest)
+            } else {
+                widest.channels
+            }
+        }
+    }
 }
 
 /// The frame of one source as a player shows it (ADR 053): the coded size with the SAR and the
@@ -1138,6 +1176,27 @@ fn silence_layout(channels: AudioChannels, audio: &AudioProbe) -> String {
                     .map(|count| format!("{count}c"))
             })
             .unwrap_or_else(|| "stereo".to_owned()),
+    }
+}
+
+/// The count of channels of [`silence_layout`] for the preset value `source` and `audio`: the count
+/// that ffprobe reports for a plain name, the count of `<count>c`, or 2 for `stereo`. `None` for a
+/// plain name whose count ffprobe does not report: this module does not read the count from a
+/// name.
+fn silence_channel_count(audio: &AudioProbe) -> Option<u32> {
+    if audio
+        .channel_layout
+        .as_deref()
+        .is_some_and(is_plain_layout_name)
+    {
+        audio.channels
+    } else {
+        Some(
+            audio
+                .channels
+                .filter(|count| (1..=8).contains(count))
+                .unwrap_or(2),
+        )
     }
 }
 
@@ -4960,6 +5019,121 @@ mod tests {
         // Each source keeps its own rate as the unit of its ticks.
         assert_eq!(fixed.sources[0].audio.as_ref().unwrap().sample_rate, 44_100);
         assert_eq!(fixed.segments[0].audio_out_tick, Some(44_100));
+    }
+
+    #[test]
+    fn the_output_channel_count_is_the_count_of_the_layout_that_each_chain_ends_in() {
+        let with_audio = |audio: Option<AudioProbe>| MediaProbe {
+            audio,
+            ..sample_probe()
+        };
+        let pieces = [
+            piece(0, 0, 90_000),
+            piece(1, 0, 90_000),
+            piece(2, 0, 90_000),
+        ];
+        let count_of = |channels: AudioChannels, probes: &[MediaProbe]| {
+            let preset = Preset {
+                audio_channels: channels,
+                ..sample_preset()
+            };
+            let plan = plan_sources(
+                ExportStreams::VideoAndAudio,
+                probes,
+                &pieces[..probes.len()],
+                &preset,
+            )
+            .unwrap();
+            let frames = AudioFrames::default();
+            let sources: Vec<PlanSource<'_>> = probes
+                .iter()
+                .zip(SOURCES)
+                .map(|(probe, path)| PlanSource {
+                    path: Path::new(path),
+                    probe,
+                    audio_frames: &frames,
+                })
+                .collect();
+            output_channel_count(&sources, plan.audio.as_ref().unwrap())
+        };
+        let stream = |channels: Option<u32>, layout: Option<&str>| {
+            let mut audio = audio_stream(1, 48_000, 2, layout);
+            audio.channels = channels;
+            with_audio(Some(audio))
+        };
+        let mono = stream(Some(1), Some("mono"));
+        let stereo = stream(Some(2), Some("stereo"));
+        let surround = stream(Some(6), Some("5.1(side)"));
+
+        // The preset names the layout.
+        assert_eq!(
+            count_of(AudioChannels::Mono, std::slice::from_ref(&surround)),
+            Some(1)
+        );
+        assert_eq!(
+            count_of(AudioChannels::Stereo, std::slice::from_ref(&mono)),
+            Some(2)
+        );
+        // One shared layout: its count.
+        assert_eq!(
+            count_of(AudioChannels::Source, std::slice::from_ref(&mono)),
+            Some(1)
+        );
+        assert_eq!(
+            count_of(AudioChannels::Source, &[surround.clone(), surround.clone()]),
+            Some(6)
+        );
+        // Layouts that differ: the count of the widest, which the closing `aformat` names.
+        assert_eq!(
+            count_of(
+                AudioChannels::Source,
+                &[mono.clone(), stereo.clone(), with_audio(None)]
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            count_of(AudioChannels::Source, &[stereo.clone(), surround.clone()]),
+            Some(6)
+        );
+        // A layout without a plain name takes `<count>c`, and above 8 channels stereo.
+        assert_eq!(
+            count_of(
+                AudioChannels::Source,
+                &[
+                    mono.clone(),
+                    stream(Some(6), Some("6 channels (FL+FR+FC+LFE+SL+SR)"))
+                ]
+            ),
+            Some(6)
+        );
+        assert_eq!(
+            count_of(
+                AudioChannels::Source,
+                &[
+                    mono.clone(),
+                    stream(Some(10), Some("10 channels (FL+FR+...)"))
+                ]
+            ),
+            Some(2)
+        );
+        // A stream whose count ffprobe does not report counts as no channel.
+        assert_eq!(
+            count_of(
+                AudioChannels::Source,
+                &[mono.clone(), stream(None, Some("stereo"))]
+            ),
+            Some(1)
+        );
+        // A plain name whose count ffprobe does not report, and one shared layout without a
+        // count: the plan does not give the count.
+        assert_eq!(
+            count_of(
+                AudioChannels::Source,
+                &[stream(None, Some("quad")), stream(None, None)]
+            ),
+            None
+        );
+        assert_eq!(count_of(AudioChannels::Source, &[stream(None, None)]), None);
     }
 
     #[test]

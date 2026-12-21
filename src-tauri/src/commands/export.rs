@@ -82,13 +82,13 @@ use crate::ffmpeg::export::graph_file::{
 use crate::ffmpeg::export::inputs::check_runs;
 use crate::ffmpeg::export::{
     assign_inputs, build_arguments, build_audio_arguments, build_audio_graph, build_copy_arguments,
-    build_plan, check_command_line, encoder_graph, inspect_path, run_export_process,
-    verify_audio_output, verify_copied_audio_output, verify_copy_streams, AudioOutputMismatch,
-    CopyOutput, ExportAudioMode, ExportErrorCode, ExportPlan, ExportProcessOutcome,
-    ExportProcessRequest, ExportProcessStatus, ExportRegistry, ExportSlot, ExportStreams,
-    InputAssignment, PendingOutput, PlanRequest, PlanSource, ProgressSnapshot, SegmentBoundary,
-    Submission, WaitingRun, AUDIO_FILL_MIN_GAP_MILLISECONDS, MAX_EXPORT_INPUTS, MAX_EXPORT_PIECES,
-    SEEK_MARGIN_SECONDS,
+    build_plan, check_command_line, encoder_graph, inspect_path, output_channel_count,
+    run_export_process, verify_audio_output, verify_copied_audio_output, verify_copy_streams,
+    AudioOutputMismatch, CopyOutput, ExportAudioMode, ExportErrorCode, ExportPlan,
+    ExportProcessOutcome, ExportProcessRequest, ExportProcessStatus, ExportRegistry, ExportSlot,
+    ExportStreams, InputAssignment, PendingOutput, PlanRequest, PlanSource, ProgressSnapshot,
+    SegmentBoundary, Submission, WaitingRun, AUDIO_FILL_MIN_GAP_MILLISECONDS, MAX_EXPORT_INPUTS,
+    MAX_EXPORT_PIECES, SEEK_MARGIN_SECONDS,
 };
 use crate::ffmpeg::preview::PreviewWindows;
 use crate::ffmpeg::{
@@ -853,6 +853,9 @@ pub(super) struct PreparedPlan {
     /// The work directory (ADR 055). It holds the FLV heads of the plan, and it removes itself
     /// when it drops.
     pub(super) work: WorkDirectory,
+    /// The count of channels of the audio of the plan ([`output_channel_count`]), or `None` for a
+    /// plan without audio or when the probes do not give the count.
+    pub(super) audio_channels: Option<u32>,
 }
 
 /// Do the steps of preparation that an export and a measurement of its audio share (ADR 061), in
@@ -1120,11 +1123,16 @@ where
         let pieces = resolved.pieces_of(index).len();
         plan.sources[index].flv_input = flv_input.filter(|flv| flv.segment_offsets.len() == pieces);
     }
+    let audio_channels = plan
+        .audio
+        .as_ref()
+        .and_then(|audio| output_channel_count(&plan_sources, audio));
     Ok(PreparedPlan {
         plan,
         inputs,
         executables,
         work,
+        audio_channels,
     })
 }
 
@@ -1175,6 +1183,7 @@ where
         inputs,
         executables,
         work,
+        audio_channels: _,
     } = prepare_plan_with(
         PlanPreparation {
             scope: request.plan_scope(),
@@ -1206,7 +1215,9 @@ where
     let graph_option = if copies_audio_only {
         None
     } else {
-        // Before the probe, which starts a process and can take up to 10 s.
+        // Before the option probe of ADR 055. The probe gives the answer that it keeps for this
+        // binary with no process, or runs at most two attempts, each with the time limit
+        // `PROBE_TIMEOUT` of 10 s.
         if canceled() {
             return Err(ExportCommandError::new(ExportErrorCode::Canceled));
         }

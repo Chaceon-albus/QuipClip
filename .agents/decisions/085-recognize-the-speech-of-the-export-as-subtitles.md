@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-18
 - Deciders: capric98
-- Amends: ADR 017, ADR 018, ADR 026, ADR 038, ADR 057, ADR 074
+- Amends: ADR 017, ADR 018, ADR 026, ADR 038, ADR 057, ADR 061, ADR 074
 
 ## Context
 
@@ -393,6 +393,34 @@ goes to a thread that kills and reaps it later, and a thread that reads a pipe t
 stays behind. The job reads the cancel flag one last time before it frees the slot and the model
 lock and sends its end. A process or a thread that stays behind holds neither.
 
+(Changed on 2026-12-21.) The implementation makes these rules exact:
+
+- The job starts the worker first, so a worker that cannot start costs no run of FFmpeg. It
+  reads the cancel flag again before it starts FFmpeg.
+- The supervisor does not block on a process. It reads the cancel flag and polls each process
+  after each receive of at most 50 ms, and it handles at most 256 events of the threads between
+  two polls.
+- On a failure, the supervisor kills both processes.
+- The job releases a process only when the system confirms its end: an exit status, or `ECHILD`
+  on macOS. On Windows, a process whose status cannot be read stays with a thread that reaps it.
+- A `finished` line counts for condition 4 only when the audio of FFmpeg ended, and the job
+  wrote all of it to the worker, before the job read that line and before the worker ended. The
+  check can miss a worker that ends in the short time between the last look of the job and the
+  close of the stdin of the worker.
+- The run has no time limit of its own. A slow worker, or a worker that hangs, runs until it ends
+  or until a cancel. These waits have a bound of 2 s: a pipe that stays open after the exit of
+  its process, a worker that exits before it reads all the audio, and the reads of the audio of
+  FFmpeg after its exit, in total. The exit of a process after the end of its output, after
+  `finished`, or after a failed write to the worker has a bound of 5 s.
+- After a cancel or a failure, the job waits at most 2 s in total for the reader threads, not
+  2 s for each. A wait that started before the cancel or the failure keeps its first end. After
+  a cancel, the job does not wait for the error output.
+- The detail of a failure gives the reason, a line break, and the end of the error output of the
+  process that failed, at most 64 KiB. The job keeps at most 1024 bytes of the code and of the
+  detail of a `failed` line of the worker.
+- `progress` gives the last time that the worker gave, limited to the range from 0 to the
+  expected length.
+
 ### The audio of a recognition
 
 A recognition reads the audio of the whole export, as the loudness measurement does (ADR 061).
@@ -430,6 +458,11 @@ and the count of samples stays), and a sample that is not finite.
 
 A time of the worker is therefore a time of the audio of the export. A plan in which no piece
 reads an audio stream fails with `noAudio`.
+
+(Changed on 2026-12-21.) The format check of the WAV needs 32-bit float samples, 16000 Hz, and
+the channel count of the plan. With the preset `source`, the plan gives that count from the
+layout of the output, or from the layout that all the sources share. When ffprobe gives no count
+for that layout, the job accepts each count that the WAV reader accepts.
 
 **The start of each piece.** The job computes the start of each piece in the audio of the export
 from the plan, with the rule that the measurements of Facts agree with. The length of a piece is
@@ -532,6 +565,8 @@ Rust makes the cues from the segments of the worker. The rules are the same for 
   of Unicode 17.0 and white space. A cue with a symbol, such as `♪`, stays. When the minimum of
   1 ms makes a cue end after the start of the next cue, the next cue starts at that end. Cues
   with the same start keep the order of the worker.
+- Each time of a cue is at most 2^53 − 1 ms, the largest safe integer of JavaScript. A
+  recognition that gives a cue that ends later fails with `workerFailed`.
 
 ### The result
 
@@ -669,6 +704,32 @@ The jobs follow the rules of the loudness measurement for a page that loads agai
 window that closes: a close or a reload of the main window cancels the recognition, and a close
 or a reload of the Settings window cancels the model install.
 
+(Changed on 2026-12-21.) The implementation makes the codes exact:
+
+- The start refuses a request with `unsupportedTarget` on a target other than macOS,
+  `invalidRequest`, `busy`, `superseded`, `closed` or `engineUnavailable`. These refusals are
+  not ends of a job. The start takes the slot first and then checks the engine. A refusal of the
+  engine frees the slot and then the model lock.
+- The check of the engine: for `appleSpeech`, the version of macOS and the last result of the
+  probe service, with no new probe. For `funAsrNano`, the shared lock of the model, and then the
+  check that the model is available. When another task holds the exclusive lock of the model,
+  the start gives `busy`. The start never uses the other engine.
+- A job that started ends `finished`, `canceled`, or `failed`. The codes of `failed` are
+  `noAudio`, `engineUnavailable`, `workerStartFailed`, `workerFailed`, `modelLoadFailed`,
+  `audioFailed`, and the codes of the preparation of the loudness measurement that a
+  recognition can give. The code holds that list, and the page accepts only its codes. Rust
+  sends each other code of the preparation as `commandExecutionFailed`, with the code in the
+  detail.
+- A `failed` line of the worker gives `modelLoadFailed` for `modelLoadFailed`, and
+  `engineUnavailable` for `speechUnavailable` and `unsupportedLocale`. Each other code gives
+  `workerFailed`, with the code and the detail of the worker in the detail of the end.
+- A plan that the starts of the pieces cannot represent fails with `invalidSegment`, the code of
+  the preparation for such a plan.
+- A cancel after the last read of the cancel flag cannot change the end. The page ignores the
+  end of a recognition that it canceled.
+- The main window closes only at the exit of the application. Its close therefore closes the
+  slot of the recognitions, as the exit does.
+
 ### Cancel and exit
 
 A cancel of a recognition kills the FFmpeg process and the worker, with the rules of control of
@@ -696,6 +757,8 @@ running probe of the Apple worker. It does not wait for them.
   `<local_data>/bin`. It does both only while it holds the exclusive lock of the model, which it
   takes with no wait. When another process holds the lock, the cleanup skips both, because a
   slow download of the other process can be older than 24 hours.
+- (Added on 2026-12-21.) ADR 061: the job of the measurement also reads the cancel flag one
+  last time when the system refuses its thread. The job of a recognition shares that code.
 
 ### Checks of the bundle
 

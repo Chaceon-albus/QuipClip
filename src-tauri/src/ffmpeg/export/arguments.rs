@@ -398,7 +398,21 @@ pub fn build_audio_arguments(
     inputs: &InputAssignment,
     graph: GraphFile<'_>,
 ) -> Vec<String> {
-    let mut arguments = audio_pipe_arguments(plan, inputs, graph);
+    build_audio_arguments_at(plan, inputs, graph, None)
+}
+
+/// [`build_audio_arguments`], with the output option `-ar <sample_rate>` on the WAV output when
+/// `sample_rate` is given. A recognition of speech (ADR 085) asks for 16000 Hz: FFmpeg then
+/// converts the audio after the graph, so after `concat`, and the WAV keeps the channels of the
+/// export. `None` gives the command of [`build_audio_arguments`].
+#[must_use]
+pub fn build_audio_arguments_at(
+    plan: &ExportPlan,
+    inputs: &InputAssignment,
+    graph: GraphFile<'_>,
+    sample_rate: Option<u32>,
+) -> Vec<String> {
+    let mut arguments = audio_pipe_arguments(plan, inputs, graph, sample_rate);
     // The stand-in video, to an output that discards it. `rawvideo` is the encoder every build
     // has, and its frames are 2x2 pixels.
     push_pair(&mut arguments, "-map", "[pv]");
@@ -421,22 +435,36 @@ pub fn build_measurement_arguments(
     inputs: &InputAssignment,
     graph: GraphFile<'_>,
 ) -> Vec<String> {
+    build_measurement_arguments_at(plan, inputs, graph, None)
+}
+
+/// [`build_measurement_arguments`], with the output option `-ar <sample_rate>` on the WAV output
+/// when `sample_rate` is given, as [`build_audio_arguments_at`] adds it.
+#[must_use]
+pub fn build_measurement_arguments_at(
+    plan: &ExportPlan,
+    inputs: &InputAssignment,
+    graph: GraphFile<'_>,
+    sample_rate: Option<u32>,
+) -> Vec<String> {
     debug_assert!(
         plan.video.is_none(),
         "with video, the measurement runs the audio process itself"
     );
-    audio_pipe_arguments(plan, inputs, graph)
+    audio_pipe_arguments(plan, inputs, graph, sample_rate)
 }
 
 /// The arguments that write the `[a]` of `graph` to stdout as 32-bit float PCM in WAV: the flags,
 /// the inputs of the pieces that read an audio stream, the graph file, and the WAV output. The
 /// command of the audio process adds its output of the stand-in video
 /// ([`build_audio_arguments`]), and the command of the measurement of an export without video
-/// adds nothing ([`build_measurement_arguments`]).
+/// adds nothing ([`build_measurement_arguments`]). `sample_rate` adds the output option `-ar`
+/// after the codec, so FFmpeg converts the `[a]` of the graph to that rate.
 fn audio_pipe_arguments(
     plan: &ExportPlan,
     inputs: &InputAssignment,
     graph: GraphFile<'_>,
+    sample_rate: Option<u32>,
 ) -> Vec<String> {
     debug_assert!(
         !plan.segments.is_empty(),
@@ -457,6 +485,9 @@ fn audio_pipe_arguments(
     // ADR 061). The `ISFT` tag alone is short.
     push_pair(&mut arguments, "-map_metadata", "-1");
     push_pair(&mut arguments, "-c:a", AUDIO_PIPE_CODEC);
+    if let Some(rate) = sample_rate {
+        push_pair(&mut arguments, "-ar", &rate.to_string());
+    }
     push_pair(&mut arguments, "-f", AUDIO_PIPE_FORMAT);
     arguments.push("pipe:1".to_owned());
     arguments
@@ -4644,5 +4675,60 @@ mod tests {
             build_frame_arguments(&plan, Path::new("/out/.cover.png.tmp-1-0")),
             expected
         );
+    }
+
+    /// `plain` with `-ar <rate>` after the pair `-c:a pcm_f32le`, the one change that a sample
+    /// rate makes.
+    fn with_rate(plain: &[String], rate: &str) -> Vec<String> {
+        let codec = plain
+            .windows(2)
+            .position(|pair| pair == ["-c:a", AUDIO_PIPE_CODEC])
+            .expect("the WAV output names its codec");
+        let mut expected = plain.to_vec();
+        expected.splice(codec + 2..codec + 2, ["-ar".to_owned(), rate.to_owned()]);
+        expected
+    }
+
+    #[test]
+    fn a_sample_rate_adds_only_its_output_option_to_the_wav_output() {
+        // ADR 085: a recognition adds `-ar 16000` to the audio process of ADR 043, after the
+        // codec and before `-f wav pipe:1`, so FFmpeg converts the audio after the graph.
+        for shape in [Inputs::PerPiece, Inputs::PerSource] {
+            for count in [1, 3] {
+                let plan = fixture_plan(count);
+                let plain = build_audio_arguments(&plan, shape, AUDIO_GRAPH);
+                assert_eq!(
+                    super::build_audio_arguments_at(&plan, &shape.of(&plan), AUDIO_GRAPH, None),
+                    plain
+                );
+                let resampled = super::build_audio_arguments_at(
+                    &plan,
+                    &shape.of(&plan),
+                    AUDIO_GRAPH,
+                    Some(16_000),
+                );
+                assert_eq!(resampled, with_rate(&plain, "16000"));
+                let wav = resampled
+                    .windows(6)
+                    .position(|six| six == ["-c:a", "pcm_f32le", "-ar", "16000", "-f", "wav"])
+                    .expect("the rate is an option of the WAV output");
+                assert_eq!(resampled[wav + 6], "pipe:1");
+            }
+            let plan = audio_only_plan(2, Container::Mp4);
+            let plain = build_measurement_arguments(&plan, &shape.of(&plan), AUDIO_GRAPH);
+            assert_eq!(
+                super::build_measurement_arguments_at(&plan, &shape.of(&plan), AUDIO_GRAPH, None),
+                plain
+            );
+            assert_eq!(
+                super::build_measurement_arguments_at(
+                    &plan,
+                    &shape.of(&plan),
+                    AUDIO_GRAPH,
+                    Some(16_000)
+                ),
+                with_rate(&plain, "16000")
+            );
+        }
     }
 }

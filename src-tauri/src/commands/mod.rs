@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod audio_job;
 pub mod build_info;
 pub mod capabilities;
 pub mod cue_trace;
@@ -22,6 +23,7 @@ pub mod recovery;
 pub mod settings;
 pub mod settings_window;
 pub mod speech_model;
+pub mod speech_recognition;
 pub mod speech_status;
 pub mod waveform;
 pub mod window_border;

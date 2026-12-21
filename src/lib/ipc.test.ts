@@ -69,6 +69,16 @@ describe("Backend command parity", () => {
     );
     expect(missing).toEqual([]);
   });
+
+  it("names the two commands of the recognition of speech (ADR 085)", () => {
+    expect(BACKEND_COMMANDS.START_SPEECH_RECOGNITION).toBe("start_speech_recognition");
+    expect(BACKEND_COMMANDS.CANCEL_SPEECH_RECOGNITION).toBe(
+      "cancel_speech_recognition",
+    );
+    const registered = readRustRegisteredCommands();
+    expect(registered).toContain("start_speech_recognition");
+    expect(registered).toContain("cancel_speech_recognition");
+  });
 });
 
 describe("Backend event parity", () => {
