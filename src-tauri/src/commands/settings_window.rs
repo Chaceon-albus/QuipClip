@@ -197,6 +197,10 @@ pub enum SettingsSection {
     General,
     Ffmpeg,
     Presets,
+    /// The engines of speech recognition and the speech model (ADR 085). Only the page on macOS
+    /// shows this tab. Rust takes the name on each target, and the page on another target reads
+    /// a request of this tab as a request with no tab (`availableSettingsSection`).
+    Speech,
     /// The version and the source of the build (ADR 047).
     About,
 }
@@ -209,6 +213,7 @@ impl SettingsSection {
             "general" => Some(Self::General),
             "ffmpeg" => Some(Self::Ffmpeg),
             "presets" => Some(Self::Presets),
+            "speech" => Some(Self::Speech),
             "about" => Some(Self::About),
             _ => None,
         }
@@ -634,7 +639,7 @@ mod tests {
     };
 
     #[test]
-    fn the_four_section_names_parse_and_nothing_else_does() {
+    fn the_five_section_names_parse_and_nothing_else_does() {
         assert_eq!(
             SettingsSection::parse("general"),
             Some(SettingsSection::General)
@@ -648,10 +653,16 @@ mod tests {
             Some(SettingsSection::Presets)
         );
         assert_eq!(
+            SettingsSection::parse("speech"),
+            Some(SettingsSection::Speech)
+        );
+        assert_eq!(
             SettingsSection::parse("about"),
             Some(SettingsSection::About)
         );
-        for name in ["", "General", "FFmpeg", "preset", " presets", "About"] {
+        for name in [
+            "", "General", "FFmpeg", "preset", " presets", "About", "Speech", "speech ",
+        ] {
             assert_eq!(SettingsSection::parse(name), None, "{name:?}");
         }
     }
@@ -662,6 +673,7 @@ mod tests {
             SettingsSection::General,
             SettingsSection::Ffmpeg,
             SettingsSection::Presets,
+            SettingsSection::Speech,
             SettingsSection::About,
         ] {
             let wire = serde_json::to_value(section).expect("a section serializes");
@@ -688,6 +700,18 @@ mod tests {
             Err(SettingsWindowError::new(
                 SettingsWindowErrorCode::InvalidSection
             ))
+        );
+    }
+
+    /// The Speech tab of ADR 085. Rust takes it on each target, so an opener never fails on it.
+    #[test]
+    fn a_request_of_the_speech_tab_is_built_and_names_it_speech() {
+        let request = SettingsWindowRequest::from_arguments(Some("speech"), None)
+            .expect("the speech tab is a section");
+        assert_eq!(request.section, Some(SettingsSection::Speech));
+        assert_eq!(
+            serde_json::to_value(request).expect("a request serializes"),
+            serde_json::json!({ "section": "speech", "presetId": null })
         );
     }
 

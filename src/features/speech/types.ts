@@ -51,8 +51,9 @@ export type AppleSpeechReason = (typeof APPLE_SPEECH_REASONS)[number];
 export const MAX_APPLE_SPEECH_DETAIL = 1024;
 
 /**
- * The state of the Fun-ASR-Nano model on the disk: no model directory, a directory that holds no
- * available model (Remove Model can delete it), or an available model.
+ * The state of the Fun-ASR-Nano model on the disk: nothing at the place of the model directory;
+ * no available model, and QuipClip cannot confirm that the place is empty (Remove Model can delete
+ * what is there); or an available model.
  */
 export const SPEECH_MODEL_STATES = ["missing", "incomplete", "available"] as const;
 

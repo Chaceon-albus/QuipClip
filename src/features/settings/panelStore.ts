@@ -9,13 +9,46 @@
 import { useStore } from "zustand";
 import { createStore, type StoreApi } from "zustand/vanilla";
 
-/** The tabs of the Settings window, in display order. */
-export const SETTINGS_SECTIONS = ["general", "ffmpeg", "presets", "about"] as const;
+/**
+ * The tabs of the Settings window, in display order. The Speech tab shows only on macOS
+ * (`settingsSectionsOf`).
+ */
+export const SETTINGS_SECTIONS = [
+  "general",
+  "ffmpeg",
+  "presets",
+  "speech",
+  "about",
+] as const;
 
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
 
 /** The section the window shows before any caller has chosen one. */
 export const DEFAULT_SETTINGS_SECTION: SettingsSection = "general";
+
+/**
+ * The tabs that the Settings window shows, in display order: each tab on macOS, and each tab but
+ * Speech on another platform, where QuipClip recognizes no speech (ADR 085).
+ */
+export function settingsSectionsOf(macOS: boolean): readonly SettingsSection[] {
+  return macOS
+    ? SETTINGS_SECTIONS
+    : SETTINGS_SECTIONS.filter((section) => section !== "speech");
+}
+
+/**
+ * The tab that a request or a tab change of the window may show: `section` when the window shows
+ * that tab on this platform, else null. A request of the Speech tab on a platform other than
+ * macOS then reads as a request with no tab, so the window keeps the tab that shows.
+ */
+export function availableSettingsSection(
+  section: SettingsSection | null,
+  macOS: boolean,
+): SettingsSection | null {
+  return section !== null && settingsSectionsOf(macOS).includes(section)
+    ? section
+    : null;
+}
 
 /**
  * Type guard for a section value that arrives as a plain string, such as the value that a

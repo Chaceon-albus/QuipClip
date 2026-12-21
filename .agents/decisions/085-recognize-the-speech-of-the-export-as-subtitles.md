@@ -274,6 +274,29 @@ directory, and that the user can download the model again. The tab offers Remove
 when the directory exists and the model is not available, so the user can delete a damaged
 install.
 
+(Changed on 2026-12-21.) The implementation adds these rules to the Speech tab:
+
+- The Settings window also calls `speech_model_offer`. It gives the consent dialog the model
+  name, the authors, the licence and its URL, the download size, the hosts and the model
+  directory, as `ffmpeg_download_offer` does for ADR 059. It reads no file and takes no lock. Its
+  error codes are `unsupportedTarget`, `appDataUnavailable` and `commandExecutionFailed`.
+- The consent dialog also says that the install replaces the model files that are already in
+  the directory.
+- The event `speech:engines-changed` of another QuipClip process does not reach this process. So
+  the tab reads the state of the engines, with no probe, when it becomes visible and when the
+  Settings window gets the focus again.
+- Rust sends `speech:engines-changed` before the end message of an install or a removal. So the
+  tab reads the state again after each end. An `installed` end, an `alreadyInstalled` end and a
+  successful removal confirm a model state. The tab shows the confirmed state until a read that
+  the tab asked for after the end gives a state. A failed read keeps the confirmed state.
+- While the tab reads the offer, it offers no removal. A removal, or a change to another tab,
+  drops a read of the offer that has not ended, so its answer opens no dialog. A change to
+  another tab also closes the consent dialog and the removal confirmation.
+- Rust reads the cancel flag of the install for the last time before the install step. So the
+  tab offers no cancel during that step.
+- On a target other than macOS, the Settings window has no Speech tab. A request for the section
+  `speech` changes no section.
+
 ### The library
 
 `src-tauri/Cargo.toml` gets the dependencies `transcribe-cpp = "=0.6.0"` and

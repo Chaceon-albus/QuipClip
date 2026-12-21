@@ -735,6 +735,8 @@ export const en = {
       general: "General",
       ffmpeg: "FFmpeg",
       presets: "Export Presets",
+      // The tab of the speech recognition engines and of the speech model (ADR 085). macOS only.
+      speech: "Speech",
       about: "About",
     },
     resetDamaged: "Reset Settings",
@@ -876,6 +878,125 @@ export const en = {
         gpl2: "GPL version 2 or later",
         lgpl3: "LGPL version 3 or later",
         lgpl2: "LGPL version 2.1 or later",
+      },
+    },
+    // The engines of the Speech tab (ADR 085). The tab shows one radio button for each engine,
+    // with its state line under its name.
+    speech: {
+      section: "Speech Recognition",
+      hint: "Select the engine that recognizes speech. When that engine is not available and the other engine is, QuipClip uses the other engine.",
+      // The names of the two engines. "Fun-ASR-Nano" is the name of the model and stays as it is.
+      engine: {
+        appleSpeech: "macOS Speech Recognition",
+        funAsrNano: "Fun-ASR-Nano",
+      },
+      // The state line of an engine that is available.
+      available: "Available",
+      // The state line of an engine that is not available. The first five are the reasons of
+      // macOS Speech Recognition, the last two of Fun-ASR-Nano.
+      reason: {
+        macosVersionUnknown:
+          "Not available. QuipClip could not read the version of macOS.",
+        macosTooOld: "Not available. This engine needs macOS 26 or later.",
+        // Show Details below it gives the cause in English.
+        probeFailed:
+          "Not available. QuipClip could not check the speech recognition of macOS.",
+        speechUnavailable:
+          "Not available. macOS reports that its speech recognition is not available on this Mac.",
+        noSupportedLocale:
+          "Not available. On this Mac, macOS Speech Recognition does not support Chinese, English or Japanese.",
+        modelMissing: "Not available. The model is not installed.",
+        // The state `incomplete` of the model: see `settings.speechModel.state.incomplete`.
+        modelIncomplete: "Not available. QuipClip could not verify the model.",
+      },
+      // While the first read of the state of the engines runs.
+      loading: "Checking the speech recognition engines…",
+      loadFailed:
+        "QuipClip could not read the state of the speech recognition engines.",
+      // Below the radio buttons.
+      noEngine: "No engine is available, so QuipClip cannot recognize speech.",
+      // Below the radio buttons, when the engine that the user selected is not available. The
+      // key is the engine that QuipClip uses in its place.
+      fallback: {
+        appleSpeech:
+          "The engine that you selected is not available, so QuipClip uses macOS Speech Recognition.",
+        funAsrNano:
+          "The engine that you selected is not available, so QuipClip uses Fun-ASR-Nano.",
+      },
+      // They match `settings.ffmpegDownload.details`.
+      details: {
+        show: "Show Details",
+        hide: "Hide Details",
+      },
+    },
+    // The model of Fun-ASR-Nano on the Speech tab (ADR 085): its state, its download and its
+    // removal. The download follows the download of FFmpeg, so the texts follow
+    // `settings.ffmpegDownload`.
+    speechModel: {
+      section: "Fun-ASR-Nano Model",
+      hint: "The Fun-ASR-Nano engine needs this model. QuipClip downloads it only when you ask.",
+      state: {
+        available: "The model is installed.",
+        missing: "The model is not installed.",
+        // QuipClip could not confirm that the model is available, and could not confirm that
+        // the model folder is absent.
+        incomplete: "QuipClip could not verify the model installation.",
+      },
+      // Reads the offer and opens the consent dialog.
+      download: "Download Model…",
+      // Opens the confirmation of the removal.
+      remove: "Remove Model…",
+      // The read of the offer failed. A message of `speechModelInstallError` follows.
+      offerFailed: "QuipClip could not prepare the download.",
+      dialog: {
+        title: "Download the Model",
+        // {{name}} is the name of the model, such as "Fun-ASR-Nano-2512 Q8_0". {{authors}} are
+        // its authors, such as "Tongyi Lab, Alibaba Group". The folder follows on its own line.
+        intro:
+          "QuipClip downloads the model {{name}} by {{authors}}. It checks the files and puts them in this folder:",
+        // Follows the folder, on its own line.
+        replaces: "QuipClip replaces the model files that are already in that folder.",
+        // The host names follow, one on each line, such as "hf-mirror.com".
+        hosts: "For each file, QuipClip tries these hosts in this order:",
+        size: "Download size: {{size}}",
+        // {{license}} is the name of the licence, in English, such as "FunASR Model Open Source
+        // License Agreement 1.1".
+        license: "License: {{license}}",
+        // The URL of the text of the licence follows on its own line, as text that the user can
+        // select and copy.
+        licenseUrl: "You can read the license at this address:",
+        close: "If you close the Settings window, the download stops.",
+        confirm: "Download",
+      },
+      phase: {
+        preparing: "Preparing the download…",
+        download: "Downloading the model: {{received}} of {{total}}",
+        install: "Installing the model…",
+      },
+      // The accessible name of the progress bar.
+      progress: "Download progress",
+      cancel: "Cancel Download",
+      canceling: "Canceling…",
+      canceled: "The download was canceled.",
+      installed: "QuipClip downloaded and installed the model.",
+      // A message of `speechModelInstallError` follows. It does not show for
+      // `alreadyInstalled`, whose message shows alone.
+      failed: "QuipClip did not install the model.",
+      retry: "Try Again",
+      // They match `settings.ffmpegDownload.details`.
+      details: {
+        show: "Show Details",
+        hide: "Hide Details",
+      },
+      removing: "Removing the model…",
+      // Only a screen reader speaks it.
+      removed: "QuipClip removed the model.",
+      // A message of `speechModelRemoveError` follows.
+      removeFailed: "QuipClip could not remove the model.",
+      removeDialog: {
+        title: "Remove the model?",
+        body: "QuipClip will delete the model folder and everything in it. If a file or link is at that place, QuipClip deletes it. You can download the model again later.",
+        confirm: "Remove",
       },
     },
     preset: {
@@ -1221,6 +1342,42 @@ export const en = {
     versionCheckFailed: "The downloaded programs did not pass the version check.",
     canceled: "You canceled the download.",
     commandExecutionFailed: "QuipClip could not run the download.",
+    invalidResponse: "QuipClip received an answer that it cannot read.",
+  },
+  // The errors of the offer and of the download of the speech model (ADR 085). The keys are the
+  // codes of `SPEECH_MODEL_INSTALL_ERROR_CODES`, and `invalidResponse`. The texts follow
+  // `ffmpegInstallError`.
+  speechModelInstallError: {
+    unsupportedTarget: "QuipClip cannot download the model on this system.",
+    // Another task holds the lock of the model, also in another copy of QuipClip (ADR 085,
+    // "The model lock").
+    busy: "Another task of this or another running copy of QuipClip is using the model. Try again when that task ends.",
+    alreadyInstalled:
+      "The model is already installed, so QuipClip did not download it.",
+    appDataUnavailable: "The application data directory is unavailable.",
+    workDirectoryUnavailable:
+      "QuipClip could not make a temporary folder for the download.",
+    networkFailed: "QuipClip could not get the file from the server.",
+    // The detail gives the status, such as 404.
+    httpStatus: "The download server returned an error.",
+    sizeMismatch: "The downloaded file does not have the expected size.",
+    hashMismatch: "The downloaded file does not have the expected checksum.",
+    writeFailed: "QuipClip could not write the model to the disk.",
+    canceled: "The download was canceled.",
+    // The offer can also give it, before the user agreed to a download.
+    commandExecutionFailed: "QuipClip could not complete the request.",
+    invalidResponse: "QuipClip received an answer that it cannot read.",
+  },
+  // The errors of the removal of the speech model (ADR 085). The keys are the codes of
+  // `SPEECH_MODEL_REMOVE_ERROR_CODES`, and `invalidResponse`.
+  speechModelRemoveError: {
+    unsupportedTarget: "QuipClip cannot remove the model on this system.",
+    // The same text as `speechModelInstallError.busy`.
+    busy: "Another task of this or another running copy of QuipClip is using the model. Try again when that task ends.",
+    appDataUnavailable: "The application data directory is unavailable.",
+    // The detail names the file or the step that failed.
+    removeFailed: "QuipClip could not complete the removal.",
+    commandExecutionFailed: "QuipClip could not run the removal.",
     invalidResponse: "QuipClip received an answer that it cannot read.",
   },
   settingsError: {

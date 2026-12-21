@@ -28,7 +28,7 @@
 //! reaches the install. A test checks the embedded file against the record.
 
 use crate::download::PinnedFile;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::OnceLock;
@@ -72,8 +72,9 @@ pub struct Model {
     pub files: Files,
 }
 
-/// The licence of a model.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// The licence of a model. It also serializes with the same field names, as a part of the offer
+/// of the download (`speech_model_offer`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct License {
     pub name: String,

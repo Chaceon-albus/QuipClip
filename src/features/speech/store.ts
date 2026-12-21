@@ -17,6 +17,14 @@
  * costs little: Rust gives a request that comes while a probe runs the result of that probe, so a
  * read behind a refresh would wait for the same probe in Rust.
  *
+ * Each read gets a number when it is asked, 1 for the first and one more for each next read, and
+ * the state that the store keeps carries the number of the read that gave it. Because the reads
+ * end in the order in which they were asked, that number only rises. The Speech tab of the
+ * Settings window compares it with the number of the first read asked after an operation on the
+ * model ended, to know whether the page asked for the read that gave a state before or after that
+ * operation ended (`features/speech/model/store.ts`). The number does not tell when Rust read the
+ * disk: a read asked before the end can wait behind another read and reach Rust after the end.
+ *
  * On a target other than macOS, Rust refuses with `unsupportedTarget`, and the phase is
  * `unsupported`.
  */
@@ -49,6 +57,13 @@ export interface SpeechEngineState {
   readonly phase: SpeechEnginePhase;
   /** The rejection of the last read, when it failed. */
   readonly error: SpeechStatusError | null;
+  /**
+   * The number of the read that gave `status`, or of the read that found a target with no speech
+   * recognition. 0 before the first such answer. A read that fails keeps it.
+   */
+  readonly statusRead: number;
+  /** The number of the last read that was asked. 0 before the first read. */
+  readonly requestedReads: number;
   /**
    * True while a read with refresh waits or is in flight: the Apple worker can be in a probe.
    */
@@ -87,11 +102,16 @@ export function createSpeechEngineStore(
     ((refresh: boolean) => speechEngineStatus(refresh));
   // The reads with refresh that wait or are in flight.
   let refreshes = 0;
+  // The number of the last read that was asked (module comment).
+  let requested = 0;
   // Settles when the last read that was asked ends. It never rejects.
   let queue: Promise<unknown> = Promise.resolve();
 
   return createStore<SpeechEngineStoreState>()((set) => {
-    const send = async (refresh: boolean): Promise<SpeechEngineStatus | null> => {
+    const send = async (
+      refresh: boolean,
+      readNumber: number,
+    ): Promise<SpeechEngineStatus | null> => {
       let answer: SpeechEngineStatus | null = null;
       let failure: SpeechStatusError | null = null;
       try {
@@ -103,10 +123,17 @@ export function createSpeechEngineStore(
         refreshes--;
       }
       if (answer !== null) {
-        set({ status: answer, phase: "ready", error: null, refreshing: refreshes > 0 });
+        set({
+          status: answer,
+          statusRead: readNumber,
+          phase: "ready",
+          error: null,
+          refreshing: refreshes > 0,
+        });
       } else if (failure?.code === "unsupportedTarget") {
         set({
           status: null,
+          statusRead: readNumber,
           phase: "unsupported",
           error: failure,
           refreshing: refreshes > 0,
@@ -121,16 +148,18 @@ export function createSpeechEngineStore(
       if (refresh) {
         refreshes++;
       }
+      const readNumber = ++requested;
       // Take the place in the queue before the listeners hear of the read. A read that a
       // listener asks for then comes after this one, and a listener that throws does not stop
       // this read, so `send` still counts the refresh as ended.
-      const result = queue.then(() => send(refresh));
+      const result = queue.then(() => send(refresh, readNumber));
       // `send` catches the error of the read. A listener of the store that throws must still
       // not stop the reads after it.
       queue = result.catch(() => undefined);
       set((state) => ({
         phase: state.phase === "idle" ? "loading" : state.phase,
         refreshing: refreshes > 0,
+        requestedReads: readNumber,
       }));
       return result;
     };
@@ -140,6 +169,8 @@ export function createSpeechEngineStore(
       phase: "idle",
       error: null,
       refreshing: false,
+      statusRead: 0,
+      requestedReads: 0,
       load: () => request(false),
       refresh: () => request(true),
     };

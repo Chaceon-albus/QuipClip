@@ -227,6 +227,56 @@ describe("the store of the speech engines", () => {
     expect(store.getState().error?.code).toBe("unsupportedTarget");
   });
 
+  it("numbers the reads in the order of the requests, and keeps the number of the state", async () => {
+    const reads = deferredReads();
+    const store = createSpeechEngineStore({ speechEngineStatus: reads.read });
+    expect(store.getState()).toMatchObject({ statusRead: 0, requestedReads: 0 });
+    const first = store.getState().load();
+    const second = store.getState().refresh();
+    const third = store.getState().load();
+    // Each read gets its number when it is asked, before it is sent.
+    expect(store.getState()).toMatchObject({ statusRead: 0, requestedReads: 3 });
+    await flushPromises();
+    reads.calls[0].resolve(status("missing"));
+    await first;
+    expect(store.getState()).toMatchObject({
+      status: status("missing"),
+      statusRead: 1,
+      requestedReads: 3,
+    });
+    await flushPromises();
+    // A read that fails keeps the state and its number.
+    reads.calls[1].reject({ code: "commandExecutionFailed" });
+    await second;
+    expect(store.getState()).toMatchObject({
+      status: status("missing"),
+      statusRead: 1,
+    });
+    await flushPromises();
+    reads.calls[2].resolve(status("available"));
+    await third;
+    expect(store.getState()).toMatchObject({
+      status: status("available"),
+      statusRead: 3,
+      requestedReads: 3,
+    });
+  });
+
+  it("gives the number of the read that found no speech recognition", async () => {
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(status("missing"))
+      .mockRejectedValueOnce({ code: "unsupportedTarget" });
+    const store = createSpeechEngineStore({ speechEngineStatus: read });
+    await store.getState().load();
+    await store.getState().load();
+    expect(store.getState()).toMatchObject({
+      status: null,
+      statusRead: 2,
+      phase: "unsupported",
+    });
+  });
+
   it("is ready again after an answer that follows a failure", async () => {
     const read = vi
       .fn()

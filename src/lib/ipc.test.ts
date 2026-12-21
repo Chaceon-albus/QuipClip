@@ -79,6 +79,26 @@ describe("Backend command parity", () => {
     expect(registered).toContain("start_speech_recognition");
     expect(registered).toContain("cancel_speech_recognition");
   });
+
+  it("names the four commands of the speech model (ADR 085)", () => {
+    expect(BACKEND_COMMANDS.SPEECH_MODEL_OFFER).toBe("speech_model_offer");
+    expect(BACKEND_COMMANDS.START_SPEECH_MODEL_INSTALL).toBe(
+      "start_speech_model_install",
+    );
+    expect(BACKEND_COMMANDS.CANCEL_SPEECH_MODEL_INSTALL).toBe(
+      "cancel_speech_model_install",
+    );
+    expect(BACKEND_COMMANDS.REMOVE_SPEECH_MODEL).toBe("remove_speech_model");
+    const registered = readRustRegisteredCommands();
+    for (const command of [
+      "speech_model_offer",
+      "start_speech_model_install",
+      "cancel_speech_model_install",
+      "remove_speech_model",
+    ]) {
+      expect(registered).toContain(command);
+    }
+  });
 });
 
 describe("Backend event parity", () => {

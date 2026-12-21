@@ -60,6 +60,14 @@ export const BACKEND_COMMANDS = {
   /** The state of each speech engine (ADR 085, `src/features/speech/client.ts`). */
   SPEECH_ENGINE_STATUS: "speech_engine_status",
   /**
+   * The offer, the install and the removal of the speech model, on the Speech tab of the
+   * Settings window (ADR 085, `src/features/speech/model/client.ts`).
+   */
+  SPEECH_MODEL_OFFER: "speech_model_offer",
+  START_SPEECH_MODEL_INSTALL: "start_speech_model_install",
+  CANCEL_SPEECH_MODEL_INSTALL: "cancel_speech_model_install",
+  REMOVE_SPEECH_MODEL: "remove_speech_model",
+  /**
    * The recognition of the speech of the export (ADR 085,
    * `src/features/speech/recognition/client.ts`).
    */

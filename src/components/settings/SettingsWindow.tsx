@@ -14,8 +14,10 @@ import { isInOpenDialog, toPromptFocusTarget } from "@/components/common/focusTa
 import { Notice } from "@/components/common/Notice";
 import { Button } from "@/components/ui/button";
 import {
+  availableSettingsSection,
   isSettingsSection,
   settingsPanelStore,
+  settingsSectionsOf,
   useSettingsPanelStore,
   type SettingsSection,
 } from "@/features/settings/panelStore";
@@ -27,6 +29,7 @@ import {
 import { reportSettingsWindowDraft } from "@/features/settings/settingsWindowDraft";
 import { settingsStore, useSettingsStore } from "@/features/settings/store";
 import { startEventListener } from "@/lib/ipc";
+import { isMacOS } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 import {
   CLEAN_PRESET_DRAFT_GUARD,
@@ -45,9 +48,19 @@ import {
   PresetLibrarySection,
   type PresetSelectionRequest,
 } from "./PresetLibrarySection";
+import { SpeechSection } from "./SpeechSection";
+
+/** True on macOS. The platform does not change while the window lives. */
+const MACOS = isMacOS();
+
+/**
+ * True when the window shows the Speech tab: on macOS only, where QuipClip recognizes speech
+ * (ADR 085).
+ */
+const SPEECH_TAB_SHOWN = settingsSectionsOf(MACOS).includes("speech");
 
 const handleSectionChange = (value: string) => {
-  if (isSettingsSection(value)) {
+  if (isSettingsSection(value) && availableSettingsSection(value, MACOS) !== null) {
     settingsPanelStore.getState().setSection(value);
   }
 };
@@ -334,8 +347,10 @@ export function SettingsWindow() {
     () =>
       startSettingsWindowRequestListener({
         onRequest: (request: SettingsWindowRequest) => {
-          if (request.section !== null) {
-            settingsPanelStore.getState().setSection(request.section);
+          // A request of the Speech tab on a platform with no such tab keeps the tab that shows.
+          const section = availableSettingsSection(request.section, MACOS);
+          if (section !== null) {
+            settingsPanelStore.getState().setSection(section);
           }
           if (request.presetId !== null) {
             setSelectionRequest({ presetId: request.presetId });
@@ -383,6 +398,9 @@ export function SettingsWindow() {
           <SettingsTab value="general">{t("settings.tab.general")}</SettingsTab>
           <SettingsTab value="ffmpeg">{t("settings.tab.ffmpeg")}</SettingsTab>
           <SettingsTab value="presets">{t("settings.tab.presets")}</SettingsTab>
+          {SPEECH_TAB_SHOWN && (
+            <SettingsTab value="speech">{t("settings.tab.speech")}</SettingsTab>
+          )}
           <SettingsTab value="about">{t("settings.tab.about")}</SettingsTab>
         </TabsPrimitive.List>
 
@@ -438,6 +456,11 @@ export function SettingsWindow() {
               selectionRequest={selectionRequest}
             />
           </SettingsPanel>
+          {SPEECH_TAB_SHOWN && (
+            <SettingsPanel value="speech">
+              <SpeechSection />
+            </SettingsPanel>
+          )}
           <SettingsPanel value="about">
             <AboutSection />
           </SettingsPanel>

@@ -1,11 +1,12 @@
 //! The commands of the speech model (ADR 085, "The model download"). Only the Settings window
 //! calls them.
 //!
-//! [`start_speech_model_install`] takes the one slot of the model install, takes the exclusive
-//! lock of the model, and runs the install on an OS thread of its own. The job sends its progress
-//! and its end through a channel, as the install of `ffmpeg` does (ADR 059).
-//! [`cancel_speech_model_install`] cancels it. [`remove_speech_model`] deletes the model
-//! directory while it holds the exclusive lock.
+//! [`speech_model_offer`] gives what the consent dialog of the download shows, from the embedded
+//! manifest and the place of the model directory. [`start_speech_model_install`] takes the one
+//! slot of the model install, takes the exclusive lock of the model, and runs the install on an
+//! OS thread of its own. The job sends its progress and its end through a channel, as the install
+//! of `ffmpeg` does (ADR 059). [`cancel_speech_model_install`] cancels it.
+//! [`remove_speech_model`] deletes the model directory while it holds the exclusive lock.
 //!
 //! When an install ends with success, and when a removal ends, Rust sends
 //! [`ENGINES_CHANGED_EVENT`] to each window.
@@ -21,7 +22,7 @@ use crate::speech::model::install::{
     self, prepare, Install, InstallFailure, ModelInstallErrorCode, ModelInstallJobs, Phase,
     Prepared,
 };
-use crate::speech::model::manifest::{self, Model};
+use crate::speech::model::manifest::{self, License, Model};
 use crate::speech::model::remove::{self, ModelRemoveErrorCode, RemoveFailure};
 use crate::speech::model::ModelPaths;
 use serde::Serialize;
@@ -184,6 +185,74 @@ impl Request {
             cache_root: app.path().app_cache_dir().ok(),
         }
     }
+}
+
+/// What the consent dialog of the download shows (ADR 085, "The model download"): the model
+/// name, the authors, the licence with the URL of its text, the download size, the hosts and the
+/// model directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeechModelOffer {
+    /// The name that the user sees, such as `Fun-ASR-Nano-2512 Q8_0`.
+    pub name: String,
+    pub authors: String,
+    /// The licence, with the fields of the manifest: `name` and `url`.
+    pub license: License,
+    /// The sizes of the two files in all, in bytes ([`Model::download_size`]).
+    pub download_size: u64,
+    /// The host of each URL of the files, each host once, in the order in which the download
+    /// tries them ([`Model::hosts`]).
+    pub hosts: Vec<String>,
+    /// The model directory, `<local_data>/models/<id>`, as a display string.
+    pub directory: String,
+}
+
+/// The offer of the download of the model, for the consent dialog of the Speech tab. It reads
+/// the embedded manifest and the places of Tauri, and no file, and it takes no lock. It does not
+/// check whether the model is available. The start of the install takes the lock of the model
+/// first, and then checks whether the model is available: an available model gives
+/// `alreadyInstalled`. A lock that another task holds gives `busy`, also when the model is
+/// available.
+///
+/// Tauri asks the system for the places of its directories, so the command reads them on a
+/// blocking thread, as [`remove_speech_model`] does.
+#[tauri::command]
+pub async fn speech_model_offer(
+    app: AppHandle,
+) -> Result<SpeechModelOffer, SpeechModelInstallError> {
+    if !speech::SUPPORTED {
+        return Err(install_error(ModelInstallErrorCode::UnsupportedTarget));
+    }
+    tauri::async_runtime::spawn_blocking(move || offer(&Request::of(&app)))
+        .await
+        .map_err(|failure| {
+            install_error_with(ModelInstallErrorCode::CommandExecutionFailed, failure)
+        })?
+}
+
+/// The body of [`speech_model_offer`]: `unsupportedTarget` for a request of another target or
+/// with no model in the manifest, and `appDataUnavailable` when Tauri gives no local data
+/// directory.
+fn offer(request: &Request) -> Result<SpeechModelOffer, SpeechModelInstallError> {
+    let model = match (&request.model, request.supported) {
+        (Some(model), true) => model,
+        _ => return Err(install_error(ModelInstallErrorCode::UnsupportedTarget)),
+    };
+    let local_data = request
+        .local_data
+        .as_deref()
+        .ok_or_else(|| install_error(ModelInstallErrorCode::AppDataUnavailable))?;
+    Ok(SpeechModelOffer {
+        name: model.name.clone(),
+        authors: model.authors.clone(),
+        license: model.license.clone(),
+        download_size: model.download_size(),
+        hosts: model.hosts(),
+        directory: ModelPaths::new(local_data, model)
+            .directory()
+            .display()
+            .to_string(),
+    })
 }
 
 /// Start the install of the model. `sequence` is the time of the request in microseconds since
@@ -1211,6 +1280,132 @@ mod tests {
             serde_json::json!({"code": "busy"})
         );
         assert_eq!(ENGINES_CHANGED_EVENT, "speech:engines-changed");
+    }
+
+    /// A request of macOS for `model`, with a local data directory and no cache directory, which
+    /// the offer does not read.
+    fn offer_request(model: Option<Model>, local_data: &Path) -> Request {
+        Request {
+            supported: true,
+            model,
+            local_data: Some(local_data.to_path_buf()),
+            cache_root: None,
+        }
+    }
+
+    #[test]
+    fn the_offer_names_the_model_of_the_embedded_manifest() {
+        let local = TestDirectory::new();
+        let model = manifest::fun_asr_nano().cloned();
+        assert!(model.is_some(), "the embedded manifest has the model");
+        let offer = offer(&offer_request(model, &local.path)).unwrap();
+        assert_eq!(offer.name, "Fun-ASR-Nano-2512 Q8_0");
+        assert_eq!(offer.authors, "Tongyi Lab, Alibaba Group");
+        assert_eq!(
+            offer.license,
+            License {
+                name: "FunASR Model Open Source License Agreement 1.1".to_owned(),
+                url: "https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE".to_owned(),
+            }
+        );
+        // The sizes of the model file and of the VAD file of the record.
+        assert_eq!(offer.download_size, 891_271_072 + 1_241_056);
+        assert_eq!(offer.hosts, ["hf-mirror.com", "huggingface.co"]);
+        assert_eq!(
+            offer.directory,
+            local
+                .path
+                .join("models")
+                .join("fun-asr-nano-2512-q8_0")
+                .display()
+                .to_string()
+        );
+        // The offer reads nothing and makes nothing.
+        assert_eq!(fs::read_dir(&local.path).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_offer_sums_the_sizes_and_names_each_host_once_in_the_order_of_the_download() {
+        let local = TestDirectory::new();
+        let mut test_model = model("https://a.test/r");
+        test_model.files.vad.urls = vec![
+            "https://b.test/r/vad.gguf".to_owned(),
+            "https://a.test/r/vad.gguf".to_owned(),
+        ];
+        test_model.files.model.urls = vec![
+            "https://a.test/r/model.gguf".to_owned(),
+            "https://c.test/r/model.gguf".to_owned(),
+            "https://b.test/s/model.gguf".to_owned(),
+        ];
+        let offer = offer(&offer_request(Some(test_model), &local.path)).unwrap();
+        assert_eq!(
+            offer.download_size,
+            (MODEL_BYTES.len() + VAD_BYTES.len()) as u64
+        );
+        // The VAD file comes first in the download, then the model file.
+        assert_eq!(offer.hosts, ["b.test", "a.test", "c.test"]);
+    }
+
+    #[test]
+    fn the_offer_refuses_another_target_first_and_then_a_missing_directory() {
+        let local = TestDirectory::new();
+        let test_model = Some(model("https://a.test/r"));
+        for (request, code) in [
+            (
+                Request {
+                    supported: false,
+                    local_data: None,
+                    ..offer_request(test_model.clone(), &local.path)
+                },
+                ModelInstallErrorCode::UnsupportedTarget,
+            ),
+            (
+                Request {
+                    local_data: None,
+                    ..offer_request(None, &local.path)
+                },
+                ModelInstallErrorCode::UnsupportedTarget,
+            ),
+            (
+                Request {
+                    local_data: None,
+                    ..offer_request(test_model.clone(), &local.path)
+                },
+                ModelInstallErrorCode::AppDataUnavailable,
+            ),
+        ] {
+            assert_eq!(offer(&request), Err(install_error(code)));
+        }
+    }
+
+    #[test]
+    fn the_offer_has_the_shape_of_the_page() {
+        let offer = SpeechModelOffer {
+            name: "Test Model".to_owned(),
+            authors: "Test Authors".to_owned(),
+            license: License {
+                name: "Test Licence".to_owned(),
+                url: "https://example.test/LICENSE".to_owned(),
+            },
+            download_size: 892_512_128,
+            hosts: vec!["hf-mirror.com".to_owned(), "huggingface.co".to_owned()],
+            directory: "/data/models/test-model".to_owned(),
+        };
+        assert_eq!(
+            serde_json::to_value(&offer).unwrap(),
+            serde_json::json!({
+                "name": "Test Model",
+                "authors": "Test Authors",
+                "license": { "name": "Test Licence", "url": "https://example.test/LICENSE" },
+                "downloadSize": 892_512_128,
+                "hosts": ["hf-mirror.com", "huggingface.co"],
+                "directory": "/data/models/test-model"
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(install_error(ModelInstallErrorCode::AppDataUnavailable)).unwrap(),
+            serde_json::json!({ "code": "appDataUnavailable" })
+        );
     }
 
     #[test]

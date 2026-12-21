@@ -329,6 +329,7 @@ pub fn run() {
             commands::ffmpeg_install::ffmpeg_download_offer,
             commands::ffmpeg_install::start_ffmpeg_install,
             commands::ffmpeg_install::cancel_ffmpeg_install,
+            commands::speech_model::speech_model_offer,
             commands::speech_model::start_speech_model_install,
             commands::speech_model::cancel_speech_model_install,
             commands::speech_model::remove_speech_model,
@@ -1335,7 +1336,9 @@ mod tests {
         "ffmpeg_download_offer",
         "start_ffmpeg_install",
         "cancel_ffmpeg_install",
-        // The download and the removal of the speech model, on the Speech tab (ADR 085).
+        // The offer, the download and the removal of the speech model, on the Speech tab (ADR
+        // 085, `features/speech/model/client.ts`).
+        "speech_model_offer",
         "start_speech_model_install",
         "cancel_speech_model_install",
         "remove_speech_model",

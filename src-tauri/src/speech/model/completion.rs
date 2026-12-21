@@ -87,9 +87,10 @@ impl Completion {
 pub enum ModelState {
     /// Nothing is at the place of the model directory.
     Missing,
-    /// The model directory exists, and the model is not available: an install that did not end,
-    /// a file that changed or went, or a completion file that names another model. The Speech
-    /// tab offers Remove Model for it (ADR 085).
+    /// The model is not available, and QuipClip cannot confirm that nothing is at the place of
+    /// the model directory: an install that did not end, a file that changed or went, a
+    /// completion file that names another model, or a place that QuipClip cannot read, such as
+    /// a folder above it that denies access. The Speech tab offers Remove Model for it (ADR 085).
     Incomplete,
     /// The model is available.
     Available,

@@ -4,8 +4,10 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_SETTINGS_SECTION,
   SETTINGS_SECTIONS,
+  availableSettingsSection,
   createSettingsPanelStore,
   isSettingsSection,
+  settingsSectionsOf,
   settingsPanelStore,
   useSettingsPanelStore,
 } from "./panelStore";
@@ -39,7 +41,34 @@ describe("Settings Panel Store", () => {
   });
 
   it("lists the sections in tab order", () => {
-    expect(SETTINGS_SECTIONS).toEqual(["general", "ffmpeg", "presets", "about"]);
+    expect(SETTINGS_SECTIONS).toEqual([
+      "general",
+      "ffmpeg",
+      "presets",
+      "speech",
+      "about",
+    ]);
+  });
+
+  it("shows the Speech tab on macOS only (ADR 085)", () => {
+    expect(settingsSectionsOf(true)).toEqual([...SETTINGS_SECTIONS]);
+    expect(settingsSectionsOf(false)).toEqual([
+      "general",
+      "ffmpeg",
+      "presets",
+      "about",
+    ]);
+  });
+
+  it("reads a request of the Speech tab off macOS as a request with no tab", () => {
+    expect(availableSettingsSection("speech", true)).toBe("speech");
+    expect(availableSettingsSection("speech", false)).toBeNull();
+    for (const section of ["general", "ffmpeg", "presets", "about"] as const) {
+      expect(availableSettingsSection(section, true)).toBe(section);
+      expect(availableSettingsSection(section, false)).toBe(section);
+    }
+    expect(availableSettingsSection(null, true)).toBeNull();
+    expect(availableSettingsSection(null, false)).toBeNull();
   });
 
   it("lists the sections that Rust accepts in a request", () => {

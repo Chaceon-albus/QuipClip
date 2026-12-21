@@ -34,9 +34,10 @@
 //! a line, and it is empty when no probe ran or the probe failed. A locale that is `supported` and
 //! not `installed` is one whose assets macOS downloads before a recognition.
 //!
-//! `funAsrNano` gives the state of the model on the disk: `missing` (no model directory),
-//! `incomplete` (a directory that does not hold an available model, which Remove Model can
-//! delete) or `available`. The engine is available when the state is `available`.
+//! `funAsrNano` gives the state of the model on the disk: `missing` (nothing at the place of the
+//! model directory), `incomplete` (the model is not available, and QuipClip cannot confirm that
+//! nothing is at the place of the model directory; Remove Model is offered for it) or
+//! `available`. The engine is available when the state is `available`.
 //!
 //! The model state is read after the request gets the result of the probe, so it is the state at
 //! the end of the request. The state of `appleSpeech` can be older: a request without `refresh`
