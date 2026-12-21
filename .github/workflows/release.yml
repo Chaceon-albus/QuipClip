@@ -132,6 +132,61 @@ jobs:
 
       - run: pnpm tauri build --target ${{ matrix.target }}
 
+      # ADR 085. The executable links transcribe.cpp, and the bundle carries the Apple worker,
+      # so the step starts both speech workers from the signed bundle that the upload takes.
+      # It covers the start of each worker, not Metal or the Speech framework, because a runner
+      # can lack them. The notices of transcribe.cpp must be in the bundle too.
+      - name: Check the speech workers and the notices in the bundle
+        if: runner.os == 'macOS'
+        env:
+          BUNDLE_DIR: src-tauri/target/${{ matrix.target }}/release/bundle/macos
+        run: |
+          set -euo pipefail
+          count=$(find "$BUNDLE_DIR" -maxdepth 1 -name '*.app' | wc -l | tr -d ' ')
+          if [ "$count" -ne 1 ]; then
+            echo "::error::$BUNDLE_DIR holds $count application bundles, not one."
+            exit 1
+          fi
+          app=$(find "$BUNDLE_DIR" -maxdepth 1 -name '*.app')
+          executable=$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")
+          version=$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")
+          echo "Bundle $app, executable $executable, version $version."
+
+          # Runs a program of Contents/MacOS with its arguments. It must exit with 0, and its
+          # stdout must be the expected line and one newline, byte for byte, so that a prefix,
+          # a second line or a NUL cannot pass. The step stops at the first fault.
+          out="$RUNNER_TEMP/speech-worker-stdout.txt"
+          expected_out="$RUNNER_TEMP/speech-worker-expected.txt"
+          expect_line() {
+            local expected=$1
+            shift
+            if ! "$app/Contents/MacOS/$1" "${@:2}" > "$out"; then
+              echo "::error::$* did not exit with 0."
+              exit 1
+            fi
+            printf '%s\n' "$expected" > "$expected_out"
+            if ! cmp -s "$out" "$expected_out"; then
+              echo "::error::$* did not write exactly the line \"$expected\". It wrote:"
+              cat -v "$out"
+              exit 1
+            fi
+            echo "$*: $expected"
+          }
+
+          # The transcribe worker writes the version of transcribe.cpp, which Cargo.toml pins
+          # to 0.6.0.
+          expect_line "transcribe.cpp 0.6.0" "$executable" --speech-worker --version
+
+          # The Apple worker writes the version that build.rs compiled it for. Another version
+          # means a stale worker in the bundle.
+          expect_line "quipclip-speech-apple $version" quipclip-speech-apple --version
+
+          notices="$app/Contents/Resources/licenses/transcribe-cpp.txt"
+          if [ ! -s "$notices" ]; then
+            echo "::error::The bundle has no notices file of transcribe.cpp at $notices."
+            exit 1
+          fi
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bundles-${{ matrix.name }}

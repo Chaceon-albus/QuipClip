@@ -648,6 +648,18 @@ each licence that its `THIRD-PARTY-LICENSES.md` names for code of the build.
 `tauri.macos.conf.json` adds the file to `bundle.resources`. The same job checks that the bundle
 holds the file before the upload.
 
+(Changed on 2026-12-20.) transcribe.cpp has no build option for each model architecture, so the
+executable holds the code of each architecture of the library. Some of that code is a port or a
+copy of code of other projects that `THIRD-PARTY-LICENSES.md` does not name, such as the FP16
+routines, the forced alignment of torchaudio, and parts of NeMo and of Transformers. The file
+therefore also holds the licence of each such project when the licence is known. The source of
+the parakeet architecture says that one part is a port of kestrel 0.9.1. That project publishes
+no licence, so the file has no part for it.
+
+(Changed on 2026-12-20.) The check of the bundle compares each line exactly. The first line must
+be `transcribe.cpp 0.6.0`. The second line must be `quipclip-speech-apple` and the version of
+the bundle, so a worker of another version fails the check.
+
 ### Out of scope
 
 - Windows.

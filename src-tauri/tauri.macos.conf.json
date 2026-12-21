@@ -2,6 +2,10 @@
   "bundle": {
     "macOS": {
       "signingIdentity": "-"
+    },
+    "externalBin": ["binaries/quipclip-speech-apple"],
+    "resources": {
+      "resources/licenses/transcribe-cpp.txt": "licenses/transcribe-cpp.txt"
     }
   },
   "app": {

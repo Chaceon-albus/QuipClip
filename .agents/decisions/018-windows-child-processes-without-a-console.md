@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-09-20
 - Deciders: capric98
-- Amended by: ADR 043, ADR 047
+- Amended by: ADR 043, ADR 047, ADR 085
 
 ## Context
 
@@ -51,6 +51,11 @@ direct call fails the build.
 (Changed on 2026-10-23.) `build.rs` holds a second `allow`, for `git` at compile time (ADR
 047). The build script runs inside cargo, never in the application, and it cannot use the
 constructor of the library.
+
+(Changed on 2026-12-20.) `build.rs` holds a third `allow`, for `xcrun` at compile time on macOS
+(ADR 085). `xcrun` reads the version of the macOS SDK and runs `swiftc`, which compiles the Apple
+worker of the speech recognition. Like the call of `git`, it runs inside cargo, never in the
+application.
 
 The constructor changes only the console window. The caller keeps full control of the
 program, the arguments, the three streams, the timeout and the termination.

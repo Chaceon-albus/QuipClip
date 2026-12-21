@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The Info.plist of the Apple worker (ADR 085). build.rs embeds it in the executable with the
+  linker, in the section __TEXT,__info_plist, because the worker is a plain executable and not a
+  bundle. The worker never asks for the authorization of speech recognition. The usage string is
+  here because the Speech framework documents it for an app that uses speech recognition.
+-->
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.capric98.quipclip.speech-apple</string>
+	<key>CFBundleName</key>
+	<string>quipclip-speech-apple</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>QuipClip recognizes the speech of an export on this Mac to make subtitles.</string>
+</dict>
+</plist>

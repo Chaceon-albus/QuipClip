@@ -27,7 +27,8 @@
 //! test. `clippy.toml` is what stops it: it disallows `std::process::Command::new` for the whole
 //! crate, so a spawn added anywhere else fails the gate on either platform, and the two
 //! `#[allow(clippy::disallowed_methods)]` in this file are the single exemption under `src/`.
-//! The build script holds one more, for git at compile time, outside the application (ADR 047).
+//! The build script holds two more, both at compile time and outside the application: one for git
+//! (ADR 047) and one for xcrun, which compiles the Apple speech worker (ADR 085).
 //!
 //! The constructor configures the console window and nothing else. The program, the arguments, the
 //! three standard streams, the timeout discipline and how the child is ended all stay with the

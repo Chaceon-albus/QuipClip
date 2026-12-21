@@ -1,5 +1,8 @@
-use std::path::Path;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 /// Every command that `src/lib.rs` registers with `tauri::generate_handler!`.
 ///
@@ -60,6 +63,12 @@ const APP_COMMANDS: &[&str] = &[
 ];
 
 fn main() {
+    // The Apple worker comes first, because tauri-build checks that each file of
+    // `bundle.externalBin` exists, and copies it.
+    if let Err(error) = build_apple_worker() {
+        println!("the Apple worker cannot be built (ADR 085): {error}");
+        std::process::exit(1);
+    }
     let attributes = tauri_build::Attributes::new()
         .app_manifest(tauri_build::AppManifest::new().commands(APP_COMMANDS));
     // `tauri_build::build` does the same with the default attributes: it prints the error,
@@ -141,6 +150,232 @@ fn git(args: &[&str]) -> Option<String> {
     String::from_utf8(output.stdout)
         .ok()
         .map(|text| text.trim().to_owned())
+}
+
+/// The directory of the source of the Apple worker, in the package directory.
+const SPEECH_APPLE_SOURCE: &str = "speech-apple";
+
+/// The name of the Apple worker. `tauri.macos.conf.json` lists `binaries/<name>` in
+/// `bundle.externalBin`, so the bundle has the worker in `Contents/MacOS/`.
+const SPEECH_APPLE_NAME: &str = "quipclip-speech-apple";
+
+/// The first major version of macOS and of its SDK with SpeechTranscriber. The worker targets
+/// this version, and QuipClip starts it only on this version or later.
+const SPEECH_APPLE_MACOS: u32 = 26;
+
+/// Compiles the Apple worker of ADR 085 with `swiftc` of the macOS SDK, when the target is macOS.
+///
+/// The output is `binaries/quipclip-speech-apple-<target triple>`, the name that tauri-build and
+/// the bundler expect for `bundle.externalBin`. git ignores `binaries/`. The module cache and the
+/// temporary files of the compiler go under `OUT_DIR`, so the build writes nothing to the home
+/// directory. A build for another target, such as Windows, does nothing here.
+///
+/// A universal bundle (`tauri build --target universal-apple-darwin`) is not supported, because
+/// releases are for arm64 only (ADR 034): its two cargo builds make the workers of
+/// `aarch64-apple-darwin` and `x86_64-apple-darwin`, but the bundler looks for
+/// `binaries/quipclip-speech-apple-universal-apple-darwin`, which nothing makes, so the bundle
+/// step fails.
+fn build_apple_worker() -> Result<(), String> {
+    // The target, not the host: a build script always runs on the host.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return Ok(());
+    }
+    let source = Path::new(SPEECH_APPLE_SOURCE);
+    // cargo scans a named directory, so a new, changed or removed file of the source runs this
+    // script again.
+    rerun_if_changed(source);
+
+    let target = env::var("TARGET").map_err(|error| format!("TARGET is not set: {error}"))?;
+    let arch = match target.split('-').next() {
+        Some("aarch64") => "arm64",
+        Some("x86_64") => "x86_64",
+        _ => {
+            return Err(format!(
+                "the target {target} is not aarch64 or x86_64, the two architectures of the worker"
+            ))
+        }
+    };
+    check_sdk_version()?;
+
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
+    let work = out_dir.join("speech-apple");
+    let temporary = work.join("tmp");
+    fs::create_dir_all(&temporary)
+        .map_err(|error| format!("{} cannot be made: {error}", temporary.display()))?;
+    let version_source = work.join("Version.swift");
+    fs::write(&version_source, version_source_text()?)
+        .map_err(|error| format!("{} cannot be written: {error}", version_source.display()))?;
+
+    let (sources, newest) = read_source(source)?;
+    let built = work.join(SPEECH_APPLE_NAME);
+    let output = xcrun()
+        .args(["--sdk", "macosx", "swiftc"])
+        .arg("-target")
+        .arg(format!("{arch}-apple-macos{SPEECH_APPLE_MACOS}.0"))
+        .args(["-O", "-wmo", "-swift-version", "6", "-parse-as-library"])
+        .args(["-module-name", "QuipClipSpeechApple"])
+        .arg("-module-cache-path")
+        .arg(work.join("module-cache"))
+        .args(&sources)
+        .arg(&version_source)
+        // The worker is a plain executable, so its Info.plist is a section of the executable.
+        .args([
+            "-Xlinker",
+            "-sectcreate",
+            "-Xlinker",
+            "__TEXT",
+            "-Xlinker",
+            "__info_plist",
+        ])
+        .arg("-Xlinker")
+        .arg(source.join("Info.plist"))
+        .arg("-o")
+        .arg(&built)
+        .env("TMPDIR", &temporary)
+        .output()
+        .map_err(|error| format!("xcrun swiftc cannot run: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "xcrun swiftc failed ({}):\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        ));
+    }
+    install_apple_worker(
+        &built,
+        &Path::new("binaries").join(format!("{SPEECH_APPLE_NAME}-{target}")),
+        newest,
+    )
+}
+
+/// Fails when `xcrun` cannot give the version of the macOS SDK, or when its major version is
+/// lower than [`SPEECH_APPLE_MACOS`].
+fn check_sdk_version() -> Result<(), String> {
+    let output = xcrun()
+        .args(["--sdk", "macosx", "--show-sdk-version"])
+        .output()
+        .map_err(|error| {
+            format!(
+                "xcrun cannot run: {error}. A build for macOS needs Xcode or the Command Line \
+                 Tools with the SDK of macOS {SPEECH_APPLE_MACOS} or later"
+            )
+        })?;
+    if !output.status.success() {
+        return Err(format!(
+            "xcrun --sdk macosx --show-sdk-version failed ({}):\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        ));
+    }
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let major = version
+        .split('.')
+        .next()
+        .and_then(|major| major.parse::<u32>().ok())
+        .ok_or_else(|| format!("xcrun gave the SDK version {version:?}, which is not a version"))?;
+    if major < SPEECH_APPLE_MACOS {
+        return Err(format!(
+            "the macOS SDK is version {version}. SpeechTranscriber needs the SDK of macOS \
+             {SPEECH_APPLE_MACOS} or later: install a newer Xcode or Command Line Tools, or \
+             select one with xcode-select"
+        ));
+    }
+    Ok(())
+}
+
+/// The Swift source that gives the worker the version of QuipClip, for `--version`.
+fn version_source_text() -> Result<String, String> {
+    let version = env::var("CARGO_PKG_VERSION")
+        .map_err(|error| format!("CARGO_PKG_VERSION is not set: {error}"))?;
+    // A version of ADR 034 has only these characters, so the text needs no escape in Swift.
+    if version.is_empty()
+        || !version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+    {
+        return Err(format!(
+            "the package version {version:?} has a character that is not allowed"
+        ));
+    }
+    Ok(format!(
+        "// Written by build.rs. The version of QuipClip that this worker belongs to.\n\
+         let workerVersion = \"{version}\"\n"
+    ))
+}
+
+/// The Swift files of the source, in the order of their names, and the latest time at which a
+/// file of the source changed.
+fn read_source(source: &Path) -> Result<(Vec<PathBuf>, SystemTime), String> {
+    let unreadable =
+        |error: std::io::Error| format!("{} cannot be read: {error}", source.display());
+    let mut sources = Vec::new();
+    let mut newest = SystemTime::UNIX_EPOCH;
+    for entry in fs::read_dir(source).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        let metadata = entry.metadata().map_err(unreadable)?;
+        if !metadata.is_file() {
+            continue;
+        }
+        newest = newest.max(metadata.modified().map_err(unreadable)?);
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "swift")
+        {
+            sources.push(path);
+        }
+    }
+    if sources.is_empty() {
+        return Err(format!("{} has no Swift file", source.display()));
+    }
+    sources.sort();
+    Ok((sources, newest))
+}
+
+/// Puts the worker that the compiler built at `destination`.
+///
+/// The copy goes to a temporary name in the same directory first, and a rename gives it its
+/// name, so a build that fails or stops leaves no partial file under that name.
+///
+/// The copy gets the time `modified`, the latest change of the source. tauri-build asks cargo to
+/// run this script again when the file changes, and cargo compares the time of the file with the
+/// start of the last run of the script. A file with the time of this run would therefore run the
+/// script, and compile the crate, again on every build.
+fn install_apple_worker(
+    built: &Path,
+    destination: &Path,
+    modified: SystemTime,
+) -> Result<(), String> {
+    let directory = destination
+        .parent()
+        .ok_or_else(|| format!("{} has no directory", destination.display()))?;
+    fs::create_dir_all(directory)
+        .map_err(|error| format!("{} cannot be made: {error}", directory.display()))?;
+    let partial = directory.join(format!(
+        ".{SPEECH_APPLE_NAME}.{}.partial",
+        std::process::id()
+    ));
+    let result = fs::copy(built, &partial)
+        .and_then(|_| fs::File::options().write(true).open(&partial))
+        .and_then(|file| file.set_modified(modified))
+        .and_then(|()| fs::rename(&partial, destination));
+    if let Err(error) = result {
+        let _ = fs::remove_file(&partial);
+        return Err(format!(
+            "the worker cannot be put at {}: {error}",
+            destination.display()
+        ));
+    }
+    Ok(())
+}
+
+/// A command that runs `xcrun`, which runs a tool of the macOS SDK.
+// The third exemption from the rule of ADR 018, which ADR 085 adds. The rule keeps a console
+// window away from a child of the application. This script runs inside cargo at compile time,
+// never in the application, and it cannot reach `procutil`, which is part of the library.
+#[allow(clippy::disallowed_methods)]
+fn xcrun() -> Command {
+    Command::new("xcrun")
 }
 
 /// Names `path` to cargo, when the path exists. When a build script names a missing path,
