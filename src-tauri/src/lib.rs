@@ -13,6 +13,7 @@ pub mod procutil;
 pub mod project;
 pub mod recovery;
 pub mod settings;
+pub mod speech;
 pub mod time;
 #[cfg(target_os = "macos")]
 mod traffic_lights;

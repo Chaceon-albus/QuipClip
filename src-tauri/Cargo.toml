@@ -98,6 +98,24 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSWindow",
 ] }
 
+# The library that runs Fun-ASR-Nano and the Silero VAD in the transcribe worker (ADR 085).
+# `transcribe-cpp` is the safe binding. `transcribe-cpp-sys` carries the C and C++ source of
+# transcribe.cpp and of its copy of ggml. Both versions are exact. The safe crate asks for the sys
+# crate with `0.6.0`, which allows any compatible version, so without the second line a
+# `cargo update` could change the C++ library under the binding. With the default features, the
+# build script of the sys crate compiles transcribe.cpp and ggml with CMake (3.16 or later, so a
+# macOS build needs CMake), with Metal and its shader source embedded, and links them statically
+# into the executable. The link is static because the bundle has an ad-hoc signature with the
+# hardened runtime (ADR 034): dyld refuses a dylib of the transcribe.cpp release in it, and the
+# entitlement that would allow that dylib turns off library validation for the whole application.
+# The build script takes a built library from the variable `TRANSCRIBE_DIR` in place of the
+# source. No workflow of this repository sets it. The lock file gains four packages: these two,
+# `transcribe-cpp-types` (the plain data types, pure Rust) and the build helper `cmake` 0.1. The
+# other dependencies of the two crates, `log`, `thiserror` 2, `serde_json` and `cc`, are already
+# in it. Only a macOS build compiles the four new packages, and they declare Rust 1.82 or lower.
+transcribe-cpp = "=0.6.0"
+transcribe-cpp-sys = "=0.6.0"
+
 [dev-dependencies]
 # The asset protocol tests compare the parser of `asset_protocol.rs` with `http-range` 0.1, the
 # parser of the handler of Tauri that it replaces (ADR 075). tauri already builds `http-range`
