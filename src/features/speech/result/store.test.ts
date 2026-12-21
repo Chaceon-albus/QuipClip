@@ -13,6 +13,7 @@ import {
   createRecognitionResultStore,
   installRecognitionResultRemoval,
   recognitionResultStore,
+  resultNumberOf,
 } from "./store";
 import type { RecognitionRequestRecord, SpeechRecognitionResult } from "./types";
 
@@ -175,6 +176,36 @@ describe("the result store", () => {
     results.getState().remove();
     results.getState().remove();
     expect(results.getState()).toMatchObject({ result: null, removals: 2 });
+  });
+
+  it("counts each stored result, and only a stored result", () => {
+    const results = createRecognitionResultStore();
+    expect(results.getState().storedResults).toBe(0);
+    results.getState().replace(result("key-1"), 0);
+    expect(results.getState().storedResults).toBe(1);
+    results.getState().replace(result("key-2"), 0);
+    expect(results.getState().storedResults).toBe(2);
+    // A removal and a refused replace do not change the count.
+    results.getState().remove();
+    expect(results.getState().replace(result("key-3"), 0)).toBe(false);
+    expect(results.getState()).toMatchObject({
+      result: null,
+      removals: 1,
+      storedResults: 2,
+    });
+    results.getState().replace(result("key-4"), 1);
+    expect(results.getState()).toMatchObject({ removals: 1, storedResults: 3 });
+  });
+
+  it("names the result by its number, and gives no number with no result", () => {
+    const results = createRecognitionResultStore();
+    expect(resultNumberOf(results.getState())).toBeNull();
+    results.getState().replace(result("key-1"), 0);
+    expect(resultNumberOf(results.getState())).toBe(1);
+    results.getState().replace(result("key-2"), 0);
+    expect(resultNumberOf(results.getState())).toBe(2);
+    results.getState().remove();
+    expect(resultNumberOf(results.getState())).toBeNull();
   });
 });
 

@@ -33,6 +33,10 @@ import {
 } from "@/components/ui/select";
 import { useSpeechEnginePreference } from "@/features/speech/enginePreference";
 import { useSpeechLanguagePreference } from "@/features/speech/languagePreference";
+import {
+  resultNumberOf,
+  useRecognitionResultStore,
+} from "@/features/speech/result/store";
 import { useSpeechEngineStore } from "@/features/speech/store";
 import { isSpeechLanguage } from "@/features/speech/validation";
 import { getResolvedLanguage } from "@/i18n";
@@ -52,6 +56,12 @@ import {
   SPEECH_ENGINE_NAME_KEYS,
   SPEECH_LANGUAGE_NAME_KEYS,
 } from "./recognizeSpeechPresenter";
+import { subtitleSaveStore } from "./subtitleSaveController";
+import { subtitleSave } from "./subtitleSavePage";
+import {
+  presentSaveSubtitlesButton,
+  savedSubtitleFileName,
+} from "./subtitleSavePresenter";
 
 const handleRecognize = () => {
   recognizeSpeechDialog.recognize();
@@ -67,6 +77,11 @@ const handleClose = () => {
 
 const handleOpenSettings = () => {
   recognizeSpeechDialog.openSpeechSettings();
+};
+
+const handleSaveSubtitles = () => {
+  // The save tests again that the result is current, and does nothing while a save runs.
+  void subtitleSave.start();
 };
 
 const handleLanguageChange = (value: string) => {
@@ -99,6 +114,11 @@ const keepOpen = (event: Event) => {
  * Escape and the close button of the dialog close it in each phase. Close in the footer closes it
  * too, and shows in each phase but `running`, in which Cancel takes its place. Each close cancels
  * the job that runs.
+ *
+ * With the outcome `finished`, the footer offers Save Subtitles… (ADR 085), enabled while the
+ * result of the page is current. It follows the stores, as Recognize does. After a save of that
+ * result that succeeded, the outcome also names the file. A failure of the save shows in the
+ * dialog of `SubtitleSaveErrorDialog`, above this dialog.
  *
  * It is a modal dialog of the main window: the title bar knows it (`titleBarModal.ts`), and the
  * gate of the match prompt reads its store. The controller `recognizeSpeechDialog` holds its
@@ -228,6 +248,16 @@ function RecognizeSpeechBody({
     ],
   );
   const durationNow = useRecognitionDurationNow();
+  // Save Subtitles (ADR 085): the button and the name of the file of the last save.
+  const result = useRecognitionResultStore((state) => state.result);
+  const resultNumber = useRecognitionResultStore(resultNumberOf);
+  const saved = useStore(subtitleSaveStore, (state) => state.saved);
+  const saveSubtitlesButton = presentSaveSubtitlesButton(
+    shownPhase,
+    result,
+    request.scope,
+  );
+  const savedName = savedSubtitleFileName(shownPhase, saved, resultNumber);
 
   // The job of the phase, while it runs or while the dialog waits for its end after Cancel. The
   // engine, the language and the duration are then those that Recognize fixed.
@@ -361,8 +391,18 @@ function RecognizeSpeechBody({
       )}
 
       {outcome?.kind === "finished" && (
+        // The name of the saved file joins the live region of the outcome.
         <Notice tone="success" role="status" icon={CircleCheck}>
-          {translate(outcome.key, outcome.values)}
+          <div className="space-y-1">
+            <p>{translate(outcome.key, outcome.values)}</p>
+            {/* The name keeps each of its spaces, and it can break at any place, so a long
+                name with no space stays inside the dialog. */}
+            {savedName !== null && (
+              <p className="wrap-anywhere whitespace-pre-wrap">
+                {t("speechRecognition.saved", { name: savedName })}
+              </p>
+            )}
+          </div>
         </Notice>
       )}
       {outcome?.kind === "discarded" && (
@@ -391,7 +431,9 @@ function RecognizeSpeechBody({
       )}
 
       <DialogFooter>
+        {/* Up to four buttons: they wrap onto more lines in place of a wider dialog. */}
         <DialogActions
+          wrap
           cancel={
             running ? (
               <Button ref={cancelRef} variant="outline" onClick={handleCancel}>
@@ -421,6 +463,19 @@ function RecognizeSpeechBody({
               node: offersSettings ? (
                 <Button variant="outline" onClick={handleOpenSettings}>
                   {t("speechRecognition.openSettings")}
+                </Button>
+              ) : null,
+            },
+            {
+              key: "saveSubtitles",
+              role: "alternative",
+              node: saveSubtitlesButton.shown ? (
+                <Button
+                  variant="outline"
+                  disabled={!saveSubtitlesButton.enabled}
+                  onClick={handleSaveSubtitles}
+                >
+                  {t("speechRecognition.saveSubtitles")}
                 </Button>
               ) : null,
             },

@@ -45,6 +45,8 @@ export interface TitleBarModalInput {
   readonly autosavesOpen: boolean;
   /** The Recognize Speech dialog is open (`RecognizeSpeechDialog`, ADR 085). */
   readonly recognizeSpeechOpen: boolean;
+  /** The dialog of a Save Subtitles that failed is open (`SubtitleSaveErrorDialog`, ADR 085). */
+  readonly subtitleSaveErrorOpen: boolean;
 }
 
 /** What the title bar changes while a modal dialog is open. */
@@ -66,6 +68,7 @@ export function presentTitleBarModal({
   matchPromptOpen,
   autosavesOpen,
   recognizeSpeechOpen,
+  subtitleSaveErrorOpen,
 }: TitleBarModalInput): TitleBarModalView {
   if (
     exportDialogOpen ||
@@ -74,7 +77,8 @@ export function presentTitleBarModal({
     projectOpenOpen ||
     matchPromptOpen ||
     autosavesOpen ||
-    recognizeSpeechOpen
+    recognizeSpeechOpen ||
+    subtitleSaveErrorOpen
   ) {
     return {
       modalOpen: true,

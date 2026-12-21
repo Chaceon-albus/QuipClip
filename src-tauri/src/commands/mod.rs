@@ -25,6 +25,7 @@ pub mod settings_window;
 pub mod speech_model;
 pub mod speech_recognition;
 pub mod speech_status;
+pub mod subtitles;
 pub mod waveform;
 pub mod window_border;
 

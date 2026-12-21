@@ -179,10 +179,14 @@ const INACTIVE_SNAPSHOTS: readonly [string, ShortcutSnapshot][] = [
   ],
 ];
 
-/** The actions whose control carries no source condition. */
+/**
+ * The actions whose control carries no source condition. Save Subtitles (ADR 085) tests the
+ * result of the page when it runs, not here.
+ */
 const SOURCE_FREE_ACTIONS: readonly ShortcutAction[] = [
   "openMedia",
   "openAutosaves",
+  "saveSubtitles",
   "openSettings",
 ];
 
@@ -3042,6 +3046,27 @@ describe("planShortcutCommand", () => {
       expect(planControlCommand("recognizeSpeech", true, createSnapshot())).toBeNull();
       expect(TRIM_LOCKED_ACTIONS.has("recognizeSpeech")).toBe(false);
       expect(EDGE_PRESS_LOCKED_ACTIONS.has("recognizeSpeech")).toBe(false);
+    });
+
+    it("plans Save Subtitles with no condition, because the save tests the result (ADR 085)", () => {
+      // The save itself does nothing unless the result of the page is current
+      // (`subtitleSave.start`). It has no trim lock, as Recognize Speech has none.
+      for (const snapshot of [
+        createSnapshot(),
+        createSnapshot({ probe: null }),
+        createSnapshot({ playback: { isAttached: false } }),
+        { ...createSnapshot(), isTrimDragging: true },
+        { ...createSnapshot(), isTrimArmed: true },
+      ]) {
+        expect(planShortcutCommand("saveSubtitles", snapshot)).toEqual({
+          kind: "saveSubtitles",
+        });
+        expect(planMenuItemCommand("saveSubtitles", snapshot)).toEqual({
+          kind: "saveSubtitles",
+        });
+      }
+      expect(TRIM_LOCKED_ACTIONS.has("saveSubtitles")).toBe(false);
+      expect(EDGE_PRESS_LOCKED_ACTIONS.has("saveSubtitles")).toBe(false);
     });
   });
 

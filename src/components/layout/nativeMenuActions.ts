@@ -2,11 +2,11 @@
  * The command items of the macOS application menu, and the rule that decides what each one
  * does.
  *
- * `src-tauri/src/menu.rs` builds eight command items: Settings, Open, Save, Save As, Autosaves,
- * Export, Export Frame and Recognize Speech. A click on each item but Settings, or its key
- * equivalent, sends `BACKEND_EVENTS.MENU_ACTION` to the main window with the name of its
- * action. The name is an action of the key table (ADR 026). Save As, Autosaves and Recognize
- * Speech have no key (`UNBOUND_SHORTCUT_ACTIONS`). This module plans the command of each action
+ * `src-tauri/src/menu.rs` builds nine command items: Settings, Open, Save, Save As, Autosaves,
+ * Export, Export Frame, Recognize Speech and Save Subtitles. A click on each item but Settings,
+ * or its key equivalent, sends `BACKEND_EVENTS.MENU_ACTION` to the main window with the name of
+ * its action. The name is an action of the key table (ADR 026). Save As, Autosaves, Recognize
+ * Speech and Save Subtitles have no key (`UNBOUND_SHORTCUT_ACTIONS`). This module plans the command of each action
  * with the shared planner of the key table (`planShortcutCommand`), from the same predicates in
  * `actionConditions.ts`, so an item and the key of its action, when it has one, plan the same
  * command. The Settings item sends no event: Rust opens the Settings window itself.
@@ -29,12 +29,11 @@
  * # When an item does nothing
  *
  * An item that sends its action does nothing while a dialog, a menu or a list box of the page is
- * open. The layer
- * does nothing then too, and a click on the File menu of the title bar cannot happen, because
- * the dialog is modal. An item also does nothing while a file dialog of the system is open: the
- * Open Media dialog, or the save dialog of a project, of an export or of Export Frame. Each of
- * those dialogs is modal to the window, so the page gets no key press and no click, but the
- * application menu still works.
+ * open. The layer does nothing then too, and a click on the File menu of the title bar cannot
+ * happen, because the dialog is modal. An item also does nothing while a file dialog of the
+ * system is open: the Open Media dialog, or the save dialog of a project, of an export, of Export
+ * Frame or of Save Subtitles. Each of those dialogs is modal to the window, so the page gets no
+ * key press and no click, but the application menu still works.
  *
  * An item does not read the focus. The layer leaves a key press to a focused text field or
  * list, because that element can use the key. A menu command is not a key of that element, so
@@ -59,6 +58,7 @@ export const NATIVE_MENU_ACTIONS = [
   "export",
   "exportFrame",
   "recognizeSpeech",
+  "saveSubtitles",
 ] as const satisfies readonly ShortcutAction[];
 
 export type NativeMenuAction = (typeof NATIVE_MENU_ACTIONS)[number];

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { recognizeSpeechDialogStore } from "@/components/speech/recognizeSpeechDialogController";
 import { recognizeSpeechDialog } from "@/components/speech/recognizeSpeechDialogPage";
+import { subtitleSave } from "@/components/speech/subtitleSavePage";
 import { playbackStore, type PlaybackStoreState } from "@/features/playback";
 import { projectSaveErrorStore } from "@/features/project/saveErrorStore";
 import { sequencePlayback } from "@/features/sequence";
@@ -198,5 +199,19 @@ describe("runShortcutCommand for Recognize Speech", () => {
     });
     runShortcutCommand({ kind: "recognizeSpeech" });
     expect(recognizeSpeechDialogStore.getState().phase).toEqual({ kind: "closed" });
+  });
+});
+
+// The command of the item Save Subtitles… of the File menus (ADR 085). The save tests the result
+// itself (`subtitleSave.start`).
+describe("runShortcutCommand for Save Subtitles", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("starts the save of the page", () => {
+    const start = vi.spyOn(subtitleSave, "start").mockResolvedValue(undefined);
+    runShortcutCommand({ kind: "saveSubtitles" });
+    expect(start).toHaveBeenCalledTimes(1);
   });
 });

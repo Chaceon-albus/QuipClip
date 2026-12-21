@@ -51,6 +51,7 @@
     "allow-cancel-loudness-measurement",
     "allow-speech-engine-status",
     "allow-start-speech-recognition",
-    "allow-cancel-speech-recognition"
+    "allow-cancel-speech-recognition",
+    "allow-save-subtitles"
   ]
 }

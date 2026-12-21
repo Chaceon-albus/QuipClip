@@ -25,8 +25,8 @@
  * ended. It needs no polling: only while an answer waits and the prompt cannot show, it subscribes
  * to each source that can end the wait (`watch`): the quit guard (`subscribe`), the project
  * dialog, the dialog of a save that failed, the export dialog, the Autosaves dialog, the Recognize
- * Speech dialog, an open step of the export that waits, the trim session, the file dialogs of the
- * system, the native context menus, and the document for each other modal layer
+ * Speech dialog, Save Subtitles, an open step of the export that waits, the trim session, the file
+ * dialogs of the system, the native context menus, and the document for each other modal layer
  * (`MODAL_LAYER_SELECTOR`, with a `MutationObserver` on the body). Each notification queues one
  * test in a microtask, so a test never sees a store in the middle of a change, such as the moment
  * between the end of a flow and the start of the next one.
@@ -81,6 +81,10 @@ import {
   isRecognizeSpeechDialogOpen,
   recognizeSpeechDialogStore,
 } from "@/components/speech/recognizeSpeechDialogController";
+import {
+  isSubtitleSaveActive,
+  subtitleSaveStore,
+} from "@/components/speech/subtitleSaveController";
 import { autosaveController } from "@/features/recovery/pageController";
 import type { ImportClipsReport } from "@/features/sequence/importClips";
 import { liveSegments, timelineStore } from "@/features/timeline/store";
@@ -534,6 +538,13 @@ export interface MatchPromptFacts {
   /** The Recognize Speech dialog shows (ADR 085). */
   readonly recognizeSpeechDialogOpen: boolean;
   /**
+   * A Save Subtitles runs, or its error dialog shows (ADR 085, `isSubtitleSaveActive`). A save
+   * runs until its answer reaches the page, also after Rust closed the save dialog of the system.
+   * The end of a save that failed opens the error dialog in the same change of the store, so the
+   * prompt cannot show between the save dialog and the error dialog.
+   */
+  readonly subtitleSaveActive: boolean;
+  /**
    * An open step of the export waits before it opens the export dialog, as while it checks the
    * source (`isExportOpenStepWaiting`).
    */
@@ -562,6 +573,7 @@ export function canShowMatchPrompt(facts: MatchPromptFacts): boolean {
     !facts.exportDialogOpen &&
     !facts.autosavesDialogOpen &&
     !facts.recognizeSpeechDialogOpen &&
+    !facts.subtitleSaveActive &&
     !facts.exportOpenStepWaiting &&
     !facts.nativeMenuOpen &&
     !facts.otherDialogOpen
@@ -621,6 +633,7 @@ function pageMatchPromptDependencies(): MatchPromptDependencies {
         recognizeSpeechDialogOpen: isRecognizeSpeechDialogOpen(
           recognizeSpeechDialogStore.getState(),
         ),
+        subtitleSaveActive: isSubtitleSaveActive(subtitleSaveStore.getState()),
         exportOpenStepWaiting: isExportOpenStepWaiting(),
         nativeMenuOpen:
           nativeContextMenuState.isOpen() || nativeContextMenuState.isChoicePending(),
@@ -635,6 +648,7 @@ function pageMatchPromptDependencies(): MatchPromptDependencies {
           (next) => exportPanelStore.subscribe(next),
           (next) => autosavesDialogStore.subscribe(next),
           (next) => recognizeSpeechDialogStore.subscribe(next),
+          (next) => subtitleSaveStore.subscribe(next),
           subscribeExportOpenStep,
           (next) => segmentTrimSession.subscribe(next),
           subscribeSystemFileDialog,

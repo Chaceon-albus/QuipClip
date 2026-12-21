@@ -31,6 +31,10 @@ export const en = {
       // The item after Export that opens the Recognize Speech dialog (ADR 085). macOS only. It
       // has the ellipsis, because it always opens a dialog.
       recognizeSpeech: "Recognize Speech…",
+      // The item after Recognize Speech that saves the result of the last recognition as a
+      // SubRip (.srt) file (ADR 085). macOS only. It has the ellipsis, because it opens the save
+      // dialog, where the user chooses the file.
+      saveSubtitles: "Save Subtitles…",
     },
     action: {
       export: "Export",
@@ -2034,6 +2038,12 @@ export const en = {
       "You can remove the model on the Speech tab of Settings, and then download it again.",
     // Opens the Speech tab of the Settings window.
     openSettings: "Open Speech Settings…",
+    // After a recognition that finished. It saves the result as a SubRip (.srt) file, as the
+    // item `titleBar.menu.saveSubtitles` does.
+    saveSubtitles: "Save Subtitles…",
+    // After `finished_one` or `finished_other`, when the save of that result succeeded.
+    // {{name}} is the name of the file, such as "interview.srt".
+    saved: "QuipClip saved the subtitles as “{{name}}”.",
     // They match `export.details`.
     details: {
       show: "Show Details",
@@ -2055,6 +2065,31 @@ export const en = {
         "QuipClip has no export preset to use. QuipClip needs an export preset to prepare the audio for the speech recognition. Add a preset on the Export Presets tab of Settings.",
       noRequest: "QuipClip cannot prepare the audio of the export now.",
     },
+  },
+  // The dialog of a Save Subtitles that failed (ADR 085, ADR 011). The keys below `details` are
+  // the failure codes. The diagnostic text shows in the details of the dialog, untranslated.
+  // `details.show` and `details.hide` label its disclosure. They match `export.details`.
+  subtitleSaveError: {
+    title: "QuipClip could not save the subtitles",
+    details: {
+      show: "Show Details",
+      hide: "Hide Details",
+    },
+    unsupportedTarget: "QuipClip can save subtitles only on macOS.",
+    // The request has the wrong form, or its subtitles or its file name break a rule of the
+    // command, such as subtitles that overlap.
+    invalidRequest: "The request to save the subtitles is not valid.",
+    // The file is read-only, or the system refused the access to the file or to its folder.
+    permissionDenied:
+      "QuipClip does not have permission to write the subtitle file at this place.",
+    writeFailed: "QuipClip could not write the subtitle file.",
+    // The command stopped before its end, or the save dialog gave an answer that is not a file
+    // path.
+    commandExecutionFailed:
+      "QuipClip could not complete the command that saves the subtitles.",
+    invalidResponse:
+      "The command that saves the subtitles gave a result that QuipClip does not recognize.",
+    unknown: "An unknown error occurred while QuipClip saved the subtitles.",
   },
   // The failures of a recognition of speech (ADR 085, ADR 011) that are not failures of the
   // export preparation with the same meaning. Those show their message under `exportError` or

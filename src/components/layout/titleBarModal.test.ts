@@ -21,6 +21,7 @@ const NONE_OPEN: TitleBarModalInput = {
   matchPromptOpen: false,
   autosavesOpen: false,
   recognizeSpeechOpen: false,
+  subtitleSaveErrorOpen: false,
 };
 
 const DIALOGS = Object.keys(NONE_OPEN) as (keyof TitleBarModalInput)[];
@@ -57,9 +58,10 @@ describe("presentTitleBarModal", () => {
     };
     // The quit prompt opens above the export dialog, the project dialog, the match prompt and
     // the Autosaves dialog, and the dialog of a save that failed can open above them (ADR 072,
-    // ADR 089).
+    // ADR 089). The dialog of a Save Subtitles that failed can open above the Recognize Speech
+    // dialog (ADR 085).
     const inputs = eachOpenInput();
-    expect(inputs).toHaveLength(127);
+    expect(inputs).toHaveLength(255);
     for (const input of inputs) {
       expect(presentTitleBarModal(input)).toEqual(open);
     }
@@ -83,6 +85,16 @@ describe("presentTitleBarModal", () => {
       barClass: "pointer-events-auto",
       appControlClass: "pointer-events-none",
     });
+  });
+
+  it("knows the dialog of a Save Subtitles that failed alone (ADR 085)", () => {
+    expect(presentTitleBarModal({ ...NONE_OPEN, subtitleSaveErrorOpen: true })).toEqual(
+      {
+        modalOpen: true,
+        barClass: "pointer-events-auto",
+        appControlClass: "pointer-events-none",
+      },
+    );
   });
 });
 

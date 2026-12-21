@@ -26,6 +26,7 @@ export const zhCN: TranslationCatalog = {
       autosaves: "自动保存…",
       export: "导出…",
       recognizeSpeech: "识别语音…",
+      saveSubtitles: "保存字幕…",
     },
     action: {
       export: "导出",
@@ -1389,6 +1390,8 @@ export const zhCN: TranslationCatalog = {
     failed: "识别未完成。",
     modelLoadFailedHint: "您可以在“设置”的“语音”标签页中移除模型，然后重新下载。",
     openSettings: "打开语音设置…",
+    saveSubtitles: "保存字幕…",
+    saved: "字幕已保存为“{{name}}”。",
     details: {
       show: "显示详细信息",
       hide: "隐藏详细信息",
@@ -1401,6 +1404,20 @@ export const zhCN: TranslationCatalog = {
         "QuipClip 没有可用的导出预设。语音识别需要用导出预设准备音频。请在“设置”的“导出预设”标签页中添加预设。",
       noRequest: "QuipClip 当前无法准备导出的音频。",
     },
+  },
+  subtitleSaveError: {
+    title: "无法保存字幕",
+    details: {
+      show: "显示详细信息",
+      hide: "隐藏详细信息",
+    },
+    unsupportedTarget: "QuipClip 仅在 macOS 上可以保存字幕。",
+    invalidRequest: "保存字幕的请求无效。",
+    permissionDenied: "没有在此位置写入字幕文件的权限。",
+    writeFailed: "无法写入字幕文件。",
+    commandExecutionFailed: "无法完成保存字幕的命令。",
+    invalidResponse: "保存字幕的命令返回了无法识别的结果。",
+    unknown: "保存字幕时发生未知错误。",
   },
   speechRecognitionError: {
     unsupportedTarget: "语音识别仅在 macOS 上可用。",

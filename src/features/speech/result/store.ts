@@ -1,7 +1,8 @@
 /**
  * The result of the last recognition of speech of the session (ADR 085, "The result").
  *
- * The store holds the result, or null, and a count of the removals. The rules:
+ * The store holds the result, or null, a count of the removals and a count of the stored results.
+ * The rules:
  *
  * - A recognition that finishes replaces the result (`replace`). A recognition that fails or that
  *   the user cancels does not call `replace`, so the result stays.
@@ -14,6 +15,10 @@
  *   when it makes a request, and `replace` stores the result of that request only while
  *   `removals` has not changed since then. So a recognition that ends after one of the three
  *   events stores nothing.
+ * - Each result that `replace` stores adds one to `storedResults`. So while the store holds a
+ *   result, the value of `storedResults` names that result, and a reader that must know the result
+ *   later keeps that number in place of the result (`subtitleSave`). The number names no result
+ *   while `result` is null.
  *
  * Neither the project file nor the autosave holds the result.
  */
@@ -28,12 +33,15 @@ export interface RecognitionResultState {
   readonly result: SpeechRecognitionResult | null;
   /** The number of removals since the store was made. */
   readonly removals: number;
+  /** The number of results that `replace` stored since the store was made. */
+  readonly storedResults: number;
 }
 
 export interface RecognitionResultActions {
   /**
-   * Stores `result` in place of the result, when no removal came after the page read
-   * `removalsAtRequest` from `removals`. Returns true when it stored the result.
+   * Stores `result` in place of the result, and adds one to `storedResults`, when no removal came
+   * after the page read `removalsAtRequest` from `removals`. Returns true when it stored the
+   * result.
    */
   readonly replace: (
     result: SpeechRecognitionResult,
@@ -53,17 +61,26 @@ export function createRecognitionResultStore(): RecognitionResultStore {
   return createStore<RecognitionResultStoreState>()((set, get) => ({
     result: null,
     removals: 0,
+    storedResults: 0,
     replace: (result, removalsAtRequest) => {
       if (get().removals !== removalsAtRequest) {
         return false;
       }
-      set({ result });
+      set({ result, storedResults: get().storedResults + 1 });
       return true;
     },
     remove: () => {
       set({ result: null, removals: get().removals + 1 });
     },
   }));
+}
+
+/**
+ * The number that names the result of `state` (`storedResults`), or null when `state` holds no
+ * result.
+ */
+export function resultNumberOf(state: RecognitionResultState): number | null {
+  return state.result === null ? null : state.storedResults;
 }
 
 /**

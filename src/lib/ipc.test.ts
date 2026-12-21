@@ -80,6 +80,11 @@ describe("Backend command parity", () => {
     expect(registered).toContain("cancel_speech_recognition");
   });
 
+  it("names the command that saves the subtitles (ADR 085)", () => {
+    expect(BACKEND_COMMANDS.SAVE_SUBTITLES).toBe("save_subtitles");
+    expect(readRustRegisteredCommands()).toContain("save_subtitles");
+  });
+
   it("names the four commands of the speech model (ADR 085)", () => {
     expect(BACKEND_COMMANDS.SPEECH_MODEL_OFFER).toBe("speech_model_offer");
     expect(BACKEND_COMMANDS.START_SPEECH_MODEL_INSTALL).toBe(

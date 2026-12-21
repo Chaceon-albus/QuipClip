@@ -340,6 +340,8 @@ export type ShortcutCommand =
   | { readonly kind: "export" }
   /** Opens the Recognize Speech dialog (ADR 085). */
   | { readonly kind: "recognizeSpeech" }
+  /** Saves the result of the page as a SubRip file (ADR 085). */
+  | { readonly kind: "saveSubtitles" }
   | {
       readonly kind: "exportSelectedSegments";
       /**
@@ -1250,6 +1252,12 @@ export function planShortcutCommand(
       // ADR 085: the condition of Export, open media. The dialog opens only on macOS
       // (`recognizeSpeechDialog.open`), the one target whose File menus have the item.
       return canExportMedia(hasMedia) ? { kind: "recognizeSpeech" } : null;
+
+    case "saveSubtitles":
+      // ADR 085: Save Subtitles has no condition here. The save does nothing on a target other
+      // than macOS, while a save runs, and while the result of the page is not current
+      // (`subtitleSave.start`), because the native File menu keeps its item enabled (ADR 026).
+      return { kind: "saveSubtitles" };
 
     case "exportSelectedSegments": {
       // ADR 067. The condition of Export, the selected segments, and no import, with the trim

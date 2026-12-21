@@ -51,6 +51,11 @@ import {
   recognizeSpeechDialogStore,
 } from "@/components/speech/recognizeSpeechDialogController";
 import { presentRecognizeSpeechMenuItem } from "@/components/speech/recognizeSpeechPresenter";
+import { SaveSubtitlesMenuItem } from "@/components/speech/SaveSubtitlesMenuItem";
+import {
+  isSubtitleSaveErrorOpen,
+  subtitleSaveStore,
+} from "@/components/speech/subtitleSaveController";
 import { canExportMedia } from "./actionConditions";
 import {
   autosavesDialogStore,
@@ -162,6 +167,7 @@ export function TitleBar() {
     recognizeSpeechDialogStore,
     isRecognizeSpeechDialogOpen,
   );
+  const subtitleSaveErrorOpen = useStore(subtitleSaveStore, isSubtitleSaveErrorOpen);
   // While a dialog of this window is open, the bar takes the pointer for the window drag and
   // the window buttons, and the File menu and Export do not (`titleBarModal.ts`).
   const modal = presentTitleBarModal({
@@ -172,6 +178,7 @@ export function TitleBar() {
     matchPromptOpen,
     autosavesOpen,
     recognizeSpeechOpen,
+    subtitleSaveErrorOpen,
   });
   // The key names come from the binding table (ADR 026). Save As has no key (ADR 072).
   const shortcutOf = useShortcutLabels();
@@ -274,9 +281,9 @@ export function TitleBar() {
 
   // The item runs the plan of its action when the user selects it: the shared planner of the key
   // table, with the trim locks, and with no test for an open overlay, because the menu is one
-  // (`planMenuItemCommand`). Save As, Autosaves and Recognize Speech have no key, and the same
-  // planner plans them. The state is read again at the selection, so a lock that started after
-  // the render still holds.
+  // (`planMenuItemCommand`). Save As, Autosaves, Recognize Speech and Save Subtitles have no key,
+  // and the same planner plans them. The state is read again at the selection, so a lock that
+  // started after the render still holds.
   const runMenuAction = (action: ShortcutAction) => {
     const command = planMenuItemCommand(action, readShortcutSnapshot());
     if (command !== null) {
@@ -302,6 +309,12 @@ export function TitleBar() {
   // open media, and its plan reads that condition again at the selection.
   const handleRecognizeSpeech = () => {
     runMenuAction("recognizeSpeech");
+  };
+
+  // Save Subtitles (ADR 085), on macOS only. The item is enabled while the result of the page is
+  // current, and the save tests that again at the selection (`subtitleSave.start`).
+  const handleSaveSubtitles = () => {
+    runMenuAction("saveSubtitles");
   };
 
   const handleMinimize = () => {
@@ -451,6 +464,10 @@ export function TitleBar() {
                 {t("titleBar.menu.recognizeSpeech")}
               </DropdownMenuItem>
             )}
+            {/* Save Subtitles (ADR 085) follows Recognize Speech, on macOS only. It has no key.
+                The item reads the stores of a recognition, so it renders only on macOS, and only
+                while the menu is open or plays its close animation. */}
+            {isMac && <SaveSubtitlesMenuItem onSelect={handleSaveSubtitles} />}
           </DropdownMenuContent>
         </DropdownMenu>
       </div>

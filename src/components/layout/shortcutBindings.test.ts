@@ -413,15 +413,16 @@ describe("shortcutBindings", () => {
       }
     });
 
-    it("names Save As, Autosaves, Export Selected Segments and Recognize Speech as the actions with no binding (ADR 067)", () => {
+    it("names Save As, Autosaves, Export Selected Segments, Recognize Speech and Save Subtitles as the actions with no binding (ADR 067)", () => {
       // ADR 072: primary with Shift and S stays Export Frame (ADR 069), so Save As has no key.
-      // ADR 089: the item that opens the Autosaves dialog has no key either. ADR 085: nor has
-      // the item that opens the Recognize Speech dialog.
+      // ADR 089: the item that opens the Autosaves dialog has no key either. ADR 085: nor have
+      // the item that opens the Recognize Speech dialog and the item Save Subtitles.
       expect(UNBOUND_SHORTCUT_ACTIONS).toStrictEqual([
         "saveProjectAs",
         "openAutosaves",
         "exportSelectedSegments",
         "recognizeSpeech",
+        "saveSubtitles",
       ]);
       for (const action of UNBOUND_SHORTCUT_ACTIONS) {
         expect(SHORTCUT_ACTIONS).toContain(action);

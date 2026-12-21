@@ -4,7 +4,7 @@
 //! (`["probe",true,[...]]`), as `crate::project::SourceFingerprint` notes, and an internally
 //! tagged enum also takes its tag as the first item of an array (`["finished"]`). A worker never
 //! writes an array in the place of an object, so the readers of its lines refuse one at each
-//! level with [`Object`].
+//! level with [`Object`]. The command `save_subtitles` reads the cues of its request with it too.
 
 use serde::de::{value::MapAccessDeserializer, Deserializer, MapAccess, Visitor};
 use serde::Deserialize;

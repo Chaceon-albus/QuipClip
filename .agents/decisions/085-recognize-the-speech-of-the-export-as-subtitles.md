@@ -735,6 +735,34 @@ A cancel of the dialog gives `canceled`. A destination that `fsutil` refuses as 
 `permissionDenied`, as in the other commands that write a file. Another failure gives
 `writeFailed`, with the detail of the failure (ADR 011).
 
+(Changed on 2026-12-21.) The implementation sets these rules:
+
+- The times of the request are whole milliseconds, as the cues of the result hold them. So the
+  command rounds no time, and no time can be not finite. It refuses a time after 2^53 - 1 ms, the
+  largest safe integer of JavaScript.
+- A request that breaks a rule gives `invalidRequest`, with the rule as its detail. The command
+  checks the request before it opens the save dialog.
+- The suggested name comes from the name of the project file, or else from the name that Save
+  Project would offer, or else from the source of the first clip. The page removes each control
+  character and each `/` from it. The command refuses a suggested name that is empty, that has
+  more than 1,000 characters, that holds a control character or a `/`, or that is `.` or `..`.
+  The page can send no name.
+- When the command adds `.srt` to the chosen name, the result can be the name of a file that
+  exists. The command then replaces that file, and the save dialog did not ask about it.
+- The dialog plugin gives the same answer for a cancel and for a save dialog that the system could
+  not show. So `canceled` stands for both, and the page shows nothing for both.
+- `permissionDenied` has a detail only when the system gave the error, as in the other commands
+  that write a file. `writeFailed` always has its detail.
+- One save runs at a time. A second click or menu action does nothing while a save runs.
+- After a save, the dialog Recognize Speech names the file while it shows the outcome of the
+  recognition whose result was saved. A save from a menu shows no message, as Save As does. A
+  cancel shows nothing. A failure opens a dialog with the message and the detail, also when the
+  result changed during the save.
+- The page keeps the number of the result that it saved, and not the result.
+- A reload of the page while the save dialog shows, and an exit during the write, act as they do
+  for the other files that the main window saves. An exit during the write can leave the
+  temporary file of `fsutil`.
+
 ### The commands
 
 | Command                       | Window   | Use                                                    |

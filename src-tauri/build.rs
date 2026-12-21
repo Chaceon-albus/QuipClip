@@ -67,6 +67,7 @@ const APP_COMMANDS: &[&str] = &[
     "speech_engine_status",
     "start_speech_recognition",
     "cancel_speech_recognition",
+    "save_subtitles",
 ];
 
 fn main() {

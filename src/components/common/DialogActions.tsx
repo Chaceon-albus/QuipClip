@@ -34,10 +34,16 @@ export interface DialogActionsProps {
   extras?: readonly DialogExtraAction[];
   /**
    * Content before the buttons, at the start of the row, such as a prompt message or a note.
-   * It becomes narrower when the row is full, and its text wraps, so the buttons stay on one
-   * line and the footer keeps its height when a short note appears.
+   * It becomes narrower when the row is full, and its text wraps. So without `wrap`, the buttons
+   * stay on one line, and the footer keeps its height when a short note appears.
    */
   leading?: ReactNode;
+  /**
+   * True lets the group of buttons wrap onto more lines when the row is too narrow for it, with
+   * each line at the right edge. The buttons keep the order of the platform from line to line. The
+   * group can then become narrower too. False or absent keeps the buttons on one line.
+   */
+  wrap?: boolean;
   /** The platform whose order applies. Defaults to the platform of the web view. */
   platform?: DialogPlatform;
   className?: string;
@@ -54,16 +60,22 @@ function isRendered(node: ReactNode): boolean {
 }
 
 /**
- * The buttons of a dialog footer, in the order of the platform (`orderDialogActions`).
+ * The buttons of a dialog footer, in the order of the platform (`orderDialogActions`). On one
+ * line, the order is:
  *
  * - macOS: the primary action rightmost, with Cancel at its left, and a discard at the far
  *   left with a wider gap after it.
  * - Windows: the primary action first, with Cancel last, and a discard directly after the
  *   primary action.
  *
- * The buttons are right-aligned on both platforms. The document order is the visual order,
- * so Tab moves through the buttons in the order that the user sees. The row is one flex
- * item, so a footer that reverses its own direction does not reverse the buttons.
+ * The group is each button but a discard that stands apart on macOS. With `wrap`, it can take
+ * more lines. It fills them from the top in the same order, so on macOS the primary action is
+ * the last button of the last line, and Cancel can be at the end of the line above it. On
+ * Windows, the primary action is the first button of the first line.
+ *
+ * The group is right-aligned on both platforms. The document order is the visual order, from
+ * line to line, so Tab moves through the buttons in the order that the user sees. The row is
+ * one flex item, so a footer that reverses its own direction does not reverse the buttons.
  *
  * The component only places the buttons. The caller keeps each button, with its style, its
  * handlers, its refs, and a Radix `Cancel` or `Action` wrapper. The default focus is the
@@ -75,6 +87,7 @@ export function DialogActions({
   cancel,
   extras = [],
   leading,
+  wrap = false,
   platform,
   className,
 }: DialogActionsProps) {
@@ -98,7 +111,9 @@ export function DialogActions({
   // The group takes the free width in front of it (`ms-auto`), so it stays at the right
   // edge, and the leading content and an action that stands apart stay at the left. The
   // margin after an action that stands apart keeps it clear of the group in a full row. Only
-  // the leading content can become narrower (`min-w-0`), because the buttons do not shrink.
+  // the leading content can become narrower (`min-w-0`), because the buttons do not shrink,
+  // except with `wrap`: the group can then become narrower too, and its buttons wrap, with
+  // each line at the right edge (`justify-end`).
   return (
     <div className={cn("flex w-full items-center gap-2", className)}>
       {isRendered(leading) ? <div className="min-w-0">{leading}</div> : null}
@@ -109,7 +124,12 @@ export function DialogActions({
           ))}
         </div>
       ) : null}
-      <div className="ms-auto flex shrink-0 items-center gap-2">
+      <div
+        className={cn(
+          "ms-auto flex items-center gap-2",
+          wrap ? "min-w-0 flex-wrap justify-end" : "shrink-0",
+        )}
+      >
         {grouped.map(({ action }) => (
           <Fragment key={action.key}>{action.node}</Fragment>
         ))}

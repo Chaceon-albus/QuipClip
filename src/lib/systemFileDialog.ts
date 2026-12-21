@@ -8,8 +8,8 @@
  *
  * Each caller that opens such a dialog runs the call of the dialog through
  * `trackSystemFileDialog`: the dialog of the Open action, the dialog of "Locate…" of the project
- * dialog, the save dialog of a project, the save dialog of an export and the save dialog of Export
- * Frame.
+ * dialog, the save dialog of a project, the save dialog of an export, the save dialog of Export
+ * Frame, and the call of `save_subtitles`, in which Rust opens the save dialog of Save Subtitles.
  */
 
 let openCount = 0;

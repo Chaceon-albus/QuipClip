@@ -18,6 +18,7 @@ import { useQuitGuard } from "@/components/layout/useQuitGuard";
 import { startWindowTitleSync } from "@/components/layout/windowTitleSync";
 import { PreviewPane } from "@/components/preview/PreviewPane";
 import { RecognizeSpeechDialog } from "@/components/speech/RecognizeSpeechDialog";
+import { SubtitleSaveErrorDialog } from "@/components/speech/SubtitleSaveErrorDialog";
 import { ExportOrderDialog } from "@/components/timeline/ExportOrderDialog";
 import { SegmentRenameDialog } from "@/components/timeline/SegmentRenameDialog";
 import { TimelinePanel } from "@/components/timeline/TimelinePanel";
@@ -126,6 +127,11 @@ export function AppShell() {
             of the File menus of macOS opens it through its controller. A quit prompt opens above
             it. */}
         <RecognizeSpeechDialog />
+        {/* The one mount of the dialog of a Save Subtitles that failed (ADR 085). The item "Save
+            Subtitles…" of the File menus of macOS and the button of the Recognize Speech dialog
+            report the failure through its store. It opens after the Recognize Speech dialog, so
+            it draws above it. */}
+        <SubtitleSaveErrorDialog />
         {/*
          * The one mount of the quit guard dialog. Its portal opens after any dialog that is
          * already open, so it draws above the export dialog and the project dialog.

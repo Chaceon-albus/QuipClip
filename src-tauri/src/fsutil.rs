@@ -101,14 +101,15 @@ pub fn write_bytes_atomically_unless(
 /// [`TEMP_FILE_COUNTER`] so that a collision with another writer, or with a leftover file from
 /// a crashed run, is vanishingly unlikely and never fatal on its own.
 ///
-/// The two `io::Error`s this can return -- a `path` with no file name, and 100 straight name
-/// collisions -- carry a fixed, feature-neutral message rather than one naming the caller (for
-/// example "project file" or "cache file"). Nobody should add a label parameter for this: every
-/// caller today already loses the message before a person could read it. `project::save` keeps
-/// a detail only when the underlying error carries a raw OS error code, which a synthetic
-/// `io::Error::new` never does, and `capabilities::cache::write` discards its whole `Result`.
-/// ADR 011 forbids user-facing English coming out of Rust in any case, so the message is free
-/// to stay generic.
+/// This function makes two `io::Error`s itself: one for a `path` with no file name, and one for
+/// 100 straight name collisions. Any other error of the `open` passes through as the file system
+/// gave it. The two carry a fixed, feature-neutral message rather than one naming the caller (for
+/// example "project file" or "cache file"). Nobody should add a label parameter for this: ADR 011
+/// allows such a message only as a diagnostic beside the translated message of a code, so the
+/// message is free to stay generic. What becomes of it is up to the caller. For example,
+/// `commands/project.rs` keeps a detail only when the error carries a raw OS error code, which a
+/// synthetic `io::Error::new` never does, `ffmpeg/capabilities/mod.rs` discards the result of its
+/// cache write, and `commands/subtitles.rs` keeps the message as the diagnostic of `writeFailed`.
 ///
 /// **On Unix the temporary file is created at `path`'s own mode, not at `0o666 & !umask`.**
 /// [`replace_file_within`] carries `path`'s mode onto the temporary file before the rename, so

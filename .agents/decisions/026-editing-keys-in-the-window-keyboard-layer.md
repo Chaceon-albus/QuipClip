@@ -5,7 +5,7 @@
 - Deciders: capric98
 - Amends: ADR 021
 - Amended by: ADR 035, ADR 037, ADR 038, ADR 039, ADR 046, ADR 052, ADR 065, ADR 066, ADR 067,
-  ADR 069, ADR 072, ADR 074
+  ADR 069, ADR 072, ADR 074, ADR 085
 
 ## Context
 
@@ -297,6 +297,13 @@ action. The rules of this record about the key of a menu item apply to an item w
 has a binding. The menu gains an item for the action, directly after "Rename…". The item acts
 on the segment of the menu, or on the selection of several segments that the segment is part
 of. Its command opens the export dialog after the menu closes.
+
+(Changed on 2026-12-21.) The actions of the key table gain Recognize Speech and Save Subtitles
+(ADR 085). Neither has a binding. On macOS, the File menu of the system and the File menu of the
+title bar get "Recognize Speech…" and then "Save Subtitles…", after the items of the export. The
+items of the menu of the system stay enabled, and the page decides what a click does. On Windows
+neither menu has the two items. The menu of a segment gets no item for them, because the actions
+are on the whole export.
 
 The menu holds only actions whose operand is the segment. Mark In, Mark Out and Split act at
 the playhead, which a right-click does not move. Finish Segment clears the selection that the

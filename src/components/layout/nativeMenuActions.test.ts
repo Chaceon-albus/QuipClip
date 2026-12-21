@@ -119,6 +119,7 @@ describe("parseNativeMenuAction", () => {
     expect(parseNativeMenuAction("export")).toBe("export");
     expect(parseNativeMenuAction("exportFrame")).toBe("exportFrame");
     expect(parseNativeMenuAction("recognizeSpeech")).toBe("recognizeSpeech");
+    expect(parseNativeMenuAction("saveSubtitles")).toBe("saveSubtitles");
   });
 
   it("refuses every other payload", () => {
@@ -170,6 +171,33 @@ describe("planNativeMenuCommand", () => {
     expect(
       planNativeMenuCommand(
         "recognizeSpeech",
+        { isOverlayOpen: false, isFileDialogOpen: true },
+        createSnapshot(),
+      ),
+    ).toBeNull();
+  });
+
+  it("runs Save Subtitles in each state of the media, because the save tests the result (ADR 085)", () => {
+    // ADR 026: the item stays enabled. The save does nothing unless the result of the page is
+    // current (`subtitleSave.start`), so the plan has no condition of its own.
+    for (const [, snapshot] of SNAPSHOTS) {
+      expect(planNativeMenuCommand("saveSubtitles", FREE, snapshot)).toEqual({
+        kind: "saveSubtitles",
+      });
+    }
+    // While another dialog or a file dialog of the system is open, it does nothing, as every
+    // other item that the page runs. A save counts as a file dialog of the system while it
+    // runs, so a second menu action starts no second save.
+    expect(
+      planNativeMenuCommand(
+        "saveSubtitles",
+        { isOverlayOpen: true, isFileDialogOpen: false },
+        createSnapshot(),
+      ),
+    ).toBeNull();
+    expect(
+      planNativeMenuCommand(
+        "saveSubtitles",
         { isOverlayOpen: false, isFileDialogOpen: true },
         createSnapshot(),
       ),
@@ -272,7 +300,7 @@ describe("planNativeMenuCommand", () => {
 });
 
 describe("the command items of the Rust menu", () => {
-  it("are built on macOS only, so Windows has no Recognize Speech item (ADR 085)", () => {
+  it("are built on macOS only, so Windows has no Recognize Speech item and no Save Subtitles item (ADR 085)", () => {
     const lib = readFileSync(
       fileURLToPath(new URL("../../../src-tauri/src/lib.rs", import.meta.url)),
       "utf8",
@@ -339,6 +367,7 @@ describe("the command items of the Rust menu", () => {
     expect(labels.get("openAutosaves")).toBe(en.titleBar.menu.autosaves);
     expect(labels.get("export")).toBe(en.titleBar.menu.export);
     expect(labels.get("recognizeSpeech")).toBe(en.titleBar.menu.recognizeSpeech);
+    expect(labels.get("saveSubtitles")).toBe(en.titleBar.menu.saveSubtitles);
     // The title bar has no Export Frame item. The label is the name of the action in the
     // transport bar, with the ellipsis of an item that opens a dialog (ADR 069).
     expect(labels.get("exportFrame")).toBe(`${en.transport.action.exportFrame}…`);
