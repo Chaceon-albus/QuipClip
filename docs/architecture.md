@@ -112,6 +112,7 @@ document summarizes them and shows how the parts fit together.
 | [`088-merge-the-changed-fields-of-a-preset-draft-after-a-conflict.md`](../.agents/decisions/088-merge-the-changed-fields-of-a-preset-draft-after-a-conflict.md)         | After a conflict, the preset editor keeps the changed fields and takes the rest from disk  |
 | [`089-keep-the-latest-work-of-each-project-as-an-autosave.md`](../.agents/decisions/089-keep-the-latest-work-of-each-project-as-an-autosave.md)                         | Each project keeps its latest work as an autosave, and an import or an open offers it      |
 | [`090-handle-three-cases-of-a-newer-settings-document.md`](../.agents/decisions/090-handle-three-cases-of-a-newer-settings-document.md)                                 | Stale saves behind a Restore fail, re-adding a preset needs room, results match fields     |
+| [`091-recognize-a-whole-video-and-list-its-subtitles.md`](../.agents/decisions/091-recognize-a-whole-video-and-list-its-subtitles.md)                                   | A recognition reads one whole video, and a window lists its subtitles                      |
 
 ## Shape
 
