@@ -88,18 +88,20 @@ const OUTSIDE_HEIGHT: f64 = TITLE_BAR_HEIGHT
     + DEFAULT_TIMELINE_HEIGHT
     + STATUS_BAR_HEIGHT;
 
-/// The narrowest window, in logical pixels, in which each control of the transport bar and the
-/// duration of the segment (`SegmentDurationReadout.tsx`) stay inside their column of the bar
-/// (ADR 082). The minimum width of the main window in each configuration file is this value
+/// The width of the window, in logical pixels, at which each control of the transport bar and
+/// the duration of the segment (`SegmentDurationReadout.tsx`) stay inside their column of the
+/// bar (ADR 082). The minimum width of the main window in each configuration file is this value
 /// (ADR 084).
 ///
-/// Play is alone in the centre column of the bar, and the two outer columns always have the
-/// same width, so Play is in the middle at each width. The right column ends with the duration
-/// after a Mark In, and it needs the most room. A measurement of each segment number from 1 to
-/// 99999 in a browser on macOS found the widest readout up to segment 9999: "Segment 2000
-/// duration" in English, in a bar of 1235 pixels. A number of five digits needs a bar of up to
-/// 1250. The two columns give up the missing width in equal parts, so such a readout goes past
-/// its column by up to 7.5 pixels at the minimum width, into the padding of 16 pixels at the end
+/// Play is alone in the centre column of the bar, and the two outer columns always have the same
+/// width, so Play is in the middle at each width. The left column starts with the duration after
+/// a Mark In (ADR 091), and it needs the most room. A measurement of each segment number from 1
+/// to 99999 in a browser on macOS found the widest readout up to segment 9999: "Segment 2000
+/// duration" in English. That readout needed a bar of 1235 pixels at the end of the right column
+/// (ADR 084). In the left column, it needs a bar of 1228 pixels. The value stays 1235, which
+/// leaves 3.5 pixels free in the left column. A number of five digits needs a bar of up to
+/// 1243. The two columns give up the missing width in equal parts, so such a readout goes past
+/// its column by up to 4 pixels at the minimum width, into the padding of 16 pixels at the start
 /// of the bar, and it still shows in full. These widths are text widths, so no test can compare
 /// this constant with a source. A change to the controls of the bar needs a new measurement.
 const TRANSPORT_BAR_FULL_WIDTH: f64 = 1235.0;
@@ -301,8 +303,8 @@ mod tests {
 
     #[test]
     fn the_size_at_start_is_the_narrowest_fitted_size_that_shows_the_transport_bar() {
-        // Unit 75 is 1226 wide, which puts the end of the widest measured duration readout past
-        // its column when Play is in the middle.
+        // Unit 75 is 1226 wide. The widest duration readout up to segment 9999 needs a bar of
+        // 1228, so its start would go past its column when Play is in the middle.
         assert!(fitted_size(75.0).width < TRANSPORT_BAR_FULL_WIDTH);
         assert!(fitted_size(76.0).width >= TRANSPORT_BAR_FULL_WIDTH);
         assert_eq!(unit_of(startup(1920.0, 1200.0)), Some(76.0));
@@ -505,8 +507,9 @@ mod tests {
 
     #[test]
     fn every_configuration_has_the_minimum_size_of_these_tests() {
-        // The minimum width is the full width of the transport bar. In a narrower window, the
-        // widest duration readout would go past its column (ADR 084).
+        // The minimum width is the full width of the transport bar. It keeps each duration
+        // readout up to segment 9999, at the start of the left column, inside its column
+        // (ADR 084, ADR 091).
         assert_eq!(MINIMUM.width, TRANSPORT_BAR_FULL_WIDTH);
         for source in CONFIGURATIONS {
             let window = main_window_config(source);

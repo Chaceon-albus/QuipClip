@@ -43,13 +43,14 @@ function useSettledDuration(presented: SegmentDurationValue): string | null {
 /**
  * The two lines of the readout. The label names the segment, and the duration is under it in
  * the full timecode style of the source, as the Duration row of the segment tooltip shows it.
- * Both lines keep to the right edge, and the duration has monospace tabular figures and the
- * width of the timecode placeholder of the source, so the digits do not move while the value
- * counts. The block is the last item of the column and takes the free space on its left
- * (`ml-auto`). The width of the column does not depend on its content, so the block moves no
- * other control when it shows or hides (ADR 084). The minimum width of the window and the size
- * of the window at start depend on the width of this block (`TRANSPORT_BAR_FULL_WIDTH` in
- * `src-tauri/src/main_window.rs`).
+ * Both lines start at the left edge. The duration has monospace tabular figures and the width
+ * of the timecode placeholder of the source, so the digits do not move while the value counts
+ * below 100 hours. At 100 hours, the hours get a third digit and the later digits move once.
+ * The block is the first item of the left column and takes the free space on its right
+ * (`mr-auto`, ADR 091). The width of the column does not depend on its content, so the block
+ * moves no control when it shows, hides or changes its label (ADR 084). The minimum width of
+ * the window and the size of the window at start depend on the width of this block
+ * (`TRANSPORT_BAR_FULL_WIDTH` in `src-tauri/src/main_window.rs`).
  */
 function DurationBlock({
   label,
@@ -61,10 +62,10 @@ function DurationBlock({
   display: TimecodeDisplay;
 }) {
   return (
-    <div className="ml-auto flex shrink-0 flex-col items-end gap-1 leading-none whitespace-nowrap">
+    <div className="mr-auto flex shrink-0 flex-col items-start gap-1 leading-none whitespace-nowrap">
       <span className="text-2xs leading-none text-muted-foreground">{label}</span>
       <span
-        className="text-right font-mono text-[13px] leading-none font-medium text-foreground tabular-nums"
+        className="font-mono text-[13px] leading-none font-medium text-foreground tabular-nums"
         style={{ width: `${timecodePlaceholder(display).length}ch` }}
       >
         {duration}
@@ -106,7 +107,7 @@ function PendingSegmentDuration({
 }
 
 /**
- * The duration of the segment that is being edited, at the right end of the transport bar
+ * The duration of the segment that is being edited, at the left end of the transport bar
  * (see `segmentDurationModel.ts`): the current segment, or the segment from a pending In mark
  * to the frame on screen. Nothing shows when neither applies.
  *

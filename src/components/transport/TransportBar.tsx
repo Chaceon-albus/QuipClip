@@ -517,19 +517,19 @@ export function TransportBar() {
    * The bar is three columns, and Play is alone in the centre column. The two outer columns
    * are one fraction each, with no minimum from their content (`minmax(0, 1fr)`). They always
    * have the same width, so Play is in the middle of the window at every width, and no
-   * content of an outer column moves it (ADR 084). The left column holds the history and the
-   * mark groups and ends with Previous step. The right column starts with Next step and Play
-   * Program, and then holds the segment group, Export Frame, the mute toggle with the volume
-   * slider, and the segment duration at its right end. The duration takes the free space of
-   * that column, so it moves no other control when it shows or hides.
+   * content of an outer column moves it (ADR 084). The left column starts with the segment
+   * duration at the left end of the bar (ADR 091), then holds the history and the mark groups,
+   * and ends with Previous step. The duration takes the free space of that column, so it moves
+   * no control when it shows or hides. The right column starts with Next step and Play Program,
+   * and then holds the segment group, Export Frame, and the mute toggle with the volume slider.
    *
    * Content that is wider than its column goes past the column, so the minimum width of the
    * window holds the widest content: 1235 px (`TRANSPORT_BAR_FULL_WIDTH` in
    * `src-tauri/src/main_window.rs`). At that width each outer column is 571.5 px wide. The left
-   * one holds 431 px of controls in English and 444 px in Chinese. The right one holds 434 px
-   * of controls. With the widest duration up to segment 9999, "Segment 2000 duration" in
-   * English, it holds 571.2 px. In Chinese the duration is narrower, and the right column holds
-   * 544 px with it.
+   * one holds 431 px of controls in English and 444 px in Chinese. With the widest duration up
+   * to segment 9999, "Segment 2000 duration" in English, it holds 568 px. In Chinese the
+   * duration is narrower, and the left column holds 554 px with it. The right one holds 434 px
+   * of controls.
    *
    * Every button is 40 px high, and Play is 44 px. A button with its label under the icon
    * takes the 40 px row size, with the flex direction and the padding changed for the stack,
@@ -545,6 +545,11 @@ export function TransportBar() {
   return (
     <section className="grid h-[72px] shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 border-y border-border bg-background px-4 select-none">
       <div className="flex items-center justify-end gap-4">
+        {/* The duration of the segment that is being edited, at the left end of the bar
+            (SegmentDurationReadout). It takes the free space between it and the history group,
+            so the groups stay next to Play. */}
+        <SegmentDurationReadout hasActiveSource={hasActiveSource} />
+
         {/* Group 1: History (Undo / Redo with icon over label) */}
         <div className="flex items-center gap-1">
           <Tooltip>
@@ -998,10 +1003,6 @@ export function TransportBar() {
         {/* Group 5: Mute and volume. A preference and not an edit action, so it needs no
             source and is never disabled (VolumeControl). */}
         <VolumeControl />
-
-        {/* Group 6: The duration of the segment that is being edited, at the right end of
-            the bar (SegmentDurationReadout). */}
-        <SegmentDurationReadout hasActiveSource={hasActiveSource} />
       </div>
     </section>
   );

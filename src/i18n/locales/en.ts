@@ -433,7 +433,7 @@ export const en = {
       playingJoins_one: "Playing the joins: part {{index}} of {{count}}.",
       playingJoins_other: "Playing the joins: part {{index}} of {{count}}.",
     },
-    // The label above the duration at the right end of the transport bar. `segment` names the
+    // The label above the duration at the left end of the transport bar. `segment` names the
     // current segment. {{index}} is its number, as in `timeline.segment`. `pending` names the
     // segment from the pending In point to the frame on screen, before Mark Out makes it.
     segmentDuration: {
