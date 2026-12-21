@@ -8,6 +8,7 @@ import { mediaStore } from "@/features/media";
 import { runSaveProjectAction } from "@/features/project/saveAction";
 import { openSettingsWindow } from "@/features/settings/settingsWindowClient";
 import { timelineStore, timelineViewportStore } from "@/features/timeline";
+import { recognizeSpeechDialog } from "@/components/speech/recognizeSpeechDialogPage";
 import { i18n } from "@/i18n";
 import { autosavesDialog } from "./autosavesDialogPage";
 import { openExportFlow } from "./exportFlowController";
@@ -160,6 +161,11 @@ export function runShortcutCommand(command: ShortcutCommand): void {
         filterName: i18n.t("dialog.videoFilter"),
         audioFilterName: i18n.t("dialog.audioFilter"),
       });
+      return;
+    case "recognizeSpeech":
+      // The Recognize Speech dialog (ADR 085), as the item of the title bar menu opens it. It
+      // opens only on macOS.
+      recognizeSpeechDialog.open();
       return;
     case "exportSelectedSegments":
       // The Export action with the list of the selected segments as its scope (ADR 067). The list

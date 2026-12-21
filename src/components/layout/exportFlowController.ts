@@ -485,7 +485,8 @@ export interface ExportFlowControllerOptions {
   getAudioOverrides?: () => Readonly<Record<string, AudioStreamOverride>>;
 
   /**
-   * Asynchronous settings loader. Defaults to `settingsStore.getState().loadSettings`.
+   * Asynchronous settings loader. Defaults to `settingsStore.getState().loadSettingsIfMissing`,
+   * which waits for a read of the settings that runs instead of starting a second one.
    */
   loadSettings?: () => Promise<unknown>;
 
@@ -631,7 +632,7 @@ export class ExportFlowController {
     this.getAudioOverridesFn =
       options.getAudioOverrides ?? (() => audioOverrideStore.getState().overrides);
     this.loadSettingsFn =
-      options.loadSettings ?? (() => settingsStore.getState().loadSettings());
+      options.loadSettings ?? (() => settingsStore.getState().loadSettingsIfMissing());
     this.getExportStateFn =
       options.getExportState ??
       (() => {

@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { recognizeSpeechDialogStore } from "@/components/speech/recognizeSpeechDialogController";
+import { recognizeSpeechDialog } from "@/components/speech/recognizeSpeechDialogPage";
 import { playbackStore, type PlaybackStoreState } from "@/features/playback";
 import { projectSaveErrorStore } from "@/features/project/saveErrorStore";
 import { sequencePlayback } from "@/features/sequence";
@@ -171,5 +173,30 @@ describe("runShortcutCommand for Save", () => {
     await vi.waitFor(() => {
       expect(projectSaveErrorStore.getState().error).toEqual({ kind: "noClip" });
     });
+  });
+});
+
+// The command of the item Recognize Speech… of the File menus (ADR 085). The dialog of the page
+// opens only on macOS.
+describe("runShortcutCommand for Recognize Speech", () => {
+  afterEach(() => {
+    recognizeSpeechDialog.close();
+    vi.unstubAllGlobals();
+  });
+
+  it("opens the Recognize Speech dialog on macOS", () => {
+    vi.stubGlobal("navigator", {
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+    });
+    runShortcutCommand({ kind: "recognizeSpeech" });
+    expect(recognizeSpeechDialogStore.getState().phase).toEqual({ kind: "open" });
+  });
+
+  it("opens nothing on another target", () => {
+    vi.stubGlobal("navigator", {
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+    });
+    runShortcutCommand({ kind: "recognizeSpeech" });
+    expect(recognizeSpeechDialogStore.getState().phase).toEqual({ kind: "closed" });
   });
 });

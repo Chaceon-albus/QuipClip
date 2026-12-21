@@ -114,6 +114,15 @@ export interface TimelineState extends TimelineTruth {
    * True if there is an undone edit action available to redo.
    */
   readonly canRedo: boolean;
+
+  /**
+   * Counts the calls that replace or clear the whole sequence: each `loadSequence` that loads,
+   * which the open of a project file and the restore of an autosave entry make (ADR 072,
+   * ADR 089), and each call of `clearTimeline`, also one that finds nothing to clear. No other
+   * action changes it, and Undo and Redo do not take it back. The result of a speech recognition
+   * goes each time it changes (ADR 085, "The result"; `installRecognitionResultRemoval`).
+   */
+  readonly replacements: number;
 }
 
 /** What `reorderExportSegments` did. */
@@ -158,7 +167,10 @@ export interface TimelineActions {
    */
   removeClip: (index: number) => void;
 
-  /** Removes every clip and every segment, with one history entry (ADR 052). */
+  /**
+   * Removes every clip and every segment, with one history entry (ADR 052). Each call adds one
+   * to `replacements`, also a call that finds no clip and no segment and changes nothing else.
+   */
   clearTimeline: () => void;
 
   /**
@@ -175,7 +187,8 @@ export interface TimelineActions {
    * - no In is pending, and no segment is selected;
    * - the attached clip is the first clip, or none for no clip;
    * - `generation` takes a new value, so `sourceId` and `sourceRevisionKey` name a new sequence,
-   *   also when the same file was on the sequence before.
+   *   also when the same file was on the sequence before;
+   * - `replacements` goes up by one, in the same change.
    *
    * The caller makes new identifiers for the clips and the segments (ADR 072). Each clip names a
    * source of `sources`.

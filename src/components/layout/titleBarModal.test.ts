@@ -20,6 +20,7 @@ const NONE_OPEN: TitleBarModalInput = {
   projectOpenOpen: false,
   matchPromptOpen: false,
   autosavesOpen: false,
+  recognizeSpeechOpen: false,
 };
 
 const DIALOGS = Object.keys(NONE_OPEN) as (keyof TitleBarModalInput)[];
@@ -58,7 +59,7 @@ describe("presentTitleBarModal", () => {
     // the Autosaves dialog, and the dialog of a save that failed can open above them (ADR 072,
     // ADR 089).
     const inputs = eachOpenInput();
-    expect(inputs).toHaveLength(63);
+    expect(inputs).toHaveLength(127);
     for (const input of inputs) {
       expect(presentTitleBarModal(input)).toEqual(open);
     }
@@ -74,6 +75,14 @@ describe("presentTitleBarModal", () => {
     expect(presentTitleBarModal({ ...NONE_OPEN, autosavesOpen: true }).modalOpen).toBe(
       true,
     );
+  });
+
+  it("knows the Recognize Speech dialog alone (ADR 085)", () => {
+    expect(presentTitleBarModal({ ...NONE_OPEN, recognizeSpeechOpen: true })).toEqual({
+      modalOpen: true,
+      barClass: "pointer-events-auto",
+      appControlClass: "pointer-events-none",
+    });
   });
 });
 

@@ -28,6 +28,9 @@ export const en = {
       // autosaves of QuipClip. It has the ellipsis, because it always opens a dialog.
       autosaves: "Autosaves…",
       export: "Export…",
+      // The item after Export that opens the Recognize Speech dialog (ADR 085). macOS only. It
+      // has the ellipsis, because it always opens a dialog.
+      recognizeSpeech: "Recognize Speech…",
     },
     action: {
       export: "Export",
@@ -1983,5 +1986,149 @@ export const en = {
         "This project has no file. QuipClip will delete its autosave from {{time}}. You cannot undo this.",
       confirm: "Delete",
     },
+  },
+  // The Recognize Speech dialog (ADR 085). It recognizes the speech in the audio of the whole
+  // export. The engine names are `settings.speech.engine`.
+  speechRecognition: {
+    title: "Recognize Speech",
+    description:
+      "QuipClip recognizes the speech in the marked segments, in the order of the export.",
+    // The labels of the three lines of the dialog: the engine, the shown total of the marked
+    // segments of the export (not the length of the audio that the recognition reads), and the
+    // language list.
+    engine: "Engine",
+    duration: "Duration",
+    language: "Language",
+    languages: {
+      zh: "Chinese",
+      en: "English",
+      ja: "Japanese",
+    },
+    // Under the language list, when the last reported state of the engines marks the speech
+    // assets of the selected language as not installed. That state can be old, so the note
+    // says what macOS does if the assets are still missing.
+    downloadNote:
+      "If the speech assets of this language are still missing, macOS downloads them first. This can take some time.",
+    recognize: "Recognize",
+    // Under the progress bar before the first progress message.
+    starting: "Starting the recognition…",
+    // Under the progress bar. {{done}} and {{total}} are durations of the audio, such as "1:05"
+    // and "12:30".
+    progress: "Recognized {{done}} of {{total}}",
+    // The accessible name of the progress bar.
+    progressLabel: "Recognition progress",
+    // {{count}} is the number of the subtitles, which are the cues of the result. It can be 0.
+    finished_one: "The recognition finished with {{count}} subtitle.",
+    finished_other: "The recognition finished with {{count}} subtitles.",
+    // Under the engine and the language after Cancel, until the recognition ends.
+    canceling: "Canceling the recognition…",
+    // The open of a project file, the restore of an autosave or Clear Timeline came while the
+    // recognition ran.
+    discarded:
+      "The timeline was replaced or cleared while the recognition ran, so QuipClip did not keep the result.",
+    // The first line of a failure. A message of `speechRecognitionError` or of the export
+    // follows.
+    failed: "The recognition did not finish.",
+    // After `speechRecognitionError.modelLoadFailed`. "Speech" is `settings.tab.speech`.
+    modelLoadFailedHint:
+      "You can remove the model on the Speech tab of Settings, and then download it again.",
+    // Opens the Speech tab of the Settings window.
+    openSettings: "Open Speech Settings…",
+    // They match `export.details`.
+    details: {
+      show: "Show Details",
+      hide: "Hide Details",
+    },
+    // Why the dialog offers no Recognize. With no engine, the dialog shows
+    // `settings.speech.noEngine`.
+    block: {
+      // While the main window has no settings and reads the settings file.
+      loadingSettings: "Reading the settings…",
+      // The read of the settings file failed, and the main window has no settings.
+      settingsFailed:
+        "QuipClip could not read the settings file. Open Settings to repair or reset the settings file.",
+      noSegments:
+        "No segments are marked for export. QuipClip recognizes the speech in the marked segments.",
+      // The setup step of the export uses the active preset, or the first preset when no
+      // active preset is in the library. "Export Presets" is `settings.tab.presets`.
+      noPreset:
+        "QuipClip has no export preset to use. QuipClip needs an export preset to prepare the audio for the speech recognition. Add a preset on the Export Presets tab of Settings.",
+      noRequest: "QuipClip cannot prepare the audio of the export now.",
+    },
+  },
+  // The failures of a recognition of speech (ADR 085, ADR 011) that are not failures of the
+  // export preparation with the same meaning. Those show their message under `exportError` or
+  // `loudnessError`.
+  speechRecognitionError: {
+    // The refusals of the start.
+    unsupportedTarget: "Speech recognition is available only on macOS.",
+    invalidRequest: "The speech recognition request is not valid.",
+    // Another recognition holds the one slot, or a task holds the model of Fun-ASR-Nano.
+    busy: "Another recognition is running, or another task is using the model. Try again when it ends.",
+    // Rust refuses a request whose timestamp is below the floor of the recognitions. Each load
+    // of the page of the main window raises the floor to the time of that load, and the floor
+    // never goes down (`cancel_all` of the job registry). So a request whose timestamp is
+    // before the newest load gets it, for example after the clock of the system moved back.
+    superseded:
+      "QuipClip refused the speech recognition request because its timestamp is too early.",
+    closed: "QuipClip is closing.",
+    // A refusal of the start, and also a failure of the run when the engine reports that it
+    // cannot run or that it does not support the language. The dialog then requests a new read
+    // of the state of the engines. {{engine}} and {{language}} are the names of the engine and
+    // of the language of the job. The page adds a space around a name where a Han character
+    // meets a Latin letter or a digit, so the Chinese text has no space around a name.
+    engineUnavailable:
+      "{{engine}} is not available now, or it does not support {{language}}. QuipClip checks the engines again.",
+    // The failures of the preparation of the audio.
+    preparationTimedOut:
+      "QuipClip could not prepare the recognition in time. A drive or a network share might not be answering.",
+    invalidSources: "The speech recognition request does not match its source files.",
+    invalidSegmentCount:
+      "The speech recognition request gives a wrong number of segments.",
+    // 256 is MAX_EXPORT_PIECES of the Rust export module (`MAX_EXPORT_PIECES` in
+    // `sequenceRequest.ts`). A segment that crosses the end of a clip gives one piece for each
+    // clip.
+    tooManySegments:
+      "The marked segments give more than 256 pieces. A segment that crosses clips gives one piece for each clip.",
+    // Rust gives it when it cannot prepare the pieces of the marked segments with the preset:
+    // for example, when it cannot compute the times of the pieces with the frame rate of the
+    // preset, when the video size of a source rounds to 0 (a sample aspect ratio of 1:1000), or
+    // for a segment whose In is not before its Out.
+    invalidSegment:
+      "QuipClip could not prepare the marked segments with this export preset.",
+    // 60 is MAX_HELD_AUDIO_SILENCE_SECONDS of the Rust export module, as in
+    // `exportError.audioGapTooLong`. A recognition reads only the audio, so the text does not
+    // offer an export of the video only.
+    audioGapTooLong:
+      "The marked segments have parts with no audio, before the audio of a source starts or in gaps in its audio. QuipClip must keep more than 60 seconds of silence for these parts in memory. Make these parts of the segments shorter, or remove them.",
+    ffmpegProcessFailed: "FFmpeg failed while QuipClip prepared the recognition.",
+    // The command did not reach Rust, or Rust could not run it.
+    commandExecutionFailed: "QuipClip could not run the speech recognition.",
+    // Rust gives it when it cannot create the work folder, and also when it cannot write a file
+    // in it, such as the file of the filter graph.
+    workDirectoryUnavailable:
+      "QuipClip could not create the speech recognition work folder in the application cache, or could not write to it.",
+    tooManySources:
+      "The marked segments use too many source files for one recognition.",
+    // 85 is MAX_EXPORT_INPUTS of the Rust export module (`inputs.rs`, copied in
+    // `sequenceRequest.ts`). Rust refuses a request of more than 85 pieces whose pieces need
+    // more than 85 inputs. One input reads a group of pieces of one source in which each piece
+    // starts at or after the end of the piece before it, in the export order.
+    piecesOutOfOrder:
+      "The marked segments need more than 85 FFmpeg inputs. Pieces can share an input only when they follow the order of one source and do not overlap. Repeated ranges need separate inputs.",
+    // The failures of the run.
+    noAudio: "The marked segments have no audio, so there is no speech to recognize.",
+    workerStartFailed: "QuipClip could not start the speech recognition engine.",
+    // Each failure of the process of the engine or of its messages that has no code of its own.
+    // {{engine}} is the name of the engine of the job (see `engineUnavailable`).
+    workerFailed: "QuipClip could not complete the speech recognition with {{engine}}.",
+    modelLoadFailed:
+      "The Fun-ASR-Nano engine could not load the model, or the model is not the model that the engine expects.",
+    // Each failure of the FFmpeg process or of its audio: for example a status other than 0, an
+    // output that stayed open, or audio that is too short.
+    audioFailed:
+      "FFmpeg failed, or QuipClip could not confirm that the audio for the speech recognition is correct.",
+    // A message of the recognition or the reply of its start had the wrong shape.
+    invalidResponse: "The recognition sent an answer that QuipClip cannot read.",
   },
 } as const;

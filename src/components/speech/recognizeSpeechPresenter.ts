@@ -1,0 +1,283 @@
+/**
+ * The texts of the Recognize Speech dialog (ADR 085, "Recognize Speech…"): the catalog key of
+ * each reason that offers no Recognize, of each language and engine, of each error code (ADR 011),
+ * and the view of the progress and of the outcome.
+ *
+ * An error code shares the message of the export or of the measurement of its audio when the code
+ * means the same thing there. Each other code has a message under `speechRecognitionError`.
+ *
+ * The module has no React, DOM or store dependency.
+ */
+
+import { formatRemaining } from "@/components/export/exportProgressPresenter";
+import type {
+  RecognitionErrorCode,
+  RecognitionProgress,
+} from "@/features/speech/recognition/types";
+import type { SpeechEngine, SpeechLanguage } from "@/features/speech/types";
+import type { RecognizeSpeechBlock } from "./recognizeSpeechAdmission";
+import type { RecognizeSpeechOutcome } from "./recognizeSpeechDialogController";
+
+/** The item Recognize Speech… of the File menu of the title bar. */
+export interface RecognizeSpeechMenuItemView {
+  /** True on macOS. The other targets recognize no speech, so they have no item. */
+  readonly shown: boolean;
+  /** True on macOS while media is open, as for Export (`canExportMedia`). */
+  readonly enabled: boolean;
+}
+
+/** The item of the title bar on the platform of `isMac`, with the condition of Export. */
+export function presentRecognizeSpeechMenuItem(
+  isMac: boolean,
+  canExport: boolean,
+): RecognizeSpeechMenuItemView {
+  return { shown: isMac, enabled: isMac && canExport };
+}
+
+/** The message of each reason that offers no Recognize. */
+export const RECOGNIZE_SPEECH_BLOCK_KEYS: Readonly<
+  Record<RecognizeSpeechBlock, string>
+> = {
+  noSegments: "speechRecognition.block.noSegments",
+  loadingSettings: "speechRecognition.block.loadingSettings",
+  settingsFailed: "speechRecognition.block.settingsFailed",
+  noPreset: "speechRecognition.block.noPreset",
+  noRequest: "speechRecognition.block.noRequest",
+  // The texts of the Speech tab of Settings for the same states of the engine store.
+  checkingEngines: "settings.speech.loading",
+  engineStateFailed: "settings.speech.loadFailed",
+  noEngine: "settings.speech.noEngine",
+};
+
+/**
+ * The note of the download of the speech assets (`downloadNote` of the admission). The last
+ * reported state of the engines can be old, so the note says what macOS does if the assets are
+ * still missing.
+ */
+export const SPEECH_DOWNLOAD_NOTE_KEY = "speechRecognition.downloadNote";
+
+/**
+ * True for a reason that the Speech tab of Settings can explain or change, so the dialog offers a
+ * button that opens it.
+ */
+export function blockOffersSpeechSettings(reason: RecognizeSpeechBlock): boolean {
+  return reason === "noEngine" || reason === "engineStateFailed";
+}
+
+/** The name of each engine, as the Speech tab of Settings names it. */
+export const SPEECH_ENGINE_NAME_KEYS: Readonly<Record<SpeechEngine, string>> = {
+  appleSpeech: "settings.speech.engine.appleSpeech",
+  funAsrNano: "settings.speech.engine.funAsrNano",
+};
+
+/** The name of each language of a recognition. */
+export const SPEECH_LANGUAGE_NAME_KEYS: Readonly<Record<SpeechLanguage, string>> = {
+  zh: "speechRecognition.languages.zh",
+  en: "speechRecognition.languages.en",
+  ja: "speechRecognition.languages.ja",
+};
+
+/** The message of each error code of a refused start and of a failed recognition (ADR 011). */
+export const RECOGNITION_ERROR_KEYS: Readonly<Record<RecognitionErrorCode, string>> = {
+  // The refusals of the start.
+  unsupportedTarget: "speechRecognitionError.unsupportedTarget",
+  invalidRequest: "speechRecognitionError.invalidRequest",
+  busy: "speechRecognitionError.busy",
+  superseded: "speechRecognitionError.superseded",
+  closed: "speechRecognitionError.closed",
+  // Also a failure of the run, when the worker reports that the engine cannot run or does not
+  // support the language.
+  engineUnavailable: "speechRecognitionError.engineUnavailable",
+  // The failures of the preparation, which is the preparation of the export.
+  appDataUnavailable: "exportError.appDataUnavailable",
+  ffmpegPairMissing: "exportError.ffmpegPairMissing",
+  ffprobeSpawnFailed: "exportError.ffprobeSpawnFailed",
+  ffprobeProcessFailed: "exportError.ffprobeProcessFailed",
+  ffprobeParseFailed: "exportError.ffprobeParseFailed",
+  ffprobeTimedOut: "exportError.ffprobeTimedOut",
+  preparationTimedOut: "speechRecognitionError.preparationTimedOut",
+  noSegments: "exportError.noSegments",
+  // The limit counts the pieces, and a segment that crosses clips gives several.
+  tooManySegments: "speechRecognitionError.tooManySegments",
+  invalidSources: "speechRecognitionError.invalidSources",
+  invalidSegmentCount: "speechRecognitionError.invalidSegmentCount",
+  // The export text names the In and Out points only. Rust also gives the code when it cannot
+  // compute the times of the pieces with the frame rate of the preset, or when the video size of
+  // a source rounds to 0 (a sample aspect ratio of 1:1000, for example). So the message of the
+  // recognition names the preset, and no single cause.
+  invalidSegment: "speechRecognitionError.invalidSegment",
+  sourcePathInvalid: "exportError.sourcePathInvalid",
+  sourceNotFound: "exportError.sourceNotFound",
+  sourceNotFile: "exportError.sourceNotFile",
+  // The message of the export without "so the export stopped", as the measurement shows it.
+  sourceRevisionMismatch: "exportError.sourceRevisionChanged",
+  audioStreamChanged: "loudnessError.audioStreamChanged",
+  sourceFrameRateUnknown: "exportError.sourceFrameRateUnknown",
+  sourceAudioRateUnknown: "exportError.sourceAudioRateUnknown",
+  audioGapTooLong: "speechRecognitionError.audioGapTooLong",
+  ffmpegSpawnFailed: "exportError.ffmpegSpawnFailed",
+  ffmpegProcessFailed: "speechRecognitionError.ffmpegProcessFailed",
+  commandExecutionFailed: "speechRecognitionError.commandExecutionFailed",
+  workDirectoryUnavailable: "speechRecognitionError.workDirectoryUnavailable",
+  graphFileUnsupported: "exportError.graphFileUnsupported",
+  // The export text names the order of the segments only. The limit is a count of inputs, and
+  // pieces that repeat or overlap a range of a source need more inputs in any order.
+  piecesOutOfOrder: "speechRecognitionError.piecesOutOfOrder",
+  tooManySources: "speechRecognitionError.tooManySources",
+  // The failures of the run.
+  noAudio: "speechRecognitionError.noAudio",
+  workerStartFailed: "speechRecognitionError.workerStartFailed",
+  workerFailed: "speechRecognitionError.workerFailed",
+  modelLoadFailed: "speechRecognitionError.modelLoadFailed",
+  audioFailed: "speechRecognitionError.audioFailed",
+  // A message or a reply of the wrong shape.
+  invalidResponse: "speechRecognitionError.invalidResponse",
+};
+
+/** What the dialog shows for the progress of a job that runs. */
+export interface RecognitionProgressView {
+  /** 0 to 100, or null before the first progress and while the total is not known. */
+  readonly percent: number | null;
+  /** The catalog key of the line under the bar, and its values. */
+  readonly key: string;
+  readonly values: Readonly<Record<string, string>>;
+}
+
+/**
+ * The view of `progress`. The seconds done are clamped to 0 and to the total, so the bar and the
+ * line never pass the end. Before the first progress, the bar has no value.
+ */
+export function presentRecognitionProgress(
+  progress: RecognitionProgress | null,
+): RecognitionProgressView {
+  if (
+    progress === null ||
+    !Number.isFinite(progress.totalSeconds) ||
+    progress.totalSeconds <= 0
+  ) {
+    return { percent: null, key: "speechRecognition.starting", values: {} };
+  }
+  const total = progress.totalSeconds;
+  const done = Number.isFinite(progress.doneSeconds)
+    ? Math.min(Math.max(progress.doneSeconds, 0), total)
+    : 0;
+  return {
+    percent: (done / total) * 100,
+    key: "speechRecognition.progress",
+    values: { done: formatRemaining(done), total: formatRemaining(total) },
+  };
+}
+
+/** What the dialog shows for the outcome of the last recognition. */
+export type RecognizeSpeechOutcomeView =
+  | {
+      readonly kind: "finished";
+      readonly key: string;
+      readonly values: Readonly<Record<string, number>>;
+    }
+  | { readonly kind: "discarded"; readonly key: string }
+  | {
+      readonly kind: "failed";
+      /** The lead line, and the message of the code under it (`failedOutcomeMessage`). */
+      readonly titleKey: string;
+      readonly messageKey: string;
+      /** The names of the engine and of the language of the job, which Recognize fixed. */
+      readonly nameKeys: { readonly engine: string; readonly language: string };
+      /** The diagnostic text, shown unchanged (ADR 011), or null. */
+      readonly detail: string | null;
+      /**
+       * True after `modelLoadFailed`: the dialog says that the user can remove the model in
+       * Settings and download it again, and it offers the button that opens the Speech tab.
+       */
+      readonly modelHint: boolean;
+    };
+
+/** The view of `outcome`. */
+export function presentRecognizeSpeechOutcome(
+  outcome: RecognizeSpeechOutcome,
+): RecognizeSpeechOutcomeView {
+  switch (outcome.kind) {
+    case "finished":
+      // Also for zero cues: the count then takes the plural form.
+      return {
+        kind: "finished",
+        key: "speechRecognition.finished",
+        values: { count: outcome.cueCount },
+      };
+    case "discarded":
+      return { kind: "discarded", key: "speechRecognition.discarded" };
+    case "failed":
+      return {
+        kind: "failed",
+        titleKey: "speechRecognition.failed",
+        messageKey: RECOGNITION_ERROR_KEYS[outcome.code],
+        nameKeys: {
+          engine: SPEECH_ENGINE_NAME_KEYS[outcome.engine],
+          language: SPEECH_LANGUAGE_NAME_KEYS[outcome.language],
+        },
+        detail: outcome.detail,
+        modelHint: outcome.code === "modelLoadFailed",
+      };
+  }
+}
+
+/** A function that gives the text of a catalog key, with its values. */
+export type TranslateText = (
+  key: string,
+  values?: Readonly<Record<string, string | number>>,
+) => string;
+
+// The marks that stand for the names in the message until the names go in.
+const NAME_MARK = "\uE000";
+const NAME_MARKS = /\uE000(engine|language)\uE000/g;
+const HAN = /\p{Script=Han}/u;
+const LATIN_OR_DIGIT = /[A-Za-z0-9]/;
+
+/** True when a space goes between the character `left` and the character `right`. */
+function spaceBetween(left: string, right: string): boolean {
+  return (
+    (HAN.test(left) && LATIN_OR_DIGIT.test(right)) ||
+    (LATIN_OR_DIGIT.test(left) && HAN.test(right))
+  );
+}
+
+/**
+ * The message of the failed outcome `view` in the language of `translate`. A message that names
+ * the engine or the language of the job (`{{engine}}`, `{{language}}`) gets their names in that
+ * language (`nameKeys`).
+ *
+ * A name gets a space at each side where a Han character meets a Latin letter or a digit, as the
+ * Chinese catalog writes them elsewhere. So one Chinese text fits each name: "macOS 语音识别"
+ * starts with a Latin letter and ends with a Han character, and "Fun-ASR-Nano" starts and ends
+ * with Latin letters. The Chinese texts therefore have no space around a name.
+ */
+export function failedOutcomeMessage(
+  view: Pick<
+    Extract<RecognizeSpeechOutcomeView, { kind: "failed" }>,
+    "messageKey" | "nameKeys"
+  >,
+  translate: TranslateText,
+): string {
+  const names = {
+    engine: translate(view.nameKeys.engine),
+    language: translate(view.nameKeys.language),
+  };
+  const text = translate(view.messageKey, {
+    engine: `${NAME_MARK}engine${NAME_MARK}`,
+    language: `${NAME_MARK}language${NAME_MARK}`,
+  });
+  return text.replace(
+    NAME_MARKS,
+    (mark: string, which: "engine" | "language", offset: number) => {
+      const name = names[which];
+      const before = spaceBetween(text.charAt(offset - 1), name.charAt(0)) ? " " : "";
+      const after = spaceBetween(
+        name.charAt(name.length - 1),
+        text.charAt(offset + mark.length),
+      )
+        ? " "
+        : "";
+      return `${before}${name}${after}`;
+    },
+  );
+}

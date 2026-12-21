@@ -164,6 +164,7 @@ function derive(
   | "selectedSegmentIds"
   | "canUndo"
   | "canRedo"
+  | "replacements"
 > {
   if (truth.clips.length === 0) {
     return {
@@ -331,7 +332,11 @@ export function createTimelineStore(
         Partial<
           Pick<
             TimelineState,
-            "selectedSegmentIds" | "currentSegmentId" | "canUndo" | "canRedo"
+            | "selectedSegmentIds"
+            | "currentSegmentId"
+            | "canUndo"
+            | "canRedo"
+            | "replacements"
           >
         >,
     ): void => {
@@ -468,7 +473,7 @@ export function createTimelineStore(
      */
     const applyClipEdit = (
       edited: { clips: readonly Clip[]; sequenceSegments: readonly SequenceSegment[] },
-      extra: Partial<TimelineTruth> = {},
+      extra: Partial<TimelineTruth> & Partial<Pick<TimelineState, "replacements">> = {},
     ): boolean => {
       const state = get();
       const next = { ...truthOf(state), ...extra, ...edited };
@@ -548,6 +553,7 @@ export function createTimelineStore(
       ),
       canUndo: false,
       canRedo: false,
+      replacements: 0,
 
       showOnlySource: (source: SequenceSource | null) => {
         const state = get();
@@ -664,10 +670,13 @@ export function createTimelineStore(
 
       clearTimeline: () => {
         const state = get();
+        // Each call counts, in the same change as the clear (`replacements`).
+        const replacements = state.replacements + 1;
         if (state.clips.length === 0 && state.sequenceSegments.length === 0) {
+          set({ replacements });
           return;
         }
-        applyClipEdit({ clips: [], sequenceSegments: [] });
+        applyClipEdit({ clips: [], sequenceSegments: [] }, { replacements });
       },
 
       loadSequence: (clips, sources, segments) => {
@@ -695,6 +704,7 @@ export function createTimelineStore(
           generation: get().generation + 1,
           canUndo: false,
           canRedo: false,
+          replacements: get().replacements + 1,
         });
         return check;
       },

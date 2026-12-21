@@ -3238,6 +3238,7 @@ describe("a project from the Open dialog reaches the guard before the match prom
         saveErrorOpen: false,
         exportDialogOpen: false,
         autosavesDialogOpen: false,
+        recognizeSpeechDialogOpen: false,
         exportOpenStepWaiting: false,
         nativeMenuOpen: false,
         otherDialogOpen: isSystemFileDialogOpen(),

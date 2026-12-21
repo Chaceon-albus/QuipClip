@@ -10,7 +10,11 @@
  * them through it: the checks of the open step, the two builders of the request, the request of
  * the loudness measurement, and the facts of the setup step. `narrowToExportScope` gives these
  * readers a timeline that holds only the segments of the scope, so each reader keeps its own
- * rules. Nothing outside the dialog reads a scope.
+ * rules. Only the export flow and the export dialog use a list scope: the command
+ * `exportSelectedSegments` makes the list (`useKeyboardShortcuts`), the open step of the export
+ * flow checks it before the dialog opens, and the dialog reads it. Outside the export dialog and
+ * the export flow, the result of a speech recognition reads the pieces of the whole export
+ * through `resolveExportScope` (`recognitionRequestPieces`).
  *
  * A list has a record: the pieces of each of its segments, read one time, when the action makes
  * the list (`createSegmentListScope`). A list is valid only while each of its segments is a

@@ -338,6 +338,8 @@ export type ShortcutCommand =
   /** Opens the Autosaves dialog (ADR 089). */
   | { readonly kind: "openAutosaves" }
   | { readonly kind: "export" }
+  /** Opens the Recognize Speech dialog (ADR 085). */
+  | { readonly kind: "recognizeSpeech" }
   | {
       readonly kind: "exportSelectedSegments";
       /**
@@ -1243,6 +1245,11 @@ export function planShortcutCommand(
 
     case "export":
       return canExportMedia(hasMedia) ? { kind: "export" } : null;
+
+    case "recognizeSpeech":
+      // ADR 085: the condition of Export, open media. The dialog opens only on macOS
+      // (`recognizeSpeechDialog.open`), the one target whose File menus have the item.
+      return canExportMedia(hasMedia) ? { kind: "recognizeSpeech" } : null;
 
     case "exportSelectedSegments": {
       // ADR 067. The condition of Export, the selected segments, and no import, with the trim

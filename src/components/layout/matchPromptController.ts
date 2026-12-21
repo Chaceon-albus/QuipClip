@@ -24,12 +24,12 @@
  * the gate of the recovery prompt of ADR 073. Otherwise it waits, and it shows when each of them
  * ended. It needs no polling: only while an answer waits and the prompt cannot show, it subscribes
  * to each source that can end the wait (`watch`): the quit guard (`subscribe`), the project
- * dialog, the dialog of a save that failed, the export dialog, the Autosaves dialog, an open step
- * of the export that waits, the trim session, the file dialogs of the system, the native context
- * menus, and the document for each other modal layer (`MODAL_LAYER_SELECTOR`, with a
- * `MutationObserver` on the body). Each notification queues one test in a microtask, so a test
- * never sees a store in the middle of a change, such as the moment between the end of a flow and
- * the start of the next one.
+ * dialog, the dialog of a save that failed, the export dialog, the Autosaves dialog, the Recognize
+ * Speech dialog, an open step of the export that waits, the trim session, the file dialogs of the
+ * system, the native context menus, and the document for each other modal layer
+ * (`MODAL_LAYER_SELECTOR`, with a `MutationObserver` on the body). Each notification queues one
+ * test in a microtask, so a test never sees a store in the middle of a change, such as the moment
+ * between the end of a flow and the start of the next one.
  *
  * Three hand-offs would otherwise leave a moment in which the prompt could show and take the place
  * of what the user asked for:
@@ -77,6 +77,10 @@ import type {
   AutosaveMatchSource,
 } from "@/features/recovery/autosaveTypes";
 import { normalizeAutosaveCommandError } from "@/features/recovery/autosaveValidation";
+import {
+  isRecognizeSpeechDialogOpen,
+  recognizeSpeechDialogStore,
+} from "@/components/speech/recognizeSpeechDialogController";
 import { autosaveController } from "@/features/recovery/pageController";
 import type { ImportClipsReport } from "@/features/sequence/importClips";
 import { liveSegments, timelineStore } from "@/features/timeline/store";
@@ -527,6 +531,8 @@ export interface MatchPromptFacts {
   readonly exportDialogOpen: boolean;
   /** The Autosaves dialog shows (ADR 089). */
   readonly autosavesDialogOpen: boolean;
+  /** The Recognize Speech dialog shows (ADR 085). */
+  readonly recognizeSpeechDialogOpen: boolean;
   /**
    * An open step of the export waits before it opens the export dialog, as while it checks the
    * source (`isExportOpenStepWaiting`).
@@ -555,6 +561,7 @@ export function canShowMatchPrompt(facts: MatchPromptFacts): boolean {
     !facts.saveErrorOpen &&
     !facts.exportDialogOpen &&
     !facts.autosavesDialogOpen &&
+    !facts.recognizeSpeechDialogOpen &&
     !facts.exportOpenStepWaiting &&
     !facts.nativeMenuOpen &&
     !facts.otherDialogOpen
@@ -611,6 +618,9 @@ function pageMatchPromptDependencies(): MatchPromptDependencies {
         saveErrorOpen: projectSaveErrorStore.getState().error !== null,
         exportDialogOpen: exportPanelStore.getState().open,
         autosavesDialogOpen: isAutosavesDialogOpen(autosavesDialogStore.getState()),
+        recognizeSpeechDialogOpen: isRecognizeSpeechDialogOpen(
+          recognizeSpeechDialogStore.getState(),
+        ),
         exportOpenStepWaiting: isExportOpenStepWaiting(),
         nativeMenuOpen:
           nativeContextMenuState.isOpen() || nativeContextMenuState.isChoicePending(),
@@ -624,6 +634,7 @@ function pageMatchPromptDependencies(): MatchPromptDependencies {
           (next) => projectSaveErrorStore.subscribe(next),
           (next) => exportPanelStore.subscribe(next),
           (next) => autosavesDialogStore.subscribe(next),
+          (next) => recognizeSpeechDialogStore.subscribe(next),
           subscribeExportOpenStep,
           (next) => segmentTrimSession.subscribe(next),
           subscribeSystemFileDialog,

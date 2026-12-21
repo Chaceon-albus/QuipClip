@@ -187,11 +187,12 @@ const SOURCE_FREE_ACTIONS: readonly ShortcutAction[] = [
 ];
 
 /**
- * The actions whose control needs open media only: Export, and the zoom, which is view state
- * over the extent of the probe (ADR 007) and needs no attached element.
+ * The actions whose control needs open media only: Export, Recognize Speech (ADR 085), and the
+ * zoom, which is view state over the extent of the probe (ADR 007) and needs no attached element.
  */
 const MEDIA_ONLY_ACTIONS: readonly ShortcutAction[] = [
   "export",
+  "recognizeSpeech",
   "zoomIn",
   "zoomOut",
   "zoomToFit",
@@ -3014,6 +3015,33 @@ describe("planShortcutCommand", () => {
         planShortcutCommand("export", createSnapshot({ playback: { isReady: false } })),
       ).toEqual({ kind: "export" });
       expect(planShortcutCommand("export", createSnapshot({ probe: null }))).toBeNull();
+    });
+
+    it("opens the Recognize Speech dialog whenever media is open, as Export (ADR 085)", () => {
+      // The condition of Export, and no trim lock, as Export has none.
+      for (const snapshot of [
+        createSnapshot(),
+        createSnapshot({ playback: { isReady: false } }),
+        createSnapshot({ playback: { isAttached: false } }),
+        { ...createSnapshot(), isTrimDragging: true },
+        { ...createSnapshot(), isTrimArmed: true },
+      ]) {
+        expect(planShortcutCommand("recognizeSpeech", snapshot)).toEqual({
+          kind: "recognizeSpeech",
+        });
+        expect(planMenuItemCommand("recognizeSpeech", snapshot)).toEqual({
+          kind: "recognizeSpeech",
+        });
+        expect(isMenuItemAvailable("recognizeSpeech", snapshot)).toBe(true);
+      }
+      const noMedia = createSnapshot({ probe: null });
+      expect(planShortcutCommand("recognizeSpeech", noMedia)).toBeNull();
+      expect(planMenuItemCommand("recognizeSpeech", noMedia)).toBeNull();
+      expect(isMenuItemAvailable("recognizeSpeech", noMedia)).toBe(false);
+      // No control of the page runs it: only the two File menus have the item.
+      expect(planControlCommand("recognizeSpeech", true, createSnapshot())).toBeNull();
+      expect(TRIM_LOCKED_ACTIONS.has("recognizeSpeech")).toBe(false);
+      expect(EDGE_PRESS_LOCKED_ACTIONS.has("recognizeSpeech")).toBe(false);
     });
   });
 

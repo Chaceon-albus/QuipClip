@@ -63,6 +63,7 @@ export const SHORTCUT_ACTIONS = [
   "export",
   "exportSelectedSegments",
   "exportFrame",
+  "recognizeSpeech",
   "openSettings",
   "zoomIn",
   "zoomOut",
@@ -82,11 +83,14 @@ export type ShortcutAction = (typeof SHORTCUT_ACTIONS)[number];
  * - `openAutosaves`: Autosaves…, an item of the File menus that opens the Autosaves dialog
  *   (ADR 089).
  * - `exportSelectedSegments`: Export Selected Segments, an item of the menu of a segment.
+ * - `recognizeSpeech`: Recognize Speech…, an item of the File menus on macOS that opens the
+ *   Recognize Speech dialog (ADR 085).
  */
 export const UNBOUND_SHORTCUT_ACTIONS = [
   "saveProjectAs",
   "openAutosaves",
   "exportSelectedSegments",
+  "recognizeSpeech",
 ] as const satisfies readonly ShortcutAction[];
 
 /** A key that `event.key` names with a word, and `" "` for the space bar (ADR 021). */

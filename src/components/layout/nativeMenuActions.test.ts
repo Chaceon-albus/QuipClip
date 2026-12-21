@@ -118,6 +118,7 @@ describe("parseNativeMenuAction", () => {
     expect(parseNativeMenuAction("openAutosaves")).toBe("openAutosaves");
     expect(parseNativeMenuAction("export")).toBe("export");
     expect(parseNativeMenuAction("exportFrame")).toBe("exportFrame");
+    expect(parseNativeMenuAction("recognizeSpeech")).toBe("recognizeSpeech");
   });
 
   it("refuses every other payload", () => {
@@ -147,6 +148,32 @@ describe("planNativeMenuCommand", () => {
     expect(planNativeMenuCommand("openAutosaves", FREE, createSnapshot(null))).toEqual({
       kind: "openAutosaves",
     });
+  });
+
+  it("opens the Recognize Speech dialog only while media is open, as Export (ADR 085)", () => {
+    expect(planNativeMenuCommand("recognizeSpeech", FREE, createSnapshot())).toEqual({
+      kind: "recognizeSpeech",
+    });
+    // ADR 026: the item stays enabled, and the page ignores it with no media.
+    expect(
+      planNativeMenuCommand("recognizeSpeech", FREE, createSnapshot(null)),
+    ).toBeNull();
+    // While another dialog or a file dialog of the system is open, it does nothing, as every
+    // other item that the page runs. (Rust opens Settings with no event to the page.)
+    expect(
+      planNativeMenuCommand(
+        "recognizeSpeech",
+        { isOverlayOpen: true, isFileDialogOpen: false },
+        createSnapshot(),
+      ),
+    ).toBeNull();
+    expect(
+      planNativeMenuCommand(
+        "recognizeSpeech",
+        { isOverlayOpen: false, isFileDialogOpen: true },
+        createSnapshot(),
+      ),
+    ).toBeNull();
   });
 
   it("exports only while media is open, as the Export button does", () => {
@@ -245,6 +272,15 @@ describe("planNativeMenuCommand", () => {
 });
 
 describe("the command items of the Rust menu", () => {
+  it("are built on macOS only, so Windows has no Recognize Speech item (ADR 085)", () => {
+    const lib = readFileSync(
+      fileURLToPath(new URL("../../../src-tauri/src/lib.rs", import.meta.url)),
+      "utf8",
+    );
+    expect(lib).toMatch(/#\[cfg\(target_os = "macos"\)\]\s*mod menu;/);
+    expect(lib.match(/mod menu;/g)).toHaveLength(1);
+  });
+
   it("send exactly the actions that the frontend runs", () => {
     const items = readRustCommandItems();
     // Guards the parse itself: a reformatted item would otherwise read as no item. The
@@ -302,6 +338,7 @@ describe("the command items of the Rust menu", () => {
     expect(labels.get("saveProjectAs")).toBe(en.titleBar.menu.saveAs);
     expect(labels.get("openAutosaves")).toBe(en.titleBar.menu.autosaves);
     expect(labels.get("export")).toBe(en.titleBar.menu.export);
+    expect(labels.get("recognizeSpeech")).toBe(en.titleBar.menu.recognizeSpeech);
     // The title bar has no Export Frame item. The label is the name of the action in the
     // transport bar, with the ellipsis of an item that opens a dialog (ADR 069).
     expect(labels.get("exportFrame")).toBe(`${en.transport.action.exportFrame}…`);

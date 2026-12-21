@@ -18,6 +18,7 @@ import {
   type FunAsrNanoStatus,
   type SpeechEngineChoice,
   type SpeechEngineStatus,
+  type SpeechLanguage,
   type SpeechModelState,
   type SpeechStatusErrorCode,
 } from "./types";
@@ -40,6 +41,13 @@ export function isSpeechEngineChoice(value: unknown): value is SpeechEngineChoic
   return (
     typeof value === "string" &&
     (SPEECH_ENGINE_CHOICES as readonly string[]).includes(value)
+  );
+}
+
+/** Type guard for a language of a recognition, such as a stored value or a value of a list. */
+export function isSpeechLanguage(value: unknown): value is SpeechLanguage {
+  return (
+    typeof value === "string" && (SPEECH_LANGUAGES as readonly string[]).includes(value)
   );
 }
 

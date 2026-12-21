@@ -10,6 +10,8 @@
  *   re-read after a `settingsConflict` so the session is not left on a spent revision.
  * - Adoption of a document that another window wrote (`adoptExternal`), with a re-base floor
  *   so that an edit built before that write is refused as a conflict and never overwrites it.
+ * - One read for the callers that need a document (`loadSettingsIfMissing`): while a read runs,
+ *   they wait for it and start no second read.
  * - public serializable store state with closure-held queue and counters.
  *
  * # Two windows
@@ -92,6 +94,9 @@ export function createSettingsStore(
 
   let latestRequestId = 0;
   let writeQueue: Promise<unknown> = Promise.resolve();
+  // The read of `loadSettings` that has not settled, or null. `loadSettingsIfMissing` waits for
+  // it instead of starting a second read.
+  let runningLoad: Promise<LoadSettingsResult | null> | null = null;
   let lastConfirmedSettings: Settings | null = initialState?.settings ?? null;
   // The requests in the queue that have not settled: loads, re-reads and writes. While one is
   // pending, an adopted document waits for it, because the request publishes a document when
@@ -268,7 +273,26 @@ export function createSettingsStore(
         }
       };
 
-      return enqueue(runLoad);
+      const task = enqueue(runLoad);
+      runningLoad = task;
+      const forget = (): void => {
+        if (runningLoad === task) {
+          runningLoad = null;
+        }
+      };
+      task.then(forget, forget);
+      return task;
+    };
+
+    // A second read would supersede the read that runs (`latestRequestId`). The first read
+    // would then publish nothing, and when the second read failed, it would drop a document
+    // that the store adopted while the first read ran. So a caller that only needs a document
+    // waits for the read that runs.
+    const loadIfMissing = async (): Promise<void> => {
+      if (get().settings !== null) {
+        return;
+      }
+      await (runningLoad ?? load());
     };
 
     const save = async (next: Settings): Promise<Settings | null> => {
@@ -482,6 +506,9 @@ export function createSettingsStore(
 
     const reset = (): void => {
       latestRequestId++;
+      // The read that runs publishes nothing now, so a caller that needs a document starts a
+      // new read.
+      runningLoad = null;
       lastConfirmedSettings = null;
       rebaseFloor = null;
       deferredAdoption = null;
@@ -509,6 +536,7 @@ export function createSettingsStore(
       error: initialState?.error ?? null,
 
       loadSettings: load,
+      loadSettingsIfMissing: loadIfMissing,
       saveSettings: save,
       restoreDefaultPresets: restoreDefaults,
       resetSettings: resetSettingsAction,

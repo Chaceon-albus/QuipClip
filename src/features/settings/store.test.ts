@@ -1326,6 +1326,124 @@ describe("Settings Store", () => {
     });
   });
 
+  describe("One read for the callers that need a document (loadSettingsIfMissing)", () => {
+    /** A deferred promise that the test settles. */
+    function deferred<T>() {
+      let resolve: (value: T) => void = () => undefined;
+      let reject: (error: unknown) => void = () => undefined;
+      const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+        resolve = resolvePromise;
+        reject = rejectPromise;
+      });
+      return { promise, resolve, reject };
+    }
+
+    /** A read of the file for each call: the first ones the test gives, then failed reads. */
+    function reads(...first: Promise<LoadSettingsResult>[]) {
+      const queue = [...first];
+      return vi.fn(
+        () =>
+          queue.shift() ?? Promise.reject(new SettingsError({ code: "readFailed" })),
+      );
+    }
+
+    it("reads the settings when the store has no document, and resolves when the read ends", async () => {
+      const read = deferred<LoadSettingsResult>();
+      const loadSettings = reads(read.promise);
+      const store = createSettingsStore({ loadSettings });
+      let ended = false;
+      const loaded = store
+        .getState()
+        .loadSettingsIfMissing()
+        .then(() => {
+          ended = true;
+        });
+      expect(store.getState().status).toBe("loading");
+      await vi.waitFor(() => {
+        expect(loadSettings).toHaveBeenCalledTimes(1);
+      });
+      expect(ended).toBe(false);
+      read.resolve(createValidLoadResult());
+      await loaded;
+      expect(store.getState().status).toBe("ready");
+      expect(store.getState().settings).toEqual(createValidSettings());
+    });
+
+    it("does nothing with a document", async () => {
+      const loadSettings = reads();
+      const store = createSettingsStore(
+        { loadSettings },
+        { settings: createValidSettings(), status: "ready" },
+      );
+      await store.getState().loadSettingsIfMissing();
+      expect(loadSettings).not.toHaveBeenCalled();
+      expect(store.getState().status).toBe("ready");
+    });
+
+    it("waits for a read that runs, from loadSettings or from itself, and starts no second read", async () => {
+      const read = deferred<LoadSettingsResult>();
+      const loadSettings = reads(read.promise);
+      const store = createSettingsStore({ loadSettings });
+      const direct = store.getState().loadSettings();
+      const first = store.getState().loadSettingsIfMissing();
+      const second = store.getState().loadSettingsIfMissing();
+      read.resolve(createValidLoadResult());
+      await Promise.all([direct, first, second]);
+      expect(loadSettings).toHaveBeenCalledTimes(1);
+      expect(store.getState().status).toBe("ready");
+    });
+
+    it("keeps a document that the store adopted while the read ran, also when the read fails", async () => {
+      for (const outcome of ["succeeds", "fails"] as const) {
+        const read = deferred<LoadSettingsResult>();
+        const loadSettings = reads(read.promise);
+        const store = createSettingsStore({ loadSettings });
+        const first = store.getState().loadSettingsIfMissing();
+        store.getState().adoptExternal(createValidSettings({ revision: 2 }));
+        // A second caller while the read runs, such as the open step of Export.
+        const second = store.getState().loadSettingsIfMissing();
+        if (outcome === "succeeds") {
+          read.resolve(createValidLoadResult());
+        } else {
+          read.reject(new SettingsError({ code: "readFailed" }));
+        }
+        await Promise.all([first, second]);
+        expect(loadSettings, outcome).toHaveBeenCalledTimes(1);
+        expect(store.getState().settings?.revision, outcome).toBe(2);
+        expect(store.getState().status, outcome).toBe(
+          outcome === "succeeds" ? "ready" : "error",
+        );
+      }
+    });
+
+    it("starts a new read after reset, which makes the read that runs void", async () => {
+      const read = deferred<LoadSettingsResult>();
+      const loadSettings = reads(
+        read.promise,
+        Promise.resolve(createValidLoadResult()),
+      );
+      const store = createSettingsStore({ loadSettings });
+      const first = store.getState().loadSettingsIfMissing();
+      store.getState().reset();
+      const second = store.getState().loadSettingsIfMissing();
+      read.resolve(
+        createValidLoadResult({ settings: createValidSettings({ revision: 9 }) }),
+      );
+      await Promise.all([first, second]);
+      expect(loadSettings).toHaveBeenCalledTimes(2);
+      expect(store.getState().settings).toEqual(createValidSettings());
+    });
+
+    it("reads again after a read that failed and left no document", async () => {
+      const loadSettings = reads();
+      const store = createSettingsStore({ loadSettings });
+      await store.getState().loadSettingsIfMissing();
+      expect(store.getState()).toMatchObject({ status: "error", settings: null });
+      await store.getState().loadSettingsIfMissing();
+      expect(loadSettings).toHaveBeenCalledTimes(2);
+    });
+  });
+
   describe("useSettingsStore and singleton", () => {
     it("exports useSettingsStore hook function", () => {
       expect(typeof useSettingsStore).toBe("function");
@@ -1335,6 +1453,7 @@ describe("Settings Store", () => {
       expect(settingsStore).toBeDefined();
       expect(settingsStore.getState().status).toBe("idle");
       expect(typeof settingsStore.getState().loadSettings).toBe("function");
+      expect(typeof settingsStore.getState().loadSettingsIfMissing).toBe("function");
       expect(typeof settingsStore.getState().saveSettings).toBe("function");
       expect(typeof settingsStore.getState().restoreDefaultPresets).toBe("function");
       expect(typeof settingsStore.getState().resetSettings).toBe("function");

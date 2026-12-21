@@ -1,0 +1,449 @@
+/**
+ * The texts of the Recognize Speech dialog (ADR 085, ADR 011): a message in both catalogs for each
+ * reason, each language, each engine and each error code, the progress line, and the outcome.
+ */
+
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { createI18nInstance } from "@/i18n";
+import { en } from "@/i18n/locales/en";
+import { zhCN } from "@/i18n/locales/zh-CN";
+import {
+  RECOGNITION_END_ERROR_CODES,
+  RECOGNITION_PREPARATION_ERROR_CODES,
+  RECOGNITION_RUN_ERROR_CODES,
+  RECOGNITION_START_ERROR_CODES,
+} from "@/features/speech/recognition/types";
+import { SPEECH_ENGINES, SPEECH_LANGUAGES } from "@/features/speech/types";
+import { RECOGNIZE_SPEECH_BLOCKS } from "./recognizeSpeechAdmission";
+import {
+  blockOffersSpeechSettings,
+  failedOutcomeMessage,
+  presentRecognitionProgress,
+  presentRecognizeSpeechMenuItem,
+  presentRecognizeSpeechOutcome,
+  RECOGNITION_ERROR_KEYS,
+  RECOGNIZE_SPEECH_BLOCK_KEYS,
+  SPEECH_DOWNLOAD_NOTE_KEY,
+  SPEECH_ENGINE_NAME_KEYS,
+  SPEECH_LANGUAGE_NAME_KEYS,
+  type TranslateText,
+} from "./recognizeSpeechPresenter";
+
+/** The message of `key` in `catalog`, or undefined. */
+function messageAt(catalog: object, key: string): unknown {
+  return key
+    .split(".")
+    .reduce<unknown>(
+      (node, part) =>
+        typeof node === "object" && node !== null
+          ? (node as Record<string, unknown>)[part]
+          : undefined,
+      catalog,
+    );
+}
+
+/** Asserts that `key` names a text in both catalogs. */
+function expectInBothCatalogs(key: string): void {
+  for (const catalog of [en, zhCN]) {
+    const message = messageAt(catalog, key);
+    expect(typeof message, key).toBe("string");
+    expect((message as string).length, key).toBeGreaterThan(0);
+  }
+}
+
+/**
+ * The catalog keys that this test checks in both catalogs: the item of the title bar, the texts
+ * that the component reads, and keys that the presenter selects.
+ */
+const DIALOG_KEYS = [
+  "titleBar.menu.recognizeSpeech",
+  "speechRecognition.title",
+  "speechRecognition.description",
+  "speechRecognition.engine",
+  "speechRecognition.duration",
+  "speechRecognition.language",
+  "speechRecognition.downloadNote",
+  "speechRecognition.recognize",
+  "speechRecognition.starting",
+  "speechRecognition.progress",
+  "speechRecognition.progressLabel",
+  "speechRecognition.canceling",
+  "speechRecognition.discarded",
+  "speechRecognition.failed",
+  "speechRecognition.modelLoadFailedHint",
+  "speechRecognition.openSettings",
+  "speechRecognition.details.show",
+  "speechRecognition.details.hide",
+  "common.cancel",
+  "common.close",
+];
+
+describe("the catalog keys of the dialog", () => {
+  it("name a text in both catalogs", () => {
+    for (const key of DIALOG_KEYS) {
+      expectInBothCatalogs(key);
+    }
+    // English has the two plural forms. Chinese uses only `other`.
+    expectInBothCatalogs("speechRecognition.finished_other");
+    expect(en.speechRecognition.finished_one).toContain("{{count}}");
+    expect(en.speechRecognition.finished_other).toContain("{{count}}");
+    expect(zhCN.speechRecognition.finished_other).toContain("{{count}}");
+    for (const catalog of [en, zhCN]) {
+      expect(catalog.speechRecognition.progress).toContain("{{done}}");
+      expect(catalog.speechRecognition.progress).toContain("{{total}}");
+    }
+  });
+
+  it("have one qualified note of the download", () => {
+    expect(SPEECH_DOWNLOAD_NOTE_KEY).toBe("speechRecognition.downloadNote");
+    expectInBothCatalogs(SPEECH_DOWNLOAD_NOTE_KEY);
+    // The last reported state can be old, so the note applies only if the assets are missing.
+    expect(en.speechRecognition.downloadNote).toBe(
+      "If the speech assets of this language are still missing, macOS downloads them first. This can take some time.",
+    );
+    expect(zhCN.speechRecognition.downloadNote).toBe(
+      "如果尚未安装此语言的语音资源，macOS 会先下载这些资源。这可能需要一些时间。",
+    );
+    expect(Object.keys(en.speechRecognition)).not.toContain("downloadNotePossible");
+    expect(Object.keys(zhCN.speechRecognition)).not.toContain("downloadNotePossible");
+  });
+
+  it("have a message for each reason that offers no Recognize", () => {
+    for (const reason of RECOGNIZE_SPEECH_BLOCKS) {
+      expectInBothCatalogs(RECOGNIZE_SPEECH_BLOCK_KEYS[reason]);
+    }
+    expect(RECOGNIZE_SPEECH_BLOCKS.filter(blockOffersSpeechSettings)).toEqual([
+      "engineStateFailed",
+      "noEngine",
+    ]);
+    // The read of the settings, its failure and the missing preset have a message each.
+    expect(RECOGNIZE_SPEECH_BLOCK_KEYS.loadingSettings).toBe(
+      "speechRecognition.block.loadingSettings",
+    );
+    expect(RECOGNIZE_SPEECH_BLOCK_KEYS.settingsFailed).toBe(
+      "speechRecognition.block.settingsFailed",
+    );
+    expect(RECOGNIZE_SPEECH_BLOCK_KEYS.noPreset).toBe(
+      "speechRecognition.block.noPreset",
+    );
+  });
+
+  it("have a name for each engine and each language", () => {
+    for (const engine of SPEECH_ENGINES) {
+      expectInBothCatalogs(SPEECH_ENGINE_NAME_KEYS[engine]);
+    }
+    for (const language of SPEECH_LANGUAGES) {
+      expectInBothCatalogs(SPEECH_LANGUAGE_NAME_KEYS[language]);
+    }
+  });
+
+  it("have a message for each code of a refused start and of a failed recognition (ADR 011)", () => {
+    const codes = [
+      ...RECOGNITION_START_ERROR_CODES,
+      ...RECOGNITION_PREPARATION_ERROR_CODES,
+      ...RECOGNITION_RUN_ERROR_CODES,
+      ...RECOGNITION_END_ERROR_CODES,
+      "invalidResponse",
+      "commandExecutionFailed",
+    ] as const;
+    for (const code of codes) {
+      expectInBothCatalogs(RECOGNITION_ERROR_KEYS[code]);
+    }
+    // No code without a place in the lists.
+    expect(new Set(Object.keys(RECOGNITION_ERROR_KEYS))).toEqual(new Set(codes));
+  });
+
+  it("share a message of the export or of its measurement only for a code that means the same thing there", () => {
+    expect(RECOGNITION_ERROR_KEYS.sourceRevisionMismatch).toBe(
+      "exportError.sourceRevisionChanged",
+    );
+    expect(RECOGNITION_ERROR_KEYS.audioStreamChanged).toBe(
+      "loudnessError.audioStreamChanged",
+    );
+    // The recognition has its own message for these codes. The export text names the export or
+    // offers an export of the video only, or it does not explain the cause of a recognition
+    // accurately or completely: for example, `exportError.piecesOutOfOrder` names only the order
+    // of the segments, and `exportError.invalidSegment` names only the In and Out points.
+    for (const code of [
+      "preparationTimedOut",
+      "invalidSources",
+      "invalidSegmentCount",
+      "audioGapTooLong",
+      "ffmpegProcessFailed",
+      "commandExecutionFailed",
+      "workDirectoryUnavailable",
+      "tooManySources",
+      "tooManySegments",
+      "invalidSegment",
+      "piecesOutOfOrder",
+    ] as const) {
+      expect(RECOGNITION_ERROR_KEYS[code]).toBe(`speechRecognitionError.${code}`);
+    }
+    // The limit of inputs holds for pieces in any order that repeat or overlap a range.
+    expect(en.speechRecognitionError.piecesOutOfOrder).toContain("overlap");
+    expect(en.speechRecognitionError.audioGapTooLong).not.toContain("only the video");
+  });
+
+  it("give the limits of the Rust export in both languages", () => {
+    // The recognition prepares its audio with the export module of Rust, so its limits hold.
+    const source = readFileSync(
+      fileURLToPath(
+        new URL("../../../src-tauri/src/ffmpeg/export/mod.rs", import.meta.url),
+      ),
+      "utf8",
+    );
+    const pieces = /\npub const MAX_EXPORT_PIECES: usize = (\d+);\n/.exec(source);
+    const silence = /\npub const MAX_HELD_AUDIO_SILENCE_SECONDS: i64 = (\d+);\n/.exec(
+      source,
+    );
+    const inputs = /\npub const MAX_EXPORT_INPUTS: usize = (\d+);\n/.exec(
+      readFileSync(
+        fileURLToPath(
+          new URL("../../../src-tauri/src/ffmpeg/export/inputs.rs", import.meta.url),
+        ),
+        "utf8",
+      ),
+    );
+    expect(pieces).not.toBeNull();
+    expect(silence).not.toBeNull();
+    expect(inputs).not.toBeNull();
+    for (const catalog of [en, zhCN]) {
+      expect(catalog.speechRecognitionError.piecesOutOfOrder).toContain(
+        ` ${inputs![1]} `,
+      );
+      expect(catalog.speechRecognitionError.tooManySegments).toContain(
+        ` ${pieces![1]} `,
+      );
+      expect(catalog.speechRecognitionError.audioGapTooLong).toContain(
+        ` ${silence![1]} `,
+      );
+    }
+    // A segment that crosses clips counts once for each clip.
+    expect(en.speechRecognitionError.tooManySegments).toContain("each clip");
+    // The silence before the audio starts counts too.
+    expect(en.speechRecognitionError.audioGapTooLong).toContain("before the audio");
+    // Rust also gives it for a frame rate of the preset or a video size that rounds to 0.
+    expect(en.speechRecognitionError.invalidSegment).toBe(
+      "QuipClip could not prepare the marked segments with this export preset.",
+    );
+    expect(zhCN.speechRecognitionError.invalidSegment).toBe(
+      "QuipClip 无法使用此导出预设准备已标记的片段。",
+    );
+  });
+
+  it("translate in each language of the interface", async () => {
+    const i18n = await createI18nInstance({ initialPreference: "en" });
+    expect(i18n.t("speechRecognition.finished", { count: 1 })).toBe(
+      "The recognition finished with 1 subtitle.",
+    );
+    expect(i18n.t("speechRecognition.finished", { count: 3 })).toBe(
+      "The recognition finished with 3 subtitles.",
+    );
+    // Zero takes the plural form in English.
+    expect(i18n.t("speechRecognition.finished", { count: 0 })).toBe(
+      "The recognition finished with 0 subtitles.",
+    );
+    await i18n.changeLanguage("zh-CN");
+    expect(i18n.t("speechRecognition.finished", { count: 1 })).toBe(
+      "识别已完成，共 1 条字幕。",
+    );
+    expect(i18n.t("speechRecognition.finished", { count: 0 })).toBe(
+      "识别已完成，共 0 条字幕。",
+    );
+  });
+});
+
+describe("the item of the title bar (ADR 085)", () => {
+  it("shows on macOS only, and is enabled while media is open, as Export", () => {
+    expect(presentRecognizeSpeechMenuItem(true, true)).toEqual({
+      shown: true,
+      enabled: true,
+    });
+    expect(presentRecognizeSpeechMenuItem(true, false)).toEqual({
+      shown: true,
+      enabled: false,
+    });
+    // Windows has no item.
+    expect(presentRecognizeSpeechMenuItem(false, true)).toEqual({
+      shown: false,
+      enabled: false,
+    });
+  });
+});
+
+describe("presentRecognitionProgress", () => {
+  it("has no value before the first progress and while the total is not known", () => {
+    const starting = { percent: null, key: "speechRecognition.starting", values: {} };
+    expect(presentRecognitionProgress(null)).toEqual(starting);
+    expect(presentRecognitionProgress({ doneSeconds: 1, totalSeconds: 0 })).toEqual(
+      starting,
+    );
+    expect(
+      presentRecognitionProgress({ doneSeconds: 1, totalSeconds: Number.NaN }),
+    ).toEqual(starting);
+  });
+
+  it("gives the seconds done of the seconds total, clamped to 0 and to the total", () => {
+    expect(presentRecognitionProgress({ doneSeconds: 65, totalSeconds: 130 })).toEqual({
+      percent: 50,
+      key: "speechRecognition.progress",
+      values: { done: "1:05", total: "2:10" },
+    });
+    expect(
+      presentRecognitionProgress({ doneSeconds: 200, totalSeconds: 130 }),
+    ).toMatchObject({
+      percent: 100,
+      values: { done: "2:10", total: "2:10" },
+    });
+    expect(
+      presentRecognitionProgress({ doneSeconds: -3, totalSeconds: 130 }),
+    ).toMatchObject({
+      percent: 0,
+      values: { done: "0:00" },
+    });
+    expect(
+      presentRecognitionProgress({ doneSeconds: Number.NaN, totalSeconds: 3700 }),
+    ).toMatchObject({ percent: 0, values: { done: "0:00", total: "1:01:40" } });
+  });
+});
+
+describe("presentRecognizeSpeechOutcome", () => {
+  it("counts the cues of a finished recognition, also zero cues", () => {
+    expect(presentRecognizeSpeechOutcome({ kind: "finished", cueCount: 4 })).toEqual({
+      kind: "finished",
+      key: "speechRecognition.finished",
+      values: { count: 4 },
+    });
+    expect(presentRecognizeSpeechOutcome({ kind: "finished", cueCount: 0 })).toEqual({
+      kind: "finished",
+      key: "speechRecognition.finished",
+      values: { count: 0 },
+    });
+  });
+
+  it("says that a result was not kept", () => {
+    expect(presentRecognizeSpeechOutcome({ kind: "discarded" })).toEqual({
+      kind: "discarded",
+      key: "speechRecognition.discarded",
+    });
+  });
+
+  it("gives the message of the code and its detail, and the hint of the model only after modelLoadFailed", () => {
+    expect(
+      presentRecognizeSpeechOutcome({
+        kind: "failed",
+        code: "busy",
+        detail: null,
+        engine: "appleSpeech",
+        language: "ja",
+      }),
+    ).toEqual({
+      kind: "failed",
+      titleKey: "speechRecognition.failed",
+      messageKey: "speechRecognitionError.busy",
+      nameKeys: {
+        engine: "settings.speech.engine.appleSpeech",
+        language: "speechRecognition.languages.ja",
+      },
+      detail: null,
+      modelHint: false,
+    });
+    expect(
+      presentRecognizeSpeechOutcome({
+        kind: "failed",
+        code: "modelLoadFailed",
+        detail: "stderr tail",
+        engine: "funAsrNano",
+        language: "zh",
+      }),
+    ).toEqual({
+      kind: "failed",
+      titleKey: "speechRecognition.failed",
+      messageKey: "speechRecognitionError.modelLoadFailed",
+      nameKeys: {
+        engine: "settings.speech.engine.funAsrNano",
+        language: "speechRecognition.languages.zh",
+      },
+      detail: "stderr tail",
+      modelHint: true,
+    });
+    expect(
+      presentRecognizeSpeechOutcome({
+        kind: "failed",
+        code: "sourceNotFound",
+        detail: "/a",
+        engine: "funAsrNano",
+        language: "en",
+      }),
+    ).toMatchObject({ messageKey: "exportError.sourceNotFound", modelHint: false });
+  });
+});
+
+describe("failedOutcomeMessage", () => {
+  /** A fake catalog: `message` is the text of the message key, with i18next interpolation. */
+  function catalog(message: string): TranslateText {
+    const names: Record<string, string> = {
+      engine: "Fun-ASR-Nano",
+      language: "英语",
+      apple: "macOS 语音识别",
+      digits: "引擎 2",
+    };
+    return (key, values) =>
+      key === "message"
+        ? message.replace(/\{\{(\w+)\}\}/g, (_mark, name: string) =>
+            String(values?.[name] ?? ""),
+          )
+        : (names[key] ?? key);
+  }
+
+  const view = (engine: string) => ({
+    messageKey: "message",
+    nameKeys: { engine, language: "language" },
+  });
+
+  it("adds a space only where a Han character meets a Latin letter or a digit", () => {
+    expect(failedOutcomeMessage(view("engine"), catalog("使用{{engine}}完成"))).toBe(
+      "使用 Fun-ASR-Nano 完成",
+    );
+    expect(failedOutcomeMessage(view("apple"), catalog("使用{{engine}}完成"))).toBe(
+      "使用 macOS 语音识别完成",
+    );
+    expect(failedOutcomeMessage(view("digits"), catalog("{{engine}}完成"))).toBe(
+      "引擎 2 完成",
+    );
+    // At the start and the end of the text, and next to punctuation, no space.
+    expect(
+      failedOutcomeMessage(view("engine"), catalog("{{engine}}，{{language}}")),
+    ).toBe("Fun-ASR-Nano，英语");
+    expect(failedOutcomeMessage(view("engine"), catalog("不支持{{language}}。"))).toBe(
+      "不支持英语。",
+    );
+    // A space in the text stays, and Latin next to Latin gets none.
+    expect(failedOutcomeMessage(view("engine"), catalog("with {{engine}}."))).toBe(
+      "with Fun-ASR-Nano.",
+    );
+    expect(failedOutcomeMessage(view("engine"), catalog("x{{engine}}y"))).toBe(
+      "xFun-ASR-Nanoy",
+    );
+  });
+
+  it("gives a message with no name unchanged", () => {
+    expect(failedOutcomeMessage(view("engine"), catalog("QuipClip 无法运行。"))).toBe(
+      "QuipClip 无法运行。",
+    );
+  });
+
+  it("names the engine and the language in each catalog text that refers to them", () => {
+    for (const catalogOf of [en, zhCN]) {
+      expect(catalogOf.speechRecognitionError.workerFailed).toContain("{{engine}}");
+      expect(catalogOf.speechRecognitionError.engineUnavailable).toContain(
+        "{{engine}}",
+      );
+      expect(catalogOf.speechRecognitionError.engineUnavailable).toContain(
+        "{{language}}",
+      );
+    }
+  });
+});

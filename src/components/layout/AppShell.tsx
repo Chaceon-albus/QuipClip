@@ -17,6 +17,7 @@ import { useNativeMenuActions } from "@/components/layout/useNativeMenuActions";
 import { useQuitGuard } from "@/components/layout/useQuitGuard";
 import { startWindowTitleSync } from "@/components/layout/windowTitleSync";
 import { PreviewPane } from "@/components/preview/PreviewPane";
+import { RecognizeSpeechDialog } from "@/components/speech/RecognizeSpeechDialog";
 import { ExportOrderDialog } from "@/components/timeline/ExportOrderDialog";
 import { SegmentRenameDialog } from "@/components/timeline/SegmentRenameDialog";
 import { TimelinePanel } from "@/components/timeline/TimelinePanel";
@@ -28,14 +29,18 @@ import { usePreferenceSync } from "@/features/settings/preferenceSync";
 import { useSettingsChangedSync } from "@/features/settings/settingsSync";
 import { useSettingsWindowDraftMirror } from "@/features/settings/settingsWindowDraft";
 import { useSequencePlaybackStore } from "@/features/sequence";
+import { startSpeechEngineSync } from "@/features/speech/store";
+import { isMacOS } from "@/lib/platform";
 
 export function AppShell() {
   useKeyboardShortcuts();
   // The web view opens its context menu only in a text field. A development build keeps it
   // everywhere except on the preview media.
   useContextMenuPolicy();
-  // The Open, Save, Save As, Autosaves, Export and Export Frame items of the macOS menu run the
-  // commands of their keys, under the same conditions.
+  // The Open, Save, Save As, Autosaves, Export, Export Frame and Recognize Speech items of the
+  // macOS menu run the command that the planner of the key table gives for their actions
+  // (`planNativeMenuCommand`), under the same conditions as a key. Save As, Autosaves and
+  // Recognize Speech have no key.
   useNativeMenuActions();
   // Every close request and every held-back exit request runs the quit decision (ADR 027).
   useQuitGuard();
@@ -64,6 +69,10 @@ export function AppShell() {
   // Name the open file, or the project file (ADR 072), in the native window title, which the
   // system shows outside the window.
   useEffect(() => startWindowTitleSync(), []);
+  // The state of the speech engines of this window (ADR 085): one read now, and one more at each
+  // `speech:engines-changed`. The Recognize Speech dialog reads it. Only macOS recognizes speech,
+  // so the other targets start nothing.
+  useEffect(() => (isMacOS() ? startSpeechEngineSync() : undefined), []);
 
   const runtimeBrowserDurationSeconds = useSequencePlaybackStore(
     (state) => state.runtimeBrowserDurationSeconds,
@@ -113,6 +122,10 @@ export function AppShell() {
         {/* The one mount of the Autosaves dialog (ADR 089). The item "Autosaves…" of the File
             menus opens it through its controller. A quit prompt opens above it. */}
         <AutosavesDialog />
+        {/* The one mount of the Recognize Speech dialog (ADR 085). The item "Recognize Speech…"
+            of the File menus of macOS opens it through its controller. A quit prompt opens above
+            it. */}
+        <RecognizeSpeechDialog />
         {/*
          * The one mount of the quit guard dialog. Its portal opens after any dialog that is
          * already open, so it draws above the export dialog and the project dialog.

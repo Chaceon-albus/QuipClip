@@ -47,6 +47,12 @@ import { isMacOS } from "@/lib/platform";
 import { TITLE_BAR_FILE_MENU_MARKER, TITLE_BAR_MARKER } from "@/lib/titleBar";
 import { cn } from "@/lib/utils";
 import {
+  isRecognizeSpeechDialogOpen,
+  recognizeSpeechDialogStore,
+} from "@/components/speech/recognizeSpeechDialogController";
+import { presentRecognizeSpeechMenuItem } from "@/components/speech/recognizeSpeechPresenter";
+import { canExportMedia } from "./actionConditions";
+import {
   autosavesDialogStore,
   isAutosavesDialogOpen,
 } from "./autosavesDialogController";
@@ -152,6 +158,10 @@ export function TitleBar() {
     (state) => state.entries !== null,
   );
   const autosavesOpen = useStore(autosavesDialogStore, isAutosavesDialogOpen);
+  const recognizeSpeechOpen = useStore(
+    recognizeSpeechDialogStore,
+    isRecognizeSpeechDialogOpen,
+  );
   // While a dialog of this window is open, the bar takes the pointer for the window drag and
   // the window buttons, and the File menu and Export do not (`titleBarModal.ts`).
   const modal = presentTitleBarModal({
@@ -161,6 +171,7 @@ export function TitleBar() {
     projectOpenOpen,
     matchPromptOpen,
     autosavesOpen,
+    recognizeSpeechOpen,
   });
   // The key names come from the binding table (ADR 026). Save As has no key (ADR 072).
   const shortcutOf = useShortcutLabels();
@@ -191,6 +202,11 @@ export function TitleBar() {
   };
   const canSave = isMenuItemAvailable("saveProject", menuSnapshot());
   const canSaveAs = isMenuItemAvailable("saveProjectAs", menuSnapshot());
+  // Recognize Speech has the condition of Export, open media, and only macOS has it (ADR 085).
+  const recognizeSpeechItem = presentRecognizeSpeechMenuItem(
+    isMac,
+    canExportMedia(media !== null),
+  );
   // The name of the project file and its mark for changes that are not saved (ADR 072).
   const projectTitle = useProjectTitle();
 
@@ -256,9 +272,11 @@ export function TitleBar() {
     });
   };
 
-  // The item runs the plan of its key when the user selects it, with the trim locks, and with
-  // no test for an open overlay, because the menu is one (`planMenuItemCommand`). The state is
-  // read again at the selection, so a lock that started after the render still holds.
+  // The item runs the plan of its action when the user selects it: the shared planner of the key
+  // table, with the trim locks, and with no test for an open overlay, because the menu is one
+  // (`planMenuItemCommand`). Save As, Autosaves and Recognize Speech have no key, and the same
+  // planner plans them. The state is read again at the selection, so a lock that started after
+  // the render still holds.
   const runMenuAction = (action: ShortcutAction) => {
     const command = planMenuItemCommand(action, readShortcutSnapshot());
     if (command !== null) {
@@ -278,6 +296,12 @@ export function TitleBar() {
   // open in the cases in which the Open action does nothing (`autosavesDialog.open`).
   const handleAutosaves = () => {
     runMenuAction("openAutosaves");
+  };
+
+  // The Recognize Speech dialog (ADR 085), on macOS only. The item has the condition of Export,
+  // open media, and its plan reads that condition again at the selection.
+  const handleRecognizeSpeech = () => {
+    runMenuAction("recognizeSpeech");
   };
 
   const handleMinimize = () => {
@@ -417,6 +441,16 @@ export function TitleBar() {
                 </DropdownMenuShortcut>
               )}
             </DropdownMenuItem>
+            {/* The recognition of speech (ADR 085) runs on macOS only, so Windows has no item.
+                It has no key. */}
+            {recognizeSpeechItem.shown && (
+              <DropdownMenuItem
+                disabled={!recognizeSpeechItem.enabled}
+                onClick={handleRecognizeSpeech}
+              >
+                {t("titleBar.menu.recognizeSpeech")}
+              </DropdownMenuItem>
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
       </div>

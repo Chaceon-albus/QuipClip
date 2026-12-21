@@ -612,6 +612,13 @@ A new recognition that works replaces the result. A recognition that fails or th
 cancels keeps the result. The open of a project and Clear Timeline remove the result. The
 project file and the recovery file do not hold it.
 
+(Changed on 2026-12-21.) ADR 089 replaced the recovery file with autosave entries. An autosave
+entry does not hold the result. The Continue of an autosave entry removes the result, as the
+open of a project does. The implementation finds the three events with one counter of the
+timeline: each load of a sequence and each Clear Timeline adds 1. An Undo of Clear Timeline
+gives back the clips and not the result. A recognition that ends `finished` after one of the
+three events keeps no result, and the dialog says so.
+
 An edit of the segments does not remove the result. The result is **current** when the key of
 the audio of a request that the main window would make now is the key of the result. A change
 of a segment, of a source, of the audio stream of a source, or of the preset can therefore make
@@ -673,6 +680,34 @@ ADR 026 does for the other native items. The item opens the Recognize Speech dia
   again at the click, and it updates the button when the settings or the timeline change.
   After a failure it shows the error and offers Recognize again. After `modelLoadFailed`, it
   also says that the user can remove the model in Settings and download it again.
+
+(Changed on 2026-12-21.) The implementation adds these rules to the dialog:
+
+- The preset is the active preset of the settings, else the first preset. The check of the setup
+  step for a container and an encoder that do not go together does not apply, because a
+  recognition writes no file. When the main window has not read the settings, the open of the
+  dialog reads them. The open of the dialog and the open of Export share a read that runs. The
+  dialog says when the read runs and when it failed, apart from "no preset". It also says when
+  the page cannot build the request, when the first read of the state of the engines runs, and
+  when that read failed.
+- The duration is the total of the marked segments, as the Export button shows it. The audio of
+  the recognition can be a little longer, because a piece is as long as the longer of its video
+  and its audio ("The audio of a recognition"). A recognition keeps the duration of its start.
+- The web view storage keeps the language of the last recognition or the last choice in the
+  list.
+- While a job runs, the close button of the dialog and Escape close the dialog and cancel the
+  job. A click outside the dialog does nothing.
+- After Cancel, the dialog waits for the end of the canceled job before it offers Recognize
+  again, because Rust frees the slot of the recognition before it sends that end.
+- A job of `appleSpeech` can install the assets of a locale, and so can another QuipClip process
+  or macOS itself. So each end of such a job asks for a read of the state of the engines with
+  refresh, and the note about the assets is conditional: if the assets of the language are still
+  missing, macOS downloads them first.
+- The message of `workerFailed` names the engine of the job, and the message of
+  `engineUnavailable` names the engine and the language of the job, also when the choice of the
+  engine changed while the job ran.
+- The dialog also offers to open the Speech tab when the read of the state of the engines
+  failed, and after `modelLoadFailed`.
 
 ### Save Subtitles…
 

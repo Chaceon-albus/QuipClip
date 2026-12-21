@@ -43,6 +43,8 @@ export interface TitleBarModalInput {
   readonly matchPromptOpen: boolean;
   /** The Autosaves dialog is open (`AutosavesDialog`, ADR 089). */
   readonly autosavesOpen: boolean;
+  /** The Recognize Speech dialog is open (`RecognizeSpeechDialog`, ADR 085). */
+  readonly recognizeSpeechOpen: boolean;
 }
 
 /** What the title bar changes while a modal dialog is open. */
@@ -63,6 +65,7 @@ export function presentTitleBarModal({
   projectOpenOpen,
   matchPromptOpen,
   autosavesOpen,
+  recognizeSpeechOpen,
 }: TitleBarModalInput): TitleBarModalView {
   if (
     exportDialogOpen ||
@@ -70,7 +73,8 @@ export function presentTitleBarModal({
     saveErrorOpen ||
     projectOpenOpen ||
     matchPromptOpen ||
-    autosavesOpen
+    autosavesOpen ||
+    recognizeSpeechOpen
   ) {
     return {
       modalOpen: true,

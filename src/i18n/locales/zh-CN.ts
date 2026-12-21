@@ -25,6 +25,7 @@ export const zhCN: TranslationCatalog = {
       saveAs: "另存为…",
       autosaves: "自动保存…",
       export: "导出…",
+      recognizeSpeech: "识别语音…",
     },
     action: {
       export: "导出",
@@ -1363,5 +1364,73 @@ export const zhCN: TranslationCatalog = {
         "此项目没有文件。QuipClip 将删除该项目在 {{time}} 的自动保存。此操作无法撤销。",
       confirm: "删除",
     },
+  },
+  speechRecognition: {
+    title: "识别语音",
+    description: "QuipClip 按导出顺序识别已标记片段中的语音。",
+    engine: "引擎",
+    duration: "时长",
+    language: "语言",
+    languages: {
+      zh: "中文",
+      en: "英语",
+      ja: "日语",
+    },
+    downloadNote:
+      "如果尚未安装此语言的语音资源，macOS 会先下载这些资源。这可能需要一些时间。",
+    recognize: "识别",
+    starting: "正在启动语音识别…",
+    progress: "已识别 {{done}} / {{total}}",
+    progressLabel: "识别进度",
+    // Chinese selects the `other` plural category for every count, so it has no `_one` form.
+    finished_other: "识别已完成，共 {{count}} 条字幕。",
+    canceling: "正在取消语音识别…",
+    discarded: "识别期间时间轴已被替换或清空，因此 QuipClip 未保留识别结果。",
+    failed: "识别未完成。",
+    modelLoadFailedHint: "您可以在“设置”的“语音”标签页中移除模型，然后重新下载。",
+    openSettings: "打开语音设置…",
+    details: {
+      show: "显示详细信息",
+      hide: "隐藏详细信息",
+    },
+    block: {
+      noSegments: "没有标记用于导出的片段。QuipClip 识别已标记片段中的语音。",
+      loadingSettings: "正在读取设置…",
+      settingsFailed: "无法读取设置文件。请打开“设置”修复或重置设置文件。",
+      noPreset:
+        "QuipClip 没有可用的导出预设。语音识别需要用导出预设准备音频。请在“设置”的“导出预设”标签页中添加预设。",
+      noRequest: "QuipClip 当前无法准备导出的音频。",
+    },
+  },
+  speechRecognitionError: {
+    unsupportedTarget: "语音识别仅在 macOS 上可用。",
+    invalidRequest: "语音识别请求无效。",
+    busy: "其他语音识别正在进行，或其他任务正在使用模型。请在其结束后重试。",
+    superseded: "语音识别请求的时间戳过早，QuipClip 已拒绝该请求。",
+    closed: "QuipClip 正在退出。",
+    engineUnavailable:
+      "{{engine}}当前不可用，或不支持{{language}}。QuipClip 会重新检查引擎。",
+    preparationTimedOut:
+      "无法在限定时间内完成识别准备。某个驱动器或共享位置可能没有响应。",
+    invalidSources: "语音识别请求与其源文件不一致。",
+    invalidSegmentCount: "语音识别请求给出的片段数量有误。",
+    tooManySegments:
+      "已标记的片段按剪辑边界划分后超过 256 个部分。跨越多个剪辑的片段在每个剪辑中各算一个部分。",
+    invalidSegment: "QuipClip 无法使用此导出预设准备已标记的片段。",
+    audioGapTooLong:
+      "已标记的片段中有些部分没有音频，位于源音频开始之前或源音频的中断处。QuipClip 需要为这些部分在内存中保留超过 60 秒的静音。请缩短或删除片段中的这些部分。",
+    ffmpegProcessFailed: "FFmpeg 在准备识别期间失败。",
+    commandExecutionFailed: "QuipClip 无法运行语音识别。",
+    workDirectoryUnavailable:
+      "QuipClip 无法在应用程序缓存目录中创建语音识别工作目录，或无法向该目录写入文件。",
+    tooManySources: "已标记的片段使用的源文件过多，一次识别无法处理。",
+    piecesOutOfOrder:
+      "已标记的片段需要超过 85 个 FFmpeg 输入。只有来自同一源文件、按时间顺序排列且互不重叠的部分，才能共用一个输入。重复使用同一范围时，需要不同的输入。",
+    noAudio: "已标记的片段没有音频，因此没有可识别的语音。",
+    workerStartFailed: "无法启动语音识别引擎。",
+    workerFailed: "QuipClip 无法使用{{engine}}完成语音识别。",
+    modelLoadFailed: "Fun-ASR-Nano 引擎无法加载模型，或该模型不是引擎所需的模型。",
+    audioFailed: "FFmpeg 运行失败，或 QuipClip 无法确认语音识别所需的音频是否正确。",
+    invalidResponse: "语音识别返回了 QuipClip 无法读取的响应。",
   },
 };

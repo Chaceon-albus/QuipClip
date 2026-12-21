@@ -2,12 +2,14 @@
  * The command items of the macOS application menu, and the rule that decides what each one
  * does.
  *
- * `src-tauri/src/menu.rs` builds seven command items: Settings, Open, Save, Save As, Autosaves,
- * Export and Export Frame. A click on each item but Settings, or its key equivalent, sends
- * `BACKEND_EVENTS.MENU_ACTION` to the main window with the name of its action. The name is an action of the key table (ADR 026),
- * and this module plans the same command for it as the window keyboard layer plans for the
- * key, from the same predicates in `actionConditions.ts`. The Settings item sends no event:
- * Rust opens the Settings window itself.
+ * `src-tauri/src/menu.rs` builds eight command items: Settings, Open, Save, Save As, Autosaves,
+ * Export, Export Frame and Recognize Speech. A click on each item but Settings, or its key
+ * equivalent, sends `BACKEND_EVENTS.MENU_ACTION` to the main window with the name of its
+ * action. The name is an action of the key table (ADR 026). Save As, Autosaves and Recognize
+ * Speech have no key (`UNBOUND_SHORTCUT_ACTIONS`). This module plans the command of each action
+ * with the shared planner of the key table (`planShortcutCommand`), from the same predicates in
+ * `actionConditions.ts`, so an item and the key of its action, when it has one, plan the same
+ * command. The Settings item sends no event: Rust opens the Settings window itself.
  *
  * # One key press, one action
  *
@@ -26,7 +28,8 @@
  *
  * # When an item does nothing
  *
- * An item does nothing while a dialog, a menu or a list box of the page is open. The layer
+ * An item that sends its action does nothing while a dialog, a menu or a list box of the page is
+ * open. The layer
  * does nothing then too, and a click on the File menu of the title bar cannot happen, because
  * the dialog is modal. An item also does nothing while a file dialog of the system is open: the
  * Open Media dialog, or the save dialog of a project, of an export or of Export Frame. Each of
@@ -55,6 +58,7 @@ export const NATIVE_MENU_ACTIONS = [
   "openAutosaves",
   "export",
   "exportFrame",
+  "recognizeSpeech",
 ] as const satisfies readonly ShortcutAction[];
 
 export type NativeMenuAction = (typeof NATIVE_MENU_ACTIONS)[number];
@@ -87,8 +91,9 @@ export function parseNativeMenuAction(payload: unknown): NativeMenuAction | null
 /**
  * Returns the command that a menu event runs, or null when it runs nothing.
  *
- * The command is the plan of the key for the same action (`planShortcutCommand`), from the
- * same snapshot, so the item and the key cannot disagree about when the action can run.
+ * The command is the plan of the shared planner of the key table for the same action
+ * (`planShortcutCommand`), from the same snapshot. So an item and the key of its action, when it
+ * has one, cannot disagree about when the action can run.
  */
 export function planNativeMenuCommand(
   payload: unknown,
