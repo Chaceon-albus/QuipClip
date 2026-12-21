@@ -3,10 +3,13 @@
 //! This module holds the transcribe worker, the child process that runs Fun-ASR-Nano in
 //! transcribe.cpp, and the model of that engine, which the user downloads in Settings. [`apple`]
 //! holds what the main process knows of the Apple worker: the version check, the place of the
-//! worker and its probe. [`status`] gives the state of both engines.
+//! worker and its probe. [`status`] gives the state of both engines. [`recognition`] holds the
+//! pure parts of a recognition: the mono mix of the audio that a worker reads, the start of each
+//! piece in that audio with the check of its length, and the cues from the segments of a worker.
 
 pub mod apple;
 pub mod model;
+pub mod recognition;
 pub mod status;
 pub mod worker;
 

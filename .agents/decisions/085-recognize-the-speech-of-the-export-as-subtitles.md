@@ -470,6 +470,26 @@ cover these cases of the review:
   8000 Hz, at 24 frames per second.
 - The default preset with a stereo source, for the mean of the channels.
 
+(Changed on 2026-12-21.) The implementation changes these rules of the starts:
+
+- The video of a piece of 2 frames or more is its frame count divided by the frame rate of its
+  stand-in. That rate is the output frame rate as FFmpeg reads it from the text of the graph.
+  `av_parse_video_rate` first changes a ratio with a term larger than 1001000 to a near ratio
+  with smaller terms: 2499999/100000 becomes 25/1. When that gives 0, as for a rate below
+  1/2002000, it reduces again to terms of at most 2147483647, so 1/4194304 stays. A rate that
+  FFmpeg refuses fails the request.
+- The bound of a piece of 2 frames or more also holds 2.25 µs. `concat` counts time in
+  microseconds and rounds the end of the audio and of the video of each piece. In the source of
+  FFmpeg 9.1, that error is at most 2.25 µs. A test with a source rate of 768000 Hz needed this
+  term. The bound of a piece of fewer than 2 frames stays the length of its audio.
+- Condition 3 adds, for each piece before the last, its length less its bound. The value is the
+  same as in "The processes of a recognition", but the audio terms cancel before the sum.
+- The end of the last piece is the length of the audio that the job read. When the start of the
+  last piece is later than that length, the end is that start.
+- The tests pin the starts that FFmpeg 9.1 gave for each case of the list above, with a source
+  rate of 768000 Hz and with a frame rate that FFmpeg changes. One ignored test measures them
+  again with a real FFmpeg. The tests that run in CI need no FFmpeg.
+
 ### The cues
 
 Rust makes the cues from the segments of the worker. The rules are the same for both engines:
@@ -488,6 +508,30 @@ Rust makes the cues from the segments of the worker. The rules are the same for 
    proportion to their widths.
 6. **Order.** A cue that ends after the start of the next cue ends at that start. A cue with no
    text, or with only punctuation, is removed. A cue ends at least 1 ms after its start.
+
+(Changed on 2026-12-21.) The implementation makes these rules exact:
+
+- **CJK characters** are the Han ideographs and radicals, the kana and Bopomofo of a table in
+  the code, with the kana of U+1AFF0 to U+1B16F. A **full-width punctuation mark** of rule 1 is
+  a full-width mark of the general category P. A full-width symbol, such as `￥`, keeps its
+  spaces, and has the width 2.
+- Rule 1 also removes each control character that is not white space. Each white-space
+  character becomes a space.
+- Rule 2: after `。`, `！`, `？` or `…`, the sentence also takes each next mark of that list,
+  each next closing mark (such as `」` and `）`), and each next run of `.`, `!` and `?` that a
+  space or the end of the text follows.
+- Rule 3: an ASCII `,`, `;` or `:` between two ASCII digits is not a place to break, so
+  `1,000` and `12:30` stay whole when the width allows it.
+- Rule 4: the job finds the text of each span in the text of the segment, in order. When it
+  cannot find one, the segment uses rule 5. Cues with no span share the time between the spans
+  around them, in proportion to their widths. When the same text comes twice and only the
+  second has a span, the time goes to the first.
+- Rule 5 computes each time from the times of the worker, and rounds it once to the nearest
+  millisecond.
+- Rule 6: a cue with only punctuation is a cue with only characters of the general category P
+  of Unicode 17.0 and white space. A cue with a symbol, such as `♪`, stays. When the minimum of
+  1 ms makes a cue end after the start of the next cue, the next cue starts at that end. Cues
+  with the same start keep the order of the worker.
 
 ### The result
 
