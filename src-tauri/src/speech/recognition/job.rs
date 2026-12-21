@@ -219,6 +219,17 @@ pub const PREPARATION_END_CODES: [ExportErrorCode; 27] = [
     ExportErrorCode::TooManySources,
 ];
 
+/// The detail of a failure of the preparation whose code the page does not know: the name of that
+/// code, and then the detail of the failure. The failure has `commandExecutionFailed`.
+#[must_use]
+pub fn unlisted_code_detail(code: ExportErrorCode, detail: Option<String>) -> String {
+    let name = format!("the preparation failed with the code {code:?}");
+    match detail {
+        Some(detail) => format!("{name}: {detail}"),
+        None => name,
+    }
+}
+
 /// The code of a failed recognition: a code of the export preparation, or a code of the run. Both
 /// serialize as their stable name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -310,16 +321,10 @@ impl EndMessage {
     #[must_use]
     pub fn failed(code: EndCode, detail: Option<String>) -> Self {
         let (code, detail) = match code {
-            EndCode::Preparation(other) if !PREPARATION_END_CODES.contains(&other) => {
-                let name = format!("the preparation failed with the code {other:?}");
-                (
-                    EndCode::Preparation(ExportErrorCode::CommandExecutionFailed),
-                    Some(match detail {
-                        Some(detail) => format!("{name}: {detail}"),
-                        None => name,
-                    }),
-                )
-            }
+            EndCode::Preparation(other) if !PREPARATION_END_CODES.contains(&other) => (
+                EndCode::Preparation(ExportErrorCode::CommandExecutionFailed),
+                Some(unlisted_code_detail(other, detail)),
+            ),
             code => (code, detail),
         };
         Self {
@@ -1054,7 +1059,7 @@ pub fn run(
                         audio_length(frames, SAMPLE_RATE).map_or(0.0, |length| length.to_f64());
                     return RunOutcome::Finished(Recognized {
                         cues,
-                        starts: starts.starts().iter().map(|start| start.to_f64()).collect(),
+                        starts: starts.start_seconds(),
                         length_seconds,
                     });
                 }

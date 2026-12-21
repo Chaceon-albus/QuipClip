@@ -336,7 +336,8 @@ pub fn run() {
             commands::speech_status::speech_engine_status,
             commands::speech_recognition::start_speech_recognition,
             commands::speech_recognition::cancel_speech_recognition,
-            commands::subtitles::save_subtitles
+            commands::subtitles::save_subtitles,
+            commands::export_piece_starts::export_piece_starts
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -1309,6 +1310,9 @@ mod tests {
         // The save of the result of a recognition as a SubRip file
         // (`features/speech/subtitles/client.ts`, ADR 085). No other window holds it.
         "save_subtitles",
+        // The starts of the pieces for the times of the edited video
+        // (`features/speech/pieceStarts/client.ts`, ADR 091). No other window holds it.
+        "export_piece_starts",
     ];
 
     /// The commands that the page of the Settings window calls: the settings file, its
@@ -1389,7 +1393,7 @@ mod tests {
         }
         // Only the main window reads and writes a project file (ADR 072), only the main window
         // has the recovery (ADR 073) and its autosave entries (ADR 089), and only the main window
-        // saves subtitles (ADR 085, ADR 038).
+        // saves subtitles (ADR 085, ADR 038) and reads the starts of the pieces for them (ADR 091).
         for command in [
             "load_project",
             "save_project",
@@ -1401,6 +1405,7 @@ mod tests {
             "match_source_autosaves",
             "find_project_autosave",
             "save_subtitles",
+            "export_piece_starts",
         ] {
             assert!(MAIN_WINDOW_COMMANDS.contains(&command), "{command}");
             assert!(!SETTINGS_WINDOW_COMMANDS.contains(&command), "{command}");

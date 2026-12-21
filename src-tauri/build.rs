@@ -68,6 +68,7 @@ const APP_COMMANDS: &[&str] = &[
     "start_speech_recognition",
     "cancel_speech_recognition",
     "save_subtitles",
+    "export_piece_starts",
 ];
 
 fn main() {

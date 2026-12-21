@@ -896,12 +896,15 @@ pub(super) struct PreparedPlan {
 /// [`PREPARATION_TIMEOUT`], ends the run even while a step is blocked. `stage` tells that watchdog
 /// which step runs ([`PreparationStage`]). A measurement has a slot of its own (ADR 061), and its
 /// caller must bound these steps in the same way.
+///
+/// The start of each piece needs only the plan, so [`prepare_timing_with`] gives it with the same
+/// steps less the second pass.
 pub(super) fn prepare_plan_with<Discover, Probe, FirstPacket, RateAt, Gaps>(
     preparation: PlanPreparation<'_>,
     discover: Discover,
-    mut probe: Probe,
-    mut first_audio_packet: FirstPacket,
-    mut audio_sample_rate_at: RateAt,
+    probe: Probe,
+    first_audio_packet: FirstPacket,
+    audio_sample_rate_at: RateAt,
     mut audio_gaps: Gaps,
 ) -> Result<PreparedPlan, ExportCommandError>
 where
@@ -925,37 +928,12 @@ where
     // `ExportRegistry::cancel`'s store.
     let canceled = || cancel.load(std::sync::atomic::Ordering::SeqCst);
 
-    // Before the first step, which already reaches outside the process: `discover` walks `PATH`
-    // and inspects each candidate, and an entry on a share that has stopped answering holds
-    // that inspection for as long as the operating system lets it. `run_export_job_with` does
-    // not start preparation for a run that was canceled already, and copies the cancel flag of
-    // the run into the stop flag. This read covers a direct caller and a stop that came between
-    // the spawn of the helper and its first step.
-    if canceled() {
-        return Err(ExportCommandError::new(ExportErrorCode::Canceled));
-    }
-
-    // The sources and the pieces, checked before any step reaches outside the process: a request
-    // that does not hold together is a fault of the frontend, and no read can change that.
-    let resolved = resolve_request(scope)?;
-
-    stage.enter(PreparationStage::Discovery);
-    let executables = discover(app_data_directory)
-        .map_err(|_| ExportCommandError::new(ExportErrorCode::FfmpegPairMissing))?;
-
-    // The preset of the request, which `start_export` checked. The settings file is not read
-    // here, so an edit of the preset after the command accepted the run changes nothing.
-    let preset = scope.preset;
+    let (resolved, executables) =
+        resolve_and_discover(scope, app_data_directory, cancel, stage, discover)?;
 
     // ADR 055: the work directory, before the first source, whose FLV head it receives. The
     // sweep first removes what earlier exports left. The guard removes the directory when it
     // drops, so a `?` below, a panic, and an abandoned preparation all remove it.
-    //
-    // Discovery can block on a share for many seconds (ADR 050). An abandoned helper must stop at
-    // its next check, so it neither sweeps nor creates a directory after a Stop.
-    if canceled() {
-        return Err(ExportCommandError::new(ExportErrorCode::Canceled));
-    }
     stage.enter(PreparationStage::WorkDirectory);
     let work_parent = app_cache::work_directory(cache_directory);
     remove_stale_work_directories(&work_parent, EXPORT_WORK_DIRECTORY);
@@ -973,70 +951,30 @@ where
     // whose slice check decodes only the slices that start an input, and reads the gaps of its
     // audio (ADR 055). `run_export_job_with` multiplies the time limit of preparation by the
     // number of sources (ADR 050).
-    let mut paths: Vec<PathBuf> = Vec::with_capacity(resolved.sources.len());
-    let mut probes: Vec<MediaProbe> = Vec::with_capacity(resolved.sources.len());
-    for (index, wire) in resolved.sources.iter().enumerate() {
-        let source = PathBuf::from(&wire.path);
-
-        // Before the re-probe, the first of the steps here that can spend tens of seconds.
-        if canceled() {
-            return Err(ExportCommandError::new(ExportErrorCode::Canceled));
-        }
-        stage.enter_for(PreparationStage::RevisionCheck, Some(index));
-        // A cancel that arrives during the read of the revision wins over a mismatch.
-        check_source_revision(wire).map_err(|error| {
-            if canceled() {
-                ExportCommandError::new(ExportErrorCode::Canceled)
-            } else {
-                error
-            }
-        })?;
-        // After the read of the revision, which can block on a share. A helper that the watchdog
-        // abandoned during that read must not start ffprobe when the read returns.
-        if canceled() {
-            return Err(ExportCommandError::new(ExportErrorCode::Canceled));
-        }
-        // The re-probe stops on the flag, so a cancel does not wait for `PROBE_TIMEOUT` on a
-        // share that stopped answering.
-        stage.enter(PreparationStage::ReProbe);
-        let mut source_probe =
-            probe(&executables.ffprobe, &source, cancel).map_err(|error| match error {
-                ProbeError::Canceled => ExportCommandError::new(ExportErrorCode::Canceled),
-                other => map_reprobe_error(other),
-            })?;
-        // ADR 070: the stream that the user chose replaces the preferred one before any read of
-        // the audio, so each later step reads it. A request that writes no audio reads no stream,
-        // so it does not check the one that it names.
-        if scope.streams.writes_audio() {
-            take_requested_audio_stream(&mut source_probe, wire)?;
-        }
-        let rate_readable = rate_readable_from_packets(&source_probe.format_names);
-        if let Some(audio) = source_probe.audio.as_mut().filter(|audio| {
-            scope.streams.writes_audio() && (audio.sample_rate.is_some() || rate_readable)
-        }) {
-            stage.enter(PreparationStage::AudioReads);
-            correct_audio_probe(
-                &executables.ffprobe,
-                &source,
-                audio,
-                cancel,
-                &mut first_audio_packet,
-                &mut audio_sample_rate_at,
-            )?;
-        }
-        paths.push(source);
-        probes.push(source_probe);
-    }
+    let probed = probe_sources(
+        scope,
+        &resolved,
+        &executables.ffprobe,
+        cancel,
+        stage,
+        probe,
+        first_audio_packet,
+        audio_sample_rate_at,
+    )?;
 
     // ADR 055: the inputs of every process, from the pieces and the time base of each source. The
     // request passed the count of runs (`resolve_request`), so this does not refuse it. The graphs,
     // the commands and the FLV step below all read this one assignment.
-    let time_bases: Vec<Rational> = probes.iter().map(|probe| probe.video_time_base).collect();
+    let time_bases: Vec<Rational> = probed
+        .probes
+        .iter()
+        .map(|probe| probe.video_time_base)
+        .collect();
     let inputs = assign_inputs(&resolved.pieces, &time_bases).map_err(ExportCommandError::new)?;
 
     let mut frames: Vec<AudioFrames> = Vec::with_capacity(resolved.sources.len());
     let mut flv_inputs: Vec<Option<FlvInput>> = Vec::with_capacity(resolved.sources.len());
-    for (index, (source, source_probe)) in paths.iter().zip(&probes).enumerate() {
+    for (index, (source, source_probe)) in probed.paths.iter().zip(&probed.probes).enumerate() {
         let pieces = resolved.pieces_of(index);
         // After the reads of the first pass or of the source before, which can each spend tens of
         // seconds.
@@ -1092,33 +1030,11 @@ where
         return Err(ExportCommandError::new(ExportErrorCode::Canceled));
     }
 
-    let plan_sources: Vec<PlanSource<'_>> = paths
-        .iter()
-        .zip(&probes)
-        .zip(&frames)
-        .map(|((path, probe), audio_frames)| PlanSource {
-            path,
-            probe,
-            audio_frames,
-        })
-        .collect();
+    let plan_sources = probed.plan_sources(&frames);
 
     // Obligation 1: planning runs before the reservation. A destination that is a directory
     // reserves successfully and fails only at the rename, after the whole encode.
-    stage.enter_for(PreparationStage::Plan, None);
-    let mut plan = build_plan(
-        &PlanRequest {
-            sources: &plan_sources,
-            destination,
-            segments: &resolved.pieces,
-            preset,
-            streams: scope.streams,
-            audio_mode: scope.audio_mode,
-            audio_gain_tenths_db: scope.adjusted_audio_gain_tenths_db,
-        },
-        inspect_path,
-    )
-    .map_err(ExportCommandError::new)?;
+    let mut plan = plan_request(scope, destination, &resolved, &plan_sources, stage)?;
     for (index, flv_input) in flv_inputs.into_iter().enumerate() {
         let pieces = resolved.pieces_of(index).len();
         plan.sources[index].flv_input = flv_input.filter(|flv| flv.segment_offsets.len() == pieces);
@@ -1134,6 +1050,250 @@ where
         work,
         audio_channels,
     })
+}
+
+/// The first steps of preparation, before any step writes: the check of the request
+/// ([`resolve_request`]) and the discovery of ffmpeg. [`prepare_plan_with`] and
+/// [`prepare_timing_with`] share them.
+fn resolve_and_discover<'a, Discover>(
+    scope: PlanScope<'a>,
+    app_data_directory: &Path,
+    cancel: &AtomicBool,
+    stage: &PreparationStageCell,
+    discover: Discover,
+) -> Result<(ResolvedRequest<'a>, FfmpegPaths), ExportCommandError>
+where
+    Discover: FnOnce(&Path) -> Result<FfmpegPaths, LocateError>,
+{
+    let canceled = || cancel.load(std::sync::atomic::Ordering::SeqCst);
+
+    // Before the first step, which already reaches outside the process: `discover` walks `PATH`
+    // and inspects each candidate, and an entry on a share that has stopped answering holds
+    // that inspection for as long as the operating system lets it. `run_export_job_with` does
+    // not start preparation for a run that was canceled already, and copies the cancel flag of
+    // the run into the stop flag. This read covers a direct caller and a stop that came between
+    // the spawn of the helper and its first step.
+    if canceled() {
+        return Err(ExportCommandError::new(ExportErrorCode::Canceled));
+    }
+
+    // The sources and the pieces, checked before any step reaches outside the process: a request
+    // that does not hold together is a fault of the frontend, and no read can change that.
+    let resolved = resolve_request(scope)?;
+
+    stage.enter(PreparationStage::Discovery);
+    let executables = discover(app_data_directory)
+        .map_err(|_| ExportCommandError::new(ExportErrorCode::FfmpegPairMissing))?;
+
+    // Discovery can block on a share for many seconds (ADR 050). An abandoned helper must stop at
+    // its next check, so it neither sweeps nor creates a directory after a Stop.
+    if canceled() {
+        return Err(ExportCommandError::new(ExportErrorCode::Canceled));
+    }
+    Ok((resolved, executables))
+}
+
+/// What the first pass over the sources gives ([`probe_sources`]): the path and the corrected
+/// probe of each source, in the order of its first piece.
+struct ProbedSources {
+    paths: Vec<PathBuf>,
+    probes: Vec<MediaProbe>,
+}
+
+impl ProbedSources {
+    /// The sources of the plan, each with its audio frames of `frames`, which has one entry for
+    /// each source in the same order.
+    fn plan_sources<'a>(&'a self, frames: &'a [AudioFrames]) -> Vec<PlanSource<'a>> {
+        self.paths
+            .iter()
+            .zip(&self.probes)
+            .zip(frames)
+            .map(|((path, probe), audio_frames)| PlanSource {
+                path,
+                probe,
+                audio_frames,
+            })
+            .collect()
+    }
+}
+
+/// The first pass of preparation over the sources of `resolved`, in the order of their first
+/// piece: the revision check, the re-probe, the audio stream that the user chose (ADR 070), and
+/// the two reads of [`correct_audio_probe`]. [`prepare_plan_with`] and [`prepare_timing_with`]
+/// share it.
+fn probe_sources<Probe, FirstPacket, RateAt>(
+    scope: PlanScope<'_>,
+    resolved: &ResolvedRequest<'_>,
+    ffprobe: &Path,
+    cancel: &AtomicBool,
+    stage: &PreparationStageCell,
+    mut probe: Probe,
+    mut first_audio_packet: FirstPacket,
+    mut audio_sample_rate_at: RateAt,
+) -> Result<ProbedSources, ExportCommandError>
+where
+    Probe: FnMut(&Path, &Path, &AtomicBool) -> Result<MediaProbe, ProbeError>,
+    FirstPacket:
+        FnMut(&Path, &Path, u32, &AtomicBool) -> Result<Option<FirstAudioPacket>, ProbeError>,
+    RateAt: FnMut(&Path, &Path, u64, u32, &AtomicBool) -> Result<Option<u32>, ProbeError>,
+{
+    let canceled = || cancel.load(std::sync::atomic::Ordering::SeqCst);
+    let mut paths: Vec<PathBuf> = Vec::with_capacity(resolved.sources.len());
+    let mut probes: Vec<MediaProbe> = Vec::with_capacity(resolved.sources.len());
+    for (index, wire) in resolved.sources.iter().enumerate() {
+        let source = PathBuf::from(&wire.path);
+
+        // Before the re-probe, the first of the steps here that can spend tens of seconds.
+        if canceled() {
+            return Err(ExportCommandError::new(ExportErrorCode::Canceled));
+        }
+        stage.enter_for(PreparationStage::RevisionCheck, Some(index));
+        // A cancel that arrives during the read of the revision wins over a mismatch.
+        check_source_revision(wire).map_err(|error| {
+            if canceled() {
+                ExportCommandError::new(ExportErrorCode::Canceled)
+            } else {
+                error
+            }
+        })?;
+        // After the read of the revision, which can block on a share. A helper that the watchdog
+        // abandoned during that read must not start ffprobe when the read returns.
+        if canceled() {
+            return Err(ExportCommandError::new(ExportErrorCode::Canceled));
+        }
+        // The re-probe stops on the flag, so a cancel does not wait for `PROBE_TIMEOUT` on a
+        // share that stopped answering.
+        stage.enter(PreparationStage::ReProbe);
+        let mut source_probe = probe(ffprobe, &source, cancel).map_err(|error| match error {
+            ProbeError::Canceled => ExportCommandError::new(ExportErrorCode::Canceled),
+            other => map_reprobe_error(other),
+        })?;
+        // ADR 070: the stream that the user chose replaces the preferred one before any read of
+        // the audio, so each later step reads it. A request that writes no audio reads no stream,
+        // so it does not check the one that it names.
+        if scope.streams.writes_audio() {
+            take_requested_audio_stream(&mut source_probe, wire)?;
+        }
+        let rate_readable = rate_readable_from_packets(&source_probe.format_names);
+        if let Some(audio) = source_probe.audio.as_mut().filter(|audio| {
+            scope.streams.writes_audio() && (audio.sample_rate.is_some() || rate_readable)
+        }) {
+            stage.enter(PreparationStage::AudioReads);
+            correct_audio_probe(
+                ffprobe,
+                &source,
+                audio,
+                cancel,
+                &mut first_audio_packet,
+                &mut audio_sample_rate_at,
+            )?;
+        }
+        paths.push(source);
+        probes.push(source_probe);
+    }
+    Ok(ProbedSources { paths, probes })
+}
+
+/// The plan of the request in `scope`, from its checked pieces and its probed sources.
+/// [`prepare_plan_with`] and [`prepare_timing_with`] share it. The preset is the preset of the
+/// request, which the command checked. The settings file is not read here, so an edit of the preset
+/// after the command accepted the request changes nothing.
+fn plan_request(
+    scope: PlanScope<'_>,
+    destination: Option<&Path>,
+    resolved: &ResolvedRequest<'_>,
+    sources: &[PlanSource<'_>],
+    stage: &PreparationStageCell,
+) -> Result<ExportPlan, ExportCommandError> {
+    stage.enter_for(PreparationStage::Plan, None);
+    build_plan(
+        &PlanRequest {
+            sources,
+            destination,
+            segments: &resolved.pieces,
+            preset: scope.preset,
+            streams: scope.streams,
+            audio_mode: scope.audio_mode,
+            audio_gain_tenths_db: scope.adjusted_audio_gain_tenths_db,
+        },
+        inspect_path,
+    )
+    .map_err(ExportCommandError::new)
+}
+
+/// The plain data [`prepare_timing_with`] needs. The fields mean what the fields of
+/// [`PrepareRequest`] with the same names mean.
+#[derive(Clone, Copy)]
+pub(super) struct TimingPreparation<'a> {
+    /// The fields of the request that decide the plan. The scope asks for an encode of the audio
+    /// ([`ExportAudioMode::Encode`]): the decision on a copy reads the frames that this
+    /// preparation does not read.
+    pub(super) scope: PlanScope<'a>,
+    pub(super) app_data_directory: &'a Path,
+    pub(super) cancel: &'a AtomicBool,
+    pub(super) stage: &'a PreparationStageCell,
+}
+
+/// Prepare the plan of a request for the timing of its pieces alone (ADR 091): their ticks, their
+/// frame counts, and the output rates.
+///
+/// The steps are those of [`prepare_plan_with`] with no destination, less its second pass: the FLV
+/// input of each source (ADR 046) and the read of the audio gaps ([`read_audio_gaps`]). Neither
+/// changes the timing. The FLV input goes into a plan that is complete, and [`build_plan`] reads
+/// the gaps only for the bound of `audioGapTooLong` (its check 15) and for the decision on a copy
+/// of the audio. Without the second pass, nothing needs a work directory, so this creates none, and
+/// it writes no file. The second pass is also the slow part of preparation: the read of the gaps
+/// decodes the audio of every piece.
+///
+/// So this gives the plan that [`prepare_plan_with`] gives for the same scope, with two
+/// differences:
+///
+/// - No source has its FLV input, so no graph and no command may be built from this plan.
+/// - The bound of `audioGapTooLong` counts no gap inside an audio stream, so a plan that
+///   [`prepare_plan_with`] refuses for such a gap passes here. The bound still counts the silence
+///   before the first sample of a stream, because the first pass reads the start of the audio.
+///
+/// [`prepare_plan_with`] states the injected functions and the stop flag `cancel`. The caller
+/// bounds the steps that have no time limit ([`prepare_on_helper`]).
+pub(super) fn prepare_timing_with<Discover, Probe, FirstPacket, RateAt>(
+    preparation: TimingPreparation<'_>,
+    discover: Discover,
+    probe: Probe,
+    first_audio_packet: FirstPacket,
+    audio_sample_rate_at: RateAt,
+) -> Result<ExportPlan, ExportCommandError>
+where
+    Discover: FnOnce(&Path) -> Result<FfmpegPaths, LocateError>,
+    Probe: FnMut(&Path, &Path, &AtomicBool) -> Result<MediaProbe, ProbeError>,
+    FirstPacket:
+        FnMut(&Path, &Path, u32, &AtomicBool) -> Result<Option<FirstAudioPacket>, ProbeError>,
+    RateAt: FnMut(&Path, &Path, u64, u32, &AtomicBool) -> Result<Option<u32>, ProbeError>,
+{
+    let TimingPreparation {
+        scope,
+        app_data_directory,
+        cancel,
+        stage,
+    } = preparation;
+    debug_assert_eq!(scope.audio_mode, ExportAudioMode::Encode);
+    let (resolved, executables) =
+        resolve_and_discover(scope, app_data_directory, cancel, stage, discover)?;
+    let probed = probe_sources(
+        scope,
+        &resolved,
+        &executables.ffprobe,
+        cancel,
+        stage,
+        probe,
+        first_audio_packet,
+        audio_sample_rate_at,
+    )?;
+    // After the reads of the audio, as in `prepare_plan_with`.
+    if cancel.load(Ordering::SeqCst) {
+        return Err(ExportCommandError::new(ExportErrorCode::Canceled));
+    }
+    let frames = vec![AudioFrames::default(); probed.paths.len()];
+    plan_request(scope, None, &resolved, &probed.plan_sources(&frames), stage)
 }
 
 /// Do every fallible step an export needs before ffmpeg starts, in ADR 016's order.
@@ -3245,7 +3405,7 @@ pub(crate) mod tests {
 
     /// Write an FLV of 4 s of H.264 at `size`, with a keyframe each second, and AAC at `rate`,
     /// made by ffmpeg.
-    fn write_real_flv(ffmpeg: &Path, path: &Path, size: &str, rate: u32) {
+    pub(crate) fn write_real_flv(ffmpeg: &Path, path: &Path, size: &str, rate: u32) {
         write_real_flv_of(ffmpeg, path, size, rate, 4);
     }
 

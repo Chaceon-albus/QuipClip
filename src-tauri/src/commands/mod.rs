@@ -10,6 +10,7 @@ pub mod cue_trace;
 pub mod export;
 pub mod export_journal;
 pub mod export_output;
+pub mod export_piece_starts;
 pub mod ffmpeg_install;
 pub mod frame_export;
 pub mod loudness;

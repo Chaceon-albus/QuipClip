@@ -75,6 +75,11 @@ export const BACKEND_COMMANDS = {
   CANCEL_SPEECH_RECOGNITION: "cancel_speech_recognition",
   /** The save of the result of a recognition as a SubRip file (ADR 085). */
   SAVE_SUBTITLES: "save_subtitles",
+  /**
+   * The start of each piece of an export in its audio (ADR 091,
+   * `src/features/speech/pieceStarts/client.ts`).
+   */
+  EXPORT_PIECE_STARTS: "export_piece_starts",
 } as const;
 
 export type BackendCommand = (typeof BACKEND_COMMANDS)[keyof typeof BACKEND_COMMANDS];

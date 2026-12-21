@@ -85,6 +85,11 @@ describe("Backend command parity", () => {
     expect(readRustRegisteredCommands()).toContain("save_subtitles");
   });
 
+  it("names the command that reads the starts of the pieces (ADR 091)", () => {
+    expect(BACKEND_COMMANDS.EXPORT_PIECE_STARTS).toBe("export_piece_starts");
+    expect(readRustRegisteredCommands()).toContain("export_piece_starts");
+  });
+
   it("names the four commands of the speech model (ADR 085)", () => {
     expect(BACKEND_COMMANDS.SPEECH_MODEL_OFFER).toBe("speech_model_offer");
     expect(BACKEND_COMMANDS.START_SPEECH_MODEL_INSTALL).toBe(

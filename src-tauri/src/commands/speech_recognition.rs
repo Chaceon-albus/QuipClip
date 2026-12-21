@@ -104,15 +104,32 @@ impl StartRecognitionRequest {
     /// The fields of this request that decide the plan: the plan of the measurement of loudness,
     /// which encodes the audio with a gain of 0.
     fn plan_scope(&self) -> PlanScope<'_> {
-        PlanScope {
-            sources: &self.sources,
-            pieces: &self.pieces,
-            segment_count: self.segment_count,
-            preset: &self.preset,
-            streams: self.streams,
-            audio_mode: ExportAudioMode::Encode,
-            adjusted_audio_gain_tenths_db: Some(0),
-        }
+        recognition_scope(
+            &self.sources,
+            &self.pieces,
+            self.segment_count,
+            &self.preset,
+        )
+    }
+}
+
+/// The plan of an export as a recognition reads it (ADR 085, "The audio of a recognition"): the
+/// streams `videoAndAudio`, the only ones that [`check_request`] passes, an encode of the audio, and
+/// a gain of 0. `export_piece_starts` (ADR 091) reads the starts of the pieces from the same plan.
+pub(super) fn recognition_scope<'a>(
+    sources: &'a [ExportSourceWire],
+    pieces: &'a [ExportPieceWire],
+    segment_count: u32,
+    preset: &'a Preset,
+) -> PlanScope<'a> {
+    PlanScope {
+        sources,
+        pieces,
+        segment_count,
+        preset,
+        streams: ExportStreams::VideoAndAudio,
+        audio_mode: ExportAudioMode::Encode,
+        adjusted_audio_gain_tenths_db: Some(0),
     }
 }
 
@@ -528,14 +545,11 @@ fn finish_recognition(
         Err(error) => return EndMessage::failed(EndCode::Preparation(error.code), error.detail),
     };
     let Some(arguments) = prepared.arguments.as_deref() else {
-        return EndMessage::failed(
-            EndCode::Run(RunCode::NoAudio),
-            Some("no piece reads an audio stream".to_owned()),
-        );
+        return starts_end(StartsFailure::no_audio_stream());
     };
     let starts = match piece_starts(&prepared.plan, pieces) {
         Ok(starts) => starts,
-        Err(end) => return end,
+        Err(failure) => return starts_end(failure),
     };
     let worker = match worker() {
         Ok(worker) => worker,
@@ -571,37 +585,63 @@ fn export_channels(count: Option<u32>) -> Option<u16> {
     count.and_then(|count| u16::try_from(count).ok())
 }
 
+/// Why a plan gives no starts of its pieces, each with its diagnostic (ADR 011).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum StartsFailure {
+    /// No piece reads an audio stream: `noAudio`.
+    NoAudio(String),
+    /// A code of the preparation.
+    Preparation(ExportErrorCode, String),
+}
+
+impl StartsFailure {
+    /// The failure of a plan that has no audio process ([`ExportPlan::separate_audio_process`]).
+    pub(super) fn no_audio_stream() -> Self {
+        Self::NoAudio("no piece reads an audio stream".to_owned())
+    }
+}
+
+/// The end of a recognition whose plan gives no starts.
+fn starts_end(failure: StartsFailure) -> EndMessage {
+    match failure {
+        StartsFailure::NoAudio(detail) => {
+            EndMessage::failed(EndCode::Run(RunCode::NoAudio), Some(detail))
+        }
+        StartsFailure::Preparation(code, detail) => {
+            EndMessage::failed(EndCode::Preparation(code), Some(detail))
+        }
+    }
+}
+
 /// The starts of the pieces of `plan`, one for each of the `pieces` pieces of the request, in
-/// their order.
-fn piece_starts(plan: &ExportPlan, pieces: usize) -> Result<PieceStarts, EndMessage> {
+/// their order. A recognition and `export_piece_starts` (ADR 091) share it.
+pub(super) fn piece_starts(plan: &ExportPlan, pieces: usize) -> Result<PieceStarts, StartsFailure> {
     let starts = ExportTiming::from_plan(plan)
         .and_then(|timing| PieceStarts::compute(&timing))
-        .map_err(timing_end)?;
+        .map_err(timing_failure)?;
     if starts.starts().len() != pieces {
-        return Err(EndMessage::failed(
-            EndCode::Preparation(ExportErrorCode::CommandExecutionFailed),
-            Some(format!(
+        return Err(StartsFailure::Preparation(
+            ExportErrorCode::CommandExecutionFailed,
+            format!(
                 "the plan has {} pieces and the request {pieces}",
                 starts.starts().len()
-            )),
+            ),
         ));
     }
     Ok(starts)
 }
 
-/// The end of a recognition whose plan gives no starts.
-fn timing_end(error: TimingError) -> EndMessage {
-    let detail = Some(format!("the starts of the pieces failed: {error:?}"));
+/// The failure of a plan to which the rule of the starts does not apply.
+fn timing_failure(error: TimingError) -> StartsFailure {
+    let detail = format!("the starts of the pieces failed: {error:?}");
     match error {
-        TimingError::NoAudio => EndMessage::failed(EndCode::Run(RunCode::NoAudio), detail),
-        TimingError::Overflow | TimingError::FrameRate => EndMessage::failed(
-            EndCode::Preparation(ExportErrorCode::InvalidSegment),
-            detail,
-        ),
-        TimingError::NoVideo | TimingError::NoPieces => EndMessage::failed(
-            EndCode::Preparation(ExportErrorCode::CommandExecutionFailed),
-            detail,
-        ),
+        TimingError::NoAudio => StartsFailure::NoAudio(detail),
+        TimingError::Overflow | TimingError::FrameRate => {
+            StartsFailure::Preparation(ExportErrorCode::InvalidSegment, detail)
+        }
+        TimingError::NoVideo | TimingError::NoPieces => {
+            StartsFailure::Preparation(ExportErrorCode::CommandExecutionFailed, detail)
+        }
     }
 }
 

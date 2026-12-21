@@ -781,23 +781,28 @@ fn the_end_message_follows_the_preparation_the_plan_and_the_run() {
     assert!(!work.exists());
 }
 
+/// The end of a recognition whose plan fails the rule of the starts with `error`.
+fn timing_end_of(error: TimingError) -> EndMessage {
+    starts_end(timing_failure(error))
+}
+
 #[test]
 fn a_plan_that_the_starts_cannot_represent_is_an_invalid_segment() {
     assert_eq!(
-        timing_end(TimingError::Overflow).code,
+        timing_end_of(TimingError::Overflow).code,
         Some(EndCode::Preparation(ExportErrorCode::InvalidSegment))
     );
     assert_eq!(
-        timing_end(TimingError::FrameRate).code,
+        timing_end_of(TimingError::FrameRate).code,
         Some(EndCode::Preparation(ExportErrorCode::InvalidSegment))
     );
     assert_eq!(
-        timing_end(TimingError::NoAudio).code,
+        timing_end_of(TimingError::NoAudio).code,
         Some(EndCode::Run(RunCode::NoAudio))
     );
     for error in [TimingError::NoVideo, TimingError::NoPieces] {
         assert_eq!(
-            timing_end(error).code,
+            timing_end_of(error).code,
             Some(EndCode::Preparation(
                 ExportErrorCode::CommandExecutionFailed
             ))

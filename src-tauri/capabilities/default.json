@@ -52,6 +52,7 @@
     "allow-speech-engine-status",
     "allow-start-speech-recognition",
     "allow-cancel-speech-recognition",
-    "allow-save-subtitles"
+    "allow-save-subtitles",
+    "allow-export-piece-starts"
   ]
 }

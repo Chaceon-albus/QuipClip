@@ -284,6 +284,13 @@ impl PieceStarts {
         &self.starts
     }
 
+    /// [`Self::starts`] as the numbers that the page gets, from a recognition and from the command
+    /// `export_piece_starts`.
+    #[must_use]
+    pub fn start_seconds(&self) -> Vec<f64> {
+        self.starts.iter().map(|start| start.to_f64()).collect()
+    }
+
     /// The bound of each piece, in seconds, in the order of the export.
     #[must_use]
     pub fn bounds(&self) -> &[Rational] {
