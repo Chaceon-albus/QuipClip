@@ -57,6 +57,8 @@ export const BACKEND_COMMANDS = {
   START_FFMPEG_INSTALL: "start_ffmpeg_install",
   CANCEL_FFMPEG_INSTALL: "cancel_ffmpeg_install",
   BUILD_INFO: "build_info",
+  /** The state of each speech engine (ADR 085, `src/features/speech/client.ts`). */
+  SPEECH_ENGINE_STATUS: "speech_engine_status",
 } as const;
 
 export type BackendCommand = (typeof BACKEND_COMMANDS)[keyof typeof BACKEND_COMMANDS];
@@ -112,6 +114,12 @@ export const BACKEND_EVENTS = {
    * `report_settings_draft`, and with null when the Settings window is destroyed.
    */
   SETTINGS_WINDOW_DRAFT: "settings-window:draft",
+  /**
+   * An install of the speech model ended with success, or a removal of the model ended. The
+   * payload is null. Each window reads `speech_engine_status` again
+   * (`src/features/speech/store.ts`, ADR 085).
+   */
+  SPEECH_ENGINES_CHANGED: "speech:engines-changed",
 } as const;
 
 export type BackendEvent = (typeof BACKEND_EVENTS)[keyof typeof BACKEND_EVENTS];

@@ -179,6 +179,18 @@ the process. A request with `refresh` starts a new probe when no probe runs. The
 Recognize Speech asks for a refresh each time it opens, because macOS can install a locale at
 any time.
 
+(Changed on 2026-12-20.) The implementation adds these rules to the probe service:
+
+- The limit of 10 s counts from the moment that a request reserves the probe. A request that
+  waits for a probe waits at most 3 s more than the limit, and then gets a failed probe.
+- A worker that a kill did not end stays known until the system has reaped it. While it lives,
+  a request that would start a probe gets a failed probe, and no second worker starts.
+- The status of a failed probe gives a detail of at most 1024 bytes, which names the cause.
+- The exit handler does not wait for the start of a worker. When QuipClip exits between the
+  start of a worker and the moment that the service knows it, the worker outlives QuipClip. It
+  ends when it writes its line to the closed pipe, or when its probe ends. A probe that hangs
+  in the Speech framework can then run with no limit.
+
 **`funAsrNano` is available** when the model directory holds the completion file of the
 install, and that file names the two files and the SHA-256 of the manifest, and each of the two
 files has the size of the manifest. QuipClip computes the SHA-256 only at the install, because
@@ -192,6 +204,9 @@ available, the feature is not available.
 
 The Settings window changes the choice, and `broadcast_preference` gives the change to the main
 window. The command gains a fourth key, `speechEngine`, with its three values.
+
+(Changed on 2026-12-20.) ADR 089 added the key `autosaveCount` before this record was
+implemented, so `speechEngine` is the fifth key of the command.
 
 The Speech tab shows one radio button for each engine. While the value is `automatic`, the tab
 selects the engine that QuipClip uses. A click on a radio button stores its engine. A radio
@@ -625,10 +640,10 @@ running probe of the Apple worker. It does not wait for them.
   macOS. It runs inside cargo, never in the application.
 - ADR 026: the native File menu gains Recognize Speech and Save Subtitles. Both stay enabled,
   and the page decides what a click does.
-- ADR 038: `broadcast_preference` takes a fourth key, `speechEngine`. The Settings window may
-  call `speech_engine_status` and the three commands of the model, and it has a section
-  `speech`. The main window may call `speech_engine_status`, the two commands of a recognition,
-  and `save_subtitles`.
+- ADR 038: `broadcast_preference` takes a fourth key, `speechEngine` (the fifth key: see the
+  note of 2026-12-20 in "The engines"). The Settings window may call `speech_engine_status` and
+  the three commands of the model, and it has a section `speech`. The main window may call
+  `speech_engine_status`, the two commands of a recognition, and `save_subtitles`.
 - ADR 074: the playback state of Play Program and Play Joins gives, for the part that plays,
   the piece of the export from which it comes, and the position of that piece.
 - ADR 057: the cache gains `<cache>/work/speech-model-install-<pid>-<n>/`. The cleanup at start

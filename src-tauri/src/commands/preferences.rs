@@ -1,9 +1,9 @@
 //! The preferences that live in web view storage, relayed from one window to the others.
 //!
-//! The theme, the interface language, the timecode format and the number of autosaves to keep
-//! are not part of the settings file: each window reads them from web view storage when it
-//! loads. When the Settings window
-//! changes one, the other windows must apply it too. The page could emit an event itself, but
+//! The theme, the interface language, the timecode format, the number of autosaves to keep and
+//! the engine of speech recognition are not part of the settings file: each window reads them
+//! from web view storage when it loads. When the Settings window changes one, the other windows
+//! must apply it too. The page could emit an event itself, but
 //! the emit permission of Tauri lets a page send any event to any window, including the quit
 //! request of ADR 027 and the menu actions. So the Settings window holds no emit permission,
 //! and it calls [`broadcast_preference`] instead. Rust checks the key and the value and sends
@@ -36,12 +36,17 @@ const TIMECODE_FORMAT_VALUES: &[&str] = &["frames", "milliseconds"];
 /// them on the General tab, and the main window sends the value with each `write_autosave`.
 const AUTOSAVE_COUNT_VALUES: &[&str] = &["5", "10", "20", "50", "100"];
 
+/// The values of the engine of speech recognition (ADR 085, "The engines"). `automatic` is the
+/// default, and it means `funAsrNano`. `src/features/speech/types.ts` lists the same values in
+/// `SPEECH_ENGINE_CHOICES`.
+const SPEECH_ENGINE_VALUES: &[&str] = &["automatic", "appleSpeech", "funAsrNano"];
+
 /// The payload of [`PREFERENCES_CHANGED_EVENT`]. `validatePreferenceChangedPayload` in
 /// `src/features/settings/preferenceSync.ts` reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreferenceChanged<'a> {
-    /// `theme`, `language`, `timecodeFormat` or `autosaveCount`.
+    /// `theme`, `language`, `timecodeFormat`, `autosaveCount` or `speechEngine`.
     pub key: &'a str,
     /// One of the values of that key.
     pub value: &'a str,
@@ -72,6 +77,7 @@ fn values_of(key: &str) -> Option<&'static [&'static str]> {
         "language" => Some(LANGUAGE_VALUES),
         "timecodeFormat" => Some(TIMECODE_FORMAT_VALUES),
         "autosaveCount" => Some(AUTOSAVE_COUNT_VALUES),
+        "speechEngine" => Some(SPEECH_ENGINE_VALUES),
         _ => None,
     }
 }
@@ -125,6 +131,7 @@ mod tests {
             ("language", LANGUAGE_VALUES),
             ("timecodeFormat", TIMECODE_FORMAT_VALUES),
             ("autosaveCount", AUTOSAVE_COUNT_VALUES),
+            ("speechEngine", SPEECH_ENGINE_VALUES),
         ] {
             for value in values {
                 assert_eq!(validate_preference(key, value), Ok(()), "{key} {value}");
@@ -149,6 +156,14 @@ mod tests {
             ("language", "dark"),
             ("timecodeFormat", "20"),
             ("autosaveCount", "system"),
+            // Only the three values of ADR 085, in their letter case.
+            ("speechEngine", "apple"),
+            ("speechEngine", "AppleSpeech"),
+            ("speechEngine", "fun_asr_nano"),
+            ("speechEngine", "none"),
+            ("speechEngine", ""),
+            ("speechEngine", "system"),
+            ("theme", "automatic"),
         ] {
             assert_eq!(
                 validate_preference(key, value),

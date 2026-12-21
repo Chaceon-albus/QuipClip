@@ -1,6 +1,11 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  createSpeechEnginePreferenceStore,
+  speechEnginePreferenceStore,
+} from "@/features/speech/enginePreference";
+import { SPEECH_ENGINE_CHOICES } from "@/features/speech/types";
 import { LANGUAGE_PREFERENCES } from "@/i18n";
 import { BACKEND_COMMANDS, type EventSubscribe, type InvokeFn } from "@/lib/ipc";
 import { THEME_PREFERENCES } from "@/lib/theme";
@@ -15,6 +20,7 @@ import {
   broadcastLanguagePreference,
   broadcastPreferenceChange,
   changeAutosaveCount,
+  changeSpeechEngine,
   changeThemePreference,
   changeTimecodeFormat,
   startPreferenceSync,
@@ -48,6 +54,7 @@ const RUST_VALUES: Readonly<Record<string, readonly string[]>> = {
   language: readRustValues("LANGUAGE_VALUES"),
   timecodeFormat: readRustValues("TIMECODE_FORMAT_VALUES"),
   autosaveCount: readRustValues("AUTOSAVE_COUNT_VALUES"),
+  speechEngine: readRustValues("SPEECH_ENGINE_VALUES"),
 };
 
 /**
@@ -98,6 +105,8 @@ function createTargets() {
     applyLanguage: vi.fn<PreferenceTargets["applyLanguage"]>(),
     applyTimecodeFormat: vi.fn<PreferenceTargets["applyTimecodeFormat"]>(),
     applyAutosaveCount: vi.fn<PreferenceTargets["applyAutosaveCount"]>(),
+    applySpeechEngine: vi.fn<PreferenceTargets["applySpeechEngine"]>(),
+    reloadSpeechEngine: vi.fn<PreferenceTargets["reloadSpeechEngine"]>(),
   } satisfies PreferenceTargets;
 }
 
@@ -106,10 +115,37 @@ async function flushPromises(): Promise<void> {
   await Promise.resolve();
 }
 
+/** A storage that both windows of a test share. */
+function memoryStorage(initial: Record<string, string>) {
+  const data = new Map(Object.entries(initial));
+  return {
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      data.set(key, value);
+    },
+  };
+}
+
+/** The targets of a window whose engine store is `engine`. */
+function engineTargets(
+  engine: ReturnType<typeof createSpeechEnginePreferenceStore>,
+): PreferenceTargets {
+  return {
+    ...createTargets(),
+    applySpeechEngine: (value) => {
+      engine.getState().adoptEngine(value);
+    },
+    reloadSpeechEngine: () => {
+      engine.getState().reloadEngine();
+    },
+  };
+}
+
 afterEach(() => {
   themePreferenceStore.getState().setPreference("system");
   timecodePreferenceStore.getState().setFormat("frames");
   autosaveCountPreferenceStore.getState().setCount("20");
+  speechEnginePreferenceStore.getState().setEngine("automatic");
 });
 
 describe("validatePreferenceChangedPayload", () => {
@@ -142,6 +178,15 @@ describe("validatePreferenceChangedPayload", () => {
         origin: "settings",
       }),
     ).toEqual({ key: "autosaveCount", value: "50", origin: "settings" });
+    for (const value of SPEECH_ENGINE_CHOICES) {
+      expect(
+        validatePreferenceChangedPayload({
+          key: "speechEngine",
+          value,
+          origin: "settings",
+        }),
+      ).toEqual({ key: "speechEngine", value, origin: "settings" });
+    }
   });
 
   it("refuses an unknown preference, a value it does not take, and a missing window", () => {
@@ -183,6 +228,15 @@ describe("validatePreferenceChangedPayload", () => {
         }),
       ).toBeNull();
     }
+    for (const value of ["apple", "AppleSpeech", "fun_asr_nano", "", "system", null]) {
+      expect(
+        validatePreferenceChangedPayload({
+          key: "speechEngine",
+          value,
+          origin: "settings",
+        }),
+      ).toBeNull();
+    }
     expect(
       validatePreferenceChangedPayload({ key: "theme", value: "dark" }),
     ).toBeNull();
@@ -200,6 +254,7 @@ describe("the values of each preference", () => {
     expect(RUST_VALUES.language).toEqual([...LANGUAGE_PREFERENCES]);
     expect(RUST_VALUES.timecodeFormat).toEqual([...TIMECODE_FORMATS]);
     expect(RUST_VALUES.autosaveCount).toEqual([...AUTOSAVE_COUNTS]);
+    expect(RUST_VALUES.speechEngine).toEqual([...SPEECH_ENGINE_CHOICES]);
   });
 });
 
@@ -268,7 +323,9 @@ describe("changeThemePreference and changeTimecodeFormat", () => {
     changeThemePreference("blue" as never, options);
     changeTimecodeFormat("seconds" as never, options);
     changeAutosaveCount("30" as never, options);
+    changeSpeechEngine("apple" as never, options);
     expect(tauri.calls).toEqual([]);
+    expect(speechEnginePreferenceStore.getState().engine).toBe("automatic");
     expect(themePreferenceStore.getState().preference).toBe("system");
     expect(autosaveCountPreferenceStore.getState().count).toBe("20");
   });
@@ -311,6 +368,152 @@ describe("changeAutosaveCount", () => {
   });
 });
 
+describe("changeSpeechEngine", () => {
+  it("applies the engine in this window and sends it (ADR 085)", () => {
+    const tauri = createTauri();
+    changeSpeechEngine("appleSpeech", { invoke: tauri.invokeAs("settings") });
+    expect(speechEnginePreferenceStore.getState().engine).toBe("appleSpeech");
+    expect(tauri.calls).toEqual([
+      {
+        label: "settings",
+        cmd: BACKEND_COMMANDS.BROADCAST_PREFERENCE,
+        args: { key: "speechEngine", value: "appleSpeech" },
+      },
+    ]);
+    expect(tauri.sent).toEqual([
+      { key: "speechEngine", value: "appleSpeech", origin: "settings" },
+    ]);
+  });
+
+  it("carries the engine from the Settings window to the main window", async () => {
+    const tauri = createTauri();
+    const mainEngine = createSpeechEnginePreferenceStore({ storage: null });
+    const stopMain = startPreferenceSync({
+      subscribe: tauri.subscribe,
+      ownLabel: "main",
+      targets: {
+        ...createTargets(),
+        applySpeechEngine: (value) => {
+          mainEngine.getState().adoptEngine(value);
+        },
+      },
+    });
+    await flushPromises();
+    changeSpeechEngine("funAsrNano", { invoke: tauri.invokeAs("settings") });
+    expect(mainEngine.getState().engine).toBe("funAsrNano");
+    stopMain();
+  });
+
+  it("is not lost when it comes while the main window loads", async () => {
+    // The main window reads storage when its module loads. The Settings window then stores and
+    // sends a new engine before the main window listens, so the event reaches no listener.
+    const storage = memoryStorage({ "quipclip.speech_engine": "automatic" });
+    const settingsEngine = createSpeechEnginePreferenceStore({ storage });
+    const mainEngine = createSpeechEnginePreferenceStore({ storage });
+    const tauri = createTauri();
+    settingsEngine.getState().setEngine("appleSpeech");
+    broadcastPreferenceChange(
+      { key: "speechEngine", value: "appleSpeech" },
+      { invoke: tauri.invokeAs("settings") },
+    );
+    expect(tauri.sent).toHaveLength(1);
+    expect(mainEngine.getState().engine).toBe("automatic");
+
+    const stopMain = startPreferenceSync({
+      subscribe: tauri.subscribe,
+      ownLabel: "main",
+      targets: engineTargets(mainEngine),
+    });
+    await flushPromises();
+    expect(mainEngine.getState().engine).toBe("appleSpeech");
+    stopMain();
+  });
+
+  it("does not undo an event that came before the subscription was in place", async () => {
+    // The event of a change reaches the handler before the subscription resolves, and the
+    // storage of this window still has the older value.
+    const storage = memoryStorage({ "quipclip.speech_engine": "appleSpeech" });
+    const mainEngine = createSpeechEnginePreferenceStore({ storage });
+    let deliver: (payload: unknown) => void = () => {};
+    let resolve: (unlisten: () => void) => void = () => {};
+    const subscribe: EventSubscribe = (handler) => {
+      deliver = handler;
+      return new Promise((done) => {
+        resolve = done;
+      });
+    };
+    const stopMain = startPreferenceSync({
+      subscribe,
+      ownLabel: "main",
+      targets: engineTargets(mainEngine),
+    });
+    deliver({ key: "speechEngine", value: "funAsrNano", origin: "settings" });
+    expect(mainEngine.getState().engine).toBe("funAsrNano");
+    resolve(() => {});
+    await flushPromises();
+    expect(mainEngine.getState().engine).toBe("funAsrNano");
+    stopMain();
+  });
+
+  it("reads storage again once the subscription is in place, also when it failed", async () => {
+    const targets = createTargets();
+    const stop = startPreferenceSync({
+      subscribe: () => Promise.reject(new Error("listen refused")),
+      ownLabel: "main",
+      targets,
+    });
+    await flushPromises();
+    expect(targets.reloadSpeechEngine).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
+  it("does not read storage again outside the main window", async () => {
+    for (const ownLabel of ["settings", null]) {
+      const targets = createTargets();
+      const stop = startPreferenceSync({
+        subscribe: () => Promise.resolve(() => {}),
+        ownLabel,
+        targets,
+      });
+      await flushPromises();
+      expect(targets.reloadSpeechEngine).not.toHaveBeenCalled();
+      stop();
+    }
+  });
+
+  it("keeps a change of the Settings window whose write to storage failed", async () => {
+    // The Settings window changes the engine before its subscription is in place. Storage
+    // refuses the write and still holds the older value. The broadcast goes out, and the event
+    // comes back to this window, which ignores it.
+    const storage = {
+      getItem: () => "automatic",
+      setItem: () => {
+        throw new Error("storage refused");
+      },
+    };
+    const settingsEngine = createSpeechEnginePreferenceStore({ storage });
+    let deliver: (payload: unknown) => void = () => {};
+    let resolve: (unlisten: () => void) => void = () => {};
+    const subscribe: EventSubscribe = (handler) => {
+      deliver = handler;
+      return new Promise((done) => {
+        resolve = done;
+      });
+    };
+    const stop = startPreferenceSync({
+      subscribe,
+      ownLabel: "settings",
+      targets: engineTargets(settingsEngine),
+    });
+    settingsEngine.getState().setEngine("appleSpeech");
+    deliver({ key: "speechEngine", value: "appleSpeech", origin: "settings" });
+    resolve(() => {});
+    await flushPromises();
+    expect(settingsEngine.getState().engine).toBe("appleSpeech");
+    stop();
+  });
+});
+
 describe("applyPreferenceChange", () => {
   it("routes each preference to its target", () => {
     const targets = createTargets();
@@ -318,10 +521,12 @@ describe("applyPreferenceChange", () => {
     applyPreferenceChange({ key: "language", value: "en" }, targets);
     applyPreferenceChange({ key: "timecodeFormat", value: "frames" }, targets);
     applyPreferenceChange({ key: "autosaveCount", value: "10" }, targets);
+    applyPreferenceChange({ key: "speechEngine", value: "appleSpeech" }, targets);
     expect(targets.applyTheme).toHaveBeenCalledWith("light");
     expect(targets.applyLanguage).toHaveBeenCalledWith("en");
     expect(targets.applyTimecodeFormat).toHaveBeenCalledWith("frames");
     expect(targets.applyAutosaveCount).toHaveBeenCalledWith("10");
+    expect(targets.applySpeechEngine).toHaveBeenCalledWith("appleSpeech");
   });
 });
 
@@ -368,6 +573,8 @@ describe("startPreferenceSync", () => {
           mainTimecode.getState().adoptFormat(value);
         },
         applyAutosaveCount: vi.fn(),
+        applySpeechEngine: vi.fn(),
+        reloadSpeechEngine: vi.fn(),
       },
     });
     const stopSettings = startPreferenceSync({

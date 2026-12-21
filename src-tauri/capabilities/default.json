@@ -48,6 +48,7 @@
     "allow-start-waveform",
     "allow-cancel-waveform",
     "allow-start-loudness-measurement",
-    "allow-cancel-loudness-measurement"
+    "allow-cancel-loudness-measurement",
+    "allow-speech-engine-status"
   ]
 }

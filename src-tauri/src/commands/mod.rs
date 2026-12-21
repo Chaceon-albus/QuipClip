@@ -22,6 +22,7 @@ pub mod recovery;
 pub mod settings;
 pub mod settings_window;
 pub mod speech_model;
+pub mod speech_status;
 pub mod waveform;
 pub mod window_border;
 

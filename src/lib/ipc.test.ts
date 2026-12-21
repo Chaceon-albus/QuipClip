@@ -137,6 +137,15 @@ describe("Backend event parity", () => {
     ).toBe(BACKEND_EVENTS.CAPABILITY_PROBE_FORCED);
   });
 
+  it("names the event of the speech engines exactly as the Rust constant does", () => {
+    // A rename on one side only leaves each window on the state of the engines from before an
+    // install or a removal of the speech model, so the Speech tab would still offer the
+    // download of a model that is there.
+    expect(
+      readRustEventConstant("commands/speech_model.rs", "ENGINES_CHANGED_EVENT"),
+    ).toBe(BACKEND_EVENTS.SPEECH_ENGINES_CHANGED);
+  });
+
   it("names the preset-tested event exactly as the Rust constant does", () => {
     // A rename on one side only leaves the other window on the stored results from before
     // the test.

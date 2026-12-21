@@ -63,6 +63,7 @@ const APP_COMMANDS: &[&str] = &[
     "start_speech_model_install",
     "cancel_speech_model_install",
     "remove_speech_model",
+    "speech_engine_status",
 ];
 
 fn main() {
@@ -81,6 +82,15 @@ fn main() {
         std::process::exit(1);
     }
     emit_build_source();
+    emit_target_triple();
+}
+
+/// Gives the crate the target triple of this build as `QUIPCLIP_TARGET_TRIPLE`, on each target.
+/// A debug build looks for the Apple worker at `binaries/quipclip-speech-apple-<target triple>`,
+/// the file that [`build_apple_worker`] writes (`src/speech/apple/mod.rs`).
+fn emit_target_triple() {
+    let target = env::var("TARGET").unwrap_or_default();
+    println!("cargo:rustc-env=QUIPCLIP_TARGET_TRIPLE={target}");
 }
 
 /// Gives the crate the source of this build, for `src/build_info.rs` (ADR 047).

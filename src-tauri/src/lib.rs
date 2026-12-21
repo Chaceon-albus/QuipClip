@@ -129,6 +129,10 @@ pub fn run() {
         // ffmpeg, so both installs can run at the same time. The job thread shares it with the
         // commands, so the managed value is the `Arc`.
         .manage(Arc::new(speech::model::install::ModelInstallJobs::default()))
+        // The probe service of the Apple worker (ADR 085): one probe at a time, and the last
+        // result for the life of the process. The probe thread shares it with the command, so the
+        // managed value is the `Arc`.
+        .manage(Arc::new(speech::apple::service::ProbeService::for_worker()))
         // The destination of the last published export. The show command reads the path from
         // here, so the web view names a run and never a path.
         .manage(commands::export_output::PublishedExports::default())
@@ -314,7 +318,8 @@ pub fn run() {
             commands::ffmpeg_install::cancel_ffmpeg_install,
             commands::speech_model::start_speech_model_install,
             commands::speech_model::cancel_speech_model_install,
-            commands::speech_model::remove_speech_model
+            commands::speech_model::remove_speech_model,
+            commands::speech_status::speech_engine_status
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -361,6 +366,7 @@ pub fn run() {
             stop_loudness_jobs(handle);
             stop_ffmpeg_install(handle);
             stop_speech_model_install(handle);
+            stop_apple_speech_probe(handle);
             stop_export_before_exit(handle);
         }
         // After an `ExitRequested` that was not prevented, the export was already asked to
@@ -373,6 +379,7 @@ pub fn run() {
             stop_loudness_jobs(handle);
             stop_ffmpeg_install(handle);
             stop_speech_model_install(handle);
+            stop_apple_speech_probe(handle);
             stop_export_before_exit(handle);
         }
         // The cleanup at start of the cache directory and of the old FLV cache runs once in each
@@ -461,6 +468,22 @@ fn stop_ffmpeg_install(handle: &tauri::AppHandle) {
 fn stop_speech_model_install(handle: &tauri::AppHandle) {
     if let Some(jobs) = handle.try_state::<Arc<speech::model::install::ModelInstallJobs>>() {
         jobs.close_for_exit();
+    }
+}
+
+/// Kill the process of the Apple worker that the probe service knows, and reserve no probe after
+/// this (ADR 085, ADR 017 amendment). A probe writes nothing, so the exit does not wait for its
+/// end and gives it no part of its budget. It does not wait for a start of the worker that is
+/// under way either: the service knows a process only after its publish, after the start, and
+/// the probe thread kills a process that it publishes after the exit. QuipClip can end before
+/// that publish, and the process then outlives QuipClip. It ends by itself only when it comes to
+/// its write of the probe line: the write to the closed pipe fails with EPIPE, and it exits with
+/// 2. A process that hangs before that write outlives QuipClip with no limit. A request that
+/// waits for a killed probe gets a failure. A worker that exited with 0 before the exit can still
+/// give its report.
+fn stop_apple_speech_probe(handle: &tauri::AppHandle) {
+    if let Some(probes) = handle.try_state::<Arc<speech::apple::service::ProbeService>>() {
+        probes.close_for_exit();
     }
 }
 
@@ -1244,6 +1267,9 @@ mod tests {
         // 061).
         "start_loudness_measurement",
         "cancel_loudness_measurement",
+        // The state of the speech engines, for the Recognize Speech dialog (ADR 085,
+        // `features/speech/client.ts`).
+        "speech_engine_status",
     ];
 
     /// The commands that the page of the Settings window calls: the settings file, its
@@ -1279,6 +1305,9 @@ mod tests {
         "start_speech_model_install",
         "cancel_speech_model_install",
         "remove_speech_model",
+        // The state of the speech engines, on the Speech tab (ADR 085,
+        // `features/speech/client.ts`).
+        "speech_engine_status",
     ];
 
     /// Registered commands that no window may call, because no frontend code calls them. None
