@@ -3,6 +3,7 @@ mod asset_protocol;
 pub mod build_info;
 pub mod commands;
 pub mod cue_trace;
+pub mod download;
 pub mod ffmpeg;
 pub mod flv;
 pub mod fsutil;
@@ -124,6 +125,10 @@ pub fn run() {
         // The one slot of the install of ffmpeg (ADR 059). The job thread shares it with the
         // commands, so the managed value is the `Arc`.
         .manage(Arc::new(ffmpeg::install::registry::InstallJobs::default()))
+        // The one slot of the install of the speech model (ADR 085), apart from the slot of
+        // ffmpeg, so both installs can run at the same time. The job thread shares it with the
+        // commands, so the managed value is the `Arc`.
+        .manage(Arc::new(speech::model::install::ModelInstallJobs::default()))
         // The destination of the last published export. The show command reads the path from
         // here, so the web view names a run and never a path.
         .manage(commands::export_output::PublishedExports::default())
@@ -150,7 +155,8 @@ pub fn run() {
         .on_page_load(|webview, payload| {
             // A new page of the Settings window no longer reads the channel of the install of
             // the page before it, and the install belongs to that page (ADR 059). It stops, and
-            // the late requests of the old page are refused.
+            // the late requests of the old page are refused. So does the install of the speech
+            // model (ADR 085).
             if webview.label() == SETTINGS_WINDOW_LABEL
                 && payload.event() == tauri::webview::PageLoadEvent::Started
             {
@@ -198,8 +204,8 @@ pub fn run() {
                 && matches!(event, tauri::WindowEvent::Destroyed)
             {
                 commands::settings_window::report_draft_cleared(window.app_handle());
-                // The install belongs to the Settings window, so its close cancels it, with no
-                // question (ADR 059).
+                // The installs belong to the Settings window, so its close cancels them, with no
+                // question (ADR 059, ADR 085).
                 cancel_settings_page_install(window.app_handle());
             }
             if window.label() == MAIN_WINDOW_LABEL && matches!(event, tauri::WindowEvent::Destroyed)
@@ -305,7 +311,10 @@ pub fn run() {
             commands::build_info::build_info,
             commands::ffmpeg_install::ffmpeg_download_offer,
             commands::ffmpeg_install::start_ffmpeg_install,
-            commands::ffmpeg_install::cancel_ffmpeg_install
+            commands::ffmpeg_install::cancel_ffmpeg_install,
+            commands::speech_model::start_speech_model_install,
+            commands::speech_model::cancel_speech_model_install,
+            commands::speech_model::remove_speech_model
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -351,6 +360,7 @@ pub fn run() {
             stop_waveform_jobs(handle);
             stop_loudness_jobs(handle);
             stop_ffmpeg_install(handle);
+            stop_speech_model_install(handle);
             stop_export_before_exit(handle);
         }
         // After an `ExitRequested` that was not prevented, the export was already asked to
@@ -362,6 +372,7 @@ pub fn run() {
             stop_waveform_jobs(handle);
             stop_loudness_jobs(handle);
             stop_ffmpeg_install(handle);
+            stop_speech_model_install(handle);
             stop_export_before_exit(handle);
         }
         // The cleanup at start of the cache directory and of the old FLV cache runs once in each
@@ -371,14 +382,16 @@ pub fn run() {
             let app_data = handle.path().app_data_dir().ok();
             let cache_root = handle.path().app_cache_dir().ok();
             let download_bin = ffmpeg::locate::download_directory();
+            let local_data = handle.path().app_local_data_dir().ok();
             let spawned = std::thread::Builder::new()
                 .name("cache-cleanup".to_owned())
                 .spawn(move || {
-                    app_cache::cleanup::run_at_start(
-                        app_data.as_deref(),
-                        cache_root.as_deref(),
-                        download_bin.as_deref(),
-                    );
+                    app_cache::cleanup::run_at_start(app_cache::cleanup::Directories {
+                        app_data: app_data.as_deref(),
+                        cache_root: cache_root.as_deref(),
+                        download_bin: download_bin.as_deref(),
+                        local_data: local_data.as_deref(),
+                    });
                 });
             if let Err(error) = spawned {
                 eprintln!("cache: the cleanup did not start: {error}");
@@ -423,11 +436,44 @@ fn stop_ffmpeg_install(handle: &tauri::AppHandle) {
     }
 }
 
-/// Cancel the install of ffmpeg of the page of the Settings window, at a reload or a close of
-/// that window, and refuse the late requests of that page (ADR 059).
+/// Cancel the install of the speech model and refuse new ones (ADR 085, ADR 017 amendment). The
+/// exit does not wait for the install, so the process can end at any point of it. A cancel stops
+/// the download, but the end steps do not see a cancel.
+///
+/// The guarantee is about the two files of the model and the completion file `installed.json`,
+/// not about the model directory. The model is available only with a valid completion file. An
+/// install starts only when the model is not available, and its end steps:
+///
+/// 1. make the model directory when it is missing,
+/// 2. delete the completion file,
+/// 3. move the two files in: a rename, or across two volumes a copy into a temporary file of
+///    `fsutil` in the model directory and then a rename,
+/// 4. write the completion file last, atomically.
+///
+/// So an exit before the end of step 4 leaves a model that is not available, and an exit after it
+/// leaves a model that is available with both files complete. An exit can change the directory
+/// while the model stays not available: a first install that ends after step 1 leaves an empty
+/// directory, so the state goes from `Missing` to `Incomplete`, and the preparation can remove old
+/// temporary files of `fsutil` from the directory. A model that is not available can be installed
+/// again, and an incomplete one can also be removed. A temporary file that a copy leaves goes in
+/// the cleanup at start after 24 hours, under the lock of the model. The system frees the lock
+/// when the process ends.
+fn stop_speech_model_install(handle: &tauri::AppHandle) {
+    if let Some(jobs) = handle.try_state::<Arc<speech::model::install::ModelInstallJobs>>() {
+        jobs.close_for_exit();
+    }
+}
+
+/// Cancel the install of ffmpeg and the install of the speech model of the page of the Settings
+/// window, at a reload or a close of that window, and refuse the late requests of that page
+/// (ADR 059, ADR 085).
 fn cancel_settings_page_install(handle: &tauri::AppHandle) {
+    let floor = page_floor();
     if let Some(jobs) = handle.try_state::<Arc<ffmpeg::install::registry::InstallJobs>>() {
-        jobs.cancel_all(page_floor());
+        jobs.cancel_all(floor);
+    }
+    if let Some(jobs) = handle.try_state::<Arc<speech::model::install::ModelInstallJobs>>() {
+        jobs.cancel_all(floor);
     }
 }
 
@@ -1229,6 +1275,10 @@ mod tests {
         "ffmpeg_download_offer",
         "start_ffmpeg_install",
         "cancel_ffmpeg_install",
+        // The download and the removal of the speech model, on the Speech tab (ADR 085).
+        "start_speech_model_install",
+        "cancel_speech_model_install",
+        "remove_speech_model",
     ];
 
     /// Registered commands that no window may call, because no frontend code calls them. None

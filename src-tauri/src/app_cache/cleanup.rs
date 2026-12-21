@@ -13,12 +13,32 @@
 //! 5. The sweep of the install work directories of `ffmpeg` (ADR 059), in the directory `work`.
 //! 6. The sweep of the temporary files that a move of the install left in `<local_data>/bin`
 //!    (ADR 059).
+//! 7. The sweep of the install work directories of the speech model in the directory `work`, and
+//!    of the temporary files of `fsutil` in the model directory, both only while the cleanup
+//!    holds the exclusive lock of the model (ADR 085, [`crate::speech::model::cleanup`]).
 //!
-//! A failure in one step writes a log line and does not stop the next step. Steps 2, 3, 5 and 6
-//! remove only their own names, and only entries that this process does not use and that are old
-//! enough that no other QuipClip process of any build still uses them. So the cleanup never
-//! touches the other names at the top of the cache directory, such as the folder of WebView2, nor
-//! the programs in `bin`.
+//! A failure in one step writes a log line and does not stop the next step. Steps 2, 3, 5, 6 and 7
+//! remove only their own names, and only entries that this process does not use and whose
+//! modification time is old enough. So the cleanup never touches the other names at the top of
+//! the cache directory, such as the folder of WebView2, nor the programs in `bin`, nor the files
+//! of the model.
+//!
+//! One exception: each sweep of the work directories (steps 2, 3, 5 and 7) first tries again the
+//! list of failed removals of this process, whatever their kind and age. That list holds only
+//! work directories of an export or of an install of `ffmpeg` whose job ended in this process and
+//! whose removal failed (ADR 055). A job can add to it while the cleanup runs, so for example the
+//! sweep of the speech model in step 7 can remove such an export directory at once.
+//!
+//! Two different rules keep an entry that another QuipClip process uses now:
+//!
+//! - Steps 2, 3, 5 and 6 rely on the age alone: they assume that a job of another process that
+//!   still uses an entry is younger than the age of its step. Step 5 is a known case where that
+//!   can fail: an install of `ffmpeg` has no total time limit (ADR 059), and its download does not
+//!   change the modification time of its work directory. So a download of another process that
+//!   runs for more than 24 hours can lose its work directory in step 5, and then fails.
+//! - Step 7 runs only while it holds the exclusive lock of the model, which an install of any
+//!   process holds for its whole run. It removes nothing when another process holds the lock, or
+//!   when the lock file does not exist. Its age of 24 hours is a second guard, not the first.
 
 use super::work::{
     remove_stale_work_directories, EXPORT_WORK_DIRECTORY, FFMPEG_INSTALL_WORK_DIRECTORY,
@@ -34,33 +54,37 @@ use std::time::SystemTime;
 /// The FLV cache of the builds before ADR 057, in the application data directory.
 const LEGACY_FLV_CACHE_DIR_NAME: &str = "flv-cache";
 
-/// Run the cleanup once. `app_data` is the application data directory, `cache_root` the
-/// application cache directory, and `download_bin` the directory of the `ffmpeg` download,
-/// `<local_data>/bin`. `None` stands for a directory that Tauri gives no path for, and the steps
-/// that need it do not run.
-pub fn run_at_start(
-    app_data: Option<&Path>,
-    cache_root: Option<&Path>,
-    download_bin: Option<&Path>,
-) {
-    run_at_start_with(
-        app_data,
-        cache_root,
-        download_bin,
-        waveform::cache::sweep_once,
-    );
+/// The directories of the cleanup. `None` stands for a directory that Tauri gives no path for,
+/// and the steps that need it do not run.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Directories<'a> {
+    /// The application data directory.
+    pub app_data: Option<&'a Path>,
+    /// The application cache directory.
+    pub cache_root: Option<&'a Path>,
+    /// The directory of the `ffmpeg` download, `<local_data>/bin`.
+    pub download_bin: Option<&'a Path>,
+    /// The local data directory, `app_local_data_dir()`, which holds the speech model.
+    pub local_data: Option<&'a Path>,
+}
+
+/// Run the cleanup once.
+pub fn run_at_start(directories: Directories<'_>) {
+    run_at_start_with(directories, waveform::cache::sweep_once);
 }
 
 /// [`run_at_start`] with the cleanup of the envelope cache supplied, so a test does not set the
 /// flag of the process that lets that cleanup run only once.
-fn run_at_start_with<SweepEnvelopes>(
-    app_data: Option<&Path>,
-    cache_root: Option<&Path>,
-    download_bin: Option<&Path>,
-    sweep_envelopes: SweepEnvelopes,
-) where
+fn run_at_start_with<SweepEnvelopes>(directories: Directories<'_>, sweep_envelopes: SweepEnvelopes)
+where
     SweepEnvelopes: FnOnce(&Path) -> io::Result<()>,
 {
+    let Directories {
+        app_data,
+        cache_root,
+        download_bin,
+        local_data,
+    } = directories;
     if let Some(cache_root) = cache_root {
         if let Err(error) = sweep_envelopes(cache_root) {
             eprintln!("cache: the cleanup of the envelope cache failed: {error}");
@@ -91,6 +115,7 @@ fn run_at_start_with<SweepEnvelopes>(
     if let Some(download_bin) = download_bin {
         sweep_bin(download_bin, SystemTime::now(), STALE_TEMPORARY_FILE_AGE);
     }
+    crate::speech::model::cleanup::run_at_start(local_data, cache_root);
 }
 
 /// Remove `path` and everything in it. A directory that does not exist counts as removed.
@@ -102,7 +127,35 @@ fn remove_legacy_flv_cache(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use std::fs;
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    /// Sets the modification time of the directory `path` 25 hours back, old enough for the sweep
+    /// of the work directories.
+    pub fn age_directory(path: &Path) {
+        let mut options = fs::File::options();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS, which opening a directory
+            // needs.
+            options.access_mode(0x0100).custom_flags(0x0200_0000);
+        }
+        #[cfg(not(windows))]
+        options.read(true);
+        options
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(25 * 60 * 60))
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_support::age_directory;
     use super::*;
     use crate::app_cache::work_directory;
     use crate::flv::test_support::TestDirectory;
@@ -130,28 +183,16 @@ mod tests {
             .unwrap();
     }
 
-    /// Sets the modification time of the directory `path` 25 hours back, old enough for the sweep
-    /// of the work directories.
-    fn age_directory(path: &Path) {
-        let mut options = fs::File::options();
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS, which opening a directory
-            // needs.
-            options.access_mode(0x0100).custom_flags(0x0200_0000);
-        }
-        #[cfg(not(windows))]
-        options.read(true);
-        options
-            .open(path)
-            .unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(25 * 60 * 60))
-            .unwrap();
-    }
-
     fn no_envelope_sweep(_: &Path) -> io::Result<()> {
         Ok(())
+    }
+
+    /// The directories of a cleanup that has only a cache directory.
+    fn only_cache(cache_root: &Path) -> Directories<'_> {
+        Directories {
+            cache_root: Some(cache_root),
+            ..Directories::default()
+        }
     }
 
     #[test]
@@ -165,7 +206,7 @@ mod tests {
             age_directory(path);
         }
 
-        run_at_start_with(None, Some(&cache.path), None, no_envelope_sweep);
+        run_at_start_with(only_cache(&cache.path), no_envelope_sweep);
 
         assert!(!in_work.exists());
         assert!(!at_top.exists());
@@ -193,7 +234,14 @@ mod tests {
             .set_modified(SystemTime::now() - Duration::from_secs(25 * 60 * 60))
             .unwrap();
 
-        run_at_start_with(None, Some(&cache.path), Some(&bin), no_envelope_sweep);
+        run_at_start_with(
+            Directories {
+                cache_root: Some(&cache.path),
+                download_bin: Some(&bin),
+                ..Directories::default()
+            },
+            no_envelope_sweep,
+        );
 
         assert!(!install.exists());
         assert!(!temporary.exists());
@@ -216,7 +264,13 @@ mod tests {
         }
         fs::create_dir(app_data.path.join("bin")).unwrap();
 
-        run_at_start_with(Some(&app_data.path), None, None, no_envelope_sweep);
+        run_at_start_with(
+            Directories {
+                app_data: Some(&app_data.path),
+                ..Directories::default()
+            },
+            no_envelope_sweep,
+        );
 
         assert!(!app_data.path.join(LEGACY_FLV_CACHE_DIR_NAME).exists());
         for name in kept {
@@ -235,7 +289,7 @@ mod tests {
         write_old_file(&in_work);
         write_old_file(&at_top);
 
-        run_at_start_with(None, Some(&cache.path), None, no_envelope_sweep);
+        run_at_start_with(only_cache(&cache.path), no_envelope_sweep);
 
         assert!(!in_work.exists());
         assert!(!at_top.exists());
@@ -268,7 +322,7 @@ mod tests {
         let young_output = cache.path.join(other_output_name(2));
         fs::write(&young_output, b"a test of another process").unwrap();
 
-        run_at_start_with(None, Some(&cache.path), None, no_envelope_sweep);
+        run_at_start_with(only_cache(&cache.path), no_envelope_sweep);
 
         assert!(web_view.join("Preferences").is_file());
         assert!(envelope.is_file());
@@ -282,7 +336,7 @@ mod tests {
     fn the_envelope_cleanup_gets_the_cache_directory() {
         let cache = TestDirectory::new();
         let swept = RefCell::new(Vec::new());
-        run_at_start_with(None, Some(&cache.path), None, |root| {
+        run_at_start_with(only_cache(&cache.path), |root| {
             swept.borrow_mut().push(root.to_path_buf());
             Ok(())
         });
@@ -297,9 +351,14 @@ mod tests {
         let at_top = cache.path.join(other_output_name(3));
         write_old_file(&at_top);
 
-        run_at_start_with(Some(&app_data.path), Some(&cache.path), None, |_| {
-            Err(io::Error::other("the listing failed"))
-        });
+        run_at_start_with(
+            Directories {
+                app_data: Some(&app_data.path),
+                cache_root: Some(&cache.path),
+                ..Directories::default()
+            },
+            |_| Err(io::Error::other("the listing failed")),
+        );
 
         assert!(!at_top.exists());
         assert!(!app_data.path.join(LEGACY_FLV_CACHE_DIR_NAME).exists());
@@ -310,19 +369,55 @@ mod tests {
         let root = TestDirectory::new();
         let app_data = root.path.join("app-data");
         let cache = root.path.join("cache");
+        let local_data = root.path.join("local");
         let swept = RefCell::new(0);
         run_at_start_with(
-            Some(&app_data),
-            Some(&cache),
-            Some(&root.path.join("bin")),
+            Directories {
+                app_data: Some(&app_data),
+                cache_root: Some(&cache),
+                download_bin: Some(&root.path.join("bin")),
+                local_data: Some(&local_data),
+            },
             |_| {
                 *swept.borrow_mut() += 1;
                 Ok(())
             },
         );
-        run_at_start_with(None, None, None, |_| unreachable!("no cache directory"));
+        run_at_start_with(Directories::default(), |_| {
+            unreachable!("no cache directory")
+        });
         assert_eq!(*swept.borrow(), 1);
         assert!(!app_data.exists());
         assert!(!cache.exists());
+        assert!(!local_data.exists(), "the step of the model makes nothing");
+    }
+
+    #[test]
+    fn the_step_of_the_speech_model_sweeps_under_the_lock() {
+        let cache = TestDirectory::new();
+        let local = TestDirectory::new();
+        let model = crate::speech::model::manifest::fun_asr_nano().unwrap();
+        let paths = crate::speech::model::ModelPaths::new(&local.path, model);
+        let install = work_directory(&cache.path).join("speech-model-install-1-0");
+        fs::create_dir_all(&install).unwrap();
+        age_directory(&install);
+        let directories = Directories {
+            cache_root: Some(&cache.path),
+            local_data: Some(&local.path),
+            ..Directories::default()
+        };
+
+        // With no lock file, no install ever ran, and the step skips the sweep.
+        run_at_start_with(directories, no_envelope_sweep);
+        assert!(install.is_dir());
+
+        // An earlier install made the lock file. Another open file holds the lock now.
+        let held = crate::speech::model::lock::ModelLock::shared(&paths).unwrap();
+        run_at_start_with(directories, no_envelope_sweep);
+        assert!(install.is_dir());
+        drop(held);
+
+        run_at_start_with(directories, no_envelope_sweep);
+        assert!(!install.exists());
     }
 }

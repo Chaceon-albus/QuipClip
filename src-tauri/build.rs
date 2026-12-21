@@ -60,6 +60,9 @@ const APP_COMMANDS: &[&str] = &[
     "ffmpeg_download_offer",
     "start_ffmpeg_install",
     "cancel_ffmpeg_install",
+    "start_speech_model_install",
+    "cancel_speech_model_install",
+    "remove_speech_model",
 ];
 
 fn main() {

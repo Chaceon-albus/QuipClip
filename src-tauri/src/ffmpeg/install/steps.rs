@@ -10,11 +10,11 @@
 //! replace a pair that discovery found in `<local_data>/bin` (ADR 059, "When QuipClip offers the
 //! download").
 
-use super::download::{download_archive, Cancel, DownloadError, Fetch};
 use super::extract::{extract_entry, ExtractError};
 use super::manifest::{Program, Target};
 use super::InstallErrorCode;
 use crate::app_cache::work::WorkDirectory;
+use crate::download::{download_file, Cancel, DownloadError, Fetch};
 use crate::ffmpeg::capabilities::smoke::{
     run_with_timeout_in, stderr_tail, CommandOutcome, CommandStatus, RunPlace, StdoutCapture,
     PROBE_DETAIL_LIMIT,
@@ -419,9 +419,9 @@ pub fn run<F: Fetch>(
     for (index, archive) in install.target.archives.iter().enumerate() {
         let zip = install.work.file_path(&format!("archive-{index}.zip"));
         let offset = done;
-        tauri::async_runtime::block_on(download_archive(
+        tauri::async_runtime::block_on(download_file(
             install.fetch,
-            archive,
+            archive.pinned(),
             &zip,
             install.cancel,
             &mut |received| {
@@ -484,7 +484,7 @@ pub fn run<F: Fetch>(
 mod tests {
     use super::*;
     use crate::app_cache::work::FFMPEG_INSTALL_WORK_DIRECTORY;
-    use crate::ffmpeg::install::download::Body;
+    use crate::download::Body;
     use crate::ffmpeg::install::manifest::{Archive, Entries, Entry, Method};
     use crate::flv::test_support::TestDirectory;
     use sha2::{Digest, Sha256};

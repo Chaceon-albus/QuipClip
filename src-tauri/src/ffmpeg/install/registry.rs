@@ -6,8 +6,11 @@
 //! time and cancels the running install, so a late request of the old page can neither start an
 //! install nor keep the slot. A close of that window cancels the install too. The exit closes the
 //! registry and does not wait (ADR 059, "Cancel and exit").
+//!
+//! The install of the speech model has a slot of its own with the same rules (ADR 085):
+//! [`crate::speech::model::install::ModelInstallJobs`] holds one more value of this type.
 
-use super::download::Cancel;
+use crate::download::Cancel;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 

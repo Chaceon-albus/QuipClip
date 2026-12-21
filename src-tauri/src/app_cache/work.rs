@@ -5,7 +5,8 @@
 //! ([`WorkDirectoryKind`]), `<pid>` is the process ID of QuipClip, and `<n>` a counter of the
 //! process. Every kind is declared here, so this file lists each name that a job puts in `work`.
 //! A sweep removes only the stale directories of its own kind, but it tries the failed removals
-//! of every kind again.
+//! of every kind again, except the kinds that keep out of that list
+//! ([`SPEECH_MODEL_INSTALL_WORK_DIRECTORY`]).
 //!
 //! An export creates `export-<pid>-<n>`. The `ffmpeg` processes of the export run in it, and
 //! their commands name its files by their names alone. It holds the graph files of
@@ -14,6 +15,9 @@
 //!
 //! An install of `ffmpeg` creates `ffmpeg-install-<pid>-<n>` (ADR 059). It holds the downloaded
 //! zips and the extracted programs until they move into `<local_data>/bin`.
+//!
+//! An install of a speech model creates `speech-model-install-<pid>-<n>` (ADR 085). It holds the
+//! downloaded files of the model until they move into the model directory.
 //!
 //! A write never creates the directory. So a write that an abandoned preparation (ADR 050) makes
 //! after the removal fails, and it leaves nothing.
@@ -42,23 +46,34 @@ use std::time::{Duration, SystemTime};
 pub const WORK_DIRECTORY_REMOVAL_BUDGET: Duration = Duration::from_millis(511);
 
 /// How old a work directory that this process does not use must be before
-/// [`remove_stale_work_directories`] removes it. This is far above the time limit of the
-/// preparation of an export (ADR 050), and above the time of a download of `ffmpeg` on a slow
-/// line, so the sweep does not remove the directory of a job of another QuipClip process that
-/// runs now.
+/// [`remove_stale_work_directories`] removes it.
+///
+/// For an export and an install of `ffmpeg`, the age is the only guard against the removal of a
+/// directory that a job of another QuipClip process uses now. It is far above the time limit of
+/// the preparation of an export (ADR 050). An install of `ffmpeg` has no total time limit
+/// (ADR 059), and its download does not change the modification time of its directory. So a
+/// download of another process that runs for more than 24 hours can lose its directory to a
+/// sweep, and then fails.
+///
+/// An install of a speech model has a second guard: its sweeps run only while they hold the
+/// exclusive lock of the model, which an install of any process holds for its whole run
+/// (ADR 085). So no sweep removes the directory of an install that runs, whatever its age.
 pub const STALE_WORK_DIRECTORY_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// One kind of work directory: the prefix of its names, and the word that starts its log lines.
+/// One kind of work directory: the prefix of its names, the word that starts its log lines, and
+/// whether a failed removal goes into the list of failed removals that each sweep tries again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkDirectoryKind {
     prefix: &'static str,
     log_label: &'static str,
+    retry_in_any_sweep: bool,
 }
 
 /// The work directory of an export, `export-<pid>-<n>` (ADR 055).
 pub const EXPORT_WORK_DIRECTORY: WorkDirectoryKind = WorkDirectoryKind {
     prefix: "export-",
     log_label: "export",
+    retry_in_any_sweep: true,
 };
 
 /// The work directory of an install of `ffmpeg`, `ffmpeg-install-<pid>-<n>` (ADR 059). It holds
@@ -66,6 +81,21 @@ pub const EXPORT_WORK_DIRECTORY: WorkDirectoryKind = WorkDirectoryKind {
 pub const FFMPEG_INSTALL_WORK_DIRECTORY: WorkDirectoryKind = WorkDirectoryKind {
     prefix: "ffmpeg-install-",
     log_label: "install",
+    retry_in_any_sweep: true,
+};
+
+/// The work directory of an install of a speech model, `speech-model-install-<pid>-<n>`
+/// (ADR 085). It holds the downloaded files of the model until they move into the model
+/// directory.
+///
+/// Only a sweep that holds the exclusive lock of the model may remove such a directory. So a
+/// failed removal does not go into the list of failed removals, which a sweep of any kind tries
+/// again with no lock. The sweep of this kind, under the lock, removes the directory when it is
+/// old enough.
+pub const SPEECH_MODEL_INSTALL_WORK_DIRECTORY: WorkDirectoryKind = WorkDirectoryKind {
+    prefix: "speech-model-install-",
+    log_label: "speech",
+    retry_in_any_sweep: false,
 };
 
 /// The most names that [`WorkDirectory::create`] tries.
@@ -155,12 +185,19 @@ impl WorkDirectory {
         fs::write(self.file_path(name), bytes)
     }
 
-    /// Remove the directory now. A failure is logged, and the next sweep tries again.
+    /// Remove the directory now. A failure is logged, and a later sweep tries again: the next
+    /// sweep of any kind, or for a kind that keeps out of the list of failed removals, the next
+    /// sweep of its own kind once the directory is old enough.
     pub fn remove(mut self) {
         self.remove_once();
     }
 
     fn remove_once(&mut self) {
+        self.remove_once_into(&PENDING);
+    }
+
+    /// [`Self::remove_once`] with the list of failed removals supplied, so a test controls it.
+    fn remove_once_into(&mut self, pending: &Mutex<Vec<(PathBuf, WorkDirectoryKind)>>) {
         if std::mem::replace(&mut self.removed, true) {
             return;
         }
@@ -174,10 +211,12 @@ impl WorkDirectory {
                 self.kind.log_label,
                 self.path.display()
             );
-            PENDING
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((self.path.clone(), self.kind));
+            if self.kind.retry_in_any_sweep {
+                pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((self.path.clone(), self.kind));
+            }
         }
     }
 }
@@ -234,10 +273,17 @@ fn is_transient_removal_error(error: &io::Error) -> bool {
 /// Remove the work directories of `kind` that are left in `parent`. Best effort: a failure is
 /// logged, and the job goes on.
 ///
-/// First, each path of the list of failed removals, of any kind, is tried again. Then each
-/// directory named `<prefix><digits>-<digits>` of `kind`, of any process, is removed when this
-/// process does not use it and its modification time is at least [`STALE_WORK_DIRECTORY_AGE`]
-/// old.
+/// First, each path of the list of failed removals is tried again, whatever its kind and its
+/// age. That list holds only directories of an export or of an install of `ffmpeg` that this
+/// process made and could not remove at the end of their job ([`WorkDirectoryKind`]), so a sweep
+/// of any kind, the sweep of the speech model included, can remove such a directory at once. Then
+/// each directory named `<prefix><digits>-<digits>` of `kind`, of any process, is removed when
+/// this process does not use it and its modification time is at least
+/// [`STALE_WORK_DIRECTORY_AGE`] old.
+///
+/// A `parent` that does not exist, and an entry that goes during the sweep, are no failure
+/// (ADR 057). Each other error of the file system writes a log line: the list of `parent`, an
+/// entry of it, its metadata, its modification time, or a removal.
 ///
 /// The sweep makes one attempt for each path and never waits. A directory that stays held, such
 /// as the current directory of an `ffmpeg` that outlived a crash, would otherwise cost the wait of
@@ -255,12 +301,13 @@ pub fn remove_stale_work_directories(parent: &Path, kind: WorkDirectoryKind) {
         STALE_WORK_DIRECTORY_AGE,
         &live,
         &PENDING,
+        &mut |line| eprintln!("{line}"),
     );
 }
 
-/// [`remove_stale_work_directories`] with the clock, the age, the live set and the list of
-/// failed removals supplied, so a test controls each of them. Returns the number of directories
-/// it removed.
+/// [`remove_stale_work_directories`] with the clock, the age, the live set, the list of failed
+/// removals and the log supplied, so a test controls each of them. Returns the number of
+/// directories it removed.
 fn remove_stale_work_directories_with(
     parent: &Path,
     kind: WorkDirectoryKind,
@@ -268,6 +315,7 @@ fn remove_stale_work_directories_with(
     min_age: Duration,
     live: &HashSet<PathBuf>,
     pending: &Mutex<Vec<(PathBuf, WorkDirectoryKind)>>,
+    log: &mut dyn FnMut(&str),
 ) -> usize {
     let mut removed = 0;
     let retries = std::mem::take(&mut *pending.lock().unwrap_or_else(PoisonError::into_inner));
@@ -277,11 +325,11 @@ fn remove_stale_work_directories_with(
         match remove_directory_once(&path) {
             Ok(()) => removed += 1,
             Err(error) => {
-                eprintln!(
+                log(&format!(
                     "{}: the work directory {} was not removed again: {error}",
                     retry_kind.log_label,
                     path.display()
-                );
+                ));
                 pending
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -290,10 +338,29 @@ fn remove_stale_work_directories_with(
         }
     }
 
-    let Ok(entries) = fs::read_dir(parent) else {
-        return removed;
+    let label = kind.log_label;
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return removed,
+        Err(error) => {
+            log(&format!(
+                "{label}: the directory {} could not be read: {error}",
+                parent.display()
+            ));
+            return removed;
+        }
     };
-    for entry in entries.filter_map(Result::ok) {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                log(&format!(
+                    "{label}: an entry of the directory {} could not be read: {error}",
+                    parent.display()
+                ));
+                continue;
+            }
+        };
         if !entry
             .file_name()
             .to_str()
@@ -305,24 +372,41 @@ fn remove_stale_work_directories_with(
         if live.contains(&path) || tried.contains(&path) {
             continue;
         }
-        let Ok(metadata) = entry.metadata() else {
-            continue;
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                log(&format!(
+                    "{label}: the work directory {} could not be read: {error}",
+                    path.display()
+                ));
+                continue;
+            }
         };
-        let old_enough = metadata
-            .modified()
-            .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age >= min_age);
-        if !metadata.is_dir() || !old_enough {
+        if !metadata.is_dir() {
+            continue;
+        }
+        let modified = match metadata.modified() {
+            Ok(modified) => modified,
+            Err(error) => {
+                log(&format!(
+                    "{label}: the time of the work directory {} could not be read: {error}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        // A time after `now` is not old enough: the clock can go back.
+        let old_enough = now.duration_since(modified).is_ok_and(|age| age >= min_age);
+        if !old_enough {
             continue;
         }
         match remove_directory_once(&path) {
             Ok(()) => removed += 1,
-            Err(error) => eprintln!(
-                "{}: the stale work directory {} was not removed: {error}",
-                kind.log_label,
+            Err(error) => log(&format!(
+                "{label}: the stale work directory {} was not removed: {error}",
                 path.display()
-            ),
+            )),
         }
     }
     removed
@@ -481,6 +565,7 @@ mod tests {
     const OTHER: WorkDirectoryKind = WorkDirectoryKind {
         prefix: "other-",
         log_label: "other",
+        retry_in_any_sweep: true,
     };
 
     #[test]
@@ -497,15 +582,21 @@ mod tests {
             );
         }
         assert!(is_work_directory_name("other-1-0", OTHER));
-        // The two kinds of the application never take each other's names.
-        assert!(is_work_directory_name(
-            "ffmpeg-install-1-0",
-            FFMPEG_INSTALL_WORK_DIRECTORY
-        ));
-        assert!(!is_work_directory_name(
-            "ffmpeg-install-1-0",
-            EXPORT_WORK_DIRECTORY
-        ));
+        // The kinds of the application never take each other's names.
+        let kinds = [
+            EXPORT_WORK_DIRECTORY,
+            FFMPEG_INSTALL_WORK_DIRECTORY,
+            SPEECH_MODEL_INSTALL_WORK_DIRECTORY,
+        ];
+        for (name, own) in [
+            ("export-1-0", 0),
+            ("ffmpeg-install-1-0", 1),
+            ("speech-model-install-1-0", 2),
+        ] {
+            for (index, kind) in kinds.iter().enumerate() {
+                assert_eq!(is_work_directory_name(name, *kind), index == own, "{name}");
+            }
+        }
         for name in [
             "export-",
             "export-1",
@@ -545,6 +636,7 @@ mod tests {
             min_age,
             live,
             pending,
+            &mut |line| eprintln!("{line}"),
         )
     }
 
@@ -564,6 +656,7 @@ mod tests {
             STALE_WORK_DIRECTORY_AGE,
             &HashSet::new(),
             &Mutex::new(Vec::new()),
+            &mut |line| eprintln!("{line}"),
         );
         assert_eq!(removed, 1);
         assert!(!other.exists());
@@ -729,6 +822,37 @@ mod tests {
         }
     }
 
+    // A removal that fails needs a parent that the owner cannot change, which Unix gives through
+    // its permissions.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_removal_of_a_speech_model_install_stays_out_of_the_list() {
+        use std::os::unix::fs::PermissionsExt;
+        for (kind, listed) in [
+            (EXPORT_WORK_DIRECTORY, true),
+            (FFMPEG_INSTALL_WORK_DIRECTORY, true),
+            (SPEECH_MODEL_INSTALL_WORK_DIRECTORY, false),
+        ] {
+            let parent = TestDirectory::new();
+            let mut directory = WorkDirectory::create(&parent.path, kind).unwrap();
+            let path = directory.path().to_path_buf();
+            fs::set_permissions(&parent.path, fs::Permissions::from_mode(0o500)).unwrap();
+            let pending = Mutex::new(Vec::new());
+            directory.remove_once_into(&pending);
+            let still_there = path.exists();
+            fs::set_permissions(&parent.path, fs::Permissions::from_mode(0o700)).unwrap();
+            // A process with the right to ignore permissions removes it anyway.
+            if still_there {
+                let expected = if listed {
+                    vec![(path, kind)]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(*pending.lock().unwrap(), expected, "{kind:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_sweep_of_a_missing_parent_does_nothing() {
         let root = TestDirectory::new();
@@ -740,5 +864,37 @@ mod tests {
             &Mutex::new(Vec::new()),
         );
         assert_eq!(removed, 0);
+    }
+
+    #[test]
+    fn a_sweep_logs_a_parent_that_cannot_be_read_and_not_a_missing_one() {
+        let root = TestDirectory::new();
+        // A file in the place of the parent cannot be listed.
+        let file = root.path.join("file");
+        fs::write(&file, b"x").unwrap();
+        for kind in [
+            EXPORT_WORK_DIRECTORY,
+            FFMPEG_INSTALL_WORK_DIRECTORY,
+            SPEECH_MODEL_INSTALL_WORK_DIRECTORY,
+        ] {
+            let mut lines = Vec::new();
+            for parent in [root.path.join("missing"), file.clone()] {
+                remove_stale_work_directories_with(
+                    &parent,
+                    kind,
+                    SystemTime::now(),
+                    Duration::ZERO,
+                    &HashSet::new(),
+                    &Mutex::new(Vec::new()),
+                    &mut |line| lines.push(line.to_owned()),
+                );
+            }
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].starts_with(&format!("{}: the directory", kind.log_label))
+                    && lines[0].contains("could not be read"),
+                "{lines:?}"
+            );
+        }
     }
 }

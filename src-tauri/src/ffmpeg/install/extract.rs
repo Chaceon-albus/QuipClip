@@ -6,8 +6,8 @@
 //! and the size of each entry against the manifest, and the zip reader checks the CRC at the end
 //! of each entry.
 
-use super::download::Cancel;
 use super::manifest::{Entry, Method};
+use crate::download::Cancel;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};

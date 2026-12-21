@@ -9,8 +9,8 @@ use crate::app_cache;
 use crate::app_cache::work::{
     remove_stale_work_directories, WorkDirectory, FFMPEG_INSTALL_WORK_DIRECTORY,
 };
+use crate::download::{Cancel, Fetch, HttpFetch};
 use crate::ffmpeg::capabilities::smoke::CommandOutcome;
-use crate::ffmpeg::install::download::{Cancel, Fetch, HttpFetch};
 use crate::ffmpeg::install::manifest::{self, Target};
 use crate::ffmpeg::install::registry::{InstallHandle, InstallJobs, Refusal};
 use crate::ffmpeg::install::steps::{
@@ -516,8 +516,8 @@ impl Throttle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::download::{Body, DownloadError};
     use crate::ffmpeg::capabilities::smoke::CommandStatus;
-    use crate::ffmpeg::install::download::{Body, DownloadError};
     use crate::ffmpeg::install::manifest::{Archive, Entries, Entry, Method, Program};
     use crate::ffmpeg::ExecutableOrigin;
     use crate::flv::test_support::TestDirectory;

@@ -6,6 +6,7 @@
 //! zip, with its method and its size after extraction. The application never asks a source for
 //! a version or a SHA-256 at run time.
 
+use crate::download::PinnedFile;
 use crate::ffmpeg::locate::{FFMPEG_NAME, FFPROBE_NAME};
 use crate::ffmpeg::LicenseFlags;
 use serde::{Deserialize, Deserializer};
@@ -162,6 +163,18 @@ impl Entries {
         match program {
             Program::Ffmpeg => self.ffmpeg.as_ref(),
             Program::Ffprobe => self.ffprobe.as_ref(),
+        }
+    }
+}
+
+impl Archive {
+    /// The URLs, the size and the SHA-256 of the zip, for the download.
+    #[must_use]
+    pub fn pinned(&self) -> PinnedFile<'_> {
+        PinnedFile {
+            urls: &self.urls,
+            size: self.size,
+            sha256: &self.sha256,
         }
     }
 }

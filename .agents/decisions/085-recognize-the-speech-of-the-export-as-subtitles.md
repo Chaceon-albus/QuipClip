@@ -240,6 +240,11 @@ deletes. QuipClip takes it with no wait and never deletes the file:
   again that the model is available.
 - A lock that QuipClip cannot take gives `busy`.
 
+(Changed on 2026-12-20.) Only a lock that another open file holds gives `busy`. Any other error of
+the lock, such as an error of the file system, gives `writeFailed` for an install and
+`removeFailed` for a removal. A removal has the error codes `unsupportedTarget`, `busy`,
+`appDataUnavailable`, `removeFailed` and `commandExecutionFailed`.
+
 A model install can run at the same time as an install of FFmpeg.
 
 Only the Speech tab offers the download. It offers it when the model is not available. Before

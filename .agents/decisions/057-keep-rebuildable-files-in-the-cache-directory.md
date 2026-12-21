@@ -4,7 +4,7 @@
 - Date: 2026-11-01
 - Deciders: capric98
 - Amends: ADR 041, ADR 046, ADR 055, ADR 056
-- Amended by: ADR 059
+- Amended by: ADR 059, ADR 085
 
 ## Context
 
@@ -117,6 +117,14 @@ builds, and each step reads one directory. A later record can remove steps 3 and
 The export and the preset test still run their own sweep before each run. Those sweeps read only
 `work`. Only the cleanup at start reads the top of the cache directory. Step 2 adds a cleanup for
 a user who does not export or test after a crash.
+
+(Changed on 2026-12-20.) ADR 085 adds the work directory of the install of the speech model,
+`<cache>/work/speech-model-install-<pid>-<n>/`, and one step to the cleanup at start. The step
+takes the exclusive lock of the model with no wait. While it holds the lock, it removes each
+such work directory of at least 24 hours that this process does not use. It also removes each
+temporary file of `fsutil` of at least 24 hours in the model directory
+`<local_data>/models/fun-asr-nano-2512-q8_0/`. When another process holds the lock, or when the
+lock file does not exist, the step removes nothing.
 
 ## Consequences
 

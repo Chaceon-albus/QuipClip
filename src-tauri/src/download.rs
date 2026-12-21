@@ -1,15 +1,18 @@
-//! The download of one archive of the manifest (ADR 059).
+//! The download of one file that a manifest pins, with its size and its SHA-256 (ADR 059).
+//!
+//! Two installs use this module: the install of `ffmpeg` downloads each archive of its manifest
+//! (ADR 059), and the install of the speech model downloads each file of the model (ADR 085). The
+//! module belongs to neither of them, so it is at the top of the crate, as `fsutil` is.
 //!
 //! The download writes the body of a URL into a file, and computes its SHA-256 while the bytes
 //! arrive. It stops as soon as the body gets longer than the size of the manifest. At the end it
 //! compares the size and the SHA-256 with the manifest. A failure of the network, an HTTP
-//! status, a wrong size or a wrong SHA-256 makes it try the next URL of the archive. A local
+//! status, a wrong size or a wrong SHA-256 makes it try the next URL of the file. A local
 //! failure or a cancel stops it at once.
 //!
 //! The bytes come from a [`Fetch`]: [`HttpFetch`] in the application, and a fake in the tests.
 //! A cancel ends a request or a read that waits, at once, so a stalled read never holds the job.
 
-use super::manifest::Archive;
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::fs::File;
@@ -33,6 +36,15 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The most redirects of one request.
 pub const MAX_REDIRECTS: usize = 10;
+
+/// One file that a manifest pins: the URLs that serve its bytes, in the order to try them, its
+/// size in bytes, and its SHA-256 in lowercase hexadecimal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinnedFile<'a> {
+    pub urls: &'a [String],
+    pub size: u64,
+    pub sha256: &'a str,
+}
 
 /// The cancel of one install. [`Self::cancel`] wakes each wait of [`Self::canceled`].
 #[derive(Debug, Default)]
@@ -174,18 +186,20 @@ pub trait Fetch {
     fn get(&self, url: &str) -> impl Future<Output = Result<Self::Body, DownloadError>>;
 }
 
-/// Download `archive` into the file `destination`. It tries each URL in order, as the module
-/// doc says. `progress` gets the number of bytes of the current URL after each chunk, which can
-/// be tens of thousands of times for one archive, so a caller that sends it on must throttle it.
+/// Download `file` into the file `destination`. It tries each URL in order, as the module doc
+/// says. `progress` gets the number of bytes of the current URL after each chunk, which can be
+/// tens of thousands of times for one file, so a caller that sends it on must throttle it. A URL
+/// can fail after all its bytes arrived, on a wrong SHA-256. The count of the next URL then starts
+/// at 0 again, so the full size can come more than once.
 ///
 /// When each URL fails, the result is the SHA-256 failure if one URL gave a wrong SHA-256, else
 /// the size failure if one URL gave a wrong size, else the failure of the last URL (ADR 059).
 ///
-/// The download writes the file with blocking calls. Drive it with `block_on` on an OS thread of
-/// its own, never on a worker of the async runtime.
-pub async fn download_archive<F: Fetch>(
+/// The download writes the file with blocking calls, and it does not sync the file to the disk.
+/// Drive it with `block_on` on an OS thread of its own, never on a worker of the async runtime.
+pub async fn download_file<F: Fetch>(
     fetch: &F,
-    archive: &Archive,
+    file: PinnedFile<'_>,
     destination: &Path,
     cancel: &Cancel,
     progress: &mut dyn FnMut(u64),
@@ -193,8 +207,8 @@ pub async fn download_archive<F: Fetch>(
     let mut hash_failure = None;
     let mut size_failure = None;
     let mut last_failure = None;
-    for url in &archive.urls {
-        match download_url(fetch, url, archive, destination, cancel, progress).await {
+    for url in file.urls {
+        match download_url(fetch, url, file, destination, cancel, progress).await {
             Ok(()) => return Ok(()),
             Err(error) if !error.tries_next_url() => return Err(error),
             Err(error) => {
@@ -212,19 +226,19 @@ pub async fn download_archive<F: Fetch>(
     Err(hash_failure
         .or(size_failure)
         .or(last_failure)
-        .unwrap_or_else(|| DownloadError::Network("the archive has no URL".to_owned())))
+        .unwrap_or_else(|| DownloadError::Network("the file has no URL".to_owned())))
 }
 
-/// Download one URL of `archive` into `destination`, which it creates or truncates.
+/// Download one URL of `file` into `destination`, which it creates or truncates.
 async fn download_url<F: Fetch>(
     fetch: &F,
     url: &str,
-    archive: &Archive,
+    file: PinnedFile<'_>,
     destination: &Path,
     cancel: &Cancel,
     progress: &mut dyn FnMut(u64),
 ) -> Result<(), DownloadError> {
-    let mut file = File::create(destination).map_err(write_error)?;
+    let mut output = File::create(destination).map_err(write_error)?;
     let mut body = cancel.or_canceled(fetch.get(url)).await??;
     let mut hasher = Sha256::new();
     let mut received: u64 = 0;
@@ -232,24 +246,24 @@ async fn download_url<F: Fetch>(
     while let Some(chunk) = cancel.or_canceled(body.chunk()).await?? {
         let bytes = chunk.as_ref();
         received = received.saturating_add(bytes.len() as u64);
-        if received > archive.size {
+        if received > file.size {
             return Err(DownloadError::TooLong {
-                expected: archive.size,
+                expected: file.size,
             });
         }
-        file.write_all(bytes).map_err(write_error)?;
+        output.write_all(bytes).map_err(write_error)?;
         hasher.update(bytes);
         progress(received);
     }
-    file.flush().map_err(write_error)?;
-    if received != archive.size {
+    output.flush().map_err(write_error)?;
+    if received != file.size {
         return Err(DownloadError::Size {
-            expected: archive.size,
+            expected: file.size,
             actual: received,
         });
     }
     let actual = hex(&hasher.finalize());
-    if actual != archive.sha256 {
+    if actual != file.sha256 {
         return Err(DownloadError::Hash { actual });
     }
     Ok(())
@@ -306,7 +320,7 @@ impl HttpFetch {
 
     /// A client that also accepts `http`, for a test server on the loopback address.
     #[cfg(test)]
-    fn for_loopback() -> Result<Self, DownloadError> {
+    pub(crate) fn for_loopback() -> Result<Self, DownloadError> {
         Self::with_http(true)
     }
 
@@ -387,12 +401,10 @@ fn describe(error: &dyn std::error::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::{not_found, ok, redirect_to, serve};
     use super::*;
-    use crate::ffmpeg::install::manifest::Entries;
     use std::collections::HashMap;
     use std::collections::VecDeque;
-    use std::io::Read;
-    use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
     const BODY: &[u8] = b"the bytes of the archive";
@@ -401,15 +413,28 @@ mod tests {
         hex(&Sha256::digest(bytes))
     }
 
-    fn archive(urls: &[&str], bytes: &[u8]) -> Archive {
-        Archive {
+    /// The values of one pinned file, which [`PinnedFile`] borrows.
+    struct Pinned {
+        urls: Vec<String>,
+        sha256: String,
+        size: u64,
+    }
+
+    impl Pinned {
+        fn file(&self) -> PinnedFile<'_> {
+            PinnedFile {
+                urls: &self.urls,
+                size: self.size,
+                sha256: &self.sha256,
+            }
+        }
+    }
+
+    fn archive(urls: &[&str], bytes: &[u8]) -> Pinned {
+        Pinned {
             urls: urls.iter().map(|url| (*url).to_owned()).collect(),
             sha256: sha256_of(bytes),
             size: bytes.len() as u64,
-            entries: Entries {
-                ffmpeg: None,
-                ffprobe: None,
-            },
         }
     }
 
@@ -505,14 +530,14 @@ mod tests {
 
     fn run(
         fetch: &FakeFetch,
-        archive: &Archive,
+        archive: &Pinned,
         destination: &Path,
         cancel: &Cancel,
     ) -> (Result<(), DownloadError>, Vec<u64>) {
         let mut seen = Vec::new();
-        let result = tauri::async_runtime::block_on(download_archive(
+        let result = tauri::async_runtime::block_on(download_file(
             fetch,
-            archive,
+            archive.file(),
             destination,
             cancel,
             &mut |received| seen.push(received),
@@ -724,27 +749,8 @@ mod tests {
         assert_eq!(redirect_rule("http", 1, true), Redirect::Follow);
     }
 
-    /// Serves each request on the loopback address with `respond`, which gets the request line.
-    fn serve(respond: impl Fn(&str) -> Vec<u8> + Send + 'static) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-                let mut request = Vec::new();
-                let mut buffer = [0_u8; 1024];
-                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    match stream.read(&mut buffer) {
-                        Ok(0) | Err(_) => break,
-                        Ok(read) => request.extend_from_slice(&buffer[..read]),
-                    }
-                }
-                let text = String::from_utf8_lossy(&request);
-                let line = text.lines().next().unwrap_or_default().to_owned();
-                let _ = stream.write_all(&respond(&line));
-            }
-        });
-        format!("http://{address}")
+    fn ok_body() -> Vec<u8> {
+        ok(BODY)
     }
 
     #[test]
@@ -762,9 +768,9 @@ mod tests {
         let directory = crate::flv::test_support::TestDirectory::new();
         let destination = directory.path.join("a.zip");
         let moved = format!("{base}/moved");
-        let result = tauri::async_runtime::block_on(download_archive(
+        let result = tauri::async_runtime::block_on(download_file(
             &fetch,
-            &archive(&[&moved], BODY),
+            archive(&[&moved], BODY).file(),
             &destination,
             &Cancel::new(),
             &mut |_| {},
@@ -773,36 +779,14 @@ mod tests {
         assert_eq!(std::fs::read(&destination).unwrap(), BODY);
 
         let missing = format!("{base}/missing");
-        let result = tauri::async_runtime::block_on(download_archive(
+        let result = tauri::async_runtime::block_on(download_file(
             &fetch,
-            &archive(&[&missing], BODY),
+            archive(&[&missing], BODY).file(),
             &destination,
             &Cancel::new(),
             &mut |_| {},
         ));
         assert_eq!(result, Err(DownloadError::HttpStatus(404)));
-    }
-
-    /// A redirect to `location`. Each answer closes its connection, so no request reuses it.
-    fn redirect_to(location: &str) -> Vec<u8> {
-        format!(
-            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        )
-        .into_bytes()
-    }
-
-    fn ok_body() -> Vec<u8> {
-        let mut response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            BODY.len()
-        )
-        .into_bytes();
-        response.extend_from_slice(BODY);
-        response
-    }
-
-    fn not_found() -> Vec<u8> {
-        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
     }
 
     #[test]
@@ -844,5 +828,133 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn the_drop_of_a_test_server_stops_its_listener() {
+        let server = serve(|_| ok_body());
+        let address = server.strip_prefix("http://").unwrap().to_owned();
+        assert!(std::net::TcpStream::connect(&address).is_ok());
+        drop(server);
+        // The accept thread drops the listener soon after the drop, and a connect is then
+        // refused.
+        let refused = (0..500).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::net::TcpStream::connect(&address).is_err()
+        });
+        assert!(refused, "the listener at {address} still accepts");
+    }
+}
+
+/// A plain HTTP server on the loopback address, for the tests of each install.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::fmt;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::ops::Deref;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    /// A test server on the loopback address. It reads as its base URL,
+    /// `http://127.0.0.1:<port>`. The drop stops its listener; a connection that is open then
+    /// ends with its handler.
+    pub struct TestServer {
+        base: String,
+        address: SocketAddr,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Deref for TestServer {
+        type Target = str;
+
+        fn deref(&self) -> &str {
+            &self.base
+        }
+    }
+
+    impl fmt::Display for TestServer {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(&self.base)
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            // Wakes the accept, which then sees the flag and drops the listener.
+            let _ = TcpStream::connect(self.address);
+        }
+    }
+
+    /// Serves each request on the loopback address with `respond`, which gets the request line.
+    pub fn serve(respond: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> TestServer {
+        serve_with(move |line, stream| {
+            let _ = stream.write_all(&respond(line));
+        })
+    }
+
+    /// Serves each request on the loopback address with `handle`, which gets the request line
+    /// and writes the answer itself, so it can stop in the middle of a body. Each connection
+    /// has a thread of its own, so a handler that waits holds no other request.
+    pub fn serve_with(handle: impl Fn(&str, &mut TcpStream) + Send + Sync + 'static) -> TestServer {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = Arc::new(handle);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stopped.load(Ordering::SeqCst) {
+                    return;
+                }
+                let Ok(mut stream) = stream else { return };
+                let handle = Arc::clone(&handle);
+                std::thread::spawn(move || {
+                    let mut request = Vec::new();
+                    let mut buffer = [0_u8; 1024];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match stream.read(&mut buffer) {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => request.extend_from_slice(&buffer[..read]),
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&request);
+                    let line = text.lines().next().unwrap_or_default().to_owned();
+                    handle(&line, &mut stream);
+                });
+            }
+        });
+        TestServer {
+            base: format!("http://{address}"),
+            address,
+            stop,
+        }
+    }
+
+    /// The head of an answer 200 with a body of `length` bytes. Each answer closes its
+    /// connection, so no request reuses it.
+    pub fn ok_head(length: usize) -> Vec<u8> {
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n")
+            .into_bytes()
+    }
+
+    /// An answer 200 with `body`.
+    pub fn ok(body: &[u8]) -> Vec<u8> {
+        let mut response = ok_head(body.len());
+        response.extend_from_slice(body);
+        response
+    }
+
+    /// A redirect to `location`.
+    pub fn redirect_to(location: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes()
+    }
+
+    pub fn not_found() -> Vec<u8> {
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
     }
 }
