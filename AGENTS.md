@@ -24,9 +24,9 @@ Hold TypeScript at 6.0. `typescript-eslint` caps its peer range below 6.1.
 ```
 src/            React frontend
   components/ui/    shadcn output. Generated code, with marked hand edits.
-  components/       common, export, layout, preview, settings, timeline, transport
+  components/       common, export, layout, preview, settings, speech, timeline, transport
   features/         export, ffmpeg, frameExport, loudness, media, playback, project, recovery,
-                    sequence, settings, timeline, waveform
+                    sequence, settings, speech, timeline, waveform
   i18n/             the catalogs and the language resolver
   lib/              rational math, timecode, Tauri bindings
   styles/           globals.css holds the palette
@@ -38,15 +38,18 @@ src-tauri/      Rust backend
   src/ffmpeg/       locate, probe, capabilities, export, preview windows, the audio envelope,
                     the loudness measurement, the download
   src/flv/          the FLV tag reader, the keyframe locator, the FLV head, the keyframe cache
+  src/speech/       the speech engines, their model, the workers, the recognition, the cues
   src/settings/     the settings file
   src/main_window.rs  the build of the main window, and its size at start
   src/menu.rs       the macOS application menu
   src/traffic_lights.rs  the macOS window buttons
+  src/download.rs   the download of a file that a manifest pins
   src/fsutil.rs     atomic file replacement
   src/procutil.rs   child processes without a Windows console window
   src/project/      the project file
   src/recovery/     the recovery file
   src/time.rs       the Rational type
+  speech-apple/     the Swift source of the Apple speech worker
 docs/           architecture.md, releasing.md
 scripts/        the application version, and the assets of a release
 .agents/        decisions, skills, private

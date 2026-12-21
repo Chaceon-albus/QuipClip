@@ -134,6 +134,8 @@ document summarizes them and shows how the parts fit together.
 |  app_cache/  the cache layout, and its cleanup at start     |
 |  ffmpeg/     locate, probe, capabilities, export, preview,  |
 |              envelope, install                              |
+|  speech/     engines, model, workers, recognition (macOS)   |
+|  download.rs the download of a pinned file                  |
 |  flv/        FLV tags, keyframe locator, keyframe cache     |
 |  settings/   the settings file                              |
 |  fsutil.rs   atomic file replacement                        |
@@ -143,11 +145,12 @@ document summarizes them and shows how the parts fit together.
 +------------------|------------------------------------------+
                    |  process
                    v
-              ffmpeg / ffprobe
+              ffmpeg / ffprobe, and the speech workers (macOS)
 ```
 
 Rust owns every operation that touches the file system, starts a process, or downloads a
-file. The frontend owns presentation and the edit state.
+file. One download is not in Rust: the Apple speech worker asks macOS to install the assets of a
+language (ADR 085). The frontend owns presentation and the edit state.
 
 Rust also builds the main window. No configuration file creates it. The setup hook builds it
 at the narrowest size that shows the whole transport bar with Play in the middle. A 16:9
@@ -206,7 +209,8 @@ requests only. Neither duration value can create an edit boundary. When the prob
 `videoEndPts` is the end boundary of the final presented frame (ADR 052).
 
 TypeScript uses `BigInt` and exact rationals for canonical calculations. It converts to a
-JavaScript number only for browser APIs and pixel layout. Checked conversion helpers reject
+JavaScript number only for browser APIs, pixel layout, and the time of the subtitle on the
+preview (ADR 085), which no edit reads. Checked conversion helpers reject
 non-finite values, unsafe integer conversions, and invalid media times.
 
 Raw PTS values from different sources are unrelated. Multi-source cumulative output
@@ -495,12 +499,14 @@ does not leave `ffmpeg` encoding into a temporary file that nothing will remove.
 Before that, the exit closes the export queue: it refuses every later export and drops the
 exports that wait, so no export starts during the wait (ADR 049).
 
-A close or a quit that would lose work asks first (ADR 027). The window close and the
-custom macOS Quit item both reach one frontend decision. It checks for work of the project
-that a quit would lose (ADR 089), an active or queued export, and an unsaved preset draft. When
-it finds one of them, it asks. Else it calls the `confirm_quit` command with no prompt. A quit
-drops a pending In point and does not ask about it (ADR 089). An import adds clips and replaces nothing, so it does not ask to save. Clear Timeline asks when segments exist (ADR 052). Exits that cannot be
-prevented, such as the Dock Quit or a logout, still cancel the export and wait.
+The window close and the custom macOS Quit item both reach one frontend decision (ADR 027). It
+checks for work of the project that a quit would lose (ADR 089), an active or queued export,
+and an unsaved preset draft. When it finds one of them, it asks. Else it calls the
+`confirm_quit` command with no prompt. A quit drops a pending In point and the result of a
+recognition of speech, and does not ask about them (ADR 089, ADR 085). An import adds clips and
+replaces nothing, so it does not ask to save. Clear Timeline asks when segments exist (ADR
+052). Exits that cannot be prevented, such as the Dock Quit or a logout, still cancel the
+export and wait.
 
 A dismissal of the export dialog during an active run hides the dialog. It does not cancel
 the run (ADR 025). Only the Stop Export button cancels, and a run of 30 seconds or more
@@ -546,8 +552,8 @@ ADR 017.
 A file can hold several audio streams (ADR 070). The probe lists them. For a source with two or
 more, the menu of a clip label has the submenu "Audio Track", and the choice of the user is the
 effective audio stream of that source. Without a choice, it is the stream that the probe
-prefers. The export, the loudness measurement, the audio envelope, the windows of a
-`MediaSource` preview and the PCM cue read the effective stream. On macOS the native `<video>`
+prefers. The export, the loudness measurement, the audio envelope, the recognition of speech, the
+windows of a `MediaSource` preview and the PCM cue read the effective stream. On macOS the native `<video>`
 element plays the effective stream when its audio tracks match the streams of the probe
 (`src/components/preview/nativeAudioTrack.ts`). The preview records for each source whether it
 confirmed that stream (`src/features/media/nativeAudioTrackStore.ts`). Otherwise, and on
@@ -620,6 +626,73 @@ Discovery reads the configured path from the settings file first, and then it fa
 them. The job runs two of the four listings. `-decoders` and `-filters` have parsers and
 tests, and they gain their command when the preview proxy and the export renderer need them.
 
+## Speech recognition
+
+See ADR 085. The feature is on macOS only. On Windows, the File menus and the Settings window
+have no item for it, and each command gives `unsupportedTarget`.
+
+A recognition reads the speech of the whole export and gives subtitles. Two engines can do it:
+
+| Id            | Engine                                     | Needs                 |
+| ------------- | ------------------------------------------ | --------------------- |
+| `appleSpeech` | SpeechTranscriber of macOS                 | macOS 26 or later     |
+| `funAsrNano`  | Fun-ASR-Nano in transcribe.cpp, with Metal | the model, a download |
+
+QuipClip uses `funAsrNano` by default, and the user can change the engine on the Speech tab of
+Settings. When the chosen engine is not available and the other one is, QuipClip uses the other
+one.
+
+Each engine runs in a worker, a child process, so a failure of Metal or of the Speech framework
+does not stop QuipClip. The transcribe worker is the QuipClip executable with the argument
+`--speech-worker`. The Apple worker is the Swift program `quipclip-speech-apple`, from
+`src-tauri/speech-apple/`. `build.rs` compiles it, and the bundle holds it beside the
+executable. transcribe.cpp is linked statically, so the bundle has no library of it.
+
+The user downloads the model on the Speech tab. The manifest
+`src-tauri/resources/speech-models.json` pins each file with its URLs, its size and its SHA-256.
+The install uses `src-tauri/src/download.rs`, as the install of ffmpeg does, and puts the files
+into a directory of the model in `<local_data>/models/`. A lock of the system on a file beside
+that directory keeps an install and a removal apart from a recognition with `funAsrNano`, also
+between two processes of QuipClip.
+
+A recognition takes the request of the loudness measurement (ADR 061). The request is for all
+segments, with the video and the audio, and with the default preset. So the audio of the
+recognition has the timing of that export:
+
+1. The job computes the start of each piece of the export in that audio, from the plan.
+2. FFmpeg writes the audio of the export at 16000 Hz. The job mixes the channels to mono and
+   writes the samples to the worker.
+3. The worker writes one JSON object on each line. A line is a segment of text with its times, a
+   report of the progress, or the end.
+4. The job makes the cues from the segments.
+
+The main window keeps the last result for the session. A key names the audio of a request. It
+holds the files, the audio streams and the ranges in their order. It also holds the sample
+rate, the channels and the frame rate of the preset. The result is current while the request
+that the page would make now has the same key. The open of a project, the restore of an
+autosave and Clear Timeline remove the result. No file holds it.
+
+The result has two uses:
+
+- **The subtitle on the preview.** The preview finds the piece of the frame on screen by its
+  source and its PTS. While Play Program or Play Joins plays, the playback state gives the piece.
+  The preview then computes the time of the frame in the audio of the export, and shows the cue
+  at that time.
+- **Save Subtitles.** The command `save_subtitles` opens the save dialog from Rust and writes the
+  cues of a current result as one SubRip file.
+
+The Rust code is in `src-tauri/src/speech/`: `apple/` holds the probe of the Apple worker,
+`model/` the model, `worker/` the transcribe worker, `recognition/` the job and the cues, and
+`status.rs` the state of the engines. The commands are `src-tauri/src/commands/speech_model.rs`,
+`speech_status.rs`, `speech_recognition.rs` and `subtitles.rs`.
+
+The page code is in `src/features/speech/`. The folder itself holds the state and the choice of
+the engines. `model/` holds the download of the model, `recognition/` the client of a recognition,
+`result/` the result, and `subtitles/` the client of the save. The dialog Recognize Speech and
+the save are in `src/components/speech/`. The Speech tab is
+`src/components/settings/SpeechSection.tsx`. The subtitle on the preview is
+`src/components/preview/SubtitleOverlay.tsx`, with its rules in `subtitleCueModel.ts`.
+
 ## Settings
 
 See ADR 013.
@@ -667,9 +740,10 @@ keeps everything else, including the ffmpeg path.
 The settings are edited in their own window, labelled `settings`, with the title bar of the
 system (ADR 038). Both windows load one chunk and render different roots. Each write of the
 file sends `settings:changed`, and a window takes only a newer revision, so the two windows
-never overwrite each other. Tauri checks each command against the capability of the window
-that calls it, and the Settings window may call only the settings commands, the probe, the
-close of its own window, and the build info of its About tab (ADR 047).
+never overwrite each other. Tauri checks each command against the capability of the window that
+calls it. The Settings window may call the commands that its tabs need. Examples are the
+settings commands, the probe, and the build info of the About tab (ADR 047). It may also start
+the installs of ffmpeg and of the speech model.
 
 Two copies of QuipClip can edit the same preset. A save that is built on an older revision gets
 `settingsConflict`, and the store reads the file again (ADR 013). The preset editor then merges
@@ -956,6 +1030,11 @@ normative copy. `cargo test` is part of that gate when a unit changed any file u
 the same checks on each release tag.
 
 TypeScript is held at 6.0, because `typescript-eslint` caps its peer range below 6.1.
+
+A build for macOS also needs CMake 3.16 or later (ADR 085). It needs Xcode or the Command Line
+Tools with the SDK of macOS 26 or later. The first build compiles transcribe.cpp and ggml,
+which takes some minutes. `build.rs` compiles the Apple worker, and it fails with a message
+when the SDK is older.
 
 ## Version and release
 

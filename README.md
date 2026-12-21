@@ -35,6 +35,8 @@ QuipClip can do these things:
 - Add an export to a queue while another export runs.
 - Measure the loudness and the true peak of the audio of an export before it starts.
   QuipClip then fills a gain for a target true peak of -1.0 dBTP.
+- On macOS, recognize the speech of the export in Chinese, English or Japanese. QuipClip shows
+  the subtitles in the preview, and saves them as an SRT file.
 - Find `ffmpeg`, and test which encoders work on your machine.
 - Download `ffmpeg` after you agree, when QuipClip finds none.
 - Show the interface in English or Simplified Chinese, with a light or a dark theme.
@@ -198,10 +200,53 @@ Export Frame button below the preview. The image is the first frame of a segment
 at that position. It has the full display size of the video.
 
 When a video file has two or more audio tracks, click the name of its clip on the timeline and
-select a track in the **Audio Track** submenu. The export, the loudness measurement and the
-waveform use that track. On macOS the preview also plays that track when the file allows it.
-When the preview of the file can play a different track, the submenu shows a note. An FLV file
-has no such submenu.
+select a track in the **Audio Track** submenu. The export, the loudness measurement, the
+waveform and the speech recognition use that track. On macOS the preview also plays that track
+when the file allows it. When the preview of the file can play a different track, the submenu
+shows a note. An FLV file has no such submenu.
+
+On macOS, QuipClip can recognize the speech of the export and make subtitles. Two engines can do
+this. You select the engine on the Speech tab of Settings:
+
+- **Fun-ASR-Nano** runs on your Mac. It needs a model of less than 900 MB. Click **Download
+  Model…** on the Speech tab. The dialog shows the source, the size, the license and the folder
+  before the download starts. The model has its own license, the FunASR Model Open Source License
+  Agreement 1.1.
+- **macOS Speech Recognition** needs macOS 26 or later. If the files of the language are not on
+  the Mac, macOS downloads them first.
+
+When you select no engine, QuipClip uses Fun-ASR-Nano. If the engine to use is not available and
+the other one is, QuipClip uses the other one. Before macOS 26, you can use only
+Fun-ASR-Nano, so download its model first.
+
+To make subtitles:
+
+1. Mark the segments.
+2. Select **File** > **Recognize Speech…**.
+3. Select the language of the speech.
+4. Click **Recognize**.
+5. Keep the dialog open until the recognition finishes. If you close it, the recognition stops.
+
+QuipClip recognizes all the segments of the export, in the export order. The preview then shows
+the subtitle of the frame on the picture. The export does not write the subtitles into the video.
+
+To save the subtitles, click **Save Subtitles…** in the dialog, or select **File** > **Save
+Subtitles…**. QuipClip writes one SRT file for the whole export. Its times start at the start of
+the audio of the export. Keep `.srt` at the end of the file name. If you remove it, QuipClip adds
+it again, and can then replace a file of that name without a question.
+
+The subtitles are for an export of all segments, with the video and the audio, and with the default
+preset. Another preset, an export of the audio only, or an export of some of the segments can
+have other times. QuipClip does not check the subtitles against a file that you exported.
+
+When you change a segment, the export order, the audio track or the default preset, the subtitles
+can stop matching the timeline. QuipClip then refuses to save them, and you must recognize the
+speech again.
+
+QuipClip keeps only the subtitles of the last recognition that finished with success. They are
+lost when you quit, open a project, restore an autosave or clear the timeline. A project file does
+not hold them. An engine can recognize a word wrongly, so check the subtitles before you use them.
+QuipClip cannot change their text.
 
 To save your work, press `Cmd+S`, or select **File** > **Save**. When the project has no file,
 **Save** asks for a file name. **Save As…** asks for a file name each time. A project file has
@@ -286,7 +331,8 @@ One export joins at most 256 parts and uses at most 85 source files. A segment t
 the end of a video on the timeline gives one part for each video.
 
 Settings holds the `ffmpeg` path, the language, the theme, the timecode format, the number of
-autosaves to keep, and the export presets.
+autosaves to keep, and the export presets. On macOS, it also holds the engine and the model of
+the speech recognition.
 
 When a control has a key, its tooltip names the key. The table gives the main keys. `Cmd`
 is the macOS key. On Windows, use `Ctrl`.
@@ -334,7 +380,9 @@ is the macOS key. On Windows, use `Ctrl`.
 
 Requirements: Node 26 or later, pnpm, and Rust 1.90 or later. See the
 [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for the platform
-libraries.
+libraries. A build for macOS also needs CMake 3.16 or later, and Xcode or the Command Line Tools
+with the SDK of macOS 26 or later. The first build for macOS compiles the speech library, which
+takes some minutes.
 
 ```bash
 pnpm install
