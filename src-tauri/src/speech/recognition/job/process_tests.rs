@@ -440,7 +440,8 @@ fn a_cancel_after_a_failure_and_before_the_end_wins() {
     let fake = Fake::new("cancel-after-failure");
     let handle = job();
     // The kill of the failure sets the cancel flag, as a cancel that comes in the wait for the
-    // threads after the failure does.
+    // threads after the failure does. FFmpeg runs until that kill, because a process whose exit the
+    // supervisor confirmed gets no kill.
     let flag = handle.cancel_flag();
     let hooks = Arc::new(Hooks {
         kill: Box::new(move |child| {
@@ -451,13 +452,20 @@ fn a_cancel_after_a_failure_and_before_the_end_wins() {
         spawn: Box::new(Command::spawn),
     });
     let worker = r#"echo '{"kind":"failed","code":"recognitionFailed","detail":"x"}'; exit 1"#;
-    let outcome = fake.run_with(&handle, FFMPEG, worker, &hooks, &Quiet);
+    let outcome = fake.run_with(
+        &handle,
+        "cat mono.wav; exec sleep 30",
+        worker,
+        &hooks,
+        &Quiet,
+    );
     assert_eq!(outcome, RunOutcome::Canceled);
     assert_eq!(handle.adopted(), 0);
 }
 
 /// The hooks of the system, with a kill that sets the cancel flag of `handle` first, as a cancel
-/// that comes in the cleanup after a failure.
+/// that comes in the cleanup after a failure. A process whose exit the supervisor confirmed gets no
+/// kill, so a test must keep one process running until the cleanup.
 fn cancel_on_kill(handle: &JobHandle) -> Arc<Hooks> {
     let flag = handle.cancel_flag();
     Arc::new(Hooks {
@@ -480,7 +488,7 @@ fn a_cancel_in_the_cleanup_of_a_failure_ends_the_wait_for_the_error_output_at_on
     let started = Instant::now();
     let outcome = fake.run_with(
         &handle,
-        FFMPEG,
+        "cat mono.wav; exec sleep 30",
         concat!(
             "(exec sleep 6 >/dev/null) & ",
             r#"echo '{"kind":"failed","code":"recognitionFailed","detail":"x"}'; exit 1"#
@@ -703,11 +711,12 @@ fn a_failure_reports_the_error_output_in_time_when_a_child_of_the_worker_holds_i
 
 #[test]
 fn a_worker_that_ends_before_it_read_the_audio_fails() {
-    // 128 KB of audio is more than a pipe holds, so the pump fails to write.
+    // FFmpeg has 512 KB of audio. `head` can read 64 KB of it at once, and the pipe can hold 64 KB
+    // more, so the pump cannot write all of it before the worker ends.
     let fake = Fake::new("early-end");
     let outcome = fake.run(
         &job(),
-        FFMPEG,
+        "cat mono.wav tone.raw tone.raw tone.raw tone.raw",
         r#"head -c 100 > /dev/null; echo '{"kind":"finished"}'; exit 0"#,
     );
     let (code, detail) = failed(&outcome);
@@ -1031,7 +1040,7 @@ fn a_refused_reaper_leaves_the_process_to_the_job_thread() {
     let outcome = fake.run_request(
         &handle,
         fake.shell(FFMPEG),
-        fake.shell(&format!("{FAILS}; exec sleep 1 {CLOSED}")),
+        fake.shell(&format!("{FAILS}; exec sleep 3 {CLOSED}")),
         Some(1),
         &starts_of(2),
         &survive,
@@ -1272,7 +1281,7 @@ fn a_cancel_that_comes_while_the_cleanup_waits_for_the_error_output_ends_the_wai
     // cancel comes 300 ms after the kill of the cleanup, while the cleanup waits for that error
     // output. A cleanup that read the cancel flag only when it started would wait `READER_WAIT`.
     // FFmpeg runs until the kill of the cleanup, so the kill hook sees at least that kill: a
-    // process that ended before the cleanup gets no kill.
+    // process whose exit the supervisor confirmed gets no kill.
     let fake = Fake::new("cancel-later-in-cleanup");
     let handle = job();
     let (killed, kill_seen) = std::sync::mpsc::channel();
