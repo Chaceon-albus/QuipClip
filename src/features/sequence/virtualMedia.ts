@@ -15,7 +15,7 @@ import type { ImportMediaResult } from "@/features/media/types";
 import type { TimelineState } from "@/features/timeline/types";
 import type { VirtualTimeline } from "@/features/timeline/virtualTime";
 import { rationalsEqual } from "@/lib/time";
-import type { Rational } from "@/types/project";
+import type { Clip, Rational } from "@/types/project";
 
 /** The media of every source of the session, by source ID. */
 export type MediaBySource = Readonly<Record<string, ImportMediaResult>>;
@@ -26,14 +26,26 @@ export type VirtualMediaTimeline = Pick<
   "clips" | "virtual" | "attachedClipId"
 >;
 
-/** The media of the clip that the preview shows: the attached clip, else the first clip. */
+/**
+ * The clip that the timeline selects for the preview: the attached clip, else the first clip, if
+ * any. While the preview changes to a clip of another source, the picture on the screen can still
+ * be of the clip before it.
+ */
+export function attachedClipOf(
+  timeline: Pick<TimelineState, "clips" | "attachedClipId">,
+): Clip | undefined {
+  return (
+    timeline.clips.find((entry) => entry.id === timeline.attachedClipId) ??
+    timeline.clips[0]
+  );
+}
+
+/** The media of the clip that the timeline selects for the preview (`attachedClipOf`). */
 export function attachedMediaOf(
   timeline: Pick<TimelineState, "clips" | "attachedClipId">,
   media: MediaBySource,
 ): ImportMediaResult | null {
-  const clip =
-    timeline.clips.find((entry) => entry.id === timeline.attachedClipId) ??
-    timeline.clips[0];
+  const clip = attachedClipOf(timeline);
   return clip === undefined ? null : (media[clip.sourceId] ?? null);
 }
 

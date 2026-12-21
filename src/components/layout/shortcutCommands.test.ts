@@ -1849,7 +1849,19 @@ describe("planShortcutCommand", () => {
             outPts: pts("120000"),
             phase: "playing",
           },
-          programRun: { action: "program", part: 1, count: 2 },
+          programRun: {
+            action: "program",
+            part: 1,
+            count: 2,
+            piece: {
+              segmentId: "a",
+              clipId: "c1",
+              sourceId: SOURCE_ID,
+              inPts: pts("60000"),
+              outPts: pts("120000"),
+              position: 0,
+            },
+          },
         },
       );
       expect(planShortcutCommand("playSegment", running)).toEqual({
@@ -2117,7 +2129,7 @@ describe("planShortcutCommand", () => {
 
     it("plays a first part on another clip than the healthy clip on screen", () => {
       const command = planShortcutCommand("playProgram", twoClipSnapshot("a1"));
-      expect(command).toEqual({
+      expect(command).toMatchObject({
         kind: "playProgram",
         action: "program",
         parts: [
@@ -2143,7 +2155,7 @@ describe("planShortcutCommand", () => {
       const stalled = twoClipSnapshot("a1", { decodeStall: { atSeconds: 1 } });
       const command = planShortcutCommand("playJoins", stalled);
       expect(command?.kind).toBe("playProgram");
-      expect(command?.kind === "playProgram" ? command.parts[0] : null).toEqual({
+      expect(command?.kind === "playProgram" ? command.parts[0] : null).toMatchObject({
         segmentId: "s1",
         clipId: "b1",
         sourceId: "/b.mp4",

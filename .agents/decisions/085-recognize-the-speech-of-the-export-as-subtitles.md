@@ -650,6 +650,25 @@ takes no pointer events, and assistive technology does not read it.
 The preview shows the subtitle also when the result is not current, because step 1 uses the
 source time.
 
+(Changed on 2026-12-21.) The implementation adds these rules to the subtitle:
+
+- The frame of step 1 must be a frame of the source of the piece. While Play Program changes to a
+  clip of another source, the old picture shows no subtitle.
+- The PTS values are compared and subtracted as whole numbers. The time `t` is a floating-point
+  number, and a start such as 1.001 s has no exact value in it. So a time `t` that differs from a
+  whole millisecond by at most `t` divided by 2^50 counts as that millisecond. This is a little
+  more than the largest error of the arithmetic.
+- A seek leaves the preview with no known frame until the new frame shows, and the old picture
+  stays on screen. The subtitle of the old picture then stays too, so a frame step inside a cue
+  does not make it flash. It stays only while the seek is pending, and only with the same element,
+  the same source and the same result.
+- The preview shows no subtitle when the calibration is not ready, while the decoder stalls,
+  during a recalibration, and after a decode failure.
+- The size of the text is 5% of the height of the picture, and at most 8% of its width, so that a
+  cue fits on a narrow picture. The text ends 5% of the height above the bottom. It is at most 90%
+  of the width of the picture, and a longer text wraps. The subtitle is under the In and Out
+  badges, the notices and the spinner.
+
 ### Recognize Speech…
 
 The File menu of the title bar enables the item when media is open, as it enables Export. The

@@ -1,9 +1,9 @@
 /**
  * The types of the result of a recognition of speech (ADR 085, "The result").
  *
- * The main window keeps at most one result, for the session (`recognitionResultStore`). ADR 085
- * plans two readers of it: Save Subtitles (`subtitleSave`), and the subtitle on the preview ("The
- * subtitle on the preview"), which does not exist yet.
+ * The main window keeps at most one result, for the session (`recognitionResultStore`). Two parts
+ * of the page read the text of its cues: Save Subtitles writes them to a file (`subtitleSave`),
+ * and the preview shows the cue of the frame on screen (`subtitleTextStore`).
  */
 
 import type { Pts, Rational } from "@/types/project";

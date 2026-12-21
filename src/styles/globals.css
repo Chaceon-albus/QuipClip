@@ -456,6 +456,17 @@
   --preview-muted: oklch(0.68 0.015 200);
 
   /* ---------------------------------------------------------
+   * Subtitle
+   *
+   * The subtitle on the picture of the preview (`preview-subtitle`): white text with a black
+   * outline. They are colours on a picture, not colours of the interface, so they are the same
+   * in both themes, and the dark theme does not repeat them.
+   * --------------------------------------------------------- */
+
+  --subtitle-text: oklch(1 0 0);
+  --subtitle-outline: oklch(0 0 0);
+
+  /* ---------------------------------------------------------
    * Timeline
    * --------------------------------------------------------- */
 
@@ -1148,4 +1159,42 @@
       var(--preview-notice-shadow-room)
   );
   padding: var(--preview-notice-shadow-room);
+}
+
+/* The text of the subtitle on the preview (SubtitleOverlay, ADR 085). The picture box around it
+ * is a size container, so 100cqw and 100cqh are the width and the height of the picture. The font
+ * size is 5% of the height, but at most 8% of the width, and the text ends 5% of the height above
+ * the bottom of the picture.
+ *
+ * The height decides on a picture of the ratio 5:8 or wider, such as 16:9, 4:3, 1:1 and 3:4. The
+ * width decides on a narrower picture, such as 9:16. The text can be 90% of the picture wide, so a
+ * line then has room for 11.25em, however tall the picture is. The width limit of ADR 085 keeps
+ * most cues within 21 full-width characters, 21em. Such a cue has room on one line of a 4:3 or a
+ * 16:9 picture, and it usually takes two lines on a picture narrower than 5:8. The rules for line
+ * breaks, as at a bracket or between two words, can add a line.
+ *
+ * The outline is eight copies of the glyphs in the outline colour, about 0.06em away in the eight
+ * directions. They are text shadows, which the web view draws behind the glyphs, so the outline
+ * does not cover a part of the glyphs, as `-webkit-text-stroke` alone would. */
+@utility preview-subtitle {
+  --subtitle-edge: 0.06em;
+  --subtitle-edge-diagonal: 0.042em;
+  margin-bottom: 5cqh;
+  color: var(--subtitle-text);
+  font-size: min(5cqh, 8cqw);
+  font-weight: 600;
+  line-height: 1.3;
+  text-shadow:
+    var(--subtitle-edge) 0 0 var(--subtitle-outline),
+    calc(-1 * var(--subtitle-edge)) 0 0 var(--subtitle-outline),
+    0 var(--subtitle-edge) 0 var(--subtitle-outline),
+    0 calc(-1 * var(--subtitle-edge)) 0 var(--subtitle-outline),
+    var(--subtitle-edge-diagonal) var(--subtitle-edge-diagonal) 0
+      var(--subtitle-outline),
+    calc(-1 * var(--subtitle-edge-diagonal)) var(--subtitle-edge-diagonal) 0
+      var(--subtitle-outline),
+    var(--subtitle-edge-diagonal) calc(-1 * var(--subtitle-edge-diagonal)) 0
+      var(--subtitle-outline),
+    calc(-1 * var(--subtitle-edge-diagonal)) calc(-1 * var(--subtitle-edge-diagonal)) 0
+      var(--subtitle-outline);
 }

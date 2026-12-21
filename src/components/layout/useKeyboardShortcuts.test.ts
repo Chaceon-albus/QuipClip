@@ -154,6 +154,14 @@ describe("runShortcutCommand for a program play", () => {
         sourceId: "/a.mp4",
         startPts: "0" as Pts,
         endPts: "50" as Pts,
+        piece: {
+          segmentId: "s1",
+          clipId: "c1",
+          sourceId: "/a.mp4",
+          inPts: "0" as Pts,
+          outPts: "50" as Pts,
+          position: 0,
+        },
       },
     ];
     runShortcutCommand({ kind: "playProgram", action: "joins", parts });

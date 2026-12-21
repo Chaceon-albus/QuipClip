@@ -156,6 +156,14 @@ describe("Play Program (ADR 074)", () => {
         sourceId: "/a.mp4",
         startPts: "200",
         endPts: "250",
+        piece: {
+          segmentId: "s1",
+          clipId: "a1",
+          sourceId: "/a.mp4",
+          inPts: "200",
+          outPts: "250",
+          position: 0,
+        },
       },
       {
         segmentId: "s1",
@@ -163,6 +171,14 @@ describe("Play Program (ADR 074)", () => {
         sourceId: "/b.mp4",
         startPts: "0",
         endPts: "50",
+        piece: {
+          segmentId: "s1",
+          clipId: "b1",
+          sourceId: "/b.mp4",
+          inPts: "0",
+          outPts: "50",
+          position: 1,
+        },
       },
     ]);
   });
@@ -340,6 +356,148 @@ describe("a part that holds no frame (ADR 074)", () => {
     expect(
       short(buildProgramParts("program", timeline.getState(), onlyA, null)),
     ).toEqual([["s1", "a1", "200", "250"]]);
+  });
+});
+
+describe("the piece of a part (ADR 085)", () => {
+  /** The pieces of the parts as `[position, segment, clip, In, Out]`. */
+  function pieces(parts: readonly ProgramPart[]): (string | number)[][] {
+    return parts.map(({ piece }) => [
+      piece.position,
+      piece.segmentId,
+      piece.clipId,
+      piece.inPts,
+      piece.outPts,
+    ]);
+  }
+
+  /** Three segments: the pieces 0 on a1, 1 on a1, 2 on b1 and 3 on b1. */
+  function threeSegments() {
+    return timelineOf(
+      [a1, b1],
+      [
+        segment("s1", "a1", "0", "a1", "150"),
+        segment("s2", "a1", "160", "b1", "100"),
+        segment("s3", "b1", "110", "b1", "250"),
+      ],
+    );
+  }
+
+  it("has its position in the whole program, also when the play starts at a later segment", () => {
+    const state = threeSegments().getState();
+    const all = [
+      [0, "s1", "a1", "0", "150"],
+      [1, "s2", "a1", "160", "250"],
+      [2, "s2", "b1", "0", "100"],
+      [3, "s3", "b1", "110", "250"],
+    ];
+    expect(pieces(buildProgramParts("program", state, media, null))).toEqual(all);
+    expect(pieces(buildProgramParts("program", state, media, "s2"))).toEqual(
+      all.slice(1),
+    );
+    expect(pieces(buildProgramParts("program", state, media, "s3"))).toEqual(
+      all.slice(3),
+    );
+  });
+
+  it("has its position in the pieces of `programSegments`, in the export order", () => {
+    const timeline = threeSegments();
+    timeline.getState().reorderExportSegments(["s3", "s2", "s1"]);
+    const state = timeline.getState();
+    const flat = programSegments(state).flatMap((entry) =>
+      entry.pieces.map((piece) => ({ segmentId: entry.segmentId, ...piece })),
+    );
+    expect(flat.map((piece) => [piece.segmentId, piece.clipId])).toEqual([
+      ["s3", "b1"],
+      ["s2", "a1"],
+      ["s2", "b1"],
+      ["s1", "a1"],
+    ]);
+    expect(
+      buildProgramParts("program", state, media, null).map((part) => part.piece),
+    ).toEqual(flat.map((piece, position) => ({ ...piece, position })));
+  });
+
+  it("is the whole piece that a head or a tail of Play Joins is cut from", () => {
+    const parts = buildProgramParts("joins", threeSegments().getState(), media, "s2");
+    // The tail of s2 on its last piece, and the head of s3.
+    expect(short(parts)).toEqual([
+      ["s2", "b1", "50", "100"],
+      ["s3", "b1", "110", "160"],
+    ]);
+    expect(pieces(parts)).toEqual([
+      [2, "s2", "b1", "0", "100"],
+      [3, "s3", "b1", "110", "250"],
+    ]);
+    const fromFirst = buildProgramParts(
+      "joins",
+      threeSegments().getState(),
+      media,
+      null,
+    );
+    expect(short(fromFirst)).toEqual([
+      ["s1", "a1", "100", "150"],
+      ["s2", "a1", "160", "210"],
+      ["s2", "b1", "50", "100"],
+      ["s3", "b1", "110", "160"],
+    ]);
+    expect(pieces(fromFirst).map(([position]) => position)).toEqual([0, 1, 2, 3]);
+  });
+
+  it("is one piece for the head and the tail of a segment of one piece", () => {
+    const timeline = timelineOf(
+      [a1],
+      [
+        segment("s1", "a1", "0", "a1", "20"),
+        segment("s2", "a1", "30", "a1", "200"),
+        segment("s3", "a1", "210", "a1", "250"),
+      ],
+    );
+    const parts = buildProgramParts("joins", timeline.getState(), media, null);
+    expect(short(parts)).toEqual([
+      ["s1", "a1", "0", "20"],
+      ["s2", "a1", "30", "80"],
+      ["s2", "a1", "150", "200"],
+      ["s3", "a1", "210", "250"],
+    ]);
+    expect(pieces(parts)).toEqual([
+      [0, "s1", "a1", "0", "20"],
+      [1, "s2", "a1", "30", "200"],
+      [1, "s2", "a1", "30", "200"],
+      [2, "s3", "a1", "210", "250"],
+    ]);
+  });
+
+  it("keeps its position when a part before it is left out", () => {
+    // The segment s2 holds no frame, as in "a part that holds no frame" above.
+    const timeline = timelineOf(
+      [a1, m1],
+      [
+        segment("s1", "a1", "0", "a1", "100"),
+        segment("s2", "m1", "1001", "m1", "1002"),
+        segment("s3", "m1", "2002", "m1", "6006"),
+      ],
+    );
+    const kept = [
+      [0, "s1", "a1", "0", "100"],
+      [2, "s3", "m1", "2002", "6006"],
+    ];
+    for (const action of ["program", "joins"] as const) {
+      expect(
+        pieces(buildProgramParts(action, timeline.getState(), media, null)),
+      ).toEqual(kept);
+    }
+    // Every part of a source with no media is left out too.
+    expect(
+      pieces(
+        buildProgramParts(
+          "program",
+          threeSegments().getState(),
+          { "/b.mp4": B.media },
+          null,
+        ),
+      ).map(([position]) => position),
+    ).toEqual([2, 3]);
   });
 });
 

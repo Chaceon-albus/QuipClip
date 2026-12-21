@@ -135,7 +135,19 @@ function createHarness(extraSegments: readonly OneSourceSegment[] = []) {
       isPlaying: true,
       presentedFrame: { mediaTime: 1.5, inferredSourcePts: pts("135000") },
       playbackStop: { inPts: pts("90000"), outPts: pts("180000"), phase: "playing" },
-      programRun: { action: "program", part: 1, count: 2 },
+      programRun: {
+        action: "program",
+        part: 1,
+        count: 2,
+        piece: {
+          segmentId: "a",
+          clipId: "c1",
+          sourceId: "s1",
+          inPts: pts("90000"),
+          outPts: pts("180000"),
+          position: 0,
+        },
+      },
     };
   };
   const endProgramPlay = vi.fn(() => {

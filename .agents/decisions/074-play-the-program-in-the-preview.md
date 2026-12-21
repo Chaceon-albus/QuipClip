@@ -4,6 +4,7 @@
 - Date: 2026-11-27
 - Deciders: capric98
 - Amends: ADR 003, ADR 022, ADR 026, ADR 052
+- Amended by: ADR 085
 
 ## Context
 
@@ -338,6 +339,13 @@ a join is 拼接处.
 
 The playhead and the timecode show the position on the sequence, as in each other play. No
 part of the interface gets a time axis of the program.
+
+(Changed on 2026-12-21.) ADR 085 shows the subtitle of the frame on the preview, so the state of
+a run also gives the piece of the program from which the part comes: its segment, its clip, its
+source, its In and Out PTS, and its position. The In and the Out are those of the whole piece,
+also for a head or a tail of Play Joins. The position counts from 0 all pieces of all segments of
+the program in the export order. It does not depend on the segment at which the run starts, or on
+the parts that the list leaves out.
 
 ## Rejected alternatives
 

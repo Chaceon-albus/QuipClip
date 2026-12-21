@@ -107,7 +107,7 @@ function BoundaryBadge({
  *   notice shows, and the badges hide. The buffering spinner is in the bottom-right corner,
  *   and it shows only while playback waits for data, when no badge shows. The typed timecode
  *   is under the frame, and its error at the bottom-left edge of the picture. The badges are
- *   drawn below the notices and the spinner.
+ *   drawn below the notices and the spinner, and over the subtitle (`SubtitleOverlay`).
  *
  * The caller keys the component on the source, so a new source starts with no badge.
  */

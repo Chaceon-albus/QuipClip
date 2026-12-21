@@ -161,6 +161,7 @@ import {
   type FrameExportState,
 } from "@/features/frameExport";
 import { createSourceLifecycleGuard, formatPreviewTotalDuration } from "./previewFrame";
+import { SubtitleOverlay } from "./SubtitleOverlay";
 import { PreviewTimecode } from "./PreviewTimecode";
 import { previewElementKey, previewSequenceGeneration } from "./previewElementKey";
 
@@ -853,7 +854,7 @@ export function PreviewPane() {
   const frameStyle = previewFrameStyle(frameAspectRatio);
   // The box of the picture inside the frame. It is smaller than the frame on one axis when the
   // picture is wider or taller than the limits of the frame ratio, and the element then adds
-  // bars. The In and Out badges take this box, so they stay on the picture.
+  // bars. The subtitle and the In and Out badges take this box, so they stay on the picture.
   const pictureBoxStyle = previewPictureBoxStyle(
     previewPictureBox(frameRatio, frameAspectRatio),
   );
@@ -1877,10 +1878,14 @@ export function PreviewPane() {
 
           {media && (
             <>
+              {/* The subtitle of the frame, near the bottom of the picture box (ADR 085). It
+                  comes first, so the badges, the spinner and the notices are drawn over it. */}
+              {!decodeFailed && <SubtitleOverlay pictureBoxStyle={pictureBoxStyle} />}
+
               {/* The In and Out badges, in the top-left corner of the picture box. They hide
                   while a notice shows, because the notices stack from the same corner. They
-                  come first, so the spinner and the notices are drawn over them. Keyed on the
-                  source, so a source change starts them again with no badge. */}
+                  come before the spinner and the notices, which are drawn over them. Keyed on
+                  the source, so a source change starts them again with no badge. */}
               {!decodeFailed && (
                 <PreviewBoundaryBadges
                   key={`boundary-${sourceRevisionKey}`}

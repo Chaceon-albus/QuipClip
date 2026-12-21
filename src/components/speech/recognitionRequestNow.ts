@@ -9,7 +9,10 @@
  *
  * The Recognize Speech dialog reads it to admit a recognition and to make its request. The test
  * of a current result reads it too (`isRecognitionResultCurrent`): `readRecognitionScopeNow` for a
- * test at one moment, and `useRecognitionResultCurrent` for a control that follows the stores.
+ * test at one moment, and `useRecognitionResultCurrent` for a control that follows the stores. The
+ * subtitle on the preview tests for each frame of a program play, so it has a test that keeps the
+ * key of the request (`createRecognitionResultCurrentTest`), and `subscribeRecognitionStoreFacts`
+ * tells it when a fact of the request changes.
  *
  * The duration that the Recognize Speech dialog shows is the shown total of the marked segments
  * of the export, as the summary sentence of the export setup step and the Export tooltip show it
@@ -43,9 +46,11 @@ import type { TimecodeFormat } from "@/lib/timecode";
 import type { RecognitionScope } from "@/features/speech/recognition/types";
 import {
   isRecognitionResultCurrent,
+  recognitionAudioKey,
   recognitionRequestPieces,
   recognitionResultStore,
   type RecognitionRequestPiece,
+  type SpeechRecognitionResult,
 } from "@/features/speech/result";
 import {
   formatSegmentTotal,
@@ -166,6 +171,86 @@ export function readRecognitionStoreFacts(): RecognitionStoreFacts {
     audioOverrides: audioOverrideStore.getState().overrides,
     settings: settingsStore.getState().settings,
     settingsStatus: settingsStore.getState().status,
+  };
+}
+
+/** The facts that `recognitionRequestOf` reads, as one list. */
+function factValues(facts: RecognitionStoreFacts): readonly unknown[] {
+  const { timeline } = facts;
+  return [
+    timeline.clips,
+    timeline.sequenceSegments,
+    timeline.sequenceSources,
+    timeline.segments,
+    timeline.sourceId,
+    facts.sources,
+    facts.media,
+    facts.audioOverrides,
+    facts.settings,
+    facts.settingsStatus,
+  ];
+}
+
+/** True when two lists of `factValues` hold the same values. */
+function sameFactValues(left: readonly unknown[], right: readonly unknown[]): boolean {
+  return left.every((value, index) => Object.is(value, right[index]));
+}
+
+/**
+ * Calls `listener` after each change of a fact that the request of a recognition reads
+ * (`readRecognitionStoreFacts`), and so after each change that can make a result current or not
+ * current. A change of another field of the stores, such as the selection, does not call it.
+ * Returns the function that ends the subscription.
+ */
+export function subscribeRecognitionStoreFacts(listener: () => void): () => void {
+  let values = factValues(readRecognitionStoreFacts());
+  const check = (): void => {
+    const next = factValues(readRecognitionStoreFacts());
+    if (!sameFactValues(next, values)) {
+      values = next;
+      listener();
+    }
+  };
+  const ends = [
+    timelineStore.subscribe(check),
+    mediaStore.subscribe(check),
+    attachedMediaStore.subscribe(check),
+    audioOverrideStore.subscribe(check),
+    settingsStore.subscribe(check),
+  ];
+  return () => {
+    for (const end of ends) {
+      end();
+    }
+  };
+}
+
+/**
+ * Creates a test of whether a result is current now, for a caller that asks very often. It gives
+ * the answer of `isRecognitionResultCurrent` for the request of the stores, and it builds that
+ * request and its key only when a fact of the stores is another value than at the last call.
+ *
+ * The test keeps the key of the request and no result: the page keeps at most one result, and a
+ * removed result must not stay here.
+ *
+ * @param readFacts The facts of the stores now. The stores of this page by default.
+ */
+export function createRecognitionResultCurrentTest(
+  readFacts: () => RecognitionStoreFacts = readRecognitionStoreFacts,
+): (result: SpeechRecognitionResult) => boolean {
+  let known: {
+    readonly values: readonly unknown[];
+    /** The key of the audio of the request, or null when the request has no scope. */
+    readonly audioKey: string | null;
+  } | null = null;
+  return (result) => {
+    const facts = readFacts();
+    const values = factValues(facts);
+    if (known === null || !sameFactValues(values, known.values)) {
+      const { scope } = recognitionRequestOf(facts);
+      known = { values, audioKey: scope === null ? null : recognitionAudioKey(scope) };
+    }
+    return known.audioKey === result.audioKey;
   };
 }
 
