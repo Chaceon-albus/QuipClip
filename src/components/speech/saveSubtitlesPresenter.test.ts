@@ -1,30 +1,34 @@
 /**
  * The texts and the states of Save Subtitles (ADR 091, ADR 026, ADR 011): the item of the title bar,
  * the button of the Recognize Speech dialog, and a message in both catalogs for each form of the
- * file and for each failure code.
+ * file, for each reason that disables Edited video and for each failure code.
  */
 
 import { describe, expect, it } from "vitest";
 import { en } from "@/i18n/locales/en";
 import { zhCN } from "@/i18n/locales/zh-CN";
+import {
+  MAX_EXPORT_INPUTS,
+  MAX_EXPORT_PIECES,
+} from "@/features/export/sequenceRequest";
+import { PIECE_STARTS_FAILURE_CODES } from "@/features/speech/pieceStarts/types";
 import { SUBTITLE_SAVE_FAILURE_CODES } from "@/features/speech/subtitles/types";
 import type { RecognizeSpeechPhase } from "./recognizeSpeechDialogController";
-import type { SubtitledVideo } from "./saveSubtitlesModel";
+import { EDITED_VIDEO_BLOCKS, SUBTITLE_FORMS } from "./saveSubtitlesModel";
 import {
+  EDITED_VIDEO_BLOCK_KEYS,
+  PIECE_STARTS_ERROR_KEYS,
   presentSaveSubtitlesButton,
   presentSaveSubtitlesMenuItem,
+  saveSubtitlesFailureKey,
   SUBTITLE_FORM_KEYS,
   SUBTITLE_SAVE_ERROR_KEYS,
   SUBTITLE_SAVE_ERROR_TITLE_KEY,
+  VIDEOS_WITHOUT_SUBTITLES_KEY,
 } from "./saveSubtitlesPresenter";
-import { testImported, testResult } from "./speechTestSupport";
+import { testVideo } from "./speechTestSupport";
 
-const VIDEO_A: SubtitledVideo = {
-  sourceId: "A",
-  name: "a.mp4",
-  result: testResult(testImported("/a.mp4", 10, 1)),
-  formatStartTime: null,
-};
+const VIDEO_A = testVideo("A");
 
 const FINISHED: RecognizeSpeechPhase = {
   kind: "ended",
@@ -132,12 +136,52 @@ describe("the button Save Subtitles… of the Recognize Speech dialog", () => {
   });
 });
 
+describe("the message of a failure", () => {
+  it("comes from the codes of the command that failed", () => {
+    // Both commands have this code.
+    const failure = { code: "commandExecutionFailed", detail: null } as const;
+    expect(saveSubtitlesFailureKey({ step: "starts", ...failure })).toBe(
+      "pieceStartsError.commandExecutionFailed",
+    );
+    expect(saveSubtitlesFailureKey({ step: "file", ...failure })).toBe(
+      "subtitleSaveError.commandExecutionFailed",
+    );
+  });
+
+  it("does not say that an export stopped, in both languages", () => {
+    for (const code of PIECE_STARTS_FAILURE_CODES) {
+      const key = PIECE_STARTS_ERROR_KEYS[code];
+      expect(messageAt(en, key), key).not.toMatch(/export stopped|prepare the export/);
+      expect(messageAt(zhCN, key), key).not.toMatch(/导出已停止|导出准备/);
+    }
+  });
+});
+
+describe("the messages of the limits of an export", () => {
+  it("name the limit, and do not say that too many segments are marked: one segment can pass it", () => {
+    for (const [code, limit] of [
+      ["tooManySegments", MAX_EXPORT_PIECES],
+      ["piecesOutOfOrder", MAX_EXPORT_INPUTS],
+    ] as const) {
+      const key = PIECE_STARTS_ERROR_KEYS[code];
+      for (const catalog of [en, zhCN]) {
+        const message = messageAt(catalog, key);
+        expect(message, key).toContain(` ${limit} `);
+        expect(message, key).not.toMatch(/Too many segments|片段过多/);
+      }
+    }
+  });
+});
+
 describe("the catalogs of Save Subtitles (ADR 011)", () => {
-  it("have a message for each form, each failure code and the texts of the dialog", () => {
+  it("have a message for each form, each reason, each failure code and the texts of the dialog", () => {
     const keys = [
       "saveSubtitles.title",
       "saveSubtitles.description",
       "saveSubtitles.video",
+      "saveSubtitles.forms",
+      "saveSubtitles.preparing",
+      `${VIDEOS_WITHOUT_SUBTITLES_KEY}_other`,
       "common.save",
       "common.cancel",
       "common.close",
@@ -146,11 +190,13 @@ describe("the catalogs of Save Subtitles (ADR 011)", () => {
       "subtitleSaveError.details.hide",
       "titleBar.menu.saveSubtitles",
       "speechRecognition.saveSubtitles",
-      ...Object.values(SUBTITLE_FORM_KEYS).flatMap((form) => [
-        form.name,
-        form.description,
+      ...SUBTITLE_FORMS.flatMap((form) => [
+        SUBTITLE_FORM_KEYS[form].name,
+        SUBTITLE_FORM_KEYS[form].description,
       ]),
+      ...EDITED_VIDEO_BLOCKS.map((reason) => EDITED_VIDEO_BLOCK_KEYS[reason]),
       ...SUBTITLE_SAVE_FAILURE_CODES.map((code) => SUBTITLE_SAVE_ERROR_KEYS[code]),
+      ...PIECE_STARTS_FAILURE_CODES.map((code) => PIECE_STARTS_ERROR_KEYS[code]),
     ];
     for (const catalog of [en, zhCN]) {
       for (const key of keys) {
@@ -161,6 +207,9 @@ describe("the catalogs of Save Subtitles (ADR 011)", () => {
     }
     expect(new Set(Object.values(SUBTITLE_SAVE_ERROR_KEYS)).size).toBe(
       SUBTITLE_SAVE_FAILURE_CODES.length,
+    );
+    expect(new Set(Object.values(PIECE_STARTS_ERROR_KEYS)).size).toBe(
+      PIECE_STARTS_FAILURE_CODES.length,
     );
   });
 

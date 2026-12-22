@@ -1405,11 +1405,32 @@ export const zhCN: TranslationCatalog = {
   saveSubtitles: {
     title: "保存字幕",
     description: "QuipClip 将字幕保存为 SubRip（.srt）文件。",
+    forms: "要保存的字幕",
     video: "视频",
+    preparing: "正在准备字幕…",
+    editedVideo: {
+      name: "成片",
+      description: "只包含已标记片段中的字幕，时间对应导出的视频。",
+      // Chinese selects the `other` plural category for every count, so it has no `_one` form.
+      videosWithoutSubtitles_other: "已标记片段中有 {{count}} 个视频没有字幕。",
+      block: {
+        noSegments: "没有标记用于导出的片段。",
+        loadingSettings: "正在读取设置…",
+        settingsFailed: "无法读取设置文件。请打开“设置”修复或重置设置文件。",
+        noPreset:
+          "QuipClip 没有可用的导出预设。计算导出视频的时间需要导出预设。请在“设置”的“导出预设”标签页中添加预设。",
+        noScope: "QuipClip 当前无法计算导出视频的时间。",
+        noSubtitles: "已标记的片段中没有字幕。",
+      },
+    },
     originalVideo: {
       name: "原视频",
       description: "包含该视频的全部字幕，时间对应原视频。",
     },
+  },
+  videoLabel: {
+    folder: "{{name}}（{{folder}}）",
+    clip: "{{name}}（第 {{number}} 个视频，{{folder}}）",
   },
   subtitleSaveError: {
     title: "无法保存字幕",
@@ -1424,6 +1445,24 @@ export const zhCN: TranslationCatalog = {
     commandExecutionFailed: "无法完成保存字幕的命令。",
     invalidResponse: "保存字幕的命令返回了无法识别的结果。",
     unknown: "保存字幕时发生未知错误。",
+  },
+  pieceStartsError: {
+    invalidRequest: "计算导出视频时间的请求无效。",
+    noAudio: "已标记的片段没有音频，因此无法计算字幕的时间。",
+    preparationTimedOut:
+      "无法在限定时间内计算导出视频的时间。某个驱动器或共享位置可能没有响应。",
+    tooManySegments:
+      "已标记的片段共有超过 256 个部分，而一次导出最多拼接 256 个部分。跨越多个视频的片段在每个视频中各有一个部分。请移除或缩短一些片段。",
+    invalidSources: "计算导出视频时间的请求与其源文件不一致。",
+    invalidSegmentCount: "计算导出视频时间的请求给出的片段数量有误。",
+    invalidSegment: "无法计算已标记的片段在导出视频中的时间。",
+    audioGapTooLong:
+      "已标记的片段中有些部分位于源音频开始之前。QuipClip 必须把其中一些部分的静音保存在内存中，这些静音合计超过 60 秒，会占用过多内存。请从片段中去掉这些部分。",
+    commandExecutionFailed: "无法完成计算导出视频时间的命令。",
+    piecesOutOfOrder:
+      "已标记的片段重复使用视频同一部分的次数过多，或其顺序与视频中的顺序相差太大。一次导出最多读取 85 组按源内顺序排列的部分。请移除或缩短一些片段。",
+    tooManySources: "已标记的片段使用的源文件过多。",
+    invalidResponse: "计算导出视频时间的命令返回了无法识别的结果。",
   },
   speechRecognitionError: {
     unsupportedTarget: "语音识别仅在 macOS 上可用。",

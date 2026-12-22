@@ -1,6 +1,10 @@
 /**
- * What Save Subtitles can save, and the request of each form of the file (ADR 091, "Save
- * Subtitles").
+ * What Save Subtitles can save, the form that its dialog selects, and the request of each form of
+ * the file (ADR 091, "Save Subtitles").
+ *
+ * The form `editedVideo` saves the cues inside the marked segments, with the times of the export.
+ * `editedVideoChoiceOf` says whether the dialog can offer it now, or why not. Its cues need the
+ * starts of the pieces, which Rust gives after the click on Save (`editedVideoRequest`).
  *
  * The form `originalVideo` saves all cues of one video, with the times of that video. Its videos
  * are the sources of the clips on the timeline that have a result with a cue, each one once, in
@@ -8,31 +12,40 @@
  * Recognize Speech dialog are enabled by the same list.
  *
  * A player counts from the start of the container, and a cue counts from the first video frame. So
- * the form adds one offset to the two times of each cue (`originalVideoOffsetMs`).
+ * the form `originalVideo` adds one offset to the two times of each cue (`originalVideoOffsetMs`).
  *
  * The module has no React, DOM or store dependency.
  */
 
 import type { AudioStreamOverride } from "@/features/media/audioStream";
 import type { ImportMediaResult } from "@/features/media/types";
+import {
+  editedVideoCues,
+  editedVideoParts,
+  type EditedVideoPart,
+} from "@/features/speech/editedVideo";
+import type { PieceStartsRequest } from "@/features/speech/pieceStarts/types";
 import { resultOfSource } from "@/features/speech/result/result";
 import type { SpeechRecognitionResult } from "@/features/speech/result/types";
 import { subtitleFileNameFor } from "@/features/speech/subtitles/fileName";
 import type { SaveSubtitlesRequest } from "@/features/speech/subtitles/types";
+import { videoLabelsOf, type VideoLabel } from "@/features/speech/videoLabel";
 import { ptsToBigInt } from "@/lib/time";
 import type { Clip, Rational } from "@/types/project";
+import type { EditedVideoNow } from "./editedVideoRequest";
 
-/** The forms of the file. */
-export type SubtitleForm = "originalVideo";
+/** The forms of the file, in the order in which the dialog shows them. */
+export const SUBTITLE_FORMS = ["editedVideo", "originalVideo"] as const;
 
-/** The form that the dialog selects at its open. */
-export const DEFAULT_SUBTITLE_FORM: SubtitleForm = "originalVideo";
+export type SubtitleForm = (typeof SUBTITLE_FORMS)[number];
 
 /** A video on the timeline that has a result with a cue. */
 export interface SubtitledVideo {
   readonly sourceId: string;
   /** The name of the file of the video. */
   readonly name: string;
+  /** The label that tells the video apart from the other videos on the timeline. */
+  readonly label: VideoLabel;
   /** The result that the source has now. It has a cue. */
   readonly result: SpeechRecognitionResult;
   /** The start time of the container (`formatStartTime` of the probe), or null. */
@@ -53,19 +66,22 @@ export interface SubtitledVideoFacts {
 export function subtitledVideosOf(facts: SubtitledVideoFacts): SubtitledVideo[] {
   const videos: SubtitledVideo[] = [];
   const seen = new Set<string>();
+  const labels = videoLabelsOf(facts);
   for (const { sourceId } of facts.clips) {
     if (seen.has(sourceId)) {
       continue;
     }
     seen.add(sourceId);
     const media = facts.sources[sourceId];
+    const label = labels.get(sourceId);
     const result = resultOfSource(facts.results, media, facts.audioOverrides[sourceId]);
-    if (media === undefined || result === null || result.cues.length === 0) {
+    if (label === undefined || result === null || result.cues.length === 0) {
       continue;
     }
     videos.push({
       sourceId,
       name: media.fileName,
+      label,
       result,
       formatStartTime: media.probe.formatStartTime ?? null,
     });
@@ -120,7 +136,7 @@ export function originalVideoOffsetMs(
 }
 
 /** The request of the form Original video for `video`. */
-function originalVideoRequest(video: SubtitledVideo): SaveSubtitlesRequest {
+export function originalVideoRequest(video: SubtitledVideo): SaveSubtitlesRequest {
   const offsetMs = originalVideoOffsetMs(video);
   return {
     // The request keeps only the three keys of a cue that Rust takes.
@@ -133,16 +149,113 @@ function originalVideoRequest(video: SubtitledVideo): SaveSubtitlesRequest {
   };
 }
 
+/** Why the dialog cannot offer the edited video, in the order in which the dialog tests them. */
+export const EDITED_VIDEO_BLOCKS = [
+  "noSegments",
+  "loadingSettings",
+  "settingsFailed",
+  "noPreset",
+  "noScope",
+  "noSubtitles",
+] as const;
+
+export type EditedVideoBlock = (typeof EDITED_VIDEO_BLOCKS)[number];
+
+/** What the dialog can do with the form Edited video now. */
+export type EditedVideoChoice = {
+  /**
+   * The number of the videos of the marked segments that have no result with a cue. It is known for
+   * each reason of a blocked choice, because it needs no preset.
+   */
+  readonly videosWithoutSubtitles: number;
+} & (
+  | { readonly kind: "blocked"; readonly reason: EditedVideoBlock }
+  | {
+      readonly kind: "ready";
+      /** The request of `export_piece_starts`. */
+      readonly scope: PieceStartsRequest;
+      /** The parts of the cues in the pieces of `scope` (`editedVideoParts`). Never empty. */
+      readonly parts: readonly EditedVideoPart[];
+    }
+);
+
 /**
- * The request of `save_subtitles` for the form `form`, or null when the form has nothing to save.
- * `video` is the selected video (`selectedVideoOf`).
+ * What the dialog can do with the edited video `edited`. `videos` holds the videos on the timeline
+ * that have a result with a cue (`subtitledVideosOf`), from the same moment.
  */
-export function saveSubtitlesRequestOf(
-  form: SubtitleForm,
-  video: SubtitledVideo | null,
-): SaveSubtitlesRequest | null {
-  switch (form) {
-    case "originalVideo":
-      return video === null ? null : originalVideoRequest(video);
+export function editedVideoChoiceOf(
+  { segmentCount, sourceIds, presetState, scope, pieces }: EditedVideoNow,
+  videos: readonly SubtitledVideo[],
+): EditedVideoChoice {
+  const results = new Map(videos.map(({ sourceId, result }) => [sourceId, result]));
+  const videosWithoutSubtitles = sourceIds.filter((id) => !results.has(id)).length;
+  const blocked = (reason: EditedVideoBlock): EditedVideoChoice => ({
+    kind: "blocked",
+    reason,
+    videosWithoutSubtitles,
+  });
+  if (segmentCount === 0) {
+    return blocked("noSegments");
   }
+  switch (presetState) {
+    case "loading":
+      return blocked("loadingSettings");
+    case "failed":
+      return blocked("settingsFailed");
+    case "none":
+      return blocked("noPreset");
+    case "ready":
+      break;
+  }
+  if (scope === null || pieces === null) {
+    return blocked("noScope");
+  }
+  const parts = editedVideoParts(pieces, results);
+  return parts.length === 0
+    ? blocked("noSubtitles")
+    : { kind: "ready", scope, parts, videosWithoutSubtitles };
+}
+
+/**
+ * The request of the form Edited video for `parts`. `starts` holds the start of each piece, as
+ * `export_piece_starts` gives them for the scope of the same choice.
+ */
+export function editedVideoRequest(
+  parts: readonly EditedVideoPart[],
+  starts: readonly number[],
+  suggestedName: string | null,
+): SaveSubtitlesRequest {
+  return { cues: editedVideoCues(parts, starts), suggestedName };
+}
+
+/** What Save Subtitles can save now: the facts of each form, from one read of the stores. */
+export interface SaveSubtitlesOffer {
+  readonly editedVideo: EditedVideoChoice;
+  /** The videos of the form Original video (`subtitledVideosOf`). */
+  readonly videos: readonly SubtitledVideo[];
+}
+
+/** True when the dialog can offer `form`. The other forms are disabled. */
+export function isFormEnabled(form: SubtitleForm, offer: SaveSubtitlesOffer): boolean {
+  switch (form) {
+    case "editedVideo":
+      return offer.editedVideo.kind === "ready";
+    case "originalVideo":
+      return offer.videos.length > 0;
+  }
+}
+
+/**
+ * The form that the dialog selects: the choice of the user (`chosen`) while the dialog can offer
+ * it. With no choice, or when the choice is disabled, it is Edited video when it is enabled, and
+ * Original video otherwise.
+ */
+export function selectedFormOf(
+  chosen: SubtitleForm | null,
+  offer: SaveSubtitlesOffer,
+): SubtitleForm {
+  if (chosen !== null && isFormEnabled(chosen, offer)) {
+    return chosen;
+  }
+  return isFormEnabled("editedVideo", offer) ? "editedVideo" : "originalVideo";
 }

@@ -2059,18 +2059,66 @@ export const en = {
         "QuipClip cannot find the length of this video, so it cannot recognize the speech.",
     },
   },
-  // The Save Subtitles dialog (ADR 091). Its Save button opens the save dialog of the system. A
-  // failure shows in the dialog with the texts of `subtitleSaveError`.
+  // The Save Subtitles dialog (ADR 091). It has one radio button for each form of the file. Its
+  // Save button opens the save dialog of the system. A failure shows in the dialog with the texts
+  // of `subtitleSaveError` or `pieceStartsError`.
   saveSubtitles: {
     title: "Save Subtitles",
     description: "QuipClip saves the subtitles as a SubRip (.srt) file.",
+    // The accessible name of the group of the two radio buttons, "Edited video" and "Original
+    // video".
+    forms: "Subtitles to save",
     // The label of the name of the video, or of the list of the videos that have subtitles.
     video: "Video",
+    // Under the forms, after a click on Save for the edited video, while QuipClip computes the
+    // times of the marked segments in the exported video. The save dialog of the system opens
+    // after it.
+    preparing: "Preparing the subtitles…",
+    // The form of the file that has the subtitles in the marked segments, with the times of the
+    // video that an export of these segments gives.
+    editedVideo: {
+      name: "Edited video",
+      description:
+        "Only the subtitles in the marked segments, with the times of the exported video.",
+      // A note under the description. {{count}} is the number of the videos that the marked
+      // segments use and that have no subtitles: the user did not recognize the speech in them,
+      // or the recognition found none.
+      videosWithoutSubtitles_one:
+        "{{count}} video in the marked segments has no subtitles.",
+      videosWithoutSubtitles_other:
+        "{{count}} videos in the marked segments have no subtitles.",
+      // Why the user cannot select this form. The reason is under the description.
+      block: {
+        noSegments: "No segments are marked for export.",
+        // While the main window has no settings and reads the settings file.
+        loadingSettings: "Reading the settings…",
+        // The read of the settings file failed, and the main window has no settings.
+        settingsFailed:
+          "QuipClip could not read the settings file. Open Settings to repair or reset the settings file.",
+        // The setup step of the export uses the active preset, or the first preset when no
+        // active preset is in the library. "Export Presets" is `settings.tab.presets`.
+        noPreset:
+          "QuipClip has no export preset to use. QuipClip needs an export preset to compute the times of the exported video. Add a preset on the Export Presets tab of Settings.",
+        // The page cannot build the request of the export from the timeline and the files.
+        noScope: "QuipClip cannot compute the times of the exported video now.",
+        noSubtitles: "The marked segments have no subtitles.",
+      },
+    },
     // The form of the file that has all subtitles of one video, with the times of that video.
     originalVideo: {
       name: "Original video",
       description: "All subtitles of the video, with the times of the original video.",
     },
+  },
+  // The text that tells a video apart from another video with the same file name, in the list of
+  // the Save Subtitles dialog (ADR 091). {{name}} is the file name, such as "interview.mp4", and
+  // {{folder}} is the name of the folder that holds the file. {{number}} is the place of the first
+  // clip of the video on the timeline, from 1. `clip` is for videos whose folders also have the
+  // same name. Each text must start with {{name}}. The closed list has one line: it shortens the
+  // name first, and it also shortens a long rest of the text. The open list shows the whole text.
+  videoLabel: {
+    folder: "{{name}} ({{folder}})",
+    clip: "{{name}} (clip {{number}}, {{folder}})",
   },
   // The failures of Save Subtitles (ADR 085, ADR 011), in the Save Subtitles dialog. `title` is
   // the first line. The keys below `details` are the failure codes. The diagnostic text shows in
@@ -2097,6 +2145,49 @@ export const en = {
     invalidResponse:
       "The command that saves the subtitles gave a result that QuipClip does not recognize.",
     unknown: "An unknown error occurred while QuipClip saved the subtitles.",
+  },
+  // The failures of the step before the save of the edited video (ADR 091, ADR 011): QuipClip asks
+  // for the start of each marked segment in the exported video. They show under
+  // `subtitleSaveError.title`. The failures with the same meaning in an export show their message
+  // under `exportError`. The page makes the request itself. Some messages therefore tell of a fault
+  // of the request that the user cannot correct.
+  pieceStartsError: {
+    // The request has the wrong form, or a setting of the export preset is not valid.
+    invalidRequest: "The request for the times of the exported video is not valid.",
+    // No marked segment has audio, or the audio streams of their videos are empty.
+    noAudio:
+      "The marked segments have no audio, so QuipClip cannot compute the times of the subtitles.",
+    preparationTimedOut:
+      "QuipClip could not compute the times of the exported video in time. A drive or a network share might not be answering.",
+    // 256 is MAX_EXPORT_PIECES of the Rust export module (`MAX_EXPORT_PIECES` in
+    // `sequenceRequest.ts`). A segment that crosses the end of a clip gives one part for each clip,
+    // so one segment can give the code.
+    tooManySegments:
+      "The marked segments have more than 256 parts, and one export joins at most 256 parts. A segment over several clips has one part in each clip. Remove some of the segments, or make them shorter.",
+    invalidSources:
+      "The request for the times of the exported video does not match its source files.",
+    invalidSegmentCount:
+      "The request for the times of the exported video gives a wrong number of segments.",
+    // Rust gives it when it cannot make the plan of the export: for example, when it cannot compute
+    // the times of a segment.
+    invalidSegment:
+      "QuipClip could not compute the times of the marked segments in the exported video.",
+    // 60 is MAX_HELD_AUDIO_SILENCE_SECONDS of the Rust export module, as in
+    // `exportError.audioGapTooLong`. Here it counts only the silence before the start of the audio
+    // of a video.
+    audioGapTooLong:
+      "Some parts of the marked segments are before the start of the source audio. QuipClip must keep the silence for some of these parts in memory, and that silence is more than 60 seconds in total. That uses too much memory. Remove these parts from the segments.",
+    // The command did not reach its end.
+    commandExecutionFailed:
+      "QuipClip could not complete the command that computes the times of the exported video.",
+    // 85 is MAX_EXPORT_INPUTS of the Rust export module (`inputs.rs`, copied in
+    // `sequenceRequest.ts`). In a group, each part comes after the part before it in the same
+    // source file. One segment over many clips of one video can give the code.
+    piecesOutOfOrder:
+      "The marked segments use the same part of a video too many times, or in an order that is too different from the order of the video. One export can read at most 85 groups of parts that follow the order of their source. Remove some of the segments, or make them shorter.",
+    tooManySources: "The marked segments use too many source files.",
+    invalidResponse:
+      "The command that computes the times of the exported video gave a result that QuipClip does not recognize.",
   },
   // The failures of a recognition of speech (ADR 085, ADR 011) that are not failures of the
   // export preparation with the same meaning. Those show their message under `exportError` or

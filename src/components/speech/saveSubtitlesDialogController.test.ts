@@ -1,6 +1,8 @@
 /** The state model of the Save Subtitles dialog (ADR 091, "Save Subtitles"). */
 
 import { describe, expect, it, vi } from "vitest";
+import type { PieceStartsResult } from "@/features/speech/pieceStarts/client";
+import type { PieceStartsRequest } from "@/features/speech/pieceStarts/types";
 import type { SubtitleSaveResult } from "@/features/speech/subtitles/client";
 import type { SaveSubtitlesRequest } from "@/features/speech/subtitles/types";
 import {
@@ -8,70 +10,128 @@ import {
   createSaveSubtitlesDialogStore,
   isSaveSubtitlesDialogOpen,
 } from "./saveSubtitlesDialogController";
-import type { SubtitledVideo } from "./saveSubtitlesModel";
-import { testImported, testResult } from "./speechTestSupport";
+import type { EditedVideoChoice, SaveSubtitlesOffer } from "./saveSubtitlesModel";
+import { pts, testPreset, testVideo } from "./speechTestSupport";
 
-/** A video of the source `sourceId` with one cue whose text is the id. */
-function videoOf(sourceId: string): SubtitledVideo {
-  const name = `${sourceId.toLowerCase()}.mp4`;
-  return {
-    sourceId,
-    name,
-    result: testResult(testImported(`/${name}`, 10, 1), {
-      cues: [{ startMs: 0, endMs: 1000, text: sourceId }],
-    }),
-    formatStartTime: null,
-  };
-}
-
+/** The request of Original video for the video `testVideo(sourceId)`. */
 const requestOf = (sourceId: string): SaveSubtitlesRequest => ({
   cues: [{ startMs: 0, endMs: 1000, text: sourceId }],
   suggestedName: `${sourceId.toLowerCase()}.srt`,
 });
 
+/** The read of the settings runs, so the dialog cannot offer the edited video. */
+const LOADING: EditedVideoChoice = {
+  kind: "blocked",
+  reason: "loadingSettings",
+  videosWithoutSubtitles: 0,
+};
+
+const SCOPE: PieceStartsRequest = {
+  sources: [],
+  pieces: [
+    { sourceId: "A", inPts: pts("0"), outPts: pts("2000") },
+    { sourceId: "A", inPts: pts("5000"), outPts: pts("7000") },
+  ],
+  segmentCount: 2,
+  preset: testPreset(),
+};
+
+/** An edited video of two pieces, with one part whose text is `text` in the second one. */
+const readyWith = (text: string): EditedVideoChoice => ({
+  kind: "ready",
+  scope: SCOPE,
+  parts: [
+    { text, firstPiece: 1, startInPieceMs: 100, lastPiece: 1, endInPieceMs: 900 },
+  ],
+  videosWithoutSubtitles: 0,
+});
+
+/** The starts of the two pieces of `SCOPE`. */
+const STARTS: PieceStartsResult = { kind: "starts", starts: [0, 2.0005] };
+
+/** The request of `readyWith(text)` with `STARTS`. */
+const editedRequestOf = (text: string): SaveSubtitlesRequest => ({
+  cues: [{ startMs: 2101, endMs: 2901, text }],
+  suggestedName: "talk.srt",
+});
+
+/** The dialog after an open. */
 const OPEN = {
   kind: "open",
-  form: "originalVideo",
+  form: null,
   sourceId: null,
-  saving: false,
+  saving: null,
   failure: null,
 } as const;
+/** The dialog with the video `B` chosen in the list. */
+const OPEN_B = { ...OPEN, form: "originalVideo", sourceId: "B" } as const;
 
-function harness(
-  options: { supported?: boolean; videos?: readonly SubtitledVideo[] } = {},
-) {
-  let videos = options.videos ?? [videoOf("A"), videoOf("B")];
-  const answers: {
-    resolve: (answer: SubtitleSaveResult) => void;
+/** The calls of a function that answers when the test says so. */
+function answers<Request, Answer>() {
+  const settle: {
+    resolve: (answer: Answer) => void;
     reject: (error: unknown) => void;
   }[] = [];
-  const save = vi.fn(
-    (_request: SaveSubtitlesRequest) =>
-      new Promise<SubtitleSaveResult>((resolve, reject) => {
-        answers.push({ resolve, reject });
+  const call = vi.fn(
+    (_request: Request) =>
+      new Promise<Answer>((resolve, reject) => {
+        settle.push({ resolve, reject });
       }),
   );
+  return { call, settle };
+}
+
+function harness(
+  options: { supported?: boolean; offer?: Partial<SaveSubtitlesOffer> } = {},
+) {
+  let offer: SaveSubtitlesOffer = {
+    editedVideo: LOADING,
+    videos: [testVideo("A"), testVideo("B")],
+    ...options.offer,
+  };
+  let name = "talk.srt";
+  const starts = answers<PieceStartsRequest, PieceStartsResult>();
+  const files = answers<SaveSubtitlesRequest, SubtitleSaveResult>();
+  const loadSettings = vi.fn();
+  const readOffer = vi.fn(() => offer);
   const store = createSaveSubtitlesDialogStore();
   const dialog = createSaveSubtitlesDialog({
     store,
     isSupported: () => options.supported ?? true,
-    readVideos: () => videos,
-    save,
+    loadSettings,
+    readOffer,
+    readEditedVideoName: () => name,
+    readStarts: starts.call,
+    save: files.call,
   });
   return {
     dialog,
-    save,
-    answers,
+    loadSettings,
+    readOffer,
+    readStarts: starts.call,
+    starts: starts.settle,
+    save: files.call,
+    files: files.settle,
     phase: () => store.getState().phase,
     isOpen: () => isSaveSubtitlesDialogOpen(store.getState()),
-    setVideos: (next: readonly SubtitledVideo[]) => {
-      videos = next;
+    setOffer: (next: Partial<SaveSubtitlesOffer>) => {
+      offer = { ...offer, ...next };
+    },
+    setName: (next: string) => {
+      name = next;
     },
   };
 }
 
+/** A harness whose page can save the edited video, with the dialog open. */
+function editedHarness() {
+  const h = harness({ offer: { editedVideo: readyWith("one") } });
+  h.dialog.open();
+  return h;
+}
+
 describe("the open of the dialog", () => {
-  it("selects the first video, or the video of the caller", () => {
+  it("selects the first video, or the video of the caller, with no choice of a form", () => {
     const h = harness();
     expect(h.isOpen()).toBe(false);
     h.dialog.open();
@@ -86,8 +146,26 @@ describe("the open of the dialog", () => {
     expect(h.phase()).toEqual({ ...OPEN, sourceId: "B" });
   });
 
+  it("forgets the choice of the last open", () => {
+    const h = harness();
+    h.dialog.open();
+    h.dialog.chooseVideo("B");
+    h.dialog.close();
+    h.dialog.open();
+    expect(h.phase()).toEqual(OPEN);
+  });
+
+  it("reads the settings when it opens, and not when it does not open", () => {
+    const h = harness();
+    h.dialog.open("C");
+    expect(h.loadSettings).not.toHaveBeenCalled();
+    h.dialog.open();
+    h.dialog.open();
+    expect(h.loadSettings).toHaveBeenCalledTimes(1);
+  });
+
   it("does nothing when no video has a subtitle: the native menu keeps its item enabled", () => {
-    const h = harness({ videos: [] });
+    const h = harness({ offer: { videos: [] } });
     h.dialog.open();
     h.dialog.open("A");
     expect(h.phase()).toEqual({ kind: "closed" });
@@ -103,10 +181,11 @@ describe("the open of the dialog", () => {
     const h = harness({ supported: false });
     h.dialog.open();
     expect(h.phase()).toEqual({ kind: "closed" });
+    expect(h.loadSettings).not.toHaveBeenCalled();
   });
 });
 
-describe("Save", () => {
+describe("Save of the original video", () => {
   it("sends the first video with no choice, and the chosen video after a choice", () => {
     const first = harness();
     first.dialog.open();
@@ -116,17 +195,26 @@ describe("Save", () => {
     const second = harness();
     second.dialog.open();
     second.dialog.chooseVideo("B");
-    expect(second.phase()).toEqual({ ...OPEN, sourceId: "B" });
+    expect(second.phase()).toEqual(OPEN_B);
     void second.dialog.save();
     expect(second.save.mock.calls).toEqual([[requestOf("B")]]);
+  });
+
+  it("asks for no starts, also when the edited video is enabled", () => {
+    const h = editedHarness();
+    h.dialog.chooseForm("originalVideo");
+    expect(h.phase()).toEqual({ ...OPEN, form: "originalVideo" });
+    void h.dialog.save();
+    expect(h.readStarts).not.toHaveBeenCalled();
+    expect(h.save.mock.calls).toEqual([[requestOf("A")]]);
   });
 
   it("closes the dialog after a save", async () => {
     const h = harness();
     h.dialog.open("B");
     const saved = h.dialog.save();
-    expect(h.phase()).toEqual({ ...OPEN, sourceId: "B", saving: true });
-    h.answers[0].resolve({ kind: "saved", path: "/work/b.srt" });
+    expect(h.phase()).toEqual({ ...OPEN, sourceId: "B", saving: "file" });
+    h.files[0].resolve({ kind: "saved", path: "/work/b.srt" });
     await saved;
     expect(h.phase()).toEqual({ kind: "closed" });
   });
@@ -135,7 +223,7 @@ describe("Save", () => {
     const h = harness();
     h.dialog.open("B");
     const saved = h.dialog.save();
-    h.answers[0].resolve({ kind: "canceled" });
+    h.files[0].resolve({ kind: "canceled" });
     await saved;
     expect(h.phase()).toEqual({ ...OPEN, sourceId: "B" });
   });
@@ -145,12 +233,16 @@ describe("Save", () => {
     h.dialog.open("B");
     const failure = { code: "writeFailed", detail: "disk full" } as const;
     const saved = h.dialog.save();
-    h.answers[0].resolve({ kind: "failed", failure });
+    h.files[0].resolve({ kind: "failed", failure });
     await saved;
-    expect(h.phase()).toEqual({ ...OPEN, sourceId: "B", failure });
+    expect(h.phase()).toEqual({
+      ...OPEN,
+      sourceId: "B",
+      failure: { step: "file", ...failure },
+    });
     const again = h.dialog.save();
-    expect(h.phase()).toEqual({ ...OPEN, sourceId: "B", saving: true });
-    h.answers[1].resolve({ kind: "canceled" });
+    expect(h.phase()).toEqual({ ...OPEN, sourceId: "B", saving: "file" });
+    h.files[1].resolve({ kind: "canceled" });
     await again;
     expect(h.phase()).toEqual({ ...OPEN, sourceId: "B" });
   });
@@ -159,11 +251,11 @@ describe("Save", () => {
     const h = harness();
     h.dialog.open();
     const saved = h.dialog.save();
-    h.answers[0].reject(new Error("lost"));
+    h.files[0].reject(new Error("lost"));
     await saved;
     expect(h.phase()).toEqual({
       ...OPEN,
-      failure: { code: "unknown", detail: null },
+      failure: { step: "file", code: "unknown", detail: null },
     });
   });
 
@@ -173,14 +265,19 @@ describe("Save", () => {
     const saved = h.dialog.save();
     await h.dialog.save();
     h.dialog.chooseVideo("A");
+    h.dialog.chooseForm("editedVideo");
     h.dialog.close();
     expect(h.save).toHaveBeenCalledTimes(1);
-    expect(h.phase()).toEqual({ ...OPEN, sourceId: "B", saving: true });
+    expect(h.phase()).toEqual({ ...OPEN, sourceId: "B", saving: "file" });
     // So a failure always has the dialog that shows it.
     const failure = { code: "permissionDenied", detail: null } as const;
-    h.answers[0].resolve({ kind: "failed", failure });
+    h.files[0].resolve({ kind: "failed", failure });
     await saved;
-    expect(h.phase()).toEqual({ ...OPEN, sourceId: "B", failure });
+    expect(h.phase()).toEqual({
+      ...OPEN,
+      sourceId: "B",
+      failure: { step: "file", ...failure },
+    });
     h.dialog.close();
     expect(h.phase()).toEqual({ kind: "closed" });
   });
@@ -189,9 +286,10 @@ describe("Save", () => {
     const h = harness();
     await h.dialog.save();
     h.dialog.chooseVideo("A");
+    h.dialog.chooseForm("editedVideo");
     expect(h.phase()).toEqual({ kind: "closed" });
     h.dialog.open();
-    h.setVideos([]);
+    h.setOffer({ videos: [] });
     await h.dialog.save();
     expect(h.save).not.toHaveBeenCalled();
     expect(h.phase()).toEqual(OPEN);
@@ -201,17 +299,17 @@ describe("Save", () => {
     const h = harness();
     h.dialog.open();
     h.dialog.chooseVideo("B");
-    h.setVideos([videoOf("A")]);
+    h.setOffer({ videos: [testVideo("A")] });
     await h.dialog.save();
     expect(h.save).not.toHaveBeenCalled();
-    expect(h.phase()).toEqual({ ...OPEN, sourceId: "B" });
+    expect(h.phase()).toEqual(OPEN_B);
   });
 
   it("forgets the failure at the close", async () => {
     const h = harness();
     h.dialog.open();
     const saved = h.dialog.save();
-    h.answers[0].resolve({
+    h.files[0].resolve({
       kind: "failed",
       failure: { code: "invalidRequest", detail: null },
     });
@@ -219,5 +317,161 @@ describe("Save", () => {
     h.dialog.close();
     h.dialog.open();
     expect(h.phase()).toEqual(OPEN);
+  });
+});
+
+describe("Save of the edited video", () => {
+  it("reads the starts of the pieces, sends the cues with the times of the export, and closes", async () => {
+    const h = editedHarness();
+    const saved = h.dialog.save();
+    expect(h.phase()).toEqual({ ...OPEN, saving: "starts" });
+    expect(h.readStarts.mock.calls).toEqual([[SCOPE]]);
+    expect(h.save).not.toHaveBeenCalled();
+    h.starts[0].resolve(STARTS);
+    await vi.waitFor(() => {
+      expect(h.save.mock.calls).toEqual([[editedRequestOf("one")]]);
+    });
+    expect(h.phase()).toEqual({ ...OPEN, saving: "file" });
+    h.files[0].resolve({ kind: "saved", path: "/work/talk.srt" });
+    await saved;
+    expect(h.phase()).toEqual({ kind: "closed" });
+  });
+
+  it("is the save with no choice only while the edited video is enabled", () => {
+    // The end of the read of the settings changes the selection.
+    const h = harness();
+    h.dialog.open();
+    h.setOffer({ editedVideo: readyWith("one") });
+    void h.dialog.save();
+    expect(h.readStarts).toHaveBeenCalledTimes(1);
+    // The choice of the user is disabled, so the dialog selects Original video.
+    const blocked = editedHarness();
+    blocked.dialog.chooseForm("editedVideo");
+    blocked.setOffer({ editedVideo: LOADING });
+    void blocked.dialog.save();
+    expect(blocked.readStarts).not.toHaveBeenCalled();
+    expect(blocked.save.mock.calls).toEqual([[requestOf("A")]]);
+  });
+
+  it("takes all its facts from one read at the click", async () => {
+    const h = editedHarness();
+    h.readOffer.mockClear();
+    void h.dialog.save();
+    // The stores change while Rust computes the starts.
+    h.setOffer({ editedVideo: readyWith("two"), videos: [] });
+    h.setName("other.srt");
+    h.starts[0].resolve(STARTS);
+    await vi.waitFor(() => {
+      expect(h.save.mock.calls).toEqual([[editedRequestOf("one")]]);
+    });
+    expect(h.readOffer).toHaveBeenCalledTimes(1);
+  });
+
+  it("does nothing on a second click or on a choice while the starts are read", async () => {
+    const h = editedHarness();
+    void h.dialog.save();
+    await h.dialog.save();
+    h.dialog.chooseForm("originalVideo");
+    h.dialog.chooseVideo("B");
+    expect(h.readStarts).toHaveBeenCalledTimes(1);
+    expect(h.phase()).toEqual({ ...OPEN, saving: "starts" });
+  });
+
+  it("ignores the starts after a close, and opens no save dialog of the system", async () => {
+    const h = editedHarness();
+    const saved = h.dialog.save();
+    h.dialog.close();
+    expect(h.phase()).toEqual({ kind: "closed" });
+    h.starts[0].resolve(STARTS);
+    await saved;
+    expect(h.save).not.toHaveBeenCalled();
+    expect(h.phase()).toEqual({ kind: "closed" });
+  });
+
+  it("ignores a failure after a close, also in a new open", async () => {
+    const h = editedHarness();
+    const saved = h.dialog.save();
+    h.dialog.close();
+    h.dialog.open();
+    h.starts[0].resolve({
+      kind: "failed",
+      failure: { code: "sourceNotFound", detail: null },
+    });
+    await saved;
+    expect(h.phase()).toEqual(OPEN);
+  });
+
+  it("does not give the answer of an old save to the save of a new open", async () => {
+    const h = editedHarness();
+    const old = h.dialog.save();
+    h.dialog.close();
+    h.dialog.open();
+    h.setOffer({ editedVideo: readyWith("two") });
+    void h.dialog.save();
+    h.starts[0].resolve({ kind: "starts", starts: [0, 99] });
+    await old;
+    // The new save still waits for its own answer.
+    expect(h.save).not.toHaveBeenCalled();
+    expect(h.phase()).toEqual({ ...OPEN, saving: "starts" });
+    h.starts[1].resolve(STARTS);
+    await vi.waitFor(() => {
+      expect(h.save.mock.calls).toEqual([[editedRequestOf("two")]]);
+    });
+  });
+
+  it("does not close the dialog while save_subtitles runs", async () => {
+    const h = editedHarness();
+    void h.dialog.save();
+    h.starts[0].resolve(STARTS);
+    await vi.waitFor(() => {
+      expect(h.save).toHaveBeenCalled();
+    });
+    h.dialog.close();
+    expect(h.phase()).toEqual({ ...OPEN, saving: "file" });
+  });
+
+  it("shows a failure of the starts with its detail, and keeps the choice", async () => {
+    const h = editedHarness();
+    h.dialog.chooseForm("editedVideo");
+    const failure = { code: "ffprobeProcessFailed", detail: "exit code 1" } as const;
+    const saved = h.dialog.save();
+    h.starts[0].resolve({ kind: "failed", failure });
+    await saved;
+    expect(h.save).not.toHaveBeenCalled();
+    expect(h.phase()).toEqual({
+      ...OPEN,
+      form: "editedVideo",
+      failure: { step: "starts", ...failure },
+    });
+    // The next save removes it.
+    void h.dialog.save();
+    expect(h.phase()).toEqual({ ...OPEN, form: "editedVideo", saving: "starts" });
+  });
+
+  it("shows a read of the starts that throws as an unknown failure", async () => {
+    const h = editedHarness();
+    const saved = h.dialog.save();
+    h.starts[0].reject(new Error("lost"));
+    await saved;
+    expect(h.phase()).toEqual({
+      ...OPEN,
+      failure: { step: "starts", code: "unknown", detail: null },
+    });
+  });
+
+  it("shows the refusal of too many cues as a failure of the save", async () => {
+    const h = editedHarness();
+    const failure = {
+      code: "invalidRequest",
+      detail: "the request has 100001 cues, more than 100000",
+    } as const;
+    const saved = h.dialog.save();
+    h.starts[0].resolve(STARTS);
+    await vi.waitFor(() => {
+      expect(h.save).toHaveBeenCalled();
+    });
+    h.files[0].resolve({ kind: "failed", failure });
+    await saved;
+    expect(h.phase()).toEqual({ ...OPEN, failure: { step: "file", ...failure } });
   });
 });

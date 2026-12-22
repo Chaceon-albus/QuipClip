@@ -1,8 +1,8 @@
 /**
  * Test support for the Recognize Speech dialog, the results of the recognitions and Save
  * Subtitles: a settings document with one preset, the sources of a sequence, a timeline store that
- * holds them, imported files, a result, and the facts of the stores that the edited video reads
- * (`editedVideoOf`).
+ * holds them, imported files, a result, a video of Save Subtitles, and the facts of the stores
+ * that the edited video reads (`editedVideoOf`).
  *
  * The sequence has the clips `a1` of source `A` and `b1` of source `B`. The segment `x` lies on
  * `a1`, and the segment `y` starts on `a1` and ends on `b1`, so the export has three pieces:
@@ -18,6 +18,7 @@ import type { Clip, Pts, SequenceSegment, TickCount } from "@/types/project";
 import { recognizedAudioKey } from "@/features/speech/result/result";
 import type { SpeechRecognitionResult } from "@/features/speech/result/types";
 import type { EditedVideoFacts } from "./editedVideoRequest";
+import type { SubtitledVideo } from "./saveSubtitlesModel";
 
 export const pts = (value: string) => value as Pts;
 
@@ -131,6 +132,27 @@ export function testResult(
     videoStartPts: pts("0"),
     videoTimeBase: { n: 1, d: 1000 },
     cues: [{ startMs: 1000, endMs: 2000, text: "one" }],
+    ...overrides,
+  };
+}
+
+/**
+ * A video of Save Subtitles of the source `sourceId`: the file `/<id>.mp4`, with the id in lower
+ * case, and one cue from 0 to 1 s whose text is the id.
+ */
+export function testVideo(
+  sourceId: string,
+  overrides: Partial<SubtitledVideo> = {},
+): SubtitledVideo {
+  const name = `${sourceId.toLowerCase()}.mp4`;
+  return {
+    sourceId,
+    name,
+    label: { name, detail: null },
+    result: testResult(testImported(`/${name}`, 10, 1), {
+      cues: [{ startMs: 0, endMs: 1000, text: sourceId }],
+    }),
+    formatStartTime: null,
     ...overrides,
   };
 }

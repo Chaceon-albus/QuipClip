@@ -36,16 +36,14 @@ export function editedVideoScopeOf(scope: LoudnessScope): RecognitionScope {
 }
 
 /**
- * The pieces of the edited video of `scope`, each with its segment, its clip, the source of its
- * clip, its PTS and the video time base of that source. Null when the segments of the export in
- * `timeline` do not give the pieces of `scope`.
+ * The pieces of the edited video of `scope`, each with the source of its clip and its PTS. Null
+ * when the segments of the export in `timeline` do not give the pieces of `scope`.
  *
  * `timeline` must be the state from which the page built `scope`. The pieces of the whole export
- * (`resolveExportScope`) give the segment, the clip, the source of the clip and the PTS of each
- * piece, in the order of the export, which is the order of the pieces of the scope. The answer is
- * null when the two lists differ in length or in a PTS, when a piece has no clip, when one id of a
- * source of the scope stands for two sources of clips, or when the sequence has no source of the
- * id of a piece.
+ * (`resolveExportScope`) give the clip, the source of the clip and the PTS of each piece, in the
+ * order of the export, which is the order of the pieces of the scope. The answer is null when the
+ * two lists differ in length or in a PTS, when a piece has no clip, or when one id of a source of
+ * the scope stands for two sources of clips.
  */
 export function editedVideoPieces(
   timeline: ExportScopeInput,
@@ -54,9 +52,7 @@ export function editedVideoPieces(
   const exportPieces = resolveExportScope(
     timeline,
     WHOLE_EXPORT_SCOPE,
-  ).segments.flatMap((segment) =>
-    segment.pieces.map((piece) => ({ segmentId: segment.id, piece })),
-  );
+  ).segments.flatMap((segment) => segment.pieces);
   if (exportPieces.length !== scope.pieces.length) {
     return null;
   }
@@ -64,31 +60,16 @@ export function editedVideoPieces(
   const sourceOfScopeId = new Map<string, string>();
   const pieces: EditedVideoPiece[] = [];
   for (const [index, requested] of scope.pieces.entries()) {
-    const { segmentId, piece } = exportPieces[index];
-    if (
-      piece.clipId === null ||
-      piece.inPts !== requested.inPts ||
-      piece.outPts !== requested.outPts
-    ) {
+    const { clipId, sourceId, inPts, outPts } = exportPieces[index];
+    if (clipId === null || inPts !== requested.inPts || outPts !== requested.outPts) {
       return null;
     }
     const known = sourceOfScopeId.get(requested.sourceId);
-    if (known !== undefined && known !== piece.sourceId) {
+    if (known !== undefined && known !== sourceId) {
       return null;
     }
-    sourceOfScopeId.set(requested.sourceId, piece.sourceId);
-    const source = timeline.sequenceSources[piece.sourceId];
-    if (source === undefined) {
-      return null;
-    }
-    pieces.push({
-      segmentId,
-      clipId: piece.clipId,
-      sourceId: piece.sourceId,
-      inPts: piece.inPts,
-      outPts: piece.outPts,
-      videoTimeBase: { n: source.videoTimeBase.n, d: source.videoTimeBase.d },
-    });
+    sourceOfScopeId.set(requested.sourceId, sourceId);
+    pieces.push({ sourceId, inPts, outPts });
   }
   return pieces;
 }

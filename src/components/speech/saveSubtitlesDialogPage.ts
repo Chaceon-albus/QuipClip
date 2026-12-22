@@ -8,17 +8,31 @@ import { useMemo } from "react";
 import { useStore } from "zustand";
 import { audioOverrideStore } from "@/features/media/audioOverrideStore";
 import { mediaStore } from "@/features/media/store";
+import { settingsStore } from "@/features/settings/store";
+import { readPieceStarts } from "@/features/speech/pieceStarts/client";
 import { recognitionResultStore } from "@/features/speech/result/store";
 import { saveSubtitles } from "@/features/speech/subtitles/client";
+import { suggestedSubtitleFileName } from "@/features/speech/subtitles/fileName";
 import { timelineStore } from "@/features/timeline/store";
 import { isMacOS } from "@/lib/platform";
 import { trackSystemFileDialog } from "@/lib/systemFileDialog";
+import {
+  loadSettingsWhenMissing,
+  readEditedVideoNow,
+  readSubtitleNameFacts,
+  useEditedVideoNow,
+} from "./editedVideoRequest";
 import {
   createSaveSubtitlesDialog,
   saveSubtitlesDialogStore,
   type SaveSubtitlesDialog,
 } from "./saveSubtitlesDialogController";
-import { subtitledVideosOf, type SubtitledVideo } from "./saveSubtitlesModel";
+import {
+  editedVideoChoiceOf,
+  subtitledVideosOf,
+  type SaveSubtitlesOffer,
+  type SubtitledVideo,
+} from "./saveSubtitlesModel";
 
 /** The videos on the timeline of the page that have a result with a cue now. */
 export function readSubtitledVideos(): SubtitledVideo[] {
@@ -42,11 +56,32 @@ export function useSubtitledVideos(): readonly SubtitledVideo[] {
   );
 }
 
+/** What Save Subtitles can save now, from the stores of the page. */
+export function readSaveSubtitlesOffer(): SaveSubtitlesOffer {
+  const videos = readSubtitledVideos();
+  return { editedVideo: editedVideoChoiceOf(readEditedVideoNow(), videos), videos };
+}
+
+/** The offer of `readSaveSubtitlesOffer`, for a component that follows the stores. */
+export function useSaveSubtitlesOffer(): SaveSubtitlesOffer {
+  const videos = useSubtitledVideos();
+  const edited = useEditedVideoNow();
+  return useMemo(
+    () => ({ editedVideo: editedVideoChoiceOf(edited, videos), videos }),
+    [edited, videos],
+  );
+}
+
 /** The Save Subtitles dialog of the page. */
 export const saveSubtitlesDialog: SaveSubtitlesDialog = createSaveSubtitlesDialog({
   store: saveSubtitlesDialogStore,
   isSupported: isMacOS,
-  readVideos: readSubtitledVideos,
+  loadSettings: () => {
+    loadSettingsWhenMissing(settingsStore);
+  },
+  readOffer: readSaveSubtitlesOffer,
+  readEditedVideoName: () => suggestedSubtitleFileName(readSubtitleNameFacts()),
+  readStarts: (request) => readPieceStarts(request),
   // Rust opens the save dialog of the system, so the call counts as an open file dialog: the
   // items of the macOS application menu that send their action to this page do nothing until it
   // ends.

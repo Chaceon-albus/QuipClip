@@ -1,21 +1,29 @@
 /**
- * The Save Subtitles dialog of the page (ADR 091, "Save Subtitles"): the videos of the stores of
- * the page, and the call of `save_subtitles` as a file dialog of the system.
+ * The Save Subtitles dialog of the page (ADR 091, "Save Subtitles"): the videos and the edited video
+ * of the stores of the page, the read of the settings, and the two commands. Only the call of
+ * `save_subtitles` counts as a file dialog of the system.
  */
 
 import { invoke } from "@tauri-apps/api/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { audioOverrideStore } from "@/features/media/audioOverrideStore";
 import { mediaStore } from "@/features/media/store";
+import { settingsStore } from "@/features/settings/store";
 import { recognitionResultStore } from "@/features/speech/result/store";
 import type { SpeechRecognitionResult } from "@/features/speech/result/types";
 import { timelineStore } from "@/features/timeline/store";
 import { isSystemFileDialogOpen } from "@/lib/systemFileDialog";
-import { readSubtitledVideos, saveSubtitlesDialog } from "./saveSubtitlesDialogPage";
+import {
+  readSaveSubtitlesOffer,
+  readSubtitledVideos,
+  saveSubtitlesDialog,
+} from "./saveSubtitlesDialogPage";
 import {
   SECOND_STREAM,
   testImported,
   testResult,
+  testSegment,
+  testSettings,
   testSource,
   TWO_CLIPS,
 } from "./speechTestSupport";
@@ -41,6 +49,7 @@ const videoIds = () => readSubtitledVideos().map((video) => video.sourceId);
 beforeEach(() => {
   vi.stubGlobal("navigator", { userAgent: MAC });
   vi.mocked(invoke).mockReset();
+  settingsStore.setState({ settings: testSettings(), status: "ready" });
   const loaded = timelineStore
     .getState()
     .loadSequence(TWO_CLIPS, [testSource("A"), testSource("B")], []);
@@ -53,6 +62,7 @@ afterEach(() => {
   timelineStore.getState().clearTimeline();
   mediaStore.setState({ sources: {} });
   audioOverrideStore.getState().replaceOverrides({});
+  settingsStore.getState().reset();
   vi.unstubAllGlobals();
 });
 
@@ -79,7 +89,119 @@ describe("the videos of the page", () => {
   });
 });
 
-describe("the save of the page", () => {
+describe("the edited video of the page", () => {
+  /** Two segments on `A`, from 0 s to 2 s and from 1 s to 3 s. */
+  function markSegments(): void {
+    const loaded = timelineStore
+      .getState()
+      .loadSequence(
+        TWO_CLIPS,
+        [testSource("A"), testSource("B")],
+        [
+          testSegment("x", "a1", "0", "a1", "2000"),
+          testSegment("y", "a1", "1000", "a1", "3000"),
+        ],
+      );
+    expect(loaded.ok).toBe(true);
+  }
+
+  it("follows the segments, the results and the settings", () => {
+    keep(testResult(A));
+    expect(readSaveSubtitlesOffer().editedVideo).toMatchObject({
+      reason: "noSegments",
+    });
+    // The load removes the results.
+    markSegments();
+    expect(readSaveSubtitlesOffer().editedVideo).toMatchObject({
+      reason: "noSubtitles",
+      videosWithoutSubtitles: 1,
+    });
+    keep(testResult(A));
+    expect(readSaveSubtitlesOffer().editedVideo).toMatchObject({
+      kind: "ready",
+      videosWithoutSubtitles: 0,
+    });
+    settingsStore.getState().reset();
+    expect(readSaveSubtitlesOffer().editedVideo).toMatchObject({
+      reason: "loadingSettings",
+    });
+  });
+
+  it("reads the settings at the open when the page has none, and then offers the edited video", async () => {
+    markSegments();
+    keep(testResult(A));
+    settingsStore.getState().reset();
+    vi.mocked(invoke).mockImplementation((command) => {
+      expect(command).toBe("load_settings");
+      return Promise.resolve({ settings: testSettings(), seeded: false });
+    });
+    saveSubtitlesDialog.open();
+    expect(readSaveSubtitlesOffer().editedVideo).toMatchObject({
+      reason: "loadingSettings",
+    });
+    await vi.waitFor(() => {
+      expect(readSaveSubtitlesOffer().editedVideo.kind).toBe("ready");
+    });
+    expect(vi.mocked(invoke)).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends export_piece_starts, which opens no file dialog, and then save_subtitles", async () => {
+    markSegments();
+    keep(testResult(A));
+    const calls: [command: string, fileDialogOpen: boolean][] = [];
+    vi.mocked(invoke).mockImplementation((command) => {
+      calls.push([command, isSystemFileDialogOpen()]);
+      return Promise.resolve(
+        command === "export_piece_starts"
+          ? { starts: [0, 2] }
+          : { path: "/work/a.srt" },
+      );
+    });
+    saveSubtitlesDialog.open();
+    await saveSubtitlesDialog.save();
+    expect(calls).toEqual([
+      ["export_piece_starts", false],
+      ["save_subtitles", true],
+    ]);
+    const [starts, save] = vi.mocked(invoke).mock.calls.map(([, args]) => args);
+    expect(starts).toMatchObject({
+      request: {
+        pieces: [
+          { sourceId: "A", inPts: "0", outPts: "2000" },
+          { sourceId: "A", inPts: "1000", outPts: "3000" },
+        ],
+        segmentCount: 2,
+      },
+    });
+    // The cue from 1 s to 2 s is in both segments.
+    expect(save).toEqual({
+      request: {
+        cues: [
+          { startMs: 1000, endMs: 2000, text: "one" },
+          { startMs: 2000, endMs: 3000, text: "one" },
+        ],
+        suggestedName: "a.srt",
+      },
+    });
+    expect(phase()).toEqual({ kind: "closed" });
+  });
+
+  it("shows a failure of export_piece_starts in the dialog, and sends no save_subtitles", async () => {
+    markSegments();
+    keep(testResult(A));
+    vi.mocked(invoke).mockRejectedValue({ code: "sourceNotFound", detail: "/a.mp4" });
+    saveSubtitlesDialog.open();
+    await saveSubtitlesDialog.save();
+    expect(vi.mocked(invoke)).toHaveBeenCalledTimes(1);
+    expect(phase()).toMatchObject({
+      kind: "open",
+      saving: null,
+      failure: { step: "starts", code: "sourceNotFound", detail: "/a.mp4" },
+    });
+  });
+});
+
+describe("the save of the original video", () => {
   it("sends save_subtitles as a file dialog of the system, and closes the dialog", async () => {
     keep(testResult(A));
     let openDuringCall = false;
@@ -109,8 +231,8 @@ describe("the save of the page", () => {
     await saveSubtitlesDialog.save();
     expect(phase()).toMatchObject({
       kind: "open",
-      saving: false,
-      failure: { code: "permissionDenied", detail: null },
+      saving: null,
+      failure: { step: "file", code: "permissionDenied", detail: null },
     });
   });
 

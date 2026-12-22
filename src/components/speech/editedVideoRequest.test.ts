@@ -107,7 +107,7 @@ describe("the state of the preset of the edited video", () => {
     ).toBe("none");
     expect(
       editedVideoOf(testFacts(timeline, { settings: null, settingsStatus: "loading" })),
-    ).toMatchObject({ presetState: "loading", preset: null, scope: null });
+    ).toMatchObject({ presetState: "loading", scope: null });
     expect(
       editedVideoOf(testFacts(timeline, { settings: null, settingsStatus: "error" }))
         .presetState,
@@ -119,7 +119,7 @@ describe("the edited video that the main window has now", () => {
   it("counts the segments of the export, and has a scope and the pieces of each segment in the order of the export", () => {
     const edited = editedVideoOf(testFacts(twoClipTimeline()));
     expect(edited.segmentCount).toBe(2);
-    expect(edited.preset?.id).toBe("default");
+    expect(edited.scope?.preset.id).toBe("default");
     expect(edited.scope?.streams).toBe("videoAndAudio");
     expect(
       edited.scope?.pieces.map((piece) => [piece.sourceId, piece.inPts, piece.outPts]),
@@ -128,32 +128,13 @@ describe("the edited video that the main window has now", () => {
       ["A", "8000", "10000"],
       ["B", "0", "3000"],
     ]);
+    // `A` has two pieces.
+    expect(edited.sourceIds).toEqual(["A", "B"]);
     // A segment that crosses the end of a clip gives one piece on each clip.
     expect(edited.pieces).toEqual([
-      {
-        segmentId: "x",
-        clipId: "a1",
-        sourceId: "A",
-        inPts: "1000",
-        outPts: "2000",
-        videoTimeBase: { n: 1, d: 1000 },
-      },
-      {
-        segmentId: "y",
-        clipId: "a1",
-        sourceId: "A",
-        inPts: "8000",
-        outPts: "10000",
-        videoTimeBase: { n: 1, d: 1000 },
-      },
-      {
-        segmentId: "y",
-        clipId: "b1",
-        sourceId: "B",
-        inPts: "0",
-        outPts: "3000",
-        videoTimeBase: { n: 1, d: 90000 },
-      },
+      { sourceId: "A", inPts: "1000", outPts: "2000" },
+      { sourceId: "A", inPts: "8000", outPts: "10000" },
+      { sourceId: "B", inPts: "0", outPts: "3000" },
     ]);
   });
 
@@ -161,10 +142,10 @@ describe("the edited video that the main window has now", () => {
     const timeline = twoClipTimeline();
     timeline.getState().reorderExportSegments(["y", "x"]);
     const edited = editedVideoOf(testFacts(timeline));
-    expect(edited.pieces?.map((piece) => [piece.segmentId, piece.clipId])).toEqual([
-      ["y", "a1"],
-      ["y", "b1"],
-      ["x", "a1"],
+    expect(edited.pieces?.map((piece) => [piece.sourceId, piece.inPts])).toEqual([
+      ["A", "8000"],
+      ["B", "0"],
+      ["A", "1000"],
     ]);
     expect(edited.pieces?.map((piece) => piece.inPts)).toEqual(
       edited.scope?.pieces.map((piece) => piece.inPts),
@@ -187,16 +168,8 @@ describe("the edited video that the main window has now", () => {
     );
     // The scope names the virtual source of the sequence.
     expect(edited.scope?.pieces[0]?.sourceId).toBe(timeline.getState().sourceId);
-    expect(edited.pieces).toEqual([
-      {
-        segmentId: "x",
-        clipId: "a1",
-        sourceId: "A",
-        inPts: "1000",
-        outPts: "2000",
-        videoTimeBase: { n: 1, d: 1000 },
-      },
-    ]);
+    expect(edited.sourceIds).toEqual(["A"]);
+    expect(edited.pieces).toEqual([{ sourceId: "A", inPts: "1000", outPts: "2000" }]);
   });
 
   it("has no scope and no pieces with no preset or with no segment", () => {
@@ -205,12 +178,34 @@ describe("the edited video that the main window has now", () => {
     );
     expect(noPreset).toMatchObject({
       segmentCount: 2,
-      preset: null,
+      presetState: "none",
       scope: null,
       pieces: null,
     });
     const empty = editedVideoOf(testFacts(twoClipTimeline([])));
-    expect(empty).toMatchObject({ segmentCount: 0, scope: null, pieces: null });
+    expect(empty).toMatchObject({
+      segmentCount: 0,
+      sourceIds: [],
+      scope: null,
+      pieces: null,
+    });
+  });
+
+  it("has the sources of the segments in each state of the preset, and with no scope", () => {
+    const sourceIds = ["A", "B"];
+    for (const [presetState, overrides] of [
+      ["none", { settings: testSettings([]) }],
+      ["loading", { settings: null, settingsStatus: "loading" }],
+      ["failed", { settings: null, settingsStatus: "error" }],
+      // The page has no file of a source.
+      ["ready", { sources: {} }],
+    ] as const) {
+      expect(editedVideoOf(testFacts(twoClipTimeline(), overrides))).toMatchObject({
+        presetState,
+        sourceIds,
+        scope: null,
+      });
+    }
   });
 
   it("has no pieces when the timeline does not give the pieces of the scope", () => {
@@ -246,10 +241,6 @@ describe("the edited video that the main window has now", () => {
       pieces: scope.pieces.map((piece) => ({ ...piece, sourceId: "A" })),
     };
     expect(editedVideoPieces(state, merged)).toBeNull();
-    // A clip whose source the sequence does not hold.
-    expect(
-      editedVideoPieces({ ...state, sequenceSources: { A: testSource("A") } }, scope),
-    ).toBeNull();
     expect(editedVideoPieces(state, scope)).not.toBeNull();
   });
 });

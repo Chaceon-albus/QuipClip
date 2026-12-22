@@ -8,10 +8,11 @@
  * `editedVideoScope`, from the same stores as the export and the measurement of its audio.
  *
  * `export_piece_starts` takes the scope, and the pieces name the source and the PTS of each start
- * that it gives. `readEditedVideoNow` is for one moment, and `useEditedVideoNow` is for a
- * component that follows the stores. The scope needs the settings, so the open of the dialog reads
- * them when the page has none (`loadSettingsWhenMissing`). `readSubtitleNameFacts` gives the facts
- * of the file name that the save dialog of the system suggests for the edited video.
+ * that it gives (`editedVideoChoiceOf`). `readEditedVideoNow` is for one moment, and
+ * `useEditedVideoNow` is for a component that follows the stores. The scope needs the settings, so
+ * the open of the dialog reads them when the page has none (`loadSettingsWhenMissing`). The sources
+ * of the segments need no settings. `readSubtitleNameFacts` gives the facts of the file name that
+ * the save dialog of the system suggests for the edited video.
  */
 
 import { useMemo } from "react";
@@ -21,6 +22,11 @@ import {
   editedVideoScope,
   type MediaFlowDescriptor,
 } from "@/components/layout/exportFlowController";
+import {
+  resolveExportScope,
+  scopeSourceIds,
+  WHOLE_EXPORT_SCOPE,
+} from "@/features/export/scope";
 import {
   audioOverrideStore,
   mediaStore,
@@ -71,15 +77,18 @@ export type EditedVideoPresetState = "ready" | "none" | "loading" | "failed";
 export interface EditedVideoNow {
   /** The number of the segments of the export (`selectExportSegmentCount`, ADR 066). */
   readonly segmentCount: number;
-  /** The preset that the setup step would use now, or null when the settings give none. */
-  readonly preset: Preset | null;
-  /** The state of that preset (`editedVideoPresetStateOf`). */
+  /**
+   * The ids of the sources that the segments of the export read, each one once. They come from the
+   * timeline alone, so they are known with no preset and with no scope.
+   */
+  readonly sourceIds: readonly string[];
+  /** The state of the preset that the setup step would use now (`editedVideoPresetStateOf`). */
   readonly presetState: EditedVideoPresetState;
   /** The scope of the edited video, or null with no preset or when it cannot be built. */
   readonly scope: RecognitionScope | null;
   /**
-   * The pieces of the scope with their clips and sources (`editedVideoPieces`), or null with no
-   * scope or when the segments of the export do not give the pieces of the scope.
+   * The pieces of the scope with the sources of their clips (`editedVideoPieces`), or null with
+   * no scope or when the segments of the export do not give the pieces of the scope.
    */
   readonly pieces: readonly EditedVideoPiece[] | null;
 }
@@ -141,7 +150,9 @@ export function editedVideoOf(facts: EditedVideoFacts): EditedVideoNow {
         });
   return {
     segmentCount: selectExportSegmentCount(timeline),
-    preset,
+    sourceIds: scopeSourceIds(
+      resolveExportScope(timeline, WHOLE_EXPORT_SCOPE).segments,
+    ),
     presetState: editedVideoPresetStateOf(facts.settings, facts.settingsStatus, preset),
     scope,
     pieces: scope === null ? null : editedVideoPieces(timeline, scope),

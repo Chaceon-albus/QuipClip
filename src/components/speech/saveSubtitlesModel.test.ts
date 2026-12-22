@@ -1,13 +1,23 @@
-/** The videos of Save Subtitles, and the request of the form Original video (ADR 091). */
+/**
+ * The videos of Save Subtitles, the choice Edited video, the form that the dialog selects, and the
+ * request of each form (ADR 091).
+ */
 
 import { describe, expect, it } from "vitest";
 import type { SpeechRecognitionResult } from "@/features/speech/result";
 import type { Rational } from "@/types/project";
+import { editedVideoOf, type EditedVideoFacts } from "./editedVideoRequest";
 import {
+  editedVideoChoiceOf,
+  editedVideoRequest,
+  isFormEnabled,
   originalVideoOffsetMs,
-  saveSubtitlesRequestOf,
+  originalVideoRequest,
+  selectedFormOf,
   selectedVideoOf,
   subtitledVideosOf,
+  type EditedVideoChoice,
+  type SaveSubtitlesOffer,
   type SubtitledVideo,
   type SubtitledVideoFacts,
 } from "./saveSubtitlesModel";
@@ -15,8 +25,13 @@ import {
   PREFERRED_AUDIO,
   pts,
   SECOND_STREAM,
+  testFacts,
   testImported,
   testResult,
+  testSegment,
+  testSettings,
+  testVideo,
+  twoClipTimeline,
 } from "./speechTestSupport";
 
 const A = testImported("/a.mp4", 10, 1);
@@ -46,10 +61,17 @@ describe("the videos that Save Subtitles can save", () => {
   it("are the sources on the timeline that have a result with a cue, with their names", () => {
     const videos = subtitledVideosOf(facts());
     expect(videos).toEqual([
-      { sourceId: "A", name: "a.mp4", result: testResult(A), formatStartTime: null },
+      {
+        sourceId: "A",
+        name: "a.mp4",
+        label: { name: "a.mp4", detail: null },
+        result: testResult(A),
+        formatStartTime: null,
+      },
       {
         sourceId: "B",
         name: "b.mov",
+        label: { name: "b.mov", detail: null },
         result: testResult(B),
         formatStartTime: { n: 1, d: 2 },
       },
@@ -95,6 +117,17 @@ describe("the videos that Save Subtitles can save", () => {
 
   it("are none with no media for a source", () => {
     expect(subtitledVideosOf(facts({ sources: {} }))).toEqual([]);
+  });
+
+  it("have a label that tells them apart from each video on the timeline, and keep the name of the file", () => {
+    const other = { ...testImported("/other/a.mp4", 40, 4), fileName: "a.mp4" };
+    const [a, b] = subtitledVideosOf(facts({ sources: { A, B, C: other } }));
+    // The other video has no result, so it is not in the list. Its name still counts.
+    expect(a).toMatchObject({
+      name: "a.mp4",
+      label: { name: "a.mp4", detail: { folder: "/", clipNumber: null } },
+    });
+    expect(b.label).toEqual({ name: "b.mov", detail: null });
   });
 });
 
@@ -164,14 +197,14 @@ describe("the request of the original video", () => {
     { startMs: 1500, endMs: 3000, text: "three" },
   ];
   const video: SubtitledVideo = {
-    sourceId: "B",
+    ...testVideo("B"),
     name: "b.part.mov",
     result: testResult(B, { videoStartPts: pts("750"), cues }),
     formatStartTime: { n: 1, d: 2 },
   };
 
   it("has all cues with one offset, and the name of the file of the video with .srt", () => {
-    expect(saveSubtitlesRequestOf("originalVideo", video)).toEqual({
+    expect(originalVideoRequest(video)).toEqual({
       cues: [
         { startMs: 250, endMs: 1250, text: "one\ntwo" },
         { startMs: 1750, endMs: 3250, text: "three" },
@@ -181,13 +214,198 @@ describe("the request of the original video", () => {
   });
 
   it("keeps the times of the cues with no offset", () => {
-    expect(
-      saveSubtitlesRequestOf("originalVideo", { ...video, formatStartTime: null })
-        ?.cues,
-    ).toEqual(cues);
+    expect(originalVideoRequest({ ...video, formatStartTime: null }).cues).toEqual(
+      cues,
+    );
+  });
+});
+
+/**
+ * The choice Edited video for the sequence of `speechTestSupport.ts`, whose pieces are `A` from 1 s
+ * to 2 s, `A` from 8 s to 10 s, and `B` from 0 s to 1/30 s.
+ */
+function choiceOf(
+  videos: readonly SubtitledVideo[],
+  overrides: Partial<EditedVideoFacts> = {},
+): EditedVideoChoice {
+  return editedVideoChoiceOf(
+    editedVideoOf(testFacts(twoClipTimeline(), overrides)),
+    videos,
+  );
+}
+
+/** A video of the source `sourceId` of the sequence with one cue from `startMs` to `endMs`. */
+const videoWithCue = (sourceId: "A" | "B", startMs: number, endMs: number) =>
+  testVideo(sourceId, {
+    result: testResult(A, {
+      videoTimeBase: { n: 1, d: sourceId === "A" ? 1000 : 90_000 },
+      cues: [{ startMs, endMs, text: sourceId }],
+    }),
   });
 
-  it("is null with no video", () => {
-    expect(saveSubtitlesRequestOf("originalVideo", null)).toBeNull();
+describe("the choice Edited video", () => {
+  const videoA = videoWithCue("A", 1200, 1800);
+
+  it("has the scope of the export and the parts of the cues in the marked segments", () => {
+    const choice = choiceOf([videoA, videoWithCue("B", 0, 1000)]);
+    expect(choice).toMatchObject({ kind: "ready", videosWithoutSubtitles: 0 });
+    if (choice.kind !== "ready") {
+      throw new Error("the choice is not ready");
+    }
+    expect(choice.scope.pieces).toHaveLength(3);
+    // The cut of the piece of `B` leaves 33 ms of its cue.
+    expect(choice.parts).toEqual([
+      {
+        text: "A",
+        firstPiece: 0,
+        startInPieceMs: 200,
+        lastPiece: 0,
+        endInPieceMs: 800,
+      },
+    ]);
+  });
+
+  it("counts the videos of the marked segments that have no result with a cue, each one once", () => {
+    expect(choiceOf([videoA])).toMatchObject({
+      kind: "ready",
+      videosWithoutSubtitles: 1,
+    });
+    // `A` has two pieces.
+    expect(choiceOf([videoWithCue("B", 0, 30)])).toMatchObject({
+      kind: "ready",
+      videosWithoutSubtitles: 1,
+    });
+    expect(choiceOf([])).toEqual({
+      kind: "blocked",
+      reason: "noSubtitles",
+      videosWithoutSubtitles: 2,
+    });
+  });
+
+  it("counts the videos with no subtitles also when it is blocked by the preset or the scope", () => {
+    for (const [reason, overrides] of [
+      ["loadingSettings", { settings: null, settingsStatus: "loading" }],
+      ["settingsFailed", { settings: null, settingsStatus: "error" }],
+      ["noPreset", { settings: testSettings([]) }],
+      ["noScope", { sources: { A } }],
+    ] as const) {
+      expect(choiceOf([videoA], overrides)).toEqual({
+        kind: "blocked",
+        reason,
+        videosWithoutSubtitles: 1,
+      });
+      expect(choiceOf([videoA, videoWithCue("B", 0, 30)], overrides)).toMatchObject({
+        reason,
+        videosWithoutSubtitles: 0,
+      });
+    }
+  });
+
+  it("does not count a segment that is not a segment of the export", () => {
+    // The segment `z` starts on the second clip and ends on the first one, so the export leaves it
+    // out. It is the only segment on `B`.
+    const segments = [
+      testSegment("x", "a1", "1000", "a1", "2000"),
+      testSegment("z", "b1", "1000", "a1", "2000"),
+    ];
+    const timeline = { ...twoClipTimeline().getState(), sequenceSegments: segments };
+    expect(choiceOf([videoA], { timeline })).toMatchObject({
+      kind: "ready",
+      videosWithoutSubtitles: 0,
+    });
+  });
+
+  it("is blocked when the segments have no cue, or only short rests of cues", () => {
+    for (const cue of [
+      [3000, 4000],
+      [0, 1299],
+      [1701, 2500],
+    ]) {
+      expect(choiceOf([videoWithCue("A", cue[0], cue[1])])).toEqual({
+        kind: "blocked",
+        reason: "noSubtitles",
+        videosWithoutSubtitles: 1,
+      });
+    }
+  });
+
+  it("is blocked with no segment, and by the state of the settings", () => {
+    const reasonOf = (choice: EditedVideoChoice) =>
+      choice.kind === "blocked" ? choice.reason : null;
+    const noSettings = { settings: null, settingsStatus: "loading" } as const;
+    // The segments come before the settings.
+    const timeline = twoClipTimeline([]).getState();
+    expect(reasonOf(choiceOf([videoA], { ...noSettings, timeline }))).toBe(
+      "noSegments",
+    );
+    expect(reasonOf(choiceOf([videoA], noSettings))).toBe("loadingSettings");
+    expect(
+      reasonOf(choiceOf([videoA], { ...noSettings, settingsStatus: "idle" })),
+    ).toBe("loadingSettings");
+    expect(
+      reasonOf(choiceOf([videoA], { ...noSettings, settingsStatus: "error" })),
+    ).toBe("settingsFailed");
+    expect(reasonOf(choiceOf([videoA], { settings: testSettings([]) }))).toBe(
+      "noPreset",
+    );
+    // The page has no file of a source, so it cannot build the request.
+    expect(reasonOf(choiceOf([videoA], { sources: { A } }))).toBe("noScope");
+  });
+});
+
+describe("the request of the edited video", () => {
+  it("has the cues with the times of the export, and the name that the caller gives", () => {
+    const parts = [
+      {
+        text: "A",
+        firstPiece: 1,
+        startInPieceMs: 200,
+        lastPiece: 1,
+        endInPieceMs: 800,
+      },
+    ];
+    expect(editedVideoRequest(parts, [0, 1.5], "talk.srt")).toEqual({
+      cues: [{ startMs: 1700, endMs: 2300, text: "A" }],
+      suggestedName: "talk.srt",
+    });
+  });
+});
+
+describe("the form that the dialog selects", () => {
+  const ready = choiceOf([videoWithCue("A", 1200, 1800)]);
+  const blocked: EditedVideoChoice = {
+    kind: "blocked",
+    reason: "loadingSettings",
+    videosWithoutSubtitles: 0,
+  };
+  const videos = [testVideo("A")];
+  const both: SaveSubtitlesOffer = { editedVideo: ready, videos };
+  const originalOnly: SaveSubtitlesOffer = { editedVideo: blocked, videos };
+  const none: SaveSubtitlesOffer = { editedVideo: blocked, videos: [] };
+
+  it("is Edited video when it is enabled and Original video otherwise, before a choice", () => {
+    expect(selectedFormOf(null, both)).toBe("editedVideo");
+    expect(selectedFormOf(null, originalOnly)).toBe("originalVideo");
+    expect(selectedFormOf(null, none)).toBe("originalVideo");
+  });
+
+  it("is the choice of the user while it is enabled", () => {
+    expect(selectedFormOf("originalVideo", both)).toBe("originalVideo");
+    expect(selectedFormOf("originalVideo", originalOnly)).toBe("originalVideo");
+    expect(selectedFormOf("editedVideo", both)).toBe("editedVideo");
+  });
+
+  it("follows the first rule again when the choice becomes disabled", () => {
+    expect(selectedFormOf("editedVideo", originalOnly)).toBe("originalVideo");
+    expect(selectedFormOf("originalVideo", { editedVideo: ready, videos: [] })).toBe(
+      "editedVideo",
+    );
+  });
+
+  it("enables Original video while a video has a subtitle", () => {
+    expect(isFormEnabled("originalVideo", originalOnly)).toBe(true);
+    expect(isFormEnabled("originalVideo", none)).toBe(false);
+    expect(isFormEnabled("editedVideo", both)).toBe(true);
+    expect(isFormEnabled("editedVideo", originalOnly)).toBe(false);
   });
 });
