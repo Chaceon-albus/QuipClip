@@ -347,6 +347,9 @@ also for a head or a tail of Play Joins. The position counts from 0 all pieces o
 the program in the export order. It does not depend on the segment at which the run starts, or on
 the parts that the list leaves out.
 
+(Changed on 2026-12-21.) ADR 091 takes the subtitle from the result of the source of the frame,
+and not from a piece. So the state of a run no longer gives the piece.
+
 ## Rejected alternatives
 
 - **A file that FFmpeg renders for the preview.** It is an encode, which is the wait that this

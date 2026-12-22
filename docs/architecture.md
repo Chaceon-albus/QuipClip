@@ -205,14 +205,15 @@ the PTS of the first excluded presented frame, or the end of its clip. When both
 are on one clip, the exact duration is `(outPts - inPts) * videoTimeBase`.
 
 `videoDurationTicks` is source-extent metadata. It is not the end boundary of the final
-presented frame. `approximateDurationSeconds` can support UI layout and browser seek
-requests only. Neither duration value can create an edit boundary. When the probe finds it,
-`videoEndPts` is the end boundary of the final presented frame (ADR 052).
+presented frame. `approximateDurationSeconds` can support UI layout, browser seek requests,
+the range that a recognition of speech reads (ADR 091), and the place where the probe starts
+to read the end of the video. Neither duration value can create an edit boundary. When the
+probe finds it, `videoEndPts` is the end boundary of the final presented frame (ADR 052).
 
 TypeScript uses `BigInt` and exact rationals for canonical calculations. It converts to a
-JavaScript number only for browser APIs, pixel layout, and the time of the subtitle on the
-preview (ADR 085), which no edit reads. Checked conversion helpers reject
-non-finite values, unsafe integer conversions, and invalid media times.
+JavaScript number only for browser APIs, pixel layout, and the times of subtitles (ADR 085,
+ADR 091), which no edit reads. Checked conversion helpers reject non-finite values, unsafe
+integer conversions, and invalid media times.
 
 Raw PTS values from different sources are unrelated. Multi-source cumulative output
 positions use exact rational durations or exact rescaling to a runtime common time base.
@@ -503,8 +504,8 @@ exports that wait, so no export starts during the wait (ADR 049).
 The window close and the custom macOS Quit item both reach one frontend decision (ADR 027). It
 checks for work of the project that a quit would lose (ADR 089), an active or queued export,
 and an unsaved preset draft. When it finds one of them, it asks. Else it calls the
-`confirm_quit` command with no prompt. A quit drops a pending In point and the result of a
-recognition of speech, and does not ask about them (ADR 089, ADR 085). An import adds clips and
+`confirm_quit` command with no prompt. A quit drops a pending In point and the results of the
+recognitions of speech, and does not ask about them (ADR 089, ADR 091). An import adds clips and
 replaces nothing, so it does not ask to save. Clear Timeline asks when segments exist (ADR
 052). Exits that cannot be prevented, such as the Dock Quit or a logout, still cancel the
 export and wait.
@@ -629,10 +630,12 @@ tests, and they gain their command when the preview proxy and the export rendere
 
 ## Speech recognition
 
-See ADR 085. The feature is on macOS only. On Windows, the File menus and the Settings window
-have no item for it, and each command gives `unsupportedTarget`.
+See ADR 085 and ADR 091. The feature is on macOS only. On Windows, the menus, the transport bar
+and the Settings window have no item for it, and each command gives `unsupportedTarget`.
 
-A recognition reads the speech of the whole export and gives subtitles. Two engines can do it:
+A recognition reads the speech of one whole video and gives subtitles. The item Recognize
+Speech… of the menu of a video on the timeline opens the dialog that starts it. Two engines can
+do it:
 
 | Id            | Engine                                     | Needs                 |
 | ------------- | ------------------------------------------ | --------------------- |
@@ -656,41 +659,64 @@ into a directory of the model in `<local_data>/models/`. A lock of the system on
 that directory keeps an install and a removal apart from a recognition with `funAsrNano`, also
 between two processes of QuipClip.
 
-A recognition takes the request of the loudness measurement (ADR 061). The request is for all
-segments, with the video and the audio, and with the default preset. So the audio of the
-recognition has the timing of that export:
+A recognition takes the request of the loudness measurement (ADR 061), with one source and one
+piece from the start to the end of the video. The preset is a fixed one in the code, so the
+export presets and the segments do not change a recognition:
 
-1. The job computes the start of each piece of the export in that audio, from the plan.
-2. FFmpeg writes the audio of the export at 16000 Hz. The job mixes the channels to mono and
+1. FFmpeg writes the audio of the piece at 16000 Hz. The job mixes the channels to mono and
    writes the samples to the worker.
-3. The worker writes one JSON object on each line. A line is a segment of text with its times, a
+2. The worker writes one JSON object on each line. A line is a segment of text with its times, a
    report of the progress, or the end.
-4. The job makes the cues from the segments.
+3. The job makes the cues from the segments. The time of a cue counts from the start PTS of the
+   video.
 
-The main window keeps the last result for the session. A key names the audio of a request. It
-holds the files, the audio streams and the ranges in their order. It also holds the sample
-rate, the channels and the frame rate of the preset. The result is current while the request
-that the page would make now has the same key. The open of a project, the restore of an
-autosave and Clear Timeline remove the result. No file holds it.
+The main window keeps one result for each recognized audio, for the session. The key of a result
+is the file with its revision, and the effective audio stream. So an edit of the segments needs
+no new recognition, and a change of the audio track gives the result of the new track, or none.
+The open of a project, the restore of an autosave and Clear Timeline remove all results. No file
+holds them.
 
-The result has two uses:
+The results have three uses:
 
-- **The subtitle on the preview.** The preview finds the piece of the frame on screen by its
-  source and its PTS. While Play Program or Play Joins plays, the playback state gives the piece.
-  The preview then computes the time of the frame in the audio of the export, and shows the cue
-  at that time.
-- **Save Subtitles.** The command `save_subtitles` opens the save dialog from Rust and writes the
-  cues of a current result as one SubRip file.
+- **The subtitle on the preview.** The preview takes the result of the source of the frame on
+  screen, and shows the cue at the time of that frame.
+- **Save Subtitles.** The dialog of Save Subtitles… offers two forms. Edited video has the cues
+  inside the segments, with the times of the export. The command `export_piece_starts` gives the
+  start of each piece in that export, and the page moves the cues (`editedVideo/`). Original
+  video has all cues of one video, with the times of that video. The command `save_subtitles`
+  then opens the save dialog from Rust and writes one SubRip file.
+- **The subtitle window.** The Subtitles button of the transport bar opens a native window that
+  lists the subtitles of the timeline. A row goes to its time in the preview.
+
+The subtitle window follows the rules of the Settings window (ADR 038), and ADR 091 lists the
+differences. The main window is the only owner of the results. It sends the complete list with a
+revision, and sends a new list after a change. Rust keeps the newest list, and the page of the
+subtitle window reads it. A jump sends the revision and the number of a row back, and the main
+window accepts it only for its last list. The page of the subtitle window takes the keys of the
+list itself. It matches each other key press against the key table, and sends the actions that
+ADR 091 names to the main window.
 
 The Rust code is in `src-tauri/src/speech/`: `apple/` holds the probe of the Apple worker,
 `model/` the model, `worker/` the transcribe worker, `recognition/` the job and the cues, and
 `status.rs` the state of the engines. The commands are `src-tauri/src/commands/speech_model.rs`,
-`speech_status.rs`, `speech_recognition.rs` and `subtitles.rs`.
+`speech_status.rs`, `speech_recognition.rs`, `export_piece_starts.rs`, `subtitles.rs` and
+`subtitles_window.rs`. `page_window.rs` there holds the code that the subtitle window and the
+Settings window share.
 
 The page code is in `src/features/speech/`. The folder itself holds the state and the choice of
-the engines. `model/` holds the download of the model, `recognition/` the client of a recognition,
-`result/` the result, and `subtitles/` the client of the save. The dialog Recognize Speech and
-the save are in `src/components/speech/`. The Speech tab is
+the engines, and the names of the videos. Its folders are:
+
+- `model/`: the download of the model.
+- `recognition/`: the request and the client of a recognition.
+- `result/`: the results.
+- `pieceStarts/`: the client of `export_piece_starts`.
+- `editedVideo/`: the cues with the times of the export.
+- `subtitles/`: the client of the save.
+- `subtitlesWindow/`: the clients and the messages of the subtitle window.
+
+The dialogs Recognize Speech and Save Subtitles are in `src/components/speech/`. That folder also
+holds the side of the main window of the subtitle window: the list, the messages and the jump.
+The page of the subtitle window is in `src/components/subtitles/`. The Speech tab is
 `src/components/settings/SpeechSection.tsx`. The subtitle on the preview is
 `src/components/preview/SubtitleOverlay.tsx`, with its rules in `subtitleCueModel.ts`.
 
@@ -739,12 +765,12 @@ identifiers are constants. The restore action replaces a seeded preset by identi
 keeps everything else, including the ffmpeg path.
 
 The settings are edited in their own window, labelled `settings`, with the title bar of the
-system (ADR 038). Both windows load one chunk and render different roots. Each write of the
-file sends `settings:changed`, and a window takes only a newer revision, so the two windows
-never overwrite each other. Tauri checks each command against the capability of the window that
-calls it. The Settings window may call the commands that its tabs need. Examples are the
-settings commands, the probe, and the build info of the About tab (ADR 047). It may also start
-the installs of ffmpeg and of the speech model.
+system (ADR 038). Each window loads the one chunk and renders a root of its own. Each write of the
+file sends `settings:changed`, and a window takes only a newer revision, so the main window and
+the Settings window never overwrite each other. Tauri checks each command against the
+capability of the window that calls it. The Settings window may call the commands that its tabs
+need. Examples are the settings commands, the probe, and the build info of the About tab (ADR
+047). It may also start the installs of ffmpeg and of the speech model.
 
 Two copies of QuipClip can edit the same preset. A save that is built on an older revision gets
 `settingsConflict`, and the store reads the file again (ADR 013). The preset editor then merges

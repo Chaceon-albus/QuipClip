@@ -35,8 +35,8 @@ QuipClip can do these things:
 - Add an export to a queue while another export runs.
 - Measure the loudness and the true peak of the audio of an export before it starts.
   QuipClip then fills a gain for a target true peak of -1.0 dBTP.
-- On macOS, recognize the speech of the export in Chinese, English or Japanese. QuipClip shows
-  the subtitles in the preview, and saves them as an SRT file.
+- On macOS, recognize the speech of a video in Chinese, English or Japanese. QuipClip shows the
+  subtitles in the preview and in a list, and saves them as an SRT file.
 - Find `ffmpeg`, and test which encoders work on your machine.
 - Download `ffmpeg` after you agree, when QuipClip finds none.
 - Show the interface in English or Simplified Chinese, with a light or a dark theme.
@@ -205,7 +205,7 @@ waveform and the speech recognition use that track. On macOS the preview also pl
 when the file allows it. When the preview of the file can play a different track, the submenu
 shows a note. An FLV file has no such submenu.
 
-On macOS, QuipClip can recognize the speech of the export and make subtitles. Two engines can do
+On macOS, QuipClip can recognize the speech of a video and make subtitles. Two engines can do
 this. You select the engine on the Speech tab of Settings:
 
 - **Fun-ASR-Nano** runs on your Mac. It needs a model of less than 900 MB. Click **Download
@@ -221,32 +221,44 @@ Fun-ASR-Nano, so download its model first.
 
 To make subtitles:
 
-1. Mark the segments.
-2. Select **File** > **Recognize Speech…**.
+1. Click the name of the video on the timeline.
+2. Select **Recognize Speech…**.
 3. Select the language of the speech.
 4. Click **Recognize**.
 5. Keep the dialog open until the recognition finishes. If you close it, the recognition stops.
 
-QuipClip recognizes all the segments of the export, in the export order. The preview then shows
-the subtitle of the frame on the picture. The export does not write the subtitles into the video.
+QuipClip recognizes the complete video, so you can mark the segments before or after this. The
+preview then shows the subtitle of the frame on the picture. The export does not write the
+subtitles into the video. If QuipClip finds a gap of more than 60 seconds in the audio, it does not
+recognize the video.
 
-To save the subtitles, click **Save Subtitles…** in the dialog, or select **File** > **Save
-Subtitles…**. QuipClip writes one SRT file for the whole export. Its times start at the start of
-the audio of the export. Keep `.srt` at the end of the file name. If you remove it, QuipClip adds
-it again, and can then replace a file of that name without a question.
+To see the subtitles in a list, click the Subtitles button below the preview. A window lists the
+subtitles of the videos on the timeline, in the order of the timeline. You can move the window to
+any place, also to a different display. To go to the time of a subtitle, right-click the subtitle
+and select **Go to This Subtitle**, or double-click it.
 
-The subtitles are for an export of all segments, with the video and the audio, and with the default
-preset. Another preset, an export of the audio only, or an export of some of the segments can
-have other times. QuipClip does not check the subtitles against a file that you exported.
+To save the subtitles, click **Save Subtitles…** in the Recognize Speech dialog, or select
+**File** > **Save Subtitles…**. Then select what the SRT file has:
 
-When you change a segment, the export order, the audio track or the default preset, the subtitles
-can stop matching the timeline. QuipClip then refuses to save them, and you must recognize the
-speech again.
+- **Edited video**: only the subtitles in the marked segments, with the times of the exported
+  video.
+- **Original video**: all the subtitles of one video, with the times of that video.
 
-QuipClip keeps only the subtitles of the last recognition that finished with success. They are
-lost when you quit, open a project, restore an autosave or clear the timeline. A project file does
-not hold them. An engine can recognize a word wrongly, so check the subtitles before you use them.
-QuipClip cannot change their text.
+Keep `.srt` at the end of the file name. If you remove it, QuipClip adds it again, and can then
+replace a file of that name without a question.
+
+The times of **Edited video** are for an export of all segments, with the video and the audio, and
+with the default preset. Another preset, an export of the audio only, or an export of some of the
+segments can have other times. QuipClip does not check the subtitles against a file that you
+exported. If you change the segments, the export order or the default preset, save the subtitles
+again. When a segment starts or ends in the middle of a subtitle, the file has the complete text
+of that subtitle, because QuipClip does not know the time of each word. If less than 0.3 seconds
+of the subtitle are in the segment, the file does not have that subtitle there.
+
+QuipClip keeps the subtitles of the last successful recognition of each audio track of each video.
+They are lost when you quit, open a project, restore an autosave or clear the timeline. A project
+file does not hold them. An engine can recognize a word wrongly, so check the subtitles before you
+use them. QuipClip cannot change their text.
 
 To save your work, press `Cmd+S`, or select **File** > **Save**. When the project has no file,
 **Save** asks for a file name. **Save As…** asks for a file name each time. A project file has

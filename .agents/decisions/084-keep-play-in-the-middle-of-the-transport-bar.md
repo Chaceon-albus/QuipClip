@@ -81,6 +81,12 @@ Windows.
    by 1062 with a picture of 1216 by 684. The configured size, which the window uses when the
    system reports no primary monitor, is 1242 by 1062.
 
+(Changed on 2026-12-21.) ADR 091 moves the duration readout from the right end of the bar to the
+left end of the left column. It also adds the Subtitles button to the right column on macOS. Play
+stays in the middle, and the readout still moves no control. The narrowest bar that holds each
+readout up to segment 9999 is now 1228 pixels wide. The minimum width stays 1235, and the size at
+start does not change. The widths in the rest of this record are those before ADR 091.
+
 ## Alternatives
 
 **Keep `1fr auto 1fr` and keep the space of the readout free at all times.** No control moves

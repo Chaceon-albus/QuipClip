@@ -81,6 +81,9 @@ change. The widths, the minimum size and the configured size in the rest of this
 those before ADR 084. A readout that this record calls cut off by up to 4 pixels went into the
 padding of 16 pixels at the end of the bar, and it still showed in full.
 
+(Changed on 2026-12-21.) ADR 091 moves the duration readout to the left end of the transport
+bar. The minimum size and the size at start of ADR 084 do not change.
+
 A larger screen gets the same size. On a screen that does not hold it, each axis is cut to the
 work area, and then raised to the minimum size of 1024 by 640. ADR 081 left a margin of 24
 pixels in the work area. This record removes it: a work area of exactly 1098 by 981 gets the

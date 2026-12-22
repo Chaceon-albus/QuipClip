@@ -281,6 +281,10 @@ chooses the clip.
     continuation at the end of a clip.
   - A frame seek that the store does not make, with no error, as when the calibration is not
     available, plays from where the element of the target clip stands.
+- (Added on 2026-12-21.) A navigation to a clip by its id also takes `keepPlaying` (ADR 091). Its
+  target is a frame of the clip, or a time of the clip. For a time, the layer chooses the frame,
+  the PTS or the approximate clock when the navigation runs. So it does that when the element of
+  the clip is ready, and with a play intent also after the calibration.
 
 The playhead shows sequence time: the start of the attached clip plus the elapsed time in it.
 An attach does not run the fade of ADR 007 again. The baseline of the fade is the first list

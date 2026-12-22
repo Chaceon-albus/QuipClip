@@ -120,9 +120,10 @@ main window with two choices:
 
 - **Edited video.** The cues inside the marked segments, with the times of the export. It is
   disabled, with the reason, when no segment is marked, or when steps 1 to 3 of "The times of the
-  edited video" leave no cue. It is also disabled while the page reads the settings, after a read
-  that failed, and when the settings give no preset. The open of the dialog reads the settings
-  when the page has none, as the Recognize Speech dialog did.
+  edited video" leave no cue. It is also disabled while the page reads the settings, after a
+  failed read that leaves the page with no settings, and when the settings give no preset. The
+  open of the dialog reads the settings when the page has none, as the Recognize Speech dialog
+  did.
 - **Original video.** All cues of one video, with the times of that video. The videos of this
   choice are the sources of the clips on the timeline that have a result with a cue, each one
   once, in the order of their first clips. With more than one, the dialog has a list of them, and
@@ -210,12 +211,14 @@ that pin its commands and its permissions. These rules differ:
   again.
 
 **The list.** The window shows the clips that have a result with a cue, in the order of the
-timeline. Each row has the start of the cue on the timeline, in the timecode format of the ruler,
-and the text. With more than one clip on the timeline, the name of the video is above its rows.
-With no row, the window says that there are no subtitles. The window draws only the rows near the
-visible part, because a long video gives thousands of rows. The list holds the first 100,000 rows.
-When there are more, a line at its end says that the list is not complete. A text of more than
-1,000 characters is cut in the list.
+timeline. Each row has the time on the timeline to which its jump goes, in the timecode format of
+the ruler, and the text. With more than one clip on the timeline, the name of the video is above its
+rows. With no row, the window says that there are no subtitles. The window draws only the rows near
+the visible part, because a long video gives thousands of rows. The list holds the first 100,000
+rows. When there are more, a line at its end says that the list is not complete. A text of more than
+1,000 characters is cut in the list. The web view limits the height of an element to about 33.5
+million pixels. A list of 100,000 rows passes that limit only when a row has more than 15 lines on
+average, and its last rows are then out of reach. This record accepts that limit.
 
 **A jump.** A right click on a row selects it and opens a menu with the item **Go to This
 Subtitle**. A double click and Enter do the same action with no menu. The arrow keys Up and Down,
@@ -235,17 +238,22 @@ because clips with different frame rates have no common grid:
   frame that holds the start.
 - Otherwise the target is the time of the start of the cue on that clip.
 
-When the clip must be attached first, the navigation that waits keeps the time of the cue. After
-the calibration of the source, the playback chooses the frame, the PTS or the approximate clock,
-by the rules of a time jump (`timeJump.ts`).
+When the clip must be attached first, the navigation that waits keeps the time of the cue. When
+the element of the clip is ready, the playback chooses the frame, the PTS or the approximate clock,
+by the rules of a time jump (`timeJump.ts`). While the calibration is still open, the playback
+store defers that seek, as it defers each other seek (ADR 022). When the jump must also play
+after a change of the clip, the navigation waits for the calibration before that choice (ADR 052).
 
 The seek goes to the clip by its id, also when another clip is attached. `seekToClipFrame` of the
 playback takes the option `keepPlaying`, and a seek to a time of a clip gets the same form. A
-video that plays keeps playing, as for a time jump (ADR 052). A jump ends Play Program and Play
-Joins, and the playback then stays paused at the target, as ADR 074 says for a seek of the user.
+video that plays keeps playing, as for a time jump (ADR 052). The limit of ADR 052 holds here too:
+a jump onto an element that is ready but still calibrates ends paused. A jump ends Play Program
+and Play Joins, and the playback then stays paused at the target, as ADR 074 says for a seek of
+the user.
 
-**The keys of the main window.** While the subtitle window has the focus, its page matches each
-key press against the key table (ADR 026), and sends these actions to the main window:
+**The keys of the main window.** While the subtitle window has the focus, its page takes the keys
+of the list itself. It matches each other key press against the key table (ADR 026), and sends
+these actions to the main window:
 
 - `togglePlayback`, `markIn`, `markOut`, `undo` and `redo`.
 - `stepOrJumpBack`, `stepOrJumpForward`, `stepBackOneFrame`, `stepForwardOneFrame`,
@@ -378,7 +386,8 @@ for a web view that draws the text a little wider. The size at start does not ch
   test of ADR 085, 48 minutes of audio took 53 seconds with Fun-ASR-Nano.
 - A project with several videos needs one recognition for each video.
 - A cue that a segment cuts keeps its whole text, because QuipClip does not know the time of each
-  word. The text can then hold words that the segment does not have.
+  word. The text can then hold words that the segment does not have. A part of a cut cue that is
+  shorter than 0.3 seconds goes away.
 - Audio before the first video frame gives no cue. Audio after the last frame gives none when the
   probe reads the exact end of the video.
 - QuipClip refuses a video when it finds a gap of more than 60 seconds inside its audio. The

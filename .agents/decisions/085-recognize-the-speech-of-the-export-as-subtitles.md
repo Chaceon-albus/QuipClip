@@ -136,6 +136,19 @@ did not exist, so the test compared the engines with each other and by reading.
 
 ## Decision
 
+(Changed on 2026-12-21.) ADR 091 changes these parts of this record:
+
+- A recognition reads one whole video, and its item is in the menu of that video on the timeline.
+  So "The audio of a recognition" and "Recognize Speech…" change where they name the segments,
+  the preset or the File menu.
+- The page keeps one result for each recognized audio, with times from the start of the video.
+  That replaces "The result", and the rule for the piece in "The subtitle on the preview".
+- "Save Subtitles…" gives a file with the times of the edited video or of the original video.
+- A window lists the subtitles.
+
+The engines, the model, the library, the workers, the processes, the cues, the commands of a
+recognition and the checks of the bundle stay.
+
 ### Scope
 
 This record adds these parts on macOS:

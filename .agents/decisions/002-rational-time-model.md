@@ -67,6 +67,10 @@ the lead of the video start over the container start from `format.duration`. FLV
 have their own rules in ADR 046. ADR 046 also gives a `MediaSource` this duration. That is a
 browser value for seeks, so the rule above still holds.
 
+(Changed on 2026-12-21.) `approximateDurationSeconds` can also give the end of the range that a
+recognition of speech reads, when the probe gives no exact end (ADR 091). That range is not an
+edit boundary, and no project state comes from it.
+
 (Changed on 2026-10-28.) The interval rules below, `inPts < outPts` and the duration formula,
 apply to a segment on one clip (ADR 052). A segment that crosses a junction has an In and an
 Out on two clips. Its duration is the sum of the durations of its pieces, each computed with

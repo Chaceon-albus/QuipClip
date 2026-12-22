@@ -305,6 +305,12 @@ items of the menu of the system stay enabled, and the page decides what a click 
 neither menu has the two items. The menu of a segment gets no item for them, because the actions
 are on the whole export.
 
+(Changed on 2026-12-21.) ADR 091 moves Recognize Speech to the menu of a video on the timeline. The
+action leaves the key table, and its item leaves the two File menus. Save Subtitles stays in
+both. While the subtitle window of ADR 091 has the focus, its page takes the keys of the list
+itself. It matches each other key press against the key table, and sends the actions that ADR 091
+names to the main window. The main window runs each of them as its own key layer does.
+
 The menu holds only actions whose operand is the segment. Mark In, Mark Out and Split act at
 the playhead, which a right-click does not move. Finish Segment clears the selection that the
 right-click made, and its key, Escape, closes the menu.

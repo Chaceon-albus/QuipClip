@@ -24,7 +24,8 @@ Hold TypeScript at 6.0. `typescript-eslint` caps its peer range below 6.1.
 ```
 src/            React frontend
   components/ui/    shadcn output. Generated code, with marked hand edits.
-  components/       common, export, layout, preview, settings, speech, timeline, transport
+  components/       common, export, layout, preview, settings, speech, subtitles, timeline,
+                    transport
   features/         export, ffmpeg, frameExport, loudness, media, playback, project, recovery,
                     sequence, settings, speech, timeline, waveform
   i18n/             the catalogs and the language resolver
