@@ -51,7 +51,8 @@ did not exist, so the test compared the engines with each other and by reading.
 - SpeechTranscriber gave a time range for each character of the Chinese text. It put a space in
   front of each Chinese comma. It wrote no text in the parts with no speech.
 - Fun-ASR-Nano in transcribe.cpp gives no time inside a segment. In one segment it wrote
-  Japanese for a Chinese "嗯嗯嗯", with the language set to Chinese.
+  Japanese for a Chinese "嗯嗯嗯", with the language set to Chinese. (Added on 2026-12-21.) The
+  model itself can give these times. See "The times inside a segment of Fun-ASR-Nano".
 - The `whisper` filter of FFmpeg 9.1 wrote text that nobody said in the first 40 s, which had
   no speech. With its VAD option it ran at 0.04 × realtime.
 
@@ -353,7 +354,8 @@ worker. The worker:
    audio.
 
 No measurement ran with these rules or with segments of at most 10 s. The implementation
-compares their segments with the whole-clip form of the VAD on the audio of the test.
+compares their segments with the whole-clip form of the VAD on the audio of the test. (Changed on
+2026-12-21.) The test in "The times inside a segment of Fun-ASR-Nano" ran with these rules.
 
 With the argument `--version` after `--speech-worker`, the worker writes the version of the
 library on one line and exits. It loads no model.
@@ -604,6 +606,76 @@ Rust makes the cues from the segments of the worker. The rules are the same for 
   with the same start keep the order of the worker.
 - Each time of a cue is at most 2^53 − 1 ms, the largest safe integer of JavaScript. A
   recognition that gives a cue that ends later fails with `workerFailed`.
+
+### The times inside a segment of Fun-ASR-Nano
+
+(Added on 2026-12-21.) Rule 5 shares the time of a segment by width, because transcribe.cpp gives
+no time inside a segment of Fun-ASR-Nano. The model itself can give these times. The user chose to
+record the facts here, and to wait for transcribe.cpp.
+
+**The upstream projects on 2026-12-21:**
+
+- The official checkpoint of Fun-ASR-Nano-2512 has a CTC branch of 86 tensors. FunASR uses it to
+  align the recognized text to the audio, and gives a time for each token in steps of 60 ms.
+- ModelScope lists the upload of these tensors on 2026-01-04. The checkpoint on Hugging Face did
+  not have them before revision `ed5c98c5b` of 2026-12-15. That revision corrects the upload. It is
+  not a new model: the 1261 other tensors did not change.
+- transcribe.cpp 0.6.0 does not read the CTC branch, and it gives no token or word times for this
+  model family. A comment in its source says that the CTC branch of the checkpoint is incomplete.
+  The main branch had no later commit, and a search of its issues found no request for the branch.
+- The model file that the manifest pins has 1260 tensors. None of them is a CTC tensor. A new
+  release of the library is therefore not sufficient. The model file must change too.
+
+**The test.** The worker of QuipClip recognized the recording of "Measurements", with the rules of
+"The workers". It gave 772 segments, not the 556 of the first test. The official checkpoint and
+FunASR 1.4.29 then aligned the text of each segment to its audio, on the CPU. The speech was almost
+all Chinese.
+
+- The alignment gave times for all 772 segments. The CTC decoder and its output layer used 13 % of
+  the time of the encoder. This does not include the alignment.
+- For 588 pairs of neighbouring segments, the test aligned the two texts to the audio of the
+  whole pair. The start of the second text was 0.04 s (median) and 0.25 s (95th percentile) from
+  the start that the VAD gave.
+- QuipClip made 865 cues. The first cue of a segment starts at the start of the segment, so rule 5
+  computed the start of only 93 cues. For 84 of them, the test matched the first spoken character
+  with a character of SpeechTranscriber. The table gives the absolute difference from the start
+  time that SpeechTranscriber gave:
+
+  | Absolute difference | Rule 5  | CTC     |
+  | ------------------- | ------- | ------- |
+  | Median              | 0.17 s  | 0.07 s  |
+  | At most 0.2 s       | 50 cues | 68 cues |
+  | More than 0.5 s     | 10 cues | 5 cues  |
+
+- For the first cue of a segment, CTC was not better. The test matched 503 of these cues. The
+  median absolute difference was 0.23 s for the start of the segment, and 0.29 s for CTC.
+- The CTC time of the last spoken character of a segment ended before the VAD end, by a median of
+  0.25 s. With the raw CTC times as spans, rule 4 made 203 cues shorter than 0.5 s. Rule 5 made 63.
+- In 35 segments, the time of a token ended after the end of the segment.
+- The test also moved each start of rule 5 to the end of the quietest part near it. It used six
+  pairs of settings. Each pair made the median absolute difference larger.
+
+**The decision.** QuipClip keeps rule 5. It does not make its own model file, and it does not
+change the source of transcribe.cpp. The gain is small, and QuipClip would have to maintain both.
+The work can start again when both of these conditions are true:
+
+1. A release of transcribe.cpp gives token or word times for Fun-ASR-Nano.
+2. A model file that has the CTC tensors, and that this release can read, has a public URL.
+
+That work must then do all of this:
+
+- Change the version of the two crates, the entry of the model in the manifest, and their tests and
+  licence notices. A user who has the old model file must download the new one.
+- Write `spans` in the `segment` lines of the transcribe worker. Their times are in seconds from the
+  first sample of stdin, and must stay inside the segment. A test of the worker requires that there
+  are no spans now.
+- Use the CTC times only between the cues of one segment. The first cue keeps the start of the
+  segment, and the last cue keeps its end. Each other cue starts at the CTC start of its first
+  spoken character, and the cue before it ends there. The rules for the Apple worker stay, and
+  rule 5 stays for a segment with no usable CTC time.
+- Test English and Japanese. The test above did not.
+- Decide if a cue that a segment cuts loses the text outside the segment (ADR 091). The result must
+  then keep the token or word times. Now it keeps only the time and the text of each cue.
 
 ### The result
 
@@ -955,7 +1027,8 @@ the bundle, so a worker of another version fails the check.
 - While Fun-ASR-Nano runs, it uses most of the GPU. The preview and an export that run at the
   same time can get slower.
 - The cues of Fun-ASR-Nano have times that this record computes from the widths of the text,
-  not from the audio. A cue can start or end a little before or after its words.
+  not from the audio. A cue can start or end a little before or after its words. (Added on
+  2026-12-21.) "The times inside a segment of Fun-ASR-Nano" gives the conditions for a change.
 - Fun-ASR-Nano can write text in another language than the language of the request.
 - A pause of Play Program ends the program run (ADR 074), so the paused frame uses the first
   piece of the result with its source and time. When two pieces of the result read the same

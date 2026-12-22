@@ -449,7 +449,8 @@ for a web view that draws the text a little wider. The size at start does not ch
 - A project with several videos needs one recognition for each video.
 - A cue that a segment cuts keeps its whole text, because QuipClip does not know the time of each
   word. The text can then hold words that the segment does not have. A part of a cut cue that is
-  shorter than 0.3 seconds goes away.
+  shorter than 0.3 seconds goes away. (Added on 2026-12-21.) ADR 085, "The times inside a segment
+  of Fun-ASR-Nano", gives the conditions for token or word times from that engine.
 - Audio before the first video frame gives no cue. Audio after the last frame gives none when the
   probe reads the exact end of the video.
 - QuipClip refuses a video when it finds a gap of more than 60 seconds inside its audio. The
