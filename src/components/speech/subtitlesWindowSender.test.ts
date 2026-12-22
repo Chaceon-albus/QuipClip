@@ -1,0 +1,355 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  OpenSubtitlesWindowResult,
+  SubtitleList,
+  UpdateSubtitlesWindowResult,
+} from "@/features/speech/subtitlesWindow";
+import { MILLISECONDS_TIMECODE_DISPLAY } from "@/lib/timecode";
+import type { SubtitleListFacts } from "./subtitlesWindowList";
+import { createSubtitlesWindowSender } from "./subtitlesWindowSender";
+import { testImported, testResult } from "./speechTestSupport";
+
+const MEDIA = testImported("/a.mp4", 10, 1);
+const RESULT = testResult(MEDIA, {
+  cues: [
+    { startMs: 990, endMs: 2000, text: "one" },
+    { startMs: 3000, endMs: 4000, text: "two" },
+  ],
+});
+
+/** The facts of one clip that starts at `startSeconds`. */
+const factsAt = (startSeconds: number): SubtitleListFacts => ({
+  display: MILLISECONDS_TIMECODE_DISPLAY,
+  clips: [
+    { clipId: "a1", videoName: null, startSeconds, probe: MEDIA.probe, result: RESULT },
+  ],
+});
+
+/** The calls of a command, each with the function that answers it. */
+function commandOf<T>() {
+  const calls: { readonly list: SubtitleList; readonly answer: (value: T) => void }[] =
+    [];
+  const run = (list: SubtitleList) =>
+    new Promise<T>((resolve) => {
+      calls.push({ list, answer: resolve });
+    });
+  return { calls, run };
+}
+
+/** Lets each promise and each microtask that can run now run. */
+async function settle(): Promise<void> {
+  for (let turn = 0; turn < 10; turn += 1) {
+    await Promise.resolve();
+  }
+}
+
+function harness() {
+  let facts = factsAt(0);
+  let revision = 0;
+  let takesJumps = true;
+  const listeners = new Set<() => void>();
+  const readFacts = vi.fn(() => facts);
+  const seek = vi.fn();
+  const open = commandOf<OpenSubtitlesWindowResult>();
+  const update = commandOf<UpdateSubtitlesWindowResult>();
+  const sender = createSubtitlesWindowSender({
+    readFacts,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    open: open.run,
+    update: update.run,
+    nextRevision: () => (revision += 1),
+    canJump: () => takesJumps,
+    seek,
+  });
+  return {
+    sender,
+    readFacts,
+    seek,
+    opens: open.calls,
+    updates: update.calls,
+    listeners,
+    setTakesJumps: (value: boolean) => {
+      takesJumps = value;
+    },
+    /** Moves the clip, and tells the sender, as a change of a store does. */
+    moveTo: (startSeconds: number) => {
+      facts = factsAt(startSeconds);
+      for (const listener of [...listeners]) {
+        listener();
+      }
+    },
+    /** Opens the window, and lets the command answer. */
+    openWindow: async () => {
+      void sender.open();
+      open.calls[open.calls.length - 1]?.answer({ kind: "opened" });
+      await settle();
+    },
+  };
+}
+
+const firstLabel = (list: SubtitleList | undefined) => list?.groups[0]?.rows[0]?.label;
+const FAILED = {
+  kind: "failed",
+  failure: { code: "windowUnavailable", detail: null },
+} as const;
+
+const consoleError = vi.fn();
+beforeEach(() => {
+  consoleError.mockReset();
+  vi.spyOn(console, "error").mockImplementation(consoleError);
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("the lists of the subtitle window", () => {
+  it("makes no list and reads nothing before the first open", async () => {
+    const h = harness();
+    h.moveTo(5);
+    await settle();
+    expect(h.listeners.size).toBe(0);
+    expect(h.readFacts).not.toHaveBeenCalled();
+    expect(h.updates).toHaveLength(0);
+  });
+
+  it("opens the window with the list, and sends no update with no change", async () => {
+    const h = harness();
+    await h.openWindow();
+    expect(h.opens.map(({ list }) => list)).toMatchObject([
+      { revision: 1, truncated: false, groups: [{ clipId: "a1" }] },
+    ]);
+    expect(firstLabel(h.opens[0]?.list)).toBe("00:00:01.000");
+    expect(h.updates).toHaveLength(0);
+  });
+
+  it("sends one update for the changes of one task", async () => {
+    const h = harness();
+    await h.openWindow();
+    h.moveTo(5);
+    h.moveTo(6);
+    h.moveTo(7);
+    expect(h.updates).toHaveLength(0);
+    await settle();
+    expect(h.updates).toHaveLength(1);
+    expect(h.updates[0]?.list.revision).toBe(2);
+    expect(firstLabel(h.updates[0]?.list)).toBe("00:00:08.000");
+  });
+
+  it("sends nothing for a change that gives the same list", async () => {
+    const h = harness();
+    await h.openWindow();
+    h.moveTo(0);
+    await settle();
+    h.moveTo(5);
+    h.moveTo(0);
+    await settle();
+    expect(h.updates).toHaveLength(0);
+  });
+
+  it("does not wait for the answer of an update before the next one", async () => {
+    const h = harness();
+    await h.openWindow();
+    h.moveTo(5);
+    await settle();
+    h.moveTo(6);
+    await settle();
+    expect(h.updates.map(({ list }) => list.revision)).toEqual([2, 3]);
+  });
+
+  it("sends the changes of a running open in one update after it", async () => {
+    const h = harness();
+    void h.sender.open();
+    h.moveTo(5);
+    await settle();
+    h.moveTo(6);
+    await settle();
+    expect(h.updates).toHaveLength(0);
+    h.opens[0]?.answer({ kind: "opened" });
+    await settle();
+    expect(h.updates).toHaveLength(1);
+    expect(firstLabel(h.updates[0]?.list)).toBe("00:00:07.000");
+  });
+
+  it("sends no update after an open when a change went back during it", async () => {
+    const h = harness();
+    void h.sender.open();
+    h.moveTo(5);
+    await settle();
+    h.moveTo(0);
+    h.opens[0]?.answer({ kind: "opened" });
+    await settle();
+    expect(h.updates).toHaveLength(0);
+  });
+
+  it("sends one update for a change just before the answer of the open", async () => {
+    const h = harness();
+    void h.sender.open();
+    h.moveTo(5);
+    h.opens[0]?.answer({ kind: "opened" });
+    await settle();
+    expect(h.updates).toHaveLength(1);
+  });
+
+  it("does not open again while an open runs, and brings the open window forward later", async () => {
+    const h = harness();
+    void h.sender.open();
+    void h.sender.open();
+    expect(h.opens).toHaveLength(1);
+    h.opens[0]?.answer({ kind: "opened" });
+    await settle();
+    void h.sender.open();
+    expect(h.opens).toHaveLength(2);
+    expect(h.opens[1]?.list.revision).toBe(2);
+    // One subscription serves the window, however often the user clicks.
+    expect(h.listeners.size).toBe(1);
+  });
+
+  it("sends no more lists after an update that finds no window, until the next open", async () => {
+    const h = harness();
+    await h.openWindow();
+    h.moveTo(5);
+    await settle();
+    h.updates[0]?.answer({ kind: "noWindow" });
+    await settle();
+    expect(h.listeners.size).toBe(0);
+    h.readFacts.mockClear();
+    h.moveTo(6);
+    await settle();
+    expect(h.updates).toHaveLength(1);
+    expect(h.readFacts).not.toHaveBeenCalled();
+
+    await h.openWindow();
+    expect(firstLabel(h.opens[1]?.list)).toBe("00:00:07.000");
+    h.moveTo(7);
+    await settle();
+    expect(h.updates).toHaveLength(2);
+  });
+
+  it("ignores the answer of an update from before a newer open", async () => {
+    const h = harness();
+    await h.openWindow();
+    h.moveTo(5);
+    await settle();
+    void h.sender.open();
+    // The answer comes while the newer open runs, and it is about the closed window.
+    h.updates[0]?.answer({ kind: "noWindow" });
+    await settle();
+    h.opens[1]?.answer({ kind: "opened" });
+    await settle();
+    h.moveTo(6);
+    await settle();
+    expect(h.updates).toHaveLength(2);
+  });
+
+  it("ignores that answer after the newer open too", async () => {
+    const h = harness();
+    await h.openWindow();
+    h.moveTo(5);
+    await settle();
+    await h.openWindow();
+    h.updates[0]?.answer({ kind: "noWindow" });
+    await settle();
+    h.moveTo(6);
+    await settle();
+    expect(h.updates).toHaveLength(2);
+  });
+
+  it("sends one update at most for a change that waits when the user opens again", async () => {
+    const h = harness();
+    await h.openWindow();
+    h.moveTo(5);
+    // The open takes the new list before the update of the change goes.
+    await h.openWindow();
+    expect(firstLabel(h.opens[1]?.list)).toBe("00:00:06.000");
+    expect(h.updates).toHaveLength(0);
+  });
+
+  it("follows nothing after an open that fails, and opens again", async () => {
+    const h = harness();
+    void h.sender.open();
+    h.moveTo(5);
+    h.opens[0]?.answer(FAILED);
+    await settle();
+    expect(h.updates).toHaveLength(0);
+    expect(h.listeners.size).toBe(0);
+    expect(consoleError).toHaveBeenCalledOnce();
+    await h.openWindow();
+    h.moveTo(6);
+    await settle();
+    expect(h.updates).toHaveLength(1);
+  });
+
+  it("stays open after an update that fails, and sends the next change", async () => {
+    const h = harness();
+    await h.openWindow();
+    h.moveTo(5);
+    await settle();
+    h.updates[0]?.answer(FAILED);
+    await settle();
+    expect(consoleError).toHaveBeenCalledOnce();
+    h.moveTo(6);
+    await settle();
+    expect(h.updates).toHaveLength(2);
+  });
+});
+
+describe("a jump of the subtitle window", () => {
+  it("goes to the start of the cue of the row", async () => {
+    const h = harness();
+    await h.openWindow();
+    h.sender.jump({ revision: 1, row: 1 });
+    expect(h.seek).toHaveBeenCalledExactlyOnceWith("a1", {
+      seconds: 3,
+      frameIndex: 76,
+    });
+  });
+
+  it("takes a jump that comes before the answer of the open", () => {
+    const h = harness();
+    void h.sender.open();
+    h.sender.jump({ revision: 1, row: 0 });
+    expect(h.seek).toHaveBeenCalledOnce();
+  });
+
+  it("does nothing for the revision of an older or an unknown list", async () => {
+    const h = harness();
+    h.sender.jump({ revision: 0, row: 0 });
+    await h.openWindow();
+    h.moveTo(5);
+    await settle();
+    h.sender.jump({ revision: 1, row: 0 });
+    h.sender.jump({ revision: 3, row: 0 });
+    expect(h.seek).not.toHaveBeenCalled();
+    h.sender.jump({ revision: 2, row: 0 });
+    expect(h.seek).toHaveBeenCalledOnce();
+  });
+
+  it("does nothing for a row that the list does not have", async () => {
+    const h = harness();
+    await h.openWindow();
+    h.sender.jump({ revision: 1, row: 2 });
+    expect(h.seek).not.toHaveBeenCalled();
+  });
+
+  it("does nothing while a dialog, a menu or a file dialog is open", async () => {
+    const h = harness();
+    await h.openWindow();
+    h.setTakesJumps(false);
+    h.sender.jump({ revision: 1, row: 0 });
+    expect(h.seek).not.toHaveBeenCalled();
+  });
+
+  it("does nothing after an update that finds no window", async () => {
+    const h = harness();
+    await h.openWindow();
+    h.moveTo(5);
+    await settle();
+    h.updates[0]?.answer({ kind: "noWindow" });
+    await settle();
+    h.sender.jump({ revision: 2, row: 0 });
+    expect(h.seek).not.toHaveBeenCalled();
+  });
+});

@@ -1,0 +1,189 @@
+/**
+ * The subtitle window of the page of the main window (ADR 091): the list of the stores of the page,
+ * the changes that send a new one, the revisions, and the input that the page takes.
+ */
+
+import { invoke } from "@tauri-apps/api/core";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { nativeContextMenuState } from "@/components/layout/nativeContextMenuState";
+import { audioOverrideStore } from "@/features/media/audioOverrideStore";
+import { mediaStore } from "@/features/media/store";
+import { sequencePlayback } from "@/features/sequence/playback";
+import { timecodePreferenceStore } from "@/features/settings/timecodePreference";
+import { recognitionResultStore } from "@/features/speech/result/store";
+import type { SpeechRecognitionResult } from "@/features/speech/result/types";
+import { timelineStore } from "@/features/timeline/store";
+import { i18n, initI18n } from "@/i18n";
+import { trackSystemFileDialog } from "@/lib/systemFileDialog";
+import {
+  nextSubtitleListRevision,
+  readSubtitleListFacts,
+  subscribeToSubtitleListFacts,
+  subtitlesWindow,
+  takesSubtitlesWindowInput,
+} from "./subtitlesWindowPage";
+import {
+  SECOND_STREAM,
+  testImported,
+  testResult,
+  testSource,
+  TWO_CLIPS,
+} from "./speechTestSupport";
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn(),
+}));
+
+const A = { ...testImported("/one/a.mp4", 10, 1), fileName: "a.mp4" };
+const B = { ...testImported("/two/a.mp4", 20, 2), fileName: "a.mp4" };
+
+/** Stores `result`, as a recognition that finished does. */
+function keep(result: SpeechRecognitionResult): void {
+  const results = recognitionResultStore.getState();
+  expect(results.keep(result, results.removals)).toBe(true);
+}
+
+beforeAll(async () => {
+  await initI18n({ storage: null });
+});
+
+beforeEach(async () => {
+  vi.mocked(invoke).mockReset();
+  await i18n.changeLanguage("en");
+  timecodePreferenceStore.setState({ format: "frames" });
+  const loaded = timelineStore
+    .getState()
+    .loadSequence(TWO_CLIPS, [testSource("A"), testSource("B")], []);
+  expect(loaded.ok).toBe(true);
+  mediaStore.setState({ sources: { A, B } });
+  keep(testResult(A));
+});
+
+afterEach(async () => {
+  timelineStore.getState().reset();
+  mediaStore.setState({ sources: {} });
+  audioOverrideStore.setState({ overrides: {} });
+  recognitionResultStore.getState().removeAll();
+  timecodePreferenceStore.setState({ format: "frames" });
+  await i18n.changeLanguage("en");
+});
+
+describe("readSubtitleListFacts", () => {
+  it("reads the clips, the places, the names and the format of the ruler", () => {
+    keep(testResult(B));
+    expect(readSubtitleListFacts()).toMatchObject({
+      display: { format: "frames", rate: { n: 25, d: 1 } },
+      clips: [
+        { clipId: "a1", videoName: "a.mp4 (one)", startSeconds: 0 },
+        { clipId: "b1", videoName: "a.mp4 (two)", startSeconds: 10 },
+      ],
+    });
+    timecodePreferenceStore.setState({ format: "milliseconds" });
+    expect(readSubtitleListFacts().display).toEqual({ format: "milliseconds" });
+  });
+});
+
+describe("subscribeToSubtitleListFacts", () => {
+  it("hears each change of the state that the list reads, and nothing after the stop", async () => {
+    const listener = vi.fn();
+    const stop = subscribeToSubtitleListFacts(listener);
+    const changes: [string, () => void | Promise<unknown>][] = [
+      ["a clip", () => timelineStore.getState().removeClip(1)],
+      ["a result", () => keep(testResult(B))],
+      [
+        "an audio track",
+        () => audioOverrideStore.setState({ overrides: { A: SECOND_STREAM } }),
+      ],
+      [
+        "a name",
+        () => mediaStore.setState({ sources: { A: { ...A, fileName: "c.mp4" }, B } }),
+      ],
+      [
+        "the format",
+        () => timecodePreferenceStore.setState({ format: "milliseconds" }),
+      ],
+      ["the language", () => i18n.changeLanguage("zh-CN")],
+    ];
+    for (const [name, change] of changes) {
+      listener.mockClear();
+      await change();
+      expect(listener, name).toHaveBeenCalled();
+    }
+    stop();
+    listener.mockClear();
+    timecodePreferenceStore.setState({ format: "frames" });
+    await i18n.changeLanguage("en");
+    keep(testResult(A));
+    expect(listener).not.toHaveBeenCalled();
+  });
+
+  it("does not hear a change of the segments", () => {
+    const listener = vi.fn();
+    const stop = subscribeToSubtitleListFacts(listener);
+    timelineStore.setState({ currentSegmentId: "x" });
+    stop();
+    expect(listener).not.toHaveBeenCalled();
+  });
+});
+
+describe("nextSubtitleListRevision", () => {
+  it("gives microseconds, and always rises", () => {
+    const now = Date.now() + 60_000;
+    const first = nextSubtitleListRevision(() => now);
+    expect(first).toBe(now * 1000);
+    expect(nextSubtitleListRevision(() => now)).toBe(first + 1);
+    // The clock of the system went back.
+    expect(nextSubtitleListRevision(() => now - 5000)).toBe(first + 2);
+  });
+});
+
+describe("takesSubtitlesWindowInput", () => {
+  it("is false while a native menu or a file dialog is open", async () => {
+    expect(takesSubtitlesWindowInput()).toBe(true);
+    const menu = nativeContextMenuState.open();
+    expect(takesSubtitlesWindowInput()).toBe(false);
+    menu.close();
+    expect(takesSubtitlesWindowInput()).toBe(true);
+    let answer = (): void => undefined;
+    const dialog = trackSystemFileDialog(
+      () =>
+        new Promise<void>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    expect(takesSubtitlesWindowInput()).toBe(false);
+    answer();
+    await dialog;
+    expect(takesSubtitlesWindowInput()).toBe(true);
+  });
+});
+
+describe("subtitlesWindow", () => {
+  it("opens the window with the list, and keeps a playback running for a jump", async () => {
+    vi.mocked(invoke).mockResolvedValue(null);
+    const attached = timelineStore.getState().attachedClipId;
+    await subtitlesWindow.open();
+    expect(invoke).toHaveBeenCalledOnce();
+    const [command, args] = vi.mocked(invoke).mock.calls[0] ?? [];
+    expect(command).toBe("open_subtitles_window");
+    const { list } = args as { list: { revision: number } };
+    expect(list).toEqual({
+      revision: expect.any(Number) as number,
+      truncated: false,
+      groups: [
+        {
+          clipId: "a1",
+          videoName: "a.mp4 (one)",
+          rows: [[1000, 2000, "00:00:01:01", "one"]],
+        },
+      ],
+    });
+    // The jump attaches the clip of the row (`SequencePlayback.seekToClipTime`).
+    timelineStore.getState().setAttachedClip("b1");
+    subtitlesWindow.jump({ revision: list.revision, row: 0 });
+    expect(timelineStore.getState().attachedClipId).toBe("a1");
+    expect(sequencePlayback.isSwitching()).toBe(true);
+    sequencePlayback.dropNavigation();
+    timelineStore.getState().setAttachedClip(attached);
+  });
+});

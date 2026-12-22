@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { cueStartOf } from "@/components/speech/subtitleCueStart";
 import type { ImportMediaResult } from "@/features/media/types";
 import { getSourceRevisionKey } from "@/features/media/sourceIdentity";
 import {
@@ -269,6 +270,16 @@ describe("sequence playback", () => {
     expect(h.sequence.store.getState().switching).toBe(true);
     h.timeline.getState().removeClip(1);
     expect(h.sequence.store.getState().switching).toBe(false);
+  });
+
+  it("keeps the clip of a dropped navigation when the clip on screen left the sequence", () => {
+    const h = harness([a1, b1]);
+    attach(h.playback, A);
+    h.sequence.store.getState().seekToPts(h.virtual("b1", "25"));
+    // The clip menu removes a1 before the element of b1 loads.
+    h.timeline.getState().removeClip(0);
+    h.sequence.store.getState().pause();
+    expect(h.timeline.getState().attachedClipId).toBe("b1");
   });
 
   it("seeks on the attached clip with no attach", () => {
@@ -940,6 +951,455 @@ describe("sequence playback", () => {
     // Frame 25 of b1 starts 1 s into b1: the display target names its nominal start.
     expect(h.playback.getState().seekTargetSeconds).toBe(1);
     expect(h.sequence.store.getState().seekTargetSeconds).toBe(11);
+  });
+
+  it("keeps a running playback for a frame seek of a clip with keepPlaying only", () => {
+    const h = harness([a1, b1]);
+    const screen = attach(h.playback, A);
+    h.playback.getState().play();
+    h.playback.getState().syncPlay(screen.key, screen.element);
+    h.sequence.seekToClipFrame("a1", 50, { keepPlaying: true });
+    expect(h.playback.getState().isPlaying).toBe(true);
+    expect(h.playback.getState().seekTargetSeconds).toBe(2);
+    // The cold switch plays on at the target too.
+    h.sequence.seekToClipFrame("b1", 25, { keepPlaying: true });
+    const other = attach(h.playback, B);
+    expect(other.element.paused).toBe(false);
+    expect(h.playback.getState().seekTargetSeconds).toBe(1);
+    // Without the option, the seek pauses.
+    h.sequence.seekToClipFrame("b1", 50);
+    expect(other.element.paused).toBe(true);
+    expect(h.playback.getState().isPlaying).toBe(false);
+  });
+
+  describe("a seek to a time of a clip (ADR 091)", () => {
+    const KEEP = { keepPlaying: true } as const;
+    /** The time of a cue at `seconds`, whose frame on the grid of 25 fps is `frameIndex`. */
+    const cue = (seconds: number, frameIndex: number | null) => ({
+      seconds,
+      frameIndex,
+    });
+    /** A source with a variable frame rate, so it has no exact frame grid. */
+    const VARIABLE: typeof A = {
+      ...A,
+      media: {
+        ...A.media,
+        probe: { ...A.media.probe, avgFrameRate: { n: 24, d: 1 } },
+      },
+      playback: { ...A.playback, avgFrameRate: { n: 24, d: 1 } },
+    };
+
+    /** Attaches an element of `which` as the preview does: before its metadata, then ready. */
+    function load(h: ReturnType<typeof harness>, which: typeof A) {
+      const element = createFakeElement();
+      element.readyState = 0;
+      const key = getSourceRevisionKey(which.media);
+      h.playback.getState().attach(which.playback, element);
+      element.readyState = 1;
+      h.playback.getState().syncReady(key, element);
+      return {
+        element,
+        key,
+        calibrate: () => h.playback.getState().syncPresentedFrame(key, 0, 1, element),
+        /** The browser reports that it cannot present frames, so the approximate clock stays. */
+        refuse: () => h.playback.getState().syncPresentationUnavailable(key, element),
+      };
+    }
+
+    function playOn(
+      h: ReturnType<typeof harness>,
+      screen: Pick<ReturnType<typeof attach>, "element" | "key">,
+    ) {
+      h.playback.getState().play();
+      h.playback.getState().syncPlay(screen.key, screen.element);
+      expect(h.playback.getState().isPlaying).toBe(true);
+    }
+
+    it("goes to the frame on the clip on screen, and stays paused", () => {
+      const h = harness([a1, b1]);
+      const { element } = attach(h.playback, A);
+      h.sequence.seekToClipTime("a1", cue(0.99, 25), KEEP);
+      // The element goes to the middle of frame 25, and the playhead shows its start.
+      expect(element.currentTime).toBeCloseTo(1.02, 9);
+      expect(h.playback.getState().seekTargetSeconds).toBe(1);
+      expect(element.paused).toBe(true);
+    });
+
+    it("plays on at the target on the clip on screen", () => {
+      const h = harness([a1, b1]);
+      const screen = attach(h.playback, A);
+      playOn(h, screen);
+      h.sequence.seekToClipTime("a1", cue(0.99, 25), KEEP);
+      expect(screen.element.paused).toBe(false);
+      expect(h.playback.getState().isPlaying).toBe(true);
+      expect(h.playback.getState().seekTargetSeconds).toBe(1);
+    });
+
+    it("goes to the nearest PTS on a source with no exact grid", () => {
+      const h = harness([a1, b1], VARIABLE);
+      const { element } = attach(h.playback, VARIABLE);
+      h.sequence.seekToClipTime("a1", cue(1.01, null), KEEP);
+      expect(element.currentTime).toBe(1);
+      expect(h.playback.getState().seekTargetSeconds).toBe(1);
+    });
+
+    it("does nothing for the PTS of the frame on screen while paused", () => {
+      const h = harness([a1, b1], VARIABLE);
+      const { element } = attach(h.playback, VARIABLE);
+      h.sequence.seekToClipTime("a1", cue(0, null), KEEP);
+      expect(element.seeking).toBe(false);
+      expect(h.playback.getState().presentedFrame).not.toBeNull();
+      expect(h.playback.getState().seekTargetSeconds).toBeNull();
+    });
+
+    it("goes to the time on the approximate clock with no calibration", () => {
+      const h = harness([a1, b1]);
+      const a = load(h, A);
+      a.refuse();
+      expect(h.playback.getState().calibrationStatus).toBe("unavailable");
+      h.sequence.seekToClipTime("a1", cue(0.99, 25), KEEP);
+      expect(a.element.currentTime).toBe(0.99);
+    });
+
+    it("attaches another clip, and goes to the frame after a late calibration", () => {
+      const h = harness([a1, b1]);
+      attach(h.playback, A);
+      h.sequence.seekToClipTime("b1", cue(0.99, 25), KEEP);
+      expect(h.timeline.getState().attachedClipId).toBe("b1");
+      expect(h.sequence.store.getState().switching).toBe(true);
+      const b = load(h, B);
+      // The store holds the seek and shows its target. The element stays at its start for the
+      // anchor, and the preview bounds the wait, because a navigation is deferred (ADR 063).
+      expect(b.element.currentTime).toBe(0);
+      expect(h.sequence.store.getState().seekTargetSeconds).toBe(11);
+      expect(h.playback.getState().hasDeferredNavigation).toBe(true);
+      expect(h.sequence.store.getState().switching).toBe(true);
+      b.calibrate();
+      expect(b.element.currentTime).toBeCloseTo(1.02, 9);
+      expect(h.sequence.store.getState().seekTargetSeconds).toBe(11);
+      expect(h.playback.getState().hasDeferredNavigation).toBe(false);
+      expect(b.element.paused).toBe(true);
+      expect(h.sequence.store.getState().switching).toBe(false);
+    });
+
+    it("goes to the start of the frame when the open calibration ends unavailable", () => {
+      const h = harness([a1, b1]);
+      attach(h.playback, A);
+      h.sequence.seekToClipTime("b1", cue(0.99, 25), KEEP);
+      const b = load(h, B);
+      b.refuse();
+      expect(b.element.currentTime).toBe(1);
+      expect(b.element.paused).toBe(true);
+      expect(h.sequence.store.getState().switching).toBe(false);
+    });
+
+    it("keeps the target through the wait limit of the first frame", () => {
+      const h = harness([a1, b1]);
+      attach(h.playback, A);
+      h.sequence.seekToClipTime("b1", cue(0.99, 25), KEEP);
+      const first = load(h, B);
+      // The first wait that runs out loads a new element, and the seek goes with it (ADR 063).
+      h.playback.getState().syncAnchorWaitExpired(first.key, first.element);
+      expect(h.playback.getState().isRecalibrating).toBe(true);
+      h.playback.getState().detach(first.key, first.element);
+      const next = load(h, B);
+      expect(h.sequence.store.getState().seekTargetSeconds).toBe(11);
+      expect(h.sequence.store.getState().switching).toBe(true);
+      // The second one gives up the calibration, and the seek runs on the approximate clock.
+      h.playback.getState().syncAnchorWaitExpired(next.key, next.element);
+      expect(h.playback.getState().calibrationStatus).toBe("unavailable");
+      expect(next.element.currentTime).toBe(1);
+      expect(h.sequence.store.getState().switching).toBe(false);
+    });
+
+    it("leaves no switch behind when the element fails before its first frame", () => {
+      const h = harness([a1, b1]);
+      attach(h.playback, A);
+      h.sequence.seekToClipTime("b1", cue(0.99, 25), KEEP);
+      const b = load(h, B);
+      h.playback.getState().syncUnready(b.key, b.element);
+      h.sequence.notePreviewFailure(b.key);
+      h.playback.getState().detach(b.key, b.element);
+      expect(h.sequence.store.getState().switching).toBe(false);
+      expect(h.playback.getState().hasDeferredNavigation).toBe(false);
+    });
+
+    it("chooses the PTS on another clip with no exact grid", () => {
+      const h = harness([b1, a1], VARIABLE);
+      attach(h.playback, B);
+      h.sequence.seekToClipTime("a1", cue(1.01, null), KEEP);
+      const a = load(h, VARIABLE);
+      // The time of the PTS, and not the seconds of the cue.
+      expect(h.playback.getState().seekTargetSeconds).toBe(1);
+      a.calibrate();
+      expect(a.element.currentTime).toBe(1);
+    });
+
+    it("keeps the first frame of another clip on screen for a cue at 0", () => {
+      const grid = harness([a1, b1]);
+      attach(grid.playback, A);
+      grid.sequence.seekToClipTime("b1", cue(0, 0), KEEP);
+      const b = load(grid, B);
+      b.calibrate();
+      expect(b.element.seeking).toBe(false);
+      expect(grid.playback.getState().presentedFrame?.inferredSourcePts).toBe("0");
+      expect(grid.playback.getState().seekTargetSeconds).toBeNull();
+
+      const variable = harness([b1, a1], VARIABLE);
+      attach(variable.playback, B);
+      variable.sequence.seekToClipTime("a1", cue(0, null), KEEP);
+      const a = load(variable, VARIABLE);
+      a.calibrate();
+      expect(a.element.seeking).toBe(false);
+      expect(variable.playback.getState().presentedFrame?.inferredSourcePts).toBe("0");
+      expect(variable.playback.getState().seekTargetSeconds).toBeNull();
+    });
+
+    it("plays on in another clip after a late calibration", () => {
+      const h = harness([a1, b1]);
+      playOn(h, attach(h.playback, A));
+      h.sequence.seekToClipTime("b1", cue(0.99, 25), KEEP);
+      const b = load(h, B);
+      expect(b.element.paused).toBe(true);
+      b.calibrate();
+      expect(b.element.currentTime).toBeCloseTo(1.02, 9);
+      expect(b.element.paused).toBe(false);
+      expect(h.playback.getState().isPlaying).toBe(true);
+    });
+
+    it.each([
+      ["with a variable frame rate", VARIABLE, null],
+      ["with an exact grid", A, 0],
+    ] as const)(
+      "plays on from the first frame of another clip %s for a cue at 0",
+      (_name, which, frameIndex) => {
+        const h = harness([b1, a1], which);
+        playOn(h, attach(h.playback, B));
+        h.sequence.seekToClipTime("a1", cue(0, frameIndex), KEEP);
+        const a = load(h, which);
+        a.calibrate();
+        expect(a.element.paused).toBe(false);
+        expect(h.playback.getState().isPlaying).toBe(true);
+        expect(h.sequence.store.getState().switching).toBe(false);
+      },
+    );
+
+    it("ends paused on an element that plays and still calibrates (ADR 052)", () => {
+      const h = harness([a1, b1]);
+      const a = load(h, A);
+      playOn(h, a);
+      h.sequence.seekToClipTime("a1", cue(0.99, 25), KEEP);
+      expect(a.element.paused).toBe(true);
+      // The seek is deferred, so the preview bounds the wait for the first frame.
+      expect(h.playback.getState().hasDeferredNavigation).toBe(true);
+      a.calibrate();
+      expect(a.element.currentTime).toBeCloseTo(1.02, 9);
+      expect(a.element.paused).toBe(true);
+    });
+
+    it("lets a second jump replace the first, before and after the attach", () => {
+      const h = harness([a1, b1]);
+      attach(h.playback, A);
+      h.sequence.seekToClipTime("b1", cue(0.99, 25), KEEP);
+      h.sequence.seekToClipTime("b1", cue(2, 51), KEEP);
+      const b = load(h, B);
+      expect(h.sequence.store.getState().seekTargetSeconds).toBeCloseTo(12.04, 9);
+      h.sequence.seekToClipTime("b1", cue(3, 76), KEEP);
+      expect(h.sequence.store.getState().seekTargetSeconds).toBeCloseTo(13.04, 9);
+      b.calibrate();
+      expect(b.element.currentTime).toBeCloseTo(76.5 / 25, 9);
+      expect(h.sequence.store.getState().switching).toBe(false);
+    });
+
+    it("lets a jump to the clip on screen replace a jump that waits for an attach", () => {
+      const h = harness([a1, b1]);
+      const { element } = attach(h.playback, A);
+      h.sequence.seekToClipTime("b1", cue(0.99, 25), KEEP);
+      h.sequence.seekToClipTime("a1", cue(2, 51), KEEP);
+      expect(h.timeline.getState().attachedClipId).toBe("a1");
+      expect(element.currentTime).toBeCloseTo(51.5 / 25, 9);
+      expect(h.sequence.store.getState().switching).toBe(false);
+    });
+
+    it("lets another navigation replace a jump that waits for the calibration", () => {
+      const h = harness([a1, b1]);
+      attach(h.playback, A);
+      h.sequence.seekToClipTime("b1", cue(0.99, 25), KEEP);
+      const b = load(h, B);
+      h.sequence.store.getState().seekToPts(h.virtual("b1", "100"));
+      b.calibrate();
+      expect(b.element.currentTime).toBe(4);
+    });
+
+    it.each([
+      [1, 27],
+      [-1, 25],
+    ])(
+      "counts a frame step of %i from the frame of a jump that waits for the calibration",
+      (step, frame) => {
+        const h = harness([a1, b1]);
+        attach(h.playback, A);
+        const { target } = cueStartOf({ startMs: 1000, endMs: 2000 }, B.media.probe);
+        expect(target).toEqual({ seconds: 1, frameIndex: 26 });
+        h.sequence.seekToClipTime("b1", target, KEEP);
+        const b = load(h, B);
+        expect(h.sequence.store.getState().seekNominal(step)).toBe("stepped");
+        expect(h.timeline.getState().attachedClipId).toBe("b1");
+        expect(h.playback.getState().seekTargetSeconds).toBeCloseTo(frame / 25, 9);
+        b.calibrate();
+        expect(b.element.currentTime).toBeCloseTo((frame + 0.5) / 25, 9);
+      },
+    );
+
+    it.each([
+      [
+        "of the user",
+        (h: ReturnType<typeof harness>) => h.sequence.store.getState().play(),
+      ],
+      // The element starts on its own, as from a media key.
+      ["of the element", () => undefined],
+    ])("drops a jump that waits for the calibration at a play %s", (_name, play) => {
+      const h = harness([a1, b1]);
+      attach(h.playback, A);
+      h.sequence.seekToClipTime("b1", cue(0.99, 25), KEEP);
+      const b = load(h, B);
+      play(h);
+      b.element.paused = false;
+      h.playback.getState().syncPlay(b.key, b.element);
+      expect(h.sequence.store.getState().seekTargetSeconds).toBeNull();
+      b.calibrate();
+      expect(b.element.currentTime).toBe(0);
+      expect(b.element.paused).toBe(false);
+    });
+
+    it("stays paused at the target after a pause before the calibration", () => {
+      const h = harness([a1, b1]);
+      const a = load(h, A);
+      playOn(h, a);
+      h.sequence.seekToClipTime("a1", cue(0.99, 25), KEEP);
+      h.sequence.store.getState().pause();
+      h.playback.getState().syncPause(a.key, a.element);
+      a.calibrate();
+      expect(a.element.currentTime).toBeCloseTo(1.02, 9);
+      expect(a.element.paused).toBe(true);
+      expect(h.playback.getState().isPlaying).toBe(false);
+    });
+
+    it("drops a jump that plays on in another clip at a pause before its element comes", () => {
+      const h = harness([a1, b1]);
+      playOn(h, attach(h.playback, A));
+      h.sequence.seekToClipTime("b1", cue(0.99, 25), KEEP);
+      h.sequence.store.getState().pause();
+      expect(h.timeline.getState().attachedClipId).toBe("a1");
+      expect(h.sequence.store.getState().switching).toBe(false);
+      expect(h.playback.getState().isPlaying).toBe(false);
+    });
+
+    it("loads a new element for a jump during a decode stall, and then chooses the frame", () => {
+      const h = harness([a1, b1]);
+      const { element, key } = attach(h.playback, A);
+      h.playback.getState().syncDecodeStall(key, element);
+      expect(h.playback.getState().decodeStall).not.toBeNull();
+      const generation = h.playback.getState().reloadGeneration;
+      h.sequence.seekToClipTime("a1", cue(0.99, 25), KEEP);
+      expect(h.playback.getState().reloadGeneration).toBe(generation + 1);
+      h.playback.getState().detach(key, element);
+      const a = load(h, A);
+      a.calibrate();
+      expect(a.element.currentTime).toBeCloseTo(1.02, 9);
+    });
+
+    it("drops the jump at a second stall, until the next request of the user", () => {
+      const h = harness([a1, b1]);
+      const { element, key } = attach(h.playback, A);
+      h.playback.getState().syncDecodeStall(key, element);
+      h.sequence.seekToClipTime("a1", cue(0.99, 25), KEEP);
+      h.playback.getState().detach(key, element);
+      const a = load(h, A);
+      h.playback.getState().syncDecodeStall(a.key, a.element);
+      expect(h.sequence.store.getState().switching).toBe(false);
+      const generation = h.playback.getState().reloadGeneration;
+      h.sequence.seekToClipTime("a1", cue(2, 51), KEEP);
+      expect(h.playback.getState().reloadGeneration).toBe(generation + 1);
+      h.playback.getState().detach(a.key, a.element);
+      const next = load(h, A);
+      next.calibrate();
+      expect(next.element.currentTime).toBeCloseTo(51.5 / 25, 9);
+    });
+
+    it.each([
+      ["with an exact grid", A, cue(0.99, 25), 1, 1.02],
+      ["with a variable frame rate", VARIABLE, cue(1.01, null), 1, 1],
+    ] as const)(
+      "goes to the target on the new element of a manual recalibration of a source %s",
+      (_name, which, time, shownSeconds, position) => {
+        const h = harness([a1, b1], which);
+        // Two waits for the first frame run out, so the calibration is unavailable.
+        const first = load(h, which);
+        h.playback.getState().seekApproximate(3);
+        h.playback.getState().syncAnchorWaitExpired(first.key, first.element);
+        h.playback.getState().detach(first.key, first.element);
+        const shown = load(h, which);
+        h.playback.getState().syncAnchorWaitExpired(shown.key, shown.element);
+        const key = h.sequence.store.getState().attachedSourceRevisionKey;
+        h.sequence.store.getState().recalibrate(key ?? "");
+        expect(h.playback.getState().isRecalibrating).toBe(true);
+        expect(h.playback.getState().calibrationStatus).toBe("unavailable");
+
+        // The old element is still attached. It does not seek again.
+        h.sequence.seekToClipTime("a1", time, KEEP);
+        expect(shown.element.currentTime).toBe(3);
+        h.playback.getState().detach(shown.key, shown.element);
+        const next = load(h, which);
+        // The time of the frame or of the PTS, and not the seconds of the cue.
+        expect(h.playback.getState().seekTargetSeconds).toBeCloseTo(shownSeconds, 9);
+        next.calibrate();
+        expect(next.element.currentTime).toBeCloseTo(position, 9);
+      },
+    );
+
+    it("waits for the new element of a recalibration that has no metadata yet", () => {
+      const h = harness([a1]);
+      const shown = attach(h.playback, A);
+      h.sequence.store.getState().replacePreviewElement(shown.key);
+      h.playback.getState().detach(shown.key, shown.element);
+      h.sequence.seekToClipTime("a1", cue(0.99, 25), KEEP);
+      expect(h.playback.getState().error).toBeNull();
+      const next = load(h, A);
+      next.calibrate();
+      expect(next.element.currentTime).toBeCloseTo(1.02, 9);
+    });
+
+    it("needs a ready element on the one clip of a timeline", () => {
+      const h = harness([a1]);
+      // No element: the preview failed, or it did not mount one yet.
+      h.sequence.seekToClipTime("a1", cue(0.99, 25), KEEP);
+      expect(h.sequence.store.getState().switching).toBe(false);
+      const element = createFakeElement();
+      element.readyState = 0;
+      const key = getSourceRevisionKey(A.media);
+      h.playback.getState().attach(A.playback, element);
+      // Before the metadata, a switch would let the timeline seek on this element.
+      h.sequence.seekToClipTime("a1", cue(0.99, 25), KEEP);
+      expect(h.sequence.store.getState().switching).toBe(false);
+      expect(h.playback.getState().error).toBeNull();
+      element.readyState = 1;
+      h.playback.getState().syncReady(key, element);
+      h.sequence.seekToClipTime("a1", cue(0.99, 25), KEEP);
+      h.playback.getState().syncPresentedFrame(key, 0, 1, element);
+      expect(element.currentTime).toBeCloseTo(1.02, 9);
+    });
+
+    it("does nothing for a clip that is not on the sequence, or a value that is no time", () => {
+      const h = harness([a1, b1]);
+      const { element } = attach(h.playback, A);
+      h.sequence.seekToClipTime("missing", cue(1, 25), KEEP);
+      h.sequence.seekToClipTime("b1", cue(-1, 0), KEEP);
+      h.sequence.seekToClipTime("b1", cue(Number.NaN, 0), KEEP);
+      h.sequence.seekToClipTime("b1", cue(1, 1.5), KEEP);
+      expect(h.timeline.getState().attachedClipId).toBe("a1");
+      expect(element.seeking).toBe(false);
+    });
   });
 
   it("does nothing for a frame seek on another clip or at an index that is not a frame", () => {
@@ -2101,6 +2561,38 @@ describe("the program play (ADR 074)", () => {
       expect(b.element.paused).toBe(true);
       expect(h.playback.getState().isPlaying).toBe(false);
     });
+
+    it.each([
+      ["during Play Program, on the clip on screen", "program", "a1", A],
+      ["during Play Program, in another clip", "program", "b1", B],
+      ["during Play Joins, on the clip on screen", "joins", "a1", A],
+      ["during Play Joins, in another clip", "joins", "b1", B],
+    ] as const)(
+      "stays paused at the target of a jump to a subtitle %s (ADR 091)",
+      async (_name, action, clipId, target) => {
+        const h = threeSegments();
+        const a = playingFirstPart(h);
+        if (action === "joins") {
+          h.sequence.startProgramPlay("joins", h.parts("joins", "s2"));
+          a.seeked("150");
+          a.frame("160");
+        }
+        expect(h.runState()?.action).toBe(action);
+        expect(h.playback.getState().isPlaying).toBe(true);
+        h.sequence.seekToClipTime(
+          clipId,
+          { seconds: 2, frameIndex: 51 },
+          { keepPlaying: true },
+        );
+        expectEndedEarly(h);
+        expect(h.timeline.getState().attachedClipId).toBe(clipId);
+        const screen = target === A ? a : h.show(B);
+        await settle();
+        expect(screen.element.currentTime).toBeCloseTo(51.5 / 25, 9);
+        expect(screen.element.paused).toBe(true);
+        expect(h.playback.getState().isPlaying).toBe(false);
+      },
+    );
 
     it("resumes nothing for a resume that ends the run", async () => {
       const h = threeSegments();

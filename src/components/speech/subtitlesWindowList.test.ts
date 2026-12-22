@@ -1,0 +1,268 @@
+import { describe, expect, it } from "vitest";
+import {
+  MAX_SUBTITLE_ROWS,
+  MAX_SUBTITLE_TEXT_CHARACTERS,
+} from "@/features/speech/subtitlesWindow";
+import type { SpeechRecognitionResult } from "@/features/speech/result/types";
+import { buildVirtualTimeline } from "@/features/timeline/virtualTime";
+import { MILLISECONDS_TIMECODE_DISPLAY, type TimecodeDisplay } from "@/lib/timecode";
+import type { Clip } from "@/types/project";
+import {
+  sameSubtitleListFacts,
+  subtitleGroupsOf,
+  subtitleListFactsOf,
+  subtitleRowAt,
+  type SubtitleListState,
+} from "./subtitlesWindowList";
+import {
+  SECOND_STREAM,
+  testImported,
+  testResult,
+  testSource,
+  TWO_CLIPS,
+} from "./speechTestSupport";
+
+const FRAMES: TimecodeDisplay = {
+  format: "frames",
+  rate: { n: 25, d: 1 },
+  videoTimeBase: { n: 1, d: 1000 },
+};
+const A = { ...testImported("/one/a.mp4", 10, 1), fileName: "a.mp4" };
+const B = { ...testImported("/two/b.mp4", 20, 2), fileName: "b.mp4" };
+const SOURCES = new Map([
+  ["A", testSource("A")],
+  ["B", testSource("B")],
+]);
+
+const resultsOf = (...results: SpeechRecognitionResult[]) =>
+  new Map(results.map((result) => [result.audioKey, result]));
+const RESULT_A = testResult(A, {
+  cues: [
+    { startMs: 0, endMs: 900, text: "zero" },
+    { startMs: 990, endMs: 2000, text: "one" },
+  ],
+});
+const RESULT_B = testResult(B, { cues: [{ startMs: 500, endMs: 900, text: "two" }] });
+
+const translate = (key: string, values: Readonly<Record<string, string | number>>) =>
+  `${key} ${JSON.stringify(values)}`;
+
+function stateOf(
+  clips: readonly Clip[],
+  overrides: Partial<SubtitleListState> = {},
+): SubtitleListState {
+  return {
+    clips,
+    virtual: buildVirtualTimeline(clips, SOURCES),
+    sources: { A, B },
+    audioOverrides: {},
+    results: resultsOf(RESULT_A, RESULT_B),
+    display: FRAMES,
+    ...overrides,
+  };
+}
+
+const factsOf = (state: SubtitleListState) => subtitleListFactsOf(state, translate);
+const listOf = (state: SubtitleListState) => subtitleGroupsOf(factsOf(state));
+const labelsOf = (state: SubtitleListState) =>
+  listOf(state).groups.map(({ rows }) => rows.map(({ label }) => label));
+
+describe("the list of the subtitles", () => {
+  it("has the rows of each clip with a result, in the order of the timeline", () => {
+    const clips = [...TWO_CLIPS, { id: "a2", sourceId: "A" }];
+    expect(listOf(stateOf(clips))).toEqual({
+      truncated: false,
+      groups: [
+        {
+          clipId: "a1",
+          videoName: "a.mp4",
+          rows: [
+            { startMs: 0, endMs: 900, label: "00:00:00:00", text: "zero" },
+            { startMs: 990, endMs: 2000, label: "00:00:01:00", text: "one" },
+          ],
+        },
+        {
+          clipId: "b1",
+          videoName: "b.mp4",
+          rows: [{ startMs: 500, endMs: 900, label: "00:00:10:13", text: "two" }],
+        },
+        {
+          clipId: "a2",
+          videoName: "a.mp4",
+          rows: [
+            { startMs: 0, endMs: 900, label: "00:00:20:00", text: "zero" },
+            { startMs: 990, endMs: 2000, label: "00:00:21:00", text: "one" },
+          ],
+        },
+      ],
+    });
+  });
+
+  it("leaves out a clip with no result, with no cue, and with no media", () => {
+    const empty = testResult(B, { cues: [] });
+    expect(
+      listOf(stateOf(TWO_CLIPS, { results: resultsOf(RESULT_A, empty) })).groups,
+    ).toHaveLength(1);
+    expect(listOf(stateOf(TWO_CLIPS, { sources: { B } })).groups).toHaveLength(1);
+    // The result is for the preferred audio track, and the source has another one now.
+    expect(
+      listOf(stateOf(TWO_CLIPS, { audioOverrides: { A: SECOND_STREAM } })).groups,
+    ).toMatchObject([{ clipId: "b1" }]);
+    expect(listOf(stateOf(TWO_CLIPS, { results: new Map() }))).toEqual({
+      groups: [],
+      truncated: false,
+    });
+    expect(listOf(stateOf([], { virtual: null })).groups).toEqual([]);
+  });
+
+  it("has no name with one clip, and keeps the name when another clip has no result", () => {
+    const only = [{ id: "a1", sourceId: "A" }];
+    expect(listOf(stateOf(only)).groups).toMatchObject([{ videoName: null }]);
+    expect(
+      listOf(stateOf(TWO_CLIPS, { results: resultsOf(RESULT_A) })).groups,
+    ).toMatchObject([{ videoName: "a.mp4" }]);
+  });
+
+  it("tells equal file names apart with the text of the Save Subtitles dialog", () => {
+    const other = { ...testImported("/two/a.mp4", 20, 2), fileName: "a.mp4" };
+    const state = stateOf(TWO_CLIPS, {
+      sources: { A, B: other },
+      results: resultsOf(RESULT_A, testResult(other)),
+    });
+    expect(listOf(state).groups.map(({ videoName }) => videoName)).toEqual([
+      'videoLabel.folder {"name":"a.mp4","folder":"one"}',
+      'videoLabel.folder {"name":"a.mp4","folder":"two"}',
+    ]);
+  });
+
+  it("names the frame of the jump in the format of the ruler", () => {
+    const only = [{ id: "a1", sourceId: "A" }];
+    // The cue starts at 990 ms, and the jump goes to frame 25, at 1000 ms.
+    expect(labelsOf(stateOf(only))).toEqual([["00:00:00:00", "00:00:01:00"]]);
+    expect(labelsOf(stateOf(only, { display: MILLISECONDS_TIMECODE_DISPLAY }))).toEqual(
+      [["00:00:00.000", "00:00:01.000"]],
+    );
+  });
+
+  it("names the start of the cue with no exact frame grid", () => {
+    const variable = testImported("/one/a.mp4", 10, 1, {
+      avgFrameRate: { n: 24, d: 1 },
+    });
+    const state = stateOf([{ id: "a1", sourceId: "A" }], {
+      sources: { A: variable },
+      display: MILLISECONDS_TIMECODE_DISPLAY,
+    });
+    expect(labelsOf(state)).toEqual([["00:00:00.000", "00:00:00.990"]]);
+  });
+
+  it("starts the one clip at 0, and shows no time for a clip whose place is not known", () => {
+    expect(labelsOf(stateOf([{ id: "a1", sourceId: "A" }], { virtual: null }))).toEqual(
+      [["00:00:00:00", "00:00:01:00"]],
+    );
+    expect(labelsOf(stateOf(TWO_CLIPS, { virtual: null }))).toEqual([
+      ["--:--:--:--", "--:--:--:--"],
+      ["--:--:--:--"],
+    ]);
+  });
+
+  it("cuts a long text, and divides no character", () => {
+    const long = "字".repeat(MAX_SUBTITLE_TEXT_CHARACTERS - 1) + "😀😀";
+    const results = resultsOf(
+      testResult(A, {
+        cues: [
+          { startMs: 0, endMs: 1, text: long },
+          { startMs: 1, endMs: 2, text: "😀".repeat(MAX_SUBTITLE_TEXT_CHARACTERS) },
+        ],
+      }),
+    );
+    const { groups } = listOf(stateOf([{ id: "a1", sourceId: "A" }], { results }));
+    const [cut, whole] = groups[0]?.rows ?? [];
+    expect(cut?.text).toBe(long.slice(0, -2));
+    expect(cut?.text.endsWith("😀")).toBe(true);
+    expect(whole?.text).toBe("😀".repeat(MAX_SUBTITLE_TEXT_CHARACTERS));
+  });
+
+  it("keeps the first rows of a list that is too long, and makes no empty group", () => {
+    const cuesOf = (count: number) =>
+      Array.from({ length: count }, (_, index) => ({
+        startMs: index,
+        endMs: index + 1,
+        text: "x",
+      }));
+    const sizesOf = (a: number, b: number) => {
+      const { groups, truncated } = listOf(
+        stateOf(TWO_CLIPS, {
+          results: resultsOf(
+            testResult(A, { cues: cuesOf(a) }),
+            testResult(B, { cues: cuesOf(b) }),
+          ),
+        }),
+      );
+      return { rows: groups.map(({ rows }) => rows.length), truncated };
+    };
+    expect(sizesOf(MAX_SUBTITLE_ROWS - 1, 1)).toEqual({
+      rows: [MAX_SUBTITLE_ROWS - 1, 1],
+      truncated: false,
+    });
+    expect(sizesOf(MAX_SUBTITLE_ROWS - 1, 2)).toEqual({
+      rows: [MAX_SUBTITLE_ROWS - 1, 1],
+      truncated: true,
+    });
+    expect(sizesOf(MAX_SUBTITLE_ROWS, 1)).toEqual({
+      rows: [MAX_SUBTITLE_ROWS],
+      truncated: true,
+    });
+  });
+});
+
+describe("sameSubtitleListFacts", () => {
+  it("is true for a new read of the same state", () => {
+    expect(
+      sameSubtitleListFacts(factsOf(stateOf(TWO_CLIPS)), factsOf(stateOf(TWO_CLIPS))),
+    ).toBe(true);
+  });
+
+  it.each([
+    ["the clips", stateOf([...TWO_CLIPS].reverse())],
+    ["the place of a clip", stateOf(TWO_CLIPS, { virtual: null })],
+    ["a result", stateOf(TWO_CLIPS, { results: resultsOf(RESULT_A) })],
+    [
+      "a new result with the same cues",
+      stateOf(TWO_CLIPS, { results: resultsOf(RESULT_A, { ...RESULT_B }) }),
+    ],
+    ["the audio track", stateOf(TWO_CLIPS, { audioOverrides: { A: SECOND_STREAM } })],
+    ["the format", stateOf(TWO_CLIPS, { display: MILLISECONDS_TIMECODE_DISPLAY })],
+    [
+      "the rate of the format",
+      stateOf(TWO_CLIPS, { display: { ...FRAMES, rate: { n: 50, d: 1 } } }),
+    ],
+    [
+      "the name of a video",
+      stateOf(TWO_CLIPS, { sources: { A, B: { ...B, fileName: "c.mp4" } } }),
+    ],
+  ] satisfies [string, SubtitleListState][])(
+    "is false after a change of %s",
+    (_name, next) => {
+      expect(sameSubtitleListFacts(factsOf(stateOf(TWO_CLIPS)), factsOf(next))).toBe(
+        false,
+      );
+    },
+  );
+});
+
+describe("subtitleRowAt", () => {
+  const { groups } = listOf(stateOf(TWO_CLIPS));
+
+  it("counts the rows of all groups from 0", () => {
+    expect([0, 1, 2].map((row) => subtitleRowAt(groups, row))).toMatchObject([
+      { clipId: "a1", row: { text: "zero" } },
+      { clipId: "a1", row: { text: "one" } },
+      { clipId: "b1", row: { text: "two" } },
+    ]);
+  });
+
+  it("gives null after the last row", () => {
+    expect(subtitleRowAt(groups, 3)).toBeNull();
+    expect(subtitleRowAt([], 0)).toBeNull();
+  });
+});

@@ -22,12 +22,16 @@ import {
   type ShortcutKeyEvent,
 } from "./keyboardShortcutController";
 import { pointerSeekHold } from "./pointerSeekHold";
-import { takeOverProgramPlay } from "./programTakeover";
-import { getShortcutPlatform } from "./shortcutBindings";
+import {
+  beginShortcutAction,
+  planShortcutAction,
+  type ShortcutActionDependencies,
+} from "./shortcutAction";
+import { getShortcutPlatform, type ShortcutAction } from "./shortcutBindings";
 import {
   APPROXIMATE_SHORTCUT_SEEK_OPTIONS,
-  planShortcutCommand,
   type ShortcutCommand,
+  type ShortcutPress,
   type ShortcutSnapshot,
 } from "./shortcutCommands";
 import {
@@ -202,6 +206,25 @@ export function runShortcutCommand(command: ShortcutCommand): void {
   }
 }
 
+/** The stores of the page, for a run of an action (`beginShortcutAction`). */
+const PAGE_ACTION_DEPENDENCIES: ShortcutActionDependencies = {
+  readSnapshot: readShortcutSnapshot,
+  endProgramPlay: () => sequencePlayback.endProgramPlay(),
+};
+
+/**
+ * Runs `action` as the window keyboard layer runs it for a key press: the takeover of a program
+ * play, the plan, and the command. The subtitle window sends its key presses here
+ * (`useSubtitlesWindow`). The caller tests the open dialogs and menus first, and the rule of a
+ * repeated key.
+ */
+export function runShortcutAction(action: ShortcutAction, press: ShortcutPress): void {
+  const command = planShortcutAction(action, press, PAGE_ACTION_DEPENDENCIES);
+  if (command !== null) {
+    runShortcutCommand(command);
+  }
+}
+
 /** Mounts the window-level shortcut layer for the lifetime of the application. */
 export function useKeyboardShortcuts(): void {
   useEffect(() => {
@@ -258,26 +281,14 @@ export function useKeyboardShortcuts(): void {
 
       // One read of each store, so the condition the resolver tests and the call that runs
       // below come from the same state.
-      let snapshot = readShortcutSnapshot();
+      const run = beginShortcutAction(PAGE_ACTION_DEPENDENCIES);
 
       const resolution = resolveShortcut(shortcutEvent, {
         platform,
-        // The user takes the playback from a program play (ADR 074). The end of the run pauses,
-        // so the action plans on a new read of the stores, the state that results.
-        // Play Program and Play Joins do nothing while a pointer holds a gesture that seeks:
-        // the layer takes the key and ends no run, as for an action that a trim locks.
-        takeOver: (action) => {
-          const takeover = takeOverProgramPlay(
-            action,
-            sequencePlayback.endProgramPlay,
-            snapshot.isPointerSeekHeld === true,
-          );
-          if (takeover === "ended" || takeover === "done") {
-            snapshot = readShortcutSnapshot();
-          }
-          return takeover === "done" || takeover === "locked";
-        },
-        isActionAvailable: (action) => planShortcutCommand(action, snapshot) !== null,
+        // The user takes the playback from a program play (ADR 074). The layer takes the key also
+        // when the action then does nothing more.
+        takeOver: run.takeOver,
+        isActionAvailable: (action) => run.plan(action) !== null,
       });
 
       if (!resolution.claimed) {
@@ -308,9 +319,7 @@ export function useKeyboardShortcuts(): void {
       }
 
       // The plan of a frame step reads whether the key press repeats a held key.
-      const command = planShortcutCommand(resolution.action, snapshot, {
-        repeat: event.repeat,
-      });
+      const command = run.plan(resolution.action, { repeat: event.repeat });
       if (command !== null) {
         runShortcutCommand(command);
       }

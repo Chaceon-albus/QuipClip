@@ -235,6 +235,7 @@ export const zhCN: TranslationCatalog = {
       mute: "静音",
       volume: "预览音量",
       exportFrame: "导出帧",
+      subtitles: "字幕",
     },
     state: {
       inPending: "已有待定的入点。请标记出点以生成片段。",
@@ -265,6 +266,9 @@ export const zhCN: TranslationCatalog = {
       noFrameRate: "源未报告帧率。",
       decodeStalled: "预览停在无法解码的位置。把播放头移到别处即可继续。",
       readStalled: "预览停在无法读取的位置。移动播放头即可重试。",
+    },
+    subtitlesButton: {
+      noSubtitles: "暂无字幕。请在时间轴的视频菜单中选择“识别语音…”。",
     },
   },
   // A key keeps the label that is printed on its key cap. The space bar has no printed

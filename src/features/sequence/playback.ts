@@ -48,7 +48,12 @@ import {
   type VirtualClip,
   type VirtualTimeline,
 } from "@/features/timeline/virtualTime";
-import { ptsFromBigInt, ptsToBigInt, ptsToMediaTime } from "@/lib/time";
+import {
+  elapsedSecondsToPts,
+  ptsFromBigInt,
+  ptsToBigInt,
+  ptsToMediaTime,
+} from "@/lib/time";
 import type { Pts } from "@/types/project";
 import { mediaBySourceOf } from "./media";
 import { programKey, type ProgramAction, type ProgramPart } from "./programParts";
@@ -72,6 +77,21 @@ interface ClipMapping {
   readonly offsetSeconds: number;
 }
 
+/**
+ * A time of a clip, as the target of `SequencePlayback.seekToClipTime`: the start of a cue
+ * (ADR 091). It names the time in two forms, because the playback chooses one of them only when
+ * the element of the clip is ready.
+ */
+export interface ClipTime {
+  /** The seconds from the first frame of the source of the clip. */
+  readonly seconds: number;
+  /**
+   * The nominal frame that stands for the time on the exact frame grid of the source (ADR 022),
+   * or null when the source has no exact grid.
+   */
+  readonly frameIndex: number | null;
+}
+
 /** A navigation that waits for the attach of its clip. */
 type Navigation = { readonly clipId: string } & (
   | { readonly kind: "pts"; readonly pts: Pts; readonly options?: SeekOptions }
@@ -83,6 +103,13 @@ type Navigation = { readonly clipId: string } & (
   | {
       readonly kind: "frame";
       readonly frameIndex: number;
+      readonly options?: FrameIndexSeekOptions;
+    }
+  | {
+      // A time of the clip. When the element of the clip is ready, `runTime` chooses the frame,
+      // the PTS or the approximate clock (ADR 091).
+      readonly kind: "time";
+      readonly time: ClipTime;
       readonly options?: FrameIndexSeekOptions;
     }
   | { readonly kind: "segment"; readonly inPts: Pts; readonly outPts: Pts }
@@ -206,8 +233,45 @@ export interface SequencePlayback {
    * of the clip (ADR 022). The drag trim on the grid of a clip seeks with it (ADR 052). A clip
    * that is not attached is attached first, and the seek runs after the attach. A negative index,
    * an index that is not a safe integer, or a clip that is not on the sequence does nothing.
+   * With `keepPlaying`, a running playback goes on after the seek, also after the attach of
+   * another clip (SeekOptions). When the store does not make the seek, as when that clip has no
+   * calibration, the playback goes on from where its element stands (ADR 052).
    */
-  readonly seekToClipFrame: (clipId: string, frameIndex: number) => void;
+  readonly seekToClipFrame: (
+    clipId: string,
+    frameIndex: number,
+    options?: FrameIndexSeekOptions,
+  ) => void;
+  /**
+   * Goes to a time of clip `clipId`, as the jump to a subtitle does (ADR 091). A clip that is not
+   * attached is attached first, and the navigation keeps the time until the element of the clip is
+   * ready. The time then goes to the playback store as one seek, by the rules of a time jump
+   * (`timeJump.ts`):
+   *
+   * - the approximate clock when the calibration is unavailable;
+   * - `frameIndex` of the time when the source has an exact frame grid;
+   * - the PTS nearest the seconds otherwise, or the approximate clock when no PTS names them.
+   *
+   * An element that a recalibration retired counts as calibrated here, because the seek runs on
+   * the new element (ADR 063).
+   *
+   * The store owns the seek from there. It defers the seek while the calibration is open (ADR
+   * 022), and it reloads a stalled element for it (ADR 039).
+   *
+   * With `keepPlaying`, a running playback goes on at the target, also after the attach of another
+   * clip (SeekOptions). A jump while the video plays onto an element that is ready but still
+   * calibrates ends paused at the target, as each other seek there does (ADR 052).
+   *
+   * A paused jump to the PTS of the frame on screen makes no seek. So do a time that is negative or
+   * not finite, and a clip that is not on the sequence. The one clip of a timeline takes a jump only
+   * when its element is ready, or while a recalibration replaces that element: the time then waits
+   * for the new one. Each call ends a program play, also a call that makes no seek.
+   */
+  readonly seekToClipTime: (
+    clipId: string,
+    time: ClipTime,
+    options?: FrameIndexSeekOptions,
+  ) => void;
   /**
    * Drops a navigation that waits for the attach of its clip, so the clip on screen stays
    * attached and keeps its frame. A trim that ends on the frame on screen calls it (ADR 030): the
@@ -588,6 +652,43 @@ export function createSequencePlayback(
     };
   };
 
+  /**
+   * Gives the playback store the seek to a time of a clip (`SequencePlayback.seekToClipTime`), once.
+   * The element of the clip is ready.
+   */
+  const runTime = ({ clipId, time, options }: Navigation & { kind: "time" }): void => {
+    const real = playback.getState();
+    const probe = mediaOfClip(clipId)?.probe;
+    const startPts = probe?.videoStartPts ?? null;
+    // An element that a recalibration retired reports the calibration that it lost. The seek runs
+    // on the new element, which calibrates on its own (ADR 063), so the frame and the PTS stand.
+    const isApproximate =
+      real.calibrationStatus === "unavailable" && !real.isRecalibrating;
+    if (probe === undefined || startPts === null || isApproximate) {
+      real.seekApproximate(time.seconds, options);
+      return;
+    }
+    if (time.frameIndex !== null) {
+      real.seekToFrameIndex(time.frameIndex, options);
+      return;
+    }
+    const pts = elapsedSecondsToPts(time.seconds, startPts, probe.videoTimeBase);
+    if (pts === null) {
+      real.seekApproximate(time.seconds, options);
+      return;
+    }
+    // A seek onto the frame on screen can bring no frame callback (ADR 022), so a paused jump to
+    // that frame does nothing.
+    if (
+      !real.isPlaying &&
+      real.seekTargetSeconds === null &&
+      real.presentedFrame?.inferredSourcePts === pts
+    ) {
+      return;
+    }
+    real.seekToPts(pts, options);
+  };
+
   const run = (navigation: Navigation): void => {
     const real = playback.getState();
     switch (navigation.kind) {
@@ -599,6 +700,9 @@ export function createSequencePlayback(
         return;
       case "frame":
         real.seekToFrameIndex(navigation.frameIndex, navigation.options);
+        return;
+      case "time":
+        runTime(navigation);
         return;
       case "segment":
         real.playSegment(navigation.inPts, navigation.outPts);
@@ -753,8 +857,12 @@ export function createSequencePlayback(
     endedWhilePlaying = false;
     if (pending !== null) {
       pending = null;
-      if (mappedClipId !== null) {
-        timeline.getState().setAttachedClip(mappedClipId);
+      const state = timeline.getState();
+      if (
+        mappedClipId !== null &&
+        state.clips.some((clip) => clip.id === mappedClipId)
+      ) {
+        state.setAttachedClip(mappedClipId);
       }
     }
   };
@@ -1203,7 +1311,7 @@ export function createSequencePlayback(
       const kind = pending?.navigation.kind;
       if (
         pending !== null &&
-        (kind === "pts" || kind === "seconds" || kind === "frame")
+        (kind === "pts" || kind === "seconds" || kind === "frame" || kind === "time")
       ) {
         pending = { navigation: pending.navigation, play: "user" };
         return;
@@ -1349,17 +1457,46 @@ export function createSequencePlayback(
     return true;
   };
 
-  const seekToClipFrame = asUserAction((clipId: string, frameIndex: number): void => {
-    if (
-      !Number.isSafeInteger(frameIndex) ||
-      frameIndex < 0 ||
-      !timeline.getState().clips.some((clip) => clip.id === clipId)
-    ) {
-      return;
-    }
-    userNavigates();
-    navigate({ kind: "frame", clipId, frameIndex });
-  });
+  /** True for the index of a nominal frame: a safe integer that is not negative. */
+  const isFrameIndex = (frameIndex: number): boolean =>
+    Number.isSafeInteger(frameIndex) && frameIndex >= 0;
+
+  const seekToClipFrame = asUserAction(
+    (clipId: string, frameIndex: number, options?: FrameIndexSeekOptions): void => {
+      if (
+        !isFrameIndex(frameIndex) ||
+        !timeline.getState().clips.some((clip) => clip.id === clipId)
+      ) {
+        return;
+      }
+      const play = seekIntentOf(options);
+      userNavigates();
+      navigate({ kind: "frame", clipId, frameIndex, options }, play);
+    },
+  );
+
+  const seekToClipTime = asUserAction(
+    (clipId: string, time: ClipTime, options?: FrameIndexSeekOptions): void => {
+      const state = timeline.getState();
+      const real = playback.getState();
+      if (
+        !Number.isFinite(time.seconds) ||
+        time.seconds < 0 ||
+        (time.frameIndex !== null && !isFrameIndex(time.frameIndex)) ||
+        !state.clips.some((clip) => clip.id === clipId) ||
+        // The one clip of a timeline attaches with its media, and not for a navigation. With no
+        // element, as after a preview that failed, the time would wait for good. Before the
+        // metadata, a time that waits would count as a switch (`isSwitching`), and the timeline
+        // would then send its own seeks to an element that is not ready.
+        (!isSequence(state) && !real.isReady && !real.isRecalibrating)
+      ) {
+        return;
+      }
+      const play = seekIntentOf(options);
+      userNavigates();
+      navigate({ kind: "time", clipId, time, options }, play);
+    },
+  );
 
   const dropNavigation = asUserAction((): void => {
     if (pending !== null) {
@@ -1782,6 +1919,7 @@ export function createSequencePlayback(
     forgetPauseAtEnd,
     isSwitching,
     seekToClipFrame,
+    seekToClipTime,
     dropNavigation,
     dropPlayIntent,
     startProgramPlay,

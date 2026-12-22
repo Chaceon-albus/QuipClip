@@ -392,6 +392,9 @@ export const en = {
       // segment that Mark In would start at the playhead. The item of the macOS File menu has the
       // same name with "…" after it.
       exportFrame: "Export Frame",
+      // Opens the window that lists the recognized subtitles (ADR 091), on macOS only. The title of
+      // that window is `subtitlesWindow.title`.
+      subtitles: "Subtitles",
     },
     // The descriptions of Mark In, Mark Out and Finish. Each is the second line of its
     // tooltip, and assistive technology reads it on the button. `inPending` shows on Mark In
@@ -458,6 +461,13 @@ export const en = {
       // a part that it could not read (`preview.decodeStall.readFailed`).
       readStalled:
         "The preview stopped at a part it could not read. Move the playhead to try again.",
+    },
+    // The Subtitles button (ADR 091) while no video on the timeline has a recognized subtitle. The
+    // reason is the second line of its tooltip. It names the item Recognize Speech… of the menu of
+    // a video on the timeline.
+    subtitlesButton: {
+      noSubtitles:
+        "No subtitles yet. Choose Recognize Speech… in the menu of a video on the timeline.",
     },
   },
   // The names of the keys that are words, for the key chips of the tooltips and menus. Each

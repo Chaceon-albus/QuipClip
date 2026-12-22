@@ -15,6 +15,7 @@ import { useContextMenuPolicy } from "@/components/layout/useContextMenuPolicy";
 import { useKeyboardShortcuts } from "@/components/layout/useKeyboardShortcuts";
 import { useNativeMenuActions } from "@/components/layout/useNativeMenuActions";
 import { useQuitGuard } from "@/components/layout/useQuitGuard";
+import { useSubtitlesWindow } from "@/components/layout/useSubtitlesWindow";
 import { startWindowTitleSync } from "@/components/layout/windowTitleSync";
 import { PreviewPane } from "@/components/preview/PreviewPane";
 import { RecognizeSpeechDialog } from "@/components/speech/RecognizeSpeechDialog";
@@ -43,6 +44,8 @@ export function AppShell() {
   // (`planNativeMenuCommand`), under the same conditions as a key. Save As, Autosaves and Save
   // Subtitles have no key.
   useNativeMenuActions();
+  // The subtitle window (ADR 091) sends its jumps and its key presses to this window.
+  useSubtitlesWindow();
   // Every close request and every held-back exit request runs the quit decision (ADR 027).
   useQuitGuard();
   // The Settings window is a window of its own. These keep this window on the settings
