@@ -34,6 +34,10 @@ pub(crate) const MAIN_WINDOW_LABEL: &str = "main";
 /// `commands::settings_window`.
 pub(crate) const SETTINGS_WINDOW_LABEL: &str = commands::settings_window::SETTINGS_WINDOW_LABEL;
 
+/// The label of the subtitle window, which Rust builds on request on macOS (ADR 091). See
+/// `commands::subtitles_window`.
+pub(crate) const SUBTITLES_WINDOW_LABEL: &str = commands::subtitles_window::SUBTITLES_WINDOW_LABEL;
+
 /// How long an application exit waits for a running export to stop.
 ///
 /// The wait covers one poll of the cancel flag by the export supervisor
@@ -148,6 +152,8 @@ pub fn run() {
         .manage(commands::quit::QuitGate::default())
         // The request that the page of the Settings window takes when it loads or navigates.
         .manage(commands::settings_window::SettingsWindowState::default())
+        // The newest list of the subtitle window, and the order of its messages (ADR 091).
+        .manage(commands::subtitles_window::state::SubtitlesWindowState::default())
         // The Settings window does not outlive the main window. A main window closes only
         // through `confirm_quit`, which ends the application, or with no frontend to cancel
         // the close, for example because its page never loaded. In the second case the
@@ -213,9 +219,25 @@ pub fn run() {
                 {
                     recovery.start_session();
                 }
+                // The subtitle window shows the list of the old page, and only that page could
+                // answer its jumps. The window goes, and so do the late lists of the old page
+                // (ADR 091).
+                commands::subtitles_window::main_page_loaded(webview.app_handle(), floor);
             }
         })
         .on_window_event(|window, event| {
+            // The level of the subtitle window follows the focus of every window (ADR 091).
+            if matches!(
+                event,
+                tauri::WindowEvent::Focused(_) | tauri::WindowEvent::Destroyed
+            ) {
+                commands::subtitles_window::update_level(window.app_handle());
+            }
+            if window.label() == SUBTITLES_WINDOW_LABEL
+                && matches!(event, tauri::WindowEvent::Destroyed)
+            {
+                commands::subtitles_window::window_closed(window.app_handle());
+            }
             if window.label() == SETTINGS_WINDOW_LABEL
                 && matches!(event, tauri::WindowEvent::Destroyed)
             {
@@ -240,6 +262,9 @@ pub fn run() {
                         eprintln!("window: the settings window was not closed: {error}");
                     }
                 }
+                // The subtitle window goes with the page that owns its list, and it does not open
+                // again (ADR 091).
+                commands::subtitles_window::main_window_ended(window.app_handle());
             }
         });
 
@@ -337,7 +362,13 @@ pub fn run() {
             commands::speech_recognition::start_speech_recognition,
             commands::speech_recognition::cancel_speech_recognition,
             commands::subtitles::save_subtitles,
-            commands::export_piece_starts::export_piece_starts
+            commands::export_piece_starts::export_piece_starts,
+            commands::subtitles_window::open_subtitles_window,
+            commands::subtitles_window::update_subtitles_window,
+            commands::subtitles_window::read_subtitle_list,
+            commands::subtitles_window::jump_to_subtitle,
+            commands::subtitles_window::run_subtitles_shortcut,
+            commands::subtitles_window::close_subtitles_window
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -1199,6 +1230,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_subtitle_window_has_a_capability_of_its_own_and_no_configuration() {
+        // As for the Settings window: Rust builds it on request, and its permissions are its own.
+        assert_ne!(SUBTITLES_WINDOW_LABEL, MAIN_WINDOW_LABEL);
+        assert_ne!(SUBTITLES_WINDOW_LABEL, SETTINGS_WINDOW_LABEL);
+        for source in CONFIGURATIONS {
+            assert!(!configured_labels(source)
+                .iter()
+                .any(|label| label == SUBTITLES_WINDOW_LABEL));
+        }
+        assert_eq!(
+            capability_windows(include_str!("../capabilities/subtitles.json")),
+            serde_json::json!([SUBTITLES_WINDOW_LABEL])
+        );
+    }
+
     /// The `permissions` of a capability file.
     fn capability_permissions(source: &str) -> Vec<String> {
         let capability: serde_json::Value =
@@ -1313,6 +1360,10 @@ mod tests {
         // The starts of the pieces for the times of the edited video
         // (`features/speech/pieceStarts/client.ts`, ADR 091). No other window holds it.
         "export_piece_starts",
+        // The open of the subtitle window and its later lists
+        // (`features/speech/subtitlesWindow/client.ts`, ADR 091). No other window holds them.
+        "open_subtitles_window",
+        "update_subtitles_window",
     ];
 
     /// The commands that the page of the Settings window calls: the settings file, its
@@ -1355,6 +1406,17 @@ mod tests {
         "speech_engine_status",
     ];
 
+    /// The commands that the page of the subtitle window calls (ADR 091,
+    /// `features/speech/subtitlesWindow/client.ts`): the read of its list, the two messages that
+    /// Rust sends on to the main window, and its own close. It cannot send a list, export, save, or
+    /// open a window.
+    const SUBTITLES_WINDOW_COMMANDS: &[&str] = &[
+        "read_subtitle_list",
+        "jump_to_subtitle",
+        "run_subtitles_shortcut",
+        "close_subtitles_window",
+    ];
+
     /// Registered commands that no window may call, because no frontend code calls them. None
     /// exists now: ADR 072 gave `load_project` and `save_project` to the main window.
     const UNGRANTED_COMMANDS: &[&str] = &[];
@@ -1379,6 +1441,7 @@ mod tests {
         let mut decided: Vec<String> = MAIN_WINDOW_COMMANDS
             .iter()
             .chain(SETTINGS_WINDOW_COMMANDS)
+            .chain(SUBTITLES_WINDOW_COMMANDS)
             .chain(UNGRANTED_COMMANDS)
             .map(|command| (*command).to_owned())
             .collect();
@@ -1390,10 +1453,12 @@ mod tests {
         for command in UNGRANTED_COMMANDS {
             assert!(!MAIN_WINDOW_COMMANDS.contains(command), "{command}");
             assert!(!SETTINGS_WINDOW_COMMANDS.contains(command), "{command}");
+            assert!(!SUBTITLES_WINDOW_COMMANDS.contains(command), "{command}");
         }
         // Only the main window reads and writes a project file (ADR 072), only the main window
         // has the recovery (ADR 073) and its autosave entries (ADR 089), and only the main window
-        // saves subtitles (ADR 085, ADR 038) and reads the starts of the pieces for them (ADR 091).
+        // saves subtitles (ADR 085, ADR 038), reads the starts of the pieces for them, and sends
+        // the lists of the subtitle window (ADR 091).
         for command in [
             "load_project",
             "save_project",
@@ -1406,9 +1471,18 @@ mod tests {
             "find_project_autosave",
             "save_subtitles",
             "export_piece_starts",
+            "open_subtitles_window",
+            "update_subtitles_window",
         ] {
             assert!(MAIN_WINDOW_COMMANDS.contains(&command), "{command}");
             assert!(!SETTINGS_WINDOW_COMMANDS.contains(&command), "{command}");
+            assert!(!SUBTITLES_WINDOW_COMMANDS.contains(&command), "{command}");
+        }
+        // The commands of the subtitle window belong to it alone (ADR 091). A jump or an action from
+        // another window would not come from the list that the user sees.
+        for command in SUBTITLES_WINDOW_COMMANDS {
+            assert!(!MAIN_WINDOW_COMMANDS.contains(command), "{command}");
+            assert!(!SETTINGS_WINDOW_COMMANDS.contains(command), "{command}");
         }
     }
 
@@ -1480,6 +1554,33 @@ mod tests {
         );
         assert_eq!(
             capability_permissions(include_str!("../capabilities/settings.json")),
+            expected
+        );
+    }
+
+    #[test]
+    fn the_subtitle_window_holds_only_the_permissions_that_its_page_uses() {
+        // The list of ADR 091: the listeners, the localized title, the theme of the system title
+        // bar, the show and the focus after the first render, and its four commands. It holds no
+        // `core:default`, no destroy and no emit, for the reasons of the Settings window.
+        let mut expected: Vec<String> = [
+            "core:event:allow-listen",
+            "core:event:allow-unlisten",
+            "core:window:allow-set-title",
+            "core:window:allow-set-theme",
+            "core:window:allow-show",
+            "core:window:allow-set-focus",
+        ]
+        .iter()
+        .map(|permission| (*permission).to_owned())
+        .collect();
+        expected.extend(
+            SUBTITLES_WINDOW_COMMANDS
+                .iter()
+                .map(|command| allow(command)),
+        );
+        assert_eq!(
+            capability_permissions(include_str!("../capabilities/subtitles.json")),
             expected
         );
     }

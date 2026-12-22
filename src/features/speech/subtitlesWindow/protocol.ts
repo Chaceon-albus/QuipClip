@@ -1,0 +1,155 @@
+/**
+ * The JSON of the messages of the subtitle window: the writer of a list, and the checked readers of
+ * a list and of the two events of the main window.
+ *
+ * A row is the array `[startMs, endMs, label, text]` in the JSON, because a list can have 100,000
+ * rows. `src-tauri/src/commands/subtitles_window/list.rs` describes the form. Rust checks the
+ * limits of a list before it stores it, so the reader here checks only the shape.
+ */
+
+import {
+  MAX_SUBTITLE_ROWS,
+  SUBTITLES_SHORTCUT_ACTIONS,
+  type SubtitleGroup,
+  type SubtitleJump,
+  type SubtitleList,
+  type SubtitleRow,
+  type SubtitlesShortcut,
+  type SubtitlesShortcutAction,
+} from "./types";
+
+/** A row in the JSON of a list: the start, the end, the label and the text. */
+export type WireSubtitleRow = readonly [
+  startMs: number,
+  endMs: number,
+  label: string,
+  text: string,
+];
+
+/** A list in the JSON that Rust reads and writes. */
+export interface WireSubtitleList {
+  readonly revision: number;
+  readonly truncated: boolean;
+  readonly groups: readonly {
+    readonly clipId: string;
+    readonly videoName: string | null;
+    readonly rows: readonly WireSubtitleRow[];
+  }[];
+}
+
+const ACTIONS: ReadonlySet<unknown> = new Set(SUBTITLES_SHORTCUT_ACTIONS);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** True for a whole number from 0 that the page reads exactly. */
+function isCount(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+function isAction(value: unknown): value is SubtitlesShortcutAction {
+  return ACTIONS.has(value);
+}
+
+/** The JSON of `list`. It takes only the named fields, because Rust refuses another key. */
+export function encodeSubtitleList(list: SubtitleList): WireSubtitleList {
+  return {
+    revision: list.revision,
+    truncated: list.truncated,
+    groups: list.groups.map(({ clipId, videoName, rows }) => ({
+      clipId,
+      videoName,
+      rows: rows.map(({ startMs, endMs, label, text }) => [
+        startMs,
+        endMs,
+        label,
+        text,
+      ]),
+    })),
+  };
+}
+
+function parseRow(value: unknown): SubtitleRow | null {
+  if (!Array.isArray(value) || value.length !== 4) {
+    return null;
+  }
+  const [startMs, endMs, label, text] = value as unknown[];
+  if (
+    !isCount(startMs) ||
+    !isCount(endMs) ||
+    typeof label !== "string" ||
+    typeof text !== "string"
+  ) {
+    return null;
+  }
+  return { startMs, endMs, label, text };
+}
+
+function parseGroup(value: unknown): SubtitleGroup | null {
+  if (!isRecord(value) || !Array.isArray(value.rows) || value.rows.length === 0) {
+    return null;
+  }
+  const { clipId, videoName } = value;
+  if (
+    typeof clipId !== "string" ||
+    (videoName !== null && typeof videoName !== "string")
+  ) {
+    return null;
+  }
+  const rows: SubtitleRow[] = [];
+  for (const item of value.rows as unknown[]) {
+    const row = parseRow(item);
+    if (row === null) {
+      return null;
+    }
+    rows.push(row);
+  }
+  return { clipId, videoName, rows };
+}
+
+/** The list of the JSON `value`, or null when it does not have the shape of a list. */
+export function parseSubtitleList(value: unknown): SubtitleList | null {
+  if (
+    !isRecord(value) ||
+    !isCount(value.revision) ||
+    typeof value.truncated !== "boolean" ||
+    !Array.isArray(value.groups)
+  ) {
+    return null;
+  }
+  const groups: SubtitleGroup[] = [];
+  for (const item of value.groups as unknown[]) {
+    const group = parseGroup(item);
+    if (group === null) {
+      return null;
+    }
+    groups.push(group);
+  }
+  return { revision: value.revision, truncated: value.truncated, groups };
+}
+
+/** The payload of `subtitles-window:jump`, or null when no list can have that row. */
+export function parseSubtitleJump(value: unknown): SubtitleJump | null {
+  if (
+    !isRecord(value) ||
+    !isCount(value.revision) ||
+    !isCount(value.row) ||
+    value.row >= MAX_SUBTITLE_ROWS
+  ) {
+    return null;
+  }
+  return { revision: value.revision, row: value.row };
+}
+
+/** The payload of `subtitles-window:shortcut`, or null when it does not have its shape. */
+export function parseSubtitlesShortcut(value: unknown): SubtitlesShortcut | null {
+  if (
+    !isRecord(value) ||
+    !isAction(value.action) ||
+    typeof value.repeat !== "boolean"
+  ) {
+    return null;
+  }
+  return { action: value.action, repeat: value.repeat };
+}

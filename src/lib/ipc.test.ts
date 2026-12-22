@@ -90,6 +90,24 @@ describe("Backend command parity", () => {
     expect(readRustRegisteredCommands()).toContain("export_piece_starts");
   });
 
+  it("names the six commands of the subtitle window (ADR 091)", () => {
+    expect([
+      BACKEND_COMMANDS.OPEN_SUBTITLES_WINDOW,
+      BACKEND_COMMANDS.UPDATE_SUBTITLES_WINDOW,
+      BACKEND_COMMANDS.READ_SUBTITLE_LIST,
+      BACKEND_COMMANDS.JUMP_TO_SUBTITLE,
+      BACKEND_COMMANDS.RUN_SUBTITLES_SHORTCUT,
+      BACKEND_COMMANDS.CLOSE_SUBTITLES_WINDOW,
+    ]).toEqual([
+      "open_subtitles_window",
+      "update_subtitles_window",
+      "read_subtitle_list",
+      "jump_to_subtitle",
+      "run_subtitles_shortcut",
+      "close_subtitles_window",
+    ]);
+  });
+
   it("names the four commands of the speech model (ADR 085)", () => {
     expect(BACKEND_COMMANDS.SPEECH_MODEL_OFFER).toBe("speech_model_offer");
     expect(BACKEND_COMMANDS.START_SPEECH_MODEL_INSTALL).toBe(
@@ -184,6 +202,21 @@ describe("Backend event parity", () => {
     expect(
       readRustEventConstant("commands/speech_model.rs", "ENGINES_CHANGED_EVENT"),
     ).toBe(BACKEND_EVENTS.SPEECH_ENGINES_CHANGED);
+  });
+
+  it("names the events of the subtitle window exactly as the Rust constants do", () => {
+    // A rename on one side only leaves the subtitle window on its first list, or its jumps and
+    // its keys with no effect.
+    const file = "commands/subtitles_window.rs";
+    expect(readRustEventConstant(file, "LIST_CHANGED_EVENT")).toBe(
+      BACKEND_EVENTS.SUBTITLES_WINDOW_LIST_CHANGED,
+    );
+    expect(readRustEventConstant(file, "JUMP_EVENT")).toBe(
+      BACKEND_EVENTS.SUBTITLES_WINDOW_JUMP,
+    );
+    expect(readRustEventConstant(file, "SHORTCUT_EVENT")).toBe(
+      BACKEND_EVENTS.SUBTITLES_WINDOW_SHORTCUT,
+    );
   });
 
   it("names the preset-tested event exactly as the Rust constant does", () => {

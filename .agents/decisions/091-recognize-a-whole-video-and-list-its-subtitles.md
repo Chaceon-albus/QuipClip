@@ -197,7 +197,7 @@ with a root of its own, hidden until its first render with the fallback of 5 sec
 that pin its commands and its permissions. These rules differ:
 
 - It opens at the right side of the main window, 400 by 640, at least 280 by 240, and inside the
-  work area of the monitor.
+  work area of the monitor. On a monitor with a lower work area, it opens with less height.
 - It stays above the other windows of QuipClip while a window of QuipClip has the focus. A click
   in the main window would otherwise hide the list behind it. When no window of QuipClip has the
   focus, it is a normal window, so it does not cover other applications. Rust sets the level from
@@ -277,11 +277,11 @@ list for the page of the subtitle window:
 | `run_subtitles_shortcut`   | subtitles | Sends one action and its repeat flag to the main window       |
 | `close_subtitles_window`   | subtitles | Closes the window that calls it                               |
 
-Rust sends `subtitles-window:list-changed` to the subtitle window after each new list, also when
-an open brings an existing window forward. It sends `subtitles-window:jump` and
-`subtitles-window:shortcut` to the main window. The subtitle window has no permission to send an
-event. Rust checks the input of each command: at most 100,000 rows, at most 1,000 characters in a
-text, and only the named actions.
+Rust sends `subtitles-window:list-changed` to an open subtitle window after each new list, also
+when an open brings that window forward. A new window gets no event, because its page reads the
+list when it opens. Rust sends `subtitles-window:jump` and `subtitles-window:shortcut` to the main
+window. The subtitle window has no permission to send an event. Rust checks the input of each
+command: at most 100,000 rows, at most 1,000 characters in a text, and only the named actions.
 
 These rules keep the order:
 

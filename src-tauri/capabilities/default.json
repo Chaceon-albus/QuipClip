@@ -53,6 +53,8 @@
     "allow-start-speech-recognition",
     "allow-cancel-speech-recognition",
     "allow-save-subtitles",
-    "allow-export-piece-starts"
+    "allow-export-piece-starts",
+    "allow-open-subtitles-window",
+    "allow-update-subtitles-window"
   ]
 }

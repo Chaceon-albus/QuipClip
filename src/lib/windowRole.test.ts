@@ -32,6 +32,11 @@ describe("resolveWindowRole", () => {
     expect(resolveWindowRole("main")).toBe("main");
   });
 
+  it("gives the list of subtitles to the subtitle window only", () => {
+    expect(resolveWindowRole("subtitles")).toBe("subtitles");
+    expect(resolveWindowRole("subtitle")).toBe("main");
+  });
+
   it("gives the editor to an unknown label and to no label", () => {
     expect(resolveWindowRole("Settings")).toBe("main");
     expect(resolveWindowRole("export")).toBe("main");
@@ -44,6 +49,8 @@ describe("getCurrentWindowRole", () => {
   it("reads the role of the current window", () => {
     tauri.label = "settings";
     expect(getCurrentWindowRole()).toBe("settings");
+    tauri.label = "subtitles";
+    expect(getCurrentWindowRole()).toBe("subtitles");
     tauri.label = "main";
     expect(getCurrentWindowRole()).toBe("main");
   });

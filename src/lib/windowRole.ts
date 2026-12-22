@@ -1,24 +1,35 @@
 /**
  * Which view this page renders.
  *
- * The main window and the Settings window load the same page from the same entry chunk (ADR
- * 032). `main.tsx` reads the role once, before the first render, and renders the editor or the
- * Settings view.
+ * The main window, the Settings window and the subtitle window (ADR 091) load the same page from
+ * the same entry chunk (ADR 032). `main.tsx` reads the role once, before the first render, and
+ * renders the view of that role.
  */
 
-import { SETTINGS_WINDOW_LABEL, getCurrentWindowLabel } from "./windowLabel";
+import {
+  SETTINGS_WINDOW_LABEL,
+  SUBTITLES_WINDOW_LABEL,
+  getCurrentWindowLabel,
+} from "./windowLabel";
 
 /** The view of one window. */
-export type WindowRole = "main" | "settings";
+export type WindowRole = "main" | "settings" | "subtitles";
 
 /**
- * The role of a window label. Only the label of the Settings window gives the Settings view.
- * Every other label, and no label at all, gives the editor: a page outside the Tauri shell, a
- * development server in a browser, and a later window with a label of its own all open the
- * view that existed before this one.
+ * The role of a window label. Only the label of the Settings window gives the Settings view, and
+ * only the label of the subtitle window gives the list of subtitles. Every other label, and no
+ * label at all, gives the editor: a page outside the Tauri shell, a development server in a
+ * browser, and a later window with a label of its own all open the view that existed first.
  */
 export function resolveWindowRole(label: string | null): WindowRole {
-  return label === SETTINGS_WINDOW_LABEL ? "settings" : "main";
+  switch (label) {
+    case SETTINGS_WINDOW_LABEL:
+      return "settings";
+    case SUBTITLES_WINDOW_LABEL:
+      return "subtitles";
+    default:
+      return "main";
+  }
 }
 
 /** The role of the window that runs this page. */
@@ -39,7 +50,7 @@ export interface WindowRoleRoot {
 
 /**
  * Writes the role of the window on the document root. `main.tsx` calls it before the first
- * render, so no dialog draws with the layout of the other window.
+ * render, so no dialog draws with the layout of another window.
  *
  * @param role The role of the window.
  * @param root The document root. Undefined uses `document.documentElement`; null does nothing.

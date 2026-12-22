@@ -15,6 +15,7 @@ pub mod ffmpeg_install;
 pub mod frame_export;
 pub mod loudness;
 pub mod media;
+mod page_window;
 pub mod preferences;
 pub mod preset_test;
 pub mod preview;
@@ -27,6 +28,7 @@ pub mod speech_model;
 pub mod speech_recognition;
 pub mod speech_status;
 pub mod subtitles;
+pub mod subtitles_window;
 pub mod waveform;
 pub mod window_border;
 

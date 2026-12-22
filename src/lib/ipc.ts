@@ -80,6 +80,16 @@ export const BACKEND_COMMANDS = {
    * `src/features/speech/pieceStarts/client.ts`).
    */
   EXPORT_PIECE_STARTS: "export_piece_starts",
+  /**
+   * The subtitle window (ADR 091, `src/features/speech/subtitlesWindow/client.ts`). The main window
+   * calls the first two, and the page of the subtitle window the other four.
+   */
+  OPEN_SUBTITLES_WINDOW: "open_subtitles_window",
+  UPDATE_SUBTITLES_WINDOW: "update_subtitles_window",
+  READ_SUBTITLE_LIST: "read_subtitle_list",
+  JUMP_TO_SUBTITLE: "jump_to_subtitle",
+  RUN_SUBTITLES_SHORTCUT: "run_subtitles_shortcut",
+  CLOSE_SUBTITLES_WINDOW: "close_subtitles_window",
 } as const;
 
 export type BackendCommand = (typeof BACKEND_COMMANDS)[keyof typeof BACKEND_COMMANDS];
@@ -89,9 +99,9 @@ export type BackendCommand = (typeof BACKEND_COMMANDS)[keyof typeof BACKEND_COMM
  *
  * A Tauri listener of the frontend hears an event that Rust sends to every window, so a
  * payload that one window caused names that window in `origin`, and a receiver ignores its
- * own. No page emits an event itself: the Settings window holds no emit permission, because
- * an emit could send any event to any window, such as the quit request of ADR 027. A page that
- * must reach the other window calls a command, and Rust sends the event.
+ * own. No page emits an event itself: the Settings window and the subtitle window hold no emit
+ * permission, because an emit could send any event to any window, such as the quit request of
+ * ADR 027. A page that must reach another window calls a command, and Rust sends the event.
  */
 export const BACKEND_EVENTS = {
   CAPABILITY_PROBE: "ffmpeg:capability-probe",
@@ -141,6 +151,16 @@ export const BACKEND_EVENTS = {
    * (`src/features/speech/store.ts`, ADR 085).
    */
   SPEECH_ENGINES_CHANGED: "speech:engines-changed",
+  /**
+   * The messages of the subtitle window (ADR 091,
+   * `src/features/speech/subtitlesWindow/listeners.ts`). Rust sends the first one to an open
+   * subtitle window when a new list is stored, and its payload is empty. A new window gets none,
+   * because its page reads the list when it opens. Rust sends the other two to the main window for
+   * `jump_to_subtitle` and `run_subtitles_shortcut`.
+   */
+  SUBTITLES_WINDOW_LIST_CHANGED: "subtitles-window:list-changed",
+  SUBTITLES_WINDOW_JUMP: "subtitles-window:jump",
+  SUBTITLES_WINDOW_SHORTCUT: "subtitles-window:shortcut",
 } as const;
 
 export type BackendEvent = (typeof BACKEND_EVENTS)[keyof typeof BACKEND_EVENTS];

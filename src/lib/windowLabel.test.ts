@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MAIN_WINDOW_LABEL,
   SETTINGS_WINDOW_LABEL,
+  SUBTITLES_WINDOW_LABEL,
   getCurrentWindowLabel,
   isForeignOrigin,
 } from "./windowLabel";
@@ -70,13 +71,18 @@ function readRustLabel(file: string, name: string): string | null {
 }
 
 describe("the window labels", () => {
-  it("are the labels that Rust gives the two windows", () => {
+  it("are the labels that Rust gives the three windows", () => {
     // A rename on one side only makes every payload of the other window look like its own,
     // or its own look foreign.
     expect(readRustLabel("lib.rs", "MAIN_WINDOW_LABEL")).toBe(MAIN_WINDOW_LABEL);
     expect(readRustLabel("commands/settings_window.rs", "SETTINGS_WINDOW_LABEL")).toBe(
       SETTINGS_WINDOW_LABEL,
     );
-    expect(MAIN_WINDOW_LABEL).not.toBe(SETTINGS_WINDOW_LABEL);
+    expect(
+      readRustLabel("commands/subtitles_window.rs", "SUBTITLES_WINDOW_LABEL"),
+    ).toBe(SUBTITLES_WINDOW_LABEL);
+    expect(
+      new Set([MAIN_WINDOW_LABEL, SETTINGS_WINDOW_LABEL, SUBTITLES_WINDOW_LABEL]).size,
+    ).toBe(3);
   });
 });

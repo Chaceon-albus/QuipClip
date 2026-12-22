@@ -1,7 +1,7 @@
 /**
  * The label of the Tauri window that runs this page.
  *
- * The main window and the Settings window load the same page. An event that one window emits
+ * Every window of the application loads the same page. An event that one window emits
  * reaches the listeners of every window, its own included, so each cross-window payload names
  * the window that sent it, and a receiver compares that name with its own label.
  */
@@ -13,6 +13,9 @@ export const MAIN_WINDOW_LABEL = "main";
 
 /** The label of the Settings window, as `src-tauri/src/commands/settings_window.rs` names it. */
 export const SETTINGS_WINDOW_LABEL = "settings";
+
+/** The label of the subtitle window, as `src-tauri/src/commands/subtitles_window.rs` names it. */
+export const SUBTITLES_WINDOW_LABEL = "subtitles";
 
 /**
  * Returns the label of the current window, or null outside the Tauri shell, for example in a
