@@ -683,6 +683,13 @@ source time.
   of the width of the picture, and a longer text wraps. The subtitle is under the In and Out
   badges, the notices and the spinner.
 
+(Changed on 2026-12-21.) The user found this subtitle ugly. On a tall picture, 8% of the width
+gave large letters and lines of 11 characters. The size is now 4.8% of the height, at most 5.4%
+of the width, and at least 10 pixels. So a line of a tall picture has room for 16 full-width
+characters, except on a very small picture. The text ends 6% of the height above the bottom. The
+outline is thinner and lets a little of the picture through, and a soft shadow is behind it. A web
+view from Safari 17.5 gives the lines of a text about the same length.
+
 ### Recognize Speech…
 
 The File menu of the title bar enables the item when media is open, as it enables Export. The
