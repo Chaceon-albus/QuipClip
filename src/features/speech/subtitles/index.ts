@@ -1,6 +1,6 @@
 /**
- * Save Subtitles (ADR 085, "Save Subtitles…"): the wire types of `save_subtitles`, its client, and
- * the file name that the save dialog suggests.
+ * Save Subtitles (ADR 085, "Save Subtitles…", and ADR 091): the wire types of `save_subtitles`, its
+ * client, and the file names that the save dialog of the system suggests.
  */
 
 export * from "./types";

@@ -1,15 +1,22 @@
 /**
- * The texts of the Recognize Speech dialog (ADR 085, "Recognize Speech…"): the catalog key of
- * each reason that offers no Recognize, of each language and engine, of each error code (ADR 011),
- * and the view of the progress and of the outcome.
+ * The texts of the Recognize Speech dialog (ADR 085, "Recognize Speech…", and ADR 091, "The
+ * recognition of one video"): the catalog key of each reason that offers no Recognize, of each
+ * language and engine, of each error code (ADR 011), and the view of the progress and of the
+ * outcome. It also gives the item Recognize Speech… of the menu of a clip.
  *
  * An error code shares the message of the export or of the measurement of its audio when the code
- * means the same thing there. Each other code has a message under `speechRecognitionError`.
+ * means the same thing there. Each other code has a message under `speechRecognitionError`. A
+ * recognition reads one whole video, so no message names the marked segments or an export preset.
  *
  * The module has no React, DOM or store dependency.
  */
 
 import { formatRemaining } from "@/components/export/exportProgressPresenter";
+import {
+  effectiveAudioStreamOf,
+  type AudioStreamOverride,
+} from "@/features/media/audioStream";
+import type { MediaProbe } from "@/features/media/types";
 import type {
   RecognitionErrorCode,
   RecognitionProgress,
@@ -18,31 +25,37 @@ import type { SpeechEngine, SpeechLanguage } from "@/features/speech/types";
 import type { RecognizeSpeechBlock } from "./recognizeSpeechAdmission";
 import type { RecognizeSpeechOutcome } from "./recognizeSpeechDialogController";
 
-/** The item Recognize Speech… of the File menu of the title bar. */
+/** The item Recognize Speech… of the menu of a clip. */
 export interface RecognizeSpeechMenuItemView {
   /** True on macOS. The other targets recognize no speech, so they have no item. */
   readonly shown: boolean;
-  /** True on macOS while media is open, as for Export (`canExportMedia`). */
+  /** True on macOS while the source of the clip has an effective audio stream (ADR 070). */
   readonly enabled: boolean;
 }
 
-/** The item of the title bar on the platform of `isMac`, with the condition of Export. */
+/**
+ * The item on the platform of `isMac` for a clip whose source has the import `media` and the audio
+ * stream override `override`. `media` is undefined while the page does not hold the source.
+ */
 export function presentRecognizeSpeechMenuItem(
   isMac: boolean,
-  canExport: boolean,
+  media: { readonly probe: Pick<MediaProbe, "audio" | "formatNames"> } | undefined,
+  override: AudioStreamOverride | undefined,
 ): RecognizeSpeechMenuItemView {
-  return { shown: isMac, enabled: isMac && canExport };
+  return {
+    shown: isMac,
+    enabled:
+      isMac &&
+      media !== undefined &&
+      effectiveAudioStreamOf(media.probe, override) !== null,
+  };
 }
 
 /** The message of each reason that offers no Recognize. */
 export const RECOGNIZE_SPEECH_BLOCK_KEYS: Readonly<
   Record<RecognizeSpeechBlock, string>
 > = {
-  noSegments: "speechRecognition.block.noSegments",
-  loadingSettings: "speechRecognition.block.loadingSettings",
-  settingsFailed: "speechRecognition.block.settingsFailed",
-  noPreset: "speechRecognition.block.noPreset",
-  noRequest: "speechRecognition.block.noRequest",
+  noLength: "speechRecognition.block.noLength",
   // The texts of the Speech tab of Settings for the same states of the engine store.
   checkingEngines: "settings.speech.loading",
   engineStateFailed: "settings.speech.loadFailed",
@@ -88,7 +101,9 @@ export const RECOGNITION_ERROR_KEYS: Readonly<Record<RecognitionErrorCode, strin
   // Also a failure of the run, when the worker reports that the engine cannot run or does not
   // support the language.
   engineUnavailable: "speechRecognitionError.engineUnavailable",
-  // The failures of the preparation, which is the preparation of the export.
+  // The failures of the preparation, which is the preparation of the export. The request of a
+  // recognition has one source and one piece (ADR 091), so some of these codes tell of a fault of
+  // the request. Their messages name the request, not the segments of the user.
   appDataUnavailable: "exportError.appDataUnavailable",
   ffmpegPairMissing: "exportError.ffmpegPairMissing",
   ffprobeSpawnFailed: "exportError.ffprobeSpawnFailed",
@@ -96,21 +111,19 @@ export const RECOGNITION_ERROR_KEYS: Readonly<Record<RecognitionErrorCode, strin
   ffprobeParseFailed: "exportError.ffprobeParseFailed",
   ffprobeTimedOut: "exportError.ffprobeTimedOut",
   preparationTimedOut: "speechRecognitionError.preparationTimedOut",
-  noSegments: "exportError.noSegments",
-  // The limit counts the pieces, and a segment that crosses clips gives several.
+  noSegments: "speechRecognitionError.noSegments",
   tooManySegments: "speechRecognitionError.tooManySegments",
   invalidSources: "speechRecognitionError.invalidSources",
   invalidSegmentCount: "speechRecognitionError.invalidSegmentCount",
-  // The export text names the In and Out points only. Rust also gives the code when it cannot
-  // compute the times of the pieces with the frame rate of the preset, or when the video size of
-  // a source rounds to 0 (a sample aspect ratio of 1:1000, for example). So the message of the
-  // recognition names the preset, and no single cause.
+  // The export text names the In and Out points. Rust also gives the code when it cannot compute
+  // the times of the piece, or when the video size of the source rounds to 0 (a sample aspect
+  // ratio of 1:1000, for example). So the message of the recognition names no single cause.
   invalidSegment: "speechRecognitionError.invalidSegment",
   sourcePathInvalid: "exportError.sourcePathInvalid",
   sourceNotFound: "exportError.sourceNotFound",
   sourceNotFile: "exportError.sourceNotFile",
-  // The message of the export without "so the export stopped", as the measurement shows it.
-  sourceRevisionMismatch: "exportError.sourceRevisionChanged",
+  // The texts of the export name the marked segments.
+  sourceRevisionMismatch: "speechRecognitionError.sourceRevisionMismatch",
   audioStreamChanged: "loudnessError.audioStreamChanged",
   sourceFrameRateUnknown: "exportError.sourceFrameRateUnknown",
   sourceAudioRateUnknown: "exportError.sourceAudioRateUnknown",
@@ -120,8 +133,7 @@ export const RECOGNITION_ERROR_KEYS: Readonly<Record<RecognitionErrorCode, strin
   commandExecutionFailed: "speechRecognitionError.commandExecutionFailed",
   workDirectoryUnavailable: "speechRecognitionError.workDirectoryUnavailable",
   graphFileUnsupported: "exportError.graphFileUnsupported",
-  // The export text names the order of the segments only. The limit is a count of inputs, and
-  // pieces that repeat or overlap a range of a source need more inputs in any order.
+  // The export text names the order of the segments. The limit is a count of inputs.
   piecesOutOfOrder: "speechRecognitionError.piecesOutOfOrder",
   tooManySources: "speechRecognitionError.tooManySources",
   // The failures of the run.
@@ -133,6 +145,12 @@ export const RECOGNITION_ERROR_KEYS: Readonly<Record<RecognitionErrorCode, strin
   // A message or a reply of the wrong shape.
   invalidResponse: "speechRecognitionError.invalidResponse",
 };
+
+/**
+ * The note that a new recognition replaces the result of the video (ADR 091). Its count is the
+ * number of the subtitles of that result, and it can be 0.
+ */
+export const RECOGNITION_REPLACE_NOTE_KEY = "speechRecognition.replaceNote";
 
 /** What the dialog shows for the progress of a job that runs. */
 export interface RecognitionProgressView {

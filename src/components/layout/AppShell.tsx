@@ -18,7 +18,7 @@ import { useQuitGuard } from "@/components/layout/useQuitGuard";
 import { startWindowTitleSync } from "@/components/layout/windowTitleSync";
 import { PreviewPane } from "@/components/preview/PreviewPane";
 import { RecognizeSpeechDialog } from "@/components/speech/RecognizeSpeechDialog";
-import { SubtitleSaveErrorDialog } from "@/components/speech/SubtitleSaveErrorDialog";
+import { SaveSubtitlesDialog } from "@/components/speech/SaveSubtitlesDialog";
 import { ExportOrderDialog } from "@/components/timeline/ExportOrderDialog";
 import { SegmentRenameDialog } from "@/components/timeline/SegmentRenameDialog";
 import { TimelinePanel } from "@/components/timeline/TimelinePanel";
@@ -38,10 +38,10 @@ export function AppShell() {
   // The web view opens its context menu only in a text field. A development build keeps it
   // everywhere except on the preview media.
   useContextMenuPolicy();
-  // The Open, Save, Save As, Autosaves, Export, Export Frame and Recognize Speech items of the
-  // macOS menu run the command that the planner of the key table gives for their actions
-  // (`planNativeMenuCommand`), under the same conditions as a key. Save As, Autosaves and
-  // Recognize Speech have no key.
+  // The Open, Save, Save As, Autosaves, Export, Export Frame and Save Subtitles items of the macOS
+  // menu run the command that the planner of the key table gives for their actions
+  // (`planNativeMenuCommand`), under the same conditions as a key. Save As, Autosaves and Save
+  // Subtitles have no key.
   useNativeMenuActions();
   // Every close request and every held-back exit request runs the quit decision (ADR 027).
   useQuitGuard();
@@ -123,15 +123,14 @@ export function AppShell() {
         {/* The one mount of the Autosaves dialog (ADR 089). The item "Autosaves…" of the File
             menus opens it through its controller. A quit prompt opens above it. */}
         <AutosavesDialog />
-        {/* The one mount of the Recognize Speech dialog (ADR 085). The item "Recognize Speech…"
-            of the File menus of macOS opens it through its controller. A quit prompt opens above
-            it. */}
+        {/* The one mount of the Recognize Speech dialog (ADR 085, ADR 091). The item "Recognize
+            Speech…" of the menu of a clip opens it through its controller, on macOS only. A quit
+            prompt opens above it. */}
         <RecognizeSpeechDialog />
-        {/* The one mount of the dialog of a Save Subtitles that failed (ADR 085). The item "Save
-            Subtitles…" of the File menus of macOS and the button of the Recognize Speech dialog
-            report the failure through its store. It opens after the Recognize Speech dialog, so
-            it draws above it. */}
-        <SubtitleSaveErrorDialog />
+        {/* The one mount of the Save Subtitles dialog (ADR 091). The item "Save Subtitles…" of
+            the File menus of macOS and the button of the Recognize Speech dialog open it through
+            its controller. A quit prompt opens above it. */}
+        <SaveSubtitlesDialog />
         {/*
          * The one mount of the quit guard dialog. Its portal opens after any dialog that is
          * already open, so it draws above the export dialog and the project dialog.

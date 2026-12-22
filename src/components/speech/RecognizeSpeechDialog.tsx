@@ -11,8 +11,10 @@ import {
 } from "@/components/common/focusCandidate";
 import { Notice } from "@/components/common/Notice";
 import { ProgressBar } from "@/components/common/ProgressBar";
+import { isInOpenDialog } from "@/components/common/focusTarget";
 import {
   fileMenuTrigger,
+  menuTriggerOf,
   openEnclosingDialog,
 } from "@/components/layout/dialogFocusReturn";
 import { Button } from "@/components/ui/button";
@@ -31,37 +33,34 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useAudioOverrides, useMediaStore } from "@/features/media";
+import { useTimecodePreference } from "@/features/settings/timecodePreference";
 import { useSpeechEnginePreference } from "@/features/speech/enginePreference";
 import { useSpeechLanguagePreference } from "@/features/speech/languagePreference";
-import {
-  resultNumberOf,
-  useRecognitionResultStore,
-} from "@/features/speech/result/store";
+import { useResultOfSource } from "@/features/speech/result/ofSource";
 import { useSpeechEngineStore } from "@/features/speech/store";
 import { isSpeechLanguage } from "@/features/speech/validation";
 import { getResolvedLanguage } from "@/i18n";
-import {
-  useRecognitionDurationNow,
-  useRecognitionRequestNow,
-} from "./recognitionRequestNow";
-import type { RecognizeSpeechPhase } from "./recognizeSpeechDialogController";
-import { admissionOfRequest, recognizeSpeechDialog } from "./recognizeSpeechDialogPage";
+import { admitRecognition } from "./recognizeSpeechAdmission";
+import type {
+  RecognizeSpeechPhase,
+  RecognizeSpeechTarget,
+} from "./recognizeSpeechDialogController";
+import { recognizeSpeechDialog } from "./recognizeSpeechDialogPage";
 import {
   blockOffersSpeechSettings,
   failedOutcomeMessage,
   presentRecognitionProgress,
   presentRecognizeSpeechOutcome,
+  RECOGNITION_REPLACE_NOTE_KEY,
   RECOGNIZE_SPEECH_BLOCK_KEYS,
   SPEECH_DOWNLOAD_NOTE_KEY,
   SPEECH_ENGINE_NAME_KEYS,
   SPEECH_LANGUAGE_NAME_KEYS,
 } from "./recognizeSpeechPresenter";
-import { subtitleSaveStore } from "./subtitleSaveController";
-import { subtitleSave } from "./subtitleSavePage";
-import {
-  presentSaveSubtitlesButton,
-  savedSubtitleFileName,
-} from "./subtitleSavePresenter";
+import { recognizeSpeechVideoOf } from "./recognizeSpeechVideo";
+import { useSubtitledVideos } from "./saveSubtitlesDialogPage";
+import { presentSaveSubtitlesButton } from "./saveSubtitlesPresenter";
 
 const handleRecognize = () => {
   recognizeSpeechDialog.recognize();
@@ -80,8 +79,7 @@ const handleOpenSettings = () => {
 };
 
 const handleSaveSubtitles = () => {
-  // The save tests again that the result is current, and does nothing while a save runs.
-  void subtitleSave.start();
+  recognizeSpeechDialog.saveSubtitles();
 };
 
 const handleLanguageChange = (value: string) => {
@@ -96,29 +94,28 @@ const keepOpen = (event: Event) => {
 };
 
 /**
- * The Recognize Speech dialog (ADR 085, "Recognize Speech…"). Mount it once, in the application
- * shell. The item Recognize Speech… of the File menus opens it, on macOS only.
+ * The Recognize Speech dialog (ADR 085, "Recognize Speech…", and ADR 091, "The recognition of one
+ * video"). Mount it once, in the application shell. The item Recognize Speech… of the menu of a
+ * clip opens it for the source of that clip, on macOS only.
  *
- * With no job, the dialog reads what it can do from the stores at each render
- * (`admitRecognition`): the reason that offers no Recognize, or the engine, the shown total of
- * the marked segments of the export and the list of the languages. So it follows each change of the settings,
- * of the state of the engines and of the engine preference. While a job runs, it shows the
- * engine, the language and the duration that Recognize fixed, the progress, and Cancel as the
- * one button of the footer. After Cancel, it shows that it cancels until the job ends, with
- * Recognize not enabled. After the job, it shows the outcome as it was at the end: the count of
- * the cues, that the page did not keep the result, or the error. It offers Recognize again when
- * the admission allows it, as before the job: after a timeline was replaced or cleared, for
- * example, it can show why it offers no Recognize.
+ * It shows the name of the video in each phase. With no job, the dialog reads what it can do from
+ * the stores at each render (`admitRecognition`): the reason that offers no Recognize, or the
+ * engine, the duration of the video and the list of the languages. So it follows each change of
+ * the state of the engines and of the engine preference. When the video has a result, it says that
+ * a new recognition replaces it. While a job runs, it shows the engine, the language and the
+ * duration that Recognize fixed, the progress, and Cancel as the one button of the footer. After
+ * Cancel, it shows that it cancels until the job ends, with Recognize not enabled. After the job,
+ * it shows the outcome as it was at the end: the count of the cues, that the page did not keep the
+ * result, or the error. It offers Recognize again when the admission allows it, as before the job.
  *
  * A press outside the dialog does not close it, so a click cannot cancel a job by mistake.
  * Escape and the close button of the dialog close it in each phase. Close in the footer closes it
  * too, and shows in each phase but `running`, in which Cancel takes its place. Each close cancels
  * the job that runs.
  *
- * With the outcome `finished`, the footer offers Save Subtitles… (ADR 085), enabled while the
- * result of the page is current. It follows the stores, as Recognize does. After a save of that
- * result that succeeded, the outcome also names the file. A failure of the save shows in the
- * dialog of `SubtitleSaveErrorDialog`, above this dialog.
+ * With the outcome `finished`, the footer offers Save Subtitles… (ADR 091), enabled while the
+ * video has a result with a cue. It closes this dialog, and opens the Save Subtitles dialog with
+ * the video selected.
  *
  * It is a modal dialog of the main window: the title bar knows it (`titleBarModal.ts`), and the
  * gate of the match prompt reads its store. The controller `recognizeSpeechDialog` holds its
@@ -126,11 +123,12 @@ const keepOpen = (event: Event) => {
  * return, as the Autosaves dialog does.
  *
  * Radix mounts the content only while the dialog is open or plays its close animation, so the
- * body, which reads the request of a recognition from the stores, costs nothing while the dialog
- * is closed.
+ * body, which reads the video from the stores, costs nothing while the dialog is closed.
  */
 export function RecognizeSpeechDialog() {
   const phase = useStore(recognizeSpeechDialog.store, (state) => state.phase);
+  // It stays after the close, so the dialog keeps its text during its close animation.
+  const target = useStore(recognizeSpeechDialog.store, (state) => state.target);
   const open = phase.kind !== "closed";
   const contentRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -168,6 +166,8 @@ export function RecognizeSpeechDialog() {
           focusReturn.noteOpened(
             toFocusCandidate(opener),
             toDeferredFocusCandidate(openEnclosingDialog(opener)),
+            // The opener is the item of the menu of a clip, which goes with its menu.
+            toDeferredFocusCandidate(menuTriggerOf(opener)),
             toDeferredFocusCandidate(fileMenuTrigger),
           );
           event.preventDefault();
@@ -178,24 +178,33 @@ export function RecognizeSpeechDialog() {
           )?.focus();
         }}
         onCloseAutoFocus={(event) => {
+          // A dialog that opened meanwhile keeps the focus, as Save Subtitles does.
           event.preventDefault();
-          focusReturn.takeCloseTarget()?.focus();
+          const returnTarget = focusReturn.takeCloseTarget();
+          if (!isInOpenDialog(document.activeElement)) {
+            returnTarget?.focus();
+          }
         }}
       >
-        <RecognizeSpeechBody
-          phase={shownPhase}
-          open={open}
-          contentRef={contentRef}
-          closeRef={closeRef}
-          recognizeRef={recognizeRef}
-          cancelRef={cancelRef}
-        />
+        {target !== null && (
+          <RecognizeSpeechBody
+            target={target}
+            phase={shownPhase}
+            open={open}
+            contentRef={contentRef}
+            closeRef={closeRef}
+            recognizeRef={recognizeRef}
+            cancelRef={cancelRef}
+          />
+        )}
       </DialogContent>
     </Dialog>
   );
 }
 
 interface RecognizeSpeechBodyProps {
+  /** The source whose video the dialog recognizes. */
+  readonly target: RecognizeSpeechTarget;
   /** The phase to show: the phase of the store, or the last open phase while the dialog closes. */
   readonly phase: RecognizeSpeechPhase;
   /** True while the phase of the store is not `closed`. */
@@ -209,6 +218,7 @@ interface RecognizeSpeechBodyProps {
 
 /** The content of the dialog, inside `DialogContent`. */
 function RecognizeSpeechBody({
+  target,
   phase: shownPhase,
   open,
   contentRef,
@@ -224,7 +234,15 @@ function RecognizeSpeechBody({
   const languageId = useId();
 
   // What the dialog can do now, from the stores, as `recognize` reads it at the click.
-  const request = useRecognitionRequestNow();
+  const { sourceId } = target;
+  const media = useMediaStore((state) => state.sources[sourceId]);
+  const override = useAudioOverrides()[sourceId];
+  const timecodeFormat = useTimecodePreference((state) => state.format);
+  const video = useMemo(
+    () => recognizeSpeechVideoOf(sourceId, media, override, timecodeFormat),
+    [sourceId, media, override, timecodeFormat],
+  );
+  const hasLength = video !== null;
   const engineStatus = useSpeechEngineStore((state) => state.status);
   const enginePhase = useSpeechEngineStore((state) => state.phase);
   const engineChoice = useSpeechEnginePreference((state) => state.engine);
@@ -232,14 +250,15 @@ function RecognizeSpeechBody({
   const interfaceLanguage = getResolvedLanguage(i18n);
   const admission = useMemo(
     () =>
-      admissionOfRequest(request, {
+      admitRecognition({
+        hasLength,
         engines: { status: engineStatus, phase: enginePhase },
         engineChoice,
         storedLanguage,
         interfaceLanguage,
       }),
     [
-      request,
+      hasLength,
       engineStatus,
       enginePhase,
       engineChoice,
@@ -247,17 +266,14 @@ function RecognizeSpeechBody({
       interfaceLanguage,
     ],
   );
-  const durationNow = useRecognitionDurationNow();
-  // Save Subtitles (ADR 085): the button and the name of the file of the last save.
-  const result = useRecognitionResultStore((state) => state.result);
-  const resultNumber = useRecognitionResultStore(resultNumberOf);
-  const saved = useStore(subtitleSaveStore, (state) => state.saved);
+  // The result that a new recognition replaces, and the videos of Save Subtitles (ADR 091).
+  const result = useResultOfSource(sourceId);
+  const subtitledVideos = useSubtitledVideos();
   const saveSubtitlesButton = presentSaveSubtitlesButton(
     shownPhase,
-    result,
-    request.scope,
+    sourceId,
+    subtitledVideos,
   );
-  const savedName = savedSubtitleFileName(shownPhase, saved, resultNumber);
 
   // The job of the phase, while it runs or while the dialog waits for its end after Cancel. The
   // engine, the language and the duration are then those that Recognize fixed.
@@ -282,7 +298,8 @@ function RecognizeSpeechBody({
       (outcome?.kind === "failed" && outcome.modelHint));
   const engine =
     job !== null ? job.engine : admission.kind === "ready" ? admission.engine : null;
-  const duration = job !== null ? job.duration : durationNow;
+  const duration = job !== null ? job.duration : (video?.duration ?? null);
+  const blocked = blockReason !== null && job === null;
   const showsDownloadNote =
     job === null && admission.kind === "ready" && admission.downloadNote;
 
@@ -323,45 +340,65 @@ function RecognizeSpeechBody({
         <DialogDescription>{t("speechRecognition.description")}</DialogDescription>
       </DialogHeader>
 
-      {blockReason !== null && job === null ? (
-        // The reason that the dialog offers no Recognize. It is not an error of an action: the
-        // user can change it, or it ends by itself (the read of the settings or of the engines),
-        // so the notice is neutral.
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-2 text-sm">
+        <dt className="self-start text-xs/5 font-medium text-muted-foreground">
+          {t("speechRecognition.video")}
+        </dt>
+        {/* The name keeps each of its spaces, and it can break at any place, so a long name with
+            no space stays inside the dialog. */}
+        <dd className="wrap-anywhere whitespace-pre-wrap">{target.name}</dd>
+        {!blocked && (
+          <>
+            <dt className="text-xs font-medium text-muted-foreground">
+              {t("speechRecognition.engine")}
+            </dt>
+            <dd>
+              {engine === null ? null : translate(SPEECH_ENGINE_NAME_KEYS[engine])}
+            </dd>
+            <dt className="text-xs font-medium text-muted-foreground">
+              {t("speechRecognition.duration")}
+            </dt>
+            <dd className="tabular-nums">{duration}</dd>
+            <dt id={languageId} className="text-xs font-medium text-muted-foreground">
+              {t("speechRecognition.language")}
+            </dt>
+            <dd>
+              {job !== null ? (
+                translate(SPEECH_LANGUAGE_NAME_KEYS[job.language])
+              ) : admission.kind === "ready" ? (
+                <Select value={admission.language} onValueChange={handleLanguageChange}>
+                  <SelectTrigger
+                    aria-labelledby={languageId}
+                    className="w-48 max-w-full"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {admission.languages.map((option) => (
+                      <SelectItem key={option.language} value={option.language}>
+                        {translate(SPEECH_LANGUAGE_NAME_KEYS[option.language])}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              ) : null}
+            </dd>
+          </>
+        )}
+      </dl>
+
+      {blocked && (
+        // The reason that the dialog offers no Recognize. It is not an error of an action, so the
+        // notice is neutral.
         <Notice role="status" icon={Info}>
           {translate(RECOGNIZE_SPEECH_BLOCK_KEYS[blockReason])}
         </Notice>
-      ) : (
-        <dl className="grid grid-cols-[auto_1fr] items-center gap-x-4 gap-y-2 text-sm">
-          <dt className="text-xs font-medium text-muted-foreground">
-            {t("speechRecognition.engine")}
-          </dt>
-          <dd>{engine === null ? null : translate(SPEECH_ENGINE_NAME_KEYS[engine])}</dd>
-          <dt className="text-xs font-medium text-muted-foreground">
-            {t("speechRecognition.duration")}
-          </dt>
-          <dd className="tabular-nums">{duration}</dd>
-          <dt id={languageId} className="text-xs font-medium text-muted-foreground">
-            {t("speechRecognition.language")}
-          </dt>
-          <dd>
-            {job !== null ? (
-              translate(SPEECH_LANGUAGE_NAME_KEYS[job.language])
-            ) : admission.kind === "ready" ? (
-              <Select value={admission.language} onValueChange={handleLanguageChange}>
-                <SelectTrigger aria-labelledby={languageId} className="w-48 max-w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {admission.languages.map((option) => (
-                    <SelectItem key={option.language} value={option.language}>
-                      {translate(SPEECH_LANGUAGE_NAME_KEYS[option.language])}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            ) : null}
-          </dd>
-        </dl>
+      )}
+
+      {canRecognize && result !== null && (
+        <p className="text-xs text-muted-foreground">
+          {translate(RECOGNITION_REPLACE_NOTE_KEY, { count: result.cues.length })}
+        </p>
       )}
 
       {showsDownloadNote && (
@@ -391,18 +428,8 @@ function RecognizeSpeechBody({
       )}
 
       {outcome?.kind === "finished" && (
-        // The name of the saved file joins the live region of the outcome.
         <Notice tone="success" role="status" icon={CircleCheck}>
-          <div className="space-y-1">
-            <p>{translate(outcome.key, outcome.values)}</p>
-            {/* The name keeps each of its spaces, and it can break at any place, so a long
-                name with no space stays inside the dialog. */}
-            {savedName !== null && (
-              <p className="wrap-anywhere whitespace-pre-wrap">
-                {t("speechRecognition.saved", { name: savedName })}
-              </p>
-            )}
-          </div>
+          {translate(outcome.key, outcome.values)}
         </Notice>
       )}
       {outcome?.kind === "discarded" && (

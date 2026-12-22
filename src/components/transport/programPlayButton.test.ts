@@ -1,7 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ShortcutCommand } from "@/components/layout/shortcutCommands";
-import type { ProgramPiece } from "@/features/sequence/programParts";
-import type { Pts } from "@/types/project";
 import {
   isPlayProgramButtonDisabled,
   presentPlayButton,
@@ -12,30 +10,17 @@ import {
 
 const COMMAND: ShortcutCommand = { kind: "playProgram", action: "program", parts: [] };
 
-const PIECE: ProgramPiece = {
-  segmentId: "s1",
-  clipId: "c1",
-  sourceId: "/a.mp4",
-  inPts: "0" as Pts,
-  outPts: "50" as Pts,
-  position: 0,
-};
-
 const noOverlay = () => false;
 
 describe("the Play and Play Program buttons (ADR 074)", () => {
   it("says which part of which action plays, and nothing with no run", () => {
     expect(presentProgramRunStatus(null)).toBeNull();
-    expect(
-      presentProgramRunStatus({ action: "program", part: 2, count: 5, piece: PIECE }),
-    ).toEqual({
+    expect(presentProgramRunStatus({ action: "program", part: 2, count: 5 })).toEqual({
       key: "transport.state.playingProgram",
       index: 2,
       count: 5,
     });
-    expect(
-      presentProgramRunStatus({ action: "joins", part: 1, count: 3, piece: PIECE }),
-    ).toEqual({
+    expect(presentProgramRunStatus({ action: "joins", part: 1, count: 3 })).toEqual({
       key: "transport.state.playingJoins",
       index: 1,
       count: 3,

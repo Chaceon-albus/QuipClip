@@ -11,15 +11,15 @@
 //! the frontend. The application submenu also gets Show All, which the default menu omits and
 //! the standard macOS application menu has. And the menu holds the commands of the
 //! application: Settings in the application submenu, and Open, Save, Save As, Autosaves, Export,
-//! Export Frame, Recognize Speech and Save Subtitles in the File submenu.
+//! Export Frame and Save Subtitles in the File submenu.
 //!
 //! # The command items
 //!
-//! A command item is an ordinary item. Open, Save, Save As, Autosaves, Export, Export Frame,
-//! Recognize Speech and Save Subtitles bring the main window forward and send it
-//! [`MENU_ACTION_EVENT`] with the name of their action, and Rust decides nothing else. The frontend runs that action with the
-//! conditions of the window keyboard layer (ADR 026), and it does nothing while a dialog or a
-//! menu of the page is open.
+//! A command item is an ordinary item. Open, Save, Save As, Autosaves, Export, Export Frame and
+//! Save Subtitles bring the main window forward and send it [`MENU_ACTION_EVENT`] with the name of
+//! their action, and Rust decides nothing else. The frontend runs that action with the conditions
+//! of the window keyboard layer (ADR 026), and it does nothing while a dialog or a menu of the page
+//! is open.
 //! The items stay enabled, as the Quit item does, because only the frontend knows whether the
 //! action can run.
 //! The main window comes forward first, because the items also work while the Settings window
@@ -30,14 +30,14 @@
 //! of the main window does not stop it from opening, and the item needs no frontend.
 //!
 //! Each item carries the accelerator of its row in the key table of ADR 026, and an item whose
-//! action has no row there (ADR 067), such as Save As, Autosaves, Recognize Speech and Save
-//! Subtitles, has no accelerator. The key press goes to the page first. `WKWebView` takes every key equivalent
-//! while it is the first responder, and it sends the key press to the page. It gives the key
-//! press back to AppKit, and so to this menu, only when the page did not cancel it. The
-//! keyboard layer cancels every key press that it acts on. One key press therefore runs the
-//! action once: through the layer when the page cancels it, and through this menu when the page
-//! does not. If a later AppKit, WebKit or wry gave the menu the key press first, the page would
-//! not get it, and the action would still run once.
+//! action has no row there (ADR 067), such as Save As, Autosaves and Save Subtitles, has no
+//! accelerator. The key press goes to the page first. `WKWebView` takes every key equivalent while
+//! it is the first responder, and it sends the key press to the page. It gives the key press back
+//! to AppKit, and so to this menu, only when the page did not cancel it. The keyboard layer cancels
+//! every key press that it acts on. One key press therefore runs the action once: through the layer
+//! when the page cancels it, and through this menu when the page does not. If a later AppKit,
+//! WebKit or wry gave the menu the key press first, the page would not get it, and the action would
+//! still run once.
 //!
 //! # Language
 //!
@@ -151,19 +151,11 @@ const EXPORT_FRAME_ITEM: CommandItem = CommandItem {
     action: MenuAction::Frontend("exportFrame"),
 };
 
-/// Recognize Speech, in the File submenu after Export Frame (ADR 085). It opens the Recognize
-/// Speech dialog. It has no key. This menu is the menu of macOS, the one target that recognizes
-/// speech, so the item has no condition of its own.
-const RECOGNIZE_SPEECH_ITEM: CommandItem = CommandItem {
-    id: "quipclip.recognize-speech",
-    label: "Recognize Speech…",
-    accelerator: None,
-    action: MenuAction::Frontend("recognizeSpeech"),
-};
-
-/// Save Subtitles, in the File submenu after Recognize Speech (ADR 085). It saves the result of
-/// the last recognition as a SubRip file. It has no key. It stays enabled, as each command item
-/// does, and the page does nothing when the result is not current.
+/// Save Subtitles, in the File submenu after Export Frame (ADR 091). It opens the Save Subtitles
+/// dialog. It has no key. This menu is the menu of macOS, the one target that recognizes speech, so
+/// the item has no condition of its own. It stays enabled, as each command item does, and the page
+/// does nothing when no video on the timeline has a subtitle. The recognition itself has no item
+/// here: it is for one video, and the menu of a clip starts it.
 const SAVE_SUBTITLES_ITEM: CommandItem = CommandItem {
     id: "quipclip.save-subtitles",
     label: "Save Subtitles…",
@@ -172,7 +164,7 @@ const SAVE_SUBTITLES_ITEM: CommandItem = CommandItem {
 };
 
 /// Every command item. [`menu_action_for`] reads this list.
-const COMMAND_ITEMS: [&CommandItem; 9] = [
+const COMMAND_ITEMS: [&CommandItem; 8] = [
     &SETTINGS_ITEM,
     &OPEN_MEDIA_ITEM,
     &SAVE_ITEM,
@@ -180,7 +172,6 @@ const COMMAND_ITEMS: [&CommandItem; 9] = [
     &AUTOSAVES_ITEM,
     &EXPORT_ITEM,
     &EXPORT_FRAME_ITEM,
-    &RECOGNIZE_SPEECH_ITEM,
     &SAVE_SUBTITLES_ITEM,
 ];
 
@@ -197,7 +188,7 @@ fn command_menu_item<R: Runtime>(
 ///
 /// The application submenu has the standard macOS order: About, Settings, Services, the Hide
 /// and Show items, and Quit. The File submenu has Open, Save, Save As, Autosaves, Export,
-/// Export Frame, Recognize Speech, Save Subtitles, and Close Window. Close Window is the predefined item of the
+/// Export Frame, Save Subtitles, and Close Window. Close Window is the predefined item of the
 /// default File submenu. It raises the close request of the window, so the quit decision of
 /// ADR 027 still runs.
 ///
@@ -261,7 +252,6 @@ pub fn build_app_menu<R: Runtime>(handle: &AppHandle<R>) -> tauri::Result<Menu<R
             &command_menu_item(handle, &AUTOSAVES_ITEM)?,
             &command_menu_item(handle, &EXPORT_ITEM)?,
             &command_menu_item(handle, &EXPORT_FRAME_ITEM)?,
-            &command_menu_item(handle, &RECOGNIZE_SPEECH_ITEM)?,
             &command_menu_item(handle, &SAVE_SUBTITLES_ITEM)?,
             &PredefinedMenuItem::separator(handle)?,
             &PredefinedMenuItem::close_window(handle, None)?,
@@ -412,10 +402,6 @@ mod tests {
             Some(MenuAction::Frontend("exportFrame"))
         );
         assert_eq!(
-            menu_action_for(RECOGNIZE_SPEECH_ITEM.id),
-            Some(MenuAction::Frontend("recognizeSpeech"))
-        );
-        assert_eq!(
             menu_action_for(SAVE_SUBTITLES_ITEM.id),
             Some(MenuAction::Frontend("saveSubtitles"))
         );
@@ -439,6 +425,17 @@ mod tests {
         assert_eq!(menu_action_for(""), None);
         // An action name is not an identifier.
         assert_eq!(menu_action_for("openMedia"), None);
+    }
+
+    #[test]
+    fn no_item_starts_a_recognition_of_speech() {
+        // ADR 091: a recognition is for one video, so only the menu of a clip starts it. The page
+        // has no `recognizeSpeech` action.
+        assert_eq!(menu_action_for("quipclip.recognize-speech"), None);
+        for item in COMMAND_ITEMS {
+            assert_ne!(item.action, MenuAction::Frontend("recognizeSpeech"));
+            assert!(!item.label.contains("Recognize"));
+        }
     }
 
     #[test]
@@ -467,28 +464,26 @@ mod tests {
         assert_eq!(SETTINGS_ITEM.accelerator, Some("CmdOrCtrl+,"));
         // ADR 069 binds S with `primary` and Shift.
         assert_eq!(EXPORT_FRAME_ITEM.accelerator, Some("CmdOrCtrl+Shift+S"));
-        // ADR 072: Save As has no key. ADR 089: Autosaves has no key. ADR 085: Recognize Speech
-        // and Save Subtitles have no key.
+        // ADR 072: Save As has no key. ADR 089: Autosaves has no key. ADR 091: Save Subtitles has
+        // no key.
         assert_eq!(SAVE_AS_ITEM.accelerator, None);
         assert_eq!(AUTOSAVES_ITEM.accelerator, None);
-        assert_eq!(RECOGNIZE_SPEECH_ITEM.accelerator, None);
         assert_eq!(SAVE_SUBTITLES_ITEM.accelerator, None);
     }
 
     #[test]
     fn the_labels_are_the_labels_of_the_title_bar_menu() {
         // `titleBar.menu.openMedia`, `titleBar.menu.save`, `titleBar.menu.saveAs`,
-        // `titleBar.menu.autosaves`, `titleBar.menu.export`, `titleBar.menu.recognizeSpeech` and
-        // `titleBar.menu.saveSubtitles` in `src/i18n/locales/en.ts`. The settings item has no title bar
-        // entry, and its label is the standard one. Each label of an item that always opens a
-        // window or a dialog ends in the ellipsis character (U+2026). Save opens the save dialog
-        // only for a project with no file, so it has none.
+        // `titleBar.menu.autosaves`, `titleBar.menu.export` and `titleBar.menu.saveSubtitles` in
+        // `src/i18n/locales/en.ts`. The settings item has no title bar entry, and its label is the
+        // standard one. Each label of an item that always opens a window or a dialog ends in the
+        // ellipsis character (U+2026). Save opens the save dialog only for a project with no file,
+        // so it has none.
         assert_eq!(OPEN_MEDIA_ITEM.label, "Open…");
         assert_eq!(SAVE_ITEM.label, "Save");
         assert_eq!(SAVE_AS_ITEM.label, "Save As…");
         assert_eq!(AUTOSAVES_ITEM.label, "Autosaves…");
         assert_eq!(EXPORT_ITEM.label, "Export…");
-        assert_eq!(RECOGNIZE_SPEECH_ITEM.label, "Recognize Speech…");
         assert_eq!(SAVE_SUBTITLES_ITEM.label, "Save Subtitles…");
         assert_eq!(SETTINGS_ITEM.label, "Settings…");
         // `transport.action.exportFrame`, the name of the action in the transport bar.

@@ -252,7 +252,8 @@ pub enum EndStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CueMessage {
-    /// The start, in whole milliseconds from the first sample of the audio of the export.
+    /// The start, in whole milliseconds from the first sample of the audio of the request. For the
+    /// request of the page, that is the start of the video (ADR 091).
     pub start_ms: u64,
     /// The end, in whole milliseconds, at least 1 ms after the start.
     pub end_ms: u64,

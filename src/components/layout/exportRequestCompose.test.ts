@@ -10,10 +10,10 @@ import { createTimelineStore } from "@/features/timeline/store";
 import type { Pts, Segment, SequenceSegment } from "@/types/project";
 import {
   composeExportRequest,
+  editedVideoScope,
   effectiveStreamsDiffer,
   exportSourceIds,
   measurementScope,
-  recognitionScope,
   resolveEffectiveStreams,
   type ExportRequestParts,
 } from "./exportFlowController";
@@ -364,12 +364,12 @@ describe("the scope of the measurement (ADR 061)", () => {
   });
 });
 
-describe("the scope of a recognition of speech (ADR 085)", () => {
+describe("the scope of the edited video of Save Subtitles (ADR 091)", () => {
   it("is the scope of the measurement of the whole export, with video and audio", () => {
     const whole = measurementScope(parts({ streams: "videoAndAudio" }));
     // The streams of the parts and a scope of ADR 067 do not count: an empty list of segments
-    // builds no request, and the recognition reads the whole export.
-    const scope = recognitionScope(
+    // builds no request, and the edited video is the whole export.
+    const scope = editedVideoScope(
       parts({ streams: "audioOnly", scope: { kind: "list", record: [] } }),
     );
     expect(measurementScope(parts({ scope: { kind: "list", record: [] } }))).toBeNull();
@@ -379,11 +379,11 @@ describe("the scope of a recognition of speech (ADR 085)", () => {
   });
 
   it("is null when the request cannot be built", () => {
-    expect(recognitionScope(parts({ segments: [] }))).toBeNull();
+    expect(editedVideoScope(parts({ segments: [] }))).toBeNull();
   });
 
   it("keeps the revision of each source, also after the user accepted a changed file", () => {
-    const scope = recognitionScope(parts({ skipSourceRevisionCheck: true }));
+    const scope = editedVideoScope(parts({ skipSourceRevisionCheck: true }));
     expect(scope?.sources[0].expectedRevision).toEqual({ size: 100, mtime: 7 });
     expect(
       measurementScope(parts({ skipSourceRevisionCheck: true }))?.sources[0],

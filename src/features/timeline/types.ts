@@ -119,8 +119,9 @@ export interface TimelineState extends TimelineTruth {
    * Counts the calls that replace or clear the whole sequence: each `loadSequence` that loads,
    * which the open of a project file and the restore of an autosave entry make (ADR 072,
    * ADR 089), and each call of `clearTimeline`, also one that finds nothing to clear. No other
-   * action changes it, and Undo and Redo do not take it back. The result of a speech recognition
-   * goes each time it changes (ADR 085, "The result"; `installRecognitionResultRemoval`).
+   * action changes it, and Undo and Redo do not take it back. The results of the speech
+   * recognitions go each time it changes (ADR 091, "The results";
+   * `installRecognitionResultRemoval`).
    */
   readonly replacements: number;
 }

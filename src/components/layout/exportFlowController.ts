@@ -72,10 +72,8 @@ import type { TimelineTruth } from "@/features/timeline/types";
 import type { AudioProbe, ImportMediaResult } from "@/features/media/types";
 import { loudnessRequestId } from "@/features/loudness/store";
 import type { LoudnessScope } from "@/features/loudness/types";
-import {
-  recognitionScopeOf,
-  type RecognitionScope,
-} from "@/features/speech/recognition";
+import { editedVideoScopeOf } from "@/features/speech/editedVideo";
+import type { RecognitionScope } from "@/features/speech/recognition/types";
 import type { Preset } from "@/features/settings/types";
 import type { Clip, Segment } from "@/types/project";
 
@@ -265,13 +263,12 @@ export function measurementScope(
 }
 
 /**
- * The scope of the recognition of speech that the main window would start now (ADR 085, "The
- * audio of a recognition"): the scope of the measurement of the audio of the whole export, with
- * the streams `videoAndAudio`, also for a source with no audio. Each source keeps its revision,
- * also when the user accepted a changed file for an export. Null when the request cannot be
- * built.
+ * The scope of the edited video of Save Subtitles now (ADR 091, "The times of the edited video"):
+ * the scope of the measurement of the audio of the whole export, with the streams
+ * `videoAndAudio`, also for a source with no audio. Each source keeps its revision, also when the
+ * user accepted a changed file for an export. Null when the request cannot be built.
  */
-export function recognitionScope(
+export function editedVideoScope(
   parts: Omit<
     ExportRequestParts,
     "outputPath" | "audioMode" | "adjustedAudioGainTenthsDb" | "streams" | "scope"
@@ -282,10 +279,10 @@ export function recognitionScope(
     streams: "videoAndAudio",
     // The whole export, also when the caller passes the parts of an export of a scope.
     scope: undefined,
-    // "Export anyway" (ADR 024) accepts a changed file for one export, not for a recognition.
+    // "Export anyway" (ADR 024) accepts a changed file for one export, not for the subtitles.
     skipSourceRevisionCheck: false,
   });
-  return scope === null ? null : recognitionScopeOf(scope);
+  return scope === null ? null : editedVideoScopeOf(scope);
 }
 
 /**

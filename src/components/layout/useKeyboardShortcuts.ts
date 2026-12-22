@@ -8,8 +8,7 @@ import { mediaStore } from "@/features/media";
 import { runSaveProjectAction } from "@/features/project/saveAction";
 import { openSettingsWindow } from "@/features/settings/settingsWindowClient";
 import { timelineStore, timelineViewportStore } from "@/features/timeline";
-import { recognizeSpeechDialog } from "@/components/speech/recognizeSpeechDialogPage";
-import { subtitleSave } from "@/components/speech/subtitleSavePage";
+import { saveSubtitlesDialog } from "@/components/speech/saveSubtitlesDialogPage";
 import { i18n } from "@/i18n";
 import { autosavesDialog } from "./autosavesDialogPage";
 import { openExportFlow } from "./exportFlowController";
@@ -163,15 +162,10 @@ export function runShortcutCommand(command: ShortcutCommand): void {
         audioFilterName: i18n.t("dialog.audioFilter"),
       });
       return;
-    case "recognizeSpeech":
-      // The Recognize Speech dialog (ADR 085), as the item of the title bar menu opens it. It
-      // opens only on macOS.
-      recognizeSpeechDialog.open();
-      return;
     case "saveSubtitles":
-      // Save Subtitles (ADR 085), as the item of the title bar menu and the button of the
-      // Recognize Speech dialog start it. It does nothing unless the result is current.
-      void subtitleSave.start();
+      // The Save Subtitles dialog (ADR 091), as the item of the title bar menu opens it. It does
+      // not open while no video on the timeline has a result with a cue.
+      saveSubtitlesDialog.open();
       return;
     case "exportSelectedSegments":
       // The Export action with the list of the selected segments as its scope (ADR 067). The list

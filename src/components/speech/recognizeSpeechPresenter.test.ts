@@ -1,6 +1,7 @@
 /**
- * The texts of the Recognize Speech dialog (ADR 085, ADR 011): a message in both catalogs for each
- * reason, each language, each engine and each error code, the progress line, and the outcome.
+ * The texts of the Recognize Speech dialog (ADR 085, ADR 091, ADR 011): a message in both catalogs
+ * for each reason, each language, each engine and each error code, the progress line, the outcome,
+ * and the item of the menu of a clip.
  */
 
 import { readFileSync } from "node:fs";
@@ -24,12 +25,14 @@ import {
   presentRecognizeSpeechMenuItem,
   presentRecognizeSpeechOutcome,
   RECOGNITION_ERROR_KEYS,
+  RECOGNITION_REPLACE_NOTE_KEY,
   RECOGNIZE_SPEECH_BLOCK_KEYS,
   SPEECH_DOWNLOAD_NOTE_KEY,
   SPEECH_ENGINE_NAME_KEYS,
   SPEECH_LANGUAGE_NAME_KEYS,
   type TranslateText,
 } from "./recognizeSpeechPresenter";
+import { PREFERRED_AUDIO, SECOND_STREAM, testImported } from "./speechTestSupport";
 
 /** The message of `key` in `catalog`, or undefined. */
 function messageAt(catalog: object, key: string): unknown {
@@ -54,13 +57,14 @@ function expectInBothCatalogs(key: string): void {
 }
 
 /**
- * The catalog keys that this test checks in both catalogs: the item of the title bar, the texts
+ * The catalog keys that this test checks in both catalogs: the item of the menu of a clip, the texts
  * that the component reads, and keys that the presenter selects.
  */
 const DIALOG_KEYS = [
-  "titleBar.menu.recognizeSpeech",
+  "timeline.clip.recognizeSpeech",
   "speechRecognition.title",
   "speechRecognition.description",
+  "speechRecognition.video",
   "speechRecognition.engine",
   "speechRecognition.duration",
   "speechRecognition.language",
@@ -118,16 +122,6 @@ describe("the catalog keys of the dialog", () => {
       "engineStateFailed",
       "noEngine",
     ]);
-    // The read of the settings, its failure and the missing preset have a message each.
-    expect(RECOGNIZE_SPEECH_BLOCK_KEYS.loadingSettings).toBe(
-      "speechRecognition.block.loadingSettings",
-    );
-    expect(RECOGNIZE_SPEECH_BLOCK_KEYS.settingsFailed).toBe(
-      "speechRecognition.block.settingsFailed",
-    );
-    expect(RECOGNIZE_SPEECH_BLOCK_KEYS.noPreset).toBe(
-      "speechRecognition.block.noPreset",
-    );
   });
 
   it("have a name for each engine and each language", () => {
@@ -156,18 +150,15 @@ describe("the catalog keys of the dialog", () => {
   });
 
   it("share a message of the export or of its measurement only for a code that means the same thing there", () => {
-    expect(RECOGNITION_ERROR_KEYS.sourceRevisionMismatch).toBe(
-      "exportError.sourceRevisionChanged",
-    );
     expect(RECOGNITION_ERROR_KEYS.audioStreamChanged).toBe(
       "loudnessError.audioStreamChanged",
     );
-    // The recognition has its own message for these codes. The export text names the export or
-    // offers an export of the video only, or it does not explain the cause of a recognition
-    // accurately or completely: for example, `exportError.piecesOutOfOrder` names only the order
-    // of the segments, and `exportError.invalidSegment` names only the In and Out points.
+    // The recognition has its own message for these codes. The export text names the export, the
+    // marked segments or the preset, or it offers an export of the video only.
     for (const code of [
       "preparationTimedOut",
+      "noSegments",
+      "sourceRevisionMismatch",
       "invalidSources",
       "invalidSegmentCount",
       "audioGapTooLong",
@@ -181,9 +172,19 @@ describe("the catalog keys of the dialog", () => {
     ] as const) {
       expect(RECOGNITION_ERROR_KEYS[code]).toBe(`speechRecognitionError.${code}`);
     }
-    // The limit of inputs holds for pieces in any order that repeat or overlap a range.
-    expect(en.speechRecognitionError.piecesOutOfOrder).toContain("overlap");
     expect(en.speechRecognitionError.audioGapTooLong).not.toContain("only the video");
+  });
+
+  it("name no marked segment and no export preset: a recognition reads one whole video (ADR 091)", () => {
+    const keys = [
+      ...DIALOG_KEYS,
+      ...Object.values(RECOGNIZE_SPEECH_BLOCK_KEYS),
+      ...Object.values(RECOGNITION_ERROR_KEYS),
+    ];
+    for (const key of keys) {
+      expect(messageAt(en, key), key).not.toMatch(/segment|preset|marked/i);
+      expect(messageAt(zhCN, key), key).not.toMatch(/片段|预设|标记/);
+    }
   });
 
   it("give the limits of the Rust export in both languages", () => {
@@ -220,16 +221,12 @@ describe("the catalog keys of the dialog", () => {
         ` ${silence![1]} `,
       );
     }
-    // A segment that crosses clips counts once for each clip.
-    expect(en.speechRecognitionError.tooManySegments).toContain("each clip");
-    // The silence before the audio starts counts too.
-    expect(en.speechRecognitionError.audioGapTooLong).toContain("before the audio");
-    // Rust also gives it for a frame rate of the preset or a video size that rounds to 0.
-    expect(en.speechRecognitionError.invalidSegment).toBe(
-      "QuipClip could not prepare the marked segments with this export preset.",
+    // The message of a gap that ADR 091 gives: a gap, or silence that QuipClip keeps in memory.
+    expect(en.speechRecognitionError.audioGapTooLong).toBe(
+      "The audio of this video has a gap of more than 60 seconds, or more than 60 seconds of silence that QuipClip must keep in memory. So QuipClip cannot recognize this video.",
     );
-    expect(zhCN.speechRecognitionError.invalidSegment).toBe(
-      "QuipClip 无法使用此导出预设准备已标记的片段。",
+    expect(zhCN.speechRecognitionError.audioGapTooLong).toBe(
+      "此视频的音频中有超过 60 秒的中断，或 QuipClip 需要在内存中保留超过 60 秒的静音。因此 QuipClip 无法识别此视频。",
     );
   });
 
@@ -253,20 +250,44 @@ describe("the catalog keys of the dialog", () => {
       "识别已完成，共 0 条字幕。",
     );
   });
+
+  it("say that a new recognition replaces the result of the video, also a result with no subtitle", async () => {
+    const i18n = await createI18nInstance({ initialPreference: "en" });
+    const noteOf = (count: number) => i18n.t(RECOGNITION_REPLACE_NOTE_KEY, { count });
+    expect([0, 1, 12].map(noteOf)).toEqual([
+      "The last recognition of this video found no subtitles. A new recognition replaces that result.",
+      "This video already has 1 subtitle. A new recognition replaces it.",
+      "This video already has 12 subtitles. A new recognition replaces them.",
+    ]);
+    await i18n.changeLanguage("zh-CN");
+    expect([0, 1, 12].map(noteOf)).toEqual([
+      "此视频上次的识别结果中没有字幕。重新识别会替换该结果。",
+      "此视频已有 1 条字幕。重新识别会替换这些字幕。",
+      "此视频已有 12 条字幕。重新识别会替换这些字幕。",
+    ]);
+  });
 });
 
-describe("the item of the title bar (ADR 085)", () => {
-  it("shows on macOS only, and is enabled while media is open, as Export", () => {
-    expect(presentRecognizeSpeechMenuItem(true, true)).toEqual({
-      shown: true,
-      enabled: true,
-    });
-    expect(presentRecognizeSpeechMenuItem(true, false)).toEqual({
-      shown: true,
-      enabled: false,
-    });
+describe("the item of the menu of a clip (ADR 091)", () => {
+  const media = testImported("/a.mp4", 10, 1);
+  const silent = testImported("/a.mp4", 10, 1, { audio: null });
+
+  it("shows on macOS only, and is enabled while the source has an effective audio stream", () => {
+    const enabled = { shown: true, enabled: true };
+    const disabled = { shown: true, enabled: false };
+    expect(presentRecognizeSpeechMenuItem(true, media, undefined)).toEqual(enabled);
+    expect(presentRecognizeSpeechMenuItem(true, media, SECOND_STREAM)).toEqual(enabled);
+    expect(presentRecognizeSpeechMenuItem(true, silent, undefined)).toEqual(disabled);
+    expect(presentRecognizeSpeechMenuItem(true, undefined, undefined)).toEqual(
+      disabled,
+    );
+    // An FLV source has the stream of its probe only (ADR 070).
+    const flv = testImported("/a.flv", 10, 1, { formatNames: ["flv"], audio: null });
+    expect(presentRecognizeSpeechMenuItem(true, flv, PREFERRED_AUDIO)).toEqual(
+      disabled,
+    );
     // Windows has no item.
-    expect(presentRecognizeSpeechMenuItem(false, true)).toEqual({
+    expect(presentRecognizeSpeechMenuItem(false, media, undefined)).toEqual({
       shown: false,
       enabled: false,
     });
@@ -311,12 +332,16 @@ describe("presentRecognitionProgress", () => {
 
 describe("presentRecognizeSpeechOutcome", () => {
   it("counts the cues of a finished recognition, also zero cues", () => {
-    expect(presentRecognizeSpeechOutcome({ kind: "finished", cueCount: 4 })).toEqual({
+    expect(
+      presentRecognizeSpeechOutcome({ kind: "finished", cueCount: 4, audioKey: "a" }),
+    ).toEqual({
       kind: "finished",
       key: "speechRecognition.finished",
       values: { count: 4 },
     });
-    expect(presentRecognizeSpeechOutcome({ kind: "finished", cueCount: 0 })).toEqual({
+    expect(
+      presentRecognizeSpeechOutcome({ kind: "finished", cueCount: 0, audioKey: "a" }),
+    ).toEqual({
       kind: "finished",
       key: "speechRecognition.finished",
       values: { count: 0 },

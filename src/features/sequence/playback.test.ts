@@ -1700,7 +1700,7 @@ describe("the program play (ADR 074)", () => {
     const parts = h.parts();
     expect(parts).toHaveLength(2);
     expect(h.sequence.startProgramPlay("program", parts)).toBe(true);
-    expect(h.runState()).toMatchObject({ action: "program", part: 1, count: 2 });
+    expect(h.runState()).toEqual({ action: "program", part: 1, count: 2 });
     expect(h.playback.getState().playbackStop).toEqual({
       inPts: "50",
       outPts: "100",
@@ -1720,7 +1720,7 @@ describe("the program play (ADR 074)", () => {
     expect(h.runState()?.part).toBe(1);
     expect(h.playback.getState().playbackStop?.phase).toBe("stopped");
     await settle();
-    expect(h.runState()).toMatchObject({ action: "program", part: 2, count: 2 });
+    expect(h.runState()).toEqual({ action: "program", part: 2, count: 2 });
     expect(h.playback.getState().playbackStop).toEqual({
       inPts: "150",
       outPts: "200",
@@ -1742,93 +1742,6 @@ describe("the program play (ADR 074)", () => {
     expect(h.clock.active()).toBe(0);
   });
 
-  it("names the piece of the part that plays or loads, with its position in the whole program (ADR 085)", async () => {
-    const h = program(
-      [a1, b1],
-      [
-        seg("s1", "a1", "0", "a1", "100"),
-        seg("s2", "a1", "150", "b1", "75"),
-        seg("s3", "b1", "100", "b1", "200"),
-      ],
-    );
-    const a = h.show(A);
-    // The play starts at the second segment, whose first piece is the second piece of the program.
-    h.sequence.startProgramPlay("program", h.parts("program", "s2"));
-    expect(h.runState()).toEqual({
-      action: "program",
-      part: 1,
-      count: 3,
-      piece: {
-        segmentId: "s2",
-        clipId: "a1",
-        sourceId: "/a.mp4",
-        inPts: "150",
-        outPts: "250",
-        position: 1,
-      },
-    });
-    a.seeked("150");
-    a.frame("249");
-    await settle();
-    // The next part loads its clip, and the state names its piece already.
-    expect(h.sequence.store.getState().switching).toBe(true);
-    expect(h.runState()).toEqual({
-      action: "program",
-      part: 2,
-      count: 3,
-      piece: {
-        segmentId: "s2",
-        clipId: "b1",
-        sourceId: "/b.mp4",
-        inPts: "0",
-        outPts: "75",
-        position: 2,
-      },
-    });
-  });
-
-  it("names the whole piece of a tail of Play Joins", () => {
-    const h = program(
-      [a1, b1],
-      [seg("s1", "a1", "0", "a1", "200"), seg("s2", "b1", "0", "b1", "200")],
-    );
-    h.show(A);
-    h.sequence.startProgramPlay("joins", h.parts("joins"));
-    // The part starts 2 s before the end of its piece.
-    expect(h.playback.getState().playbackStop?.inPts).toBe("150");
-    expect(h.runState()?.piece).toEqual({
-      segmentId: "s1",
-      clipId: "a1",
-      sourceId: "/a.mp4",
-      inPts: "0",
-      outPts: "200",
-      position: 0,
-    });
-  });
-
-  it("keeps the object of the state of a run while nothing of it changed, and gives a new one for another piece", async () => {
-    const h = threeSegments();
-    const a = h.show(A);
-    // Two lists of one part each: the action, the part and the count are the same.
-    h.sequence.startProgramPlay("program", h.parts().slice(0, 1));
-    const first = h.runState();
-    expect(first?.piece.position).toBe(0);
-    a.seeked("50");
-    a.frame("60");
-    a.frame("61");
-    await settle();
-    expect(h.runState()).toBe(first);
-    h.sequence.startProgramPlay("program", h.parts("program", "s2").slice(0, 1));
-    const second = h.runState();
-    expect(second).toMatchObject({ action: "program", part: 1, count: 1 });
-    expect(second).not.toBe(first);
-    expect(second?.piece.segmentId).toBe("s2");
-    expect(second?.piece.position).toBe(1);
-    a.seeked("150");
-    a.frame("160");
-    expect(h.runState()).toBe(second);
-  });
-
   it("plays the parts of a timeline of one clip", async () => {
     const h = program(
       [a1],
@@ -1839,7 +1752,7 @@ describe("the program play (ADR 074)", () => {
     a.seeked("50");
     a.frame("99");
     await settle();
-    expect(h.runState()).toMatchObject({ action: "program", part: 2, count: 2 });
+    expect(h.runState()).toEqual({ action: "program", part: 2, count: 2 });
     expect(a.element.currentTime).toBe(6);
     a.seeked("150");
     a.frame("199");
@@ -1858,7 +1771,7 @@ describe("the program play (ADR 074)", () => {
     a.seeked("50");
     a.frame("99");
     await settle();
-    expect(h.runState()).toMatchObject({ action: "program", part: 2, count: 2 });
+    expect(h.runState()).toEqual({ action: "program", part: 2, count: 2 });
     expect(h.timeline.getState().attachedClipId).toBe("b1");
     expect(h.sequence.store.getState().switching).toBe(true);
 
@@ -2062,7 +1975,7 @@ describe("the program play (ADR 074)", () => {
     expect(h.playback.getState().segmentPlayback).toBeNull();
     h.sequence.startProgramPlay("program", h.parts());
     expect(h.sequence.startProgramPlay("joins", [])).toBe(false);
-    expect(h.runState()).toMatchObject({ action: "program", part: 1, count: 3 });
+    expect(h.runState()).toEqual({ action: "program", part: 1, count: 3 });
   });
 
   it("ends a run for a new run, which starts at its own first part", async () => {
@@ -2072,11 +1985,7 @@ describe("the program play (ADR 074)", () => {
     const joins = h.parts("joins", "s2");
     expect(h.sequence.startProgramPlay("joins", joins)).toBe(true);
     expect(a.element.pauseCalls).toBeGreaterThan(pauses);
-    expect(h.runState()).toMatchObject({
-      action: "joins",
-      part: 1,
-      count: joins.length,
-    });
+    expect(h.runState()).toEqual({ action: "joins", part: 1, count: joins.length });
     expect(h.playback.getState().segmentPlayback).toEqual({ id: 2, reached: false });
     expect(h.playback.getState().playbackStop).toEqual({
       inPts: "150",
@@ -2423,7 +2332,7 @@ describe("the program play (ADR 074)", () => {
       expect(h.playback.getState().seekTargetSeconds).toBe(1);
       expect(h.playback.getState().approximateBrowserTimeSeconds).toBe(1);
       await playHidden(h, c, 1.25, 26);
-      expect(h.runState()).toMatchObject({ action: "program", part: 1, count: 2 });
+      expect(h.runState()).toEqual({ action: "program", part: 1, count: 2 });
       // The clock passes the Out at 26 s, and the store stops the playback.
       h.clock.advance(100);
       c.tick(26.1);
@@ -2639,7 +2548,7 @@ describe("the program play (ADR 074)", () => {
       expect(h.runState()?.part).toBe(1);
       // The watchdog of part two of the old run runs out at 15 s, and changes nothing.
       h.clock.advance(1);
-      expect(h.runState()).toMatchObject({ action: "program", part: 1, count: 3 });
+      expect(h.runState()).toEqual({ action: "program", part: 1, count: 3 });
       h.clock.advance(9_998);
       expect(h.runState()?.part).toBe(1);
       h.clock.advance(1);
@@ -2738,10 +2647,9 @@ describe("the program play (ADR 074)", () => {
         sourceId: "/a.mp4",
         startPts: pts("50"),
         endPts: pts("50"),
-        piece: h.parts()[0].piece,
       };
       expect(h.sequence.startProgramPlay("program", [empty])).toBe(true);
-      expect(h.runState()).toMatchObject({ action: "program", part: 1, count: 1 });
+      expect(h.runState()).toEqual({ action: "program", part: 1, count: 1 });
       await settle();
       expect(h.runState()).toBeNull();
       expect(h.playback.getState().segmentPlayback).toBeNull();

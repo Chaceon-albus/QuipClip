@@ -1,4 +1,4 @@
-/** Which subtitle shows after each change of the playback (ADR 085). */
+/** Which subtitle shows after each change of the playback (ADR 085, ADR 091). */
 
 import { describe, expect, it } from "vitest";
 import type { SpeechRecognitionResult } from "@/features/speech/result";
@@ -13,23 +13,13 @@ import {
 
 const pts = (value: number) => String(value) as Pts;
 
-/** One piece of source A at 25 fps. One cue holds the frames 10 to 19, and one 30 to 39. */
+/** A video at 25 fps from the PTS 0. One cue holds the frames 10 to 19, and one 30 to 39. */
 const RESULT: SpeechRecognitionResult = {
   engine: "funAsrNano",
   language: "en",
   audioKey: "key",
-  pieces: [
-    {
-      segmentId: "s1",
-      clipId: "a1",
-      sourceId: "A",
-      inPts: pts(0),
-      outPts: pts(100),
-      videoTimeBase: { n: 1, d: 25 },
-      startSeconds: 0,
-      endSeconds: 4,
-    },
-  ],
+  videoStartPts: pts(0),
+  videoTimeBase: { n: 1, d: 25 },
   cues: [
     { startMs: 400, endMs: 800, text: "one" },
     { startMs: 1200, endMs: 1600, text: "two" },
@@ -72,10 +62,7 @@ function step(
 ): SubtitleTextState {
   return stepSubtitleText(previous, {
     playback,
-    sourceId: "A",
     result: RESULT,
-    programPiece: null,
-    isCurrent: false,
     ...more,
   });
 }
@@ -95,24 +82,6 @@ describe("the subtitle of the frame on screen", () => {
     // A scrub that goes on presents a frame, and the next seek waits.
     expect(step(ONE, onFrame(30, { seekTargetSeconds: 0.44 })).text).toBe("two");
     expect(step(ONE, onFrame(25, { seekTargetSeconds: 0.44 })).text).toBeNull();
-  });
-
-  it("uses the piece of the program play", () => {
-    const programPiece = {
-      segmentId: "s1",
-      clipId: "a1",
-      sourceId: "A",
-      inPts: pts(0),
-      outPts: pts(100),
-      position: 1,
-    };
-    // The result has no piece at position 1, and it has the piece with these ids.
-    expect(
-      step(NO_SUBTITLE, onFrame(10), { programPiece, isCurrent: true }).text,
-    ).toBeNull();
-    expect(
-      step(NO_SUBTITLE, onFrame(10), { programPiece, isCurrent: false }).text,
-    ).toBe("one");
   });
 });
 
@@ -153,18 +122,6 @@ describe("the subtitle during a seek", () => {
     const during = step(ONE, seeking());
     expect(step(during, PLAYBACK).text).toBeNull();
   });
-
-  it("stays when only the piece of the program play, or whether the result is current, changes", () => {
-    const programPiece = {
-      segmentId: "s2",
-      clipId: "a1",
-      sourceId: "A",
-      inPts: pts(50),
-      outPts: pts(90),
-      position: 1,
-    };
-    expect(step(ONE, seeking(), { programPiece, isCurrent: true }).text).toBe("one");
-  });
 });
 
 type Change = readonly [
@@ -183,8 +140,7 @@ describe("the end of the subtitle", () => {
     ["the calibration starts again", { calibrationStatus: "calibrating" }, {}],
     ["a decode stall", { decodeStall: { atSeconds: 1 } }, {}],
     ["a recalibration", { isRecalibrating: true }, {}],
-    ["no source", {}, { sourceId: null }],
-    ["the result goes", {}, { result: null }],
+    ["the source has no result", {}, { result: null }],
   ];
 
   it.each(ends)("%s, with a frame and with no frame", (_name, playback, more) => {
@@ -198,7 +154,6 @@ describe("the end of the subtitle", () => {
   const replacements: readonly Change[] = [
     ["another file", { attachedSourceRevisionKey: "/b.mp4" }, {}],
     ["a new element for the same file", { reloadGeneration: 1 }, {}],
-    ["another source of the same file", {}, { sourceId: "B" }],
     ["another result", {}, { result: { ...RESULT } }],
   ];
 

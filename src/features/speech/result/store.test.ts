@@ -1,6 +1,6 @@
 /**
- * The result of a recognition (ADR 085, "The result"): its build from a `finished` end, its
- * replacement, and its removal by the open of a project file, the restore of an autosave entry
+ * The results of the recognitions of the session (ADR 091, "The results"): one for each key, their
+ * replacement, and their removal by the open of a project file, the Continue of an autosave entry
  * and Clear Timeline, which all change `replacements` of the timeline store.
  */
 
@@ -8,63 +8,25 @@ import { describe, expect, it } from "vitest";
 import { createTimelineStore, timelineStore } from "@/features/timeline/store";
 import type { SequenceSource } from "@/features/timeline/sequence";
 import type { Pts, SequenceSegment, TickCount } from "@/types/project";
-import { buildRecognitionResult } from "./result";
+import { recognizedAudioKey, resultOfSource, type RecognizedMedia } from "./result";
 import {
   createRecognitionResultStore,
   installRecognitionResultRemoval,
   recognitionResultStore,
-  resultNumberOf,
 } from "./store";
-import type { RecognitionRequestRecord, SpeechRecognitionResult } from "./types";
+import type { SpeechRecognitionResult } from "./types";
 
 const pts = (value: string) => value as Pts;
 
-const RECORD: RecognitionRequestRecord = {
-  engine: "appleSpeech",
-  language: "ja",
-  audioKey: "key-1",
-  pieces: [
-    {
-      segmentId: "x",
-      clipId: "a1",
-      sourceId: "A",
-      inPts: pts("1000"),
-      outPts: pts("2000"),
-      videoTimeBase: { n: 1, d: 1000 },
-    },
-    {
-      segmentId: "y",
-      clipId: "a1",
-      sourceId: "A",
-      inPts: pts("8000"),
-      outPts: pts("10000"),
-      videoTimeBase: { n: 1, d: 1000 },
-    },
-    {
-      segmentId: "y",
-      clipId: "b1",
-      sourceId: "B",
-      inPts: pts("0"),
-      outPts: pts("3000"),
-      videoTimeBase: { n: 1, d: 90000 },
-    },
-  ],
-};
-
-const CUES = [
-  { startMs: 100, endMs: 900, text: "one" },
-  { startMs: 1500, endMs: 3000, text: "two" },
-];
-
-function result(audioKey = "key-1"): SpeechRecognitionResult {
-  const built = buildRecognitionResult(
-    { ...RECORD, audioKey },
-    { cues: CUES, starts: [0, 1, 3], lengthSeconds: 3.04 },
-  );
-  if (built === null) {
-    throw new Error("the test result did not build");
-  }
-  return built;
+function result(audioKey = "key-1", text = "one"): SpeechRecognitionResult {
+  return {
+    engine: "appleSpeech",
+    language: "ja",
+    audioKey,
+    videoStartPts: pts("0"),
+    videoTimeBase: { n: 1, d: 1000 },
+    cues: [{ startMs: 100, endMs: 900, text }],
+  };
 }
 
 function source(id: string): SequenceSource {
@@ -98,131 +60,82 @@ function harness() {
   return { timeline, results, stop };
 }
 
-describe("buildRecognitionResult", () => {
-  it("keeps the engine, the language, the key, the pieces in order and the cues", () => {
-    const built = result();
-    expect(built).toEqual({
-      engine: "appleSpeech",
-      language: "ja",
-      audioKey: "key-1",
-      pieces: [
-        { ...RECORD.pieces[0], startSeconds: 0, endSeconds: 1 },
-        { ...RECORD.pieces[1], startSeconds: 1, endSeconds: 3 },
-        { ...RECORD.pieces[2], startSeconds: 3, endSeconds: 3.04 },
-      ],
-      cues: CUES,
-    });
-    // The cues are copies.
-    expect(built.cues[0]).not.toBe(CUES[0]);
-  });
-
-  it("never ends a piece before its start", () => {
-    const built = buildRecognitionResult(RECORD, {
-      cues: [],
-      starts: [0, 2, 2.5],
-      lengthSeconds: 2,
-    });
-    expect(
-      built?.pieces.map((piece) => [piece.startSeconds, piece.endSeconds]),
-    ).toEqual([
-      [0, 2],
-      [2, 2.5],
-      [2.5, 2.5],
+describe("the result store", () => {
+  it("starts with no result, and keeps one result for each key", () => {
+    const results = createRecognitionResultStore();
+    expect(results.getState()).toMatchObject({ removals: 0 });
+    expect(results.getState().results.size).toBe(0);
+    const first = result("key-1");
+    const second = result("key-2");
+    expect(results.getState().keep(first, 0)).toBe(true);
+    expect(results.getState().keep(second, 0)).toBe(true);
+    expect([...results.getState().results]).toEqual([
+      ["key-1", first],
+      ["key-2", second],
     ]);
   });
 
-  it("is null when the end has not one start for each piece", () => {
-    expect(
-      buildRecognitionResult(RECORD, { cues: [], starts: [0, 1], lengthSeconds: 3 }),
-    ).toBeNull();
-    expect(
-      buildRecognitionResult(RECORD, {
-        cues: [],
-        starts: [0, 1, 2, 3],
-        lengthSeconds: 4,
-      }),
-    ).toBeNull();
-  });
-});
-
-describe("the result store", () => {
-  it("starts with no result, and a finished recognition replaces the result", () => {
+  it("replaces the result of the same key only, and gives a new map to the subscribers", () => {
     const results = createRecognitionResultStore();
-    expect(results.getState()).toMatchObject({ result: null, removals: 0 });
-    const first = result("key-1");
-    expect(results.getState().replace(first, 0)).toBe(true);
-    expect(results.getState().result).toBe(first);
-    const second = result("key-2");
-    expect(results.getState().replace(second, 0)).toBe(true);
-    expect(results.getState().result).toBe(second);
+    const other = result("key-2");
+    results.getState().keep(result("key-1", "old"), 0);
+    results.getState().keep(other, 0);
+    const before = results.getState().results;
+    const replacement = result("key-1", "new");
+    expect(results.getState().keep(replacement, 0)).toBe(true);
+    const after = results.getState().results;
+    expect(after).not.toBe(before);
+    expect(before.get("key-1")?.cues[0].text).toBe("old");
+    expect(after.get("key-1")).toBe(replacement);
+    expect(after.get("key-2")).toBe(other);
+    expect(after.size).toBe(2);
   });
 
   it("does not store the result of a request that a removal came after", () => {
     const results = createRecognitionResultStore();
-    const kept = result("key-1");
-    results.getState().replace(kept, 0);
+    results.getState().keep(result("key-1"), 0);
     const removalsAtRequest = results.getState().removals;
-    results.getState().remove();
-    expect(results.getState()).toMatchObject({ result: null, removals: 1 });
-    expect(results.getState().replace(result("key-2"), removalsAtRequest)).toBe(false);
-    expect(results.getState().result).toBeNull();
+    results.getState().removeAll();
+    expect(results.getState().removals).toBe(1);
+    expect(results.getState().results.size).toBe(0);
+    expect(results.getState().keep(result("key-2"), removalsAtRequest)).toBe(false);
+    expect(results.getState().results.size).toBe(0);
     // A request after the removal stores its result.
-    expect(results.getState().replace(result("key-3"), 1)).toBe(true);
-    expect(results.getState().result?.audioKey).toBe("key-3");
+    expect(results.getState().keep(result("key-3"), 1)).toBe(true);
+    expect([...results.getState().results.keys()]).toEqual(["key-3"]);
   });
 
   it("counts a removal also when no result is there", () => {
     const results = createRecognitionResultStore();
-    results.getState().remove();
-    results.getState().remove();
-    expect(results.getState()).toMatchObject({ result: null, removals: 2 });
-  });
-
-  it("counts each stored result, and only a stored result", () => {
-    const results = createRecognitionResultStore();
-    expect(results.getState().storedResults).toBe(0);
-    results.getState().replace(result("key-1"), 0);
-    expect(results.getState().storedResults).toBe(1);
-    results.getState().replace(result("key-2"), 0);
-    expect(results.getState().storedResults).toBe(2);
-    // A removal and a refused replace do not change the count.
-    results.getState().remove();
-    expect(results.getState().replace(result("key-3"), 0)).toBe(false);
-    expect(results.getState()).toMatchObject({
-      result: null,
-      removals: 1,
-      storedResults: 2,
-    });
-    results.getState().replace(result("key-4"), 1);
-    expect(results.getState()).toMatchObject({ removals: 1, storedResults: 3 });
-  });
-
-  it("names the result by its number, and gives no number with no result", () => {
-    const results = createRecognitionResultStore();
-    expect(resultNumberOf(results.getState())).toBeNull();
-    results.getState().replace(result("key-1"), 0);
-    expect(resultNumberOf(results.getState())).toBe(1);
-    results.getState().replace(result("key-2"), 0);
-    expect(resultNumberOf(results.getState())).toBe(2);
-    results.getState().remove();
-    expect(resultNumberOf(results.getState())).toBeNull();
+    results.getState().removeAll();
+    results.getState().removeAll();
+    expect(results.getState().removals).toBe(2);
   });
 });
 
-describe('the removal of the result (ADR 085, "The result")', () => {
-  it("removes the result at the load of a whole sequence: the open of a project file and the restore of an autosave", () => {
+describe('the removal of the results (ADR 091, "The results")', () => {
+  /** Stores the results of two keys. */
+  function keepTwo(results: ReturnType<typeof createRecognitionResultStore>): void {
+    const { keep, removals } = results.getState();
+    keep(result("key-1"), removals);
+    keep(result("key-2"), removals);
+    expect(results.getState().results.size).toBe(2);
+  }
+
+  it("removes all results at the load of a whole sequence: the open of a project file and the Continue of an autosave entry", () => {
     const { timeline, results } = harness();
-    results.getState().replace(result(), 0);
+    keepTwo(results);
     const loaded = timeline
       .getState()
       .loadSequence([{ id: "c2", sourceId: "a" }], [source("a")], []);
     expect(loaded).toEqual({ ok: true });
-    expect(results.getState()).toMatchObject({ result: null, removals: 1 });
+    expect(results.getState().results.size).toBe(0);
+    expect(results.getState().removals).toBe(1);
   });
 
-  it("keeps the result when a load is refused and changes nothing", () => {
+  it("keeps the results when a load is refused and changes nothing", () => {
     const { timeline, results } = harness();
-    results.getState().replace(result(), 0);
+    keepTwo(results);
     const before = timeline.getState().replacements;
     // A clip that names a source that the load does not give.
     const refused = timeline
@@ -230,24 +143,26 @@ describe('the removal of the result (ADR 085, "The result")', () => {
       .loadSequence([{ id: "c2", sourceId: "missing" }], [source("a")], []);
     expect(refused.ok).toBe(false);
     expect(timeline.getState().replacements).toBe(before);
-    expect(results.getState().result).not.toBeNull();
+    expect(results.getState().results.size).toBe(2);
   });
 
-  it("removes the result at Clear Timeline, also when the timeline is already empty", () => {
+  it("removes all results at Clear Timeline, also when the timeline is already empty", () => {
     const { timeline, results } = harness();
-    results.getState().replace(result(), 0);
+    keepTwo(results);
     timeline.getState().clearTimeline();
     expect(timeline.getState().clips).toEqual([]);
-    expect(results.getState()).toMatchObject({ result: null, removals: 1 });
+    expect(results.getState().results.size).toBe(0);
+    expect(results.getState().removals).toBe(1);
 
-    results.getState().replace(result(), 1);
+    keepTwo(results);
     timeline.getState().clearTimeline();
-    expect(results.getState()).toMatchObject({ result: null, removals: 2 });
+    expect(results.getState().results.size).toBe(0);
+    expect(results.getState().removals).toBe(2);
   });
 
-  it("keeps the result through each edit, Undo and Redo, also an Undo of Clear Timeline", () => {
+  it("keeps the results through each edit, Undo and Redo, also an Undo of Clear Timeline", () => {
     const { timeline, results } = harness();
-    results.getState().replace(result(), 0);
+    keepTwo(results);
     const state = timeline.getState();
     const replacementsBefore = state.replacements;
     expect(state.insertClips(1, [{ id: "c2", sourceId: "b" }], [source("b")])).toBe(
@@ -265,41 +180,69 @@ describe('the removal of the result (ADR 085, "The result")', () => {
     timeline.getState().removeClip(1);
     expect(timeline.getState().clips).toHaveLength(1);
     expect(timeline.getState().replacements).toBe(replacementsBefore);
-    expect(results.getState().result).not.toBeNull();
+    expect(results.getState().results.size).toBe(2);
 
     timeline.getState().clearTimeline();
-    expect(results.getState().result).toBeNull();
-    const replacements = timeline.getState().replacements;
-    results.getState().replace(result(), results.getState().removals);
+    expect(results.getState().results.size).toBe(0);
+    const { replacements } = timeline.getState();
+    keepTwo(results);
     timeline.getState().undo();
     expect(timeline.getState().clips).not.toEqual([]);
     expect(timeline.getState().replacements).toBe(replacements);
-    expect(results.getState().result).not.toBeNull();
+    expect(results.getState().results.size).toBe(2);
+  });
+
+  it("keeps the result of a removed clip, so its Undo finds it again", () => {
+    const { timeline, results } = harness();
+    const media: RecognizedMedia = {
+      path: "/b.mp4",
+      size: 1,
+      mtime: 2,
+      probe: {
+        formatNames: ["mov"],
+        audio: { index: 1, codec: "aac", sampleRate: 48000, channels: 2 },
+      },
+    };
+    timeline.getState().insertClips(1, [{ id: "c2", sourceId: "b" }], [source("b")]);
+    const kept = result(recognizedAudioKey(media, undefined));
+    results.getState().keep(kept, results.getState().removals);
+    timeline.getState().removeClip(1);
+    expect(timeline.getState().clips.map((clip) => clip.sourceId)).toEqual(["a"]);
+    timeline.getState().undo();
+    expect(timeline.getState().clips.map((clip) => clip.sourceId)).toEqual(["a", "b"]);
+    expect(resultOfSource(results.getState().results, media, undefined)).toBe(kept);
   });
 
   it("stores nothing for a recognition that ends after a removal", () => {
-    const { timeline, results } = harness();
-    // The page reads the count when it makes the request.
-    const removalsAtRequest = results.getState().removals;
-    timeline.getState().clearTimeline();
-    expect(results.getState().replace(result(), removalsAtRequest)).toBe(false);
-    expect(results.getState().result).toBeNull();
+    for (const event of ["clear", "load"] as const) {
+      const { timeline, results } = harness();
+      // The page reads the count when it makes the request.
+      const removalsAtRequest = results.getState().removals;
+      if (event === "clear") {
+        timeline.getState().clearTimeline();
+      } else {
+        timeline
+          .getState()
+          .loadSequence([{ id: "c1", sourceId: "a" }], [source("a")], []);
+      }
+      expect(results.getState().keep(result(), removalsAtRequest), event).toBe(false);
+      expect(results.getState().results.size, event).toBe(0);
+    }
   });
 
   it("stops at the release of the rule", () => {
     const { timeline, results, stop } = harness();
-    results.getState().replace(result(), 0);
+    keepTwo(results);
     stop();
     timeline.getState().clearTimeline();
-    expect(results.getState().result).not.toBeNull();
+    expect(results.getState().results.size).toBe(2);
   });
 
   it("holds for the stores of the page", () => {
-    recognitionResultStore
-      .getState()
-      .replace(result(), recognitionResultStore.getState().removals);
-    expect(recognitionResultStore.getState().result).not.toBeNull();
+    const { keep, removals } = recognitionResultStore.getState();
+    keep(result(), removals);
+    expect(recognitionResultStore.getState().results.size).toBe(1);
     timelineStore.getState().clearTimeline();
-    expect(recognitionResultStore.getState().result).toBeNull();
+    expect(recognitionResultStore.getState().results.size).toBe(0);
   });
 });

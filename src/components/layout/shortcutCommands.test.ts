@@ -180,8 +180,8 @@ const INACTIVE_SNAPSHOTS: readonly [string, ShortcutSnapshot][] = [
 ];
 
 /**
- * The actions whose control carries no source condition. Save Subtitles (ADR 085) tests the
- * result of the page when it runs, not here.
+ * The actions whose control carries no source condition. The open of the Save Subtitles dialog
+ * (ADR 091) tests the results of the page, not the plan.
  */
 const SOURCE_FREE_ACTIONS: readonly ShortcutAction[] = [
   "openMedia",
@@ -191,12 +191,11 @@ const SOURCE_FREE_ACTIONS: readonly ShortcutAction[] = [
 ];
 
 /**
- * The actions whose control needs open media only: Export, Recognize Speech (ADR 085), and the
- * zoom, which is view state over the extent of the probe (ADR 007) and needs no attached element.
+ * The actions whose control needs open media only: Export, and the zoom, which is view state over
+ * the extent of the probe (ADR 007) and needs no attached element.
  */
 const MEDIA_ONLY_ACTIONS: readonly ShortcutAction[] = [
   "export",
-  "recognizeSpeech",
   "zoomIn",
   "zoomOut",
   "zoomToFit",
@@ -1849,19 +1848,7 @@ describe("planShortcutCommand", () => {
             outPts: pts("120000"),
             phase: "playing",
           },
-          programRun: {
-            action: "program",
-            part: 1,
-            count: 2,
-            piece: {
-              segmentId: "a",
-              clipId: "c1",
-              sourceId: SOURCE_ID,
-              inPts: pts("60000"),
-              outPts: pts("120000"),
-              position: 0,
-            },
-          },
+          programRun: { action: "program", part: 1, count: 2 },
         },
       );
       expect(planShortcutCommand("playSegment", running)).toEqual({
@@ -2129,7 +2116,7 @@ describe("planShortcutCommand", () => {
 
     it("plays a first part on another clip than the healthy clip on screen", () => {
       const command = planShortcutCommand("playProgram", twoClipSnapshot("a1"));
-      expect(command).toMatchObject({
+      expect(command).toEqual({
         kind: "playProgram",
         action: "program",
         parts: [
@@ -2155,7 +2142,7 @@ describe("planShortcutCommand", () => {
       const stalled = twoClipSnapshot("a1", { decodeStall: { atSeconds: 1 } });
       const command = planShortcutCommand("playJoins", stalled);
       expect(command?.kind).toBe("playProgram");
-      expect(command?.kind === "playProgram" ? command.parts[0] : null).toMatchObject({
+      expect(command?.kind === "playProgram" ? command.parts[0] : null).toEqual({
         segmentId: "s1",
         clipId: "b1",
         sourceId: "/b.mp4",
@@ -3033,36 +3020,9 @@ describe("planShortcutCommand", () => {
       expect(planShortcutCommand("export", createSnapshot({ probe: null }))).toBeNull();
     });
 
-    it("opens the Recognize Speech dialog whenever media is open, as Export (ADR 085)", () => {
-      // The condition of Export, and no trim lock, as Export has none.
-      for (const snapshot of [
-        createSnapshot(),
-        createSnapshot({ playback: { isReady: false } }),
-        createSnapshot({ playback: { isAttached: false } }),
-        { ...createSnapshot(), isTrimDragging: true },
-        { ...createSnapshot(), isTrimArmed: true },
-      ]) {
-        expect(planShortcutCommand("recognizeSpeech", snapshot)).toEqual({
-          kind: "recognizeSpeech",
-        });
-        expect(planMenuItemCommand("recognizeSpeech", snapshot)).toEqual({
-          kind: "recognizeSpeech",
-        });
-        expect(isMenuItemAvailable("recognizeSpeech", snapshot)).toBe(true);
-      }
-      const noMedia = createSnapshot({ probe: null });
-      expect(planShortcutCommand("recognizeSpeech", noMedia)).toBeNull();
-      expect(planMenuItemCommand("recognizeSpeech", noMedia)).toBeNull();
-      expect(isMenuItemAvailable("recognizeSpeech", noMedia)).toBe(false);
-      // No control of the page runs it: only the two File menus have the item.
-      expect(planControlCommand("recognizeSpeech", true, createSnapshot())).toBeNull();
-      expect(TRIM_LOCKED_ACTIONS.has("recognizeSpeech")).toBe(false);
-      expect(EDGE_PRESS_LOCKED_ACTIONS.has("recognizeSpeech")).toBe(false);
-    });
-
-    it("plans Save Subtitles with no condition, because the save tests the result (ADR 085)", () => {
-      // The save itself does nothing unless the result of the page is current
-      // (`subtitleSave.start`). It has no trim lock, as Recognize Speech has none.
+    it("plans Save Subtitles with no condition, because the open of the dialog tests the results (ADR 091)", () => {
+      // The dialog does not open unless a video on the timeline has a subtitle
+      // (`saveSubtitlesDialog.open`). It has no trim lock, as Export has none.
       for (const snapshot of [
         createSnapshot(),
         createSnapshot({ probe: null }),

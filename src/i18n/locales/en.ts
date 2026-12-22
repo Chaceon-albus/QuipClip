@@ -28,12 +28,8 @@ export const en = {
       // autosaves of QuipClip. It has the ellipsis, because it always opens a dialog.
       autosaves: "Autosaves…",
       export: "Export…",
-      // The item after Export that opens the Recognize Speech dialog (ADR 085). macOS only. It
-      // has the ellipsis, because it always opens a dialog.
-      recognizeSpeech: "Recognize Speech…",
-      // The item after Recognize Speech that saves the result of the last recognition as a
-      // SubRip (.srt) file (ADR 085). macOS only. It has the ellipsis, because it opens the save
-      // dialog, where the user chooses the file.
+      // The item after Export that opens the Save Subtitles dialog (ADR 091). macOS only. It has
+      // the ellipsis, because it always opens a dialog.
       saveSubtitles: "Save Subtitles…",
     },
     action: {
@@ -514,6 +510,9 @@ export const en = {
       // chooses, and QuipClip cannot control it.
       audioTrackPreviewNote:
         "The preview can play a different audio track from the one that the export uses.",
+      // The item after the items of the audio that opens the Recognize Speech dialog for the video
+      // of the clip (ADR 091). macOS only. It has the ellipsis, because it always opens a dialog.
+      recognizeSpeech: "Recognize Speech…",
       moveLeft: "Move Clip Left",
       moveRight: "Move Clip Right",
       remove: "Remove Clip",
@@ -1991,15 +1990,14 @@ export const en = {
       confirm: "Delete",
     },
   },
-  // The Recognize Speech dialog (ADR 085). It recognizes the speech in the audio of the whole
-  // export. The engine names are `settings.speech.engine`.
+  // The Recognize Speech dialog (ADR 085, ADR 091). It recognizes the speech in the audio of one
+  // whole video. The engine names are `settings.speech.engine`.
   speechRecognition: {
     title: "Recognize Speech",
-    description:
-      "QuipClip recognizes the speech in the marked segments, in the order of the export.",
-    // The labels of the three lines of the dialog: the engine, the shown total of the marked
-    // segments of the export (not the length of the audio that the recognition reads), and the
-    // language list.
+    description: "QuipClip recognizes the speech in the whole video.",
+    // The labels of the four lines of the dialog: the name of the file of the video, the engine,
+    // the duration of the video, and the language list.
+    video: "Video",
     engine: "Engine",
     duration: "Duration",
     language: "Language",
@@ -2013,6 +2011,13 @@ export const en = {
     // says what macOS does if the assets are still missing.
     downloadNote:
       "If the speech assets of this language are still missing, macOS downloads them first. This can take some time.",
+    // When the video has a result. {{count}} is the number of the subtitles of that result.
+    replaceNote_zero:
+      "The last recognition of this video found no subtitles. A new recognition replaces that result.",
+    replaceNote_one:
+      "This video already has {{count}} subtitle. A new recognition replaces it.",
+    replaceNote_other:
+      "This video already has {{count}} subtitles. A new recognition replaces them.",
     recognize: "Recognize",
     // Under the progress bar before the first progress message.
     starting: "Starting the recognition…",
@@ -2038,12 +2043,9 @@ export const en = {
       "You can remove the model on the Speech tab of Settings, and then download it again.",
     // Opens the Speech tab of the Settings window.
     openSettings: "Open Speech Settings…",
-    // After a recognition that finished. It saves the result as a SubRip (.srt) file, as the
-    // item `titleBar.menu.saveSubtitles` does.
+    // After a recognition that finished. It opens the Save Subtitles dialog, as the item
+    // `titleBar.menu.saveSubtitles` does.
     saveSubtitles: "Save Subtitles…",
-    // After `finished_one` or `finished_other`, when the save of that result succeeded.
-    // {{name}} is the name of the file, such as "interview.srt".
-    saved: "QuipClip saved the subtitles as “{{name}}”.",
     // They match `export.details`.
     details: {
       show: "Show Details",
@@ -2052,23 +2054,28 @@ export const en = {
     // Why the dialog offers no Recognize. With no engine, the dialog shows
     // `settings.speech.noEngine`.
     block: {
-      // While the main window has no settings and reads the settings file.
-      loadingSettings: "Reading the settings…",
-      // The read of the settings file failed, and the main window has no settings.
-      settingsFailed:
-        "QuipClip could not read the settings file. Open Settings to repair or reset the settings file.",
-      noSegments:
-        "No segments are marked for export. QuipClip recognizes the speech in the marked segments.",
-      // The setup step of the export uses the active preset, or the first preset when no
-      // active preset is in the library. "Export Presets" is `settings.tab.presets`.
-      noPreset:
-        "QuipClip has no export preset to use. QuipClip needs an export preset to prepare the audio for the speech recognition. Add a preset on the Export Presets tab of Settings.",
-      noRequest: "QuipClip cannot prepare the audio of the export now.",
+      // The probe of the file gives no start or no end of the video.
+      noLength:
+        "QuipClip cannot find the length of this video, so it cannot recognize the speech.",
     },
   },
-  // The dialog of a Save Subtitles that failed (ADR 085, ADR 011). The keys below `details` are
-  // the failure codes. The diagnostic text shows in the details of the dialog, untranslated.
-  // `details.show` and `details.hide` label its disclosure. They match `export.details`.
+  // The Save Subtitles dialog (ADR 091). Its Save button opens the save dialog of the system. A
+  // failure shows in the dialog with the texts of `subtitleSaveError`.
+  saveSubtitles: {
+    title: "Save Subtitles",
+    description: "QuipClip saves the subtitles as a SubRip (.srt) file.",
+    // The label of the name of the video, or of the list of the videos that have subtitles.
+    video: "Video",
+    // The form of the file that has all subtitles of one video, with the times of that video.
+    originalVideo: {
+      name: "Original video",
+      description: "All subtitles of the video, with the times of the original video.",
+    },
+  },
+  // The failures of Save Subtitles (ADR 085, ADR 011), in the Save Subtitles dialog. `title` is
+  // the first line. The keys below `details` are the failure codes. The diagnostic text shows in
+  // the details of the dialog, untranslated. `details.show` and `details.hide` label its
+  // disclosure. They match `export.details`.
   subtitleSaveError: {
     title: "QuipClip could not save the subtitles",
     details: {
@@ -2093,7 +2100,9 @@ export const en = {
   },
   // The failures of a recognition of speech (ADR 085, ADR 011) that are not failures of the
   // export preparation with the same meaning. Those show their message under `exportError` or
-  // `loudnessError`.
+  // `loudnessError`. A recognition reads one whole video (ADR 091), so no message names the marked
+  // segments or an export preset. The page makes the request itself. Some messages therefore tell
+  // of a fault of the request that the user cannot correct.
   speechRecognitionError: {
     // The refusals of the start.
     unsupportedTarget: "Speech recognition is available only on macOS.",
@@ -2117,25 +2126,27 @@ export const en = {
     // The failures of the preparation of the audio.
     preparationTimedOut:
       "QuipClip could not prepare the recognition in time. A drive or a network share might not be answering.",
-    invalidSources: "The speech recognition request does not match its source files.",
+    // The file has another size or another modification time than at its import.
+    sourceRevisionMismatch:
+      "The video file on disk changed after it was opened, so QuipClip did not recognize it.",
+    invalidSources: "The speech recognition request does not match its video file.",
+    noSegments: "The speech recognition request gives no part of the video.",
     invalidSegmentCount:
-      "The speech recognition request gives a wrong number of segments.",
+      "The speech recognition request gives a wrong number of parts of the video.",
     // 256 is MAX_EXPORT_PIECES of the Rust export module (`MAX_EXPORT_PIECES` in
-    // `sequenceRequest.ts`). A segment that crosses the end of a clip gives one piece for each
-    // clip.
+    // `sequenceRequest.ts`).
     tooManySegments:
-      "The marked segments give more than 256 pieces. A segment that crosses clips gives one piece for each clip.",
-    // Rust gives it when it cannot prepare the pieces of the marked segments with the preset:
-    // for example, when it cannot compute the times of the pieces with the frame rate of the
-    // preset, when the video size of a source rounds to 0 (a sample aspect ratio of 1:1000), or
-    // for a segment whose In is not before its Out.
+      "The speech recognition request divides the video into more than 256 parts.",
+    // Rust gives it when it cannot make the plan of the audio: for example, when it cannot compute
+    // the times of the video, or when the size of the picture rounds to 0 (a sample aspect ratio
+    // of 1:1000).
     invalidSegment:
-      "QuipClip could not prepare the marked segments with this export preset.",
+      "QuipClip could not prepare the audio of this video for the speech recognition.",
     // 60 is MAX_HELD_AUDIO_SILENCE_SECONDS of the Rust export module, as in
-    // `exportError.audioGapTooLong`. A recognition reads only the audio, so the text does not
-    // offer an export of the video only.
+    // `exportError.audioGapTooLong`. The user cannot remove a part of the video from the request,
+    // so the text offers no other action.
     audioGapTooLong:
-      "The marked segments have parts with no audio, before the audio of a source starts or in gaps in its audio. QuipClip must keep more than 60 seconds of silence for these parts in memory. Make these parts of the segments shorter, or remove them.",
+      "The audio of this video has a gap of more than 60 seconds, or more than 60 seconds of silence that QuipClip must keep in memory. So QuipClip cannot recognize this video.",
     ffmpegProcessFailed: "FFmpeg failed while QuipClip prepared the recognition.",
     // The command did not reach Rust, or Rust could not run it.
     commandExecutionFailed: "QuipClip could not run the speech recognition.",
@@ -2143,16 +2154,14 @@ export const en = {
     // in it, such as the file of the filter graph.
     workDirectoryUnavailable:
       "QuipClip could not create the speech recognition work folder in the application cache, or could not write to it.",
-    tooManySources:
-      "The marked segments use too many source files for one recognition.",
+    tooManySources: "The speech recognition request uses too many files.",
     // 85 is MAX_EXPORT_INPUTS of the Rust export module (`inputs.rs`, copied in
-    // `sequenceRequest.ts`). Rust refuses a request of more than 85 pieces whose pieces need
-    // more than 85 inputs. One input reads a group of pieces of one source in which each piece
-    // starts at or after the end of the piece before it, in the export order.
+    // `sequenceRequest.ts`).
     piecesOutOfOrder:
-      "The marked segments need more than 85 FFmpeg inputs. Pieces can share an input only when they follow the order of one source and do not overlap. Repeated ranges need separate inputs.",
+      "The speech recognition request needs more than 85 FFmpeg inputs.",
     // The failures of the run.
-    noAudio: "The marked segments have no audio, so there is no speech to recognize.",
+    // The audio track that the user chose can have no audio while another one has some.
+    noAudio: "QuipClip found no audio to recognize in the current audio track.",
     workerStartFailed: "QuipClip could not start the speech recognition engine.",
     // Each failure of the process of the engine or of its messages that has no code of its own.
     // {{engine}} is the name of the engine of the job (see `engineUnavailable`).

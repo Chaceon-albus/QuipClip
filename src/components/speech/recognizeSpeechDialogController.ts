@@ -1,6 +1,12 @@
 /**
- * The Recognize Speech dialog (ADR 085, "Recognize Speech…"): one store, and one controller that
- * alone writes it.
+ * The Recognize Speech dialog (ADR 085, "Recognize Speech…", and ADR 091, "The recognition of one
+ * video"): one store, and one controller that alone writes it.
+ *
+ * # The video
+ *
+ * The open of the dialog fixes the source whose video the dialog recognizes (`target`). Each
+ * recognition of the dialog reads that one video. The target stays after a close, so the dialog
+ * keeps its text during its close animation, and the next open replaces it.
  *
  * # The phases
  *
@@ -10,19 +16,17 @@
  *   Cancel, also when the canceled job then finishes or its start is refused. What it can do is not
  *   part of the phase: the view and `recognize` read it from the stores each time
  *   (`admitRecognition`), so the dialog says why it offers no Recognize (`blocked`), or shows the
- *   engine and the languages (`ready`). It follows each change of the settings, of the state of
- *   the engines and of the engine preference.
+ *   engine and the languages (`ready`). It follows each change of the state of the engines and of
+ *   the engine preference.
  * - `running`: a recognition runs. The phase holds the identity of the job, the engine, the
- *   language and the duration (the shown total of the marked segments) that Recognize fixed, the
- *   last progress, and the phase before the start.
+ *   language and the duration of the video that Recognize fixed, the last progress, and the phase
+ *   before the start.
  * - `canceling`: the user canceled the job, and the page waits for its end. Rust frees the slot
  *   of the recognitions before it sends the end, so a Recognize before the end could be refused
  *   with `busy`. The dialog shows that it cancels, and Recognize is not enabled.
  * - `ended`: the phase `open` with the outcome of the last recognition, as it was at its end: the
  *   count of the cues, `discarded`, or an error. The dialog offers Recognize again when the
- *   admission allows it, as in `open`. For example, after `discarded`, or after a Clear Timeline
- *   that removed a stored result, the timeline can have no segment, and the dialog then says
- *   why it offers no Recognize. The outcome stays as it was.
+ *   admission allows it, as in `open`. The outcome stays as it was.
  *
  * # The events
  *
@@ -32,8 +36,9 @@
  *
  * - Progress: the phase `running` keeps it.
  * - The end `finished`: the page builds the result, and stores it unless one of the events that
- *   remove the result came after the start (`replace` with the count of the removals at the
- *   start). The phase becomes `ended` with the count of the cues, or with `discarded` when the
+ *   remove all results came after the start (`keep` with the count of the removals at the start).
+ *   The result has the key of the request, also when the audio track of the source changed after
+ *   the start. The phase becomes `ended` with the count of the cues, or with `discarded` when the
  *   result was not stored.
  * - The end `failed`, and a refusal of the start: the phase becomes `ended` with the error, and
  *   with the engine and the language that Recognize fixed for the job. A change of the engine
@@ -84,25 +89,32 @@ import {
   type RecognitionProgress,
   type RecognitionScope,
 } from "@/features/speech/recognition/types";
-import {
-  buildRecognitionResult,
-  recognitionAudioKey,
-} from "@/features/speech/result/result";
+import { buildRecognitionResult } from "@/features/speech/result/result";
 import type { RecognitionResultStore } from "@/features/speech/result/store";
-import type { RecognitionRequestRecord } from "@/features/speech/result/types";
+import type { RecognitionRecord } from "@/features/speech/result/types";
 import type { SpeechEngine, SpeechLanguage } from "@/features/speech/types";
-import type { RecognitionRequestNow } from "./recognitionRequestNow";
 import type { RecognizeSpeechAdmission } from "./recognizeSpeechAdmission";
+import type { RecognizeSpeechVideo } from "./recognizeSpeechVideo";
+
+/** The source whose video the dialog recognizes. */
+export interface RecognizeSpeechTarget {
+  readonly sourceId: string;
+  /** The clip whose menu opened the dialog. The focus goes back to that menu. */
+  readonly clipId: string;
+  /** The name of the file of the video. */
+  readonly name: string;
+}
 
 /** The outcome of the last recognition of the dialog. */
 export type RecognizeSpeechOutcome =
   /**
    * The recognition finished, and the page stored its result. A later event that removes the
-   * result (Clear Timeline, for example) does not change this outcome.
+   * results (Clear Timeline, for example) does not change this outcome. `audioKey` is the key of
+   * that result.
    */
-  | { readonly kind: "finished"; readonly cueCount: number }
+  | { readonly kind: "finished"; readonly cueCount: number; readonly audioKey: string }
   /**
-   * The recognition finished after an event that removes the result (the open of a project file,
+   * The recognition finished after an event that removes the results (the open of a project file,
    * the restore of an autosave entry, or Clear Timeline), so the page did not store its result.
    */
   | { readonly kind: "discarded" }
@@ -129,10 +141,7 @@ export interface RecognizeSpeechJobFacts {
   readonly job: number;
   readonly engine: SpeechEngine;
   readonly language: SpeechLanguage;
-  /**
-   * The shown total of the marked segments of the request (`readRecognitionDurationNow`). It is
-   * not the length of the audio that the recognition reads.
-   */
+  /** The duration of the video as the dialog showed it (`RecognizeSpeechVideo`). */
   readonly duration: string;
   /** The phase before the start, to which the dialog goes back after a Cancel. */
   readonly before: RecognizeSpeechRest;
@@ -153,11 +162,17 @@ export interface RecognizeSpeechDialogState {
   readonly phase: RecognizeSpeechPhase;
   /** The number of the last job, or 0 before the first. */
   readonly jobs: number;
+  /** The source of the last open, or null before the first. */
+  readonly target: RecognizeSpeechTarget | null;
 }
 
 export type RecognizeSpeechDialogStore = StoreApi<RecognizeSpeechDialogState>;
 
-const CLOSED: RecognizeSpeechDialogState = { phase: { kind: "closed" }, jobs: 0 };
+const CLOSED: RecognizeSpeechDialogState = {
+  phase: { kind: "closed" },
+  jobs: 0,
+  target: null,
+};
 
 /** Creates a store of the dialog, closed. */
 export function createRecognizeSpeechDialogStore(): RecognizeSpeechDialogStore {
@@ -181,12 +196,8 @@ export function isRecognizeSpeechDialogOpen(
 /** What the dialog reads from the stores when the user clicks Recognize. */
 export interface RecognizeSpeechNow {
   readonly admission: RecognizeSpeechAdmission;
-  readonly request: Pick<RecognitionRequestNow, "scope" | "pieces">;
-  /**
-   * The shown total of the marked segments of the request (`readRecognitionDurationNow`). It is
-   * not the length of the audio that the recognition reads.
-   */
-  readonly duration: string;
+  /** The video of the source, or null when its length is not known. */
+  readonly video: RecognizeSpeechVideo | null;
 }
 
 /** Starts a recognition (`startSpeechRecognition` with the options of the page). */
@@ -201,35 +212,34 @@ export interface RecognizeSpeechDialogDependencies {
   readonly store: RecognizeSpeechDialogStore;
   /** True on a target that has speech recognition (macOS). The dialog opens only there. */
   readonly isSupported: () => boolean;
-  /** Reads the admission, the request and the duration from the stores now. */
-  readonly readNow: () => RecognizeSpeechNow;
-  /** Reads the settings when the page has no settings document. */
-  readonly loadMissingSettings: () => void;
+  /** Reads the admission and the video of the source `sourceId` from the stores now. */
+  readonly readNow: (sourceId: string) => RecognizeSpeechNow;
   /**
    * Requests a read of the state of the engines with refresh (`refresh` of
    * `SpeechEngineActions`). Rust decides whether the read starts a new probe of the Apple worker.
    */
   readonly refreshEngines: () => void;
-  /** The result of the page. */
+  /** The results of the page. */
   readonly results: RecognitionResultStore;
   readonly start: StartRecognition;
   /** Stores the last language of the dialog. */
   readonly storeLanguage: (language: SpeechLanguage) => void;
   /** Opens the Speech tab of the Settings window. */
   readonly openSpeechSettings: () => void;
+  /** Opens the Save Subtitles dialog with the video of the source `sourceId` selected. */
+  readonly openSaveSubtitles: (sourceId: string) => void;
 }
 
 /** The dialog of a page. */
 export interface RecognizeSpeechDialog {
   readonly store: RecognizeSpeechDialogStore;
   /**
-   * Opens the dialog, reads the settings when the page has none (`loadMissingSettings`), and
-   * requests a read of the state of the engines with refresh. Nothing when the dialog is open, or
-   * on a target with no speech recognition.
+   * Opens the dialog for the video of `target`, and requests a read of the state of the engines
+   * with refresh. Nothing when the dialog is open, or on a target with no speech recognition.
    */
-  readonly open: () => void;
+  readonly open: (target: RecognizeSpeechTarget) => void;
   /**
-   * Recognize: reads the admission and the request now, stores the language of the admission as
+   * Recognize: reads the admission and the video now, stores the language of the admission as
    * the last language, and starts a recognition with the engine and the language of the
    * admission. Nothing unless the phase is `open` or `ended` and the admission offers Recognize.
    */
@@ -244,6 +254,11 @@ export interface RecognizeSpeechDialog {
   readonly chooseLanguage: (language: SpeechLanguage) => void;
   /** Opens the Speech tab of the Settings window. */
   readonly openSpeechSettings: () => void;
+  /**
+   * Save Subtitles…: closes the dialog, and opens the Save Subtitles dialog with the recognized
+   * video selected (ADR 091). Nothing unless the phase is `ended` with the outcome `finished`.
+   */
+  readonly saveSubtitles: () => void;
 }
 
 /** The error of a refused start, as the dialog shows it. */
@@ -307,29 +322,26 @@ export function createRecognizeSpeechDialog(
   });
 
   const recognize = (): void => {
-    const { phase, jobs } = store.getState();
-    if (phase.kind !== "open" && phase.kind !== "ended") {
+    const { phase, jobs, target } = store.getState();
+    if ((phase.kind !== "open" && phase.kind !== "ended") || target === null) {
       return;
     }
-    const { admission, request, duration } = dependencies.readNow();
-    if (
-      admission.kind !== "ready" ||
-      request.scope === null ||
-      request.pieces === null
-    ) {
+    const { admission, video } = dependencies.readNow(target.sourceId);
+    if (admission.kind !== "ready" || video === null) {
       return;
     }
     const { engine, language } = admission;
     // The last language is the language of the last recognition, or of a later choice.
     dependencies.storeLanguage(language);
-    const scope = request.scope;
-    const record: RecognitionRequestRecord = {
+    const { scope, duration } = video;
+    const record: RecognitionRecord = {
       engine,
       language,
-      audioKey: recognitionAudioKey(scope),
-      pieces: request.pieces,
+      audioKey: video.audioKey,
+      videoStartPts: video.videoStartPts,
+      videoTimeBase: video.videoTimeBase,
     };
-    // A removal of the result after this read keeps the result of this job out of the store.
+    // A removal of the results after this read keeps the result of this job out of the store.
     const removalsAtStart = dependencies.results.getState().removals;
     const job = jobs + 1;
     store.setState({
@@ -374,11 +386,15 @@ export function createRecognizeSpeechDialog(
             }
             const stored = dependencies.results
               .getState()
-              .replace(result, removalsAtStart);
+              .keep(result, removalsAtStart);
             settle(job, {
               kind: "ended",
               outcome: stored
-                ? { kind: "finished", cueCount: result.cues.length }
+                ? {
+                    kind: "finished",
+                    cueCount: result.cues.length,
+                    audioKey: result.audioKey,
+                  }
                 : { kind: "discarded" },
             });
             return;
@@ -426,15 +442,14 @@ export function createRecognizeSpeechDialog(
 
   return {
     store,
-    open: () => {
+    open: (target) => {
       if (
         !dependencies.isSupported() ||
         isRecognizeSpeechDialogOpen(store.getState())
       ) {
         return;
       }
-      store.setState({ phase: { kind: "open" } });
-      dependencies.loadMissingSettings();
+      store.setState({ phase: { kind: "open" }, target });
       dependencies.refreshEngines();
     },
     recognize,
@@ -464,6 +479,18 @@ export function createRecognizeSpeechDialog(
     },
     openSpeechSettings: () => {
       dependencies.openSpeechSettings();
+    },
+    saveSubtitles: () => {
+      const { phase, target } = store.getState();
+      if (
+        phase.kind !== "ended" ||
+        phase.outcome.kind !== "finished" ||
+        target === null
+      ) {
+        return;
+      }
+      store.setState({ phase: { kind: "closed" } });
+      dependencies.openSaveSubtitles(target.sourceId);
     },
   };
 }

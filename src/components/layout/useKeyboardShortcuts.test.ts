@@ -1,7 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { recognizeSpeechDialogStore } from "@/components/speech/recognizeSpeechDialogController";
-import { recognizeSpeechDialog } from "@/components/speech/recognizeSpeechDialogPage";
-import { subtitleSave } from "@/components/speech/subtitleSavePage";
+import { saveSubtitlesDialog } from "@/components/speech/saveSubtitlesDialogPage";
 import { playbackStore, type PlaybackStoreState } from "@/features/playback";
 import { projectSaveErrorStore } from "@/features/project/saveErrorStore";
 import { sequencePlayback } from "@/features/sequence";
@@ -154,14 +152,6 @@ describe("runShortcutCommand for a program play", () => {
         sourceId: "/a.mp4",
         startPts: "0" as Pts,
         endPts: "50" as Pts,
-        piece: {
-          segmentId: "s1",
-          clipId: "c1",
-          sourceId: "/a.mp4",
-          inPts: "0" as Pts,
-          outPts: "50" as Pts,
-          position: 0,
-        },
       },
     ];
     runShortcutCommand({ kind: "playProgram", action: "joins", parts });
@@ -185,41 +175,16 @@ describe("runShortcutCommand for Save", () => {
   });
 });
 
-// The command of the item Recognize Speech… of the File menus (ADR 085). The dialog of the page
-// opens only on macOS.
-describe("runShortcutCommand for Recognize Speech", () => {
-  afterEach(() => {
-    recognizeSpeechDialog.close();
-    vi.unstubAllGlobals();
-  });
-
-  it("opens the Recognize Speech dialog on macOS", () => {
-    vi.stubGlobal("navigator", {
-      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
-    });
-    runShortcutCommand({ kind: "recognizeSpeech" });
-    expect(recognizeSpeechDialogStore.getState().phase).toEqual({ kind: "open" });
-  });
-
-  it("opens nothing on another target", () => {
-    vi.stubGlobal("navigator", {
-      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-    });
-    runShortcutCommand({ kind: "recognizeSpeech" });
-    expect(recognizeSpeechDialogStore.getState().phase).toEqual({ kind: "closed" });
-  });
-});
-
-// The command of the item Save Subtitles… of the File menus (ADR 085). The save tests the result
-// itself (`subtitleSave.start`).
+// The command of the item Save Subtitles… of the File menus (ADR 091). The open tests the results
+// itself (`saveSubtitlesDialog.open`).
 describe("runShortcutCommand for Save Subtitles", () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it("starts the save of the page", () => {
-    const start = vi.spyOn(subtitleSave, "start").mockResolvedValue(undefined);
+  it("opens the Save Subtitles dialog of the page with no chosen video", () => {
+    const open = vi.spyOn(saveSubtitlesDialog, "open").mockReturnValue(undefined);
     runShortcutCommand({ kind: "saveSubtitles" });
-    expect(start).toHaveBeenCalledTimes(1);
+    expect(open.mock.calls).toEqual([[]]);
   });
 });

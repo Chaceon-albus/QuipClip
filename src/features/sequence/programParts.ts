@@ -29,29 +29,6 @@ export type ProgramAction = "program" | "joins";
 /** The length of the tail and of the head of a segment in Play Joins, in seconds. */
 export const JOIN_SECONDS = 2;
 
-/**
- * One piece of the program, with its place in the export. The subtitle on the preview finds the
- * piece of a recognition result with it (ADR 085, "The subtitle on the preview").
- */
-export interface ProgramPiece {
-  /** The segment of the program that the piece comes from. */
-  readonly segmentId: string;
-  /** The clip of the piece. */
-  readonly clipId: string;
-  /** The source of that clip. */
-  readonly sourceId: string;
-  /** The first PTS of the whole piece, in the video time base of the source. */
-  readonly inPts: Pts;
-  /** The PTS after the whole piece, in the video time base of the source. */
-  readonly outPts: Pts;
-  /**
-   * The position of the piece, from 0, in the list of the pieces of every segment of the program,
-   * in the export order. It does not depend on the segment where a play starts, nor on the parts
-   * that `buildProgramParts` leaves out.
-   */
-  readonly position: number;
-}
-
 /** One part of a program play: a half-open range `[startPts, endPts)` of the source of a clip. */
 export interface ProgramPart {
   /** The segment of the program that the part comes from. */
@@ -64,11 +41,6 @@ export interface ProgramPart {
   readonly startPts: Pts;
   /** The PTS after the part, in the video time base of the source. */
   readonly endPts: Pts;
-  /**
-   * The piece of the program that the part is cut from. A part of Play Program is its whole
-   * piece. A head or a tail of Play Joins can be shorter than its piece.
-   */
-  readonly piece: ProgramPiece;
 }
 
 /** A segment of the program with its pieces, in sequence order. */
@@ -168,33 +140,17 @@ function rangeOf(piece: SequencePiece): TickRange | null {
   return { start: ptsToBigInt(piece.inPts), end: ptsToBigInt(piece.outPts) };
 }
 
-/** The pieces of each segment of `program`, with their positions in the whole program. */
-function piecesOf(program: readonly ProgramSegment[]): ProgramPiece[][] {
-  let position = 0;
-  return program.map((segment) =>
-    segment.pieces.map((piece) => {
-      const numbered: ProgramPiece = {
-        segmentId: segment.segmentId,
-        clipId: piece.clipId,
-        sourceId: piece.sourceId,
-        inPts: piece.inPts,
-        outPts: piece.outPts,
-        position,
-      };
-      position += 1;
-      return numbered;
-    }),
-  );
-}
-
-function partOf(piece: ProgramPiece, range: TickRange): ProgramPart {
+function partOf(
+  segmentId: string,
+  piece: SequencePiece,
+  range: TickRange,
+): ProgramPart {
   return {
-    segmentId: piece.segmentId,
+    segmentId,
     clipId: piece.clipId,
     sourceId: piece.sourceId,
     startPts: ptsFromBigInt(range.start),
     endPts: ptsFromBigInt(range.end),
-    piece,
   };
 }
 
@@ -214,9 +170,6 @@ function partOf(piece: ProgramPiece, range: TickRange): ProgramPart {
  * A part that holds no frame is left out: the test of Play Segment (`canPlaySegment`) with the
  * probe facts of the source of the part. A part whose source has no media is left out too.
  *
- * Each part has the piece that it is cut from. The position of a piece counts every piece of the
- * program before it, also the pieces before the start segment and those whose part is left out.
- *
  * `currentSegmentId` is the segment that Play Segment would play, or null (`programStartIndex`).
  */
 export function buildProgramParts(
@@ -230,7 +183,6 @@ export function buildProgramParts(
     return [];
   }
   const start = programStartIndex(action, program, currentSegmentId);
-  const segments = piecesOf(program);
   const candidates: ProgramPart[] = [];
 
   const ticksOf = (piece: SequencePiece): bigint | null => {
@@ -256,43 +208,43 @@ export function buildProgramParts(
     return { start: range.start, end: to < range.end ? to : range.end };
   };
 
-  for (let index = start; index < segments.length; index += 1) {
-    const pieces = segments[index];
-    const first = pieces?.[0];
-    const last = pieces?.[pieces.length - 1];
-    if (pieces === undefined || first === undefined || last === undefined) {
+  for (let index = start; index < program.length; index += 1) {
+    const segment = program[index];
+    const first = segment?.pieces[0];
+    const last = segment?.pieces[segment.pieces.length - 1];
+    if (segment === undefined || first === undefined || last === undefined) {
       continue;
     }
     if (action === "program") {
-      for (const piece of pieces) {
+      for (const piece of segment.pieces) {
         const range = rangeOf(piece);
         if (range !== null) {
-          candidates.push(partOf(piece, range));
+          candidates.push(partOf(segment.segmentId, piece, range));
         }
       }
       continue;
     }
     const isStart = index === start;
-    const isLast = index === segments.length - 1;
+    const isLast = index === program.length - 1;
     const head = isStart ? null : headOf(first);
     const tail = isLast ? null : tailOf(last);
     if (
       head !== null &&
       tail !== null &&
-      pieces.length === 1 &&
+      segment.pieces.length === 1 &&
       head.end >= tail.start
     ) {
       const whole = rangeOf(first);
       if (whole !== null) {
-        candidates.push(partOf(first, whole));
+        candidates.push(partOf(segment.segmentId, first, whole));
       }
       continue;
     }
     if (head !== null) {
-      candidates.push(partOf(first, head));
+      candidates.push(partOf(segment.segmentId, first, head));
     }
     if (tail !== null) {
-      candidates.push(partOf(last, tail));
+      candidates.push(partOf(segment.segmentId, last, tail));
     }
   }
 

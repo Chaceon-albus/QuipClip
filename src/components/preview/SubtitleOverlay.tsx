@@ -2,8 +2,8 @@ import type { CSSProperties } from "react";
 import { useSubtitleText } from "./subtitleTextStore";
 
 /**
- * The subtitle of the frame on the preview, from the result of the last recognition of speech
- * (ADR 085, "The subtitle on the preview").
+ * The subtitle of the frame on the preview, from the recognition result of the video of the frame
+ * (ADR 085, "The subtitle on the preview", and ADR 091).
  *
  * - **The text.** `useSubtitleText` gives the text of the cue of the frame, while the preview
  *   plays and while it is paused, and null with no subtitle. Through that subscription, a frame

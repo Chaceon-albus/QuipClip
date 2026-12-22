@@ -1,7 +1,7 @@
 /**
- * What the Recognize Speech dialog can do (ADR 085, "Recognize Speech…"): each reason that offers
- * no Recognize, the engine, the language list of each engine, the language that Recognize sends,
- * and the note of the download of the assets of a language.
+ * What the Recognize Speech dialog can do (ADR 085, "Recognize Speech…", and ADR 091): each reason
+ * that offers no Recognize, the engine, the language list of each engine, the language that
+ * Recognize sends, and the note of the download of the assets of a language.
  */
 
 import { describe, expect, it } from "vitest";
@@ -58,9 +58,7 @@ function engines(
 
 function facts(overrides: Partial<RecognizeSpeechFacts> = {}): RecognizeSpeechFacts {
   return {
-    segmentCount: 2,
-    preset: "ready",
-    hasRequest: true,
+    hasLength: true,
     engines: engines(status(apple(["zh", "en", "ja"]))),
     engineChoice: "automatic",
     storedLanguage: null,
@@ -70,54 +68,22 @@ function facts(overrides: Partial<RecognizeSpeechFacts> = {}): RecognizeSpeechFa
 }
 
 describe("the reasons that offer no Recognize", () => {
-  it("are tested in this order: segments, settings and preset, request, then the engines", () => {
+  it("are the length of the video, and then the engines", () => {
     expect(RECOGNIZE_SPEECH_BLOCKS).toEqual([
-      "noSegments",
-      "loadingSettings",
-      "settingsFailed",
-      "noPreset",
-      "noRequest",
+      "noLength",
       "checkingEngines",
       "engineStateFailed",
       "noEngine",
     ]);
-    const none = facts({
-      segmentCount: 0,
-      preset: "none",
-      hasRequest: false,
-      engines: engines(null, "error"),
-    });
-    expect(admitRecognition(none)).toEqual({ kind: "blocked", reason: "noSegments" });
-    expect(admitRecognition({ ...none, segmentCount: 1 })).toEqual({
+    const none = facts({ hasLength: false, engines: engines(null, "error") });
+    expect(admitRecognition(none)).toEqual({ kind: "blocked", reason: "noLength" });
+    expect(admitRecognition({ ...none, hasLength: true })).toEqual({
       kind: "blocked",
-      reason: "noPreset",
+      reason: "engineStateFailed",
     });
-    expect(admitRecognition({ ...none, segmentCount: 1, preset: "ready" })).toEqual({
+    expect(admitRecognition(facts({ hasLength: false }))).toEqual({
       kind: "blocked",
-      reason: "noRequest",
-    });
-    expect(
-      admitRecognition({ ...none, segmentCount: 1, preset: "ready", hasRequest: true }),
-    ).toEqual({ kind: "blocked", reason: "engineStateFailed" });
-  });
-
-  it("waits while the settings are read, and reports a read that failed, apart from no preset", () => {
-    expect(admitRecognition(facts({ preset: "loading" }))).toEqual({
-      kind: "blocked",
-      reason: "loadingSettings",
-    });
-    expect(admitRecognition(facts({ preset: "failed" }))).toEqual({
-      kind: "blocked",
-      reason: "settingsFailed",
-    });
-    expect(admitRecognition(facts({ preset: "none" }))).toEqual({
-      kind: "blocked",
-      reason: "noPreset",
-    });
-    // The settings come before the request, which needs a preset.
-    expect(admitRecognition(facts({ preset: "loading", hasRequest: false }))).toEqual({
-      kind: "blocked",
-      reason: "loadingSettings",
+      reason: "noLength",
     });
   });
 

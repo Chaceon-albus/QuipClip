@@ -63,7 +63,6 @@ export const SHORTCUT_ACTIONS = [
   "export",
   "exportSelectedSegments",
   "exportFrame",
-  "recognizeSpeech",
   "saveSubtitles",
   "openSettings",
   "zoomIn",
@@ -84,16 +83,13 @@ export type ShortcutAction = (typeof SHORTCUT_ACTIONS)[number];
  * - `openAutosaves`: Autosaves…, an item of the File menus that opens the Autosaves dialog
  *   (ADR 089).
  * - `exportSelectedSegments`: Export Selected Segments, an item of the menu of a segment.
- * - `recognizeSpeech`: Recognize Speech…, an item of the File menus on macOS that opens the
- *   Recognize Speech dialog (ADR 085).
- * - `saveSubtitles`: Save Subtitles…, an item of the File menus on macOS that saves the result of
- *   the page as a SubRip file (ADR 085).
+ * - `saveSubtitles`: Save Subtitles…, an item of the File menus on macOS that opens the Save
+ *   Subtitles dialog (ADR 091).
  */
 export const UNBOUND_SHORTCUT_ACTIONS = [
   "saveProjectAs",
   "openAutosaves",
   "exportSelectedSegments",
-  "recognizeSpeech",
   "saveSubtitles",
 ] as const satisfies readonly ShortcutAction[];
 

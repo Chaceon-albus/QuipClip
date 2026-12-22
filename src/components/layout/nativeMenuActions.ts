@@ -2,12 +2,12 @@
  * The command items of the macOS application menu, and the rule that decides what each one
  * does.
  *
- * `src-tauri/src/menu.rs` builds nine command items: Settings, Open, Save, Save As, Autosaves,
- * Export, Export Frame, Recognize Speech and Save Subtitles. A click on each item but Settings,
- * or its key equivalent, sends `BACKEND_EVENTS.MENU_ACTION` to the main window with the name of
- * its action. The name is an action of the key table (ADR 026). Save As, Autosaves, Recognize
- * Speech and Save Subtitles have no key (`UNBOUND_SHORTCUT_ACTIONS`). This module plans the command of each action
- * with the shared planner of the key table (`planShortcutCommand`), from the same predicates in
+ * `src-tauri/src/menu.rs` builds eight command items: Settings, Open, Save, Save As, Autosaves,
+ * Export, Export Frame and Save Subtitles. A click on each item but Settings, or its key
+ * equivalent, sends `BACKEND_EVENTS.MENU_ACTION` to the main window with the name of its action.
+ * The name is an action of the key table (ADR 026). Save As, Autosaves and Save Subtitles have no
+ * key (`UNBOUND_SHORTCUT_ACTIONS`). This module plans the command of each action with the shared
+ * planner of the key table (`planShortcutCommand`), from the same predicates in
  * `actionConditions.ts`, so an item and the key of its action, when it has one, plan the same
  * command. The Settings item sends no event: Rust opens the Settings window itself.
  *
@@ -57,7 +57,6 @@ export const NATIVE_MENU_ACTIONS = [
   "openAutosaves",
   "export",
   "exportFrame",
-  "recognizeSpeech",
   "saveSubtitles",
 ] as const satisfies readonly ShortcutAction[];
 

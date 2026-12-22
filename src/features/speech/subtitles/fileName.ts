@@ -1,11 +1,16 @@
 /**
- * The file name that Save Subtitles suggests in the save dialog (ADR 085, "Save Subtitles…"): the
- * name of the project, else the name of the first source, with the extension `.srt`.
+ * The file name that Save Subtitles suggests in the save dialog of the system (ADR 091, "The
+ * names").
  *
- * The name of the project and the name of the source are those that Save As proposes for the
+ * - Original video: the name of the file of the video, with the extension `.srt`
+ *   (`subtitleFileNameFor`).
+ * - Edited video: the name that ADR 085 gives (`suggestedSubtitleFileName`): the name of the
+ *   project, else the name of the first source, with the extension `.srt`.
+ *
+ * The name of the project and the name of the first source are those that Save As proposes for the
  * project (`createProjectSaveStep`): the name of the project file, else the name of the proposed
  * path of a restore (ADR 073), else the name of the file of the source of the first clip. The
- * extension of that name goes, as Save As removes the extension of a source
+ * extension of the name goes, as Save As removes the extension of a source
  * (`projectFileNameFor`), and `.srt` takes its place.
  */
 
@@ -27,7 +32,7 @@ export const MAX_SUGGESTED_NAME_CHARS = 1000;
  */
 const REFUSED_NAME_CHARACTERS = /[\p{Cc}/]/gu;
 
-/** The facts of the stores that the suggested name reads. */
+/** The facts of the stores that the suggested name of the edited video reads. */
 export interface SubtitleNameFacts {
   /** The name of the project file, or null for a project with no file. */
   readonly projectFileName: string | null;
@@ -51,7 +56,10 @@ export function subtitleFileNameFor(fileName: string): string | null {
   return [...name].length <= MAX_SUGGESTED_NAME_CHARS ? name : null;
 }
 
-/** The name that the save dialog suggests for the facts `facts`, or null for no name. */
+/**
+ * The name that the save dialog of the system suggests for the edited video with the facts `facts`,
+ * or null for no name.
+ */
 export function suggestedSubtitleFileName(facts: SubtitleNameFacts): string | null {
   const name =
     facts.projectFileName ??

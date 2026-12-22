@@ -1,22 +1,21 @@
 /**
- * The store of the subtitle over the real stores of the playback, the sequence, the timeline, the
- * media and the result (ADR 085).
+ * The store of the subtitle over the real stores of the playback, the timeline, the media, the audio
+ * stream overrides and the results (ADR 091).
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createAudioOverrideStore } from "@/features/media/audioOverrideStore";
+import type { AudioStreamOverride } from "@/features/media/audioStream";
 import { createMediaStore } from "@/features/media/store";
 import { getSourceRevisionKey } from "@/features/media/sourceIdentity";
 import type { ImportMediaResult } from "@/features/media/types";
 import { createPlaybackStore } from "@/features/playback/store";
 import { createSequencePlayback } from "@/features/sequence/playback";
-import {
-  buildProgramParts,
-  type ProgramAction,
-} from "@/features/sequence/programParts";
+import { buildProgramParts } from "@/features/sequence/programParts";
 import {
   createRecognitionResultStore,
   installRecognitionResultRemoval,
-  type RecognitionResultPiece,
+  recognizedAudioKey,
   type SpeechRecognitionResult,
 } from "@/features/speech/result";
 import { createTimelineStore } from "@/features/timeline/store";
@@ -48,7 +47,8 @@ function source(id: string, path: string) {
       height: 1080,
       sampleAspectRatio: null,
       rotation: 0,
-      audio: null,
+      formatNames: ["mov"],
+      audio: { index: 1, codec: "aac", sampleRate: 48000, channels: 2 },
     },
   } as unknown as ImportMediaResult;
   const facts: SequenceSource = { id, ...probe };
@@ -71,49 +71,43 @@ function segment(
   return { id, inClipId, inPts: pts(inPts), outClipId, outPts: pts(outPts) };
 }
 
-function piece(
-  segmentId: string,
-  clip: Clip,
-  inPts: number,
-  outPts: number,
-  startSeconds: number,
-): RecognitionResultPiece {
+/** The second audio stream of a source. */
+const SECOND_STREAM: AudioStreamOverride = {
+  index: 2,
+  codec: "opus",
+  sampleRate: 48000,
+  channels: 1,
+};
+
+function resultOf(
+  { media }: typeof A,
+  cues: SpeechRecognitionResult["cues"],
+  override?: AudioStreamOverride,
+): SpeechRecognitionResult {
   return {
-    segmentId,
-    clipId: clip.id,
-    sourceId: clip.sourceId,
-    inPts: pts(inPts),
-    outPts: pts(outPts),
+    engine: "funAsrNano",
+    language: "en",
+    audioKey: recognizedAudioKey(media, override),
+    videoStartPts: pts(0),
     videoTimeBase: { n: 1, d: 25 },
-    startSeconds,
-    endSeconds: startSeconds + (outPts - inPts) / 25,
+    cues,
   };
 }
 
-/**
- * The segments s1 (frames 50 to 99 of A) and s2 (frames 75 to 124 of A), and s3 on B. The frames
- * 75 to 99 of A are in two pieces.
- */
+/** The frames 50 to 99 of A have the subtitle "one", and the frames 100 to 124 have "two". */
+const RESULT_A = resultOf(A, [
+  { startMs: 2000, endMs: 4000, text: "one" },
+  { startMs: 4000, endMs: 5000, text: "two" },
+]);
+/** The frames 0 to 24 of B have the subtitle "three". */
+const RESULT_B = resultOf(B, [{ startMs: 0, endMs: 1000, text: "three" }]);
+
+/** The segments s1 (frames 50 to 99 of A) and s2 (frames 75 to 124 of A), and s3 on B. */
 const SEGMENTS = [
   segment("s1", "a1", 50, "a1", 100),
   segment("s2", "a1", 75, "a1", 125),
   segment("s3", "b1", 0, "b1", 50),
 ];
-const RESULT: SpeechRecognitionResult = {
-  engine: "funAsrNano",
-  language: "en",
-  audioKey: "key",
-  pieces: [
-    piece("s1", a1, 50, 100, 0),
-    piece("s2", a1, 75, 125, 2),
-    piece("s3", b1, 0, 50, 4),
-  ],
-  cues: [
-    { startMs: 0, endMs: 2000, text: "one" },
-    { startMs: 2000, endMs: 4000, text: "two" },
-    { startMs: 4000, endMs: 5000, text: "three" },
-  ],
-};
 
 function createElement() {
   let time = 0;
@@ -161,6 +155,7 @@ function harness(
   const timeline = createTimelineStore();
   const media = createMediaStore({}, { sources: { A: A.media, B: B.media } });
   timeline.getState().loadSequence(clips, [A.facts, B.facts], segments);
+  const audioOverrides = createAudioOverrideStore();
   const results = createRecognitionResultStore();
   installRecognitionResultRemoval(results, timeline);
   const sequence = createSequencePlayback({
@@ -168,21 +163,12 @@ function harness(
     timeline,
     media: () => media.getState().sources,
   });
-  const isResultCurrent = vi.fn(() => true);
-  /** A change of a fact that `isResultCurrent` reads, such as an audio stream or the preset. */
-  let changeCurrentFact = (): void => {
-    throw new Error("the store did not subscribe");
-  };
   const store = createSubtitleTextStore({
     playback,
-    sequence: sequence.store,
     timeline,
     media,
+    audioOverrides,
     results,
-    isResultCurrent,
-    subscribeToCurrentFacts: (listener) => {
-      changeCurrentFact = listener;
-    },
   });
   /** Each text that the store published. */
   const texts: (string | null)[] = [];
@@ -224,24 +210,27 @@ function harness(
       },
     };
   };
-  const storeResult = (result: SpeechRecognitionResult = RESULT) =>
-    results.getState().replace(result, results.getState().removals);
+  /** Stores the results of A and of B, or the results given. */
+  const storeResult = (...given: SpeechRecognitionResult[]) => {
+    for (const result of given.length === 0 ? [RESULT_A, RESULT_B] : given) {
+      results.getState().keep(result, results.getState().removals);
+    }
+  };
   const text = () => store.getState().text;
-  const play = (action: ProgramAction = "program", current: string | null = null) =>
+  const play = () =>
     sequence.startProgramPlay(
-      action,
-      buildProgramParts(action, timeline.getState(), media.getState().sources, current),
+      "program",
+      buildProgramParts("program", timeline.getState(), media.getState().sources, null),
     );
   return {
     playback,
     timeline,
     media,
+    audioOverrides,
     results,
     sequence,
     store,
     texts,
-    isResultCurrent,
-    changeCurrentFact: () => changeCurrentFact(),
     show,
     storeResult,
     text,
@@ -283,7 +272,6 @@ describe("the store of the subtitle", () => {
       a.frame(frame);
     }
     expect(h.playback.getState().isPlaying).toBe(true);
-    // The frames 75 to 99 use the first piece, and the frames 100 to 124 only the second one.
     expect(h.texts).toEqual(["one", "two", null]);
   });
 
@@ -348,9 +336,9 @@ describe("the store of the subtitle", () => {
     a.seeked(60);
     h.playback.getState().seekToPts(pts(62));
     expect(h.text()).toBe("one");
-    // Clear Timeline removes the result.
+    // Clear Timeline removes the results.
     h.timeline.getState().clearTimeline();
-    expect(h.results.getState().result).toBeNull();
+    expect(h.results.getState().results.size).toBe(0);
     expect(h.text()).toBeNull();
   });
 
@@ -417,19 +405,89 @@ describe("the store of the subtitle", () => {
     expect(h.text()).toBe("one");
   });
 
-  it("uses the piece that plays in a program play, and the first piece after it", async () => {
+  it("does not depend on the marked segments or on a program play", async () => {
     const h = harness();
     const a = h.show(A);
     h.storeResult();
-    // The frames 75 to 99 are in the pieces of s1 and s2. The play starts at s2.
-    h.play("program", "s2");
-    a.seeked(75);
+    // Frame 80 is in the segments s1 and s2.
+    h.play();
+    a.seeked(50);
     a.frame(80);
-    expect(h.sequence.store.getState().programRun?.piece.position).toBe(1);
-    expect(h.text()).toBe("two");
+    expect(h.text()).toBe("one");
     h.sequence.endProgramPlay();
     await settle();
     expect(h.text()).toBe("one");
+    h.timeline.getState().selectAllSegments();
+    h.timeline.getState().deleteSelectedSegments();
+    expect(h.timeline.getState().sequenceSegments).toEqual([]);
+    expect(h.text()).toBe("one");
+    expect(h.texts).toEqual(["one"]);
+  });
+
+  it("follows the audio track of the source, and shows the first subtitle again after a change back", () => {
+    const h = harness();
+    const a = h.show(A);
+    h.storeResult();
+    h.playback.getState().seekToPts(pts(60));
+    a.seeked(60);
+    expect(h.text()).toBe("one");
+    h.audioOverrides.getState().replaceOverrides({ A: SECOND_STREAM });
+    expect(h.text()).toBeNull();
+    // The new track gets a result of its own.
+    h.storeResult(
+      resultOf(A, [{ startMs: 0, endMs: 9000, text: "second" }], SECOND_STREAM),
+    );
+    expect(h.text()).toBe("second");
+    h.audioOverrides.getState().replaceOverrides({});
+    expect(h.text()).toBe("one");
+  });
+
+  it("shows the subtitle of a new result of the same video at once", () => {
+    const h = harness();
+    const a = h.show(A);
+    h.storeResult();
+    h.playback.getState().seekToPts(pts(60));
+    a.seeked(60);
+    h.storeResult(resultOf(A, [{ startMs: 0, endMs: 9000, text: "new" }]));
+    expect(h.text()).toBe("new");
+    h.storeResult(resultOf(A, []));
+    expect(h.text()).toBeNull();
+  });
+
+  it("finds the result again after the removal of the clip and its Undo", () => {
+    const h = harness();
+    const a = h.show(A);
+    h.storeResult();
+    h.playback.getState().seekToPts(pts(60));
+    a.seeked(60);
+    expect(h.text()).toBe("one");
+    h.timeline.getState().removeClip(0);
+    // The element still shows the video of the removed clip.
+    expect(h.text()).toBeNull();
+    h.timeline.getState().undo();
+    h.timeline.getState().setAttachedClip("a1");
+    expect(h.text()).toBe("one");
+  });
+
+  it("makes no key and no lookup for a frame", () => {
+    const h = harness();
+    const a = h.show(A);
+    h.storeResult();
+    h.playback.getState().seekToPts(pts(50));
+    a.seeked(50);
+    // A lookup reads these two stores, and no other part of the harness reads them.
+    const reads = [
+      vi.spyOn(h.results, "getState"),
+      vi.spyOn(h.audioOverrides, "getState"),
+    ];
+    h.playback.getState().play();
+    for (let frame = 51; frame < 110; frame += 1) {
+      a.frame(frame);
+    }
+    expect(h.text()).toBe("two");
+    for (const read of reads) {
+      expect(read).not.toHaveBeenCalled();
+    }
   });
 
   it("goes from part to part on one element with no flash", async () => {
@@ -441,10 +499,13 @@ describe("the store of the subtitle", () => {
     a.frame(99);
     await settle();
     // The seek to the start of the second part runs, and the picture of the first part stays.
-    expect(h.sequence.store.getState().programRun?.piece.position).toBe(1);
+    expect(h.sequence.store.getState().programRun?.part).toBe(2);
     expect(h.playback.getState().presentedFrame).toBeNull();
     expect(h.text()).toBe("one");
+    // Frame 75 is a frame of the same subtitle.
     a.seeked(75);
+    expect(h.text()).toBe("one");
+    a.frame(110);
     expect(h.text()).toBe("two");
     expect(h.texts).toEqual(["one", "two"]);
   });
@@ -452,7 +513,7 @@ describe("the store of the subtitle", () => {
   it("shows no text while the clip of the next part loads", async () => {
     const h = harness([a1, b1], [SEGMENTS[0], SEGMENTS[2]]);
     const a = h.show(A);
-    h.storeResult({ ...RESULT, pieces: [RESULT.pieces[0], RESULT.pieces[2]] });
+    h.storeResult();
     h.play();
     a.seeked(50);
     a.frame(99);
@@ -462,60 +523,7 @@ describe("the store of the subtitle", () => {
     expect(h.text()).toBeNull();
   });
 
-  it("asks whether the result is current only while a program play runs", () => {
-    const h = harness();
-    const a = h.show(A);
-    h.storeResult();
-    h.playback.getState().seekToPts(pts(60));
-    a.seeked(60);
-    expect(h.isResultCurrent).not.toHaveBeenCalled();
-    h.isResultCurrent.mockReturnValue(false);
-    h.play("program", "s2");
-    a.seeked(80);
-    expect(h.isResultCurrent).toHaveBeenLastCalledWith(RESULT);
-    // The result has the piece with the same ids and range.
-    expect(h.text()).toBe("two");
-  });
-
-  it("finds the text again with no new frame when the result stops being current in a program play", () => {
-    // The user recognized s2, deleted it and marked the same range again, as the segment `new`.
-    const h = harness(
-      [a1, b1],
-      [SEGMENTS[0], segment("new", "a1", 75, "a1", 125), SEGMENTS[2]],
-    );
-    const a = h.show(A);
-    h.storeResult();
-    h.play("program", "new");
-    a.seeked(80);
-    expect(h.text()).toBe("two");
-    const { presentedFrame } = h.playback.getState();
-    h.isResultCurrent.mockReturnValue(false);
-    expect(h.text()).toBe("two");
-    h.changeCurrentFact();
-    // The result has no piece with the ids of the new segment.
-    expect(h.text()).toBeNull();
-    h.isResultCurrent.mockReturnValue(true);
-    h.changeCurrentFact();
-    expect(h.text()).toBe("two");
-    expect(h.playback.getState().presentedFrame).toBe(presentedFrame);
-  });
-
-  it("does nothing at a change of such a fact with no program play", () => {
-    const h = harness();
-    const a = h.show(A);
-    h.storeResult();
-    h.playback.getState().seekToPts(pts(60));
-    a.seeked(60);
-    const readPlayback = vi.spyOn(h.playback, "getState");
-    const readResult = vi.spyOn(h.results, "getState");
-    h.changeCurrentFact();
-    expect(readPlayback).not.toHaveBeenCalled();
-    expect(readResult).not.toHaveBeenCalled();
-    expect(h.isResultCurrent).not.toHaveBeenCalled();
-    expect(h.text()).toBe("one");
-  });
-
-  it("finds the source of a clip that uses the source of another clip", () => {
+  it("shows one result on two clips of one source", () => {
     const h = harness([a1, b1, a2], SEGMENTS);
     const a = h.show(A);
     h.storeResult();

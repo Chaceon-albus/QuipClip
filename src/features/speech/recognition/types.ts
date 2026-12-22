@@ -1,9 +1,10 @@
 /**
- * The wire types of the recognition of the speech of the export (ADR 085, "The commands").
+ * The wire types of the recognition of speech (ADR 085, "The commands").
  *
- * The main window asks Rust for the subtitles of the whole export. `start_speech_recognition`
- * answers with the id of the job, and the job sends its progress and its end through a Tauri
- * channel. Rust writes them in `src-tauri/src/speech/recognition/job.rs` and
+ * The main window asks Rust for the subtitles of one whole video (ADR 091). The request has the
+ * form of an export with one piece. `start_speech_recognition` answers with the id of the job,
+ * and the job sends its progress and its end through a Tauri channel. Rust writes them in
+ * `src-tauri/src/speech/recognition/job.rs` and
  * `src-tauri/src/commands/speech_recognition.rs`.
  */
 
@@ -17,10 +18,11 @@ import type { Preset } from "@/features/settings/types";
 import type { SpeechEngine, SpeechLanguage } from "../types";
 
 /**
- * The fields of the export request that decide the audio of a recognition: the scope of the
- * measurement of loudness of the whole export, with the streams `videoAndAudio`, also for a source
- * with no audio (ADR 085, "The audio of a recognition"). The page keeps `effectiveAudio` for the
- * key of a result, and does not send it.
+ * The fields of an export request that decide its audio: the scope of the measurement of loudness
+ * (ADR 061), with the streams `videoAndAudio`, also for a source with no audio. A recognition has
+ * the scope of one whole video (`videoRecognitionScope`), and the edited video of Save Subtitles
+ * has the scope of the whole export (`editedVideoScopeOf`). The page does not send
+ * `effectiveAudio`.
  */
 export type RecognitionScope = Omit<LoudnessScope, "streams"> & {
   readonly streams: "videoAndAudio";
@@ -152,11 +154,11 @@ export class RecognitionError extends Error {
 export interface RecognitionProgress {
   /** The seconds of the audio that the worker finished, from 0 to `totalSeconds`. */
   readonly doneSeconds: number;
-  /** The seconds of the audio of the export: its expected length. */
+  /** The seconds of the audio of the request: its expected length. */
   readonly totalSeconds: number;
 }
 
-/** One cue, with its times from the first sample of the audio of the export. */
+/** One cue, with its times from the first sample of the audio of the request. */
 export interface RecognitionCue {
   /** The start, in whole milliseconds. */
   readonly startMs: number;
@@ -171,7 +173,7 @@ export interface RecognitionResult {
   /** The cues, in the order of their starts. */
   readonly cues: readonly RecognitionCue[];
   /**
-   * The start of each piece of the request in the audio of the export, in seconds, in the order
+   * The start of each piece of the request in the audio of the request, in seconds, in the order
    * of the pieces of the request.
    */
   readonly starts: readonly number[];

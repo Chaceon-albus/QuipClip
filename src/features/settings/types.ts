@@ -312,7 +312,7 @@ export type SettingsActions = {
   loadSettings: () => Promise<LoadSettingsResult | null>;
   /**
    * Reads the settings when the store has no document, for a caller that needs one, such as the
-   * open step of Export and the open of the Recognize Speech dialog. With a document, it does
+   * open step of Export and the edited video of Save Subtitles (ADR 091). With a document, it does
    * nothing. While a read of `loadSettings` runs, it waits for that read and starts no second
    * read. It resolves when the read settles, also when the read failed: the store then holds the
    * error. It rejects only when the read rejects, which happens only when a listener of the store

@@ -1,7 +1,8 @@
 /**
- * Test support for the Recognize Speech dialog and the result of a recognition: a settings
- * document with one preset, the sources of a sequence, a timeline store that holds them, and the
- * facts of the stores that the request of a recognition reads (`recognitionRequestOf`).
+ * Test support for the Recognize Speech dialog, the results of the recognitions and Save
+ * Subtitles: a settings document with one preset, the sources of a sequence, a timeline store that
+ * holds them, imported files, a result, and the facts of the stores that the edited video reads
+ * (`editedVideoOf`).
  *
  * The sequence has the clips `a1` of source `A` and `b1` of source `B`. The segment `x` lies on
  * `a1`, and the segment `y` starts on `a1` and ends on `b1`, so the export has three pieces:
@@ -14,7 +15,9 @@ import type { Preset, Settings } from "@/features/settings/types";
 import type { SequenceSource } from "@/features/timeline/sequence";
 import { createTimelineStore, type TimelineStore } from "@/features/timeline/store";
 import type { Clip, Pts, SequenceSegment, TickCount } from "@/types/project";
-import type { RecognitionStoreFacts } from "./recognitionRequestNow";
+import { recognizedAudioKey } from "@/features/speech/result/result";
+import type { SpeechRecognitionResult } from "@/features/speech/result/types";
+import type { EditedVideoFacts } from "./editedVideoRequest";
 
 export const pts = (value: string) => value as Pts;
 
@@ -89,17 +92,47 @@ export const SECOND_STREAM: AudioStreamOverride = {
   channels: 1,
 };
 
-/** An imported file with a probe that has an audio stream. */
+/**
+ * An imported file with 10 s of video at 25 fps from the PTS 0, in 1/1000, and with a probe that
+ * has an audio stream. `probe` replaces facts of the probe.
+ */
 export function testImported(
   path: string,
   size: number,
   mtime: number,
+  probe: Partial<MediaProbe> = {},
 ): ImportMediaResult {
-  const probe = {
+  const facts = {
     formatNames: ["mov", "mp4", "m4a", "3gp", "3g2", "mj2"],
     audio: PREFERRED_AUDIO,
+    videoTimeBase: { n: 1, d: 1000 },
+    videoStartPts: "0",
+    videoEndPts: "10000",
+    videoDurationTicks: "10000",
+    approximateDurationSeconds: 10,
+    avgFrameRate: { n: 25, d: 1 },
+    rFrameRate: { n: 25, d: 1 },
+    formatStartTime: null,
+    ...probe,
   } as unknown as MediaProbe;
-  return { path, fileName: path.slice(1), size, mtime, probe };
+  return { path, fileName: path.slice(1), size, mtime, probe: facts };
+}
+
+/** A result of `media` with the override `override`, with one cue unless `overrides` says else. */
+export function testResult(
+  media: ImportMediaResult,
+  overrides: Partial<SpeechRecognitionResult> = {},
+  override?: AudioStreamOverride,
+): SpeechRecognitionResult {
+  return {
+    engine: "funAsrNano",
+    language: "en",
+    audioKey: recognizedAudioKey(media, override),
+    videoStartPts: pts("0"),
+    videoTimeBase: { n: 1, d: 1000 },
+    cues: [{ startMs: 1000, endMs: 2000, text: "one" }],
+    ...overrides,
+  };
 }
 
 export function testSegment(
@@ -141,8 +174,8 @@ export function twoClipTimeline(
 /** The facts of the stores for `timeline`, with the imported files of `A` and `B`. */
 export function testFacts(
   timeline: TimelineStore,
-  overrides: Partial<RecognitionStoreFacts> = {},
-): RecognitionStoreFacts {
+  overrides: Partial<EditedVideoFacts> = {},
+): EditedVideoFacts {
   return {
     timeline: timeline.getState(),
     sources: {

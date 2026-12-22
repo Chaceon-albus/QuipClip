@@ -82,9 +82,9 @@ import {
   recognizeSpeechDialogStore,
 } from "@/components/speech/recognizeSpeechDialogController";
 import {
-  isSubtitleSaveActive,
-  subtitleSaveStore,
-} from "@/components/speech/subtitleSaveController";
+  isSaveSubtitlesDialogOpen,
+  saveSubtitlesDialogStore,
+} from "@/components/speech/saveSubtitlesDialogController";
 import { autosaveController } from "@/features/recovery/pageController";
 import type { ImportClipsReport } from "@/features/sequence/importClips";
 import { liveSegments, timelineStore } from "@/features/timeline/store";
@@ -538,12 +538,10 @@ export interface MatchPromptFacts {
   /** The Recognize Speech dialog shows (ADR 085). */
   readonly recognizeSpeechDialogOpen: boolean;
   /**
-   * A Save Subtitles runs, or its error dialog shows (ADR 085, `isSubtitleSaveActive`). A save
-   * runs until its answer reaches the page, also after Rust closed the save dialog of the system.
-   * The end of a save that failed opens the error dialog in the same change of the store, so the
-   * prompt cannot show between the save dialog and the error dialog.
+   * The Save Subtitles dialog shows (ADR 091). It stays open while a save runs, also after Rust
+   * closed the save dialog of the system, and until its answer reaches the page.
    */
-  readonly subtitleSaveActive: boolean;
+  readonly saveSubtitlesDialogOpen: boolean;
   /**
    * An open step of the export waits before it opens the export dialog, as while it checks the
    * source (`isExportOpenStepWaiting`).
@@ -573,7 +571,7 @@ export function canShowMatchPrompt(facts: MatchPromptFacts): boolean {
     !facts.exportDialogOpen &&
     !facts.autosavesDialogOpen &&
     !facts.recognizeSpeechDialogOpen &&
-    !facts.subtitleSaveActive &&
+    !facts.saveSubtitlesDialogOpen &&
     !facts.exportOpenStepWaiting &&
     !facts.nativeMenuOpen &&
     !facts.otherDialogOpen
@@ -633,7 +631,9 @@ function pageMatchPromptDependencies(): MatchPromptDependencies {
         recognizeSpeechDialogOpen: isRecognizeSpeechDialogOpen(
           recognizeSpeechDialogStore.getState(),
         ),
-        subtitleSaveActive: isSubtitleSaveActive(subtitleSaveStore.getState()),
+        saveSubtitlesDialogOpen: isSaveSubtitlesDialogOpen(
+          saveSubtitlesDialogStore.getState(),
+        ),
         exportOpenStepWaiting: isExportOpenStepWaiting(),
         nativeMenuOpen:
           nativeContextMenuState.isOpen() || nativeContextMenuState.isChoicePending(),
@@ -648,7 +648,7 @@ function pageMatchPromptDependencies(): MatchPromptDependencies {
           (next) => exportPanelStore.subscribe(next),
           (next) => autosavesDialogStore.subscribe(next),
           (next) => recognizeSpeechDialogStore.subscribe(next),
-          (next) => subtitleSaveStore.subscribe(next),
+          (next) => saveSubtitlesDialogStore.subscribe(next),
           subscribeExportOpenStep,
           (next) => segmentTrimSession.subscribe(next),
           subscribeSystemFileDialog,

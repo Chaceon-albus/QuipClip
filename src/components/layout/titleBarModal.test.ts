@@ -21,7 +21,7 @@ const NONE_OPEN: TitleBarModalInput = {
   matchPromptOpen: false,
   autosavesOpen: false,
   recognizeSpeechOpen: false,
-  subtitleSaveErrorOpen: false,
+  saveSubtitlesOpen: false,
 };
 
 const DIALOGS = Object.keys(NONE_OPEN) as (keyof TitleBarModalInput)[];
@@ -87,14 +87,12 @@ describe("presentTitleBarModal", () => {
     });
   });
 
-  it("knows the dialog of a Save Subtitles that failed alone (ADR 085)", () => {
-    expect(presentTitleBarModal({ ...NONE_OPEN, subtitleSaveErrorOpen: true })).toEqual(
-      {
-        modalOpen: true,
-        barClass: "pointer-events-auto",
-        appControlClass: "pointer-events-none",
-      },
-    );
+  it("knows the Save Subtitles dialog alone (ADR 091)", () => {
+    expect(presentTitleBarModal({ ...NONE_OPEN, saveSubtitlesOpen: true })).toEqual({
+      modalOpen: true,
+      barClass: "pointer-events-auto",
+      appControlClass: "pointer-events-none",
+    });
   });
 });
 

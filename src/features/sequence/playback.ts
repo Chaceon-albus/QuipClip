@@ -51,12 +51,7 @@ import {
 import { ptsFromBigInt, ptsToBigInt, ptsToMediaTime } from "@/lib/time";
 import type { Pts } from "@/types/project";
 import { mediaBySourceOf } from "./media";
-import {
-  programKey,
-  type ProgramAction,
-  type ProgramPart,
-  type ProgramPiece,
-} from "./programParts";
+import { programKey, type ProgramAction, type ProgramPart } from "./programParts";
 import { sequenceNominalRate, type MediaBySource } from "./virtualMedia";
 
 /**
@@ -154,15 +149,12 @@ export interface SequencePlaybackDependencies {
 
 /**
  * The program play that runs, for the interface (ADR 074): its action, the number of the part
- * that plays or loads, counted from 1, and the count of the parts of its list. `piece` is the
- * piece of the program that this part is cut from, with its position in the export order. The
- * subtitle on the preview reads it (ADR 085).
+ * that plays or loads, counted from 1, and the count of the parts of its list.
  */
 export interface ProgramRunState {
   readonly action: ProgramAction;
   readonly part: number;
   readonly count: number;
-  readonly piece: ProgramPiece;
 }
 
 /**
@@ -875,17 +867,13 @@ export function createSequencePlayback(
     }
     const part = run.index + 1;
     const count = run.parts.length;
-    const { piece } = run.parts[run.index];
-    // A new run can have the action, the part and the count of the run before it, and play
-    // another piece.
     if (
       programRunMemo === null ||
       programRunMemo.action !== run.action ||
       programRunMemo.part !== part ||
-      programRunMemo.count !== count ||
-      programRunMemo.piece !== piece
+      programRunMemo.count !== count
     ) {
-      programRunMemo = { action: run.action, part, count, piece };
+      programRunMemo = { action: run.action, part, count };
     }
     return programRunMemo;
   };

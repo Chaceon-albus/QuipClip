@@ -1,15 +1,12 @@
 /**
  * Whether the Recognize Speech dialog can start a recognition now, and with which engine and
- * language (ADR 085, "Recognize Speech…").
+ * language (ADR 085, "Recognize Speech…", and ADR 091, "The recognition of one video").
  *
- * The dialog says why it offers no Recognize in this order: the export has no segment, the
- * settings, the request cannot be built, and then the engines. With no settings document, the
- * dialog waits while the settings are read, and reports a read that failed. With a document that
- * gives no preset that the setup step of the export can use, it reports no preset. With no state
- * of the engines known, the dialog waits while the first read runs, reports a read that failed,
- * and reports no engine on a target with no speech recognition. With a state known, it reports no
- * engine when the state gives no engine with a language. A read that failed after an earlier
- * state keeps that state.
+ * The dialog says why it offers no Recognize in this order: the length of the video is not known,
+ * and then the engines. With no state of the engines known, the dialog waits while the first read
+ * runs, reports a read that failed, and reports no engine on a target with no speech recognition.
+ * With a state known, it reports no engine when the state gives no engine with a language. A read
+ * that failed after an earlier state keeps that state.
  *
  * Otherwise the engine is the engine that a recognition uses (`effectiveSpeechEngine`), and the
  * list holds the languages of that engine: Chinese, English and Japanese for `funAsrNano`, and the
@@ -44,24 +41,13 @@ import type { SupportedLanguage } from "@/i18n/types";
 
 /** Why the dialog offers no Recognize, in the order in which the dialog tests them. */
 export const RECOGNIZE_SPEECH_BLOCKS = [
-  "noSegments",
-  "loadingSettings",
-  "settingsFailed",
-  "noPreset",
-  "noRequest",
+  "noLength",
   "checkingEngines",
   "engineStateFailed",
   "noEngine",
 ] as const;
 
 export type RecognizeSpeechBlock = (typeof RECOGNIZE_SPEECH_BLOCKS)[number];
-
-/**
- * The preset of a recognition: `ready` when the settings give one, `none` when the settings
- * document gives none, and with no document known, `failed` when the settings store reports an
- * error (a read that failed) and `loading` otherwise.
- */
-export type RecognitionPresetState = "ready" | "none" | "loading" | "failed";
 
 /** One language of the list of the dialog. */
 export interface SpeechLanguageOption {
@@ -92,12 +78,8 @@ export type RecognizeSpeechAdmission =
 
 /** The facts that the admission reads. */
 export interface RecognizeSpeechFacts {
-  /** The number of the segments of the export. */
-  readonly segmentCount: number;
-  /** The state of the preset that the setup step of the export would use. */
-  readonly preset: RecognitionPresetState;
-  /** True when the request of the recognition can be built (`recognitionScope`). */
-  readonly hasRequest: boolean;
+  /** True when the length of the video is known (`recognizeSpeechVideoOf`). */
+  readonly hasLength: boolean;
   /** The state of the engines of this window. */
   readonly engines: Pick<SpeechEngineState, "status" | "phase">;
   /** The engine preference. */
@@ -136,21 +118,8 @@ export function speechLanguagesOf(
 export function admitRecognition(
   facts: RecognizeSpeechFacts,
 ): RecognizeSpeechAdmission {
-  if (facts.segmentCount === 0) {
-    return { kind: "blocked", reason: "noSegments" };
-  }
-  switch (facts.preset) {
-    case "loading":
-      return { kind: "blocked", reason: "loadingSettings" };
-    case "failed":
-      return { kind: "blocked", reason: "settingsFailed" };
-    case "none":
-      return { kind: "blocked", reason: "noPreset" };
-    case "ready":
-      break;
-  }
-  if (!facts.hasRequest) {
-    return { kind: "blocked", reason: "noRequest" };
+  if (!facts.hasLength) {
+    return { kind: "blocked", reason: "noLength" };
   }
   const { status, phase } = facts.engines;
   if (status === null) {

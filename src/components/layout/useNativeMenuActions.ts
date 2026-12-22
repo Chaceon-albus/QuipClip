@@ -92,8 +92,8 @@ export function runNativeMenuAction(payload: unknown): void {
 
 /**
  * Runs the command items of the macOS application menu that send their action: Open, Save,
- * Save As, Autosaves, Export, Export Frame, Recognize Speech and Save Subtitles. The Settings item
- * opens the Settings window in Rust. Mount it once, in the application shell.
+ * Save As, Autosaves, Export, Export Frame and Save Subtitles. The Settings item opens the Settings
+ * window in Rust. Mount it once, in the application shell.
  *
  * Only the macOS menu sends these events. On Windows the subscription exists and receives
  * nothing, which is cheaper to keep than a second platform test that could disagree with the

@@ -1,7 +1,8 @@
 //! The commands of the recognition of speech (ADR 085, "The commands").
 //!
-//! The main window asks for the subtitles of the whole export. [`start_speech_recognition`]
-//! checks the request, takes the one slot of the recognitions ([`RecognitionJobs`]), checks the
+//! The main window asks for the subtitles of one whole video, as one piece of an export with a
+//! preset that the page fixes (ADR 091). The command takes any pieces and any valid preset.
+//! [`start_speech_recognition`] checks the request, takes the one slot of the recognitions ([`RecognitionJobs`]), checks the
 //! engine of the request ([`crate::speech::recognition::engine`]), and returns at once. The job
 //! then prepares the audio as the measurement of loudness prepares it (ADR 061), on a helper
 //! thread with the time limits of ADR 050 ([`prepare_on_helper`]), with the output option
@@ -86,8 +87,8 @@ pub struct StartRecognitionRequest {
     pub pieces: Vec<ExportPieceWire>,
     /// See `ExportRequestWire::segment_count`.
     pub segment_count: u32,
-    /// The preset that the setup step of the export would use, whole. The recognition reads its
-    /// sample rate, its channels and its frame rate. It does not apply its gain.
+    /// The preset of the plan, whole. The page sends one fixed preset (ADR 091). The recognition
+    /// reads its sample rate, its channels and its frame rate. It does not apply its gain.
     pub preset: Preset,
     /// The streams of the export. Only `videoAndAudio` passes, also for a source with no audio.
     pub streams: ExportStreams,

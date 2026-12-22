@@ -1,6 +1,6 @@
 /**
- * The speech recognition of the export (ADR 085): the state of the engines, the engine
- * preference, and the engine of a recognition.
+ * The speech recognition (ADR 085): the state of the engines, the engine preference, and the
+ * engine of a recognition.
  */
 
 export * from "./types";

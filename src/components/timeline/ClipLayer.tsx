@@ -7,10 +7,11 @@
  *
  * `ClipLabels` shows the file name of each clip at the top left of its bar, with a menu that
  * shows, cancels or hides the audio envelope of the source of the clip (ADR 056), chooses the
- * audio track of a source with two or more audio streams (ADR 070), moves the clip, removes it,
- * or clears the timeline. The labels are interactive, and interactive content cannot be inside
- * the `role="slider"` element of the lane, so they are a sibling of the slider, as the segment
- * layer is.
+ * audio track of a source with two or more audio streams (ADR 070), opens the Recognize Speech
+ * dialog for the source of the clip on macOS (ADR 091), moves the clip, removes it, or clears the
+ * timeline. The labels are interactive, and interactive content cannot be inside the
+ * `role="slider"` element of the lane, so they are a sibling of the slider, as the segment layer
+ * is.
  *
  * Both read the place of each clip from the virtual axis of the timeline store, so they agree
  * with the segments and the playhead by construction: every position is a percent of the same
@@ -35,6 +36,8 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { previewPathOfMedia } from "@/components/preview/previewPath";
+import { recognizeSpeechDialog } from "@/components/speech/recognizeSpeechDialogPage";
+import { presentRecognizeSpeechMenuItem } from "@/components/speech/recognizeSpeechPresenter";
 import {
   audioOverrideStore,
   previewAudioStreamOf,
@@ -60,6 +63,7 @@ import {
   useTimelineStore,
   type TimelineStoreState,
 } from "@/features/timeline";
+import { isMacOS } from "@/lib/platform";
 import {
   audioTrackItemText,
   presentAudioTrackMenu,
@@ -234,6 +238,11 @@ export function ClipLabels({
           },
         );
         const media = sources[layout.sourceId];
+        const recognizeSpeech = presentRecognizeSpeechMenuItem(
+          isMacOS(),
+          media,
+          audioOverrides[layout.sourceId],
+        );
         return (
           <div
             key={layout.clipId}
@@ -251,6 +260,8 @@ export function ClipLabels({
                   size="sm"
                   className="pointer-events-auto z-20 h-5 max-w-full min-w-0 gap-1 rounded-sm bg-timeline-track/80 px-1 text-[11px] font-normal text-muted-foreground"
                   aria-label={t("timeline.clip.menu", { name })}
+                  // `clipMenuTrigger` finds the trigger by this attribute.
+                  data-clip-menu={layout.clipId}
                   title={name}
                 >
                   <span className="truncate">{name}</span>
@@ -270,6 +281,20 @@ export function ClipLabels({
                     media={media}
                     override={audioOverrides[layout.sourceId]}
                   />
+                )}
+                {recognizeSpeech.shown && (
+                  <DropdownMenuItem
+                    disabled={!recognizeSpeech.enabled}
+                    onSelect={() =>
+                      recognizeSpeechDialog.open({
+                        sourceId: layout.sourceId,
+                        clipId: layout.clipId,
+                        name,
+                      })
+                    }
+                  >
+                    {t("timeline.clip.recognizeSpeech")}
+                  </DropdownMenuItem>
                 )}
                 <DropdownMenuSeparator />
                 <DropdownMenuItem

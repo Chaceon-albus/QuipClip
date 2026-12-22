@@ -118,7 +118,6 @@ describe("parseNativeMenuAction", () => {
     expect(parseNativeMenuAction("openAutosaves")).toBe("openAutosaves");
     expect(parseNativeMenuAction("export")).toBe("export");
     expect(parseNativeMenuAction("exportFrame")).toBe("exportFrame");
-    expect(parseNativeMenuAction("recognizeSpeech")).toBe("recognizeSpeech");
     expect(parseNativeMenuAction("saveSubtitles")).toBe("saveSubtitles");
   });
 
@@ -128,6 +127,8 @@ describe("parseNativeMenuAction", () => {
     expect(parseNativeMenuAction("openSettings")).toBeNull();
     expect(parseNativeMenuAction("markIn")).toBeNull();
     expect(parseNativeMenuAction("undo")).toBeNull();
+    // ADR 091: the menu of a clip starts a recognition, and no item of the native menu does.
+    expect(parseNativeMenuAction("recognizeSpeech")).toBeNull();
     expect(parseNativeMenuAction("OpenMedia")).toBeNull();
     expect(parseNativeMenuAction("")).toBeNull();
     expect(parseNativeMenuAction(null)).toBeNull();
@@ -151,35 +152,9 @@ describe("planNativeMenuCommand", () => {
     });
   });
 
-  it("opens the Recognize Speech dialog only while media is open, as Export (ADR 085)", () => {
-    expect(planNativeMenuCommand("recognizeSpeech", FREE, createSnapshot())).toEqual({
-      kind: "recognizeSpeech",
-    });
-    // ADR 026: the item stays enabled, and the page ignores it with no media.
-    expect(
-      planNativeMenuCommand("recognizeSpeech", FREE, createSnapshot(null)),
-    ).toBeNull();
-    // While another dialog or a file dialog of the system is open, it does nothing, as every
-    // other item that the page runs. (Rust opens Settings with no event to the page.)
-    expect(
-      planNativeMenuCommand(
-        "recognizeSpeech",
-        { isOverlayOpen: true, isFileDialogOpen: false },
-        createSnapshot(),
-      ),
-    ).toBeNull();
-    expect(
-      planNativeMenuCommand(
-        "recognizeSpeech",
-        { isOverlayOpen: false, isFileDialogOpen: true },
-        createSnapshot(),
-      ),
-    ).toBeNull();
-  });
-
-  it("runs Save Subtitles in each state of the media, because the save tests the result (ADR 085)", () => {
-    // ADR 026: the item stays enabled. The save does nothing unless the result of the page is
-    // current (`subtitleSave.start`), so the plan has no condition of its own.
+  it("runs Save Subtitles in each state of the media, because the open of the dialog tests the results (ADR 091)", () => {
+    // ADR 026: the item stays enabled. The dialog does not open unless a video on the timeline has
+    // a subtitle (`saveSubtitlesDialog.open`), so the plan has no condition of its own.
     for (const [, snapshot] of SNAPSHOTS) {
       expect(planNativeMenuCommand("saveSubtitles", FREE, snapshot)).toEqual({
         kind: "saveSubtitles",
@@ -366,8 +341,9 @@ describe("the command items of the Rust menu", () => {
     expect(labels.get("saveProjectAs")).toBe(en.titleBar.menu.saveAs);
     expect(labels.get("openAutosaves")).toBe(en.titleBar.menu.autosaves);
     expect(labels.get("export")).toBe(en.titleBar.menu.export);
-    expect(labels.get("recognizeSpeech")).toBe(en.titleBar.menu.recognizeSpeech);
     expect(labels.get("saveSubtitles")).toBe(en.titleBar.menu.saveSubtitles);
+    // ADR 091: neither File menu has an item for a recognition.
+    expect(labels.has("recognizeSpeech")).toBe(false);
     // The title bar has no Export Frame item. The label is the name of the action in the
     // transport bar, with the ellipsis of an item that opens a dialog (ADR 069).
     expect(labels.get("exportFrame")).toBe(`${en.transport.action.exportFrame}…`);

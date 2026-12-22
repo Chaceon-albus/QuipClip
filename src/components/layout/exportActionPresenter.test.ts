@@ -254,7 +254,7 @@ describe("the export action keys", () => {
     }
   });
 
-  it("list the items of the File menu, with Save and Save As after the Open item (ADR 072), Autosaves after Save As (ADR 089), Recognize Speech after Export and Save Subtitles after it (ADR 085)", () => {
+  it("list the items of the File menu, with Save and Save As after the Open item (ADR 072), Autosaves after Save As (ADR 089), Save Subtitles after Export, and no Recognize Speech (ADR 091)", () => {
     for (const catalog of [en, zhCN]) {
       expect(Object.keys(catalog.titleBar.menu)).toEqual([
         "file",
@@ -263,12 +263,9 @@ describe("the export action keys", () => {
         "saveAs",
         "autosaves",
         "export",
-        "recognizeSpeech",
         "saveSubtitles",
       ]);
     }
-    expect(en.titleBar.menu.recognizeSpeech).toBe("Recognize Speech…");
-    expect(zhCN.titleBar.menu.recognizeSpeech).toBe("识别语音…");
     expect(en.titleBar.menu.saveSubtitles).toBe("Save Subtitles…");
     expect(zhCN.titleBar.menu.saveSubtitles).toBe("保存字幕…");
     expect(en.titleBar.menu.save).toBe("Save");
