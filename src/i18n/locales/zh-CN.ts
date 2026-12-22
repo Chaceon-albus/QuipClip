@@ -1432,6 +1432,13 @@ export const zhCN: TranslationCatalog = {
     folder: "{{name}}（{{folder}}）",
     clip: "{{name}}（第 {{number}} 个视频，{{folder}}）",
   },
+  subtitlesWindow: {
+    title: "字幕",
+    goTo: "跳转到此字幕",
+    empty: "没有字幕。",
+    readFailed: "无法读取字幕。请关闭此窗口，然后重新打开。",
+    truncated: "列表只显示前 {{limit}} 条字幕。",
+  },
   subtitleSaveError: {
     title: "无法保存字幕",
     details: {

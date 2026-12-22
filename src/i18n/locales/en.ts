@@ -2120,6 +2120,22 @@ export const en = {
     folder: "{{name}} ({{folder}})",
     clip: "{{name}} (clip {{number}}, {{folder}})",
   },
+  // The subtitle window (ADR 091), a window of its own that lists the recognized subtitles of the
+  // videos on the timeline.
+  subtitlesWindow: {
+    // The title of the window, and the accessible name of the list and of the menu of a subtitle.
+    title: "Subtitles",
+    // The one item of the menu of a subtitle. The main window goes to the start of that subtitle.
+    goTo: "Go to This Subtitle",
+    // The complete content of the window when no video on the timeline has a subtitle.
+    empty: "No subtitles.",
+    // The complete content of the window when the page could not read the list.
+    readFailed:
+      "QuipClip could not read the subtitles. Close this window and open it again.",
+    // The line at the end of a list that is not complete. {{limit}} is the number of the subtitles
+    // that the list shows, such as "100,000".
+    truncated: "The list shows only the first {{limit}} subtitles.",
+  },
   // The failures of Save Subtitles (ADR 085, ADR 011), in the Save Subtitles dialog. `title` is
   // the first line. The keys below `details` are the failure codes. The diagnostic text shows in
   // the details of the dialog, untranslated. `details.show` and `details.hide` label its
