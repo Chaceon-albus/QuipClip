@@ -365,7 +365,9 @@ pub fn run() {
             commands::export_piece_starts::export_piece_starts,
             commands::subtitles_window::open_subtitles_window,
             commands::subtitles_window::update_subtitles_window,
+            commands::subtitles_window::set_current_subtitle,
             commands::subtitles_window::read_subtitle_list,
+            commands::subtitles_window::read_current_subtitle,
             commands::subtitles_window::jump_to_subtitle,
             commands::subtitles_window::run_subtitles_shortcut,
             commands::subtitles_window::close_subtitles_window
@@ -1360,10 +1362,11 @@ mod tests {
         // The starts of the pieces for the times of the edited video
         // (`features/speech/pieceStarts/client.ts`, ADR 091). No other window holds it.
         "export_piece_starts",
-        // The open of the subtitle window and its later lists
+        // The open of the subtitle window, its later lists and its current row
         // (`features/speech/subtitlesWindow/client.ts`, ADR 091). No other window holds them.
         "open_subtitles_window",
         "update_subtitles_window",
+        "set_current_subtitle",
     ];
 
     /// The commands that the page of the Settings window calls: the settings file, its
@@ -1407,11 +1410,12 @@ mod tests {
     ];
 
     /// The commands that the page of the subtitle window calls (ADR 091,
-    /// `features/speech/subtitlesWindow/client.ts`): the read of its list, the two messages that
-    /// Rust sends on to the main window, and its own close. It cannot send a list, export, save, or
-    /// open a window.
+    /// `features/speech/subtitlesWindow/client.ts`): the reads of its list and of its current row,
+    /// the two messages that Rust sends on to the main window, and its own close. It cannot send a
+    /// list or a current row, export, save, or open a window.
     const SUBTITLES_WINDOW_COMMANDS: &[&str] = &[
         "read_subtitle_list",
+        "read_current_subtitle",
         "jump_to_subtitle",
         "run_subtitles_shortcut",
         "close_subtitles_window",
@@ -1458,7 +1462,7 @@ mod tests {
         // Only the main window reads and writes a project file (ADR 072), only the main window
         // has the recovery (ADR 073) and its autosave entries (ADR 089), and only the main window
         // saves subtitles (ADR 085, ADR 038), reads the starts of the pieces for them, and sends
-        // the lists of the subtitle window (ADR 091).
+        // the lists and the current row of the subtitle window (ADR 091).
         for command in [
             "load_project",
             "save_project",
@@ -1473,6 +1477,7 @@ mod tests {
             "export_piece_starts",
             "open_subtitles_window",
             "update_subtitles_window",
+            "set_current_subtitle",
         ] {
             assert!(MAIN_WINDOW_COMMANDS.contains(&command), "{command}");
             assert!(!SETTINGS_WINDOW_COMMANDS.contains(&command), "{command}");
@@ -1561,7 +1566,7 @@ mod tests {
     #[test]
     fn the_subtitle_window_holds_only_the_permissions_that_its_page_uses() {
         // The list of ADR 091: the listeners, the localized title, the theme of the system title
-        // bar, the show and the focus after the first render, and its four commands. It holds no
+        // bar, the show and the focus after the first render, and its five commands. It holds no
         // `core:default`, no destroy and no emit, for the reasons of the Settings window.
         let mut expected: Vec<String> = [
             "core:event:allow-listen",

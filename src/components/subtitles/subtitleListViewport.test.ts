@@ -77,8 +77,12 @@ function setUp(heightOf: (item: number) => number = unevenHeight) {
     return result;
   };
 
-  const detach = viewport.attach(port);
-  draw();
+  const attach = () => {
+    const release = viewport.attach(port);
+    draw();
+    return release;
+  };
+  const detach = attach();
   setScrollTop.mockClear();
   return {
     viewport,
@@ -86,6 +90,7 @@ function setUp(heightOf: (item: number) => number = unevenHeight) {
     measured,
     setScrollTop,
     draw,
+    attach,
     detach,
     places,
     place: (item: number) => places().get(item),
@@ -734,6 +739,228 @@ describe("a key while the user scrolls", () => {
     page.settle();
     expect(page.place(page.visible()[0])).toBe(top);
     expect(isInView(page, 100)).toBe(false);
+  });
+});
+
+describe("showAtQuarter", () => {
+  it("puts a far row at a quarter of the height when the estimates are wrong", () => {
+    const page = setUp();
+    page.show([testGroup("a", testRows(5000, "Yes."))]);
+    for (const row of [4000, 100, 101, 2500]) {
+      page.viewport.showAtQuarter(row);
+      page.draw();
+      expect(page.place(row), String(row)).toBe(75);
+      expectFilled(page);
+    }
+  });
+
+  it("uses a whole number of pixels, and the height of the window that the list has now", () => {
+    const page = setUp();
+    page.show([testGroup("a", testRows(5000, "Yes."))]);
+    page.resize(400, 303);
+    page.viewport.showAtQuarter(300);
+    // The goal waits for the commit, and the window gets its new size before that.
+    page.resize(400, 402);
+    expect(page.place(300)).toBe(100);
+  });
+
+  it("stops at the two ends of the list", () => {
+    const page = setUp();
+    page.show([testGroup("a", testRows(5000, "Yes."), "a.mp4")]);
+    page.viewport.showAtQuarter(4999);
+    page.draw();
+    expect((page.place(5000) ?? 0) + unevenHeight(5000)).toBe(page.size.height);
+    page.viewport.showAtQuarter(0);
+    page.draw();
+    expect(page.scrollTop()).toBe(0);
+  });
+
+  it("goes to the row before the list is on the page", () => {
+    const page = setUp();
+    page.detach();
+    page.viewport.setModel(modelOf([testGroup("a", testRows(5000, "Yes."))]));
+    page.viewport.showAtQuarter(200);
+    page.attach();
+    expect(page.place(200)).toBe(75);
+  });
+
+  it("wins over the row of a key that waits for the end of a scroll", () => {
+    const page = setUp();
+    page.show([testGroup("a", testRows(5000, "Yes."))]);
+    page.wheelBy(100);
+    page.reveal(4000);
+    page.viewport.showAtQuarter(100);
+    page.draw();
+    page.settle();
+    expect(page.place(100)).toBe(75);
+  });
+});
+
+describe("rowView", () => {
+  it("tells whether a row is completely, partly or not in view", () => {
+    const page = setUp(() => ESTIMATE);
+    page.show([testGroup("a", testRows(100, "Yes."))]);
+    const views = (...rows: number[]) => rows.map((row) => page.viewport.rowView(row));
+    // The rows 0 to 8 fit in 300 pixels, and the row 9 shows 12 pixels.
+    expect(views(0, 8, 9, 10)).toEqual(["all", "all", "part", "none"]);
+    page.scrollTo(ESTIMATE + 1);
+    expect(views(0, 1, 2, 9, 10, 11)).toEqual([
+      "none",
+      "part",
+      "all",
+      "all",
+      "part",
+      "none",
+    ]);
+    page.scrollTo(ESTIMATE);
+    expect(views(0, 1)).toEqual(["none", "all"]);
+  });
+
+  it("is a part for a row that fills the window", () => {
+    const page = setUp(() => 1000);
+    page.show([testGroup("a", testRows(100, "Yes."))]);
+    page.scrollTo(300);
+    expect(page.viewport.rowView(0)).toBe("part");
+    expect(page.viewport.rowView(1)).toBe("none");
+  });
+
+  it("takes a movement whose event did not come, and shows the items of that place", () => {
+    const page = setUp();
+    page.show([testGroup("a", testRows(5000, "Yes."))]);
+    page.moveElement(80_000);
+    expect(page.viewport.rowView(0)).toBe("none");
+    page.draw();
+    expectFilled(page);
+  });
+
+  it("keeps the end of a drag whose event did not come", () => {
+    const page = setUp();
+    page.show([testGroup("a", testRows(5000, "Yes."))]);
+    page.drag(4_000);
+    page.moveElement(page.drawn().height - page.size.height);
+    page.viewport.rowView(0);
+    page.draw();
+    page.viewport.scrolled();
+    page.draw();
+    expect((page.place(4999) ?? 0) + unevenHeight(4999)).toBe(page.size.height);
+  });
+});
+
+describe("the report of a scroll of the user", () => {
+  const setUpWatch = () => {
+    const page = setUp();
+    const events: string[] = [];
+    page.show([testGroup("a", testRows(5000, "Yes."))]);
+    page.viewport.watch((event) => {
+      if (event !== "measured") {
+        // The place of the scroll counts already when the report comes.
+        events.push(`${event} ${page.viewport.rowView(0)}`);
+      }
+    });
+    return { page, events };
+  };
+
+  it("comes for each movement, and one time at its end", () => {
+    const { page, events } = setUpWatch();
+    expect(page.viewport.isScrolling()).toBe(false);
+    page.wheelBy(10);
+    page.wheelBy(500);
+    expect(page.viewport.isScrolling()).toBe(true);
+    page.viewport.scrolled();
+    expect(events).toEqual(["moved part", "moved none"]);
+    page.settle();
+    expect(page.viewport.isScrolling()).toBe(false);
+    expect(events).toEqual(["moved part", "moved none", "stopped none"]);
+  });
+
+  it("does not come for a scroll of the module", () => {
+    const { page, events } = setUpWatch();
+    page.reveal(400);
+    page.viewport.scrolled();
+    page.viewport.showAtQuarter(100);
+    page.draw();
+    page.viewport.scrolled();
+    page.resize(300, 500);
+    page.show([testGroup("a", testRows(400, "Yes."))]);
+    page.viewport.scrolled();
+    expect(events).toEqual([]);
+  });
+
+  it("does not end while a movement goes on without an event", () => {
+    const { page, events } = setUpWatch();
+    page.wheelBy(500);
+    page.moveElement(600);
+    page.settle();
+    expect(events).toEqual(["moved none", "moved none"]);
+    page.settle();
+    expect(events[2]).toBe("stopped none");
+  });
+
+  it("ends after the row of a key shows again", () => {
+    const { page, events } = setUpWatch();
+    page.wheelBy(500);
+    page.reveal(0);
+    page.wheelBy(900);
+    page.settle();
+    expect(events).toEqual(["moved none", "moved none", "stopped all"]);
+  });
+});
+
+describe("the report of the measured list", () => {
+  /** Keeps the place of the row 20 at each report, and the answer of `isMeasured` then. */
+  const setUpWatch = () => {
+    const page = setUp();
+    const reports: { place: number | undefined; isMeasured: boolean }[] = [];
+    page.viewport.watch((event) => {
+      if (event === "measured") {
+        reports.push({ place: page.place(20), isMeasured: page.viewport.isMeasured() });
+      }
+    });
+    return { page, reports };
+  };
+
+  it("comes one time after a change, when the rows have their last place", () => {
+    const { page, reports } = setUpWatch();
+    page.viewport.setModel(modelOf([testGroup("a", testRows(5000, "Yes."))]));
+    expect(page.viewport.isMeasured()).toBe(false);
+    expect(reports).toEqual([]);
+    page.draw();
+    expect(page.passes()).toBeGreaterThan(1);
+    expect(page.viewport.isMeasured()).toBe(true);
+    // The rows 0 to 19 are above the row 20.
+    const place = Array.from({ length: 20 }, (_, item) => unevenHeight(item)).reduce(
+      (sum, height) => sum + height,
+      0,
+    );
+    expect(reports).toEqual([{ place, isMeasured: true }]);
+
+    page.viewport.showAtQuarter(20);
+    expect(page.viewport.isMeasured()).toBe(false);
+    page.draw();
+    expect(reports.slice(1)).toEqual([{ place: 75, isMeasured: true }]);
+  });
+
+  it("comes after a new width, and not for a detached list", () => {
+    const { page, reports } = setUpWatch();
+    page.show([testGroup("a", testRows(50, "Yes."))]);
+    reports.length = 0;
+    page.resize(300, 300);
+    expect(reports).toHaveLength(1);
+
+    page.detach();
+    expect(page.viewport.isMeasured()).toBe(false);
+    page.show([testGroup("a", testRows(60, "Yes."))]);
+    expect(reports).toHaveLength(1);
+    expect(page.viewport.isMeasured()).toBe(false);
+    page.attach();
+    expect(reports).toHaveLength(2);
+    expect(page.viewport.isMeasured()).toBe(true);
+  });
+
+  it("comes for an empty list", () => {
+    const { page, reports } = setUpWatch();
+    page.show([]);
+    expect(reports).toHaveLength(1);
   });
 });
 

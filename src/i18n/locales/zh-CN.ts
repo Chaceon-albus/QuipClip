@@ -1439,6 +1439,7 @@ export const zhCN: TranslationCatalog = {
   subtitlesWindow: {
     title: "字幕",
     goTo: "跳转到此字幕",
+    showCurrent: "显示当前字幕",
     empty: "没有字幕。",
     readFailed: "无法读取字幕。请关闭此窗口，然后重新打开。",
     truncated: "列表只显示前 {{limit}} 条字幕。",

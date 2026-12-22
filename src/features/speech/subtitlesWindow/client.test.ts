@@ -4,8 +4,10 @@ import {
   closeSubtitlesWindow,
   jumpToSubtitle,
   openSubtitlesWindow,
+  readCurrentSubtitle,
   readSubtitleList,
   runSubtitlesShortcut,
+  setCurrentSubtitle,
   subtitlesWindowFailureOfError,
   updateSubtitlesWindow,
 } from "./client";
@@ -52,7 +54,12 @@ function asInvoke(mock: ReturnType<typeof invokeWith>): InvokeFn {
 const CLIENTS: readonly [string, (invoke: InvokeFn) => Promise<unknown>][] = [
   ["open_subtitles_window", (invoke) => openSubtitlesWindow(LIST, invoke)],
   ["update_subtitles_window", (invoke) => updateSubtitlesWindow(LIST, invoke)],
+  [
+    "set_current_subtitle",
+    (invoke) => setCurrentSubtitle({ revision: 7, row: 0 }, invoke),
+  ],
   ["read_subtitle_list", (invoke) => readSubtitleList(invoke)],
+  ["read_current_subtitle", (invoke) => readCurrentSubtitle(invoke)],
   ["jump_to_subtitle", (invoke) => jumpToSubtitle({ revision: 7, row: 0 }, invoke)],
   [
     "run_subtitles_shortcut",
@@ -118,6 +125,49 @@ describe("updateSubtitlesWindow", () => {
       await expect(
         updateSubtitlesWindow(LIST, asInvoke(invokeWith(answer))),
       ).resolves.toEqual({
+        kind: "failed",
+        failure: { code: "invalidResponse", detail: null },
+      });
+    }
+  });
+});
+
+describe("setCurrentSubtitle", () => {
+  it("sends the row or no row, and tells whether a window is open", async () => {
+    const invoke = invokeWith(true);
+    const wide = { revision: 7, row: 3, clipId: "clip-1" };
+    await expect(setCurrentSubtitle(wide, asInvoke(invoke))).resolves.toEqual({
+      kind: "updated",
+    });
+    await setCurrentSubtitle({ revision: 7, row: null }, asInvoke(invoke));
+    expect(invoke.mock.calls).toEqual([
+      ["set_current_subtitle", { current: { revision: 7, row: 3 } }],
+      ["set_current_subtitle", { current: { revision: 7, row: null } }],
+    ]);
+    await expect(
+      setCurrentSubtitle({ revision: 7, row: 0 }, asInvoke(invokeWith(false))),
+    ).resolves.toEqual({ kind: "noWindow" });
+    await expect(
+      setCurrentSubtitle({ revision: 7, row: 0 }, asInvoke(invokeWith(null))),
+    ).resolves.toEqual({
+      kind: "failed",
+      failure: { code: "invalidResponse", detail: null },
+    });
+  });
+});
+
+describe("readCurrentSubtitle", () => {
+  it("reads the stored row, or null when there is none", async () => {
+    for (const current of [{ revision: 7, row: 3 }, { revision: 7, row: null }, null]) {
+      await expect(readCurrentSubtitle(asInvoke(invokeWith(current)))).resolves.toEqual(
+        { kind: "current", current },
+      );
+    }
+  });
+
+  it("answers invalidResponse for an answer of another shape", async () => {
+    for (const answer of [undefined, 3, { revision: 7 }]) {
+      await expect(readCurrentSubtitle(asInvoke(invokeWith(answer)))).resolves.toEqual({
         kind: "failed",
         failure: { code: "invalidResponse", detail: null },
       });

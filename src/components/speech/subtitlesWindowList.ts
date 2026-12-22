@@ -3,8 +3,10 @@
  * result with a cue, in the order of the timeline, and the rows of each clip.
  *
  * - `subtitleListFactsOf` reads the facts that decide the list. `sameSubtitleListFacts` compares
- *   two of them, so the main window sends a new list only after a change that the list shows.
+ *   two of them, so the main window sends a list only after a change that the list shows, or after
+ *   the last list failed.
  * - `subtitleGroupsOf` makes the rows.
+ * - `subtitleRowAt` finds the cue of a row, and `subtitleRowOf` the row of a cue.
  *
  * The label of a row is the start of the cue on the timeline, in the timecode format of the ruler.
  * Its rounding is the rounding of the jump: with an exact frame grid, the label names the nominal
@@ -45,6 +47,7 @@ import {
   type TimecodeDisplay,
 } from "@/lib/timecode";
 import type { Clip } from "@/types/project";
+import type { CurrentCue } from "@/components/preview/subtitleTextStep";
 import { cueStartOf, type CueStartProbe } from "./subtitleCueStart";
 
 /** The state of the stores that decides the list. */
@@ -226,6 +229,28 @@ export function subtitleRowAt(
       return { clipId, row: found };
     }
     index -= rows.length;
+  }
+  return null;
+}
+
+/**
+ * The number of the row of `current` in the list of `facts`, or null when the list has no such row:
+ * the clip is not in it, it shows another result of the clip, or the list was cut before the row.
+ */
+export function subtitleRowOf(
+  facts: SubtitleListFacts,
+  groups: readonly SubtitleGroup[],
+  { clipId, result, cue }: CurrentCue,
+): number | null {
+  let first = 0;
+  for (const [index, group] of groups.entries()) {
+    // The groups are in the order of the clips of the facts.
+    if (group.clipId === clipId) {
+      return facts.clips[index]?.result === result && cue < group.rows.length
+        ? first + cue
+        : null;
+    }
+    first += group.rows.length;
   }
   return null;
 }

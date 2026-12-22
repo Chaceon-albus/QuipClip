@@ -1,19 +1,29 @@
 /**
  * The commands of the subtitle window (ADR 091, "The messages").
  *
- * The main window calls `openSubtitlesWindow` and `updateSubtitlesWindow`. The page of the subtitle
- * window calls the other four. No client throws: each one answers with its result, or with the
- * failure in the codes of `types.ts`.
+ * The main window calls `openSubtitlesWindow`, `updateSubtitlesWindow` and `setCurrentSubtitle`.
+ * The page of the subtitle window calls the other five. No client throws: each one answers with its
+ * result, or with the failure in the codes of `types.ts`.
  *
  * Each client calls Rust before it returns, and `jump_to_subtitle` and `run_subtitles_shortcut` are
  * synchronous commands. So the main window gets the jumps and the actions in the order in which
  * Rust gets the calls, and the page does not wait for an answer before the next call.
  */
 
-import { BACKEND_COMMANDS, invokeCommand, type InvokeFn } from "@/lib/ipc";
-import { encodeSubtitleList, parseSubtitleList } from "./protocol";
+import {
+  BACKEND_COMMANDS,
+  invokeCommand,
+  type BackendCommand,
+  type InvokeFn,
+} from "@/lib/ipc";
+import {
+  encodeSubtitleList,
+  parseCurrentSubtitle,
+  parseSubtitleList,
+} from "./protocol";
 import {
   BACKEND_SUBTITLES_WINDOW_ERROR_CODES,
+  type CurrentSubtitle,
   type SubtitleJump,
   type SubtitleList,
   type SubtitlesShortcut,
@@ -31,16 +41,22 @@ export type OpenSubtitlesWindowResult =
   /** The window is open: a new one, or the one that was open. */
   { readonly kind: "opened" } | SubtitlesWindowFailed;
 
+/** The answer to a new list and to a new current row. */
 export type UpdateSubtitlesWindowResult =
-  /** The window is open, and it shows this list or a newer one. */
+  /** The window is open. Rust has this list or a newer one, or this row. */
   | { readonly kind: "updated" }
-  /** No window is open, so Rust kept no list. */
+  /** No window is open, so Rust kept nothing. */
   | { readonly kind: "noWindow" }
   | SubtitlesWindowFailed;
 
 export type ReadSubtitleListResult =
   /** The stored list, or null when Rust has none. */
   { readonly kind: "list"; readonly list: SubtitleList | null } | SubtitlesWindowFailed;
+
+export type ReadCurrentSubtitleResult =
+  /** The stored current row, or null when Rust has none. */
+  | { readonly kind: "current"; readonly current: CurrentSubtitle | null }
+  | SubtitlesWindowFailed;
 
 /** The answer of a command that has no result of its own. */
 export type SubtitlesWindowCallResult =
@@ -105,17 +121,14 @@ export async function openSubtitlesWindow(
   }
 }
 
-/** Sends a new list to the open subtitle window. */
-export async function updateSubtitlesWindow(
-  list: SubtitleList,
-  invoke?: InvokeFn,
+/** Calls a command that answers whether a window is open. */
+async function sendToOpenWindow(
+  command: BackendCommand,
+  args: Record<string, unknown>,
+  invoke: InvokeFn | undefined,
 ): Promise<UpdateSubtitlesWindowResult> {
   try {
-    const open = await invokeCommand<unknown>(
-      BACKEND_COMMANDS.UPDATE_SUBTITLES_WINDOW,
-      { list: encodeSubtitleList(list) },
-      invoke,
-    );
+    const open = await invokeCommand<unknown>(command, args, invoke);
     if (typeof open !== "boolean") {
       return INVALID_RESPONSE;
     }
@@ -123,6 +136,30 @@ export async function updateSubtitlesWindow(
   } catch (error) {
     return failedWith(error);
   }
+}
+
+/** Sends a new list to the open subtitle window. */
+export function updateSubtitlesWindow(
+  list: SubtitleList,
+  invoke?: InvokeFn,
+): Promise<UpdateSubtitlesWindowResult> {
+  return sendToOpenWindow(
+    BACKEND_COMMANDS.UPDATE_SUBTITLES_WINDOW,
+    { list: encodeSubtitleList(list) },
+    invoke,
+  );
+}
+
+/** Sends the row of the current subtitle to the open subtitle window. */
+export function setCurrentSubtitle(
+  { revision, row }: CurrentSubtitle,
+  invoke?: InvokeFn,
+): Promise<UpdateSubtitlesWindowResult> {
+  return sendToOpenWindow(
+    BACKEND_COMMANDS.SET_CURRENT_SUBTITLE,
+    { current: { revision, row } },
+    invoke,
+  );
 }
 
 /** Reads the stored list, for the page of the subtitle window. */
@@ -140,6 +177,26 @@ export async function readSubtitleList(
     }
     const list = parseSubtitleList(answer);
     return list === null ? INVALID_RESPONSE : { kind: "list", list };
+  } catch (error) {
+    return failedWith(error);
+  }
+}
+
+/** Reads the stored current row, for the page of the subtitle window. */
+export async function readCurrentSubtitle(
+  invoke?: InvokeFn,
+): Promise<ReadCurrentSubtitleResult> {
+  try {
+    const answer = await invokeCommand<unknown>(
+      BACKEND_COMMANDS.READ_CURRENT_SUBTITLE,
+      undefined,
+      invoke,
+    );
+    if (answer === null) {
+      return { kind: "current", current: null };
+    }
+    const current = parseCurrentSubtitle(answer);
+    return current === null ? INVALID_RESPONSE : { kind: "current", current };
   } catch (error) {
     return failedWith(error);
   }

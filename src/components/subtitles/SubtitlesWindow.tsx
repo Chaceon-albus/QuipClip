@@ -11,6 +11,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import {
   readSubtitleList,
+  startCurrentSubtitleListener,
   startSubtitleListListener,
 } from "@/features/speech/subtitlesWindow";
 import { SubtitleList } from "./SubtitleList";
@@ -116,7 +117,8 @@ function SubtitleRowMenu({
  * has no title and no close control. The page has no part in the close of the window.
  *
  * The window starts hidden, and the view shows it after its first render. The view reads the list
- * when it listens for new lists, so it misses none (`startSubtitleListListener`).
+ * and the current row when it listens for new ones, so it misses none (`startSubtitleListListener`
+ * and `startCurrentSubtitleListener`).
  */
 export function SubtitlesWindow() {
   const { t, i18n } = useTranslation();
@@ -153,11 +155,19 @@ export function SubtitlesWindow() {
     [controller],
   );
 
+  useEffect(
+    () => startCurrentSubtitleListener({ onCurrent: controller.showCurrent }),
+    [controller],
+  );
+
   // The keys work wherever the focus is. The capture phase on the window comes before each other
   // handler, as in the key layer of the main window (ADR 021).
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (controller.pressKey(event)) {
+      // The button Show Current Subtitle is the only button of the page.
+      const isOnButton =
+        event.target instanceof Element && event.target.closest("button") !== null;
+      if (controller.pressKey(event, isOnButton)) {
         event.preventDefault();
         event.stopPropagation();
       }

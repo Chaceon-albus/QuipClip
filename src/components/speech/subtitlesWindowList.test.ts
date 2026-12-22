@@ -12,6 +12,7 @@ import {
   subtitleGroupsOf,
   subtitleListFactsOf,
   subtitleRowAt,
+  subtitleRowOf,
   type SubtitleListState,
 } from "./subtitlesWindowList";
 import {
@@ -212,6 +213,75 @@ describe("the list of the subtitles", () => {
       rows: [MAX_SUBTITLE_ROWS],
       truncated: true,
     });
+  });
+});
+
+describe("subtitleRowOf", () => {
+  const clips = [...TWO_CLIPS, { id: "a2", sourceId: "A" }];
+  const facts = factsOf(stateOf(clips));
+  const { groups } = subtitleGroupsOf(facts);
+  const rowOf = (clipId: string, cue: number, result = RESULT_A) =>
+    subtitleRowOf(facts, groups, { clipId, result, cue });
+
+  it("is the number that finds the cue again, also for two clips of one source", () => {
+    expect([rowOf("a1", 0), rowOf("a1", 1)]).toEqual([0, 1]);
+    expect(rowOf("b1", 0, RESULT_B)).toBe(2);
+    expect([rowOf("a2", 0), rowOf("a2", 1)]).toEqual([3, 4]);
+    expect(subtitleRowAt(groups, 4)).toMatchObject({
+      clipId: "a2",
+      row: { text: "one" },
+    });
+  });
+
+  it("is null for a clip or a result that the list does not have", () => {
+    expect(rowOf("a3", 0)).toBeNull();
+    expect(rowOf("a1", 0, { ...RESULT_A })).toBeNull();
+    // The clip a1 has no result now, so the first group is the one of b1.
+    const fewer = factsOf(stateOf(TWO_CLIPS, { results: resultsOf(RESULT_B) }));
+    const list = subtitleGroupsOf(fewer);
+    expect(
+      subtitleRowOf(fewer, list.groups, { clipId: "a1", result: RESULT_A, cue: 0 }),
+    ).toBeNull();
+    expect(
+      subtitleRowOf(fewer, list.groups, { clipId: "b1", result: RESULT_B, cue: 0 }),
+    ).toBe(0);
+  });
+
+  it("is null for a cue after the end of a list that was cut", () => {
+    const long = testResult(A, {
+      cues: Array.from({ length: MAX_SUBTITLE_ROWS - 1 }, (_, index) => ({
+        startMs: index * 10,
+        endMs: index * 10 + 10,
+        text: "x",
+      })),
+    });
+    const cut = factsOf(
+      stateOf([...TWO_CLIPS, { id: "a2", sourceId: "A" }], {
+        results: resultsOf(long, RESULT_B),
+      }),
+    );
+    const list = subtitleGroupsOf(cut);
+    expect(list.truncated).toBe(true);
+    const last = MAX_SUBTITLE_ROWS - 2;
+    const at = (clipId: string, result: SpeechRecognitionResult, cue: number) =>
+      subtitleRowOf(cut, list.groups, { clipId, result, cue });
+    expect(at("a1", long, last)).toBe(last);
+    expect(at("b1", RESULT_B, 0)).toBe(last + 1);
+    expect(at("a2", long, 0)).toBeNull();
+    const longer = factsOf(
+      stateOf([{ id: "b1", sourceId: "B" }, ...clips.slice(0, 1)], {
+        results: resultsOf(
+          testResult(A, { cues: [...long.cues, ...RESULT_A.cues] }),
+          RESULT_B,
+        ),
+      }),
+    );
+    const cutInside = subtitleGroupsOf(longer);
+    const result = longer.clips[1]?.result ?? RESULT_A;
+    const inside = (cue: number) =>
+      subtitleRowOf(longer, cutInside.groups, { clipId: "a1", result, cue });
+    expect(inside(last)).toBe(MAX_SUBTITLE_ROWS - 1);
+    expect(inside(last + 1)).toBeNull();
   });
 });
 

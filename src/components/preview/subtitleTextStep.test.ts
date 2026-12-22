@@ -1,4 +1,4 @@
-/** Which subtitle shows after each change of the playback (ADR 085, ADR 091). */
+/** The subtitle and the current cue after each change of the playback (ADR 085, ADR 091). */
 
 import { describe, expect, it } from "vitest";
 import type { SpeechRecognitionResult } from "@/features/speech/result";
@@ -25,6 +25,8 @@ const RESULT: SpeechRecognitionResult = {
     { startMs: 1200, endMs: 1600, text: "two" },
   ],
 };
+
+const CLIP = { clipId: "a1", result: RESULT };
 
 const PLAYBACK: SubtitlePlayback = {
   presentedFrame: null,
@@ -60,11 +62,7 @@ function step(
   playback: SubtitlePlayback,
   more: Partial<Omit<SubtitleStepInput, "playback">> = {},
 ): SubtitleTextState {
-  return stepSubtitleText(previous, {
-    playback,
-    result: RESULT,
-    ...more,
-  });
+  return stepSubtitleText(previous, { playback, clip: CLIP, ...more });
 }
 
 /** The state with frame 10 on screen, the first frame of "one". */
@@ -124,6 +122,50 @@ describe("the subtitle during a seek", () => {
   });
 });
 
+describe("the current cue", () => {
+  /** Frame 25, in the pause between the two cues. */
+  const PAUSE = step(ONE, onFrame(25));
+
+  it("is the last cue that starts at or before the frame", () => {
+    expect(step(NO_SUBTITLE, onFrame(9))).toBe(NO_SUBTITLE);
+    expect(ONE.current).toEqual({ clipId: "a1", result: RESULT, cue: 0 });
+    expect(PAUSE.text).toBeNull();
+    expect(PAUSE.current).toBe(ONE.current);
+    expect(step(PAUSE, onFrame(30)).current?.cue).toBe(1);
+    expect(step(PAUSE, onFrame(200)).current?.cue).toBe(1);
+    expect(step(PAUSE, onFrame(5)).current).toBeNull();
+  });
+
+  it("gives the state before it for a frame with the same cue and the same text", () => {
+    expect(step(ONE, onFrame(11))).toBe(ONE);
+    expect(step(PAUSE, onFrame(26, { seekTargetSeconds: 1 }))).toBe(PAUSE);
+  });
+
+  it("stays during a seek, also from a pause between two cues", () => {
+    expect(step(ONE, seeking())).toBe(ONE);
+    expect(step(PAUSE, seeking())).toBe(PAUSE);
+    expect(step(PAUSE, PLAYBACK)).toBe(NO_SUBTITLE);
+  });
+
+  it("keeps its clip during a seek to another clip of the same source", () => {
+    const other = { clip: { clipId: "a2", result: RESULT } };
+    const during = step(ONE, seeking(), other);
+    expect(during.current?.clipId).toBe("a1");
+    // The new clip shows the same cue, and it is another row of the list.
+    expect(step(during, onFrame(11), other)).toMatchObject({
+      text: "one",
+      current: { clipId: "a2", cue: 0 },
+    });
+  });
+
+  it("is a new one after a new result with the same cue", () => {
+    const next = { clipId: "a1", result: { ...RESULT } };
+    const after = step(ONE, onFrame(10), { clip: next });
+    expect(after.current).not.toBe(ONE.current);
+    expect(after.current?.result).toBe(next.result);
+  });
+});
+
 type Change = readonly [
   name: string,
   playback: Partial<SubtitlePlayback>,
@@ -140,11 +182,11 @@ describe("the end of the subtitle", () => {
     ["the calibration starts again", { calibrationStatus: "calibrating" }, {}],
     ["a decode stall", { decodeStall: { atSeconds: 1 } }, {}],
     ["a recalibration", { isRecalibrating: true }, {}],
-    ["the source has no result", {}, { result: null }],
+    ["the source has no result", {}, { clip: null }],
   ];
 
   it.each(ends)("%s, with a frame and with no frame", (_name, playback, more) => {
-    expect(step(ONE, onFrame(11, playback), more).text).toBeNull();
+    expect(step(ONE, onFrame(11, playback), more)).toBe(NO_SUBTITLE);
     const after = step(ONE, seeking(playback), more);
     // The state holds nothing of the text before, so it does not keep a removed result.
     expect(after).toBe(NO_SUBTITLE);
@@ -154,13 +196,13 @@ describe("the end of the subtitle", () => {
   const replacements: readonly Change[] = [
     ["another file", { attachedSourceRevisionKey: "/b.mp4" }, {}],
     ["a new element for the same file", { reloadGeneration: 1 }, {}],
-    ["another result", {}, { result: { ...RESULT } }],
+    ["another result", {}, { clip: { clipId: "a1", result: { ...RESULT } } }],
   ];
 
   it.each(replacements)(
     "%s, while a seek with no frame is pending",
     (_name, playback, more) => {
-      expect(step(ONE, seeking(playback), more).text).toBeNull();
+      expect(step(ONE, seeking(playback), more)).toBe(NO_SUBTITLE);
     },
   );
 
@@ -169,6 +211,7 @@ describe("the end of the subtitle", () => {
       ...RESULT,
       cues: [{ startMs: 0, endMs: 4000, text: "new" }],
     };
-    expect(step(ONE, onFrame(10), { result: next }).text).toBe("new");
+    const clip = { clipId: "a1", result: next };
+    expect(step(ONE, onFrame(10), { clip }).text).toBe("new");
   });
 });

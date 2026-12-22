@@ -2137,6 +2137,9 @@ export const en = {
     title: "Subtitles",
     // The one item of the menu of a subtitle. The main window goes to the start of that subtitle.
     goTo: "Go to This Subtitle",
+    // The button over the lower edge of the list, while the user reads another part of the list. It
+    // scrolls the list to the subtitle at the playhead, which has a mark. The playhead stays.
+    showCurrent: "Show Current Subtitle",
     // The complete content of the window when no video on the timeline has a subtitle.
     empty: "No subtitles.",
     // The complete content of the window when the page could not read the list.

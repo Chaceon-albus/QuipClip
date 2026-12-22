@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   encodeSubtitleList,
+  parseCurrentSubtitle,
   parseSubtitleJump,
   parseSubtitleList,
   parseSubtitlesShortcut,
@@ -102,6 +103,33 @@ describe("the JSON of a list", () => {
       withRow([0, 900, "00:01:00:00", null]),
     ]) {
       expect(parseSubtitleList(value), JSON.stringify(value)).toBeNull();
+    }
+  });
+});
+
+describe("parseCurrentSubtitle", () => {
+  it("takes a revision with the number of a row or with no row", () => {
+    for (const row of [0, 99_999, null]) {
+      expect(parseCurrentSubtitle({ revision: 5, row })).toStrictEqual({
+        revision: 5,
+        row,
+      });
+    }
+  });
+
+  it("refuses each other shape", () => {
+    for (const value of [
+      null,
+      [5, 0],
+      { revision: 5 },
+      { row: 0 },
+      { revision: 5, row: -1 },
+      { revision: 5, row: 0.5 },
+      { revision: 5, row: 100_000 },
+      { revision: -1, row: null },
+      { revision: "5", row: 0 },
+    ]) {
+      expect(parseCurrentSubtitle(value), JSON.stringify(value)).toBeNull();
     }
   });
 });

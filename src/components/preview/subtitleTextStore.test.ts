@@ -1,6 +1,6 @@
 /**
- * The store of the subtitle over the real stores of the playback, the timeline, the media, the audio
- * stream overrides and the results (ADR 091).
+ * The store of the subtitle and of the current cue over the real stores of the playback, the
+ * timeline, the media, the audio stream overrides and the results (ADR 091).
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -21,6 +21,7 @@ import {
 import { createTimelineStore } from "@/features/timeline/store";
 import type { SequenceSource } from "@/features/timeline/sequence";
 import type { Clip, Pts, SequenceSegment, TickCount } from "@/types/project";
+import type { SubtitleTextState } from "./subtitleTextStep";
 import { createSubtitleTextStore } from "./subtitleTextStore";
 
 const pts = (value: number) => String(value) as Pts;
@@ -147,6 +148,11 @@ async function settle(): Promise<void> {
   }
 }
 
+/** The clip and the number of the current cue, or null. */
+function currentOf({ current }: SubtitleTextState): string | null {
+  return current === null ? null : `${current.clipId} ${current.cue}`;
+}
+
 function harness(
   clips: readonly Clip[] = [a1, b1],
   segments: readonly SequenceSegment[] = SEGMENTS,
@@ -170,9 +176,18 @@ function harness(
     audioOverrides,
     results,
   });
-  /** Each text that the store published. */
+  /** Each change of the text, as the overlay sees it. */
   const texts: (string | null)[] = [];
-  store.subscribe((state) => texts.push(state.text));
+  /** Each change of the current cue, as the subtitle window sees it: its clip and its number. */
+  const currents: (string | null)[] = [];
+  store.subscribe((state, previous) => {
+    if (state.text !== previous.text) {
+      texts.push(state.text);
+    }
+    if (state.current !== previous.current) {
+      currents.push(currentOf(state));
+    }
+  });
 
   /** Attaches a new element of `which` and shows its first frame, which calibrates it. */
   const show = (which: typeof A) => {
@@ -217,6 +232,7 @@ function harness(
     }
   };
   const text = () => store.getState().text;
+  const current = () => currentOf(store.getState());
   const play = () =>
     sequence.startProgramPlay(
       "program",
@@ -231,9 +247,11 @@ function harness(
     sequence,
     store,
     texts,
+    currents,
     show,
     storeResult,
     text,
+    current,
     play,
   };
 }
@@ -532,5 +550,118 @@ describe("the store of the subtitle", () => {
     h.timeline.getState().setAttachedClip("a2");
     // The same element shows the same frame of the same source.
     expect(h.text()).toBe("one");
+  });
+
+  it("changes the current cue only at the start of a cue, also through a pause", () => {
+    const h = harness();
+    const a = h.show(A);
+    h.storeResult(
+      resultOf(A, [
+        { startMs: 2000, endMs: 2400, text: "one" },
+        { startMs: 4000, endMs: 5000, text: "two" },
+      ]),
+    );
+    h.playback.getState().seekToPts(pts(40));
+    a.seeked(40);
+    expect(h.current()).toBeNull();
+    const publish = vi.fn();
+    h.store.subscribe(publish);
+    h.playback.getState().play();
+    for (let frame = 41; frame < 150; frame += 1) {
+      a.frame(frame);
+    }
+    expect(h.texts).toEqual(["one", null, "two", null]);
+    expect(h.currents).toEqual(["a1 0", "a1 1"]);
+    // The start and the end of each cue, and no other frame.
+    expect(publish).toHaveBeenCalledTimes(4);
+  });
+
+  it("keeps the cue on its clip during a seek to another clip of the same source", async () => {
+    const h = harness([a1, b1, a2], SEGMENTS);
+    const a = h.show(A);
+    h.storeResult();
+    h.playback.getState().seekToPts(pts(60));
+    a.seeked(60);
+    expect(h.current()).toBe("a1 0");
+    h.sequence.seekToClipTime("a2", { seconds: 4.4, frameIndex: 110 });
+    expect(h.timeline.getState().attachedClipId).toBe("a2");
+    expect(h.playback.getState().presentedFrame).toBeNull();
+    await settle();
+    expect(h.current()).toBe("a1 0");
+    a.seeked(110);
+    expect(h.current()).toBe("a2 1");
+    expect(h.currents).toEqual(["a1 0", "a2 1"]);
+  });
+
+  it("keeps the cue on its clip when the seek first ends a segment playback", async () => {
+    const h = harness([a1, b1, a2], SEGMENTS);
+    const a = h.show(A);
+    h.storeResult();
+    h.playback.getState().playSegment(pts(50), pts(100));
+    a.seeked(60);
+    expect(h.playback.getState().playbackStop).not.toBeNull();
+    expect(h.current()).toBe("a1 0");
+    // The playback store writes the end of the stop point before the seek, with the old frame.
+    h.sequence.seekToClipTime("a2", { seconds: 4.4, frameIndex: 110 });
+    await settle();
+    a.seeked(110);
+    expect(h.currents).toEqual(["a1 0", "a2 1"]);
+  });
+
+  it("keeps the cue on its clip when a playback goes on into the next clip of the same source", async () => {
+    const h = harness([a1, a2], []);
+    const a = h.show(A);
+    h.storeResult(
+      resultOf(A, [
+        { startMs: 0, endMs: 1000, text: "first" },
+        { startMs: 9000, endMs: 10_000, text: "last" },
+      ]),
+    );
+    h.playback.getState().seekToPts(pts(240));
+    a.seeked(240);
+    h.playback.getState().play();
+    h.playback.getState().syncPlay(a.key, a.element);
+    a.frame(249);
+    expect(h.current()).toBe("a1 1");
+    // The element pauses at its end before it sends `ended`.
+    a.element.paused = true;
+    h.sequence.notePause(true);
+    h.playback.getState().syncPause(a.key, a.element);
+    expect(h.sequence.handleEnded()).toBe(true);
+    expect(h.timeline.getState().attachedClipId).toBe("a2");
+    await settle();
+    expect(h.current()).toBe("a1 1");
+    expect(h.text()).toBe("last");
+    a.seeked(0);
+    expect(h.current()).toBe("a2 0");
+    expect(a.element.paused).toBe(false);
+    a.frame(1);
+    a.frame(30);
+    // The changes before the end of a1 are the first frame and the seek to the frame 240.
+    expect(h.currents).toEqual(["a1 0", "a1 1", "a2 0"]);
+    expect(h.texts).toEqual(["first", "last", "first", null]);
+  });
+
+  it("moves the cue to the other clip when the frame on screen needs no seek", async () => {
+    const h = harness([a1, b1, a2], SEGMENTS);
+    const a = h.show(A);
+    h.storeResult();
+    h.playback.getState().seekToPts(pts(60));
+    a.seeked(60);
+    h.timeline.getState().setAttachedClip("a2");
+    await settle();
+    expect(h.playback.getState().presentedFrame).not.toBeNull();
+    expect(h.currents).toEqual(["a1 0", "a2 0"]);
+    expect(h.texts).toEqual(["one"]);
+  });
+
+  it("has no current cue at once when a clip of another source attaches", () => {
+    const h = harness();
+    const a = h.show(A);
+    h.storeResult();
+    h.playback.getState().seekToPts(pts(60));
+    a.seeked(60);
+    h.timeline.getState().setAttachedClip("b1");
+    expect(h.current()).toBeNull();
   });
 });

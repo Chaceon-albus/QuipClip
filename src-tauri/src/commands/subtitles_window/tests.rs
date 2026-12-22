@@ -210,6 +210,35 @@ fn a_jump_names_a_revision_and_a_row_that_a_list_can_have() {
 }
 
 #[test]
+fn a_current_row_names_a_revision_and_a_row_that_a_list_can_have_or_no_row() {
+    let read = |value| {
+        parse_object::<CurrentSubtitle>(Some(value))
+            .and_then(|current| current.check().map(|()| current))
+    };
+    for value in [
+        json!({ "revision": MAX_SAFE_INTEGER, "row": 99_999 }),
+        json!({ "revision": 0, "row": 0 }),
+        json!({ "revision": 5, "row": null }),
+    ] {
+        let current = read(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(current).unwrap(), value);
+    }
+    for value in [
+        json!({ "revision": 5, "row": 100_000 }),
+        json!({ "revision": MAX_SAFE_INTEGER + 1, "row": 0 }),
+        json!({ "revision": MAX_SAFE_INTEGER + 1, "row": null }),
+        json!({ "revision": 5, "row": -1 }),
+        json!({ "revision": 5, "row": 0.5 }),
+        json!({ "row": 0 }),
+        json!({ "revision": 5, "row": 0, "clipId": "clip-1" }),
+        json!([5, 0]),
+        json!(null),
+    ] {
+        assert!(read(value.clone()).is_err(), "{value}");
+    }
+}
+
+#[test]
 fn only_the_named_actions_are_accepted() {
     let read = |value| parse_object::<SubtitlesShortcut>(Some(value));
     for name in [
@@ -340,7 +369,7 @@ enum Moment {
     Building,
     /// The build ended: the window has the label, and the opening did not check again yet.
     Built,
-    /// After the first look of an update, before it stores its list.
+    /// After the first look of an update or of a current row, before the store.
     Looked,
 }
 
@@ -402,6 +431,23 @@ impl<'a> FakeWindow<'a> {
     fn update(&self, revision: u64) -> Result<bool, SubtitlesWindowErrorCode> {
         state::update(self.state, self, list_at(revision)).map_err(|error| error.code)
     }
+
+    /// Sends the row `row` of the list with this revision as the current row.
+    fn set_current(
+        &self,
+        revision: u64,
+        row: Option<usize>,
+    ) -> Result<bool, SubtitlesWindowErrorCode> {
+        let current = CurrentSubtitle { revision, row };
+        state::set_current(self.state, self, current).map_err(|error| error.code)
+    }
+
+    /// The revision and the row of the stored current row.
+    fn stored_current(&self) -> Option<(u64, Option<usize>)> {
+        self.state
+            .current()
+            .map(|current| (current.revision, current.row))
+    }
 }
 
 impl ListWindow for FakeWindow<'_> {
@@ -440,6 +486,10 @@ impl ListWindow for FakeWindow<'_> {
 
     fn announce_list(&self) {
         self.calls.borrow_mut().push("announce");
+    }
+
+    fn announce_current(&self) {
+        self.calls.borrow_mut().push("announce current");
     }
 
     fn destroy(&self) {
@@ -539,6 +589,89 @@ fn an_update_during_a_reload_or_the_end_is_refused() {
         assert_eq!(window.update(11), Err(code), "{event:?}");
         assert_eq!(window.stored(), None, "{event:?}");
         assert!(!window.open.get(), "{event:?}");
+    }
+}
+
+#[test]
+fn a_current_row_is_stored_and_announced_also_before_its_list() {
+    let state = SubtitlesWindowState::default();
+    let window = FakeWindow::new(&state);
+    window.open(10).unwrap();
+    window.take_calls();
+    assert_eq!(window.stored_current(), None);
+
+    assert_eq!(window.set_current(10, Some(3)), Ok(true));
+    assert_eq!(window.stored_current(), Some((10, Some(3))));
+    assert_eq!(window.set_current(10, None), Ok(true));
+    assert_eq!(window.stored_current(), Some((10, None)));
+
+    // Another thread still checks list 12.
+    assert_eq!(window.set_current(12, Some(4)), Ok(true));
+    assert_eq!(window.stored(), Some(10));
+    assert_eq!(window.stored_current(), Some((12, Some(4))));
+    assert_eq!(window.update(12), Ok(true));
+    assert_eq!(window.stored_current(), Some((12, Some(4))));
+
+    // The row of the list before stays until the next message.
+    assert_eq!(window.update(13), Ok(true));
+    assert_eq!(window.stored_current(), Some((12, Some(4))));
+    assert_eq!(
+        window.take_calls(),
+        [
+            "announce current",
+            "announce current",
+            "announce current",
+            "announce",
+            "announce"
+        ]
+    );
+}
+
+#[test]
+fn a_current_row_with_no_window_answers_false_and_is_not_kept() {
+    let state = SubtitlesWindowState::default();
+    let window = FakeWindow::new(&state);
+    assert_eq!(window.set_current(10, Some(0)), Ok(false));
+    assert_eq!(window.stored_current(), None);
+
+    window.open(11).unwrap();
+    window.set_current(11, Some(0)).unwrap();
+    window.happen(Event::Close);
+    assert_eq!(window.stored_current(), None);
+    window.take_calls();
+    assert_eq!(window.set_current(11, Some(1)), Ok(false));
+    assert_eq!(window.stored_current(), None);
+
+    // The window closes after the look and before the store.
+    window.open(12).unwrap();
+    window.take_calls();
+    window.plan(Moment::Looked, Event::Close);
+    assert_eq!(window.set_current(12, Some(1)), Ok(false));
+    assert_eq!(window.stored_current(), None);
+    assert_eq!(window.take_calls(), ["destroy"]);
+}
+
+#[test]
+fn a_reload_and_the_end_remove_the_current_row_and_refuse_a_late_one() {
+    for (event, code) in [
+        (Event::Reload(20), SubtitlesWindowErrorCode::Superseded),
+        (Event::End, SubtitlesWindowErrorCode::Closed),
+    ] {
+        let state = SubtitlesWindowState::default();
+        let window = FakeWindow::new(&state);
+        window.open(10).unwrap();
+        window.set_current(10, Some(2)).unwrap();
+        window.happen(event);
+        assert_eq!(window.stored_current(), None, "{event:?}");
+        assert_eq!(window.set_current(10, Some(3)), Err(code), "{event:?}");
+
+        // The event comes after the look and before the store.
+        let state = SubtitlesWindowState::default();
+        let window = FakeWindow::new(&state);
+        window.open(10).unwrap();
+        window.plan(Moment::Looked, event);
+        assert_eq!(window.set_current(10, Some(3)), Err(code), "{event:?}");
+        assert_eq!(window.stored_current(), None, "{event:?}");
     }
 }
 
@@ -646,6 +779,10 @@ fn an_update_whose_window_closed_clears_no_list_of_a_later_opening() {
 fn a_build_that_fails_clears_the_list() {
     let state = SubtitlesWindowState::default();
     let window = FakeWindow::new(&state);
+    // The row of a window that closes while the next opening runs.
+    window.open(8).unwrap();
+    window.set_current(8, Some(1)).unwrap();
+    window.plan(Moment::Raising, Event::Close);
     window.fails.set(true);
     assert_eq!(
         state::open(&state, &window, list_at(10)),
@@ -655,6 +792,7 @@ fn a_build_that_fails_clears_the_list() {
         })
     );
     assert_eq!(window.stored(), None);
+    assert_eq!(window.stored_current(), None);
 
     window.fails.set(false);
     assert_eq!(window.open(11), Ok(()));
@@ -718,6 +856,8 @@ fn two_openings_at_the_same_time_build_one_window() {
         fn settle(&self, (): (), _revision: u64) {}
 
         fn announce_list(&self) {}
+
+        fn announce_current(&self) {}
 
         fn destroy(&self) {}
     }

@@ -1,10 +1,13 @@
-/** The time and the cue of a frame (ADR 091, "The subtitle on the preview"). */
+/**
+ * The time and the cue of a frame (ADR 091, "The subtitle on the preview" and "The current
+ * subtitle").
+ */
 
 import { describe, expect, it } from "vitest";
 import type { RecognitionCue } from "@/features/speech/recognition";
 import type { SpeechRecognitionResult } from "@/features/speech/result";
 import type { Pts, Rational } from "@/types/project";
-import { subtitleTextOfFrame } from "./subtitleCueModel";
+import { cueOfFrame } from "./subtitleCueModel";
 
 const pts = (value: string | number | bigint) => String(value) as Pts;
 
@@ -34,7 +37,10 @@ function resultOf(
 }
 
 const textAt = (result: SpeechRecognitionResult, framePts: string | number | bigint) =>
-  subtitleTextOfFrame(result, pts(framePts));
+  cueOfFrame(result, pts(framePts))?.text ?? null;
+
+const cueAt = (result: SpeechRecognitionResult, framePts: string | number | bigint) =>
+  cueOfFrame(result, pts(framePts))?.cue ?? null;
 
 describe("the time of the frame", () => {
   it("counts from the start PTS of the video", () => {
@@ -147,6 +153,22 @@ describe("the cue of the frame", () => {
     expect(textAt(result, 30)).toBe("two");
     expect(textAt(result, 40)).toBeNull();
     expect(textAt(resultOf([]), 10)).toBeNull();
+  });
+
+  it("stays the current cue in the pause after it, until the next cue starts", () => {
+    const result = resultOf([cue(400, 800, "one"), cue(1200, 1600, "two")]);
+    const cues = [0, 9, 10, 19, 20, 29, 30, 39, 40, 9000].map((frame) =>
+      cueAt(result, frame),
+    );
+    expect(cues).toEqual([null, null, 0, 0, 0, 0, 1, 1, 1, 1]);
+    expect(cueOfFrame(result, pts(25))).toEqual({ cue: 0, text: null });
+  });
+
+  it("has no current cue before the first cue, before the video and with no cue", () => {
+    expect(cueAt(resultOf([cue(0, 400, "one")], 10), 9)).toBeNull();
+    expect(cueAt(resultOf([cue(0, 400, "one")], 10), 10)).toBe(0);
+    expect(cueAt(resultOf([]), 10)).toBeNull();
+    expect(cueAt(resultOf([cue(0, 400, "one")]), "1.5")).toBeNull();
   });
 
   it("changes from one cue to the next at the time where the two touch", () => {

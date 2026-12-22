@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { EventSubscribe, UnlistenFn } from "@/lib/ipc";
-import type { ReadSubtitleListResult } from "./client";
+import type { ReadCurrentSubtitleResult, ReadSubtitleListResult } from "./client";
 import {
+  startCurrentSubtitleListener,
   startSubtitleJumpListener,
   startSubtitleListListener,
   startSubtitlesShortcutListener,
@@ -44,18 +45,18 @@ function createEvent() {
   };
 }
 
-/** A read of the list that the test answers, one call after the other. */
-function createRead() {
-  const answers: ((result: ReadSubtitleListResult) => void)[] = [];
+/** A read that the test answers, one call after the other. */
+function createRead<R = ReadSubtitleListResult>() {
+  const answers: ((result: R) => void)[] = [];
   const read = vi.fn(
     () =>
-      new Promise<ReadSubtitleListResult>((resolve) => {
+      new Promise<R>((resolve) => {
         answers.push(resolve);
       }),
   );
   return {
     read,
-    answer: async (result: ReadSubtitleListResult) => {
+    answer: async (result: R) => {
       answers.shift()?.(result);
       await flush();
     },
@@ -205,6 +206,44 @@ describe("startSubtitleListListener", () => {
   });
 });
 
+describe("startCurrentSubtitleListener", () => {
+  it("reads as the listener of the list does, and gives each row that Rust has", async () => {
+    const event = createEvent();
+    const source = createRead<ReadCurrentSubtitleResult>();
+    const onCurrent = vi.fn();
+    const stop = startCurrentSubtitleListener({
+      onCurrent,
+      subscribe: event.subscribe,
+      read: source.read,
+    });
+    await flush();
+    expect(source.read).not.toHaveBeenCalled();
+    event.ready();
+    await flush();
+    // Rust has no row yet.
+    await source.answer({ kind: "current", current: null });
+    event.send();
+    event.send();
+    event.send();
+    expect(source.read).toHaveBeenCalledTimes(2);
+    await source.answer({ kind: "current", current: { revision: 7, row: 3 } });
+    // The rows of one list have one revision, so the revision does not decide what is new.
+    await source.answer({ kind: "current", current: { revision: 7, row: 2 } });
+    expect(source.read).toHaveBeenCalledTimes(3);
+    event.send();
+    await source.answer({ kind: "current", current: { revision: 7, row: null } });
+    expect(onCurrent.mock.calls).toEqual([
+      [{ revision: 7, row: 3 }],
+      [{ revision: 7, row: 2 }],
+      [{ revision: 7, row: null }],
+    ]);
+    event.send();
+    stop();
+    await source.answer({ kind: "current", current: { revision: 7, row: 4 } });
+    expect(onCurrent).toHaveBeenCalledTimes(3);
+  });
+});
+
 describe("startSubtitleJumpListener", () => {
   it("gives each jump, and ignores a payload of another shape", () => {
     const event = createEvent();
@@ -252,11 +291,16 @@ describe("the events of the listeners", () => {
         onList: () => undefined,
         read: () => Promise.resolve(listAt(1)),
       }),
+      startCurrentSubtitleListener({
+        onCurrent: () => undefined,
+        read: () => Promise.resolve({ kind: "current", current: null }),
+      }),
       startSubtitleJumpListener({ onJump: () => undefined }),
       startSubtitlesShortcutListener({ onShortcut: () => undefined }),
     ];
     expect(webviewWindow.listen.mock.calls.map(([name]) => name)).toEqual([
       "subtitles-window:list-changed",
+      "subtitles-window:current-changed",
       "subtitles-window:jump",
       "subtitles-window:shortcut",
     ]);

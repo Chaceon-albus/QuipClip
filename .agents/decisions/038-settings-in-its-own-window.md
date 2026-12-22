@@ -133,12 +133,12 @@ of the calls. The main window sends neither event.
 with the differences that ADR 091 lists. `src-tauri/src/commands/page_window.rs` holds the code
 that the two windows share. The commands and the permissions are:
 
-- Only the main window may call `open_subtitles_window`, `update_subtitles_window` and
-  `export_piece_starts`.
-- Only the subtitle window may call `read_subtitle_list`, `jump_to_subtitle`,
-  `run_subtitles_shortcut` and `close_subtitles_window`. It holds `core:event:allow-listen`,
-  `core:event:allow-unlisten` and the same four window permissions as the Settings window. It
-  cannot send an event, and it holds no menu permission.
+- Only the main window may call `open_subtitles_window`, `update_subtitles_window`,
+  `set_current_subtitle` and `export_piece_starts`.
+- Only the subtitle window may call `read_subtitle_list`, `read_current_subtitle`,
+  `jump_to_subtitle`, `run_subtitles_shortcut` and `close_subtitles_window`. It holds
+  `core:event:allow-listen`, `core:event:allow-unlisten` and the same four window permissions as the
+  Settings window. It cannot send an event, and it holds no menu permission.
 
 A window permission of Tauri takes the label of its target from the caller. The Settings window
 therefore has no permission to destroy a window. `close_settings_window` destroys only the window

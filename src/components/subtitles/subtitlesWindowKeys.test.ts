@@ -6,6 +6,7 @@ import {
   isScrollKey,
   type SubtitlesKeyDecision,
   type SubtitlesKeyEvent,
+  type SubtitlesKeyTarget,
 } from "./subtitlesWindowKeys";
 
 function press(
@@ -28,8 +29,10 @@ function press(
   };
 }
 
-const decide = (event: SubtitlesKeyEvent, isMenuOpen = false): SubtitlesKeyDecision =>
-  decideSubtitlesKey(event, "macos", isMenuOpen);
+const decide = (
+  event: SubtitlesKeyEvent,
+  target: SubtitlesKeyTarget = "list",
+): SubtitlesKeyDecision => decideSubtitlesKey(event, "macos", target);
 
 const send = (action: string, repeat = false) => ({
   kind: "send",
@@ -98,9 +101,9 @@ describe("decideSubtitlesKey", () => {
   it("takes Undo with the modifier of the platform", () => {
     const command = press("z", "KeyZ", { metaKey: true });
     const control = press("z", "KeyZ", { ctrlKey: true });
-    expect(decideSubtitlesKey(command, "macos", false)).toEqual(send("undo"));
-    expect(decideSubtitlesKey(control, "macos", false)).toEqual({ kind: "ignore" });
-    expect(decideSubtitlesKey(control, "windows", false)).toEqual(send("undo"));
+    expect(decideSubtitlesKey(command, "macos", "list")).toEqual(send("undo"));
+    expect(decideSubtitlesKey(control, "macos", "list")).toEqual({ kind: "ignore" });
+    expect(decideSubtitlesKey(control, "windows", "list")).toEqual(send("undo"));
   });
 
   it("leaves the keys of the menu of macOS and the other actions of the table alone", () => {
@@ -124,9 +127,28 @@ describe("decideSubtitlesKey", () => {
     }
   });
 
+  it("leaves Enter and Space to the button that has the focus, and no other key", () => {
+    for (const [key, code] of [
+      ["Enter", "Enter"],
+      [" ", "Space"],
+    ] as const) {
+      expect(decide(press(key, code)).kind, code).not.toBe("ignore");
+      for (const options of [{}, { repeat: true }, { shiftKey: true }]) {
+        expect(decide(press(key, code, options), "button"), code).toEqual({
+          kind: "ignore",
+        });
+      }
+    }
+    expect(decide(press("ArrowDown", "ArrowDown"), "button")).toEqual({
+      kind: "move",
+      move: "next",
+    });
+    expect(decide(press("i", "KeyI"), "button")).toEqual(send("markIn"));
+  });
+
   it("leaves a key to the open menu, to an input method and to an earlier handler", () => {
     const down = press("ArrowDown", "ArrowDown");
-    expect(decide(down, true)).toEqual({ kind: "ignore" });
+    expect(decide(down, "menu")).toEqual({ kind: "ignore" });
     for (const taken of [
       { isComposing: true },
       { keyCode: 229 },

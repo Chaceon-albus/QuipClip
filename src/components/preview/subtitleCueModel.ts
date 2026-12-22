@@ -1,9 +1,11 @@
 /**
- * The pure rules that find the subtitle of a frame of the preview (ADR 091, "The subtitle on the
- * preview").
+ * The pure rules that find the cue and the subtitle of a frame of the preview (ADR 091, "The
+ * subtitle on the preview" and "The current subtitle").
  *
  * 1. The time of the frame: its PTS less the start PTS of the video (`frameTimeMs`).
- * 2. The cue that shows at that time (`cueAt`).
+ * 2. The last cue that starts at or before that time (`lastCueAt`). It is the current cue, also in
+ *    the pause after its end.
+ * 3. The text of that cue, while the time is before its end.
  *
  * The result is the result of the source of the frame. The time does not depend on a segment, on a
  * clip or on a program play.
@@ -37,13 +39,12 @@ function frameTimeMs(
 }
 
 /**
- * Step 2: the cue that starts at or before `timeMs` and ends after it, or null.
+ * Step 2: the number of the last cue that starts at or before `timeMs`, or -1 when there is none.
  *
- * The cues are in the order of their starts, and they do not overlap, so only the last cue that
- * starts at or before the time can hold it. A binary search finds it: a result can hold thousands
- * of cues, and the preview asks for each frame of a playback.
+ * The cues are in the order of their starts. A binary search finds the cue: a result can hold
+ * thousands of cues, and the preview asks for each frame of a playback.
  */
-function cueAt(cues: readonly RecognitionCue[], timeMs: number): RecognitionCue | null {
+function lastCueAt(cues: readonly RecognitionCue[], timeMs: number): number {
   // `low` ends as the number of the cues that start at or before the time.
   let low = 0;
   let high = cues.length;
@@ -55,24 +56,32 @@ function cueAt(cues: readonly RecognitionCue[], timeMs: number): RecognitionCue 
       high = middle;
     }
   }
-  if (low === 0) {
-    return null;
-  }
-  const cue = cues[low - 1];
-  return timeMs < cue.endMs ? cue : null;
+  return low - 1;
+}
+
+/** The cue of a frame. */
+export interface FrameCue {
+  /** The number of the cue in its result, from 0. */
+  readonly cue: number;
+  /** The text of the subtitle of the frame, or null when the cue ended at or before the frame. */
+  readonly text: string | null;
 }
 
 /**
- * The text of the subtitle of the frame at `pts`, or null when the frame has no subtitle. `pts` is
- * in the video time base of the source of `result`.
+ * The last cue that starts at or before the frame at `pts`, or null when there is none. `pts` is in
+ * the video time base of the source of `result`.
+ *
+ * The cues do not overlap, so only that cue can hold the frame, and its text is the subtitle.
  */
-export function subtitleTextOfFrame(
-  result: SpeechRecognitionResult,
-  pts: Pts,
-): string | null {
+export function cueOfFrame(result: SpeechRecognitionResult, pts: Pts): FrameCue | null {
   if (!isPtsString(pts)) {
     return null;
   }
   const timeMs = frameTimeMs(result, pts);
-  return timeMs === null ? null : (cueAt(result.cues, timeMs)?.text ?? null);
+  const cue = timeMs === null ? -1 : lastCueAt(result.cues, timeMs);
+  if (timeMs === null || cue === -1) {
+    return null;
+  }
+  const { text, endMs } = result.cues[cue];
+  return { cue, text: timeMs < endMs ? text : null };
 }

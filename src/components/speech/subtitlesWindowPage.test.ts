@@ -6,6 +6,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { nativeContextMenuState } from "@/components/layout/nativeContextMenuState";
+import { NO_SUBTITLE } from "@/components/preview/subtitleTextStep";
+import { subtitleTextStore } from "@/components/preview/subtitleTextStore";
 import { audioOverrideStore } from "@/features/media/audioOverrideStore";
 import { mediaStore } from "@/features/media/store";
 import { sequencePlayback } from "@/features/sequence/playback";
@@ -19,6 +21,7 @@ import {
   nextSubtitleListRevision,
   readSubtitleListFacts,
   subscribeToSubtitleListFacts,
+  subscribeToSubtitlesWindowState,
   subtitlesWindow,
   takesSubtitlesWindowInput,
 } from "./subtitlesWindowPage";
@@ -126,6 +129,28 @@ describe("subscribeToSubtitleListFacts", () => {
   });
 });
 
+describe("subscribeToSubtitlesWindowState", () => {
+  it("hears the facts and the current cue, and not the text of the preview", () => {
+    const listener = vi.fn();
+    const stop = subscribeToSubtitlesWindowState(listener);
+    const current = { clipId: "a1", result: testResult(A), cue: 0 };
+    const shown = { text: "one", current, revisionKey: "key", reloadGeneration: 0 };
+    subtitleTextStore.setState(shown, true);
+    expect(listener).toHaveBeenCalledOnce();
+    subtitleTextStore.setState({ ...shown, text: null }, true);
+    expect(listener).toHaveBeenCalledOnce();
+    subtitleTextStore.setState(NO_SUBTITLE, true);
+    expect(listener).toHaveBeenCalledTimes(2);
+    timecodePreferenceStore.setState({ format: "milliseconds" });
+    expect(listener).toHaveBeenCalledTimes(3);
+    stop();
+    subtitleTextStore.setState(shown, true);
+    timecodePreferenceStore.setState({ format: "frames" });
+    subtitleTextStore.setState(NO_SUBTITLE, true);
+    expect(listener).toHaveBeenCalledTimes(3);
+  });
+});
+
 describe("nextSubtitleListRevision", () => {
   it("gives microseconds, and always rises", () => {
     const now = Date.now() + 60_000;
@@ -160,11 +185,13 @@ describe("takesSubtitlesWindowInput", () => {
 
 describe("subtitlesWindow", () => {
   it("opens the window with the list, and keeps a playback running for a jump", async () => {
-    vi.mocked(invoke).mockResolvedValue(null);
+    vi.mocked(invoke).mockImplementation((name) =>
+      Promise.resolve(name === "open_subtitles_window" ? null : true),
+    );
     const attached = timelineStore.getState().attachedClipId;
     await subtitlesWindow.open();
-    expect(invoke).toHaveBeenCalledOnce();
-    const [command, args] = vi.mocked(invoke).mock.calls[0] ?? [];
+    const calls = vi.mocked(invoke).mock.calls;
+    const [command, args] = calls[0] ?? [];
     expect(command).toBe("open_subtitles_window");
     const { list } = args as { list: { revision: number } };
     expect(list).toEqual({
@@ -178,6 +205,10 @@ describe("subtitlesWindow", () => {
         },
       ],
     });
+    // The preview shows no frame, so there is no current subtitle.
+    expect(calls.slice(1)).toEqual([
+      ["set_current_subtitle", { current: { revision: list.revision, row: null } }],
+    ]);
     // The jump attaches the clip of the row (`SequencePlayback.seekToClipTime`).
     timelineStore.getState().setAttachedClip("b1");
     subtitlesWindow.jump({ revision: list.revision, row: 0 });

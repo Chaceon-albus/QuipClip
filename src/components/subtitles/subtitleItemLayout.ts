@@ -18,8 +18,10 @@ import { lastIndexAtMost, type SubtitleListModel } from "./subtitleListModel";
 export type ItemHeight = readonly [item: number, height: number];
 
 /**
- * The sizes of `SubtitleList.tsx`, in pixels. Only the estimates use them, so a wrong value makes
- * the scroll bar less exact and nothing else.
+ * The sizes of `SubtitleList.tsx`, in pixels. Only the estimates use them. A wrong value makes the
+ * scroll bar less exact. After a key that moves the selection, it can also give a wrong answer to
+ * "is the current subtitle in view?", because that look does not wait for the measured heights
+ * (`subtitleFollow.ts`).
  */
 const LINE_HEIGHT = 20;
 const ROW_PADDING_Y = 12;

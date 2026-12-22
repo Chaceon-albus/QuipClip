@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { CurrentCue } from "@/components/preview/subtitleTextStep";
 import type {
+  CurrentSubtitle,
   OpenSubtitlesWindowResult,
   SubtitleList,
   UpdateSubtitlesWindowResult,
@@ -36,6 +38,13 @@ function commandOf<T>() {
   return { calls, run };
 }
 
+/** The cue `cue` of the clip `clipId`. */
+const cueOf = (cue: number, clipId = "a1", result = RESULT): CurrentCue => ({
+  clipId,
+  result,
+  cue,
+});
+
 /** Lets each promise and each microtask that can run now run. */
 async function settle(): Promise<void> {
   for (let turn = 0; turn < 10; turn += 1) {
@@ -43,23 +52,45 @@ async function settle(): Promise<void> {
   }
 }
 
-function harness() {
+/** With `holdsCurrent`, the test answers each message of the current row. */
+function harness({ holdsCurrent = false } = {}) {
   let facts = factsAt(0);
   let revision = 0;
   let takesJumps = true;
+  let currentCue: CurrentCue | null = null;
   const listeners = new Set<() => void>();
+  const notify = () => {
+    for (const listener of [...listeners]) {
+      listener();
+    }
+  };
   const readFacts = vi.fn(() => facts);
+  const currents: CurrentSubtitle[] = [];
+  /** The revisions of the updates and of the current rows that went, in the order of the calls. */
+  const sent: string[] = [];
+  const answers: ((value: UpdateSubtitlesWindowResult) => void)[] = [];
   const seek = vi.fn();
   const open = commandOf<OpenSubtitlesWindowResult>();
   const update = commandOf<UpdateSubtitlesWindowResult>();
   const sender = createSubtitlesWindowSender({
     readFacts,
+    readCurrentCue: () => currentCue,
     subscribe: (listener) => {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
     open: open.run,
-    update: update.run,
+    update: (list) => {
+      sent.push(`list ${String(list.revision)}`);
+      return update.run(list);
+    },
+    sendCurrent: (current) => {
+      sent.push(`row ${String(current.revision)}`);
+      currents.push(current);
+      return holdsCurrent
+        ? new Promise((resolve) => answers.push(resolve))
+        : Promise.resolve({ kind: "updated" });
+    },
     nextRevision: () => (revision += 1),
     canJump: () => takesJumps,
     seek,
@@ -71,15 +102,28 @@ function harness() {
     opens: open.calls,
     updates: update.calls,
     listeners,
+    sent,
+    /** Each current row that went, as its revision and its row. */
+    currents: () => currents.map(({ revision: list, row }) => [list, row]),
+    /** Answers the first message of the current row that has no answer. */
+    answerCurrent: async (
+      value: UpdateSubtitlesWindowResult = { kind: "updated" },
+    ): Promise<void> => {
+      answers.shift()?.(value);
+      await settle();
+    },
+    /** Changes the current cue, and tells the sender, as the store of the preview does. */
+    setCue: (cue: CurrentCue | null) => {
+      currentCue = cue;
+      notify();
+    },
     setTakesJumps: (value: boolean) => {
       takesJumps = value;
     },
     /** Moves the clip, and tells the sender, as a change of a store does. */
     moveTo: (startSeconds: number) => {
       facts = factsAt(startSeconds);
-      for (const listener of [...listeners]) {
-        listener();
-      }
+      notify();
     },
     /** Opens the window, and lets the command answer. */
     openWindow: async () => {
@@ -282,17 +326,347 @@ describe("the lists of the subtitle window", () => {
     expect(h.updates).toHaveLength(1);
   });
 
-  it("stays open after an update that fails, and sends the next change", async () => {
+  it("sends a list that failed again after the next change, and its current row after it", async () => {
     const h = harness();
+    h.setCue(cueOf(0));
     await h.openWindow();
     h.moveTo(5);
     await settle();
     h.updates[0]?.answer(FAILED);
     await settle();
     expect(consoleError).toHaveBeenCalledOnce();
+    // Nothing goes before a change.
+    expect(h.updates).toHaveLength(1);
+    // The change gives the same list.
+    h.setCue(cueOf(1));
+    await settle();
+    expect(h.updates.map(({ list }) => list.revision)).toEqual([2, 3]);
+    expect(h.updates[1]?.list.groups).toEqual(h.updates[0]?.list.groups);
+    expect(h.currents()).toEqual([
+      [1, 0],
+      [2, 0],
+      [3, 1],
+    ]);
+    expect(h.sent).toEqual(["row 1", "list 2", "row 2", "list 3", "row 3"]);
+
+    // The list fails again, and the change gives the same row too.
+    h.updates[1]?.answer(FAILED);
+    await settle();
+    h.setCue(cueOf(1));
+    await settle();
+    expect(h.updates).toHaveLength(3);
+    expect(h.currents()[3]).toEqual([4, 1]);
+
+    h.updates[2]?.answer({ kind: "updated" });
+    await settle();
+    h.setCue(cueOf(1));
+    await settle();
+    expect(h.updates).toHaveLength(3);
+    expect(h.currents()).toHaveLength(4);
+  });
+
+  it("sends a list that failed again after a change that comes right after the failure", async () => {
+    const h = harness();
+    await h.openWindow();
+    h.moveTo(5);
+    await settle();
+    h.updates[0]?.answer(FAILED);
+    h.setCue(cueOf(1));
+    await settle();
+    expect(h.updates).toHaveLength(2);
+    expect(h.sent.slice(-2)).toEqual(["list 3", "row 3"]);
+  });
+
+  it("does not send a list again after the failure of a list before it", async () => {
+    const h = harness();
+    await h.openWindow();
+    h.moveTo(5);
+    await settle();
+    h.moveTo(6);
+    await settle();
+    h.updates[0]?.answer(FAILED);
+    h.updates[1]?.answer({ kind: "updated" });
+    await settle();
+    expect(consoleError).toHaveBeenCalledOnce();
     h.moveTo(6);
     await settle();
     expect(h.updates).toHaveLength(2);
+  });
+
+  it("sends the last list again when a list before it fails too, and later", async () => {
+    const h = harness();
+    await h.openWindow();
+    h.moveTo(5);
+    await settle();
+    h.moveTo(6);
+    await settle();
+    h.updates[1]?.answer(FAILED);
+    await settle();
+    h.updates[0]?.answer(FAILED);
+    await settle();
+    h.moveTo(6);
+    await settle();
+    expect(h.updates).toHaveLength(3);
+    expect(firstLabel(h.updates[2]?.list)).toBe("00:00:07.000");
+  });
+
+  it("does not send a list again after a failure from before a newer open", async () => {
+    // The answer comes after the newer open, or while it runs.
+    for (const isOpen of [true, false]) {
+      const h = harness();
+      await h.openWindow();
+      h.moveTo(5);
+      await settle();
+      void h.sender.open();
+      if (isOpen) {
+        h.opens[1]?.answer({ kind: "opened" });
+        await settle();
+      }
+      h.updates[0]?.answer(FAILED);
+      await settle();
+      h.opens[1]?.answer({ kind: "opened" });
+      await settle();
+      h.moveTo(5);
+      await settle();
+      expect(h.updates, String(isOpen)).toHaveLength(1);
+    }
+    expect(consoleError).not.toHaveBeenCalled();
+  });
+
+  it("does not send a list again when an open took its place", async () => {
+    const h = harness();
+    await h.openWindow();
+    h.moveTo(5);
+    await settle();
+    h.updates[0]?.answer(FAILED);
+    await settle();
+    await h.openWindow();
+    h.moveTo(5);
+    await settle();
+    expect(h.updates).toHaveLength(1);
+  });
+});
+
+describe("the current row of the subtitle window", () => {
+  it("goes after the open, after a new list and after a change of the row", async () => {
+    const h = harness();
+    h.setCue(cueOf(0));
+    await settle();
+    expect(h.currents()).toEqual([]);
+    await h.openWindow();
+    expect(h.currents()).toEqual([[1, 0]]);
+    h.setCue(cueOf(1));
+    await settle();
+    h.moveTo(5);
+    await settle();
+    h.setCue(null);
+    await settle();
+    expect(h.currents()).toEqual([
+      [1, 0],
+      [1, 1],
+      [2, 1],
+      [2, null],
+    ]);
+    expect(h.updates).toHaveLength(1);
+  });
+
+  it("goes with no row after an open with no current subtitle", async () => {
+    const h = harness();
+    await h.openWindow();
+    // The open window is brought forward, and it can have the mark of the list before.
+    await h.openWindow();
+    expect(h.currents()).toEqual([
+      [1, null],
+      [2, null],
+    ]);
+  });
+
+  it("is null for a cue that the last list does not have", async () => {
+    const h = harness();
+    await h.openWindow();
+    for (const cue of [cueOf(0, "b1"), cueOf(0, "a1", { ...RESULT }), cueOf(2)]) {
+      h.setCue(cueOf(1));
+      await settle();
+      h.setCue(cue);
+      await settle();
+    }
+    expect(h.currents().map(([, row]) => row)).toEqual([
+      null,
+      1,
+      null,
+      1,
+      null,
+      1,
+      null,
+    ]);
+  });
+
+  it("does not go for a change that gives the same row", async () => {
+    const h = harness();
+    h.setCue(cueOf(0));
+    await h.openWindow();
+    h.setCue(cueOf(0));
+    await settle();
+    h.setCue(cueOf(1));
+    h.setCue(cueOf(0));
+    await settle();
+    expect(h.currents()).toEqual([[1, 0]]);
+  });
+
+  it("goes one at a time, and only the newest state goes after the answer", async () => {
+    const h = harness({ holdsCurrent: true });
+    h.setCue(cueOf(0));
+    await h.openWindow();
+    h.setCue(cueOf(1));
+    await settle();
+    h.moveTo(5);
+    await settle();
+    h.setCue(null);
+    await settle();
+    expect(h.currents()).toEqual([[1, 0]]);
+    // The list does not wait for the row.
+    expect(h.updates).toHaveLength(1);
+    await h.answerCurrent();
+    expect(h.currents()).toEqual([
+      [1, 0],
+      [2, null],
+    ]);
+    await h.answerCurrent();
+    expect(h.currents()).toHaveLength(2);
+  });
+
+  it("goes with no answer of the update of its list", async () => {
+    const h = harness();
+    h.setCue(cueOf(0));
+    await h.openWindow();
+    h.moveTo(5);
+    await settle();
+    expect(h.updates).toHaveLength(1);
+    expect(h.currents()).toEqual([
+      [1, 0],
+      [2, 0],
+    ]);
+  });
+
+  it("does not go while an open runs, and goes after it", async () => {
+    const h = harness();
+    void h.sender.open();
+    h.setCue(cueOf(0));
+    await settle();
+    expect(h.currents()).toEqual([]);
+    h.opens[0]?.answer({ kind: "opened" });
+    await settle();
+    expect(h.currents()).toEqual([[1, 0]]);
+  });
+
+  it("ends the updates when it finds no window", async () => {
+    const h = harness({ holdsCurrent: true });
+    h.setCue(cueOf(0));
+    await h.openWindow();
+    h.setCue(cueOf(1));
+    await settle();
+    await h.answerCurrent({ kind: "noWindow" });
+    expect(h.listeners.size).toBe(0);
+    h.setCue(cueOf(0));
+    h.moveTo(5);
+    await settle();
+    expect(h.currents()).toEqual([[1, 0]]);
+    expect(h.updates).toHaveLength(0);
+    await h.openWindow();
+    expect(h.currents()).toEqual([
+      [1, 0],
+      [2, 0],
+    ]);
+  });
+
+  it("ignores the answer of a message from before a newer open, and then sends the new state", async () => {
+    const h = harness({ holdsCurrent: true });
+    h.setCue(cueOf(0));
+    await h.openWindow();
+    await h.openWindow();
+    // The first message has no answer yet.
+    expect(h.currents()).toEqual([[1, 0]]);
+    await h.answerCurrent({ kind: "noWindow" });
+    expect(h.listeners.size).toBe(1);
+    expect(h.currents()).toEqual([
+      [1, 0],
+      [2, 0],
+    ]);
+  });
+
+  it("goes again after the next change when it failed, also with the same row", async () => {
+    const h = harness({ holdsCurrent: true });
+    h.setCue(cueOf(0));
+    await h.openWindow();
+    for (const times of [1, 2]) {
+      await h.answerCurrent(FAILED);
+      expect(consoleError).toHaveBeenCalledTimes(times);
+      // Nothing goes before a change.
+      expect(h.currents()).toHaveLength(times);
+      h.setCue(cueOf(0));
+      await settle();
+      expect(h.currents()).toHaveLength(times + 1);
+    }
+    await h.answerCurrent();
+    h.setCue(cueOf(0));
+    await settle();
+    expect(h.currents()).toEqual([
+      [1, 0],
+      [1, 0],
+      [1, 0],
+    ]);
+    expect(h.updates).toHaveLength(0);
+  });
+
+  it("goes with the newest row of the same list after the failure of a row before it", async () => {
+    const h = harness({ holdsCurrent: true });
+    h.setCue(cueOf(0));
+    await h.openWindow();
+    await h.answerCurrent();
+    h.setCue(cueOf(1));
+    await settle();
+    // This change comes while the row 1 has no answer, and no other change comes after it.
+    h.setCue(null);
+    await settle();
+    await h.answerCurrent(FAILED);
+    expect(h.currents()).toEqual([
+      [1, 0],
+      [1, 1],
+      [1, null],
+    ]);
+    // The same row does not go again before a change.
+    await h.answerCurrent(FAILED);
+    expect(h.currents()).toHaveLength(3);
+  });
+
+  it("goes with the newest list after the failure of a message for an older list", async () => {
+    const h = harness({ holdsCurrent: true });
+    h.setCue(cueOf(0));
+    await h.openWindow();
+    h.moveTo(5);
+    await settle();
+    await h.answerCurrent(FAILED);
+    expect(h.currents()).toEqual([
+      [1, 0],
+      [2, 0],
+    ]);
+    await h.answerCurrent();
+    h.setCue(cueOf(0));
+    await settle();
+    expect(h.currents()).toHaveLength(2);
+  });
+
+  it("goes with the list of a newer open after a failure from before it", async () => {
+    const h = harness({ holdsCurrent: true });
+    h.setCue(cueOf(0));
+    await h.openWindow();
+    await h.openWindow();
+    await h.answerCurrent(FAILED);
+    expect(consoleError).not.toHaveBeenCalled();
+    expect(h.currents()).toEqual([
+      [1, 0],
+      [2, 0],
+    ]);
   });
 });
 
@@ -323,6 +697,20 @@ describe("a jump of the subtitle window", () => {
     h.sender.jump({ revision: 1, row: 0 });
     h.sender.jump({ revision: 3, row: 0 });
     expect(h.seek).not.toHaveBeenCalled();
+    h.sender.jump({ revision: 2, row: 0 });
+    expect(h.seek).toHaveBeenCalledOnce();
+  });
+
+  it("does nothing for the list before the last one, also when the last one failed", async () => {
+    const h = harness();
+    await h.openWindow();
+    h.moveTo(5);
+    await settle();
+    h.updates[0]?.answer(FAILED);
+    await settle();
+    h.sender.jump({ revision: 1, row: 0 });
+    expect(h.seek).not.toHaveBeenCalled();
+    // The window can have the last list, because the answer can fail after Rust stored it.
     h.sender.jump({ revision: 2, row: 0 });
     expect(h.seek).toHaveBeenCalledOnce();
   });

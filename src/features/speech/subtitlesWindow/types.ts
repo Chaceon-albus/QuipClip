@@ -1,10 +1,10 @@
 /**
  * The types of the messages of the subtitle window (ADR 091, "The messages").
  *
- * The main window makes the list and sends it to Rust, and the page of the subtitle window reads it
- * from there. Rust writes the commands in `src-tauri/src/commands/subtitles_window.rs`, and its
- * module `list` describes the JSON of a list. `protocol.ts` converts between that JSON and the
- * types here.
+ * The main window makes the list and sends it to Rust, with the row of the current subtitle, and
+ * the page of the subtitle window reads the two from there. Rust writes the commands in
+ * `src-tauri/src/commands/subtitles_window.rs`, and its module `list` describes the JSON of a list.
+ * `protocol.ts` converts between that JSON and the types here.
  */
 
 /**
@@ -55,6 +55,14 @@ export interface SubtitleList {
   readonly truncated: boolean;
   /** The clips that have a result with a cue, in the order of the timeline. */
   readonly groups: readonly SubtitleGroup[];
+}
+
+/** The row of the current subtitle (ADR 091, "The current subtitle"). */
+export interface CurrentSubtitle {
+  /** The revision of the list that has the row. */
+  readonly revision: number;
+  /** The number of the row, as in `SubtitleJump`, or null with no current subtitle. */
+  readonly row: number | null;
 }
 
 /** A jump to the subtitle of a row. */

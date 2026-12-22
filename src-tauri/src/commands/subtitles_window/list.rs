@@ -39,8 +39,8 @@
 //! not overlap. The page keeps its selection with these three values. The label does not identify a
 //! cue: it changes with the place of the clip and with the timecode format.
 //!
-//! The number of a row counts the rows of all groups in their order, from 0. `jump_to_subtitle`
-//! sends it with the revision of the list that shows the row.
+//! The number of a row counts the rows of all groups in their order, from 0. `jump_to_subtitle` and
+//! `set_current_subtitle` send it with the revision of the list that has the row.
 //!
 //! # The limits
 //!

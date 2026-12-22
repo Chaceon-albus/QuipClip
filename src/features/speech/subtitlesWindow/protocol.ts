@@ -1,6 +1,6 @@
 /**
  * The JSON of the messages of the subtitle window: the writer of a list, and the checked readers of
- * a list and of the two events of the main window.
+ * a list, of the current row and of the two events of the main window.
  *
  * A row is the array `[startMs, endMs, label, text]` in the JSON, because a list can have 100,000
  * rows. `src-tauri/src/commands/subtitles_window/list.rs` describes the form. Rust checks the
@@ -10,6 +10,7 @@
 import {
   MAX_SUBTITLE_ROWS,
   SUBTITLES_SHORTCUT_ACTIONS,
+  type CurrentSubtitle,
   type SubtitleGroup,
   type SubtitleJump,
   type SubtitleList,
@@ -46,6 +47,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /** True for a whole number from 0 that the page reads exactly. */
 function isCount(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+/** True for the number of a row that a list can have. */
+function isRowNumber(value: unknown): value is number {
+  return isCount(value) && value < MAX_SUBTITLE_ROWS;
 }
 
 function isAction(value: unknown): value is SubtitlesShortcutAction {
@@ -129,14 +135,21 @@ export function parseSubtitleList(value: unknown): SubtitleList | null {
   return { revision: value.revision, truncated: value.truncated, groups };
 }
 
-/** The payload of `subtitles-window:jump`, or null when no list can have that row. */
-export function parseSubtitleJump(value: unknown): SubtitleJump | null {
+/** The answer of `read_current_subtitle`, or null when no list can have that row. */
+export function parseCurrentSubtitle(value: unknown): CurrentSubtitle | null {
   if (
     !isRecord(value) ||
     !isCount(value.revision) ||
-    !isCount(value.row) ||
-    value.row >= MAX_SUBTITLE_ROWS
+    (value.row !== null && !isRowNumber(value.row))
   ) {
+    return null;
+  }
+  return { revision: value.revision, row: value.row };
+}
+
+/** The payload of `subtitles-window:jump`, or null when no list can have that row. */
+export function parseSubtitleJump(value: unknown): SubtitleJump | null {
+  if (!isRecord(value) || !isCount(value.revision) || !isRowNumber(value.row)) {
     return null;
   }
   return { revision: value.revision, row: value.row };

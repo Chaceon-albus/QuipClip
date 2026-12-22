@@ -8,7 +8,8 @@
  * - The page leaves each other key press alone. So `Cmd+O` and `Cmd+W` reach the menu of macOS, also
  *   when the table has a binding for them.
  *
- * While the menu of a subtitle is open, the page takes no key, and the menu gets each one.
+ * While the menu of a subtitle is open, the page takes no key, and the menu gets each one. While
+ * the button Show Current Subtitle has the focus, Enter and Space belong to the button.
  *
  * The module is pure.
  */
@@ -34,9 +35,12 @@ export interface SubtitlesKeyEvent extends ShortcutKeyPress {
   readonly defaultPrevented: boolean;
 }
 
+/** What has the focus of the keys: the list, the open menu of a subtitle, or the button. */
+export type SubtitlesKeyTarget = "list" | "menu" | "button";
+
 /** What the page does with a key press. */
 export type SubtitlesKeyDecision =
-  /** The page leaves the key press to the web view, the menu of macOS or the open menu. */
+  /** The page leaves the key press to the web view, the menu of macOS or what has the focus. */
   | { readonly kind: "ignore" }
   /** The page takes the key press and does nothing: a held key that acts one time. */
   | { readonly kind: "consume" }
@@ -82,10 +86,11 @@ export function isScrollKey(key: string): boolean {
 export function decideSubtitlesKey(
   event: SubtitlesKeyEvent,
   platform: ShortcutPlatform,
-  isMenuOpen: boolean,
+  target: SubtitlesKeyTarget,
 ): SubtitlesKeyDecision {
   if (
-    isMenuOpen ||
+    target === "menu" ||
+    (target === "button" && (event.key === "Enter" || event.key === " ")) ||
     event.defaultPrevented ||
     event.isComposing ||
     event.keyCode === 229

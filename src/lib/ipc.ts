@@ -82,11 +82,13 @@ export const BACKEND_COMMANDS = {
   EXPORT_PIECE_STARTS: "export_piece_starts",
   /**
    * The subtitle window (ADR 091, `src/features/speech/subtitlesWindow/client.ts`). The main window
-   * calls the first two, and the page of the subtitle window the other four.
+   * calls the first three, and the page of the subtitle window the other five.
    */
   OPEN_SUBTITLES_WINDOW: "open_subtitles_window",
   UPDATE_SUBTITLES_WINDOW: "update_subtitles_window",
+  SET_CURRENT_SUBTITLE: "set_current_subtitle",
   READ_SUBTITLE_LIST: "read_subtitle_list",
+  READ_CURRENT_SUBTITLE: "read_current_subtitle",
   JUMP_TO_SUBTITLE: "jump_to_subtitle",
   RUN_SUBTITLES_SHORTCUT: "run_subtitles_shortcut",
   CLOSE_SUBTITLES_WINDOW: "close_subtitles_window",
@@ -153,12 +155,13 @@ export const BACKEND_EVENTS = {
   SPEECH_ENGINES_CHANGED: "speech:engines-changed",
   /**
    * The messages of the subtitle window (ADR 091,
-   * `src/features/speech/subtitlesWindow/listeners.ts`). Rust sends the first one to an open
-   * subtitle window when a new list is stored, and its payload is empty. A new window gets none,
-   * because its page reads the list when it opens. Rust sends the other two to the main window for
-   * `jump_to_subtitle` and `run_subtitles_shortcut`.
+   * `src/features/speech/subtitlesWindow/listeners.ts`). Rust sends the first two to an open
+   * subtitle window when a new list or a new current row is stored, and their payload is empty. A
+   * new window gets no event of a list, because its page reads the list when it opens. Rust sends
+   * the other two to the main window for `jump_to_subtitle` and `run_subtitles_shortcut`.
    */
   SUBTITLES_WINDOW_LIST_CHANGED: "subtitles-window:list-changed",
+  SUBTITLES_WINDOW_CURRENT_CHANGED: "subtitles-window:current-changed",
   SUBTITLES_WINDOW_JUMP: "subtitles-window:jump",
   SUBTITLES_WINDOW_SHORTCUT: "subtitles-window:shortcut",
 } as const;

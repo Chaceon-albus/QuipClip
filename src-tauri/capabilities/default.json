@@ -55,6 +55,7 @@
     "allow-save-subtitles",
     "allow-export-piece-starts",
     "allow-open-subtitles-window",
-    "allow-update-subtitles-window"
+    "allow-update-subtitles-window",
+    "allow-set-current-subtitle"
   ]
 }

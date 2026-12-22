@@ -2,9 +2,9 @@
  * The types of the result of a recognition of speech (ADR 091, "The results").
  *
  * The main window keeps one result for each recognized audio, for the session
- * (`recognitionResultStore`). Two parts of the page read the text of its cues: Save Subtitles
- * writes them to a file (`saveSubtitlesDialog`), and the preview shows the cue of the frame on
- * screen (`subtitleTextStore`).
+ * (`recognitionResultStore`). Three parts of the page read the text of its cues: Save Subtitles
+ * writes them to a file (`saveSubtitlesDialog`), the preview shows the cue of the frame on screen
+ * (`subtitleTextStore`), and the subtitle window lists them (`subtitlesWindowList`).
  */
 
 import type { Pts, Rational } from "@/types/project";

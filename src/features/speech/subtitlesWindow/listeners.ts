@@ -1,6 +1,7 @@
 /**
  * The listeners of the subtitle window (ADR 091, "The messages"): the page of the subtitle window
- * follows the stored list, and the main window hears the jumps and the actions of that page.
+ * follows the stored list and the stored current row, and the main window hears the jumps and the
+ * actions of that page.
  *
  * Rust sends each event to one window, so each listener here listens in the current window.
  */
@@ -12,57 +13,64 @@ import {
   type BackendEvent,
   type EventSubscribe,
 } from "@/lib/ipc";
-import { readSubtitleList, type ReadSubtitleListResult } from "./client";
+import {
+  readCurrentSubtitle,
+  readSubtitleList,
+  type ReadCurrentSubtitleResult,
+  type ReadSubtitleListResult,
+  type SubtitlesWindowFailed,
+} from "./client";
 import { parseSubtitleJump, parseSubtitlesShortcut } from "./protocol";
-import type { SubtitleJump, SubtitleList, SubtitlesShortcut } from "./types";
+import type {
+  CurrentSubtitle,
+  SubtitleJump,
+  SubtitleList,
+  SubtitlesShortcut,
+} from "./types";
 
 function subscribeTo(event: BackendEvent): EventSubscribe {
   return (handler) => listenWindowEvent<unknown>(event, handler);
 }
 
-/** What `startSubtitleListListener` reads and calls. A test passes fakes. */
-export interface SubtitleListListenerOptions {
-  /** Receives each list that is newer than the list before it. */
-  readonly onList: (list: SubtitleList) => void;
-  /** Subscribes to `subtitles-window:list-changed`. */
-  readonly subscribe?: EventSubscribe;
-  /** Reads the stored list. Defaults to `readSubtitleList`. */
-  readonly read?: () => Promise<ReadSubtitleListResult>;
+/** What `startReader` reads and calls. */
+interface ReaderOptions<R extends { readonly kind: string }> {
+  /** The name of the value, for the console. */
+  readonly name: string;
+  /** Subscribes to the event of a new value. */
+  readonly subscribe: EventSubscribe;
+  readonly read: () => Promise<R | SubtitlesWindowFailed>;
+  /** Receives each answer that is not a failure. */
+  readonly take: (answer: R) => void;
 }
 
 /**
- * Reads the list when the listener is in place, and again after each event, and returns the
- * function that stops it. The first read gets the list that Rust stored before the page listened.
+ * Reads a value that Rust stores when the listener is in place, and again after each event, and
+ * returns the function that stops it. The first read gets the value that Rust stored before the
+ * page listened.
  *
  * One read runs at a time. The events that come during a read ask for one more read after it, so a
- * quick row of new lists does not read each of them. `onList` gets no list that is not newer than
- * the last one, and nothing after the stop. A read that fails goes to the console, and the next
- * event reads again.
+ * quick row of new values does not read each of them. `take` gets nothing after the stop. A read
+ * that fails goes to the console, and the next event reads again.
  */
-export function startSubtitleListListener({
-  onList,
-  subscribe = subscribeTo(BACKEND_EVENTS.SUBTITLES_WINDOW_LIST_CHANGED),
-  read = () => readSubtitleList(),
-}: SubtitleListListenerOptions): () => void {
+function startReader<R extends { readonly kind: string }>({
+  name,
+  subscribe,
+  read,
+  take,
+}: ReaderOptions<R>): () => void {
   let active = true;
   let reading = false;
   let readAgain = false;
-  let shown: number | null = null;
 
   const readOnce = async (): Promise<void> => {
-    const result = await read();
+    const answer = await read();
     if (!active) {
       return;
     }
-    if (result.kind === "failed") {
-      console.error("Failed to read the subtitle list:", result.failure);
-      return;
-    }
-    const { list } = result;
-    if (list !== null && (shown === null || list.revision > shown)) {
-      onList(list);
-      // Only after `onList`: when it throws, the next event gives this list again.
-      shown = list.revision;
+    if (isFailed(answer)) {
+      console.error(`Failed to read ${name}:`, answer.failure);
+    } else {
+      take(answer);
     }
   };
 
@@ -77,7 +85,7 @@ export function startSubtitleListListener({
       try {
         await readOnce();
       } catch (error) {
-        console.error("Failed to show the subtitle list:", error);
+        console.error(`Failed to show ${name}:`, error);
       }
     } while (active && readAgain);
     reading = false;
@@ -92,6 +100,75 @@ export function startSubtitleListListener({
     active = false;
     release();
   };
+}
+
+function isFailed(answer: { readonly kind: string }): answer is SubtitlesWindowFailed {
+  return answer.kind === "failed";
+}
+
+/** What `startSubtitleListListener` reads and calls. A test passes fakes. */
+export interface SubtitleListListenerOptions {
+  /** Receives each list that is newer than the list before it. */
+  readonly onList: (list: SubtitleList) => void;
+  /** Subscribes to `subtitles-window:list-changed`. */
+  readonly subscribe?: EventSubscribe;
+  /** Reads the stored list. Defaults to `readSubtitleList`. */
+  readonly read?: () => Promise<ReadSubtitleListResult>;
+}
+
+/**
+ * Follows the stored list (`startReader`), and returns the function that stops it. `onList` gets no
+ * list that is not newer than the last one.
+ */
+export function startSubtitleListListener({
+  onList,
+  subscribe = subscribeTo(BACKEND_EVENTS.SUBTITLES_WINDOW_LIST_CHANGED),
+  read = () => readSubtitleList(),
+}: SubtitleListListenerOptions): () => void {
+  let shown: number | null = null;
+  return startReader<Exclude<ReadSubtitleListResult, SubtitlesWindowFailed>>({
+    name: "the subtitle list",
+    subscribe,
+    read,
+    take: ({ list }) => {
+      if (list !== null && (shown === null || list.revision > shown)) {
+        onList(list);
+        // Only after `onList`: when it throws, the next event gives this list again.
+        shown = list.revision;
+      }
+    },
+  });
+}
+
+/** What `startCurrentSubtitleListener` reads and calls. A test passes fakes. */
+export interface CurrentSubtitleListenerOptions {
+  /** Receives each current row, with the revision of its list. */
+  readonly onCurrent: (current: CurrentSubtitle) => void;
+  /** Subscribes to `subtitles-window:current-changed`. */
+  readonly subscribe?: EventSubscribe;
+  /** Reads the stored current row. Defaults to `readCurrentSubtitle`. */
+  readonly read?: () => Promise<ReadCurrentSubtitleResult>;
+}
+
+/**
+ * Follows the stored current row (`startReader`), and returns the function that stops it. The row
+ * can come before or after its list, so the receiver compares the revisions.
+ */
+export function startCurrentSubtitleListener({
+  onCurrent,
+  subscribe = subscribeTo(BACKEND_EVENTS.SUBTITLES_WINDOW_CURRENT_CHANGED),
+  read = () => readCurrentSubtitle(),
+}: CurrentSubtitleListenerOptions): () => void {
+  return startReader<Exclude<ReadCurrentSubtitleResult, SubtitlesWindowFailed>>({
+    name: "the current subtitle",
+    subscribe,
+    read,
+    take: ({ current }) => {
+      if (current !== null) {
+        onCurrent(current);
+      }
+    },
+  });
 }
 
 /** What `startSubtitleJumpListener` calls. A test passes a fake `subscribe`. */

@@ -15,6 +15,11 @@
 //! read it with [`read_subtitle_list`]. [`state`] holds the rules of the order: the revision, the
 //! floor of a page load, and the end of the main window.
 //!
+//! The main window also decides which row is current, because it has the frame on the preview. It
+//! sends the number of that row with [`set_current_subtitle`]. Rust keeps the last one beside the
+//! list, and tells the page with [`CURRENT_CHANGED_EVENT`] to read it with
+//! [`read_current_subtitle`].
+//!
 //! The page of the subtitle window has no permission to send an event, as the page of the Settings
 //! window has none. It calls [`jump_to_subtitle`] and [`run_subtitles_shortcut`], and Rust checks
 //! the input and sends [`JUMP_EVENT`] and [`SHORTCUT_EVENT`] to the main window.
@@ -27,6 +32,10 @@
 //! - [`update_subtitles_window`] and [`read_subtitle_list`] are `async`, so the main thread does
 //!   not check or write a list of 100,000 rows. Two updates can therefore arrive in the other
 //!   order, and the revision then keeps the newer list.
+//! - [`set_current_subtitle`] and [`read_current_subtitle`] are synchronous, because each one has
+//!   two numbers to check or to write. The main window does not wait for the answer of an update
+//!   before it sends the current row of that list. So the row can come here while another thread
+//!   still checks the list. Rust stores it all the same, and the page waits for the list.
 //! - [`jump_to_subtitle`] and [`run_subtitles_shortcut`] are synchronous. They run on the main
 //!   thread one after the other, so the main window gets the jumps and the actions in the order in
 //!   which the calls arrive.
@@ -80,6 +89,11 @@ pub const SUBTITLES_WINDOW_LABEL: &str = "subtitles";
 /// `src/lib/ipc.test.ts` reads this line to compare the two.
 pub const LIST_CHANGED_EVENT: &str = "subtitles-window:list-changed";
 
+/// The event that tells the page of the subtitle window to read the current row again. Its payload
+/// is empty. `src/lib/ipc.ts` holds the same name in
+/// `BACKEND_EVENTS.SUBTITLES_WINDOW_CURRENT_CHANGED`.
+pub const CURRENT_CHANGED_EVENT: &str = "subtitles-window:current-changed";
+
 /// The event that asks the main window to go to the subtitle of a row. Its payload is
 /// [`SubtitleJump`]. `src/lib/ipc.ts` holds the same name in
 /// `BACKEND_EVENTS.SUBTITLES_WINDOW_JUMP`.
@@ -127,7 +141,7 @@ pub enum SubtitlesWindowErrorCode {
     /// The arguments have the wrong shape, pass a limit of ADR 091, or name an unknown action. The
     /// diagnostic names the fault.
     InvalidRequest,
-    /// The list comes from a page of the main window before its last load.
+    /// The list or the current row comes from a page of the main window before its last load.
     Superseded,
     /// The main window was destroyed.
     Closed,
@@ -189,13 +203,38 @@ impl SubtitleJump {
     /// Accepts a revision and a row that a list can have. The main window knows whether its last
     /// list has the row.
     fn check(self) -> Result<(), String> {
-        if self.revision > MAX_SAFE_INTEGER {
-            return Err(format!("the revision is more than {MAX_SAFE_INTEGER}"));
-        }
-        if self.row >= MAX_ROWS {
-            return Err(format!("a list has no row {}", self.row));
-        }
-        Ok(())
+        check_place(self.revision, Some(self.row))
+    }
+}
+
+/// The argument of [`set_current_subtitle`], and the answer of [`read_current_subtitle`]: the row
+/// of the subtitle at the frame on the preview (ADR 091, "The current subtitle").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CurrentSubtitle {
+    /// The revision of the list that has the row. The page marks the row only while it shows that
+    /// list.
+    pub revision: u64,
+    /// The number of the row, as [`list`] counts it, or `None` with no current subtitle.
+    pub row: Option<usize>,
+}
+
+impl CurrentSubtitle {
+    /// Accepts a revision and a row that a list can have. The list of that revision can come later,
+    /// so this does not look for the row in it.
+    fn check(self) -> Result<(), String> {
+        check_place(self.revision, self.row)
+    }
+}
+
+/// Accepts a revision and a row that a list can have.
+fn check_place(revision: u64, row: Option<usize>) -> Result<(), String> {
+    if revision > MAX_SAFE_INTEGER {
+        return Err(format!("the revision is more than {MAX_SAFE_INTEGER}"));
+    }
+    match row {
+        Some(row) if row >= MAX_ROWS => Err(format!("a list has no row {row}")),
+        _ => Ok(()),
     }
 }
 
@@ -298,6 +337,27 @@ pub async fn update_subtitles_window(
     )
 }
 
+/// Stores the current row and tells the page of the subtitle window. It returns false when no
+/// window is open. See the module comment for the thread.
+///
+/// # Errors
+///
+/// `unsupportedTarget`, `invalidRequest`, `superseded` and `closed`.
+#[tauri::command]
+pub fn set_current_subtitle(
+    app: AppHandle,
+    current: Option<serde_json::Value>,
+) -> Result<bool, SubtitlesWindowError> {
+    check_target(speech::SUPPORTED)?;
+    let current: CurrentSubtitle = parse_object(current).map_err(invalid_request)?;
+    current.check().map_err(invalid_request)?;
+    state::set_current(
+        &app.state::<SubtitlesWindowState>(),
+        &TauriWindow { app: &app },
+        current,
+    )
+}
+
 /// Returns the stored list, or null when there is none. Only the page of the subtitle window reads
 /// the list, so a call from another window gets null.
 ///
@@ -314,6 +374,25 @@ pub async fn read_subtitle_list(
         return Ok(None);
     }
     Ok(app.state::<SubtitlesWindowState>().newest().map(StoredList))
+}
+
+/// Returns the stored current row with the revision of its list, or null when there is none. Only
+/// the page of the subtitle window reads it, so a call from another window gets null. See the
+/// module comment for the thread.
+///
+/// # Errors
+///
+/// `unsupportedTarget`.
+#[tauri::command]
+pub fn read_current_subtitle(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<Option<CurrentSubtitle>, SubtitlesWindowError> {
+    check_target(speech::SUPPORTED)?;
+    if !is_subtitles_window(window.label()) {
+        return Ok(None);
+    }
+    Ok(app.state::<SubtitlesWindowState>().current())
 }
 
 /// Sends the revision and the number of a row to the main window. Only the page of the subtitle
@@ -423,6 +502,14 @@ struct TauriWindow<'a, R: Runtime> {
 }
 
 impl<R: Runtime> TauriWindow<'_, R> {
+    /// Sends an event with no payload to the page of the window. A page that still loads hears
+    /// nothing, and reads the list and the current row when it mounts instead.
+    fn announce(&self, event: &str) {
+        if let Err(error) = self.app.emit_to(SUBTITLES_WINDOW_LABEL, event, ()) {
+            eprintln!("subtitles window: {event} was not sent: {error}");
+        }
+    }
+
     /// The open window, or `None` when no window is open or when its destroy is under way.
     ///
     /// Tauri keeps the label of a destroyed window until the event of the destroy arrives, and a
@@ -511,13 +598,11 @@ impl<R: Runtime> ListWindow for TauriWindow<'_, R> {
     }
 
     fn announce_list(&self) {
-        // A page that still loads reads the list when it mounts instead.
-        if let Err(error) = self
-            .app
-            .emit_to(SUBTITLES_WINDOW_LABEL, LIST_CHANGED_EVENT, ())
-        {
-            eprintln!("subtitles window: the new list was not announced: {error}");
-        }
+        self.announce(LIST_CHANGED_EVENT);
+    }
+
+    fn announce_current(&self) {
+        self.announce(CURRENT_CHANGED_EVENT);
     }
 
     fn destroy(&self) {

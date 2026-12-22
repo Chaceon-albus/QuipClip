@@ -220,6 +220,59 @@ rows. When there are more, a line at its end says that the list is not complete.
 million pixels. A list of 100,000 rows passes that limit only when a row has more than 15 lines on
 average, and its last rows are then out of reach. This record accepts that limit.
 
+**The current subtitle.** (Added on 2026-12-21.) The user asked for a list that marks the subtitle
+of the preview and follows the playback.
+
+The current subtitle is the last cue of the attached clip that starts at or before the frame on the
+preview. The preview shows a cue only until its end, but the list keeps the mark until the next cue
+starts. So the mark does not go away in each short pause, and it gives the place of the playhead in
+a long one. There is no current subtitle in these cases:
+
+- The frame is before the first cue of the clip.
+- The source of the clip has no result with a cue.
+- The preview knows no frame, by the rules of the subtitle on the preview (ADR 085). While a seek is
+  pending, the mark stays, as that subtitle does.
+- The list was cut before that row.
+
+The row of the current subtitle has a bar at its left edge and a text colour of its own, and
+`aria-current` states it. The mark is not the selection: a row can have one of them, both, or none.
+A selected row keeps the text colour of the selection, because the colour of the mark has too little
+contrast on that fill, and the bar alone marks it. The mark never changes the height of a row.
+
+**The list follows the current subtitle.** When the current subtitle changes to a row that is not
+completely in view, the list scrolls so that the row starts at a quarter of the height of the
+window. When the row is completely in view, the list does not move. So the text stands still while
+the user reads it, and it moves on by most of a window at a time. A new list with the same cue and a
+new size of the window do not change the current subtitle, so the list does not scroll to it then.
+
+- **The end of the following.** After each movement of a scroll of the user, at the end of that
+  scroll, and after each key that moves the selection, the list follows only when a part of the
+  current row is in view. A user who scrolls to another place can therefore read there. A scroll
+  while there is no current subtitle also ends the following.
+- **The start again.** The list follows again when a scroll brings a part of the current row into
+  view, when the current subtitle moves to a row that is completely in view, and when the user
+  clicks **Show Current Subtitle**. That button is over the lower edge of the list, only while there
+  is a current subtitle and the list does not follow it. It scrolls to the row, and does not move
+  the playhead.
+- **The wait.** The list does not scroll by itself while the menu of a row is open, while the user
+  scrolls, and for one second after the last move or press of the pointer in the list. Another row
+  could otherwise come under the pointer before a click. When the wait ends, the list scrolls to the
+  row that is current then. A scroll of the user during the wait cancels that scroll, and so does a
+  key that moves the selection.
+- **The measured heights.** The list measures a row when the row is in the document. Until then, the
+  row has an estimate. While the list follows, it decides whether a new current row is in view only
+  after it measured the rows there. While it does not follow, a row that becomes current before that
+  measurement does not start the following. After a key, an estimate can decide.
+- **A new window** follows from its start.
+
+The main window decides which row is current, because it has the frame and the results. It sends the
+number of the row with the revision of its last list, after each open, after each new list and after
+each change of the row. It sends one message at a time, and only the newest state goes after it.
+Rust keeps the last message beside the list, and the page of the subtitle window reads it, as it
+reads the list. The page shows the mark only when the two revisions are equal. A message for a newer
+list waits for that list. When a new list comes before its message, the mark stays on the same cue,
+as the selection does.
+
 **A jump.** A right click on a row selects it and opens a menu with the item **Go to This
 Subtitle**. A double click and Enter do the same action with no menu. The arrow keys Up and Down,
 Home and End move the selection. When a new list comes, the selection stays on the same cue: the
@@ -262,13 +315,14 @@ these actions to the main window:
   `jumpForwardThirtySeconds`.
 
 The message holds the action and whether the key press repeats a held key. The page applies the
-repeat rule of the key table before it sends. The main window then does what its key layer does
-for that action: it applies the rule of ADR 074 for a program play (`takeOverProgramPlay`), and
-then plans and runs the action when that rule leaves something to do. `jump_to_subtitle` and
-`run_subtitles_shortcut` are synchronous commands, so the main window gets the actions in the
-order of the key presses and the clicks. The arrow keys Up and Down, Home and End, and Enter
-belong to the list. The window has no other key of its own. The key equivalents of the macOS menu,
-such as `Cmd+O` and `Cmd+W`, keep their action, as in the Settings window.
+repeat rule of the key table before it sends. The main window then does what its key layer does for
+that action: it applies the rule of ADR 074 for a program play (`takeOverProgramPlay`), and then
+plans and runs the action when that rule leaves something to do. `jump_to_subtitle` and
+`run_subtitles_shortcut` are synchronous commands, so the main window gets the actions in the order
+of the key presses and the clicks. The arrow keys Up and Down, Home and End, and Enter belong to the
+list. While the button Show Current Subtitle has the focus, Enter and Space belong to the button.
+The window has no other key of its own. The key equivalents of the macOS menu, such as `Cmd+O` and
+`Cmd+W`, keep their action, as in the Settings window.
 
 **The messages.** The main window is the only owner of the results. It makes the list, with a
 revision. A revision is a number of microseconds since the Unix epoch, and each one is higher than
@@ -279,17 +333,20 @@ list for the page of the subtitle window:
 | -------------------------- | --------- | ------------------------------------------------------------- |
 | `open_subtitles_window`    | main      | Stores the list, and opens the window or brings it forward    |
 | `update_subtitles_window`  | main      | Stores a new list. It returns false when no window is open    |
+| `set_current_subtitle`     | main      | Stores the current row. It returns false as the update does   |
 | `export_piece_starts`      | main      | Gives the starts of the pieces for the edited video           |
 | `read_subtitle_list`       | subtitles | Returns the stored list                                       |
+| `read_current_subtitle`    | subtitles | Returns the stored current row, with the revision of its list |
 | `jump_to_subtitle`         | subtitles | Sends the revision and the number of a row to the main window |
 | `run_subtitles_shortcut`   | subtitles | Sends one action and its repeat flag to the main window       |
 | `close_subtitles_window`   | subtitles | Closes the window that calls it                               |
 
-Rust sends `subtitles-window:list-changed` to an open subtitle window after each new list, also
-when an open brings that window forward. A new window gets no event, because its page reads the
-list when it opens. Rust sends `subtitles-window:jump` and `subtitles-window:shortcut` to the main
-window. The subtitle window has no permission to send an event. Rust checks the input of each
-command: at most 100,000 rows, at most 1,000 characters in a text, and only the named actions.
+Rust sends `subtitles-window:list-changed` to an open subtitle window after each new list, also when
+an open brings that window forward. A new window gets no event, because its page reads the list when
+it opens. Rust sends `subtitles-window:current-changed` to an open subtitle window after each new
+current row. Rust sends `subtitles-window:jump` and `subtitles-window:shortcut` to the main window.
+The subtitle window has no permission to send an event. Rust checks the input of each command: at
+most 100,000 rows, at most 1,000 characters in a text, and only the named actions.
 
 These rules keep the order:
 
@@ -300,6 +357,8 @@ These rules keep the order:
   than the list that it shows.
 - After an update that returns false, the main window sends no more lists until the next open. It
   ignores that answer when a newer open started after the update.
+- When an update or the message of a current row fails, the main window sends the newest state again
+  after the next change of the list or of the current subtitle. (Added on 2026-12-21.)
 - When the page of the main window loads again, Rust takes the time of the load as the floor,
   clears the list and destroys the window. It refuses each open and each update with a revision
   below the floor, as the other jobs do for a late request of the old page. An open also compares
@@ -344,9 +403,9 @@ for a web view that draws the text a little wider. The size at start does not ch
 - ADR 026: the native File menu loses Recognize Speech. The key table loses the action
   `recognizeSpeech`.
 - ADR 038: a third window exists. The main window gets `open_subtitles_window`,
-  `update_subtitles_window` and `export_piece_starts`. The subtitle window gets the other four
-  commands of the table and the permissions to listen, to show itself, to set its focus, its title
-  and its theme.
+  `update_subtitles_window`, `set_current_subtitle` and `export_piece_starts`. The subtitle window
+  gets the other five commands of the table and the permissions to listen, to show itself, to set
+  its focus, its title and its theme.
 - ADR 052: a navigation to a clip by its id takes `keepPlaying`, for a frame and for a time.
 - ADR 074: the playback state no longer gives the piece of the part that plays.
 - ADR 082 and ADR 084: the readout is in the left column.
@@ -359,7 +418,6 @@ for a web view that draws the text a little wider. The size at start does not ch
 
 - A recognition of several videos with one action.
 - An edit, a search or a copy of the subtitles in the list.
-- A mark of the subtitle at the playhead in the list, and a list that follows the playback.
 - The place of the subtitle window after a restart.
 - The results in the project file or in an autosave entry.
 
@@ -376,6 +434,10 @@ for a web view that draws the text a little wider. The size at start does not ch
   place it freely.
 - **A window that is above all applications.** It would cover other applications after the user
   leaves QuipClip.
+- **A list that keeps the current subtitle in the middle.** The text then moves with each cue, so it
+  is hard to read, and a click more often meets another row.
+- **A list that always follows.** The user could not read another part of the list during the
+  playback.
 - **A jump on the right click itself, with no menu.** A right click opens a menu everywhere else
   in QuipClip and in macOS, and a jump with no menu is easy to do by mistake.
 
