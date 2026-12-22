@@ -237,6 +237,10 @@ subtitles of the videos on the timeline, in the order of the timeline. You can m
 any place, also to a different display. To go to the time of a subtitle, right-click the subtitle
 and select **Go to This Subtitle**, or double-click it.
 
+The list marks the subtitle at the playhead, and scrolls to it during playback. After you scroll to
+a different part of the list, the list does not scroll automatically. To go back to the subtitle at
+the playhead, click **Show Current Subtitle**. The list then scrolls automatically again.
+
 To save the subtitles, click **Save Subtitles…** in the Recognize Speech dialog, or select
 **File** > **Save Subtitles…**. Then select what the SRT file has:
 

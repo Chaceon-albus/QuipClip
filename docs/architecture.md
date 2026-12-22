@@ -686,15 +686,18 @@ The results have three uses:
   video has all cues of one video, with the times of that video. The command `save_subtitles`
   then opens the save dialog from Rust and writes one SubRip file.
 - **The subtitle window.** The Subtitles button of the transport bar opens a native window that
-  lists the subtitles of the timeline. A row goes to its time in the preview.
+  lists the subtitles of the timeline. A row goes to its time in the preview. The list marks the
+  subtitle at the playhead and follows it.
 
 The subtitle window follows the rules of the Settings window (ADR 038), and ADR 091 lists the
 differences. The main window is the only owner of the results. It sends the complete list with a
 revision, and sends a new list after a change. Rust keeps the newest list, and the page of the
-subtitle window reads it. A jump sends the revision and the number of a row back, and the main
-window accepts it only for its last list. The page of the subtitle window takes the keys of the
-list itself. It matches each other key press against the key table, and sends the actions that
-ADR 091 names to the main window.
+subtitle window reads it. The main window also decides which row is current, and sends its number
+with the revision of the list. Rust keeps that beside the list. A jump sends the revision and the
+number of a row back, and the main window accepts it only for its last list. The page of the
+subtitle window takes the keys of the list itself, and its button takes Enter and Space while it
+has the focus. The page matches each other key press against the key table, and sends the actions
+that ADR 091 names to the main window.
 
 The Rust code is in `src-tauri/src/speech/`: `apple/` holds the probe of the Apple worker,
 `model/` the model, `worker/` the transcribe worker, `recognition/` the job and the cues, and
@@ -716,9 +719,11 @@ the engines, and the names of the videos. Its folders are:
 
 The dialogs Recognize Speech and Save Subtitles are in `src/components/speech/`. That folder also
 holds the side of the main window of the subtitle window: the list, the messages and the jump.
-The page of the subtitle window is in `src/components/subtitles/`. The Speech tab is
+The page of the subtitle window is in `src/components/subtitles/`, and `subtitleFollow.ts` there
+decides when the list scrolls to the current subtitle. The Speech tab is
 `src/components/settings/SpeechSection.tsx`. The subtitle on the preview is
-`src/components/preview/SubtitleOverlay.tsx`, with its rules in `subtitleCueModel.ts`.
+`src/components/preview/SubtitleOverlay.tsx`. `subtitleTextStore.ts` beside it gives its text and
+the current cue, with the rules in `subtitleTextStep.ts` and `subtitleCueModel.ts`.
 
 ## Settings
 
