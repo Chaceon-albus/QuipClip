@@ -5,7 +5,7 @@
 - Deciders: capric98
 - Amends: ADR 002, ADR 003, ADR 007, ADR 010, ADR 022, ADR 024, ADR 026, ADR 027, ADR 028,
   ADR 030, ADR 037, ADR 045, ADR 048
-- Amended by: ADR 056, ADR 063, ADR 072, ADR 074, ADR 078, ADR 091
+- Amended by: ADR 056, ADR 063, ADR 072, ADR 074, ADR 078, ADR 091, ADR 095
 
 ## Context
 
@@ -235,7 +235,7 @@ the sources that a clip names.
 The import no longer replaces the open video, so the replace dialog of ADR 027 goes away. A new
 action, Clear Timeline, removes every clip and every segment. It adds one history entry, so Undo
 brings the clips and the segments back. It asks first when segments exist, with the rule of
-ADR 027.
+ADR 027. (Changed on 2026-12-23.) Undo also brings the subtitles of the videos back (ADR 095).
 
 ### The preview switches clips
 

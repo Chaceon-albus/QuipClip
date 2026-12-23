@@ -4,7 +4,7 @@
 - Date: 2026-10-14
 - Deciders: capric98
 - Amends: ADR 007, ADR 026, ADR 030
-- Amended by: ADR 052, ADR 065, ADR 067
+- Amended by: ADR 052, ADR 065, ADR 067, ADR 095
 
 ## Context
 
@@ -113,7 +113,8 @@ the box of its Out frame at a high zoom, so a selection of several shows no such
 
 A history entry holds the selection. Undo and redo restore it, but only the segments that the
 restored array still holds and that belong to the active source. The current segment follows
-from the restored selection.
+from the restored selection. (Changed on 2026-12-23.) The entry of an edit of a subtitle
+(ADR 095) holds no selection. Its Undo and its Redo leave the selection as it is.
 
 ## Consequences
 

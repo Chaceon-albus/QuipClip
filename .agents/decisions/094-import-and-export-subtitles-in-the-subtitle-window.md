@@ -4,6 +4,7 @@
 - Date: 2026-12-23
 - Deciders: capric98
 - Amends: ADR 038, ADR 085, ADR 091
+- Amended by: ADR 095
 
 ## Context
 
@@ -66,7 +67,8 @@ Current Subtitle.
    number of its subtitles and with a number that names the stored result. The window then asks the
    user whether to replace them. **Replace** sends the request again with the number of that result.
    **Cancel** ends the import. The main window replaces only the result with that number. When the
-   video has another result by then, step 3 starts again with that result.
+   video has another result by then, step 3 starts again with that result. (Changed on
+   2026-12-23.) The question also says when the subtitles have changes that no file has (ADR 095).
 4. The main window stores the cues as the result of the source (ADR 091, "The results"). The result
    has no engine and no language.
 
@@ -184,6 +186,9 @@ The page of the subtitle window has no permission to send an event (ADR 091). It
 | `answer_subtitles_request` | main      | Gives the answer. It returns false when no request waits for it  |
 | `open_subtitle_file`       | subtitles | Opens the open dialog, and returns the cues of the file          |
 | `save_subtitles`           | both      | Opens the save dialog on the window that calls it (ADR 085)      |
+
+(Changed on 2026-12-23.) ADR 095 adds the requests `edit` and `exported` to `ask_main_window`, and a
+number to the answer to an export.
 
 1. `ask_main_window` keeps the request under a new number, sends `subtitles-window:request` with that
    number to the main window, and waits. An import can hold 100,000 cues, so the event holds only the

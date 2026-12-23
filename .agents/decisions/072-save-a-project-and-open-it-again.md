@@ -4,7 +4,7 @@
 - Date: 2026-11-26
 - Deciders: capric98
 - Amends: ADR 010, ADR 020, ADR 024, ADR 026, ADR 027, ADR 038, ADR 052, ADR 058, ADR 070
-- Amended by: ADR 073, ADR 089
+- Amended by: ADR 073, ADR 089, ADR 095
 
 ## Context
 
@@ -368,6 +368,10 @@ The three actions use the prompt in this way:
   has a file and is modified, the action shows the save prompt. Otherwise, when the sequence
   has segments, it asks as before. Clear Timeline stays one edit. Undo brings the clips and
   the segments back, but not the file.
+
+(Changed on 2026-12-23.) A quit and the open of a project also name the changes of subtitles
+that no file has (ADR 095). They ask for these changes also when the project has nothing to
+save.
 
 Each other change that closes the project asks nothing: the removal of the last clip, an Undo
 and a Redo. Each of them is one edit, and the history can take it back. The content then

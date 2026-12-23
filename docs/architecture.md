@@ -116,6 +116,7 @@ document summarizes them and shows how the parts fit together.
 | [`092-recognize-speech-on-windows-with-vulkan.md`](../.agents/decisions/092-recognize-speech-on-windows-with-vulkan.md)                                                 | On Windows, Fun-ASR-Nano runs on a discrete GPU with Vulkan, or on the CPU                 |
 | [`093-end-each-child-process-on-windows-with-a-job-object.md`](../.agents/decisions/093-end-each-child-process-on-windows-with-a-job-object.md)                         | On Windows, a kill ends a child process and each process that it started                   |
 | [`094-import-and-export-subtitles-in-the-subtitle-window.md`](../.agents/decisions/094-import-and-export-subtitles-in-the-subtitle-window.md)                           | The subtitle window imports SRT and JSON files, and exports to both formats                |
+| [`095-edit-the-subtitles-in-the-subtitle-window.md`](../.agents/decisions/095-edit-the-subtitles-in-the-subtitle-window.md)                                             | The user edits and deletes subtitles in the list, with the Undo of the timeline            |
 
 ## Shape
 

@@ -4,7 +4,7 @@
 - Date: 2026-12-18
 - Deciders: capric98
 - Amends: ADR 017, ADR 018, ADR 026, ADR 038, ADR 057, ADR 061, ADR 074
-- Amended by: ADR 091, ADR 092, ADR 094
+- Amended by: ADR 091, ADR 092, ADR 094, ADR 095
 
 ## Context
 
@@ -1003,7 +1003,8 @@ the bundle, so a worker of another version fails the check.
 ### Out of scope
 
 - Windows. (Changed on 2026-12-22.) ADR 092 adds it.
-- An edit of the cues, and a burn of the subtitles into the video.
+- An edit of the cues, and a burn of the subtitles into the video. (Changed on 2026-12-23.) By
+  ADR 095, the user can edit the text of a cue and delete a cue.
 - A subtitle stream in the output of an export.
 - One file for each segment, and a recognition of a list of segments.
 - A recognition of a part of a source outside the segments of the export.

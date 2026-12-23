@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-08-31
 - Deciders: capric98
-- Amended by: ADR 030, ADR 045, ADR 052, ADR 056, ADR 065, ADR 066
+- Amended by: ADR 030, ADR 045, ADR 052, ADR 056, ADR 065, ADR 066, ADR 095
 
 ## Context
 
@@ -145,6 +145,10 @@ segment to its two halves.
 (ADR 066). The array is still the only source of that order, and nothing sorts it without a
 request of the user. The numbers `#N` count the segments of the export, as that record defines
 them.
+
+(Changed on 2026-12-23.) The undo history also holds the edits of subtitles (ADR 095). Such a
+step changes no clip, no segment and no selection. Its Undo and its Redo do not need a preview
+that is ready.
 
 `currentSegmentId` restores through undo and redo only while the restored array still holds that
 segment and it belongs to the active source. That rule is keyed on the source alone and not on

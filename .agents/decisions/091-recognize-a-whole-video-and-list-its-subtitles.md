@@ -4,7 +4,7 @@
 - Date: 2026-12-21
 - Deciders: capric98
 - Amends: ADR 002, ADR 026, ADR 038, ADR 052, ADR 074, ADR 082, ADR 084, ADR 085
-- Amended by: ADR 092, ADR 094
+- Amended by: ADR 092, ADR 094, ADR 095
 
 ## Context
 
@@ -107,7 +107,8 @@ no engine and no language.
 A new recognition of the same key that works replaces its result. A recognition that fails or that
 the user cancels keeps it. The open of a project, the Continue of an autosave entry and Clear
 Timeline remove all results, as ADR 085 says. The removal of a clip keeps the result, so an Undo
-finds it again.
+finds it again. (Changed on 2026-12-23.) Undo of Clear Timeline brings the results back
+(ADR 095).
 
 ### The subtitle on the preview
 
@@ -216,7 +217,8 @@ that pin its commands and its permissions. These rules differ:
   window, and Rust sets no level (ADR 092).
 - It can show on the full screen space of the main window (`fullScreenAuxiliary` of AppKit), and
   it has no full screen mode of its own.
-- A close request closes it at once, because it holds nothing that the user can lose.
+- A close request closes it at once, because it holds nothing that the user can lose. (Changed on
+  2026-12-23.) A text that the user edits at that moment goes away with it (ADR 095).
 - Rust destroys it when the main window is destroyed, and when the page of the main window loads
   again.
 
@@ -271,7 +273,8 @@ new size of the window do not change the current subtitle, so the list does not 
   scrolls, and for one second after the last move or press of the pointer in the list. Another row
   could otherwise come under the pointer before a click. When the wait ends, the list scrolls to the
   row that is current then. A scroll of the user during the wait cancels that scroll, and so does a
-  key that moves the selection.
+  key that moves the selection. (Changed on 2026-12-23.) The list also does not scroll by itself
+  while the user edits the text of a row (ADR 095).
 - **The measured heights.** The list measures a row when the row is in the document. Until then, the
   row has an estimate. While the list follows, it decides whether a new current row is in view only
   after it measured the rows there. While it does not follow, a row that becomes current before that
@@ -290,7 +293,8 @@ as the selection does.
 Subtitle**. A double click and Enter do the same action with no menu. The arrow keys Up and Down,
 Home and End move the selection. When a new list comes, the selection stays on the same cue: the
 same clip, and the same start and end in the video. It goes away when the new list does not have
-that cue. A new list closes an open menu.
+that cue. A new list closes an open menu. (Changed on 2026-12-23.) The menu also has the items
+**Edit Text** and **Delete**, with the keys `F2`, `Delete` and `Backspace` (ADR 095).
 
 The main window computes the target on the grid of the clip of the row, not on the sequence,
 because clips with different frame rates have no common grid:
@@ -430,7 +434,8 @@ for a web view that draws the text a little wider. The size at start does not ch
 ### Out of scope
 
 - A recognition of several videos with one action.
-- An edit, a search or a copy of the subtitles in the list.
+- An edit, a search or a copy of the subtitles in the list. (Changed on 2026-12-23.) By ADR 095,
+  the user can edit the text of a subtitle and delete a subtitle.
 - The place of the subtitle window after a restart.
 - The results in the project file or in an autosave entry.
 

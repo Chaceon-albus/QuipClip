@@ -4,6 +4,7 @@
 - Date: 2026-12-20
 - Deciders: capric98
 - Amends: ADR 027, ADR 072, ADR 073
+- Amended by: ADR 095
 
 ## Context
 
@@ -277,7 +278,8 @@ The open of a project (ADR 072) changes in steps 2, 4 and 8.
 save or another dialog can start in that time. So the step reads work to lose only at the end of
 an autosave test that ended while no save step ran, and it tests for another dialog in that same
 step. When a save step runs at the end of a test, the step waits for it, and it runs the test
-again. After a save of the save prompt, the step runs the test again too.
+again. After a save of the save prompt, the step runs the test again too. (Changed on
+2026-12-23.) The step also asks when the subtitles have changes that no file has (ADR 095).
 
 **Step 4.** `load_project` answers the document and the revision of the bytes that it read. The
 step then sends `find_project_autosave` with the canonical path of the file. The
