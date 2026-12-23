@@ -388,8 +388,9 @@ ADR 004 gives the semantic steps. ADR 014 selects the command shape from measure
 ffmpeg 9.0.1. ADR 016 adds the orchestration. The renderer is written, and `start_export` and
 `cancel_export` are registered commands. `start_export` answers with the run id before the run
 prepares, and a failure of preparation is a `failed` event of the run. Preparation runs on a
-helper thread, and the export thread ends it after 180 seconds or about 2 seconds after a Stop
-(ADR 050). After a run finishes,
+helper thread. The export thread waits for it at most 180 seconds times the number of sources, or
+about 2 seconds after a Stop (ADR 050). This time leaves out each read of the audio gaps, up to the
+limit of that read. That limit grows with the size of the file (ADR 096). After a run finishes,
 `reveal_export_output` shows the file that the run wrote in the file manager. It takes the
 run identifier, never a path (ADR 029).
 
@@ -410,13 +411,17 @@ at zero, and omits `-ss` when the result is zero. Each segment chain cuts with `
 rate with an `aformat` before `atrim`. When the pieces of a run share one input, that pin is
 emitted once, in front of `asplit`, because the chains share one input link. Each chain then resets the
 timestamps to its In point, fills a late start or a gap of the audio with silence, and
-normalizes the streams (ADR 014 measurement 20). The fill holds its silence in memory. So a segment
-that starts long before the first audio sample gets a silence prefix, which streams all of that
-silence but the last 0.25 s (measurement 27). Before the plan, the export decodes the audio of the
-segments with ffprobe to find the gaps inside the stream (measurement 28). For each segment, the
-plan counts the longer of two silences that the fill holds: the silence in front of the first
-sample, less the prefix, and the longest gap. It refuses the segments when these counts are more
-than 60 s in total (`audioGapTooLong`, measurement 21). Every audio chain that reads the stream pads
+normalizes the streams (ADR 014 measurement 20). The fill holds its silence in memory (measurement
+21). So the plan **cuts** a long gap. In front of the fill, the chain takes the middle of the gap out
+of the timeline. Behind the fill, it splits the audio at that point. `apad` then puts the silence
+back and streams it (ADR 096). Before the plan, an export that reads source audio decodes the audio
+of the segments with ffprobe to find the gaps inside the stream (measurement 28). The plan looks only
+at **long gaps**: 1.25 s or more inside a piece, in front of audio of that piece. It cuts each long
+gap that starts at an In point. Each piece then counts its longest long gap with no cut. While these
+counts are more than 60 s in total, the plan cuts the longest gap that is left. When 256 more cuts are
+not enough, it refuses the segments (`audioGapTooLong`). Each video chain names the pixel format of
+the preset in front of `fps`. So FFmpeg converts a picture before `fps` repeats it through a gap of
+the video (ADR 096). Every audio chain that reads the stream pads
 its audio with silence to the length of the segment. In the audio process below, each chain also
 cuts its audio to that length. A segment that the audio of the source does not reach then gets
 silence (measurement 23). The chains end in `concat`, in project array order.
@@ -439,14 +444,15 @@ copies only when the read of the frames shows audio that covers the segment, and
 three audio frames or more. Otherwise it encodes the audio, and the export does not fail. With video, a second `ffmpeg` cuts the packets with an
 output `-ss` and `-to` under `-copyts` and writes them as NUT to the encoder. Without video, one
 `ffmpeg` writes the file and has no graph. Each end of the copied audio lies within one packet of
-its point, and the audio keeps its place against the video.
+its point, or 2 ms more at the In point. The audio keeps its place against the video.
 
 The export probes the source again before it plans. The probe analyzes about the first 5 s of the
 file, so it misses a later audio start in MKV, MPEG-TS and MPEG-PS. An export that writes audio
-therefore also reads the first packet of the audio stream, and the plan takes a later start from
-it. When that read fails, the plan uses the probe, and the export continues (ADR 014 measurement
-24). In MPEG-TS and MPEG-PS, the probe also reports no sample rate for such audio. The export then
-reads the rate again from the position of that packet (measurement 25).
+therefore also reads the first packet of the audio stream, and corrects the start with it. When that
+read fails, the start of the probe stays, and the export continues (ADR 014 measurement 24). The plan
+uses this start only when the read of the gaps fails or finds no frame (ADR 096). In MPEG-TS and
+MPEG-PS, the probe also reports no sample rate for such audio. The export then reads the rate again
+from the position of that packet (measurement 25).
 When that read lists no packet and reports no error, and the container records no audio, the
 stream holds no packets. An export with video then generates the silence of each segment with
 `anullsrc` and reads no input for the audio. The plan refuses an audio-only export with

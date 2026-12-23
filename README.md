@@ -207,6 +207,13 @@ waveform and the speech recognition use that track. On macOS the preview also pl
 when the file allows it. When the preview of the file can play a different track, the submenu
 shows a note. An FLV file has no such submenu.
 
+A recording of a live stream can have a long gap, for example because the stream stopped for some
+minutes. You can export a segment across the gap, and you can recognize the speech of such a video.
+The export keeps the length of the gap. Where the audio is missing, it has silence. Where the video
+is missing, it shows the last picture before the gap. Before QuipClip exports audio or recognizes
+speech, it reads the audio to find the gaps. For a long recording on a slow disk, this can take some
+minutes.
+
 QuipClip can recognize the speech of a video and make subtitles. The engine **Fun-ASR-Nano**
 does this on your computer. It needs a model of less than 900 MB. Click **Download Model…** on the
 Speech tab of Settings. The dialog shows the source, the size, the license and the folder before
@@ -233,8 +240,7 @@ To make subtitles:
 
 QuipClip recognizes the complete video, so you can mark the segments before or after this. The
 preview then shows the subtitle of the frame on the picture. The export does not write the
-subtitles into the video. If QuipClip finds a gap of more than 60 seconds in the audio, it does not
-recognize the video.
+subtitles into the video.
 
 To see the subtitles in a list, click the Subtitles button below the preview. The subtitle window
 lists the subtitles of the videos on the timeline, in the order of the timeline. You can move the
