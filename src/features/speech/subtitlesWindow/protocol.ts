@@ -1,6 +1,7 @@
 /**
  * The JSON of the messages of the subtitle window: the writer of a list, and the checked readers of
- * a list, of the current row and of the two events of the main window.
+ * a list, of the current row and of the jump and the action that the main window hears.
+ * `requestProtocol.ts` has the readers of the requests and of their answers.
  *
  * A row is the array `[startMs, endMs, label, text]` in the JSON, because a list can have 100,000
  * rows. `src-tauri/src/commands/subtitles_window/list.rs` describes the form. Rust checks the
@@ -17,6 +18,7 @@ import {
   type SubtitleRow,
   type SubtitlesShortcut,
   type SubtitlesShortcutAction,
+  type SubtitleVideo,
 } from "./types";
 
 /** A row in the JSON of a list: the start, the end, the label and the text. */
@@ -36,6 +38,7 @@ export interface WireSubtitleList {
     readonly videoName: string | null;
     readonly rows: readonly WireSubtitleRow[];
   }[];
+  readonly videos: readonly SubtitleVideo[];
 }
 
 const ACTIONS: ReadonlySet<unknown> = new Set(SUBTITLES_SHORTCUT_ACTIONS);
@@ -72,6 +75,11 @@ export function encodeSubtitleList(list: SubtitleList): WireSubtitleList {
         label,
         text,
       ]),
+    })),
+    videos: list.videos.map(({ sourceId, name, hasSubtitles }) => ({
+      sourceId,
+      name,
+      hasSubtitles,
     })),
   };
 }
@@ -114,13 +122,27 @@ function parseGroup(value: unknown): SubtitleGroup | null {
   return { clipId, videoName, rows };
 }
 
+function parseVideo(value: unknown): SubtitleVideo | null {
+  if (
+    !isRecord(value) ||
+    typeof value.sourceId !== "string" ||
+    typeof value.name !== "string" ||
+    typeof value.hasSubtitles !== "boolean"
+  ) {
+    return null;
+  }
+  const { sourceId, name, hasSubtitles } = value;
+  return { sourceId, name, hasSubtitles };
+}
+
 /** The list of the JSON `value`, or null when it does not have the shape of a list. */
 export function parseSubtitleList(value: unknown): SubtitleList | null {
   if (
     !isRecord(value) ||
     !isCount(value.revision) ||
     typeof value.truncated !== "boolean" ||
-    !Array.isArray(value.groups)
+    !Array.isArray(value.groups) ||
+    !Array.isArray(value.videos)
   ) {
     return null;
   }
@@ -132,7 +154,15 @@ export function parseSubtitleList(value: unknown): SubtitleList | null {
     }
     groups.push(group);
   }
-  return { revision: value.revision, truncated: value.truncated, groups };
+  const videos: SubtitleVideo[] = [];
+  for (const item of value.videos as unknown[]) {
+    const video = parseVideo(item);
+    if (video === null) {
+      return null;
+    }
+    videos.push(video);
+  }
+  return { revision: value.revision, truncated: value.truncated, groups, videos };
 }
 
 /** The answer of `read_current_subtitle`, or null when no list can have that row. */

@@ -216,6 +216,67 @@ describe("the list of the subtitles", () => {
   });
 });
 
+describe("the videos of the list (ADR 094)", () => {
+  const videosOf = (state: SubtitleListState) => factsOf(state).videos;
+  const video = (sourceId: string, name: string, hasSubtitles: boolean) => ({
+    sourceId,
+    name,
+    hasSubtitles,
+  });
+
+  it("are each video of the timeline once, in the order of the first clips", () => {
+    const clips = [
+      { id: "b1", sourceId: "B" },
+      { id: "a1", sourceId: "A" },
+      { id: "b2", sourceId: "B" },
+    ];
+    expect(videosOf(stateOf(clips))).toEqual([
+      video("B", "b.mp4", true),
+      video("A", "a.mp4", true),
+    ]);
+    // A timeline with one clip has the name too, and its group has none.
+    expect(videosOf(stateOf([{ id: "a1", sourceId: "A" }]))).toEqual([
+      video("A", "a.mp4", true),
+    ]);
+    expect(videosOf(stateOf([], { virtual: null }))).toEqual([]);
+  });
+
+  it("hold a video with no result, with no cue, and with another audio track", () => {
+    const states: Partial<SubtitleListState>[] = [
+      { results: resultsOf(RESULT_A) },
+      { results: resultsOf(RESULT_A, testResult(B, { cues: [] })) },
+      { audioOverrides: { B: SECOND_STREAM } },
+    ];
+    for (const overrides of states) {
+      expect(videosOf(stateOf(TWO_CLIPS, overrides))).toEqual([
+        video("A", "a.mp4", true),
+        video("B", "b.mp4", false),
+      ]);
+    }
+  });
+
+  it("have the names of the Save Subtitles dialog", () => {
+    const other = { ...testImported("/two/a.mp4", 20, 2), fileName: "a.mp4" };
+    expect(videosOf(stateOf(TWO_CLIPS, { sources: { A, B: other } }))).toEqual([
+      video("A", 'videoLabel.folder {"name":"a.mp4","folder":"one"}', true),
+      video("B", 'videoLabel.folder {"name":"a.mp4","folder":"two"}', false),
+    ]);
+  });
+
+  it("have subtitles also when the list has no room for their rows", () => {
+    const cues = Array.from({ length: MAX_SUBTITLE_ROWS }, (_, index) => ({
+      startMs: index,
+      endMs: index + 1,
+      text: "x",
+    }));
+    const facts = factsOf(
+      stateOf(TWO_CLIPS, { results: resultsOf(testResult(A, { cues }), RESULT_B) }),
+    );
+    expect(subtitleGroupsOf(facts).groups.map(({ clipId }) => clipId)).toEqual(["a1"]);
+    expect(facts.videos.map(({ hasSubtitles }) => hasSubtitles)).toEqual([true, true]);
+  });
+});
+
 describe("subtitleRowOf", () => {
   const clips = [...TWO_CLIPS, { id: "a2", sourceId: "A" }];
   const facts = factsOf(stateOf(clips));
@@ -318,6 +379,60 @@ describe("sameSubtitleListFacts", () => {
       );
     },
   );
+});
+
+describe("sameSubtitleListFacts with a change of the videos only (ADR 094)", () => {
+  const C = { ...testImported("/three/c.mp4", 30, 3), fileName: "c.mp4" };
+  /** The facts of the clips of `ids`, where only the video A has subtitles. */
+  const withSubtitlesOfA = (ids: readonly string[], sources = { A, B, C }) => {
+    const clips = ids.map((sourceId, index) => ({ id: `clip-${index}`, sourceId }));
+    // The place of the first clip does not depend on the clips after it.
+    const virtual = buildVirtualTimeline(
+      clips,
+      new Map(ids.map((id) => [id, testSource(id)])),
+    );
+    return factsOf(stateOf(clips, { virtual, sources, results: resultsOf(RESULT_A) }));
+  };
+  const before = withSubtitlesOfA(["A", "B"]);
+
+  it.each([
+    ["an added video", withSubtitlesOfA(["A", "B", "C"])],
+    ["a removed video", withSubtitlesOfA(["A", "C"])],
+    [
+      "the name of a video",
+      withSubtitlesOfA(["A", "B"], { A, B: { ...B, fileName: "d.mp4" }, C }),
+    ],
+    [
+      // A new import of the same file gives a new source with the same name.
+      "the source of a video",
+      {
+        ...before,
+        videos: before.videos.map((video) =>
+          video.sourceId === "B" ? { ...video, sourceId: "B2" } : video,
+        ),
+      },
+    ],
+    [
+      "whether a video has subtitles",
+      {
+        ...before,
+        videos: before.videos.map((video) => ({ ...video, hasSubtitles: true })),
+      },
+    ],
+  ])("is false for %s", (_name, after) => {
+    // The rows do not show the change.
+    expect(after.clips).toEqual(before.clips);
+    expect(sameSubtitleListFacts(before, after)).toBe(false);
+    expect(sameSubtitleListFacts(after, before)).toBe(false);
+  });
+
+  it("is false for another order of the videos, and true for one more clip of a video", () => {
+    const three = withSubtitlesOfA(["A", "B", "C"]);
+    expect(sameSubtitleListFacts(three, withSubtitlesOfA(["A", "C", "B"]))).toBe(false);
+    expect(sameSubtitleListFacts(three, withSubtitlesOfA(["A", "B", "C", "B"]))).toBe(
+      true,
+    );
+  });
 });
 
 describe("subtitleRowAt", () => {

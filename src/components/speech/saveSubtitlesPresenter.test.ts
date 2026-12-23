@@ -11,12 +11,13 @@ import {
   MAX_EXPORT_INPUTS,
   MAX_EXPORT_PIECES,
 } from "@/features/export/sequenceRequest";
+import { EDITED_VIDEO_BLOCKS } from "@/features/speech/editedVideo/types";
 import { PIECE_STARTS_FAILURE_CODES } from "@/features/speech/pieceStarts/types";
 import { SUBTITLE_SAVE_FAILURE_CODES } from "@/features/speech/subtitles/types";
 import { isSpeechPlatformUserAgent } from "@/lib/platform";
 import { TEST_LINUX, TEST_MACOS, TEST_WINDOWS } from "@/lib/platformTestSupport";
 import type { RecognizeSpeechPhase } from "./recognizeSpeechDialogController";
-import { EDITED_VIDEO_BLOCKS, SUBTITLE_FORMS } from "./saveSubtitlesModel";
+import { SUBTITLE_FORMS } from "./saveSubtitlesModel";
 import {
   EDITED_VIDEO_BLOCK_KEYS,
   PIECE_STARTS_ERROR_KEYS,

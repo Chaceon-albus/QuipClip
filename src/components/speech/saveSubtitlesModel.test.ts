@@ -13,6 +13,7 @@ import {
   isFormEnabled,
   originalVideoOffsetMs,
   originalVideoRequest,
+  originalVideoSubtitles,
   selectedFormOf,
   selectedVideoOf,
   subtitledVideosOf,
@@ -203,20 +204,45 @@ describe("the request of the original video", () => {
     formatStartTime: { n: 1, d: 2 },
   };
 
+  const moved = [
+    { startMs: 250, endMs: 1250, text: "one\ntwo" },
+    { startMs: 1750, endMs: 3250, text: "three" },
+  ];
+
   it("has all cues with one offset, and the name of the file of the video with .srt", () => {
-    expect(originalVideoRequest(video)).toEqual({
-      cues: [
-        { startMs: 250, endMs: 1250, text: "one\ntwo" },
-        { startMs: 1750, endMs: 3250, text: "three" },
-      ],
+    expect(originalVideoRequest(video, "srt")).toStrictEqual({
+      format: "srt",
+      cues: moved,
       suggestedName: "b.part.srt",
     });
   });
 
+  it("has the facts of the video in a request for JSON, and the name with .json (ADR 094)", () => {
+    // The file has the name of the video, also when the label has more than the name.
+    const label = { name: video.name, detail: { folder: "/", clipNumber: 2 } };
+    expect(originalVideoRequest({ ...video, label }, "json")).toStrictEqual({
+      format: "json",
+      cues: moved,
+      suggestedName: "b.part.json",
+      video: "b.part.mov",
+      engine: "funAsrNano",
+      language: "en",
+    });
+  });
+
+  it("has no engine and no language for the result of an import (ADR 094)", () => {
+    const result = { ...video.result, engine: null, language: null };
+    expect(originalVideoSubtitles({ ...video, result }, "json")).toMatchObject({
+      video: "b.part.mov",
+      engine: null,
+      language: null,
+    });
+  });
+
   it("keeps the times of the cues with no offset", () => {
-    expect(originalVideoRequest({ ...video, formatStartTime: null }).cues).toEqual(
-      cues,
-    );
+    expect(
+      originalVideoRequest({ ...video, formatStartTime: null }, "srt").cues,
+    ).toEqual(cues);
   });
 });
 
@@ -364,7 +390,8 @@ describe("the request of the edited video", () => {
         endInPieceMs: 800,
       },
     ];
-    expect(editedVideoRequest(parts, [0, 1.5], "talk.srt")).toEqual({
+    expect(editedVideoRequest(parts, [0, 1.5], "talk.srt")).toStrictEqual({
+      format: "srt",
       cues: [{ startMs: 1700, endMs: 2300, text: "A" }],
       suggestedName: "talk.srt",
     });

@@ -26,6 +26,10 @@ const LIST: SubtitleList = {
       rows: [{ startMs: 0, endMs: 900, label: "00:01:00:00", text: "你好" }],
     },
   ],
+  videos: [
+    { sourceId: "source-1", name: "a.mp4", hasSubtitles: true },
+    { sourceId: "source-2", name: "b.mp4", hasSubtitles: false },
+  ],
 };
 
 /** The JSON of `LIST`, as the module comment of `list.rs` describes it. */
@@ -42,6 +46,10 @@ const WIRE = {
       ],
     },
     { clipId: "clip-2", videoName: null, rows: [[0, 900, "00:01:00:00", "你好"]] },
+  ],
+  videos: [
+    { sourceId: "source-1", name: "a.mp4", hasSubtitles: true },
+    { sourceId: "source-2", name: "b.mp4", hasSubtitles: false },
   ],
 };
 
@@ -60,12 +68,13 @@ describe("the JSON of a list", () => {
       ...LIST,
       other: 1,
       groups: LIST.groups.map((group) => ({ ...group, sourceId: "a" })),
+      videos: LIST.videos.map((video) => ({ ...video, clipId: "a" })),
     };
     expect(encodeSubtitleList(wide)).toStrictEqual(WIRE);
   });
 
-  it("can have no group", () => {
-    const empty = { revision: 1, truncated: false, groups: [] };
+  it("can have no group and no video", () => {
+    const empty = { revision: 1, truncated: false, groups: [], videos: [] };
     expect(parseSubtitleList(empty)).toStrictEqual(empty);
   });
 
@@ -76,6 +85,10 @@ describe("the JSON of a list", () => {
       groups: [{ ...group, ...change }],
     });
     const withRow = (row: unknown) => withGroup({ rows: [row] });
+    const withVideo = (change: object) => ({
+      ...WIRE,
+      videos: [{ ...WIRE.videos[0], ...change }],
+    });
     for (const value of [
       null,
       undefined,
@@ -90,6 +103,12 @@ describe("the JSON of a list", () => {
       { ...WIRE, groups: {} },
       { ...WIRE, groups: [null] },
       { ...WIRE, groups: [["clip-1", null, []]] },
+      { ...WIRE, videos: undefined },
+      { ...WIRE, videos: {} },
+      { ...WIRE, videos: [null] },
+      withVideo({ sourceId: null }),
+      withVideo({ name: null }),
+      withVideo({ hasSubtitles: 1 }),
       withGroup({ clipId: 1 }),
       withGroup({ videoName: undefined }),
       withGroup({ rows: [] }),

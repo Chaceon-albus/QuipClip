@@ -69,6 +69,7 @@ const APP_COMMANDS: &[&str] = &[
     "start_speech_recognition",
     "cancel_speech_recognition",
     "save_subtitles",
+    "open_subtitle_file",
     "export_piece_starts",
     "open_subtitles_window",
     "update_subtitles_window",
@@ -77,6 +78,9 @@ const APP_COMMANDS: &[&str] = &[
     "read_current_subtitle",
     "jump_to_subtitle",
     "run_subtitles_shortcut",
+    "ask_main_window",
+    "take_subtitles_request",
+    "answer_subtitles_request",
     "close_subtitles_window",
 ];
 

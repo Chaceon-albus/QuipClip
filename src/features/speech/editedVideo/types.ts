@@ -1,7 +1,8 @@
 /**
  * The types of the edited video (ADR 091, "The times of the edited video"): the pieces of the
- * whole export, and the parts of the cues that lie in them. Save Subtitles makes the cues with the
- * times of the export from the parts.
+ * whole export, the parts of the cues that lie in them, and the reasons why QuipClip cannot save
+ * the subtitles of the edited video. Save Subtitles makes the cues with the times of the export from
+ * the parts.
  */
 
 import type { Pts } from "@/types/project";
@@ -39,3 +40,19 @@ export interface EditedVideoPart {
   /** The end of the part less the In of that piece, in milliseconds of the source. */
   readonly endInPieceMs: number;
 }
+
+/**
+ * Why QuipClip cannot save the subtitles of the edited video now, in the order in which it tests the
+ * reasons (`editedVideoChoiceOf`). The Save Subtitles dialog shows the reason, and the answer to an
+ * export of the subtitle window names it (ADR 094).
+ */
+export const EDITED_VIDEO_BLOCKS = [
+  "noSegments",
+  "loadingSettings",
+  "settingsFailed",
+  "noPreset",
+  "noScope",
+  "noSubtitles",
+] as const;
+
+export type EditedVideoBlock = (typeof EDITED_VIDEO_BLOCKS)[number];

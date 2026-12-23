@@ -4,6 +4,7 @@ import type {
   CurrentSubtitle,
   OpenSubtitlesWindowResult,
   SubtitleList,
+  SubtitleVideo,
   UpdateSubtitlesWindowResult,
 } from "@/features/speech/subtitlesWindow";
 import { MILLISECONDS_TIMECODE_DISPLAY } from "@/lib/timecode";
@@ -19,8 +20,12 @@ const RESULT = testResult(MEDIA, {
   ],
 });
 
+const VIDEO_A: SubtitleVideo = { sourceId: "A", name: "a.mp4", hasSubtitles: true };
+const VIDEO_B: SubtitleVideo = { sourceId: "B", name: "b.mp4", hasSubtitles: false };
+
 /** The facts of one clip that starts at `startSeconds`. */
 const factsAt = (startSeconds: number): SubtitleListFacts => ({
+  videos: [VIDEO_A],
   display: MILLISECONDS_TIMECODE_DISPLAY,
   clips: [
     { clipId: "a1", videoName: null, startSeconds, probe: MEDIA.probe, result: RESULT },
@@ -125,6 +130,11 @@ function harness({ holdsCurrent = false } = {}) {
       facts = factsAt(startSeconds);
       notify();
     },
+    /** Changes the videos of the timeline only, and tells the sender. */
+    setVideos: (videos: readonly SubtitleVideo[]) => {
+      facts = { ...facts, videos };
+      notify();
+    },
     /** Opens the window, and lets the command answer. */
     openWindow: async () => {
       void sender.open();
@@ -191,6 +201,25 @@ describe("the lists of the subtitle window", () => {
     h.moveTo(0);
     await settle();
     expect(h.updates).toHaveLength(0);
+  });
+
+  it("sends the videos, and a new list when a video with no subtitle comes or goes (ADR 094)", async () => {
+    const h = harness();
+    await h.openWindow();
+    expect(h.opens[0]?.list.videos).toEqual([VIDEO_A]);
+    h.setVideos([VIDEO_A, VIDEO_B]);
+    await settle();
+    h.setVideos([VIDEO_A]);
+    await settle();
+    expect(h.updates.map(({ list }) => [list.revision, list.videos])).toEqual([
+      [2, [VIDEO_A, VIDEO_B]],
+      [3, [VIDEO_A]],
+    ]);
+    // The rows are the same in each list.
+    expect(h.updates[0]?.list.groups).toEqual(h.opens[0]?.list.groups);
+    h.setVideos([{ ...VIDEO_A }]);
+    await settle();
+    expect(h.updates).toHaveLength(2);
   });
 
   it("does not wait for the answer of an update before the next one", async () => {

@@ -25,10 +25,10 @@ export function testGroup(
   return { clipId, videoName, rows };
 }
 
-/** A complete list with `groups`. */
+/** A complete list with `groups`. It names no video unless `options` says else. */
 export function testList(
   groups: readonly SubtitleGroup[],
-  options: { readonly revision?: number; readonly truncated?: boolean } = {},
+  options: Partial<Omit<SubtitleList, "groups">> = {},
 ): SubtitleList {
-  return { revision: 1, truncated: false, ...options, groups };
+  return { revision: 1, truncated: false, videos: [], ...options, groups };
 }

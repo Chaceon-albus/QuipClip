@@ -7,13 +7,15 @@
 //! worker and its probe. [`status`] gives the state of both engines. [`recognition`] holds a
 //! recognition: its pure parts (the mono mix of the audio that a worker reads, the start of each
 //! piece in that audio with the check of its length, and the cues from the segments of a worker),
-//! the check of its engine, its slot, and the run of its two processes.
+//! the check of its engine, its slot, and the run of its two processes. [`subtitle_file`] writes and
+//! reads the files of the subtitles (ADR 094).
 
 pub mod apple;
 pub mod json;
 pub mod model;
 pub mod recognition;
 pub mod status;
+pub mod subtitle_file;
 pub mod worker;
 
 /// True on the targets where QuipClip recognizes speech: macOS (ADR 085) and Windows (ADR 092). On

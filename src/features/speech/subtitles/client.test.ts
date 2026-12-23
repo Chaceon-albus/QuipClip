@@ -1,9 +1,19 @@
 import { describe, expect, it, vi } from "vitest";
 import type { InvokeFn } from "@/lib/ipc";
-import { saveSubtitles, subtitleSaveResultOfError } from "./client";
-import { BACKEND_SUBTITLE_SAVE_ERROR_CODES, type SaveSubtitlesRequest } from "./types";
+import {
+  openSubtitleFile,
+  openSubtitleFileResultOfError,
+  saveSubtitles,
+  subtitleSaveResultOfError,
+} from "./client";
+import {
+  BACKEND_OPEN_SUBTITLE_FILE_ERROR_CODES,
+  BACKEND_SUBTITLE_SAVE_ERROR_CODES,
+  type SaveSubtitlesRequest,
+} from "./types";
 
 const REQUEST: SaveSubtitlesRequest = {
+  format: "srt",
   cues: [{ startMs: 0, endMs: 1500, text: "Hello" }],
   suggestedName: "talk.srt",
 };
@@ -90,7 +100,7 @@ describe("saveSubtitles (ADR 085)", () => {
 
 describe("subtitleSaveResultOfError", () => {
   it("gives unknown for a record with no code of the command, and keeps its detail", () => {
-    expect(subtitleSaveResultOfError({ code: "busy", detail: "text" })).toEqual({
+    expect(subtitleSaveResultOfError({ code: "readFailed", detail: "text" })).toEqual({
       kind: "failed",
       failure: { code: "unknown", detail: "text" },
     });
@@ -132,5 +142,66 @@ describe("subtitleSaveResultOfError", () => {
         failure: { code: "unknown", detail: null },
       });
     }
+  });
+});
+
+describe("openSubtitleFile (ADR 094)", () => {
+  const FILE = {
+    fileName: "talk.srt",
+    cues: [{ startMs: 0, endMs: 1500, text: "Hello" }],
+  };
+
+  it("sends no argument, and answers with the name and the cues of the file", async () => {
+    const invoke = invokeWith(FILE);
+    await expect(openSubtitleFile(asInvoke(invoke))).resolves.toEqual({
+      kind: "opened",
+      file: FILE,
+    });
+    expect(invoke.mock.calls).toEqual([["open_subtitle_file", undefined]]);
+  });
+
+  it("answers invalidResponse for an answer of another shape", async () => {
+    for (const answer of [
+      null,
+      "talk.srt",
+      { cues: FILE.cues },
+      { ...FILE, fileName: null },
+      { fileName: "talk.srt" },
+      { ...FILE, cues: [] },
+      { ...FILE, cues: [{ startMs: 5, endMs: 5, text: "Hello" }] },
+    ]) {
+      await expect(openSubtitleFile(asInvoke(invokeWith(answer)))).resolves.toEqual({
+        kind: "failed",
+        failure: { code: "invalidResponse", detail: null },
+      });
+    }
+  });
+
+  it("answers a cancel for the code canceled, and keeps each other code and its detail", async () => {
+    for (const code of BACKEND_OPEN_SUBTITLE_FILE_ERROR_CODES) {
+      await expect(
+        openSubtitleFile(asInvoke(invokeWith({ code, detail: "a fault" }, true))),
+      ).resolves.toEqual(
+        code === "canceled"
+          ? { kind: "canceled" }
+          : { kind: "failed", failure: { code, detail: "a fault" } },
+      );
+    }
+  });
+
+  it("gives unknown for a rejection that names no code of the command", () => {
+    // `writeFailed` is a code of the save only.
+    expect(openSubtitleFileResultOfError({ code: "writeFailed" })).toEqual({
+      kind: "failed",
+      failure: { code: "unknown", detail: null },
+    });
+    expect(openSubtitleFileResultOfError("not allowed by ACL")).toEqual({
+      kind: "failed",
+      failure: { code: "unknown", detail: "not allowed by ACL" },
+    });
+    expect(openSubtitleFileResultOfError(new Error("local"))).toEqual({
+      kind: "failed",
+      failure: { code: "unknown", detail: null },
+    });
   });
 });

@@ -80,9 +80,12 @@ describe("Backend command parity", () => {
     expect(registered).toContain("cancel_speech_recognition");
   });
 
-  it("names the command that saves the subtitles (ADR 085)", () => {
+  it("names the commands of the subtitle files (ADR 085, ADR 094)", () => {
     expect(BACKEND_COMMANDS.SAVE_SUBTITLES).toBe("save_subtitles");
-    expect(readRustRegisteredCommands()).toContain("save_subtitles");
+    expect(BACKEND_COMMANDS.OPEN_SUBTITLE_FILE).toBe("open_subtitle_file");
+    const registered = readRustRegisteredCommands();
+    expect(registered).toContain("save_subtitles");
+    expect(registered).toContain("open_subtitle_file");
   });
 
   it("names the command that reads the starts of the pieces (ADR 091)", () => {
@@ -110,6 +113,20 @@ describe("Backend command parity", () => {
       "run_subtitles_shortcut",
       "close_subtitles_window",
     ]);
+  });
+
+  it("names the three commands of the requests of the subtitle window (ADR 094)", () => {
+    const commands = [
+      BACKEND_COMMANDS.ASK_MAIN_WINDOW,
+      BACKEND_COMMANDS.TAKE_SUBTITLES_REQUEST,
+      BACKEND_COMMANDS.ANSWER_SUBTITLES_REQUEST,
+    ];
+    expect(commands).toEqual([
+      "ask_main_window",
+      "take_subtitles_request",
+      "answer_subtitles_request",
+    ]);
+    expect(readRustRegisteredCommands()).toEqual(expect.arrayContaining(commands));
   });
 
   it("names the four commands of the speech model (ADR 085)", () => {
@@ -210,7 +227,7 @@ describe("Backend event parity", () => {
 
   it("names the events of the subtitle window exactly as the Rust constants do", () => {
     // A rename on one side only leaves the subtitle window on its first list or its first mark, or
-    // its jumps and its keys with no effect.
+    // its jumps, its keys and its requests with no effect.
     const file = "commands/subtitles_window.rs";
     expect(readRustEventConstant(file, "LIST_CHANGED_EVENT")).toBe(
       BACKEND_EVENTS.SUBTITLES_WINDOW_LIST_CHANGED,
@@ -223,6 +240,9 @@ describe("Backend event parity", () => {
     );
     expect(readRustEventConstant(file, "SHORTCUT_EVENT")).toBe(
       BACKEND_EVENTS.SUBTITLES_WINDOW_SHORTCUT,
+    );
+    expect(readRustEventConstant(file, "REQUEST_EVENT")).toBe(
+      BACKEND_EVENTS.SUBTITLES_WINDOW_REQUEST,
     );
   });
 

@@ -1457,6 +1457,7 @@ export const zhCN: TranslationCatalog = {
     },
     unsupportedTarget: "QuipClip 仅在 macOS 和 Windows 上可以保存字幕。",
     invalidRequest: "保存字幕的请求无效。",
+    busy: "已有一次字幕保存正在进行。请先完成或取消该操作，然后重试。",
     permissionDenied: "没有在此位置写入字幕文件的权限。",
     writeFailed: "无法写入字幕文件。",
     commandExecutionFailed: "无法完成保存字幕的命令。",

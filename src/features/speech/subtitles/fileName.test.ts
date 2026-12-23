@@ -54,33 +54,43 @@ describe("suggestedSubtitleFileName (ADR 085)", () => {
 
 describe("subtitleFileNameFor", () => {
   it("puts .srt in place of the last extension, as Save As does for a source", () => {
-    expect(subtitleFileNameFor("clip.mp4")).toBe("clip.srt");
-    expect(subtitleFileNameFor("a.tar.gz")).toBe("a.tar.srt");
-    expect(subtitleFileNameFor("clip")).toBe("clip.srt");
-    expect(subtitleFileNameFor("clip.srt")).toBe("clip.srt");
+    expect(subtitleFileNameFor("clip.mp4", "srt")).toBe("clip.srt");
+    expect(subtitleFileNameFor("a.tar.gz", "srt")).toBe("a.tar.srt");
+    expect(subtitleFileNameFor("clip", "srt")).toBe("clip.srt");
+    expect(subtitleFileNameFor("clip.srt", "srt")).toBe("clip.srt");
     // A leading dot does not start an extension, and neither does a trailing dot.
-    expect(subtitleFileNameFor(".hidden")).toBe(".hidden.srt");
-    expect(subtitleFileNameFor("clip.")).toBe("clip..srt");
+    expect(subtitleFileNameFor(".hidden", "srt")).toBe(".hidden.srt");
+    expect(subtitleFileNameFor("clip.", "srt")).toBe("clip..srt");
   });
 
   it("removes each character that save_subtitles refuses", () => {
-    expect(subtitleFileNameFor("line\nbreak.mp4")).toBe("linebreak.srt");
-    expect(subtitleFileNameFor("tab\tand\u007fdel\u0085.mov")).toBe("tabanddel.srt");
-    expect(subtitleFileNameFor("a/b.mp4")).toBe("ab.srt");
+    expect(subtitleFileNameFor("line\nbreak.mp4", "srt")).toBe("linebreak.srt");
+    expect(subtitleFileNameFor("tab\tand\u007fdel\u0085.mov", "srt")).toBe(
+      "tabanddel.srt",
+    );
+    expect(subtitleFileNameFor("a/b.mp4", "srt")).toBe("ab.srt");
     // Other characters stay, also a backslash and a colon.
-    expect(subtitleFileNameFor("会议 1: a\\b.mp4")).toBe("会议 1: a\\b.srt");
+    expect(subtitleFileNameFor("会议 1: a\\b.mp4", "srt")).toBe("会议 1: a\\b.srt");
+  });
+
+  it("puts .json in that place for a JSON file (ADR 094)", () => {
+    expect(subtitleFileNameFor("clip.mp4", "json")).toBe("clip.json");
+    expect(subtitleFileNameFor("a.b.json", "json")).toBe("a.b.json");
+    expect(subtitleFileNameFor("clip.srt", "json")).toBe("clip.json");
   });
 
   it("suggests no name when no character is left before .srt", () => {
-    expect(subtitleFileNameFor("\n.mp4")).toBeNull();
-    expect(subtitleFileNameFor("")).toBeNull();
+    expect(subtitleFileNameFor("\n.mp4", "srt")).toBeNull();
+    expect(subtitleFileNameFor("", "srt")).toBeNull();
   });
 
   it("suggests no name that is longer than save_subtitles takes", () => {
     // Each character is one code point and two UTF-16 units.
     const longest = "😀".repeat(MAX_SUGGESTED_NAME_CHARS - 4);
-    expect(subtitleFileNameFor(`${longest}.mp4`)).toBe(`${longest}.srt`);
-    expect(subtitleFileNameFor(`${longest}x.mp4`)).toBeNull();
+    expect(subtitleFileNameFor(`${longest}.mp4`, "srt")).toBe(`${longest}.srt`);
+    expect(subtitleFileNameFor(`${longest}x.mp4`, "srt")).toBeNull();
+    // `.json` is one character longer.
+    expect(subtitleFileNameFor(`${longest}.mp4`, "json")).toBeNull();
   });
 
   it("uses the bound of the Rust command", () => {

@@ -2179,6 +2179,9 @@ export const en = {
     // The request has the wrong form, or its subtitles or its file name break a rule of the
     // command, such as subtitles that overlap.
     invalidRequest: "The request to save the subtitles is not valid.",
+    // One save runs at a time in the application (ADR 094). The other save is usually in the other
+    // window, and its save dialog can still be open.
+    busy: "QuipClip is already saving subtitles. Finish or cancel that save, and then try again.",
     // The file is read-only, or the system refused the access to the file or to its folder.
     permissionDenied:
       "QuipClip does not have permission to write the subtitle file at this place.",

@@ -1,0 +1,242 @@
+import { describe, expect, it } from "vitest";
+import { EDITED_VIDEO_BLOCKS } from "../editedVideo/types";
+import { PIECE_STARTS_FAILURE_CODES } from "../pieceStarts/types";
+import {
+  parseSubtitlesAnswer,
+  parseSubtitlesRequest,
+  parseSubtitlesRequestNumber,
+} from "./requestProtocol";
+import {
+  ORIGINAL_VIDEO_BLOCKS,
+  SUBTITLE_IMPORT_BLOCKS,
+  type SubtitleExportAnswer,
+  type SubtitleExportRequest,
+  type SubtitleImportAnswer,
+  type SubtitleImportRequest,
+  type SubtitlesRequest,
+  type SubtitlesRequestFailed,
+} from "./requests";
+
+const CUES = [
+  { startMs: 0, endMs: 900, text: "one\ntwo" },
+  { startMs: 900, endMs: 1500, text: "你好" },
+];
+
+const EDITED: SubtitleExportRequest = { kind: "export", form: "editedVideo" };
+const ORIGINAL: SubtitleExportRequest = {
+  kind: "export",
+  form: "originalVideo",
+  sourceId: "source-1",
+  format: "json",
+};
+const IMPORT: SubtitleImportRequest = {
+  kind: "import",
+  sourceId: "source-1",
+  cues: CUES,
+  replaces: null,
+};
+
+const READY_EDITED = {
+  kind: "ready",
+  form: "editedVideo",
+  cues: CUES,
+  suggestedName: "talk.srt",
+  videosWithoutSubtitles: 2,
+} as const satisfies SubtitleExportAnswer;
+const READY_ORIGINAL = {
+  kind: "ready",
+  form: "originalVideo",
+  cues: CUES,
+  suggestedName: null,
+  video: "a.flv",
+  engine: "funAsrNano",
+  language: "zh",
+} as const satisfies SubtitleExportAnswer;
+
+/** `value` after its way through the JSON of the two commands. */
+const sent = (value: unknown): unknown => JSON.parse(JSON.stringify(value));
+
+describe("parseSubtitlesRequestNumber", () => {
+  it("takes the number of a request, and no other payload", () => {
+    expect(parseSubtitlesRequestNumber({ number: 7 })).toBe(7);
+    for (const value of [
+      null,
+      7,
+      [7],
+      {},
+      { number: 1.5 },
+      { number: -1 },
+      { number: "7" },
+    ]) {
+      expect(parseSubtitlesRequestNumber(value), JSON.stringify(value)).toBeNull();
+    }
+  });
+});
+
+describe("parseSubtitlesRequest (ADR 094)", () => {
+  it("reads each request back as it was sent", () => {
+    const requests: SubtitlesRequest[] = [
+      EDITED,
+      ORIGINAL,
+      { ...ORIGINAL, format: "srt" },
+      IMPORT,
+      { ...IMPORT, replaces: 3 },
+    ];
+    for (const request of requests) {
+      expect(parseSubtitlesRequest(sent(request))).toStrictEqual(request);
+    }
+  });
+
+  it("refuses each other shape", () => {
+    for (const value of [
+      null,
+      undefined,
+      "export",
+      [],
+      {},
+      { kind: "edit" },
+      // The name of a member of each object is not a kind.
+      { kind: "toString" },
+      { kind: ["export"], form: "editedVideo" },
+      { kind: "export" },
+      { kind: "export", form: "other" },
+      { ...ORIGINAL, sourceId: undefined },
+      { ...ORIGINAL, format: "vtt" },
+      { ...ORIGINAL, format: undefined },
+      { ...IMPORT, sourceId: 1 },
+      { ...IMPORT, replaces: undefined },
+      { ...IMPORT, replaces: -1 },
+      { ...IMPORT, cues: [] },
+      { ...IMPORT, cues: [{ startMs: 1, endMs: 1, text: "a" }] },
+      { ...IMPORT, cues: [CUES[1], CUES[0]] },
+    ]) {
+      expect(parseSubtitlesRequest(value), JSON.stringify(value)).toBeNull();
+    }
+  });
+});
+
+describe("parseSubtitlesAnswer (ADR 094)", () => {
+  const editedAnswers: SubtitleExportAnswer[] = [
+    READY_EDITED,
+    ...EDITED_VIDEO_BLOCKS.map((reason) => ({
+      kind: "refused" as const,
+      form: "editedVideo" as const,
+      reason,
+    })),
+    ...PIECE_STARTS_FAILURE_CODES.map((code) => ({
+      kind: "startsFailed" as const,
+      form: "editedVideo" as const,
+      failure: { code, detail: "a fault" },
+    })),
+  ];
+  const originalAnswers: SubtitleExportAnswer[] = [
+    READY_ORIGINAL,
+    { ...READY_ORIGINAL, engine: null, language: null },
+    ...ORIGINAL_VIDEO_BLOCKS.map((reason) => ({
+      kind: "refused" as const,
+      form: "originalVideo" as const,
+      reason,
+    })),
+  ];
+  const importAnswers: SubtitleImportAnswer[] = [
+    { kind: "imported", count: 812, leftOut: 0 },
+    { kind: "hasSubtitles", count: 5, result: 3 },
+    ...SUBTITLE_IMPORT_BLOCKS.map((reason) => ({ kind: "refused" as const, reason })),
+  ];
+
+  it("reads each answer back as it was sent", () => {
+    for (const [request, answers] of [
+      [EDITED, editedAnswers],
+      [ORIGINAL, originalAnswers],
+      [IMPORT, importAnswers],
+    ] as const) {
+      for (const answer of answers) {
+        expect(parseSubtitlesAnswer(request, sent(answer))).toStrictEqual(answer);
+      }
+    }
+  });
+
+  it("reads the short failure as an answer to each request", () => {
+    // The main window sends it when the call of a large answer failed.
+    for (const detail of ["the answer is too large", null]) {
+      const failed: SubtitlesRequestFailed = { kind: "failed", detail };
+      for (const request of [EDITED, ORIGINAL, IMPORT]) {
+        expect(parseSubtitlesAnswer(request, sent(failed))).toStrictEqual(failed);
+      }
+    }
+  });
+
+  it("refuses an answer to another request", () => {
+    for (const [request, answers] of [
+      [EDITED, [...originalAnswers, ...importAnswers]],
+      [ORIGINAL, [...editedAnswers, ...importAnswers]],
+      [IMPORT, [...editedAnswers.slice(0, 1), ...originalAnswers.slice(0, 1)]],
+    ] as const) {
+      for (const answer of answers) {
+        expect(
+          parseSubtitlesAnswer(request, sent(answer)),
+          JSON.stringify(answer),
+        ).toBeNull();
+      }
+    }
+  });
+
+  it("refuses each other shape", () => {
+    const cases: [SubtitlesRequest, unknown[]][] = [
+      [
+        EDITED,
+        [
+          null,
+          "ready",
+          [],
+          {},
+          { kind: "failed" },
+          { kind: "failed", detail: 1 },
+          { ...READY_EDITED, cues: [] },
+          { ...READY_EDITED, cues: null },
+          { ...READY_EDITED, suggestedName: undefined },
+          { ...READY_EDITED, videosWithoutSubtitles: -1 },
+          { kind: "refused", form: "editedVideo", reason: "notOnTimeline" },
+          { kind: "startsFailed", form: "editedVideo" },
+          {
+            kind: "startsFailed",
+            form: "editedVideo",
+            failure: { code: "other", detail: null },
+          },
+          {
+            kind: "startsFailed",
+            form: "editedVideo",
+            failure: { code: "noAudio" },
+          },
+        ],
+      ],
+      [
+        ORIGINAL,
+        [
+          { ...READY_ORIGINAL, video: null },
+          { ...READY_ORIGINAL, engine: "other" },
+          { ...READY_ORIGINAL, engine: undefined },
+          { ...READY_ORIGINAL, language: "fr" },
+          { ...READY_ORIGINAL, cues: [CUES[1], CUES[0]] },
+          { kind: "refused", form: "originalVideo", reason: "noSegments" },
+          { kind: "startsFailed", form: "originalVideo", failure: null },
+        ],
+      ],
+      [
+        IMPORT,
+        [
+          { kind: "imported", count: 1 },
+          { kind: "imported", count: 1.5, leftOut: 0 },
+          { kind: "hasSubtitles", count: 1 },
+          { kind: "hasSubtitles", result: 1 },
+          { kind: "refused", reason: "noSubtitles" },
+        ],
+      ],
+    ];
+    for (const [request, values] of cases) {
+      for (const value of values) {
+        expect(parseSubtitlesAnswer(request, value), JSON.stringify(value)).toBeNull();
+      }
+    }
+  });
+});

@@ -1,27 +1,35 @@
 use super::*;
 use crate::commands::export::tests::TestDirectory;
+use crate::speech::recognition::cues::MAX_TIME_MS;
+use crate::speech::subtitle_file::{self, MAX_CUES, MAX_TEXT_CHARS};
 use serde_json::json;
 use std::cell::Cell;
 use std::fs;
 
-fn cue(start_ms: u64, end_ms: u64, text: &str) -> SubtitleCue {
-    SubtitleCue {
+fn cue(start_ms: u64, end_ms: u64, text: &str) -> Cue {
+    Cue {
         start_ms,
         end_ms,
         text: text.to_owned(),
     }
 }
 
-fn request_of(cues: Vec<SubtitleCue>, suggested_name: Option<&str>) -> SaveSubtitlesRequest {
+/// A request for a SubRip file.
+fn request_of(cues: Vec<Cue>, suggested_name: Option<&str>) -> SaveSubtitlesRequest {
     SaveSubtitlesRequest {
+        format: SubtitleFormat::Srt,
         cues,
         suggested_name: suggested_name.map(str::to_owned),
+        video: None,
+        engine: None,
+        language: None,
     }
 }
 
 /// The JSON of `request`, as the page sends it.
 fn json_of(request: &SaveSubtitlesRequest) -> serde_json::Value {
     json!({
+        "format": "srt",
         "cues": request
             .cues
             .iter()
@@ -32,7 +40,7 @@ fn json_of(request: &SaveSubtitlesRequest) -> serde_json::Value {
 }
 
 /// `count` cues of 1 ms, each 1 ms after the cue before it.
-fn cues_of(count: usize) -> Vec<SubtitleCue> {
+fn cues_of(count: usize) -> Vec<Cue> {
     (0..count as u64)
         .map(|index| cue(index * 2, index * 2 + 1, "a"))
         .collect()
@@ -43,12 +51,21 @@ fn fault_of(request: &SaveSubtitlesRequest) -> Option<String> {
     check_request(request).err()
 }
 
+/// Run [`save_subtitles_with`] on `value` while no other save runs.
+fn saved_with(
+    value: Option<serde_json::Value>,
+    choose: impl FnOnce(SubtitleFormat, Option<&str>) -> Result<Option<PathBuf>, SubtitlesError>,
+    write: impl FnOnce(&Path, &[u8]) -> io::Result<()>,
+) -> Result<SavedSubtitles, SubtitlesError> {
+    save_subtitles_with(value, &SaveSlot::default(), choose, write)
+}
+
 /// Run [`save_subtitles_with`] on `value` with a dialog that must not open, and give its error.
 fn refusal_of(value: Option<serde_json::Value>) -> SubtitlesError {
     let opened = Cell::new(false);
-    let error = save_subtitles_with(
+    let error = saved_with(
         value,
-        |_| {
+        |_, _| {
             opened.set(true);
             Ok(Some(PathBuf::from("/never/opened.srt")))
         },
@@ -60,60 +77,16 @@ fn refusal_of(value: Option<serde_json::Value>) -> SubtitlesError {
 }
 
 #[test]
-fn the_subrip_text_has_crlf_numbers_times_and_an_empty_line_after_each_cue() {
-    let text = subrip_text(&[
-        cue(0, 1_500, "Hello"),
-        cue(1_500, 61_001, "two\nlines"),
-        cue(3_723_004, 3_723_005, "你好"),
-    ]);
-    assert_eq!(
-        text,
-        "1\r\n00:00:00,000 --> 00:00:01,500\r\nHello\r\n\r\n\
-         2\r\n00:00:01,500 --> 00:01:01,001\r\ntwo\r\nlines\r\n\r\n\
-         3\r\n01:02:03,004 --> 01:02:03,005\r\n你好\r\n\r\n"
-    );
-    // No line ends with a lone line feed, and no line ends with a lone carriage return.
-    assert!(!text.replace("\r\n", "").contains('\n'));
-    assert!(!text.replace("\r\n", "").contains('\r'));
-}
-
-#[test]
-fn no_cue_gives_an_empty_text() {
-    assert_eq!(subrip_text(&[]), "");
-}
-
-#[test]
-fn the_hours_of_a_time_keep_two_digits_or_more() {
-    // One digit of hours gets a leading zero.
-    assert_eq!(subrip_time(3_600_000), "01:00:00,000");
-    assert_eq!(
-        subrip_time(9 * 3_600_000 + 59 * 60_000 + 59_999),
-        "09:59:59,999"
-    );
-    // Two digits.
-    assert_eq!(
-        subrip_time(12 * 3_600_000 + 34 * 60_000 + 56_789),
-        "12:34:56,789"
-    );
-    assert_eq!(subrip_time(99 * 3_600_000), "99:00:00,000");
-    // More than two digits keep all of them.
-    assert_eq!(subrip_time(100 * 3_600_000), "100:00:00,000");
-    assert_eq!(subrip_time(123 * 3_600_000 + 7), "123:00:00,007");
-    // The latest time of a cue: 2^53 - 1 ms.
-    assert_eq!(subrip_time(MAX_TIME_MS), "2501999792:59:00,991");
-}
-
-#[test]
 fn a_valid_request_is_written_as_utf8_with_no_byte_order_mark() {
     let directory = TestDirectory::new();
     let chosen = directory.path.join("speech.srt");
     let seen_name = Cell::new(None::<String>);
-    let saved = save_subtitles_with(
+    let saved = saved_with(
         Some(json_of(&request_of(
             vec![cue(0, 1_000, "première\nligne"), cue(1_000, 2_000, "字幕")],
             Some("interview.srt"),
         ))),
-        |name| {
+        |_, name| {
             seen_name.set(name.map(str::to_owned));
             Ok(Some(chosen.clone()))
         },
@@ -134,13 +107,13 @@ fn a_valid_request_is_written_as_utf8_with_no_byte_order_mark() {
 #[test]
 fn the_dialog_gets_no_name_when_the_request_has_none() {
     for value in [
-        json!({ "cues": [] }),
-        json!({ "cues": [], "suggestedName": null }),
+        json!({ "format": "srt", "cues": [] }),
+        json!({ "format": "srt", "cues": [], "suggestedName": null }),
     ] {
         let seen = Cell::new(Some(Some("unset".to_owned())));
-        let error = save_subtitles_with(
+        let error = saved_with(
             Some(value),
-            |name| {
+            |_, name| {
                 seen.set(Some(name.map(str::to_owned)));
                 Ok(None)
             },
@@ -154,9 +127,9 @@ fn the_dialog_gets_no_name_when_the_request_has_none() {
 
 #[test]
 fn no_path_from_the_dialog_is_canceled_and_writes_nothing() {
-    let error = save_subtitles_with(
+    let error = saved_with(
         Some(json_of(&request_of(vec![cue(0, 1, "a")], Some("a.srt")))),
-        |_| Ok(None),
+        |_, _| Ok(None),
         |_, _| panic!("a cancel must not write"),
     )
     .unwrap_err();
@@ -173,9 +146,9 @@ fn a_failed_dialog_ends_the_command_with_its_error() {
         code: SubtitlesErrorCode::CommandExecutionFailed,
         detail: Some("the save dialog gave no file path".to_owned()),
     };
-    let error = save_subtitles_with(
+    let error = saved_with(
         Some(json_of(&request_of(vec![cue(0, 1, "a")], None))),
-        |_| Err(failure.clone()),
+        |_, _| Err(failure.clone()),
         |_, _| panic!("a failed dialog must not write"),
     )
     .unwrap_err();
@@ -186,9 +159,9 @@ fn a_failed_dialog_ends_the_command_with_its_error() {
 fn an_empty_list_of_cues_writes_an_empty_file() {
     let directory = TestDirectory::new();
     let chosen = directory.path.join("empty.srt");
-    save_subtitles_with(
-        Some(json!({ "cues": [] })),
-        |_| Ok(Some(chosen.clone())),
+    saved_with(
+        Some(json!({ "format": "srt", "cues": [] })),
+        |_, _| Ok(Some(chosen.clone())),
         fsutil::write_bytes_atomically,
     )
     .unwrap();
@@ -200,7 +173,7 @@ fn the_number_of_cues_is_refused_one_past_its_bound() {
     assert_eq!(fault_of(&request_of(cues_of(MAX_CUES), None)), None);
     assert_eq!(
         fault_of(&request_of(cues_of(MAX_CUES + 1), None)),
-        Some("the request has 100001 cues, more than 100000".to_owned())
+        Some("there are 100001 cues, more than 100000".to_owned())
     );
     assert_eq!(MAX_CUES, 100_000);
 }
@@ -216,6 +189,7 @@ fn a_negative_time_or_a_time_that_is_not_an_integer_fails_the_decode() {
         (json!(null), json!(5)),
     ] {
         let error = refusal_of(Some(json!({
+            "format": "srt",
             "cues": [{ "startMs": start, "endMs": end, "text": "a" }],
         })));
         assert_eq!(
@@ -297,7 +271,7 @@ fn a_text_of_more_than_1000_characters_is_refused() {
     let too_long = "字".repeat(MAX_TEXT_CHARS + 1);
     assert_eq!(
         fault_of(&request_of(vec![cue(0, 1, &too_long)], None)),
-        Some("the text of cue 1 has 1001 characters, more than 1000".to_owned())
+        Some("the text of cue 1 (00:00:00,000) has 1001 characters, more than 1000".to_owned())
     );
     assert_eq!(MAX_TEXT_CHARS, 1_000);
 }
@@ -315,7 +289,7 @@ fn a_text_with_a_control_character_other_than_a_line_feed_is_refused() {
         assert_eq!(
             fault_of(&request_of(vec![cue(0, 1, &format!("a{ch}b"))], None)),
             Some(format!(
-                "the text of cue 1 holds the control character {name}"
+                "the text of cue 1 (00:00:00,000) holds the control character {name}"
             ))
         );
     }
@@ -384,13 +358,28 @@ fn a_request_of_the_wrong_shape_is_refused_before_the_dialog() {
         Some(json!([])),
         Some(json!("cues")),
         Some(json!({})),
-        Some(json!({ "cues": [], "path": "/tmp/a.srt" })),
-        Some(json!({ "cues": [{ "startMs": 0, "endMs": 1, "text": "a", "extra": 1 }] })),
-        Some(json!({ "cues": [{ "startMs": 0, "endMs": 1 }] })),
-        Some(json!({ "cues": null })),
+        Some(json!({ "format": "srt" })),
+        Some(json!({ "format": "srt", "cues": [], "path": "/tmp/a.srt" })),
+        Some(json!({
+            "format": "srt",
+            "cues": [{ "startMs": 0, "endMs": 1, "text": "a", "extra": 1 }],
+        })),
+        Some(json!({ "format": "srt", "cues": [{ "startMs": 0, "endMs": 1 }] })),
+        Some(json!({ "format": "srt", "cues": null })),
         // The fields of a cue in their order, which the derived reader of serde takes.
-        Some(json!({ "cues": [[0, 1, "a"]] })),
-        Some(json!({ "cues": [{ "startMs": 0, "endMs": 1, "text": "a" }, [1, 2, "b"]] })),
+        Some(json!({ "format": "srt", "cues": [[0, 1, "a"]] })),
+        Some(json!({
+            "format": "srt",
+            "cues": [{ "startMs": 0, "endMs": 1, "text": "a" }, [1, 2, "b"]],
+        })),
+        // The format must be there, and it must be one of the two.
+        Some(json!({ "cues": [] })),
+        Some(json!({ "format": null, "cues": [] })),
+        Some(json!({ "format": "vtt", "cues": [] })),
+        Some(json!({ "format": "SRT", "cues": [] })),
+        // An engine and a language that QuipClip does not have.
+        Some(json!({ "format": "json", "cues": [], "video": "a.mp4", "engine": "other" })),
+        Some(json!({ "format": "json", "cues": [], "video": "a.mp4", "language": "fr" })),
     ];
     for value in refused {
         let error = refusal_of(value.clone());
@@ -421,32 +410,206 @@ fn a_request_that_fails_a_rule_is_refused_before_the_dialog() {
     );
 }
 
+/// A request for a JSON file, with each fact.
+fn json_request() -> serde_json::Value {
+    json!({
+        "format": "json",
+        "cues": [{ "startMs": 5, "endMs": 9, "text": "a\nb" }],
+        "suggestedName": "a.json",
+        "video": "a.mp4",
+        "engine": "funAsrNano",
+        "language": "zh",
+    })
+}
+
 #[test]
-fn a_chosen_name_gets_the_extension_unless_it_ends_with_srt_in_any_case() {
-    let cases = [
-        ("/work/a.srt", "/work/a.srt"),
-        ("/work/a.SRT", "/work/a.SRT"),
-        ("/work/a.Srt", "/work/a.Srt"),
-        ("/work/a.txt", "/work/a.txt.srt"),
-        ("/work/a", "/work/a.srt"),
-        ("/work/a.srt.txt", "/work/a.srt.txt.srt"),
-        ("/work/srt", "/work/srt.srt"),
+fn a_request_for_json_writes_the_facts_and_the_cues() {
+    let directory = TestDirectory::new();
+    let saved = saved_with(
+        Some(json_request()),
+        |format, name| {
+            assert_eq!(format, SubtitleFormat::Json);
+            assert_eq!(name, Some("a.json"));
+            Ok(Some(directory.path.join("a")))
+        },
+        fsutil::write_bytes_atomically,
+    )
+    .unwrap();
+    let written = directory.path.join("a.json");
+    assert_eq!(saved.path, written.to_string_lossy());
+    let bytes = fs::read(&written).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        json!({
+            "format": "quipclip-subtitles",
+            "version": 1,
+            "video": "a.mp4",
+            "engine": "funAsrNano",
+            "language": "zh",
+            "cues": [{ "startMs": 5, "endMs": 9, "text": "a\nb" }],
+        })
+    );
+    // The file reads back as the cues of the request.
+    assert_eq!(
+        subtitle_file::read(SubtitleFormat::Json, &bytes),
+        Ok(vec![cue(5, 9, "a\nb")])
+    );
+}
+
+#[test]
+fn a_result_with_no_engine_and_no_language_gives_a_json_file_with_neither() {
+    let mut with_null = json_request();
+    let mut without = json_request();
+    for fact in ["engine", "language"] {
+        with_null[fact] = json!(null);
+        without.as_object_mut().unwrap().remove(fact);
+    }
+    for request in [with_null, without] {
+        let written = Cell::new(Vec::new());
+        saved_with(
+            Some(request),
+            |_, _| Ok(Some(PathBuf::from("/work/a.json"))),
+            |_, bytes| {
+                written.set(bytes.to_vec());
+                Ok(())
+            },
+        )
+        .unwrap();
+        let file: serde_json::Value = serde_json::from_slice(&written.take()).unwrap();
+        assert_eq!(file["video"], json!("a.mp4"));
+        assert_eq!(file.get("engine"), None);
+        assert_eq!(file.get("language"), None);
+    }
+}
+
+#[test]
+fn a_request_has_the_facts_of_its_format_only() {
+    type Change = fn(&mut SaveSubtitlesRequest);
+    let json_with = |change: Change| {
+        let mut request: SaveSubtitlesRequest = serde_json::from_value(json_request()).unwrap();
+        change(&mut request);
+        fault_of(&request)
+    };
+    assert_eq!(json_with(|_| {}), None);
+    assert_eq!(
+        json_with(|request| request.video = None),
+        Some("the format json needs the name of the video".to_owned())
+    );
+    assert_eq!(
+        json_with(|request| request.video = Some("名".repeat(MAX_VIDEO_CHARS))),
+        None
+    );
+    assert_eq!(
+        json_with(|request| request.video = Some("名".repeat(MAX_VIDEO_CHARS + 1))),
+        Some("the name of the video has 1001 characters, more than 1000".to_owned())
+    );
+    let changes: [Change; 3] = [
+        |request| request.video = Some("a.mp4".to_owned()),
+        |request| request.engine = Some(Engine::FunAsrNano),
+        |request| request.language = Some(Language::Zh),
     ];
-    for (chosen, written) in cases {
+    for change in changes {
+        let mut request = request_of(vec![cue(0, 1, "a")], None);
+        change(&mut request);
         assert_eq!(
-            with_subrip_extension(PathBuf::from(chosen)),
-            PathBuf::from(written),
-            "{chosen}"
+            fault_of(&request),
+            Some("the format srt has no video, no engine and no language".to_owned())
         );
     }
 }
 
 #[test]
+fn a_chosen_name_gets_the_extension_of_the_format_unless_it_ends_with_it_in_any_case() {
+    let cases = [
+        (SubtitleFormat::Srt, "/work/a.srt", "/work/a.srt"),
+        (SubtitleFormat::Srt, "/work/a.SRT", "/work/a.SRT"),
+        (SubtitleFormat::Srt, "/work/a.Srt", "/work/a.Srt"),
+        (SubtitleFormat::Srt, "/work/a.txt", "/work/a.txt.srt"),
+        (SubtitleFormat::Srt, "/work/a", "/work/a.srt"),
+        (
+            SubtitleFormat::Srt,
+            "/work/a.srt.txt",
+            "/work/a.srt.txt.srt",
+        ),
+        (SubtitleFormat::Srt, "/work/srt", "/work/srt.srt"),
+        (SubtitleFormat::Srt, "/work/.srt", "/work/.srt"),
+        (SubtitleFormat::Srt, "/work/a.json", "/work/a.json.srt"),
+        (SubtitleFormat::Json, "/work/a.json", "/work/a.json"),
+        (SubtitleFormat::Json, "/work/a.JSON", "/work/a.JSON"),
+        (SubtitleFormat::Json, "/work/a", "/work/a.json"),
+        (SubtitleFormat::Json, "/work/a.srt", "/work/a.srt.json"),
+    ];
+    for (format, chosen, written) in cases {
+        assert_eq!(
+            with_extension(PathBuf::from(chosen), format),
+            PathBuf::from(written),
+            "{format:?} {chosen}"
+        );
+    }
+}
+
+#[test]
+fn a_second_save_is_busy_until_the_first_one_ends() {
+    let slot = SaveSlot::default();
+    let request = || Some(json_of(&request_of(vec![cue(0, 1, "a")], None)));
+    let chosen = || Ok(Some(PathBuf::from("/work/a.srt")));
+    let second_is_busy = || {
+        let error = save_subtitles_with(
+            request(),
+            &slot,
+            |_, _| panic!("a second save must not open a dialog"),
+            |_, _| panic!("a second save must not write"),
+        )
+        .unwrap_err();
+        assert_eq!(error, refusal(SubtitlesErrorCode::Busy));
+    };
+    // The first save holds the slot from the open of its dialog to the end of its write.
+    let looks = Cell::new(0);
+    let look = || {
+        second_is_busy();
+        looks.set(looks.get() + 1);
+    };
+    save_subtitles_with(
+        request(),
+        &slot,
+        |_, _| {
+            look();
+            chosen()
+        },
+        |_, _| {
+            look();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(looks.get(), 2);
+
+    // Each end of a save frees the slot.
+    let is_free = |after: &str| assert!(slot.take().is_some(), "after {after}");
+    is_free("a write");
+    save_subtitles_with(request(), &slot, |_, _| Ok(None), |_, _| Ok(())).unwrap_err();
+    is_free("a cancel");
+    let full = |_: &Path, _: &[u8]| Err(io::Error::other("full"));
+    save_subtitles_with(request(), &slot, |_, _| chosen(), full).unwrap_err();
+    is_free("a failure");
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        save_subtitles_with(request(), &slot, |_, _| panic!("a test"), |_, _| Ok(()))
+    }));
+    assert!(panicked.is_err());
+    is_free("a panic");
+
+    // A request that is refused does not wait for the slot. Its code says what is wrong with it.
+    let _running = slot.take().unwrap();
+    let error = save_subtitles_with(None, &slot, |_, _| Ok(None), |_, _| Ok(())).unwrap_err();
+    assert_eq!(error.code, SubtitlesErrorCode::InvalidRequest);
+}
+
+#[test]
 fn the_written_path_and_the_answer_carry_the_added_extension() {
     let directory = TestDirectory::new();
-    let saved = save_subtitles_with(
+    let saved = saved_with(
         Some(json_of(&request_of(vec![cue(0, 1, "a")], None))),
-        |_| Ok(Some(directory.path.join("notes.txt"))),
+        |_, _| Ok(Some(directory.path.join("notes.txt"))),
         fsutil::write_bytes_atomically,
     )
     .unwrap();
@@ -469,9 +632,9 @@ fn a_read_only_destination_is_permission_denied_and_keeps_its_contents() {
     permissions.set_readonly(true);
     fs::set_permissions(&chosen, permissions).unwrap();
 
-    let error = save_subtitles_with(
+    let error = saved_with(
         Some(json_of(&request_of(vec![cue(0, 1, "new")], None))),
-        |_| Ok(Some(chosen.clone())),
+        |_, _| Ok(Some(chosen.clone())),
         fsutil::write_bytes_atomically,
     )
     .unwrap_err();
@@ -502,9 +665,9 @@ fn a_read_only_destination_is_permission_denied_and_keeps_its_contents() {
 fn another_failure_of_the_write_is_write_failed_with_the_text_of_the_system() {
     let directory = TestDirectory::new();
     // The folder of the chosen path does not exist, so the temporary file cannot be created.
-    let error = save_subtitles_with(
+    let error = saved_with(
         Some(json_of(&request_of(vec![cue(0, 1, "a")], None))),
-        |_| Ok(Some(directory.path.join("missing").join("a.srt"))),
+        |_, _| Ok(Some(directory.path.join("missing").join("a.srt"))),
         fsutil::write_bytes_atomically,
     )
     .unwrap_err();
@@ -523,9 +686,9 @@ fn a_rename_onto_a_folder_is_write_failed_and_keeps_the_folder() {
     let folder = directory.path.join("folder.srt");
     fs::create_dir(&folder).unwrap();
     fs::write(folder.join("inside"), b"kept").unwrap();
-    let error = save_subtitles_with(
+    let error = saved_with(
         Some(json_of(&request_of(vec![cue(0, 1, "a")], None))),
-        |_| Ok(Some(folder.clone())),
+        |_, _| Ok(Some(folder.clone())),
         fsutil::write_bytes_atomically,
     )
     .unwrap_err();
@@ -549,9 +712,9 @@ fn a_failure_that_fsutil_makes_is_write_failed_with_its_text() {
     assert_eq!(chosen.file_name(), None);
     let expected = fsutil::write_bytes_atomically(&chosen, b"").unwrap_err();
     assert_eq!(expected.raw_os_error(), None);
-    let error = save_subtitles_with(
+    let error = saved_with(
         Some(json_of(&request_of(vec![cue(0, 1, "a")], None))),
-        |_| Ok(Some(chosen.clone())),
+        |_, _| Ok(Some(chosen.clone())),
         fsutil::write_bytes_atomically,
     )
     .unwrap_err();
@@ -611,9 +774,9 @@ fn the_error_of_a_write_keeps_its_text_but_for_a_refusal_with_no_code_of_the_sys
 
 #[test]
 fn a_write_that_fails_is_reported_with_the_rule_of_the_write_error() {
-    let error = save_subtitles_with(
+    let error = saved_with(
         Some(json_of(&request_of(vec![cue(0, 1, "a")], None))),
-        |_| Ok(Some(PathBuf::from("/work/a.srt"))),
+        |_, _| Ok(Some(PathBuf::from("/work/a.srt"))),
         |_, _| {
             Err(io::Error::from_raw_os_error(if cfg!(windows) {
                 112

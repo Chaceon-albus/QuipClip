@@ -5,6 +5,7 @@ import {
   startCurrentSubtitleListener,
   startSubtitleJumpListener,
   startSubtitleListListener,
+  startSubtitlesRequestListener,
   startSubtitlesShortcutListener,
 } from "./listeners";
 
@@ -70,7 +71,7 @@ async function flush(): Promise<void> {
 }
 
 function listAt(revision: number): ReadSubtitleListResult {
-  return { kind: "list", list: { revision, truncated: false, groups: [] } };
+  return { kind: "list", list: { revision, truncated: false, groups: [], videos: [] } };
 }
 
 /** A started list listener, and the revisions that it gave. */
@@ -284,6 +285,26 @@ describe("startSubtitlesShortcutListener", () => {
   });
 });
 
+describe("startSubtitlesRequestListener", () => {
+  it("gives the number of each request, and ignores a payload of another shape", () => {
+    const event = createEvent();
+    const onRequest = vi.fn();
+    const stop = startSubtitlesRequestListener({
+      onRequest,
+      subscribe: event.subscribe,
+    });
+    event.send({ number: 1 });
+    for (const payload of [null, 1, {}, { number: "1" }, { number: -1 }]) {
+      event.send(payload);
+    }
+    event.send({ number: 2 });
+    expect(onRequest.mock.calls).toEqual([[1], [2]]);
+    stop();
+    event.send({ number: 3 });
+    expect(onRequest).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("the events of the listeners", () => {
   it("are heard in the current window by their names", () => {
     const stops = [
@@ -297,12 +318,14 @@ describe("the events of the listeners", () => {
       }),
       startSubtitleJumpListener({ onJump: () => undefined }),
       startSubtitlesShortcutListener({ onShortcut: () => undefined }),
+      startSubtitlesRequestListener({ onRequest: () => undefined }),
     ];
     expect(webviewWindow.listen.mock.calls.map(([name]) => name)).toEqual([
       "subtitles-window:list-changed",
       "subtitles-window:current-changed",
       "subtitles-window:jump",
       "subtitles-window:shortcut",
+      "subtitles-window:request",
     ]);
     for (const stop of stops) {
       stop();

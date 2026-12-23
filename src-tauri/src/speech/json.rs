@@ -4,7 +4,8 @@
 //! (`["probe",true,[...]]`), as `crate::project::SourceFingerprint` notes, and an internally
 //! tagged enum also takes its tag as the first item of an array (`["finished"]`). A worker never
 //! writes an array in the place of an object, so the readers of its lines refuse one at each
-//! level with [`Object`]. The command `save_subtitles` reads the cues of its request with it too.
+//! level with [`Object`]. The commands of the subtitles read their requests with it too, and
+//! `subtitle_file` reads a JSON file of the user with it.
 
 use serde::de::{value::MapAccessDeserializer, Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
@@ -52,7 +53,26 @@ where
     T: Deserialize<'de>,
 {
     let items: Option<Vec<Object<T>>> = Option::deserialize(deserializer)?;
-    Ok(items.map(|items| items.into_iter().map(|Object(item)| item).collect()))
+    Ok(items.map(without_objects))
+}
+
+/// Read a list that must be there, each item of it a JSON object: for
+/// `#[serde(deserialize_with = "object_list")]`.
+///
+/// # Errors
+///
+/// The error of the decoder, when the value is not an array of objects of `T`.
+pub fn object_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Vec::deserialize(deserializer).map(without_objects)
+}
+
+/// The items of a list, without their [`Object`].
+fn without_objects<T>(items: Vec<Object<T>>) -> Vec<T> {
+    items.into_iter().map(|Object(item)| item).collect()
 }
 
 #[cfg(test)]
@@ -95,5 +115,29 @@ mod tests {
         );
         assert!(read(r#"{"items":[[1,2]]}"#).is_err());
         assert!(read(r#"{"items":{"a":1,"b":2}}"#).is_err());
+    }
+
+    #[test]
+    fn a_required_list_of_objects_refuses_null_a_missing_list_and_an_array_item() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct Required {
+            #[serde(deserialize_with = "object_list")]
+            items: Vec<Pair>,
+        }
+        let read = |text: &str| serde_json::from_str::<Required>(text);
+        assert_eq!(
+            read(r#"{"items":[{"a":1,"b":2}]}"#).unwrap(),
+            Required {
+                items: vec![Pair { a: 1, b: 2 }]
+            }
+        );
+        for refused in [
+            "{}",
+            r#"{"items":null}"#,
+            r#"{"items":[[1,2]]}"#,
+            r#"{"items":{"a":1,"b":2}}"#,
+        ] {
+            assert!(read(refused).is_err(), "{refused}");
+        }
     }
 }

@@ -170,6 +170,10 @@ pub fn run() {
         .manage(commands::settings_window::SettingsWindowState::default())
         // The newest list of the subtitle window, and the order of its messages (ADR 091).
         .manage(commands::subtitles_window::state::SubtitlesWindowState::default())
+        // The requests of the subtitle window that wait for the main window (ADR 094).
+        .manage(commands::subtitles_window::requests::SubtitlesRequests::default())
+        // The one save of subtitles that can run at a time (ADR 094).
+        .manage(commands::subtitles::SaveSlot::default())
         // The Settings window does not outlive the main window. A main window closes only
         // through `confirm_quit`, which ends the application, or with no frontend to cancel
         // the close, for example because its page never loaded. In the second case the
@@ -380,6 +384,7 @@ pub fn run() {
             commands::speech_recognition::start_speech_recognition,
             commands::speech_recognition::cancel_speech_recognition,
             commands::subtitles::save_subtitles,
+            commands::subtitles::open::open_subtitle_file,
             commands::export_piece_starts::export_piece_starts,
             commands::subtitles_window::open_subtitles_window,
             commands::subtitles_window::update_subtitles_window,
@@ -388,6 +393,9 @@ pub fn run() {
             commands::subtitles_window::read_current_subtitle,
             commands::subtitles_window::jump_to_subtitle,
             commands::subtitles_window::run_subtitles_shortcut,
+            commands::subtitles_window::ask_main_window,
+            commands::subtitles_window::take_subtitles_request,
+            commands::subtitles_window::answer_subtitles_request,
             commands::subtitles_window::close_subtitles_window
         ])
         .build(tauri::generate_context!())
@@ -1408,8 +1416,8 @@ mod tests {
         // ADR 085).
         "start_speech_recognition",
         "cancel_speech_recognition",
-        // The save of the result of a recognition as a SubRip file
-        // (`features/speech/subtitles/client.ts`, ADR 085). No other window holds it.
+        // The save of the result of a recognition as a file (`features/speech/subtitles/client.ts`,
+        // ADR 085). The subtitle window holds it too (ADR 094).
         "save_subtitles",
         // The starts of the pieces for the times of the edited video
         // (`features/speech/pieceStarts/client.ts`, ADR 091). No other window holds it.
@@ -1419,6 +1427,10 @@ mod tests {
         "open_subtitles_window",
         "update_subtitles_window",
         "set_current_subtitle",
+        // The requests of the subtitle window that the main window takes and answers
+        // (`features/speech/subtitlesWindow/client.ts`, ADR 094). No other window holds them.
+        "take_subtitles_request",
+        "answer_subtitles_request",
     ];
 
     /// The commands that the page of the Settings window calls: the settings file, its
@@ -1461,15 +1473,19 @@ mod tests {
         "speech_engine_status",
     ];
 
-    /// The commands that the page of the subtitle window calls (ADR 091,
-    /// `features/speech/subtitlesWindow/client.ts`): the reads of its list and of its current row,
-    /// the two messages that Rust sends on to the main window, and its own close. It cannot send a
-    /// list or a current row, export, save, or open a window.
+    /// The commands that the page of the subtitle window calls (ADR 091, ADR 094,
+    /// `features/speech/subtitlesWindow/client.ts` and `features/speech/subtitles/client.ts`): the
+    /// reads of its list and of its current row, the two messages that Rust sends on to the main
+    /// window, the request that the main window answers, the open and the save of a subtitle file,
+    /// and its own close. It cannot send a list or a current row, export a video, or open a window.
     const SUBTITLES_WINDOW_COMMANDS: &[&str] = &[
         "read_subtitle_list",
         "read_current_subtitle",
         "jump_to_subtitle",
         "run_subtitles_shortcut",
+        "ask_main_window",
+        "open_subtitle_file",
+        "save_subtitles",
         "close_subtitles_window",
     ];
 
@@ -1513,8 +1529,8 @@ mod tests {
         }
         // Only the main window reads and writes a project file (ADR 072), only the main window
         // has the recovery (ADR 073) and its autosave entries (ADR 089), and only the main window
-        // saves subtitles (ADR 085, ADR 038), reads the starts of the pieces for them, and sends
-        // the lists and the current row of the subtitle window (ADR 091).
+        // reads the starts of the pieces for subtitles, sends the lists and the current row of the
+        // subtitle window (ADR 091), and takes and answers its requests (ADR 094).
         for command in [
             "load_project",
             "save_project",
@@ -1525,20 +1541,23 @@ mod tests {
             "read_autosave",
             "match_source_autosaves",
             "find_project_autosave",
-            "save_subtitles",
             "export_piece_starts",
             "open_subtitles_window",
             "update_subtitles_window",
             "set_current_subtitle",
+            "take_subtitles_request",
+            "answer_subtitles_request",
         ] {
             assert!(MAIN_WINDOW_COMMANDS.contains(&command), "{command}");
             assert!(!SETTINGS_WINDOW_COMMANDS.contains(&command), "{command}");
             assert!(!SUBTITLES_WINDOW_COMMANDS.contains(&command), "{command}");
         }
-        // The commands of the subtitle window belong to it alone (ADR 091). A jump or an action from
-        // another window would not come from the list that the user sees.
+        // The commands of the subtitle window belong to it alone (ADR 091), but for the save, which
+        // the main window has too (ADR 094). A jump or an action from another window would not come
+        // from the list that the user sees.
         for command in SUBTITLES_WINDOW_COMMANDS {
-            assert!(!MAIN_WINDOW_COMMANDS.contains(command), "{command}");
+            let shared = *command == "save_subtitles";
+            assert_eq!(MAIN_WINDOW_COMMANDS.contains(command), shared, "{command}");
             assert!(!SETTINGS_WINDOW_COMMANDS.contains(command), "{command}");
         }
     }
@@ -1617,9 +1636,10 @@ mod tests {
 
     #[test]
     fn the_subtitle_window_holds_only_the_permissions_that_its_page_uses() {
-        // The list of ADR 091: the listeners, the localized title, the theme of the system title
-        // bar, the show and the focus after the first render, and its five commands. It holds no
-        // `core:default`, no destroy and no emit, for the reasons of the Settings window.
+        // The list of ADR 091 and ADR 094: the listeners, the localized title, the theme of the
+        // system title bar, the show and the focus after the first render, and its commands. It
+        // holds no `core:default`, no destroy and no emit, for the reasons of the Settings window.
+        // It holds no permission of the dialog plugin either: Rust opens its two file dialogs.
         let mut expected: Vec<String> = [
             "core:event:allow-listen",
             "core:event:allow-unlisten",

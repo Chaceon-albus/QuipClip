@@ -1,11 +1,13 @@
 /**
  * The list of the subtitle window (ADR 091, "The list"): the clips of the timeline that have a
- * result with a cue, in the order of the timeline, and the rows of each clip.
+ * result with a cue, in the order of the timeline, and the rows of each clip. The list also names
+ * each video of the timeline, also a video with no subtitle, for the import and the export of the
+ * window (ADR 094).
  *
  * - `subtitleListFactsOf` reads the facts that decide the list. `sameSubtitleListFacts` compares
  *   two of them, so the main window sends a list only after a change that the list shows, or after
  *   the last list failed.
- * - `subtitleGroupsOf` makes the rows.
+ * - `subtitleGroupsOf` makes the rows. The videos go into the list as the facts have them.
  * - `subtitleRowAt` finds the cue of a row, and `subtitleRowOf` the row of a cue.
  *
  * The label of a row is the start of the cue on the timeline, in the timecode format of the ruler.
@@ -35,6 +37,7 @@ import {
   MAX_SUBTITLE_TEXT_CHARACTERS,
   type SubtitleGroup,
   type SubtitleRow,
+  type SubtitleVideo,
 } from "@/features/speech/subtitlesWindow";
 import { videoLabelsOf, videoLabelText } from "@/features/speech/videoLabel";
 import {
@@ -80,6 +83,11 @@ export interface SubtitleClipFacts {
 /** The facts that decide the list. */
 export interface SubtitleListFacts {
   readonly clips: readonly SubtitleClipFacts[];
+  /**
+   * Each video of the timeline once, in the order of the first clips. `hasSubtitles` comes from the
+   * results and not from the rows, because a list that is too long leaves rows out.
+   */
+  readonly videos: readonly SubtitleVideo[];
   readonly display: TimecodeDisplay;
 }
 
@@ -92,20 +100,33 @@ export function subtitleListFactsOf(
   translate: TranslateVideoLabel,
 ): SubtitleListFacts {
   const { clips, virtual, sources, audioOverrides, results, display } = state;
-  const labels = clips.length > 1 ? videoLabelsOf({ clips, sources }) : null;
+  // The result of each video that has a cue, by source ID.
+  const subtitles = new Map<string, SpeechRecognitionResult>();
+  const names = new Map<string, string>();
+  for (const [sourceId, label] of videoLabelsOf({ clips, sources })) {
+    names.set(sourceId, videoLabelText(label, translate));
+    const result = resultOfSource(results, sources[sourceId], audioOverrides[sourceId]);
+    if (result !== null && result.cues.length > 0) {
+      subtitles.set(sourceId, result);
+    }
+  }
   return {
     display,
+    videos: Array.from(names, ([sourceId, name]) => ({
+      sourceId,
+      name,
+      hasSubtitles: subtitles.has(sourceId),
+    })),
     clips: clips.flatMap(({ id, sourceId }): SubtitleClipFacts[] => {
       const media = sources[sourceId];
-      const result = resultOfSource(results, media, audioOverrides[sourceId]);
-      if (media === undefined || result === null || result.cues.length === 0) {
+      const result = subtitles.get(sourceId);
+      if (media === undefined || result === undefined) {
         return [];
       }
-      const label = labels?.get(sourceId);
       return [
         {
           clipId: id,
-          videoName: label === undefined ? null : videoLabelText(label, translate),
+          videoName: clips.length > 1 ? (names.get(sourceId) ?? null) : null,
           // The one clip of a timeline starts at 0, also when its length is not known.
           startSeconds:
             clips.length === 1
@@ -151,6 +172,16 @@ export function sameSubtitleListFacts(
         clip.startSeconds === other.startSeconds &&
         clip.probe === other.probe &&
         clip.result === other.result
+      );
+    }) &&
+    a.videos.length === b.videos.length &&
+    a.videos.every((video, index) => {
+      const other = b.videos[index];
+      return (
+        other !== undefined &&
+        video.sourceId === other.sourceId &&
+        video.name === other.name &&
+        video.hasSubtitles === other.hasSubtitles
       );
     })
   );

@@ -27,6 +27,11 @@
 //! window has none. It calls [`jump_to_subtitle`] and [`run_subtitles_shortcut`], and Rust checks
 //! the input and sends [`JUMP_EVENT`] and [`SHORTCUT_EVENT`] to the main window.
 //!
+//! An import and an export of subtitles need an answer of the main window (ADR 094). The page of the
+//! subtitle window gets it with [`ask_main_window`]. Rust sends [`REQUEST_EVENT`] to the main window,
+//! which reads the request with [`take_subtitles_request`] and answers with
+//! [`answer_subtitles_request`]. [`requests`] holds the rules of these messages.
+//!
 //! # The threads
 //!
 //! - [`open_subtitles_window`] and [`close_subtitles_window`] are `async` for the reasons that
@@ -35,6 +40,10 @@
 //! - [`update_subtitles_window`] and [`read_subtitle_list`] are `async`, so the main thread does
 //!   not check or write a list of 100,000 rows. Two updates can therefore arrive in the other
 //!   order, and the revision then keeps the newer list.
+//! - [`ask_main_window`] is `async` because it waits for the main window.
+//!   [`take_subtitles_request`] and [`answer_subtitles_request`] are `async`, so the main thread does
+//!   not write a request of 100,000 cues. The number of a request keeps its messages together, so
+//!   their threads need no order.
 //! - [`set_current_subtitle`] and [`read_current_subtitle`] are synchronous, because each one has
 //!   two numbers to check or to write. The main window does not wait for the answer of an update
 //!   before it sends the current row of that list. So the row can come here while another thread
@@ -86,12 +95,14 @@
 #[cfg(target_os = "macos")]
 mod appkit;
 pub mod list;
+pub mod requests;
 pub mod state;
 
 #[cfg(test)]
 mod tests;
 
 use self::list::{SubtitleList, MAX_ROWS, MAX_SAFE_INTEGER};
+use self::requests::{MainWindow, SubtitlesRequests, TAKE_LIMIT};
 use self::state::{ListWindow, SubtitlesWindowState};
 use super::audio_job::parse_object;
 use super::page_window::{
@@ -132,6 +143,11 @@ pub const JUMP_EVENT: &str = "subtitles-window:jump";
 /// `BACKEND_EVENTS.SUBTITLES_WINDOW_SHORTCUT`.
 pub const SHORTCUT_EVENT: &str = "subtitles-window:shortcut";
 
+/// The event that tells the main window to take a request of the subtitle window. Its payload is
+/// [`SubtitlesRequestNumber`]. `src/lib/ipc.ts` holds the same name in
+/// `BACKEND_EVENTS.SUBTITLES_WINDOW_REQUEST`.
+pub const REQUEST_EVENT: &str = "subtitles-window:request";
+
 /// The title until the page sets the localized one.
 const INITIAL_TITLE: &str = "Subtitles";
 
@@ -171,12 +187,16 @@ pub enum SubtitlesWindowErrorCode {
     /// The arguments have the wrong shape, pass a limit of ADR 091, or name an unknown action. The
     /// diagnostic names the fault.
     InvalidRequest,
-    /// The list or the current row comes from a page of the main window before its last load.
+    /// The list or the current row comes from a page of the main window before its last load. Or that
+    /// page loaded again while a request waited for its answer.
     Superseded,
     /// The main window was destroyed.
     Closed,
     /// Tauri could not build the window.
     WindowUnavailable,
+    /// The main window did not take the request in [`TAKE_LIMIT`]. Or the event of the request could
+    /// not be sent, and the diagnostic then has the error.
+    NoAnswer,
 }
 
 /// A refusal of a command of this module.
@@ -299,6 +319,34 @@ pub struct SubtitlesShortcut {
     pub action: SubtitlesShortcutAction,
     /// True when the key press repeats a held key.
     pub repeat: bool,
+}
+
+/// The payload of [`REQUEST_EVENT`], and the argument of [`take_subtitles_request`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubtitlesRequestNumber {
+    /// The number of the request. No two requests of one run of the application have the same number.
+    pub number: u64,
+}
+
+/// The argument of [`answer_subtitles_request`].
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubtitlesRequestAnswer {
+    /// The number of the request.
+    pub number: u64,
+    /// The answer, which Rust does not read. It is a JSON object.
+    pub answer: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The answer of [`take_subtitles_request`]: the stored request, written with no copy of its cues.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TakenRequest(Arc<serde_json::Value>);
+
+impl Serialize for TakenRequest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
 }
 
 /// The answer of [`read_subtitle_list`]: the stored list, written with no copy of its rows.
@@ -469,6 +517,84 @@ pub fn run_subtitles_shortcut(
     Ok(())
 }
 
+/// Sends a request to the main window, and returns the answer of its page. The request and the answer
+/// are JSON objects, which Rust does not read. Only the page of the subtitle window asks, so a call
+/// from another window is refused. See [`requests`] for the end of a request.
+///
+/// # Errors
+///
+/// `unsupportedTarget`, `invalidRequest`, `superseded`, `closed` and `noAnswer`.
+#[tauri::command]
+pub async fn ask_main_window(
+    app: AppHandle,
+    window: WebviewWindow,
+    request: Option<serde_json::Value>,
+) -> Result<serde_json::Value, SubtitlesWindowError> {
+    check_target(speech::SUPPORTED)?;
+    let request: serde_json::Map<String, serde_json::Value> =
+        parse_object(request).map_err(invalid_request)?;
+    if !is_subtitles_window(window.label()) {
+        return Err(invalid_request(
+            "the window is not the subtitle window".to_owned(),
+        ));
+    }
+    requests::ask(
+        &app.state::<SubtitlesRequests>(),
+        &TauriMainWindow { app: &app },
+        request.into(),
+    )
+    .await
+}
+
+/// Returns the request with this number, and the same one again until the request ends. It then
+/// returns null. Only the page of the main window takes a request, so a call from another window gets
+/// null.
+///
+/// # Errors
+///
+/// `unsupportedTarget` and `invalidRequest`.
+#[tauri::command]
+pub async fn take_subtitles_request(
+    app: AppHandle,
+    window: WebviewWindow,
+    request: Option<serde_json::Value>,
+) -> Result<Option<TakenRequest>, SubtitlesWindowError> {
+    check_target(speech::SUPPORTED)?;
+    let SubtitlesRequestNumber { number } = parse_object(request).map_err(invalid_request)?;
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return Ok(None);
+    }
+    Ok(app
+        .state::<SubtitlesRequests>()
+        .take(number)
+        .map(TakenRequest))
+}
+
+/// Gives the answer of the main window to the request with this number. It returns false when no
+/// such request waits. Only the page of the main window answers, so a call from another window
+/// changes nothing and gets false. An answer of the wrong shape is refused, and the request still
+/// waits.
+///
+/// # Errors
+///
+/// `unsupportedTarget` and `invalidRequest`.
+#[tauri::command]
+pub async fn answer_subtitles_request(
+    app: AppHandle,
+    window: WebviewWindow,
+    answer: Option<serde_json::Value>,
+) -> Result<bool, SubtitlesWindowError> {
+    check_target(speech::SUPPORTED)?;
+    let SubtitlesRequestAnswer { number, answer } =
+        parse_object(answer).map_err(invalid_request)?;
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return Ok(false);
+    }
+    Ok(app
+        .state::<SubtitlesRequests>()
+        .answer(number, answer.into()))
+}
+
 /// Closes the window that calls it, when that window is the subtitle window, and does nothing for
 /// any other window. It takes no label, so no page can name the main window here, as
 /// `close_settings_window` explains.
@@ -505,24 +631,64 @@ fn destroy_window<R: Runtime>(window: &WebviewWindow<R>) {
     }
 }
 
-/// The page of the main window loads again, at the time `floor` ([`state::main_page_loaded`]).
+/// The page of the main window loads again, at the time `floor` ([`state::main_page_loaded`],
+/// [`SubtitlesRequests::main_page_loaded`]).
 pub fn main_page_loaded<R: Runtime>(app: &AppHandle<R>, floor: u64) {
+    if let Some(requests) = app.try_state::<SubtitlesRequests>() {
+        requests.main_page_loaded();
+    }
     if let Some(state) = app.try_state::<SubtitlesWindowState>() {
         state::main_page_loaded(&state, &TauriWindow { app }, floor);
     }
 }
 
-/// The main window was destroyed ([`state::main_window_ended`]).
+/// The main window was destroyed ([`state::main_window_ended`],
+/// [`SubtitlesRequests::main_window_ended`]).
 pub fn main_window_ended<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(requests) = app.try_state::<SubtitlesRequests>() {
+        requests.main_window_ended();
+    }
     if let Some(state) = app.try_state::<SubtitlesWindowState>() {
         state::main_window_ended(&state, &TauriWindow { app });
     }
 }
 
-/// The subtitle window was destroyed ([`SubtitlesWindowState::window_closed`]).
+/// The subtitle window was destroyed ([`SubtitlesWindowState::window_closed`]). Its requests to the
+/// main window stay ([`requests`]).
 pub fn window_closed<R: Runtime>(app: &AppHandle<R>) {
     if let Some(state) = app.try_state::<SubtitlesWindowState>() {
         state.window_closed();
+    }
+}
+
+/// The main window of Tauri, for [`requests::ask`].
+struct TauriMainWindow<'a, R: Runtime> {
+    app: &'a AppHandle<R>,
+}
+
+impl<R: Runtime> MainWindow for TauriMainWindow<'_, R> {
+    /// The limit runs on a thread of its own, because it only waits and then does one short step, as
+    /// the fallback of `page_window` does.
+    fn start_limit(&self, number: u64) -> Result<(), String> {
+        let app = self.app.clone();
+        std::thread::Builder::new()
+            .name("subtitles-request-limit".to_owned())
+            .spawn(move || {
+                std::thread::sleep(TAKE_LIMIT);
+                app.state::<SubtitlesRequests>().expire(number);
+            })
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    fn announce(&self, number: u64) -> Result<(), String> {
+        self.app
+            .emit_to(
+                crate::MAIN_WINDOW_LABEL,
+                REQUEST_EVENT,
+                SubtitlesRequestNumber { number },
+            )
+            .map_err(|error| error.to_string())
     }
 }
 

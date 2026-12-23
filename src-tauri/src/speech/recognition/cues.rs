@@ -19,6 +19,8 @@
 //!    proportion to their widths.
 //! 6. **Order.** A cue that ends after the start of the next cue ends at that start. A cue with no
 //!    text, or with only punctuation, is removed. A cue ends at least 1 ms after its start.
+//!    [`order_times`] holds the part of this rule for the times. A subtitle file that the user
+//!    imports uses that part too (ADR 094, "The files").
 //!
 //! The implementation adds these details to the rules:
 //!
@@ -75,7 +77,7 @@
 
 use super::punctuation::is_punctuation;
 use crate::speech::json::objects;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
 /// The widest cue of rule 3, in the widths of that rule.
@@ -212,14 +214,20 @@ pub struct Segment {
     pub spans: Option<Vec<Span>>,
 }
 
-/// One cue: a text and its time in the audio of the export.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One cue: a text and its time.
+///
+/// [`make_cues`] gives the cues of a recognition. `speech::subtitle_file` reads and writes the cues
+/// of a subtitle file, and the commands `save_subtitles` and `open_subtitle_file` take and give
+/// them as the JSON of this struct.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Cue {
-    /// The start, in whole milliseconds from the first sample of the audio.
+    /// The start, in whole milliseconds. In a recognition, it counts from the first sample of the
+    /// audio.
     pub start_ms: u64,
     /// The end, in whole milliseconds, at least 1 ms after the start.
     pub end_ms: u64,
-    /// The text, with no space at either end.
+    /// The text, with no space at either end. In a subtitle file, it can have more than one line.
     pub text: String,
 }
 
@@ -622,7 +630,17 @@ fn only_punctuation(text: &str) -> bool {
 /// Rule 6 for all the cues of a recognition.
 fn order(mut cues: Vec<Cue>) -> Vec<Cue> {
     cues.retain(|cue| !only_punctuation(&cue.text));
-    // A stable sort: cues with the same start keep the order of the worker.
+    order_times(&mut cues);
+    cues
+}
+
+/// The part of rule 6 for the times: put the cues in the order of their starts, end each cue at the
+/// start of the next one or before it, and give each cue at least 1 ms. It removes no cue.
+///
+/// A cue can end up to 1 ms for each cue before it, and 1 ms more, after the latest time of `cues`.
+/// The caller refuses a time after [`MAX_TIME_MS`].
+pub fn order_times(cues: &mut [Cue]) {
+    // A stable sort: cues with the same start keep the order in which they came.
     cues.sort_by_key(|cue| cue.start_ms);
     for index in 0..cues.len() {
         if index > 0 {
@@ -632,12 +650,12 @@ fn order(mut cues: Vec<Cue>) -> Vec<Cue> {
         if let Some(next_start) = cues.get(index + 1).map(|next| next.start_ms) {
             cues[index].end_ms = cues[index].end_ms.min(next_start);
         }
-        // A cue with `index` cues before it starts at most `index` ms after the cap, so it ends
-        // at most `index` + 1 ms after the cap.
+        // A cue of a recognition with `index` cues before it starts at most `index` ms after the
+        // cap, so it ends at most `index` + 1 ms after the cap. A file can hold a later time, up to
+        // `u64::MAX`.
         let minimum = cues[index].start_ms.saturating_add(1);
         cues[index].end_ms = cues[index].end_ms.max(minimum);
     }
-    cues
 }
 
 #[cfg(test)]

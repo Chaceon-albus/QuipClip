@@ -15,6 +15,7 @@ import { pts, testPreset, testVideo } from "./speechTestSupport";
 
 /** The request of Original video for the video `testVideo(sourceId)`. */
 const requestOf = (sourceId: string): SaveSubtitlesRequest => ({
+  format: "srt",
   cues: [{ startMs: 0, endMs: 1000, text: sourceId }],
   suggestedName: `${sourceId.toLowerCase()}.srt`,
 });
@@ -51,6 +52,7 @@ const STARTS: PieceStartsResult = { kind: "starts", starts: [0, 2.0005] };
 
 /** The request of `readyWith(text)` with `STARTS`. */
 const editedRequestOf = (text: string): SaveSubtitlesRequest => ({
+  format: "srt",
   cues: [{ startMs: 2101, endMs: 2901, text }],
   suggestedName: "talk.srt",
 });

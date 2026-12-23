@@ -73,8 +73,13 @@ export const BACKEND_COMMANDS = {
    */
   START_SPEECH_RECOGNITION: "start_speech_recognition",
   CANCEL_SPEECH_RECOGNITION: "cancel_speech_recognition",
-  /** The save of the result of a recognition as a SubRip file (ADR 085). */
+  /**
+   * The subtitle files (`src/features/speech/subtitles/`): the save of cues as a SubRip file or as a
+   * JSON file (ADR 085, ADR 094), and the read of such a file (ADR 094). The main window and the
+   * subtitle window can call the first one, and only the subtitle window the second one.
+   */
   SAVE_SUBTITLES: "save_subtitles",
+  OPEN_SUBTITLE_FILE: "open_subtitle_file",
   /**
    * The start of each piece of an export in its audio (ADR 091,
    * `src/features/speech/pieceStarts/client.ts`).
@@ -92,6 +97,14 @@ export const BACKEND_COMMANDS = {
   JUMP_TO_SUBTITLE: "jump_to_subtitle",
   RUN_SUBTITLES_SHORTCUT: "run_subtitles_shortcut",
   CLOSE_SUBTITLES_WINDOW: "close_subtitles_window",
+  /**
+   * The requests of the subtitle window to the main window (ADR 094,
+   * `src/features/speech/subtitlesWindow/requestClient.ts`). The page of the subtitle window calls
+   * the first one, and the main window the other two.
+   */
+  ASK_MAIN_WINDOW: "ask_main_window",
+  TAKE_SUBTITLES_REQUEST: "take_subtitles_request",
+  ANSWER_SUBTITLES_REQUEST: "answer_subtitles_request",
 } as const;
 
 export type BackendCommand = (typeof BACKEND_COMMANDS)[keyof typeof BACKEND_COMMANDS];
@@ -158,12 +171,14 @@ export const BACKEND_EVENTS = {
    * `src/features/speech/subtitlesWindow/listeners.ts`). Rust sends the first two to an open
    * subtitle window when a new list or a new current row is stored, and their payload is empty. A
    * new window gets no event of a list, because its page reads the list when it opens. Rust sends
-   * the other two to the main window for `jump_to_subtitle` and `run_subtitles_shortcut`.
+   * the other three to the main window: two for `jump_to_subtitle` and `run_subtitles_shortcut`,
+   * and one with the number of a request for `ask_main_window` (ADR 094).
    */
   SUBTITLES_WINDOW_LIST_CHANGED: "subtitles-window:list-changed",
   SUBTITLES_WINDOW_CURRENT_CHANGED: "subtitles-window:current-changed",
   SUBTITLES_WINDOW_JUMP: "subtitles-window:jump",
   SUBTITLES_WINDOW_SHORTCUT: "subtitles-window:shortcut",
+  SUBTITLES_WINDOW_REQUEST: "subtitles-window:request",
 } as const;
 
 export type BackendEvent = (typeof BACKEND_EVENTS)[keyof typeof BACKEND_EVENTS];

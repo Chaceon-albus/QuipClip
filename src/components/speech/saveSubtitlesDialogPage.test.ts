@@ -175,6 +175,7 @@ describe("the edited video of the page", () => {
     // The cue from 1 s to 2 s is in both segments.
     expect(save).toEqual({
       request: {
+        format: "srt",
         cues: [
           { startMs: 1000, endMs: 2000, text: "one" },
           { startMs: 2000, endMs: 3000, text: "one" },
@@ -216,6 +217,7 @@ describe("the save of the original video", () => {
     expect(isSystemFileDialogOpen()).toBe(false);
     expect(vi.mocked(invoke)).toHaveBeenCalledWith("save_subtitles", {
       request: {
+        format: "srt",
         cues: [{ startMs: 1000, endMs: 2000, text: "one" }],
         suggestedName: "a.srt",
       },

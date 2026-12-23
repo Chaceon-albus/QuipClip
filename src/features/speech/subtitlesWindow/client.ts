@@ -3,7 +3,8 @@
  *
  * The main window calls `openSubtitlesWindow`, `updateSubtitlesWindow` and `setCurrentSubtitle`.
  * The page of the subtitle window calls the other five. No client throws: each one answers with its
- * result, or with the failure in the codes of `types.ts`.
+ * result, or with the failure in the codes of `types.ts`. `requestClient.ts` has the commands of the
+ * requests to the main window.
  *
  * Each client calls Rust before it returns, and `jump_to_subtitle` and `run_subtitles_shortcut` are
  * synchronous commands. So the main window gets the jumps and the actions in the order in which

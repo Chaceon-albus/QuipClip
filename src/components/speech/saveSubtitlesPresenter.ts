@@ -6,15 +6,12 @@
  * The module has no React, DOM or store dependency.
  */
 
+import type { EditedVideoBlock } from "@/features/speech/editedVideo/types";
 import type { PieceStartsFailureCode } from "@/features/speech/pieceStarts/types";
 import type { SubtitleSaveFailureCode } from "@/features/speech/subtitles/types";
 import type { RecognizeSpeechPhase } from "./recognizeSpeechDialogController";
 import type { SaveSubtitlesFailure } from "./saveSubtitlesDialogController";
-import type {
-  EditedVideoBlock,
-  SubtitledVideo,
-  SubtitleForm,
-} from "./saveSubtitlesModel";
+import type { SubtitledVideo, SubtitleForm } from "./saveSubtitlesModel";
 
 /** The item Save Subtitles… of the File menu of the title bar. */
 export interface SaveSubtitlesMenuItemView {
@@ -103,6 +100,7 @@ export const SUBTITLE_SAVE_ERROR_KEYS: Readonly<
 > = {
   unsupportedTarget: "subtitleSaveError.unsupportedTarget",
   invalidRequest: "subtitleSaveError.invalidRequest",
+  busy: "subtitleSaveError.busy",
   permissionDenied: "subtitleSaveError.permissionDenied",
   writeFailed: "subtitleSaveError.writeFailed",
   commandExecutionFailed: "subtitleSaveError.commandExecutionFailed",

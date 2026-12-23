@@ -204,6 +204,10 @@ describe("subtitlesWindow", () => {
           rows: [[1000, 2000, "00:00:01:01", "one"]],
         },
       ],
+      videos: [
+        { sourceId: "A", name: "a.mp4 (one)", hasSubtitles: true },
+        { sourceId: "B", name: "a.mp4 (two)", hasSubtitles: false },
+      ],
     });
     // The preview shows no frame, so there is no current subtitle.
     expect(calls.slice(1)).toEqual([

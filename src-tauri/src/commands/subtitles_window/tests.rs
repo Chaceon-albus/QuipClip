@@ -1,4 +1,4 @@
-use super::list::{SubtitleGroup, SubtitleRow, MAX_TEXT_CHARS};
+use super::list::{SubtitleGroup, SubtitleRow, SubtitleVideo, MAX_TEXT_CHARS};
 use super::*;
 use serde_json::json;
 use std::cell::{Cell, RefCell};
@@ -18,6 +18,10 @@ fn wire_list() -> serde_json::Value {
             },
             { "clipId": "clip-2", "videoName": null, "rows": [[0, 900, "00:01:00:00", "你好"]] },
         ],
+        "videos": [
+            { "sourceId": "source-1", "name": "a.mp4", "hasSubtitles": true },
+            { "sourceId": "source-2", "name": "b.mp4", "hasSubtitles": false },
+        ],
     })
 }
 
@@ -31,6 +35,7 @@ fn list_of(rows: Vec<SubtitleRow>) -> SubtitleList {
             video_name: None,
             rows,
         }],
+        videos: Vec::new(),
     }
 }
 
@@ -48,6 +53,14 @@ fn invalid_detail(value: serde_json::Value) -> String {
 fn a_list_goes_to_the_page_in_the_form_that_it_came_in() {
     let list = read_list(Some(wire_list())).unwrap();
     assert_eq!(list.groups[0].video_name.as_deref(), Some("a.mp4"));
+    assert_eq!(
+        list.videos[1],
+        SubtitleVideo {
+            source_id: "source-2".to_owned(),
+            name: "b.mp4".to_owned(),
+            has_subtitles: false,
+        }
+    );
     assert_eq!(
         list.groups[1].rows,
         [SubtitleRow(
@@ -67,7 +80,7 @@ fn a_list_goes_to_the_page_in_the_form_that_it_came_in() {
 fn a_list_with_no_group_is_valid() {
     // The window then says that there are no subtitles.
     let list = read_list(Some(
-        json!({ "revision": 0, "truncated": false, "groups": [] }),
+        json!({ "revision": 0, "truncated": false, "groups": [], "videos": [] }),
     ))
     .unwrap();
     assert!(list.groups.is_empty());
@@ -80,7 +93,7 @@ fn a_list_of_the_wrong_shape_is_refused() {
         SubtitlesWindowErrorCode::InvalidRequest
     );
     for (pointer, value) in [
-        ("", json!([1, false, []])),
+        ("", json!([1, false, [], []])),
         ("/revision", json!(-1)),
         ("/revision", json!(1.5)),
         ("/revision", json!("1")),
@@ -103,12 +116,17 @@ fn a_list_of_the_wrong_shape_is_refused() {
         ("/groups/0/rows/0/1", json!(0.5)),
         ("/groups/0/rows/0/2", json!(1200)),
         ("/groups/0/rows/0/3", json!(null)),
+        ("/videos", json!(null)),
+        ("/videos/0", json!(["source-1", "a.mp4", true])),
+        ("/videos/0/sourceId", json!(null)),
+        ("/videos/0/name", json!(null)),
+        ("/videos/0/hasSubtitles", json!(1)),
     ] {
         let mut wire = wire_list();
         *wire.pointer_mut(pointer).unwrap() = value.clone();
         assert!(!invalid_detail(wire).is_empty(), "{pointer}: {value}");
     }
-    for pointer in ["", "/groups/0"] {
+    for pointer in ["", "/groups/0", "/videos/0"] {
         let mut wire = wire_list();
         wire.pointer_mut(pointer).unwrap()["other"] = json!(1);
         assert!(invalid_detail(wire).contains("other"), "{pointer}");
@@ -150,7 +168,7 @@ fn a_text_has_at_most_1000_characters_and_not_bytes() {
 #[test]
 fn the_other_limits_of_a_list_hold() {
     let too_large = MAX_SAFE_INTEGER + 1;
-    let faults: [(fn(&mut SubtitleList, u64), &str); 7] = [
+    let faults: [(fn(&mut SubtitleList, u64), &str); 10] = [
         (|list, large| list.revision = large, "the revision"),
         (|list, _| list.groups[0].rows.clear(), "group 0 has no row"),
         (|list, large| list.groups[0].rows[0].0 = large, "a time"),
@@ -167,14 +185,86 @@ fn the_other_limits_of_a_list_hold() {
             |list, _| list.groups[0].video_name = Some("n".repeat(1001)),
             "the video name of group 0",
         ),
+        (
+            |list, _| list.videos[0].source_id = "s".repeat(1001),
+            "the source id of video 0",
+        ),
+        (
+            |list, _| list.videos[0].name = "n".repeat(1001),
+            "the name of video 0",
+        ),
+        (
+            |list, _| list.videos = vec![list.videos[0].clone(); 100_001],
+            "the list has 100001 videos, more than 100000",
+        ),
     ];
     for (break_it, start) in faults {
         let mut list = list_of(vec![row("a")]);
+        list.videos = vec![SubtitleVideo {
+            source_id: "s".repeat(1000),
+            name: "n".repeat(1000),
+            has_subtitles: false,
+        }];
         assert_eq!(list.check(), Ok(()));
         break_it(&mut list, too_large);
         let fault = list.check().unwrap_err();
         assert!(fault.starts_with(start), "{fault}");
     }
+}
+
+// The requests to the main window.
+
+#[test]
+fn the_event_of_a_request_has_the_number_that_a_take_accepts() {
+    let number = SubtitlesRequestNumber { number: 7 };
+    let payload = serde_json::to_value(number).unwrap();
+    assert_eq!(payload, json!({ "number": 7 }));
+    assert_eq!(parse_object(Some(payload)), Ok(number));
+    for value in [
+        json!({}),
+        json!({ "number": -1 }),
+        json!({ "number": 1.5 }),
+        json!({ "number": "7" }),
+        json!({ "number": 7, "other": 1 }),
+        json!([7]),
+        json!(7),
+    ] {
+        assert!(
+            parse_object::<SubtitlesRequestNumber>(Some(value.clone())).is_err(),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn an_answer_is_a_json_object_with_the_number_of_its_request() {
+    let read = |value| parse_object::<SubtitlesRequestAnswer>(Some(value));
+    let answer = read(json!({ "number": 7, "answer": { "kind": "ready", "cues": [1] } })).unwrap();
+    assert_eq!(answer.number, 7);
+    assert_eq!(
+        serde_json::Value::from(answer.answer),
+        json!({ "kind": "ready", "cues": [1] })
+    );
+    for value in [
+        json!({ "number": 7 }),
+        json!({ "answer": {} }),
+        json!({ "number": 7, "answer": null }),
+        json!({ "number": 7, "answer": [] }),
+        json!({ "number": 7, "answer": "ready" }),
+        json!({ "number": 7, "answer": {}, "other": 1 }),
+        json!([7, {}]),
+    ] {
+        assert!(read(value.clone()).is_err(), "{value}");
+    }
+}
+
+#[test]
+fn a_taken_request_goes_to_the_page_as_it_came() {
+    let request = json!({ "kind": "import", "cues": [{ "startMs": 1 }] });
+    assert_eq!(
+        serde_json::to_value(TakenRequest(Arc::new(request.clone()))).unwrap(),
+        request
+    );
 }
 
 // The jump and the action.

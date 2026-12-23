@@ -5,6 +5,8 @@
  * the page of the subtitle window reads the two from there. Rust writes the commands in
  * `src-tauri/src/commands/subtitles_window.rs`, and its module `list` describes the JSON of a list.
  * `protocol.ts` converts between that JSON and the types here.
+ *
+ * `requests.ts` has the types of the requests of the subtitle window and of their answers.
  */
 
 /**
@@ -44,6 +46,15 @@ export interface SubtitleGroup {
   readonly rows: readonly SubtitleRow[];
 }
 
+/** One video of the timeline, for the import and the export of the subtitle window (ADR 094). */
+export interface SubtitleVideo {
+  readonly sourceId: string;
+  /** The name that the Save Subtitles dialog shows. It tells the videos of the timeline apart. */
+  readonly name: string;
+  /** True when the video has a result with a cue, also when `truncated` left its rows out. */
+  readonly hasSubtitles: boolean;
+}
+
 /** The list of the subtitle window. */
 export interface SubtitleList {
   /**
@@ -55,6 +66,11 @@ export interface SubtitleList {
   readonly truncated: boolean;
   /** The clips that have a result with a cue, in the order of the timeline. */
   readonly groups: readonly SubtitleGroup[];
+  /**
+   * Each video of the timeline once, in the order of the first clips, also a video with no subtitle
+   * (ADR 094).
+   */
+  readonly videos: readonly SubtitleVideo[];
 }
 
 /** The row of the current subtitle (ADR 091, "The current subtitle"). */
@@ -107,7 +123,8 @@ export interface SubtitlesShortcut {
 
 /**
  * The codes of a refused command, as Rust sends them: the Rust `SubtitlesWindowErrorCode`, in its
- * order. `types.test.ts` reads the Rust enum.
+ * order. `types.test.ts` reads the Rust enum. `noAnswer` is for a request that the main window did
+ * not take in time (ADR 094, "The requests to the main window").
  */
 export const BACKEND_SUBTITLES_WINDOW_ERROR_CODES = [
   "unsupportedTarget",
@@ -115,6 +132,7 @@ export const BACKEND_SUBTITLES_WINDOW_ERROR_CODES = [
   "superseded",
   "closed",
   "windowUnavailable",
+  "noAnswer",
 ] as const;
 
 /**

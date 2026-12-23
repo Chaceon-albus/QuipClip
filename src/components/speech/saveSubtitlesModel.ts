@@ -1,6 +1,7 @@
 /**
  * What Save Subtitles can save, the form that its dialog selects, and the request of each form of
- * the file (ADR 091, "Save Subtitles").
+ * the file (ADR 091, "Save Subtitles"). An export of the subtitle window makes its cues with the same
+ * functions (ADR 094).
  *
  * The form `editedVideo` saves the cues inside the marked segments, with the times of the export.
  * `editedVideoChoiceOf` says whether the dialog can offer it now, or why not. Its cues need the
@@ -13,6 +14,7 @@
  *
  * A player counts from the start of the container, and a cue counts from the first video frame. So
  * the form `originalVideo` adds one offset to the two times of each cue (`originalVideoOffsetMs`).
+ * An import of a file subtracts the same offset (`importSubtitlesModel.ts`).
  *
  * The module has no React, DOM or store dependency.
  */
@@ -22,13 +24,20 @@ import type { ImportMediaResult } from "@/features/media/types";
 import {
   editedVideoCues,
   editedVideoParts,
+  type EditedVideoBlock,
   type EditedVideoPart,
 } from "@/features/speech/editedVideo";
 import type { PieceStartsRequest } from "@/features/speech/pieceStarts/types";
 import { resultOfSource } from "@/features/speech/result/result";
 import type { SpeechRecognitionResult } from "@/features/speech/result/types";
 import { subtitleFileNameFor } from "@/features/speech/subtitles/fileName";
-import type { SaveSubtitlesRequest } from "@/features/speech/subtitles/types";
+import {
+  saveRequestOfVideo,
+  type SaveSubtitlesRequest,
+  type SubtitleFileFacts,
+  type SubtitleFormat,
+  type SubtitlesToSave,
+} from "@/features/speech/subtitles/types";
 import { videoLabelsOf, type VideoLabel } from "@/features/speech/videoLabel";
 import { ptsToBigInt } from "@/lib/time";
 import type { Clip, Rational } from "@/types/project";
@@ -135,8 +144,14 @@ export function originalVideoOffsetMs(
   return Number((numerator * 2000n + denominator) / (denominator * 2n));
 }
 
-/** The request of the form Original video for `video`. */
-export function originalVideoRequest(video: SubtitledVideo): SaveSubtitlesRequest {
+/**
+ * The subtitles of the form Original video for `video`: the cues with the times of the file, the name
+ * that the save dialog of the system suggests for `format`, and the facts that a JSON file names.
+ */
+export function originalVideoSubtitles(
+  video: SubtitledVideo,
+  format: SubtitleFormat,
+): SubtitlesToSave & SubtitleFileFacts {
   const offsetMs = originalVideoOffsetMs(video);
   return {
     // The request keeps only the three keys of a cue that Rust takes.
@@ -145,21 +160,21 @@ export function originalVideoRequest(video: SubtitledVideo): SaveSubtitlesReques
       endMs: endMs + offsetMs,
       text,
     })),
-    suggestedName: subtitleFileNameFor(video.name),
+    suggestedName: subtitleFileNameFor(video.name, format),
+    // The name of the file, not the label of the video (ADR 094).
+    video: video.name,
+    engine: video.result.engine,
+    language: video.result.language,
   };
 }
 
-/** Why the dialog cannot offer the edited video, in the order in which the dialog tests them. */
-export const EDITED_VIDEO_BLOCKS = [
-  "noSegments",
-  "loadingSettings",
-  "settingsFailed",
-  "noPreset",
-  "noScope",
-  "noSubtitles",
-] as const;
-
-export type EditedVideoBlock = (typeof EDITED_VIDEO_BLOCKS)[number];
+/** The request of the form Original video for `video`, as a file of `format`. */
+export function originalVideoRequest(
+  video: SubtitledVideo,
+  format: SubtitleFormat,
+): SaveSubtitlesRequest {
+  return saveRequestOfVideo(format, originalVideoSubtitles(video, format));
+}
 
 /** What the dialog can do with the form Edited video now. */
 export type EditedVideoChoice = {
@@ -218,14 +233,15 @@ export function editedVideoChoiceOf(
 
 /**
  * The request of the form Edited video for `parts`. `starts` holds the start of each piece, as
- * `export_piece_starts` gives them for the scope of the same choice.
+ * `export_piece_starts` gives them for the scope of the same choice. This form is always SubRip
+ * (ADR 094).
  */
 export function editedVideoRequest(
   parts: readonly EditedVideoPart[],
   starts: readonly number[],
   suggestedName: string | null,
 ): SaveSubtitlesRequest {
-  return { cues: editedVideoCues(parts, starts), suggestedName };
+  return { format: "srt", cues: editedVideoCues(parts, starts), suggestedName };
 }
 
 /** What Save Subtitles can save now: the facts of each form, from one read of the stores. */

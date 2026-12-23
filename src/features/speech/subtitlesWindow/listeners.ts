@@ -1,7 +1,7 @@
 /**
  * The listeners of the subtitle window (ADR 091, "The messages"): the page of the subtitle window
- * follows the stored list and the stored current row, and the main window hears the jumps and the
- * actions of that page.
+ * follows the stored list and the stored current row, and the main window hears the jumps, the
+ * actions and the requests (ADR 094) of that page.
  *
  * Rust sends each event to one window, so each listener here listens in the current window.
  */
@@ -21,6 +21,7 @@ import {
   type SubtitlesWindowFailed,
 } from "./client";
 import { parseSubtitleJump, parseSubtitlesShortcut } from "./protocol";
+import { parseSubtitlesRequestNumber } from "./requestProtocol";
 import type {
   CurrentSubtitle,
   SubtitleJump,
@@ -215,6 +216,30 @@ export function startSubtitlesShortcutListener({
     const shortcut = parseSubtitlesShortcut(payload);
     if (shortcut !== null) {
       onShortcut(shortcut);
+    }
+  });
+}
+
+/** What `startSubtitlesRequestListener` calls. A test passes a fake `subscribe`. */
+export interface SubtitlesRequestListenerOptions {
+  /** Receives the number of each request that waits (`takeSubtitlesRequest`). */
+  readonly onRequest: (number: number) => void;
+  /** Subscribes to `subtitles-window:request`. */
+  readonly subscribe?: EventSubscribe;
+}
+
+/**
+ * Hears the requests of the subtitle window in the main window (ADR 094), and returns the function
+ * that stops it. A payload of another shape is ignored.
+ */
+export function startSubtitlesRequestListener({
+  onRequest,
+  subscribe = subscribeTo(BACKEND_EVENTS.SUBTITLES_WINDOW_REQUEST),
+}: SubtitlesRequestListenerOptions): () => void {
+  return startEventListener(subscribe, (payload) => {
+    const number = parseSubtitlesRequestNumber(payload);
+    if (number !== null) {
+      onRequest(number);
     }
   });
 }

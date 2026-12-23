@@ -14,7 +14,8 @@
 //!       "videoName": "a.mp4",
 //!       "rows": [[1200, 2500, "00:00:01:06", "Hello"]]
 //!     }
-//!   ]
+//!   ],
+//!   "videos": [{ "sourceId": "source-1", "name": "a.mp4", "hasSubtitles": true }]
 //! }
 //! ```
 //!
@@ -28,6 +29,10 @@
 //!   milliseconds from the start PTS of the video, the start of the cue on the timeline as text in
 //!   the timecode format of the ruler, and the text of the cue. A line feed starts a new line of
 //!   the text.
+//! - `videos` holds each video of the timeline one time, in the order of the first clips, also a video
+//!   with no subtitle (ADR 094). `name` is the name that the dialog Save Subtitles shows.
+//!   `hasSubtitles` is true when the video has a result with a cue. The groups do not say that when
+//!   `truncated` is true.
 //!
 //! A list can have 100,000 rows, so a row is an array and does not repeat the names of its fields.
 //! Tauri reads the JSON of a call on the main thread, before the command gets it, so a short JSON
@@ -48,8 +53,8 @@
 //! rows, or a text of more than [`MAX_TEXT_CHARS`] characters. The other limits bound the size of
 //! a list, and they are far above the values that the main window sends.
 
-use crate::speech::json::Object;
-use serde::{Deserialize, Deserializer, Serialize};
+use crate::speech::json::object_list;
+use serde::{Deserialize, Serialize};
 
 /// The most rows of one list (ADR 091). `src/features/speech/subtitlesWindow/types.ts` holds the
 /// same number, and its test reads this line.
@@ -62,7 +67,10 @@ pub const MAX_TEXT_CHARS: usize = 1_000;
 /// The most characters of the time label of a row.
 const MAX_LABEL_CHARS: usize = 100;
 
-/// The most characters of the id of a clip, and of the name of a video.
+/// The most videos of one list.
+const MAX_VIDEOS: usize = 100_000;
+
+/// The most characters of the id of a clip or of a source, and of the name of a video.
 const MAX_NAME_CHARS: usize = 1_000;
 
 /// The largest safe integer of JavaScript: the largest revision and the largest time.
@@ -74,8 +82,10 @@ pub(super) const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 pub struct SubtitleList {
     pub revision: u64,
     pub truncated: bool,
-    #[serde(deserialize_with = "group_objects")]
+    #[serde(deserialize_with = "object_list")]
     pub groups: Vec<SubtitleGroup>,
+    #[serde(deserialize_with = "object_list")]
+    pub videos: Vec<SubtitleVideo>,
 }
 
 /// The rows of one clip.
@@ -87,19 +97,19 @@ pub struct SubtitleGroup {
     pub rows: Vec<SubtitleRow>,
 }
 
+/// One video of the timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubtitleVideo {
+    pub source_id: String,
+    pub name: String,
+    pub has_subtitles: bool,
+}
+
 /// One row: the start and the end of the cue in milliseconds, the time label, and the text. It is
 /// an array on the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SubtitleRow(pub u64, pub u64, pub String, pub String);
-
-/// Read the groups, each one from a JSON object only: the derived reader of serde also takes a
-/// group from an array of its fields in their order.
-fn group_objects<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<SubtitleGroup>, D::Error> {
-    let groups = Vec::<Object<SubtitleGroup>>::deserialize(deserializer)?;
-    Ok(groups.into_iter().map(|Object(group)| group).collect())
-}
 
 impl SubtitleList {
     /// The rules of a list. The answer names the first fault, for the diagnostic of
@@ -107,6 +117,7 @@ impl SubtitleList {
     ///
     /// - a revision or a time above [`MAX_SAFE_INTEGER`];
     /// - more than [`MAX_ROWS`] rows in all groups;
+    /// - more than [`MAX_VIDEOS`] videos;
     /// - a group with no row, so the limit of the rows is also a limit of the groups;
     /// - a text, a label, an id or a name with more characters than its limit.
     ///
@@ -121,6 +132,18 @@ impl SubtitleList {
         let count: usize = self.groups.iter().map(|group| group.rows.len()).sum();
         if count > MAX_ROWS {
             return Err(format!("the list has {count} rows, more than {MAX_ROWS}"));
+        }
+        if self.videos.len() > MAX_VIDEOS {
+            return Err(format!(
+                "the list has {} videos, more than {MAX_VIDEOS}",
+                self.videos.len()
+            ));
+        }
+        for (index, video) in self.videos.iter().enumerate() {
+            check_length(&video.source_id, MAX_NAME_CHARS)
+                .map_err(|fault| format!("the source id of video {index} {fault}"))?;
+            check_length(&video.name, MAX_NAME_CHARS)
+                .map_err(|fault| format!("the name of video {index} {fault}"))?;
         }
         let mut number = 0;
         for (index, group) in self.groups.iter().enumerate() {

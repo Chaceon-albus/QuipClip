@@ -118,7 +118,11 @@ export function createSubtitlesWindowSender({
   let isSendingCurrent = false;
 
   const makeList = (facts: SubtitleListFacts): SubtitleList => {
-    const list = { revision: nextRevision(), ...subtitleGroupsOf(facts) };
+    const list = {
+      revision: nextRevision(),
+      ...subtitleGroupsOf(facts),
+      videos: facts.videos,
+    };
     last = { facts, list };
     hasListFailed = false;
     return list;

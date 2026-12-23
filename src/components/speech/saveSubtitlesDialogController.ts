@@ -248,7 +248,8 @@ export function createSaveSubtitlesDialog(
       case "originalVideo": {
         const video = selectedVideoOf(offer.videos, phase.sourceId);
         if (video !== null) {
-          await saveFile(phase, originalVideoRequest(video));
+          // The dialog writes SubRip only (ADR 094).
+          await saveFile(phase, originalVideoRequest(video, "srt"));
         }
         return;
       }

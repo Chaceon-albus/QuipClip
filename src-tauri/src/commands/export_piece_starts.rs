@@ -106,7 +106,7 @@ pub struct ExportPieceStarts {
 }
 
 /// The stable codes of a failed [`export_piece_starts`] (ADR 011).
-/// `src/features/speech/pieceStarts/types.ts` lists the same names in the same order, and its test
+/// `src/features/speech/pieceStarts/failure.ts` lists the same names in the same order, and its test
 /// reads this enum.
 ///
 /// The codes after `NoAudio` are codes of the preparation of an export, with the meaning that

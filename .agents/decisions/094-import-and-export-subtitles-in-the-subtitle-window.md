@@ -143,7 +143,8 @@ with `notText`, and a file of more than 64 MiB with `fileTooLarge`.
    take the place of the comma, and the spaces around the arrow are optional. What follows the second
    time after a space, such as a position, is ignored.
 3. The text of a cue is each line after its time line, up to the next time line. A line that is
-   directly before a time line and that has only digits is the number of a cue, and not text.
+   directly before a time line and that has only digits is the number of a cue, and not text. White
+   space at the two ends of that line does not count.
 4. The tags `b`, `i`, `u`, `s` and `font` go, in any letter case, and each part `{\…}` goes. QuipClip
    shows plain text only.
 
