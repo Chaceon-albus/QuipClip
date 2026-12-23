@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useStore } from "zustand";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { countOptions, type MessageValues } from "@/i18n/countOptions";
 import { fileMenuTrigger } from "./dialogFocusReturn";
 import {
   presentClearPrompt,
@@ -18,7 +19,7 @@ function presentPrompt(prompt: QuitGuardPrompt): QuitGuardPromptView {
     case "clear":
       return presentClearPrompt(prompt.change);
     case "open":
-      return presentOpenPrompt(prompt.project, prompt.restore === true);
+      return presentOpenPrompt(prompt, prompt.restore === true);
   }
 }
 
@@ -33,8 +34,9 @@ const handleDiscard = () => {
 /**
  * The one dialog of the quit guard: "Quit QuipClip?" before a quit that loses work (ADR 027),
  * the dialog before Clear Timeline (ADR 052), the save prompt of both, and the save prompt of the
- * open of a project (ADR 072) or of a restore (ADR 089), with Save, Don't Save and Cancel. Mount
- * it once, in the application shell.
+ * open of a project (ADR 072) or of a restore (ADR 089), with Save, Don't Save and Cancel. The open
+ * and the restore have a plain dialog too, for subtitles with changes that no file has (ADR 095).
+ * Mount it once, in the application shell.
  *
  * Cancel takes the focus when the dialog opens, so Enter never confirms by accident. The
  * dialog opens above any other dialog, such as the export dialog, and Cancel returns to that
@@ -42,11 +44,13 @@ const handleDiscard = () => {
  * is.
  */
 export function QuitGuardDialog() {
-  const { t } = useTranslation();
-  const translate = t as (
-    key: string,
-    options?: Readonly<Record<string, string | number>>,
-  ) => string;
+  const { t, i18n } = useTranslation();
+  // TypeScript does not know the keys that a presenter gives.
+  const translate = (key: string, values: MessageValues = {}): string =>
+    (t as (key: string, options: object) => string)(
+      key,
+      countOptions(values, i18n.resolvedLanguage),
+    );
   const prompt = useStore(quitGuard.store, (state) => state.prompt);
 
   // Keep the last prompt while the dialog plays its close animation, so its text does not

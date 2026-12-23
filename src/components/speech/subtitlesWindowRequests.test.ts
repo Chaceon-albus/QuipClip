@@ -6,10 +6,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PieceStartsResult } from "@/features/speech/pieceStarts/client";
 import type { PieceStartsRequest } from "@/features/speech/pieceStarts/types";
+import { editSubtitle } from "@/features/speech/result/edit";
 import { numberOfResult, numberOfSubtitles } from "@/features/speech/result/number";
 import { recognizedAudioKey } from "@/features/speech/result/result";
 import { createRecognitionResultStore } from "@/features/speech/result/store";
 import type { SpeechRecognitionResult } from "@/features/speech/result/types";
+import type { ExportedSubtitles } from "@/features/speech/result/unexported";
 import type {
   AnswerSubtitlesRequestResult,
   SubtitleEditRequest,
@@ -43,12 +45,17 @@ const SCOPE: PieceStartsRequest = {
 };
 
 /** An edited video of one piece, with one part whose text is `text`. */
-const readyWith = (text: string, videosWithoutSubtitles = 0): EditedVideoChoice => ({
+const readyWith = (
+  text: string,
+  videosWithoutSubtitles = 0,
+  exported: readonly ExportedSubtitles[] = [],
+): EditedVideoChoice => ({
   kind: "ready",
   scope: SCOPE,
   parts: [
     { text, firstPiece: 0, startInPieceMs: 100, lastPiece: 0, endInPieceMs: 900 },
   ],
+  exported,
   videosWithoutSubtitles,
 });
 
@@ -279,6 +286,7 @@ describe("an export of the edited video", () => {
     expect(await h.ask(request)).toEqual({
       kind: "ready",
       form: "editedVideo",
+      number: 1,
       cues: [{ startMs: 1600, endMs: 2400, text: "one" }],
       suggestedName: "talk.srt",
       videosWithoutSubtitles: 2,
@@ -316,6 +324,7 @@ describe("an export of the edited video", () => {
     expect(await answer).toEqual({
       kind: "ready",
       form: "editedVideo",
+      number: 1,
       cues: [{ startMs: 100, endMs: 900, text: "two" }],
       suggestedName: "second.srt",
       videosWithoutSubtitles: 1,
@@ -364,6 +373,7 @@ describe("an export of an original video", () => {
     expect(await h.ask(requestOf("B"))).toEqual({
       kind: "ready",
       form: "originalVideo",
+      number: 1,
       cues: [{ startMs: 0, endMs: 1000, text: "B" }],
       suggestedName: "b.json",
       video: "b.mp4",
@@ -426,10 +436,12 @@ describe("an import", () => {
       kind: "hasSubtitles",
       count: 1,
       result: numberOfResult(before),
+      hasChanges: false,
     } as const;
     expect(await h.ask(IMPORT)).toEqual(question);
     expect(h.stored()).toBe(before);
-    expect(await h.ask({ ...IMPORT, replaces: question.result })).toEqual({
+    const { result, hasChanges } = question;
+    expect(await h.ask({ ...IMPORT, replaces: { result, hasChanges } })).toEqual({
       kind: "imported",
       count: 2,
       leftOut: 0,
@@ -449,10 +461,12 @@ describe("an import", () => {
         ],
       }),
     );
-    expect(await h.ask({ ...IMPORT, replaces: first })).toEqual({
+    const replaces = { result: first, hasChanges: true };
+    expect(await h.ask({ ...IMPORT, replaces })).toEqual({
       kind: "hasSubtitles",
       count: 3,
       result: numberOfResult(second),
+      hasChanges: false,
     });
     expect(h.stored()).toBe(second);
   });
@@ -463,9 +477,8 @@ describe("an import", () => {
     expect(await h.ask(IMPORT)).toMatchObject({ kind: "imported" });
     expect(h.stored()).not.toBe(empty);
     h.results.getState().removeAll();
-    expect(await h.ask({ ...IMPORT, replaces: numberOfResult(empty) })).toMatchObject({
-      kind: "imported",
-    });
+    const replaces = { result: numberOfResult(empty), hasChanges: false };
+    expect(await h.ask({ ...IMPORT, replaces })).toMatchObject({ kind: "imported" });
   });
 
   it("is refused for each reason, in the order of the checks, and the result stays", async () => {
@@ -491,6 +504,210 @@ describe("an import", () => {
     expect(h.stored()).toBe(before);
     // Only then comes the question.
     expect(await h.ask(IMPORT)).toMatchObject({ kind: "hasSubtitles" });
+  });
+});
+
+describe("the changes that no file has (ADR 095)", () => {
+  const CUES = [
+    { startMs: 1000, endMs: 2000, text: "one" },
+    { startMs: 2000, endMs: 3000, text: "two" },
+  ];
+  const EXPORT_A: SubtitlesRequest = {
+    kind: "export",
+    form: "originalVideo",
+    sourceId: "A",
+    format: "srt",
+  };
+
+  /** A harness whose video A has `CUES`. The offer follows the store. */
+  function editing() {
+    const h = harness();
+    h.keep(testResult(MEDIA_A, { cues: CUES }));
+    const stored = (): SpeechRecognitionResult => {
+      const result = h.stored();
+      if (result === undefined) {
+        throw new Error("no result");
+      }
+      return result;
+    };
+    return {
+      ...h,
+      stored,
+      /** Gives the cue `index` of `CUES` the text `text`, or deletes it. */
+      edit: (index: number, text: string | null) => {
+        const edit = editSubtitle(stored(), CUES[index], text);
+        if (edit.kind !== "edited") {
+          throw new Error(edit.kind);
+        }
+        h.results.getState().edit(stored(), edit.result);
+        h.setOffer({ videos: [testVideo("A", { result: edit.result })] });
+      },
+      hasChanges: () => h.results.getState().unexportedChanges(stored()).size > 0,
+      /** Runs an export, and gives the number of its answer. */
+      exportNow: async (request: SubtitlesRequest = EXPORT_A): Promise<number> => {
+        const answer = await h.ask(request);
+        if (answer?.kind !== "ready") {
+          throw new Error("the export is not ready");
+        }
+        return answer.number;
+      },
+      report: (number: number) => h.ask({ kind: "exported", number }),
+    };
+  }
+
+  it("stay until the window says that the file is written", async () => {
+    const h = editing();
+    h.edit(0, "ONE");
+    const number = await h.exportNow();
+    expect(h.hasChanges()).toBe(true);
+    expect(await h.report(number)).toEqual({ kind: "noted" });
+    expect(h.hasChanges()).toBe(false);
+    // One report is enough, and a second one changes nothing.
+    expect(await h.report(number)).toEqual({ kind: "unknownExport" });
+  });
+
+  it("are those of the moment of the cues, not of the report", async () => {
+    const h = editing();
+    h.edit(0, "ONE");
+    const number = await h.exportNow();
+    h.edit(1, "TWO");
+    await h.report(number);
+    expect(h.hasChanges()).toBe(true);
+    // The file has the first change.
+    h.edit(1, "two");
+    expect(h.hasChanges()).toBe(false);
+  });
+
+  it("follow the last export only, and another number changes nothing", async () => {
+    const h = editing();
+    h.edit(0, "ONE");
+    const first = await h.exportNow();
+    h.edit(0, "Uno");
+    const second = await h.exportNow();
+    expect(second).not.toBe(first);
+    for (const number of [first, second + 1, 0]) {
+      expect(await h.report(number)).toEqual({ kind: "unknownExport" });
+    }
+    expect(h.hasChanges()).toBe(true);
+    expect(await h.report(second)).toEqual({ kind: "noted" });
+    expect(h.hasChanges()).toBe(false);
+  });
+
+  it("follow the subtitles that the edited video has", async () => {
+    const h = editing();
+    const [covered] = h.stored().cues;
+    h.edit(0, "ONE");
+    const exportOf = async (): Promise<void> => {
+      const exported = [{ result: h.stored(), covered: new Set([covered]) }];
+      h.setOffer({ editedVideo: readyWith("ONE", 0, exported) });
+      await h.report(await h.exportNow({ kind: "export", form: "editedVideo" }));
+    };
+    await exportOf();
+    expect(h.hasChanges()).toBe(false);
+    h.edit(1, "TWO");
+    await exportOf();
+    expect(h.hasChanges()).toBe(true);
+  });
+
+  it("are in the question of an import", async () => {
+    const h = editing();
+    h.edit(0, "ONE");
+    const number = numberOfResult(h.stored());
+    const question = { kind: "hasSubtitles", count: 2, result: number };
+    expect(await h.ask(IMPORT)).toEqual({ ...question, hasChanges: true });
+    await h.report(await h.exportNow());
+    expect(await h.ask(IMPORT)).toEqual({ ...question, hasChanges: false });
+  });
+
+  it("need a question that names them before an import replaces them", async () => {
+    const h = editing();
+    h.edit(0, "ONE");
+    const before = h.stored();
+    const result = numberOfResult(before);
+    // After an Undo, an export and a Redo, the result has changes that the question did not name.
+    expect(await h.ask({ ...IMPORT, replaces: { result, hasChanges: false } })).toEqual(
+      { kind: "hasSubtitles", count: 2, result, hasChanges: true },
+    );
+    expect(h.stored()).toBe(before);
+    expect(
+      await h.ask({ ...IMPORT, replaces: { result, hasChanges: true } }),
+    ).toMatchObject({ kind: "imported" });
+  });
+
+  it("need no other question when an export wrote them after the question", async () => {
+    const h = editing();
+    h.edit(0, "ONE");
+    const result = numberOfResult(h.stored());
+    await h.report(await h.exportNow());
+    expect(
+      await h.ask({ ...IMPORT, replaces: { result, hasChanges: true } }),
+    ).toMatchObject({ kind: "imported" });
+  });
+
+  it.each(["before", "after"] as const)(
+    "follow the export that started last, when an older one gets its starts %s its report",
+    async (moment) => {
+      const h = editing();
+      const [, unchanged] = h.stored().cues;
+      h.edit(0, "ONE");
+      // The older export does not have the subtitle with the change.
+      const exported = [{ result: h.stored(), covered: new Set([unchanged]) }];
+      h.setOffer({ editedVideo: readyWith("two", 0, exported) });
+      // The user closes the window while Rust reads the starts, opens it again, and exports again.
+      let giveStarts: (result: PieceStartsResult) => void = () => undefined;
+      h.readStarts.mockReturnValueOnce(
+        new Promise((resolve) => {
+          giveStarts = resolve;
+        }),
+      );
+      h.take.mockResolvedValueOnce({
+        kind: "request",
+        request: { kind: "export", form: "editedVideo" },
+      });
+      const abandoned = h.requests.serve(1);
+      const last = await h.exportNow();
+      const reportLast = async (): Promise<void> => {
+        expect(await h.report(last)).toEqual({ kind: "noted" });
+        expect(h.hasChanges()).toBe(false);
+      };
+      if (moment === "after") {
+        await reportLast();
+      }
+      giveStarts({ kind: "starts", starts: [1.5] });
+      await abandoned;
+      const older = h.answers[h.answers.length - 1];
+      if (older.kind !== "ready") {
+        throw new Error("the older export is not ready");
+      }
+      expect(older.form).toBe("editedVideo");
+      expect(await h.report(older.number)).toEqual({ kind: "unknownExport" });
+      if (moment === "before") {
+        expect(h.hasChanges()).toBe(true);
+        await reportLast();
+      }
+      expect(await h.report(last)).toEqual({ kind: "unknownExport" });
+    },
+  );
+
+  it("need a new export after one that started later and gave no subtitles", async () => {
+    const h = editing();
+    h.edit(0, "ONE");
+    const first = await h.exportNow();
+    expect(await h.ask({ ...EXPORT_A, sourceId: "C" })).toMatchObject({
+      kind: "refused",
+    });
+    for (const number of [first, first + 1]) {
+      expect(await h.report(number)).toEqual({ kind: "unknownExport" });
+    }
+    expect(h.hasChanges()).toBe(true);
+  });
+
+  it("get the same answer again after a call that failed", async () => {
+    const h = editing();
+    const number = await h.exportNow();
+    h.outcomes.push(FAILED_CALL);
+    await h.report(number);
+    expect(h.answers.slice(1)).toEqual([{ kind: "noted" }, { kind: "noted" }]);
   });
 });
 

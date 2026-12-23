@@ -623,7 +623,13 @@ describe("the keys", () => {
     controller.showList(LIST);
     controller.select(1);
     files.store.setState({
-      question: { sourceId: "A", videoName: "a.mp4", count: 1, fileName: "a.srt" },
+      question: {
+        sourceId: "A",
+        videoName: "a.mp4",
+        count: 1,
+        hasChanges: false,
+        fileName: "a.srt",
+      },
     });
     expect(press("ArrowDown")).toBe(false);
     expect(press("Enter")).toBe(false);

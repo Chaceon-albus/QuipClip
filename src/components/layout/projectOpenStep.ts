@@ -14,7 +14,10 @@
 
 import { open as tauriOpen } from "@tauri-apps/plugin-dialog";
 import { VIDEO_FILE_EXTENSIONS } from "@/features/media/dialog";
-import type { DropContentAnswer } from "@/features/project/dropContent";
+import type {
+  DropContentAnswer,
+  DropContentLoss,
+} from "@/features/project/dropContent";
 import {
   createProjectOpenStep,
   openProjectStore,
@@ -168,13 +171,13 @@ export async function openLocateFileDialog(
 }
 
 /**
- * Creates the open step of the page over its production parts. `ask` shows the save prompt of
- * the open, and answers Save, Don't Save or Cancel. The step writes to `openProjectStore`, which
+ * Creates the open step of the page over its production parts. `ask` shows the prompt of the
+ * open, and answers the button of the user. The step writes to `openProjectStore`, which
  * the project dialog shows. A save that the save prompt started and that fails shows in the save
  * error dialog (`reportingSaveStep`).
  */
 export function createPageOpenStep(
-  ask: () => Promise<DropContentAnswer>,
+  ask: (loss: DropContentLoss) => Promise<DropContentAnswer>,
 ): ProjectOpenStep {
   return createProjectOpenStep({
     saveStep: reportingSaveStep(projectSaveStep, (error) => {

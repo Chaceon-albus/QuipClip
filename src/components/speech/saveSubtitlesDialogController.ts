@@ -24,9 +24,10 @@
  * 4. It sends the cues of the form and the suggested name to `save_subtitles`. The page instance
  *    runs the call through `trackSystemFileDialog`, because Rust opens the save dialog of the
  *    system.
- * 5. After a save that succeeded, the dialog closes. After a cancel of the save dialog of the
- *    system, it stays open and shows nothing new (`client.ts`). After a failure of step 3 or 4, it
- *    stays open and shows the failure.
+ * 5. After a save that succeeded, it reports the subtitles that the file has, from the read of step 2
+ *    (`noteExport`; ADR 095, "The changes that no file has"), and the dialog closes. After a cancel of
+ *    the save dialog of the system, it stays open and shows nothing new (`client.ts`). After a failure
+ *    of step 3 or 4, it stays open and shows the failure.
  *
  * A close does nothing during step 4: the page cannot stop the save dialog of the system, and a
  * failure needs the dialog to show it.
@@ -42,6 +43,7 @@ import type {
   PieceStartsFailure,
   PieceStartsRequest,
 } from "@/features/speech/pieceStarts/types";
+import type { ExportedSubtitles } from "@/features/speech/result/unexported";
 import type { SubtitleSaveResult } from "@/features/speech/subtitles/client";
 import type {
   SaveSubtitlesRequest,
@@ -49,6 +51,7 @@ import type {
 } from "@/features/speech/subtitles/types";
 import {
   editedVideoRequest,
+  exportedOriginalVideo,
   originalVideoRequest,
   selectedFormOf,
   selectedVideoOf,
@@ -126,6 +129,8 @@ export interface SaveSubtitlesDialogDependencies {
   readonly readStarts: (request: PieceStartsRequest) => Promise<PieceStartsResult>;
   /** Sends the request to `save_subtitles` (`saveSubtitles`, which never throws). */
   readonly save: (request: SaveSubtitlesRequest) => Promise<SubtitleSaveResult>;
+  /** Keeps the subtitles that a written file has (`RecognitionResultActions.noteExport`). */
+  readonly noteExport: (exported: readonly ExportedSubtitles[]) => void;
 }
 
 /** The dialog of a page. */
@@ -166,10 +171,14 @@ export function createSaveSubtitlesDialog(
     return phase.kind === "open" && phase.saving === null ? phase : null;
   };
 
-  /** Step 4 and step 5. `phase` is the phase before the save. */
+  /**
+   * Step 4 and step 5. `phase` is the phase before the save, and `exported` the subtitles that the file
+   * of `request` has.
+   */
   const saveFile = async (
     phase: OpenPhase,
     request: SaveSubtitlesRequest,
+    exported: readonly ExportedSubtitles[],
   ): Promise<void> => {
     store.setState({ phase: { ...phase, saving: "file", failure: null } });
     let answer: SubtitleSaveResult;
@@ -183,6 +192,7 @@ export function createSaveSubtitlesDialog(
     // Nothing else writes the phase while `save_subtitles` runs.
     switch (answer.kind) {
       case "saved":
+        dependencies.noteExport(exported);
         store.setState(CLOSED);
         return;
       case "canceled":
@@ -203,7 +213,7 @@ export function createSaveSubtitlesDialog(
   /** Step 3 for the edited video, and then the steps of `saveFile`. */
   const saveEditedVideo = async (
     phase: OpenPhase,
-    { scope, parts }: Extract<EditedVideoChoice, { kind: "ready" }>,
+    { scope, parts, exported }: Extract<EditedVideoChoice, { kind: "ready" }>,
   ): Promise<void> => {
     const suggestedName = dependencies.readEditedVideoName();
     const waiting: OpenPhase = { ...phase, saving: "starts", failure: null };
@@ -230,7 +240,11 @@ export function createSaveSubtitlesDialog(
       });
       return;
     }
-    await saveFile(phase, editedVideoRequest(parts, answer.starts, suggestedName));
+    await saveFile(
+      phase,
+      editedVideoRequest(parts, answer.starts, suggestedName),
+      exported,
+    );
   };
 
   const save = async (): Promise<void> => {
@@ -249,7 +263,11 @@ export function createSaveSubtitlesDialog(
         const video = selectedVideoOf(offer.videos, phase.sourceId);
         if (video !== null) {
           // The dialog writes SubRip only (ADR 094).
-          await saveFile(phase, originalVideoRequest(video, "srt"));
+          await saveFile(
+            phase,
+            originalVideoRequest(video, "srt"),
+            exportedOriginalVideo(video),
+          );
         }
         return;
       }

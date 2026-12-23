@@ -8,10 +8,11 @@
  * Save and Cancel. The Open action and a drop reach `requestOpen` with all the files of one
  * request (ADR 072, "One Open action"). Videos join the sequence as clips, and an import asks
  * nothing, because it replaces nothing (ADR 052). One project file goes to the open step of the
- * page, which asks with the save prompt of the open when the project has work to lose. A project
- * file with other videos or project files opens nothing, and a message says why. Clear Timeline
- * reaches `requestClear`, which asks first when the project has a file and is modified, or when
- * the sequence has segments.
+ * page, which asks with the save prompt of the open when the project has work to lose, and with a
+ * plain prompt when only subtitles have changes that no file has (ADR 095). A project file with
+ * other videos or project files opens nothing, and a message says why. Clear Timeline reaches
+ * `requestClear`, which asks first when the project has a file and is modified, or when the
+ * sequence has segments.
  *
  * The prompt is in a store, so the one dialog in `QuitGuardDialog` shows it, and any caller
  * can raise it. The decisions themselves are the pure rules in `quitGuard.ts`.
@@ -39,7 +40,8 @@
  * When the user confirms a quit dialog, the quit reads the losses again. It quits when the
  * dialog listed each loss (`isLossListed`), and it shows the dialog again otherwise. A loss can
  * appear while the dialog shows or while Save writes: an import that ended, a change of the
- * content after "Don't Save" (ADR 089), or a preset draft of the Settings window.
+ * content after "Don't Save" (ADR 089), a Redo of an edit of a subtitle (ADR 095), or a preset
+ * draft of the Settings window.
  *
  * # The autosave (ADR 089)
  *
@@ -85,6 +87,7 @@ import { projectContentOf } from "@/features/project/document";
 import {
   hasChangesToSaveNow,
   type DropContentAnswer,
+  type DropContentLoss,
 } from "@/features/project/dropContent";
 import { classifyOpenPaths } from "@/features/project/openPaths";
 import { hasProjectExtension } from "@/features/project/paths";
@@ -108,6 +111,7 @@ import {
   type ImportClipsReport,
 } from "@/features/sequence/importClips";
 import { settingsWindowDraftStore } from "@/features/settings/settingsWindowDraft";
+import { readUnexportedSubtitles } from "@/features/speech/result/unexportedNow";
 import { timelineStore } from "@/features/timeline";
 import { BACKEND_COMMANDS, invokeCommand } from "@/lib/ipc";
 import { createPageOpenStep, whenTrimSettled } from "./projectOpenStep";
@@ -119,7 +123,7 @@ import {
   isProjectLossListed,
   timelineWorkOf,
   type ClearPrompt,
-  type ProjectLoss,
+  type OpenLoss,
   type QuitGuardInput,
   type QuitLoss,
   type QuitProjectLoss,
@@ -131,10 +135,11 @@ export type QuitGuardPrompt =
   | { readonly kind: "quit"; readonly loss: QuitLoss }
   | { readonly kind: "clear"; readonly change: ClearPrompt }
   /**
-   * The save prompt of the open of a project (ADR 072). `restore` is true for the save prompt of a
-   * restore (ADR 089, "Continue an entry"), and absent for an open.
+   * The prompt of the open of a project: the save prompt when `project` is there (ADR 072), and the
+   * plain prompt otherwise (ADR 095). `restore` is true for the prompt of a restore (ADR 089,
+   * "Continue an entry"), and absent for an open.
    */
-  | { readonly kind: "open"; readonly project: ProjectLoss; readonly restore?: true };
+  | ({ readonly kind: "open"; readonly restore?: true } & OpenLoss);
 
 /**
  * The longest wait of a read of the losses of a quit for a released trim that waits for its
@@ -161,8 +166,8 @@ export type QuitGuardQueueState = Pick<
 /** Dependencies that a test can inject. Each one defaults to the production value. */
 export interface QuitGuardDependencies {
   /**
-   * Reads the timeline, the project, the export status, the queued exports and the preset draft
-   * now. Defaults to `readQuitGuardInput` over `queueStore`.
+   * Reads the timeline, the project, the subtitles, the export status, the queued exports and the
+   * preset draft now. Defaults to `readQuitGuardInput` over `queueStore`.
    */
   readInput?: () => QuitGuardInput;
   /** The export queue store that the default `readInput` reads. Defaults to `exportQueueStore`. */
@@ -195,9 +200,11 @@ export interface QuitGuardDependencies {
   ) => Promise<unknown>;
   /**
    * Makes the open step of the page (ADR 072). The guard calls it one time, and passes the
-   * function that shows the save prompt of the open. Defaults to `createPageOpenStep`.
+   * function that shows the prompt of the open. Defaults to `createPageOpenStep`.
    */
-  createOpenStep?: (ask: () => Promise<DropContentAnswer>) => ProjectOpenStep;
+  createOpenStep?: (
+    ask: (loss: DropContentLoss) => Promise<DropContentAnswer>,
+  ) => ProjectOpenStep;
   /**
    * Waits until no released trim of a segment edge waits for its commit (ADR 030). The open of a
    * project waits for it, as a part of its flow, before it starts the open step, so the trim is
@@ -318,7 +325,8 @@ export interface QuitGuard {
    *   `index`, or at the end for null or no index. An import replaces nothing, so it asks
    *   nothing.
    * - One project file and no video: it opens that project with the open step, and the step
-   *   asks first when the project has work to lose. The index has no effect. The error of a
+   *   asks first when the project has work to lose, or when subtitles have changes that no file
+   *   has (ADR 095). The index has no effect. The error of a
    *   save that the save prompt ran shows in the save error dialog. The project dialog shows the
    *   other errors.
    * - Each other set with a project file: it opens nothing, and it reports `projectNotAlone`.
@@ -344,8 +352,8 @@ export interface QuitGuard {
    */
   requestClear: () => void;
   /**
-   * The primary button of the prompt: Quit or Clear, or Save of the save prompt. Save runs the
-   * save step with no test of the conditions of the Save action.
+   * The primary button of the prompt: Quit, Clear, Open or Continue, or Save of the save prompt.
+   * Save runs the save step with no test of the conditions of the Save action.
    */
   confirm: () => void;
   /** "Don't Save" of the save prompt: the quit or the clear continues. */
@@ -377,6 +385,7 @@ export function readQuitGuardInput(
       identity: project.identity,
       content,
     },
+    subtitles: readUnexportedSubtitles(),
     exportStatus: exportState.status,
     exportTracking: exportState.tracking,
     unsavedPresetName: settingsWindowDraftStore.getState().unsavedPresetName,
@@ -464,7 +473,7 @@ interface ClearFlow {
 
 /**
  * The open of a project, or the restore of an entry (ADR 089), from the request until the open
- * step ends. `answer` settles the question of the save prompt while it shows
+ * step ends. `answer` settles the question of its prompt while it shows
  * (`confirmWorkToLose` acts on the answer itself), and it is null otherwise. `restore` is true
  * for a restore.
  */
@@ -571,7 +580,7 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
     noteChange();
   }
 
-  /** Settles the save prompt of an open flow with `answer`, when it shows. */
+  /** Settles the prompt of an open flow with `answer`, when it shows. */
   function answerOpen(current: OpenFlow, answer: DropContentAnswer): void {
     const settle = current.answer;
     current.answer = null;
@@ -579,8 +588,8 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
   }
 
   /**
-   * Ends the flow that runs, with no other change. The save prompt of an open answers Cancel, so
-   * the open step stops.
+   * Ends the flow that runs, with no other change. The prompt of an open answers Cancel, so the open
+   * step stops.
    */
   function dropFlow(): void {
     const dropped = flow;
@@ -596,12 +605,15 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
   }
 
   /**
-   * The save prompt of the open of a project (ADR 072, "Before the content is dropped"). It
+   * The prompt of the open of a project (ADR 072, "Before the content is dropped"; ADR 095). It
    * shows only inside the open flow that runs, while no prompt shows and the quit did not start.
-   * Otherwise it answers Cancel at once. It answers the button of the user. The prompt names the
-   * file of the project, or says that the project has no file, at the moment it shows.
+   * Otherwise it answers Cancel at once. It answers the button of the user. The save prompt names
+   * the file of the project, or says that the project has no file, at the moment it shows.
    */
-  function askBeforeOpen(): Promise<DropContentAnswer> {
+  function askBeforeOpen({
+    workToLose,
+    subtitles,
+  }: DropContentLoss): Promise<DropContentAnswer> {
     const current = flow;
     if (
       quitting ||
@@ -613,11 +625,11 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
     }
     return new Promise<DropContentAnswer>((resolve) => {
       current.answer = resolve;
-      const project = { fileName: readInput().project.fileName };
+      const project = workToLose ? { fileName: readInput().project.fileName } : null;
       store.setState({
         prompt: current.restore
-          ? { kind: "open", project, restore: true }
-          : { kind: "open", project },
+          ? { kind: "open", project, subtitles, restore: true }
+          : { kind: "open", project, subtitles },
       });
     });
   }
@@ -1050,9 +1062,9 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
       }
       const { prompt, current } = answer;
       if (prompt.kind === "open" && current.kind === "open") {
-        // Save of the save prompt of an open. The open step runs the save itself, and the open
-        // flow goes on during the write.
-        answerOpen(current, "save");
+        // Open or Continue of the plain prompt, or Save of the save prompt. The open step runs the
+        // save itself, and the open flow goes on during the write.
+        answerOpen(current, prompt.project === null ? "continue" : "save");
         return;
       }
       if (prompt.kind === "quit" && current.kind === "quit") {
@@ -1064,7 +1076,8 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
         }
         // Save of the save prompt. The project is listed no more, so a project that still has
         // work to lose after the write shows the prompt again. Save is the newer answer for the
-        // project, so an earlier "Don't Save" ends.
+        // project, so an earlier "Don't Save" ends. The other losses stay listed, also the
+        // subtitles, which Save does not write.
         current.dontSave = null;
         saveFromPrompt(current, () => {
           current.confirmed = { ...prompt.loss, project: null };
@@ -1090,10 +1103,9 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
       // Only the save prompt has a discard button.
       const isSavePrompt =
         prompt !== null &&
-        (prompt.kind === "open" ||
-          (prompt.kind === "quit"
-            ? prompt.loss.project !== null
-            : prompt.change.form === "save"));
+        (prompt.kind === "clear"
+          ? prompt.change.form === "save"
+          : (prompt.kind === "open" ? prompt : prompt.loss).project !== null);
       if (!isSavePrompt) {
         return;
       }
@@ -1125,7 +1137,7 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
       }
       store.setState({ prompt: null });
       if (flow?.kind === "open") {
-        // Cancel of the save prompt of an open: the open step stops, and its flow ends with it.
+        // Cancel of the prompt of an open: the open step stops, and its flow ends with it.
         answerOpen(flow, "cancel");
         return;
       }

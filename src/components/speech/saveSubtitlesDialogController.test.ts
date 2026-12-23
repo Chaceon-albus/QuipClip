@@ -3,6 +3,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { PieceStartsResult } from "@/features/speech/pieceStarts/client";
 import type { PieceStartsRequest } from "@/features/speech/pieceStarts/types";
+import type { ExportedSubtitles } from "@/features/speech/result/unexported";
 import type { SubtitleSaveResult } from "@/features/speech/subtitles/client";
 import type { SaveSubtitlesRequest } from "@/features/speech/subtitles/types";
 import {
@@ -37,6 +38,11 @@ const SCOPE: PieceStartsRequest = {
   preset: testPreset(),
 };
 
+/** The subtitles that the file of `readyWith(text)` has. */
+const exportedOf = (text: string): readonly ExportedSubtitles[] => [
+  { result: testVideo(text).result, covered: new Set() },
+];
+
 /** An edited video of two pieces, with one part whose text is `text` in the second one. */
 const readyWith = (text: string): EditedVideoChoice => ({
   kind: "ready",
@@ -44,6 +50,7 @@ const readyWith = (text: string): EditedVideoChoice => ({
   parts: [
     { text, firstPiece: 1, startInPieceMs: 100, lastPiece: 1, endInPieceMs: 900 },
   ],
+  exported: exportedOf(text),
   videosWithoutSubtitles: 0,
 });
 
@@ -96,6 +103,7 @@ function harness(
   const files = answers<SaveSubtitlesRequest, SubtitleSaveResult>();
   const loadSettings = vi.fn();
   const readOffer = vi.fn(() => offer);
+  const noteExport = vi.fn((_exported: readonly ExportedSubtitles[]) => undefined);
   const store = createSaveSubtitlesDialogStore();
   const dialog = createSaveSubtitlesDialog({
     store,
@@ -105,9 +113,11 @@ function harness(
     readEditedVideoName: () => name,
     readStarts: starts.call,
     save: files.call,
+    noteExport,
   });
   return {
     dialog,
+    noteExport,
     loadSettings,
     readOffer,
     readStarts: starts.call,
@@ -319,6 +329,53 @@ describe("Save of the original video", () => {
     h.dialog.close();
     h.dialog.open();
     expect(h.phase()).toEqual(OPEN);
+  });
+});
+
+describe("the report of a written file (ADR 095)", () => {
+  it("comes after a save only, and not after a cancel or a failure", async () => {
+    const h = harness();
+    h.dialog.open("B");
+    for (const answer of [
+      { kind: "canceled" },
+      { kind: "failed", failure: { code: "writeFailed", detail: null } },
+    ] as const) {
+      const ended = h.dialog.save();
+      h.files[h.files.length - 1].resolve(answer);
+      await ended;
+    }
+    expect(h.noteExport).not.toHaveBeenCalled();
+    const saved = h.dialog.save();
+    expect(h.noteExport).not.toHaveBeenCalled();
+    h.files[2].resolve({ kind: "saved", path: "/work/b.srt" });
+    await saved;
+    expect(h.noteExport.mock.calls).toEqual([
+      [[{ result: testVideo("B").result, covered: null }]],
+    ]);
+  });
+
+  it("has the subtitles from the start of the save, for each form", async () => {
+    const h = editedHarness();
+    const edited = h.dialog.save();
+    // An edit comes while the save runs.
+    h.setOffer({ editedVideo: readyWith("two") });
+    h.starts[0].resolve(STARTS);
+    await vi.waitFor(() => {
+      expect(h.files).toHaveLength(1);
+    });
+    h.files[0].resolve({ kind: "saved", path: "/work/talk.srt" });
+    await edited;
+    expect(h.noteExport.mock.calls).toEqual([[exportedOf("one")]]);
+
+    const video = testVideo("A");
+    h.setOffer({ videos: [video] });
+    h.dialog.open();
+    h.dialog.chooseForm("originalVideo");
+    const original = h.dialog.save();
+    h.setOffer({ videos: [testVideo("A")] });
+    h.files[1].resolve({ kind: "saved", path: "/work/a.srt" });
+    await original;
+    expect(h.noteExport.mock.calls[1][0][0].result).toBe(video.result);
   });
 });
 

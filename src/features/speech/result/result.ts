@@ -2,6 +2,7 @@
  * The pure rules of the results of the recognitions of speech (ADR 091, "The results").
  *
  * - `recognizedAudioKey`: the key of the audio of a source now.
+ * - `recognizedFileKey`: the start of the keys of all audio tracks of a file.
  * - `resultOfSource`: the result that a source has now.
  * - `buildRecognitionResult`: the result of a request and of its `finished` end.
  *
@@ -43,6 +44,18 @@ export function recognizedAudioKey(
       ? null
       : [stream.index, stream.codec, stream.sampleRate, stream.channels],
   ]);
+}
+
+/**
+ * The start of the key of each audio stream of the file of `media` (`recognizedAudioKey`), which no key
+ * of another file or of another revision has. So the keys that start with it are the keys of all audio
+ * tracks of that file.
+ */
+export function recognizedFileKey(
+  media: Pick<RecognizedMedia, "path" | "size" | "mtime">,
+): string {
+  // The comma ends the last number, so `12` is not the start of `123`.
+  return `${JSON.stringify([media.path, media.size, media.mtime]).slice(0, -1)},`;
 }
 
 /**

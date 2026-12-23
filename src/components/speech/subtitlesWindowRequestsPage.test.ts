@@ -23,6 +23,7 @@ import { recognitionResultStore } from "@/features/speech/result/store";
 import type {
   SubtitleEditRequest,
   SubtitlesRequest,
+  SubtitlesToReplace,
 } from "@/features/speech/subtitlesWindow";
 import { timelineStore } from "@/features/timeline/store";
 import { trackSystemFileDialog } from "@/lib/systemFileDialog";
@@ -420,9 +421,10 @@ describe("an edit of the stores of the page (ADR 095)", () => {
     }
     const { answers } = await serve({ ...IMPORT, replaces: null });
     expect(answers).toMatchObject([{ answer: { kind: "hasSubtitles", count: 1 } }]);
-    const { result } = (answers[0] as { answer: { result: number } }).answer;
+    const { result, hasChanges } = (answers[0] as { answer: SubtitlesToReplace })
+      .answer;
     expect(timelineStore.getState().canUndo).toBe(true);
-    await serve({ ...IMPORT, replaces: result });
+    await serve({ ...IMPORT, replaces: { result, hasChanges } });
     expect(timelineStore.getState()).toMatchObject({ canUndo: false, canRedo: false });
     expect(textsOfA()).toEqual(["new"]);
     const after = resultOfA();

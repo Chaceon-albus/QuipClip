@@ -321,15 +321,32 @@ export const en = {
         "QuipClip did not get the result of a segment edge trim in “{{name}}” in time.",
     },
     // `restoreSaveTitle` is the title of the save prompt before the restore of an autosave
-    // (ADR 089).
+    // (ADR 089). When the project has nothing to save, but subtitles have changes that no exported
+    // file has, a plain prompt shows with the line `loss.subtitles` (ADR 095): `title` and `confirm`
+    // before the open of a project, `restoreTitle` and `restoreConfirm` before the restore.
     open: {
+      title: "Open another project?",
+      confirm: "Open",
       saveTitle: "Save the project before you open another one?",
+      restoreTitle: "Continue the work that QuipClip kept?",
+      restoreConfirm: "Continue",
       restoreSaveTitle:
         "Save the project before you restore the work that QuipClip kept?",
     },
     save: "Save",
     dontSave: "Don’t Save",
     loss: {
+      // The user corrected or deleted subtitles of {{count}} videos, and no exported file has these
+      // changes (ADR 095). `subtitlesNotInProject` takes the place of `subtitles` in a prompt that
+      // offers Save.
+      subtitles_one:
+        "The subtitles of {{count}} video have changes that you did not export.",
+      subtitles_other:
+        "The subtitles of {{count}} videos have changes that you did not export.",
+      subtitlesNotInProject_one:
+        "The subtitles of {{count}} video have changes that you did not export. A project file does not hold subtitles.",
+      subtitlesNotInProject_other:
+        "The subtitles of {{count}} videos have changes that you did not export. A project file does not hold subtitles.",
       export: "The export will stop.",
       // The exports that wait in the queue. The exit drops them before they start (ADR 049).
       queued_one: "{{count}} export in the queue will not start.",
@@ -2033,6 +2050,9 @@ export const en = {
       "This video already has {{count}} subtitle. A new recognition replaces it.",
     replaceNote_other:
       "This video already has {{count}} subtitles. A new recognition replaces them.",
+    // After `replaceNote`, when one of these subtitles or more has a change of the user that no
+    // exported file has.
+    replaceChangesNote: "The current subtitles have changes that you did not export.",
     recognize: "Recognize",
     // Under the progress bar before the first progress message.
     starting: "Starting the recognition…",
@@ -2182,6 +2202,9 @@ export const en = {
       title: "Replace the subtitles?",
       current_one: "“{{name}}” has {{count}} subtitle.",
       current_other: "“{{name}}” has {{count}} subtitles.",
+      // After `current`, when one of these subtitles or more has a change of the user that no
+      // exported file has.
+      changes: "These subtitles have changes that you did not export.",
       incoming:
         "An import of “{{name}}” will replace the current subtitles. You cannot undo this.",
       confirm: "Replace",

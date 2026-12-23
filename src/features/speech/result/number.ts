@@ -1,5 +1,5 @@
 /**
- * The two numbers that name a result to the subtitle window.
+ * The two numbers that name a result to the subtitle window, and the first result of a chain of edits.
  *
  * - `numberOfResult` names one stored result, so each edit changes it (ADR 094, "The import"). An
  *   import does not replace the subtitles of a video before the user agrees. The question goes to the
@@ -11,6 +11,10 @@
  *   cue with it. So an edit does not change the cue of another audio track, or of a later
  *   recognition, that has the same times.
  *
+ * `firstResultOf` gives the result of the recognition or of the import from which the edits made a
+ * result. `numberOfSubtitles` is the number of that result, and the changes of the user are the
+ * difference from it (`unexported.ts`).
+ *
  * The numbers start again when the page loads again. The subtitle window does not live longer than the
  * page, so it holds no number of an older page.
  */
@@ -19,8 +23,8 @@ import type { SpeechRecognitionResult } from "./types";
 
 /** The number of each result that got one. The map keeps no result in memory. */
 const numbers = new WeakMap<SpeechRecognitionResult, number>();
-/** The number of the subtitles of each result that came from an edit. */
-const editedNumbers = new WeakMap<SpeechRecognitionResult, number>();
+/** The first result of the chain of each result that came from an edit. */
+const firstResults = new WeakMap<SpeechRecognitionResult, SpeechRecognitionResult>();
 let last = 0;
 
 /**
@@ -39,17 +43,27 @@ export function numberOfResult(result: SpeechRecognitionResult): number {
 }
 
 /**
- * The number of the subtitles of `result`, a whole number above 0: the number of the result of the
- * recognition or of the import from which the edits made `result`.
+ * The result of the recognition or of the import from which the edits made `result`. It is `result`
+ * itself when no edit made it.
  */
-export function numberOfSubtitles(result: SpeechRecognitionResult): number {
-  return editedNumbers.get(result) ?? numberOfResult(result);
+export function firstResultOf(
+  result: SpeechRecognitionResult,
+): SpeechRecognitionResult {
+  return firstResults.get(result) ?? result;
 }
 
-/** Gives `edited`, which an edit made from `before`, the number of the subtitles of `before`. */
-export function keepNumberOfSubtitles(
+/**
+ * The number of the subtitles of `result`, a whole number above 0: the number of its first result
+ * (`firstResultOf`).
+ */
+export function numberOfSubtitles(result: SpeechRecognitionResult): number {
+  return numberOfResult(firstResultOf(result));
+}
+
+/** Gives `edited`, which an edit made from `before`, the first result of `before`. */
+export function keepFirstResult(
   edited: SpeechRecognitionResult,
   before: SpeechRecognitionResult,
 ): void {
-  editedNumbers.set(edited, numberOfSubtitles(before));
+  firstResults.set(edited, firstResultOf(before));
 }

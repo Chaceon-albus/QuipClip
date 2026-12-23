@@ -31,8 +31,11 @@ import {
   type SubtitleImportRequest,
   type SubtitlesAnswers,
   type SubtitlesAnswerTo,
+  type SubtitlesExportedAnswer,
+  type SubtitlesExportedRequest,
   type SubtitlesRequest,
   type SubtitlesRequestFailed,
+  type SubtitlesToReplace,
 } from "./requests";
 
 type Kind = keyof SubtitlesAnswers;
@@ -85,11 +88,29 @@ function parseExportRequest(
     : null;
 }
 
+function parseExportedRequest({
+  number,
+}: Record<string, unknown>): SubtitlesExportedRequest | null {
+  return isCount(number) ? { kind: "exported", number } : null;
+}
+
+/** The subtitles that an import replaces, or null when `value` does not have their shape. */
+function parseSubtitlesToReplace(value: unknown): SubtitlesToReplace | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+  const { result, hasChanges } = value;
+  return isCount(result) && typeof hasChanges === "boolean"
+    ? { result, hasChanges }
+    : null;
+}
+
 function parseImportRequest(
   value: Record<string, unknown>,
 ): SubtitleImportRequest | null {
-  const { sourceId, replaces } = value;
-  if (typeof sourceId !== "string" || (replaces !== null && !isCount(replaces))) {
+  const { sourceId } = value;
+  const replaces = parseSubtitlesToReplace(value.replaces);
+  if (typeof sourceId !== "string" || (replaces === null && value.replaces !== null)) {
     return null;
   }
   const cues = parseSubtitleCues(value.cues);
@@ -113,6 +134,7 @@ const REQUEST_READERS: {
   ) => Extract<SubtitlesRequest, { readonly kind: K }> | null;
 } = {
   export: parseExportRequest,
+  exported: parseExportedRequest,
   import: parseImportRequest,
   edit: parseEditRequest,
 };
@@ -165,11 +187,11 @@ function parseEditedVideoAnswer(
   const form = "editedVideo";
   switch (value.kind) {
     case "ready": {
-      const { videosWithoutSubtitles } = value;
+      const { number, videosWithoutSubtitles } = value;
       const subtitles = parseSubtitlesToSave(value);
-      return subtitles === null || !isCount(videosWithoutSubtitles)
+      return subtitles === null || !isCount(number) || !isCount(videosWithoutSubtitles)
         ? null
-        : { kind: "ready", form, ...subtitles, videosWithoutSubtitles };
+        : { kind: "ready", form, number, ...subtitles, videosWithoutSubtitles };
     }
     case "refused":
       return isOneOf(EDITED_VIDEO_BLOCKS, value.reason)
@@ -190,11 +212,12 @@ function parseOriginalVideoAnswer(
   const form = "originalVideo";
   switch (value.kind) {
     case "ready": {
+      const { number } = value;
       const subtitles = parseSubtitlesToSave(value);
       const facts = parseFileFacts(value);
-      return subtitles === null || facts === null
+      return subtitles === null || facts === null || !isCount(number)
         ? null
-        : { kind: "ready", form, ...subtitles, ...facts };
+        : { kind: "ready", form, number, ...subtitles, ...facts };
     }
     case "refused":
       return isOneOf(ORIGINAL_VIDEO_BLOCKS, value.reason)
@@ -218,20 +241,29 @@ function parseExportAnswer(
     : parseOriginalVideoAnswer(value);
 }
 
+function parseExportedAnswer(
+  _request: SubtitlesExportedRequest,
+  { kind }: Record<string, unknown>,
+): SubtitlesExportedAnswer | null {
+  return kind === "noted" || kind === "unknownExport" ? { kind } : null;
+}
+
 function parseImportAnswer(
   _request: SubtitleImportRequest,
   value: Record<string, unknown>,
 ): SubtitleImportAnswer | null {
-  const { count, leftOut, result, reason } = value;
+  const { count, leftOut, reason } = value;
   switch (value.kind) {
     case "imported":
       return isCount(count) && isCount(leftOut)
         ? { kind: "imported", count, leftOut }
         : null;
-    case "hasSubtitles":
-      return isCount(count) && isCount(result)
-        ? { kind: "hasSubtitles", count, result }
+    case "hasSubtitles": {
+      const subtitles = parseSubtitlesToReplace(value);
+      return isCount(count) && subtitles !== null
+        ? { kind: "hasSubtitles", count, ...subtitles }
         : null;
+    }
     case "refused":
       return isOneOf(SUBTITLE_IMPORT_BLOCKS, reason)
         ? { kind: "refused", reason }
@@ -256,7 +288,12 @@ const ANSWER_READERS: {
     request: Extract<SubtitlesRequest, { readonly kind: K }>,
     value: Record<string, unknown>,
   ) => SubtitlesAnswers[K] | null;
-} = { export: parseExportAnswer, import: parseImportAnswer, edit: parseEditAnswer };
+} = {
+  export: parseExportAnswer,
+  exported: parseExportedAnswer,
+  import: parseImportAnswer,
+  edit: parseEditAnswer,
+};
 
 /**
  * The answer of the JSON `value` to `request`, or null when it does not have the shape of an answer

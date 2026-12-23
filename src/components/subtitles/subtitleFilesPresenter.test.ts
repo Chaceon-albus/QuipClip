@@ -202,6 +202,7 @@ describe("the question before a replacement", () => {
     sourceId: "A",
     videoName: "a.mp4",
     count: 312,
+    hasChanges: false,
     fileName: "talk.srt",
   };
 
@@ -211,10 +212,19 @@ describe("the question before a replacement", () => {
         key: "subtitlesWindow.replace.current",
         values: { name: "a.mp4", count: 312 },
       },
+      changes: null,
       incoming: {
         key: "subtitlesWindow.replace.incoming",
         values: { name: "talk.srt" },
       },
+    });
+  });
+
+  it("says that the subtitles have changes that no file has (ADR 095)", () => {
+    const view = presentReplaceQuestion({ ...question, hasChanges: true }, []);
+    expect(view).toEqual({
+      ...presentReplaceQuestion(question, []),
+      changes: { key: "subtitlesWindow.replace.changes" },
     });
   });
 
@@ -239,6 +249,7 @@ describe("the catalogs of the import and the export (ADR 011)", () => {
       "subtitlesWindow.empty.noSubtitles",
       "subtitlesWindow.replace.title",
       "subtitlesWindow.replace.current_other",
+      "subtitlesWindow.replace.changes",
       "subtitlesWindow.replace.incoming",
       "subtitlesWindow.replace.confirm",
       "subtitlesWindow.notice.imported_other",

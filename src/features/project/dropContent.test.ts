@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { createAudioOverrideStore } from "@/features/media/audioOverrideStore";
+import {
+  NO_UNEXPORTED_SUBTITLES,
+  type UnexportedSubtitles,
+} from "@/features/speech/result/unexported";
+import type { SpeechRecognitionResult } from "@/features/speech/result/types";
 import type { SequenceSource } from "@/features/timeline/sequence";
 import { createTimelineStore } from "@/features/timeline/store";
 import type { Pts, TickCount } from "@/types/project";
@@ -9,14 +14,20 @@ import {
   hasChangesToSaveNow,
   hasWorkToLoseNow,
   type DropContentAnswer,
+  type DropContentLoss,
   type WorkToLoseRead,
 } from "./dropContent";
 import { flush, held } from "./projectTestSupport";
 import type { ProjectSaveResult } from "./saveStep";
 import { createProjectStore } from "./store";
 
-const WORK: WorkToLoseRead = { kind: "read", workToLose: true };
-const NO_WORK: WorkToLoseRead = { kind: "read", workToLose: false };
+/** The read of a project with or without work to lose, whose subtitles have no changes. */
+const WORK: WorkToLoseRead = {
+  kind: "read",
+  workToLose: true,
+  subtitles: NO_UNEXPORTED_SUBTITLES,
+};
+const NO_WORK: WorkToLoseRead = { ...WORK, workToLose: false };
 
 /** A fake save step, a fake prompt and a fake autosave test with its read. */
 function harness(answers: DropContentAnswer[], reads: WorkToLoseRead[]) {
@@ -34,7 +45,7 @@ function harness(answers: DropContentAnswer[], reads: WorkToLoseRead[]) {
       return Promise.resolve();
     }),
   };
-  const ask = vi.fn(() => {
+  const ask = vi.fn((_loss: DropContentLoss) => {
     calls.push("ask");
     return Promise.resolve(answers.shift() ?? "cancel");
   });
@@ -143,6 +154,112 @@ describe("confirmWorkToLose", () => {
     expect(h.test).not.toHaveBeenCalled();
     running.resolve();
     await expect(result).resolves.toEqual({ kind: "continue", dontSave: false });
+  });
+});
+
+describe("confirmWorkToLose and the changes of subtitles that no file has (ADR 095)", () => {
+  const resultOf = (audioKey: string): SpeechRecognitionResult => ({
+    engine: null,
+    language: null,
+    audioKey,
+    videoStartPts: "0" as Pts,
+    videoTimeBase: { n: 1, d: 1000 },
+    cues: [],
+  });
+  const A = resultOf("a");
+  const B = resultOf("b");
+  /** One change in each of `results`: the first subtitle has the text `text`. */
+  const changesOf = (
+    text: string,
+    ...results: SpeechRecognitionResult[]
+  ): UnexportedSubtitles => ({
+    videos: results.length,
+    changes: new Map(results.map((result) => [result, new Map([[0, text]])])),
+  });
+  const subtitlesOf = (...results: SpeechRecognitionResult[]): UnexportedSubtitles =>
+    changesOf("ONE", ...results);
+  /** The read of a project with these subtitles. */
+  const readOf = (
+    workToLose: boolean,
+    ...results: SpeechRecognitionResult[]
+  ): WorkToLoseRead => ({
+    kind: "read",
+    workToLose,
+    subtitles: subtitlesOf(...results),
+  });
+
+  it("asks for them with no work to lose, and continue is not Don't Save", async () => {
+    const h = harness(["continue"], [readOf(false, A)]);
+    await expect(confirmWorkToLose(h)).resolves.toEqual({
+      kind: "continue",
+      dontSave: false,
+    });
+    expect(h.ask.mock.calls).toEqual([
+      [{ workToLose: false, subtitles: subtitlesOf(A) }],
+    ]);
+    // The answer covers the changes that the prompt named, and no new read comes.
+    expect(h.calls).toEqual(["whenIdle", "test", "beforeAsk", "ask"]);
+  });
+
+  it("stops after Cancel", async () => {
+    const h = harness(["cancel"], [readOf(false, A)]);
+    await expect(confirmWorkToLose(h)).resolves.toEqual({
+      kind: "stop",
+      saveError: null,
+    });
+    expect(h.saveStep.save).not.toHaveBeenCalled();
+  });
+
+  it("names them in the save prompt, and does not ask again for them after Save", async () => {
+    const h = harness(["save"], [readOf(true, A, B), readOf(false, A, B)]);
+    await expect(confirmWorkToLose(h)).resolves.toEqual({
+      kind: "continue",
+      dontSave: false,
+    });
+    expect(h.ask.mock.calls).toEqual([
+      [{ workToLose: true, subtitles: subtitlesOf(A, B) }],
+    ]);
+  });
+
+  it("asks again after Save for another change, and then for no change of that prompt", async () => {
+    // A Redo during the write gives the same subtitle another text.
+    const redone: WorkToLoseRead = {
+      kind: "read",
+      workToLose: false,
+      subtitles: changesOf("Uno", A),
+    };
+    const h = harness(["save", "continue"], [readOf(true, A), redone, redone]);
+    await expect(confirmWorkToLose(h)).resolves.toEqual({
+      kind: "continue",
+      dontSave: false,
+    });
+    expect(h.ask.mock.calls).toEqual([
+      [{ workToLose: true, subtitles: subtitlesOf(A) }],
+      [{ workToLose: false, subtitles: changesOf("Uno", A) }],
+    ]);
+    expect(h.saveStep.save).toHaveBeenCalledOnce();
+  });
+
+  it("does not ask again after Save when an Undo took one of the changes back", async () => {
+    const h = harness(["save"], [readOf(true, A, B), readOf(false, B)]);
+    await expect(confirmWorkToLose(h)).resolves.toEqual({
+      kind: "continue",
+      dontSave: false,
+    });
+    expect(h.ask).toHaveBeenCalledOnce();
+  });
+
+  it("names them again when the save left work to lose", async () => {
+    const h = harness(["save", "dontSave"], [readOf(true, A), readOf(true, A)]);
+    await expect(confirmWorkToLose(h)).resolves.toEqual({
+      kind: "continue",
+      dontSave: true,
+    });
+    expect(h.ask).toHaveBeenCalledTimes(2);
+    expect(h.ask).toHaveBeenLastCalledWith({
+      workToLose: true,
+      subtitles: subtitlesOf(A),
+    });
   });
 });
 

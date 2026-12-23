@@ -167,6 +167,13 @@ export const RECOGNITION_ERROR_KEYS: Readonly<Record<RecognitionErrorCode, strin
  */
 export const RECOGNITION_REPLACE_NOTE_KEY = "speechRecognition.replaceNote";
 
+/**
+ * The line after `RECOGNITION_REPLACE_NOTE_KEY` when that result has changes that no file has (ADR
+ * 095).
+ */
+export const RECOGNITION_REPLACE_CHANGES_NOTE_KEY =
+  "speechRecognition.replaceChangesNote";
+
 /** What the dialog shows for the progress of a job that runs. */
 export interface RecognitionProgressView {
   /** 0 to 100, or null before the first progress and while the total is not known. */

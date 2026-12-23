@@ -4,12 +4,13 @@
  */
 
 import { describe, expect, it } from "vitest";
-import type { SpeechRecognitionResult } from "@/features/speech/result";
+import { editSubtitle, type SpeechRecognitionResult } from "@/features/speech/result";
 import type { Rational } from "@/types/project";
 import { editedVideoOf, type EditedVideoFacts } from "./editedVideoRequest";
 import {
   editedVideoChoiceOf,
   editedVideoRequest,
+  exportedOriginalVideo,
   isFormEnabled,
   originalVideoOffsetMs,
   originalVideoRequest,
@@ -251,12 +252,12 @@ describe("the request of the original video", () => {
  * to 2 s, `A` from 8 s to 10 s, and `B` from 0 s to 1/30 s.
  */
 function choiceOf(
-  videos: readonly SubtitledVideo[],
+  videos: readonly Pick<SubtitledVideo, "sourceId" | "result">[],
   overrides: Partial<EditedVideoFacts> = {},
 ): EditedVideoChoice {
   return editedVideoChoiceOf(
     editedVideoOf(testFacts(twoClipTimeline(), overrides)),
-    videos,
+    new Map(videos.map(({ sourceId, result }) => [sourceId, result])),
   );
 }
 
@@ -376,6 +377,76 @@ describe("the choice Edited video", () => {
     );
     // The page has no file of a source, so it cannot build the request.
     expect(reasonOf(choiceOf([videoA], { sources: { A } }))).toBe("noScope");
+  });
+});
+
+describe("the subtitles that a file has (ADR 095)", () => {
+  const CUES = [
+    { startMs: 0, endMs: 900, text: "before the segment" },
+    { startMs: 1200, endMs: 1800, text: "in the segment x" },
+    { startMs: 1800, endMs: 2500, text: "a short rest in x" },
+    { startMs: 8000, endMs: 9000, text: "in the segment y" },
+  ];
+  const first = testResult(A, { cues: CUES });
+
+  /** `first` after the deletion of each cue of `indexes`. */
+  const without = (...indexes: number[]): SpeechRecognitionResult =>
+    indexes.reduce<SpeechRecognitionResult>((result, index) => {
+      const edit = editSubtitle(result, CUES[index], null);
+      if (edit.kind !== "edited") {
+        throw new Error(edit.kind);
+      }
+      return edit.result;
+    }, first);
+
+  /** The result and the texts of the covered cues of each entry of the choice. */
+  const exportedOf = (choice: EditedVideoChoice) => {
+    if (choice.kind !== "ready") {
+      throw new Error("the choice is not ready");
+    }
+    return choice.exported.map(({ result, covered }) => ({
+      result,
+      covered: [...(covered ?? [])].map(({ text }) => text),
+    }));
+  };
+
+  it("are all subtitles of the result for Original video", () => {
+    expect(exportedOriginalVideo({ result: first })).toEqual([
+      { result: first, covered: null },
+    ]);
+  });
+
+  it("are those of the marked segments for Edited video, by the rule of its cues", () => {
+    expect(exportedOf(choiceOf([{ sourceId: "A", result: first }]))).toEqual([
+      { result: first, covered: ["in the segment x", "in the segment y"] },
+    ]);
+  });
+
+  it("have a deleted subtitle when the file would have it without the deletion", () => {
+    const edited = without(0, 1);
+    expect(exportedOf(choiceOf([{ sourceId: "A", result: edited }]))).toEqual([
+      { result: edited, covered: ["in the segment x", "in the segment y"] },
+    ]);
+  });
+
+  it("have the deleted subtitles of a video that has none left, when another video gives cues", () => {
+    const empty = without(0, 1, 2, 3);
+    const other = videoWithCue("B", 0, 30);
+    const choice = choiceOf([{ sourceId: "A", result: empty }, other]);
+    // The video with no subtitle left counts as one with no subtitles.
+    expect(choice.videosWithoutSubtitles).toBe(1);
+    expect(exportedOf(choice)).toEqual([
+      { result: empty, covered: ["in the segment x", "in the segment y", "B"] },
+      { result: other.result, covered: ["in the segment x", "in the segment y", "B"] },
+    ]);
+  });
+
+  it("have one entry for two sources of one file", () => {
+    const choice = choiceOf([
+      { sourceId: "A", result: first },
+      { sourceId: "B", result: first },
+    ]);
+    expect(exportedOf(choice).map(({ result }) => result)).toEqual([first]);
   });
 });
 

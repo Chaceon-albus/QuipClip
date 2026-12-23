@@ -1,19 +1,21 @@
 /**
  * Pure rules that decide whether a quit, or Clear Timeline, loses work (ADR 027, ADR 052,
- * ADR 072, ADR 089), and the text of the save prompt of the open of a project (ADR 072).
+ * ADR 072, ADR 089), and the text of the prompt of the open of a project (ADR 072, ADR 095).
  *
- * A quit loses the work to lose of the project (ADR 089), a live export, the exports that wait in
- * the queue, and an unsaved preset draft. The pending In point is not a loss of the quit (ADR
- * 089). When the project has work to lose, the quit dialog is the save prompt of ADR 072: it
- * names the file of the project, or it says that the project has no file, and it has Save, Don't
- * Save and Cancel. Otherwise the quit dialog is the plain dialog of ADR 027.
+ * A quit loses the work to lose of the project (ADR 089), the changes of subtitles that no file has
+ * (ADR 095), a live export, the exports that wait in the queue, and an unsaved preset draft. The
+ * pending In point is not a loss of the quit (ADR 089). When the project has work to lose, the quit
+ * dialog is the save prompt of ADR 072: it names the file of the project, or it says that the
+ * project has no file, and it has Save, Don't Save and Cancel. Otherwise the quit dialog is the
+ * plain dialog of ADR 027.
  *
  * An import adds clips to the sequence and replaces nothing, so it asks nothing (ADR 052).
  * Clear Timeline removes every clip and every segment, and so it closes the project (ADR 072).
  * It is one edit: Undo brings the clips and the segments back, but not the file of the project.
  * It shows the save prompt when the project has a file and is modified. Otherwise it asks as
  * ADR 052 requires when segments exist. It still names the pending In point, and it runs no
- * autosave test (ADR 089).
+ * autosave test (ADR 089). It does not name the changes of subtitles, because Undo brings the
+ * subtitles back (ADR 095).
  *
  * The rules have no DOM, no React, no store and no Tauri runtime, so a test can run them in
  * node. They return catalog keys and values, and they do not call the i18n runtime. Each line
@@ -24,6 +26,10 @@
 import type { ExportQueueState, ExportStatus } from "@/features/export";
 import { isExportRunLive } from "@/features/export/runState";
 import type { ProjectContent } from "@/features/project/document";
+import {
+  areSubtitlesListed,
+  type UnexportedSubtitles,
+} from "@/features/speech/result/unexported";
 import { liveSegments, type TimelineTruth } from "@/features/timeline";
 
 /**
@@ -62,6 +68,8 @@ export interface ProjectWorkInput {
 export interface QuitGuardInput {
   readonly timeline: TimelineWorkInput;
   readonly project: ProjectWorkInput;
+  /** The subtitles with changes that no file has (`readUnexportedSubtitles`). */
+  readonly subtitles: UnexportedSubtitles;
   readonly exportStatus: ExportStatus;
   /** The `tracking` field of the export store. With the status, it decides `exportActive`. */
   readonly exportTracking: boolean;
@@ -134,6 +142,11 @@ export interface QuitReadFacts {
 export interface QuitLoss {
   /** The work to lose of the project, or null when it has no work to lose (ADR 089). */
   readonly project: QuitProjectLoss | null;
+  /**
+   * The subtitles with changes that no file has (ADR 095). Neither the project file nor the autosave
+   * holds subtitles, so Save of the save prompt does not keep them.
+   */
+  readonly subtitles: UnexportedSubtitles;
   /**
    * True while the export run is live (`isExportRunLive`): preparing, running, or publishing,
    * or failed while the store still tracks the run. A Stop request that failed gives that
@@ -262,9 +275,9 @@ function quitProjectLossCause(
 /**
  * Decides whether a quit asks first, and what it would lose.
  *
- * The quit asks when the project has work to lose (ADR 089), or for a live export, one or more
- * queued exports, or an unsaved preset draft. Otherwise it continues at once. A pending In point
- * is not a loss of the quit (ADR 089).
+ * The quit asks when the project has work to lose (ADR 089), or for subtitles with changes that no
+ * file has (ADR 095), a live export, one or more queued exports, or an unsaved preset draft.
+ * Otherwise it continues at once. A pending In point is not a loss of the quit (ADR 089).
  *
  * @param facts The result of the autosave test and of the wait for a trim of this read.
  */
@@ -282,6 +295,7 @@ export function decideQuit(input: QuitGuardInput, facts: QuitReadFacts): QuitDec
             modified: input.project.fileName !== null && input.project.isModifiedFile,
             trimReleases: facts.trimReleases,
           },
+    subtitles: input.subtitles,
     exportActive: isExportRunLive({
       status: input.exportStatus,
       tracking: input.exportTracking,
@@ -291,6 +305,7 @@ export function decideQuit(input: QuitGuardInput, facts: QuitReadFacts): QuitDec
   };
   const ask =
     loss.project !== null ||
+    loss.subtitles.videos > 0 ||
     loss.exportActive ||
     loss.queuedExports > 0 ||
     loss.unsavedPreset !== null;
@@ -311,6 +326,8 @@ export function decideQuit(input: QuitGuardInput, facts: QuitReadFacts): QuitDec
  *   listed a trim that waits, and no trim was released after the dialog showed (the same
  *   `trimReleases`). The trim result is work that the dialog did not show otherwise, and a trim
  *   released later does not change the identity or the content before its result.
+ * - The changes of subtitles are covered when the dialog listed each of them: the same subtitle, with
+ *   the same text or deleted (`areSubtitlesListed`).
  * - The live export is covered when the dialog listed it.
  * - The queued exports are covered when their number is not larger than the listed number.
  * - The preset draft is covered when no draft holds edits, or the draft has the listed name.
@@ -318,6 +335,7 @@ export function decideQuit(input: QuitGuardInput, facts: QuitReadFacts): QuitDec
 export function isLossListed(next: QuitLoss, listed: QuitLoss): boolean {
   return (
     (next.project === null || isProjectLossCovered(next.project, listed.project)) &&
+    areSubtitlesListed(next.subtitles, listed.subtitles) &&
     (!next.exportActive || listed.exportActive) &&
     next.queuedExports <= listed.queuedExports &&
     (next.unsavedPreset === null || next.unsavedPreset === listed.unsavedPreset)
@@ -376,9 +394,29 @@ export function decideClear(input: QuitGuardInput): ClearDecision {
   return segments > 0 ? { form: "plain", segments, pendingIn } : { form: "none" };
 }
 
+/**
+ * The line of the subtitles with changes that no file has (ADR 095), or none. In a save prompt it also
+ * says that the project file does not hold subtitles, because the prompt offers Save.
+ */
+function subtitleLines(
+  { videos }: UnexportedSubtitles,
+  isSavePrompt: boolean,
+): QuitGuardMessage[] {
+  return videos === 0
+    ? []
+    : [
+        {
+          key: isSavePrompt
+            ? "quitGuard.loss.subtitlesNotInProject"
+            : "quitGuard.loss.subtitles",
+          values: { count: videos },
+        },
+      ];
+}
+
 /** The lines of the losses other than the project, in a fixed order. */
 function otherLossLines(loss: QuitLoss): QuitGuardMessage[] {
-  const lines: QuitGuardMessage[] = [];
+  const lines = subtitleLines(loss.subtitles, loss.project !== null);
   if (loss.exportActive) {
     lines.push({ key: "quitGuard.loss.export" });
   }
@@ -468,20 +506,43 @@ export function presentQuitPrompt(loss: QuitLoss): QuitGuardPromptView {
   };
 }
 
+/** What the open of a project would drop, for its prompt. */
+export interface OpenLoss {
+  /** The work to lose of the project (ADR 089), or null when it has none. */
+  readonly project: ProjectLoss | null;
+  /** The subtitles with changes that no file has (ADR 095). */
+  readonly subtitles: UnexportedSubtitles;
+}
+
 /**
- * Presents the save prompt of the open of a project (ADR 072, "Before the content is dropped").
- * The open asks only when the project has work to lose (ADR 089), so the prompt has only the save
- * form: its own title, the line that names the file of the project or says that the project has
- * no file, Save as the primary button and "Don't Save" as the discard button. A project with no
- * file has work to lose only when the autosave test does not confirm that the autosave holds it,
- * so its prompt also says that QuipClip could not confirm that the work is autosaved.
+ * Presents the prompt of the open of a project (ADR 072, "Before the content is dropped").
  *
- * A restore is an open (ADR 089, "Continue an entry"), with the same prompt and its own title.
+ * - The save form, when the project has work to lose (ADR 089): its own title, the line that names
+ *   the file of the project or says that the project has no file, Save as the primary button and
+ *   "Don't Save" as the discard button. A project with no file has work to lose only when the
+ *   autosave test does not confirm that the autosave holds it, so its prompt also says that QuipClip
+ *   could not confirm that the work is autosaved. The line of the subtitles comes last.
+ * - The plain form, when only subtitles have changes that no file has (ADR 095): their line, and a
+ *   destructive Open. The autosave of the project stays, so the form has no "Don't Save".
+ *
+ * A restore is an open (ADR 089, "Continue an entry"), with the same prompt, its own titles, and
+ * Continue in place of Open.
  */
 export function presentOpenPrompt(
-  project: ProjectLoss,
+  { project, subtitles }: OpenLoss,
   restore = false,
 ): QuitGuardPromptView {
+  if (project === null) {
+    return {
+      title: { key: restore ? "quitGuard.open.restoreTitle" : "quitGuard.open.title" },
+      lines: subtitleLines(subtitles, false),
+      confirm: {
+        key: restore ? "quitGuard.open.restoreConfirm" : "quitGuard.open.confirm",
+      },
+      destructive: true,
+      discard: null,
+    };
+  }
   return {
     title: {
       key: restore ? "quitGuard.open.restoreSaveTitle" : "quitGuard.open.saveTitle",
@@ -489,6 +550,7 @@ export function presentOpenPrompt(
     lines: [
       projectLine(project.fileName),
       ...(project.fileName === null ? causeLines("notAutosaved") : []),
+      ...subtitleLines(subtitles, true),
     ],
     confirm: { key: "quitGuard.save" },
     destructive: false,

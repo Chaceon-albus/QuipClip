@@ -16,20 +16,28 @@
  * the form `originalVideo` adds one offset to the two times of each cue (`originalVideoOffsetMs`).
  * An import of a file subtracts the same offset (`importSubtitlesModel.ts`).
  *
+ * Each form also gives the facts of the subtitles that its file has (`ExportedSubtitles`), from the same
+ * moment as its cues. After the write of the file, they tell which changes of the user a file has now
+ * (ADR 095, "The changes that no file has").
+ *
  * The module has no React, DOM or store dependency.
  */
 
 import type { AudioStreamOverride } from "@/features/media/audioStream";
 import type { ImportMediaResult } from "@/features/media/types";
 import {
+  cuesInEditedVideo,
   editedVideoCues,
   editedVideoParts,
   type EditedVideoBlock,
   type EditedVideoPart,
+  type EditedVideoPiece,
 } from "@/features/speech/editedVideo";
 import type { PieceStartsRequest } from "@/features/speech/pieceStarts/types";
+import { firstResultOf } from "@/features/speech/result/number";
 import { resultOfSource } from "@/features/speech/result/result";
 import type { SpeechRecognitionResult } from "@/features/speech/result/types";
+import type { ExportedSubtitles } from "@/features/speech/result/unexported";
 import { subtitleFileNameFor } from "@/features/speech/subtitles/fileName";
 import {
   saveRequestOfVideo,
@@ -71,11 +79,30 @@ export interface SubtitledVideoFacts {
   readonly results: ReadonlyMap<string, SpeechRecognitionResult>;
 }
 
+/** The result that each source on the timeline has now, by source ID, also a result with no cue. */
+export function sourceResultsOf(
+  facts: SubtitledVideoFacts,
+): ReadonlyMap<string, SpeechRecognitionResult> {
+  const results = new Map<string, SpeechRecognitionResult>();
+  for (const { sourceId } of facts.clips) {
+    const result = resultOfSource(
+      facts.results,
+      facts.sources[sourceId],
+      facts.audioOverrides[sourceId],
+    );
+    if (result !== null) {
+      results.set(sourceId, result);
+    }
+  }
+  return results;
+}
+
 /** The videos on the timeline that have a result with a cue. See the module comment. */
 export function subtitledVideosOf(facts: SubtitledVideoFacts): SubtitledVideo[] {
   const videos: SubtitledVideo[] = [];
   const seen = new Set<string>();
   const labels = videoLabelsOf(facts);
+  const results = sourceResultsOf(facts);
   for (const { sourceId } of facts.clips) {
     if (seen.has(sourceId)) {
       continue;
@@ -83,8 +110,8 @@ export function subtitledVideosOf(facts: SubtitledVideoFacts): SubtitledVideo[] 
     seen.add(sourceId);
     const media = facts.sources[sourceId];
     const label = labels.get(sourceId);
-    const result = resultOfSource(facts.results, media, facts.audioOverrides[sourceId]);
-    if (label === undefined || result === null || result.cues.length === 0) {
+    const result = results.get(sourceId);
+    if (label === undefined || result === undefined || result.cues.length === 0) {
       continue;
     }
     videos.push({
@@ -176,6 +203,13 @@ export function originalVideoRequest(
   return saveRequestOfVideo(format, originalVideoSubtitles(video, format));
 }
 
+/** The subtitles that a file of the form Original video for `video` has: all of its result. */
+export function exportedOriginalVideo({
+  result,
+}: Pick<SubtitledVideo, "result">): readonly ExportedSubtitles[] {
+  return [{ result, covered: null }];
+}
+
 /** What the dialog can do with the form Edited video now. */
 export type EditedVideoChoice = {
   /**
@@ -191,19 +225,44 @@ export type EditedVideoChoice = {
       readonly scope: PieceStartsRequest;
       /** The parts of the cues in the pieces of `scope` (`editedVideoParts`). Never empty. */
       readonly parts: readonly EditedVideoPart[];
+      /** The subtitles that the file has (`exportedEditedVideo`). */
+      readonly exported: readonly ExportedSubtitles[];
     }
 );
 
 /**
- * What the dialog can do with the edited video `edited`. `videos` holds the videos on the timeline
- * that have a result with a cue (`subtitledVideosOf`), from the same moment.
+ * The subtitles that a file of the form Edited video for `pieces` has. `results` holds the result of
+ * each source that has one, by source ID.
+ *
+ * The steps of the edited video run over the first results here. So a subtitle that the user deleted
+ * counts when the file would have it without the deletion.
+ */
+function exportedEditedVideo(
+  pieces: readonly EditedVideoPiece[],
+  results: ReadonlyMap<string, SpeechRecognitionResult>,
+): readonly ExportedSubtitles[] {
+  const covered = cuesInEditedVideo(
+    pieces,
+    new Map([...results].map(([id, result]) => [id, firstResultOf(result)])),
+  );
+  // Two sources of one file have one result.
+  const inPieces = new Set(pieces.map(({ sourceId }) => results.get(sourceId)));
+  return [...inPieces]
+    .filter((result) => result !== undefined)
+    .map((result) => ({ result, covered }));
+}
+
+/**
+ * What the dialog can do with the edited video `edited`. `results` holds the result of each source on
+ * the timeline that has one (`sourceResultsOf`), from the same moment.
  */
 export function editedVideoChoiceOf(
   { segmentCount, sourceIds, presetState, scope, pieces }: EditedVideoNow,
-  videos: readonly SubtitledVideo[],
+  results: ReadonlyMap<string, SpeechRecognitionResult>,
 ): EditedVideoChoice {
-  const results = new Map(videos.map(({ sourceId, result }) => [sourceId, result]));
-  const videosWithoutSubtitles = sourceIds.filter((id) => !results.has(id)).length;
+  const videosWithoutSubtitles = sourceIds.filter(
+    (id) => (results.get(id)?.cues.length ?? 0) === 0,
+  ).length;
   const blocked = (reason: EditedVideoBlock): EditedVideoChoice => ({
     kind: "blocked",
     reason,
@@ -228,7 +287,13 @@ export function editedVideoChoiceOf(
   const parts = editedVideoParts(pieces, results);
   return parts.length === 0
     ? blocked("noSubtitles")
-    : { kind: "ready", scope, parts, videosWithoutSubtitles };
+    : {
+        kind: "ready",
+        scope,
+        parts,
+        exported: exportedEditedVideo(pieces, results),
+        videosWithoutSubtitles,
+      };
 }
 
 /**

@@ -8,8 +8,10 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { editSubtitle } from "@/features/speech/result/edit";
 import { recognitionResultStore } from "@/features/speech/result/store";
 import type { SpeechRecognitionResult } from "@/features/speech/result/types";
+import { readUnexportedSubtitles } from "@/features/speech/result/unexportedNow";
 import { mediaStore } from "@/features/media/store";
 import { timelineStore } from "@/features/timeline/store";
 import { readSubtitledVideos } from "@/components/speech/saveSubtitlesDialogPage";
@@ -58,10 +60,15 @@ function fakeRust() {
   /** The request that `save_subtitles` got last. */
   let file: Record<string, unknown> = {};
   let last = 0;
+  /** The kind of the requests that never come to the main window, or null. */
+  let refused: string | null = null;
   vi.mocked(invoke).mockImplementation((name, args) => {
     const { request, answer } = copyOf(args ?? {}) as CommandArguments;
     switch (name) {
       case "ask_main_window":
+        if (request?.kind === refused) {
+          return Promise.reject(new Error("no answer"));
+        }
         return new Promise((resolve) => {
           last += 1;
           waiting.set(last, { request, resolve });
@@ -85,12 +92,37 @@ function fakeRust() {
         return Promise.reject(new Error(`no command ${name}`));
     }
   });
-  return { file: () => file };
+  return {
+    file: () => file,
+    /** Refuses each request of `kind`, or none with null. */
+    refuse: (kind: string | null) => {
+      refused = kind;
+    },
+  };
 }
 
 function store(result: SpeechRecognitionResult): void {
   const { keep, removals } = recognitionResultStore.getState();
   expect(keep(result, removals)).toBe(true);
+}
+
+/**
+ * Gives the first subtitle of `result` the text `text`, as an edit in the subtitle window does, and gives
+ * the new result. A result that is not in the store yet comes there first, as a recognition.
+ */
+function retype(
+  result: SpeechRecognitionResult,
+  text: string,
+): SpeechRecognitionResult {
+  if (readSubtitledVideos().every((video) => video.result !== result)) {
+    store(result);
+  }
+  const changed = editSubtitle(result, result.cues[0], text);
+  if (changed.kind !== "edited") {
+    throw new Error(changed.kind);
+  }
+  expect(recognitionResultStore.getState().edit(result, changed.result)).toBe(true);
+  return changed.result;
 }
 
 beforeEach(() => {
@@ -166,6 +198,42 @@ describe.each(["srt", "json"] as const)(
   },
 );
 
+describe("an export of subtitles that the user edited (ADR 095)", () => {
+  it("tells the main window that a file has the changes, and a report that fails does not", async () => {
+    const files = createSubtitleFilesController();
+    const first = testResult(LATE, { videoStartPts: pts("2400"), cues: CUES });
+    retype(first, "ONE");
+    expect(readUnexportedSubtitles()).toEqual({
+      videos: 1,
+      changes: new Map([[first, new Map([[CUES[0].startMs, "ONE"]])]]),
+    });
+    const request = {
+      kind: "export",
+      form: "originalVideo",
+      sourceId: "A",
+      format: "srt",
+    } as const;
+
+    const rust = fakeRust();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    rust.refuse("exported");
+    await files.exportAs(request);
+    expect(files.store.getState().notice).toMatchObject({ kind: "exported" });
+    expect(readUnexportedSubtitles().videos).toBe(1);
+    expect(consoleError).toHaveBeenCalled();
+    consoleError.mockRestore();
+
+    rust.refuse(null);
+    await files.exportAs(request);
+    expect(readUnexportedSubtitles().videos).toBe(0);
+    // Undo gives the text of the recognition, and Redo the text of the file.
+    timelineStore.getState().undo();
+    expect(readUnexportedSubtitles().videos).toBe(0);
+    timelineStore.getState().redo();
+    expect(readUnexportedSubtitles().videos).toBe(0);
+  });
+});
+
 describe("an import for a video that has subtitles", () => {
   it("replaces them only after Replace, with the number of the main window", async () => {
     fakeRust();
@@ -191,5 +259,47 @@ describe("an import for a video that has subtitles", () => {
     }
     await done;
     expect(readSubtitledVideos()[0].result.cues).toEqual(CUES);
+  });
+
+  it("asks again when the subtitles have changes that the question did not name", async () => {
+    fakeRust();
+    const files = createSubtitleFilesController();
+    const { noteExport } = recognitionResultStore.getState();
+    const one = retype(
+      testResult(LATE, { videoStartPts: pts("2400"), cues: CUES }),
+      "ONE",
+    );
+    await files.exportAs({
+      kind: "export",
+      form: "originalVideo",
+      sourceId: "A",
+      format: "json",
+    });
+    const uno = retype(one, "Uno");
+    noteExport([{ result: uno, covered: null }]);
+    /** Waits for a question that names changes or not, and gives it. */
+    const questionWith = async (hasChanges: boolean) => {
+      await vi.waitFor(() => {
+        expect(files.store.getState().question).toMatchObject({ hasChanges });
+      });
+      const { question } = files.store.getState();
+      if (question === null) {
+        throw new Error("no question");
+      }
+      return question;
+    };
+
+    const done = files.importFor({ sourceId: "A", name: "a.mp4" });
+    const question = await questionWith(false);
+    // The main window has the same result after an Undo, an export and a Redo, but no file has it.
+    timelineStore.getState().undo();
+    noteExport([{ result: one, covered: null }]);
+    timelineStore.getState().redo();
+    files.replace(question);
+    const again = await questionWith(true);
+    expect(readSubtitledVideos()[0].result).toBe(uno);
+    files.replace(again);
+    await done;
+    expect(readSubtitledVideos()[0].result.cues[0].text).toBe("ONE");
   });
 });

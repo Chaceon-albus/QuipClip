@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { Pts, Rational } from "@/types/project";
 import type { RecognitionCue } from "../recognition/types";
 import type { SpeechRecognitionResult } from "../result/types";
-import { editedVideoCues, editedVideoParts } from "./cues";
+import { cuesInEditedVideo, editedVideoCues, editedVideoParts } from "./cues";
 import type { EditedVideoPart, EditedVideoPiece } from "./types";
 
 const MS: Rational = { n: 1, d: 1000 };
@@ -262,6 +262,39 @@ describe("the parts of the cues in the pieces (steps 1 to 3)", () => {
     const [part] = editedVideoParts([piece("A", 1001, 3000)], new Map([["A", result]]));
     expect(part.startInPieceMs).toBeCloseTo(34_000 - 1_002_001 / 30, 6);
     expect(part.endInPieceMs).toBeCloseTo(35_000 - 1_002_001 / 30, 6);
+  });
+});
+
+describe("the cues that the edited video has (ADR 095)", () => {
+  it("are those with a part after step 3, each one once", () => {
+    const cues = [
+      cue(0, 1000, "before"),
+      cue(1000, 2000, "whole"),
+      cue(2000, 3000, "a rest of 299 ms"),
+      cue(3000, 4000, "in two segments"),
+      cue(9000, 9500, "after"),
+    ];
+    const pieces = [
+      piece("A", 1000, 2299),
+      piece("A", 3000, 3500),
+      piece("A", 3400, 4000),
+    ];
+    const results = new Map([["A", resultOf(cues)]]);
+    expect([...cuesInEditedVideo(pieces, results)]).toEqual([cues[1], cues[3]]);
+    expect(cuesInEditedVideo([], results).size).toBe(0);
+    expect(cuesInEditedVideo(pieces, new Map()).size).toBe(0);
+  });
+
+  it("do not depend on the texts, so they are the same before and after an edit", () => {
+    const cues = [cue(1000, 2000, "one"), cue(2000, 3000, "two")];
+    const edited = cues.map((entry) => ({ ...entry, text: "" }));
+    const pieces = [piece("A", 1500, 2500)];
+    const startsOf = (entries: readonly RecognitionCue[]) =>
+      [...cuesInEditedVideo(pieces, new Map([["A", resultOf(entries)]]))].map(
+        ({ startMs }) => startMs,
+      );
+    expect(startsOf(cues)).toEqual([1000, 2000]);
+    expect(startsOf(edited)).toEqual(startsOf(cues));
   });
 });
 

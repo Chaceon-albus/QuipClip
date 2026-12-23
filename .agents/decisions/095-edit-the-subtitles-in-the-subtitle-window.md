@@ -177,6 +177,11 @@ An export of Original video writes the state of each subtitle of the video. An e
 the state of the subtitles that the marked segments give to the file, by the rule of ADR 091. A deleted
 subtitle counts as written when that rule would take it.
 
+An Undo or a Redo in the main window can come while an export of the subtitle window runs. When the export
+ends, a subtitle can then have a state that is not in this file, but that an export before it wrote. That
+state still counts as written, until a later export of the subtitle. So the end of an export never adds a
+change that no file has. An answer that the user gave before that end stays valid.
+
 QuipClip names these changes before it drops them:
 
 - **Quit.** They are one more loss of the quit (ADR 027). The dialog has a line with the number of the
@@ -186,11 +191,16 @@ QuipClip names these changes before it drops them:
   prompt gets that line. Otherwise a plain dialog has the line, with the buttons **Open** and **Cancel**, or
   **Continue** and **Cancel**. The answer of that dialog changes nothing in the autosave of the project.
 - **A new recognition and an import.** The Recognize Speech dialog says that the new subtitles replace the
-  current ones (ADR 091), and the question of ADR 094 does the same. Both then also name the changes.
+  current ones (ADR 091), and the question of ADR 094 does the same. Both then also name the changes. When
+  the question of an import named none and the subtitles have some by then, the import asks again.
 
 In a save prompt, the line also says that the project file does not hold the subtitles. An answer covers the
 changes that its prompt counted, so after Save the action goes on and drops them. When the subtitles have
-other changes by then, for example after a Redo during the save, the action asks again.
+other changes by then, for example after a Redo during the save, the action asks again. An Undo of one of
+the changes needs no new question.
+
+An export in the other window can end while a prompt or a question is open. The text does not follow it, so
+it can name changes that a file has by then. The answer stays valid.
 
 Clear Timeline does not name the changes, because its Undo brings the subtitles back.
 
@@ -198,8 +208,9 @@ QuipClip still drops subtitles with no such change without a question, as ADR 09
 
 The main window must know that a file was written. Its own dialog knows it. The answer to an export of the
 subtitle window therefore gets a number, and the subtitle window sends the new request `exported` with that
-number after a successful write. The main window keeps the facts of the last export only. When the report
-fails, the changes still count as changes that no file has, so the prompt still comes.
+number after a successful write. The main window keeps the facts of one export only, the last one that
+started. When the report fails, the changes still count as changes that no file has, so the prompt still
+comes.
 
 ### Changes to other records
 
@@ -213,7 +224,8 @@ fails, the changes still count as changes that no file has, so the prompt still 
   menu, and the list with that edit would close it at once. The menu closes when the new list does not have
   its subtitle.
 - ADR 094: `ask_main_window` has the requests `edit` and `exported`. The answer to an export has a number.
-  The answer that starts the question of an import says whether the subtitles have changes that no file has.
+  The answer that starts the question of an import says whether the subtitles have changes that no file has,
+  and **Replace** sends that fact back.
 
 ### Out of scope
 

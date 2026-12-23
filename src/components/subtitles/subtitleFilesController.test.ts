@@ -15,6 +15,8 @@ import type {
   SubtitleExportRequest,
   SubtitleImportAnswer,
   SubtitleImportRequest,
+  SubtitlesExportedAnswer,
+  SubtitlesExportedRequest,
 } from "@/features/speech/subtitlesWindow";
 import {
   createSubtitleFilesController,
@@ -38,6 +40,7 @@ const EDITED: SubtitleExportRequest = { kind: "export", form: "editedVideo" };
 const EDITED_READY: SubtitleExportAnswer = {
   kind: "ready",
   form: "editedVideo",
+  number: 4,
   cues: CUES,
   suggestedName: "talk.srt",
   videosWithoutSubtitles: 2,
@@ -57,6 +60,11 @@ function setUp() {
       request: SubtitleExportRequest,
     ) => Promise<AskMainWindowResult<SubtitleExportAnswer>>
   >(() => Promise.resolve(answered(EDITED_READY)));
+  const reportExport = vi.fn<
+    (
+      request: SubtitlesExportedRequest,
+    ) => Promise<AskMainWindowResult<SubtitlesExportedAnswer>>
+  >(() => Promise.resolve(answered({ kind: "noted" })));
   const askImport = vi.fn<
     (
       request: SubtitleImportRequest,
@@ -66,6 +74,7 @@ function setUp() {
     openFile,
     saveFile,
     askExport,
+    reportExport,
     askImport,
   });
   const state = files.store.getState;
@@ -80,7 +89,16 @@ function setUp() {
     }
     return open;
   };
-  return { files, state, openFile, saveFile, askExport, askImport, question };
+  return {
+    files,
+    state,
+    openFile,
+    saveFile,
+    askExport,
+    reportExport,
+    askImport,
+    question,
+  };
 }
 
 beforeEach(() => {
@@ -157,7 +175,7 @@ describe("the question of an import", () => {
   it("has the number of the answer, and Replace sends the number of the result", async () => {
     const { files, state, askImport, question } = setUp();
     askImport.mockResolvedValueOnce(
-      answered({ kind: "hasSubtitles", count: 312, result: 7 }),
+      answered({ kind: "hasSubtitles", count: 312, result: 7, hasChanges: true }),
     );
     const done = files.importFor(VIDEO);
     const first = await question();
@@ -165,6 +183,7 @@ describe("the question of an import", () => {
       sourceId: "A",
       videoName: "a.mp4",
       count: 312,
+      hasChanges: true,
       fileName: "talk.srt",
     });
     // The task goes on until the answer, so the buttons stay disabled.
@@ -176,7 +195,7 @@ describe("the question of an import", () => {
       kind: "import",
       sourceId: "A",
       cues: CUES,
-      replaces: 7,
+      replaces: { result: 7, hasChanges: true },
     });
     expect(state().notice).toEqual({ kind: "imported", count: 2, leftOut: 0 });
   });
@@ -184,13 +203,17 @@ describe("the question of an import", () => {
   it("starts again when the main window has another result by then", async () => {
     const { files, askImport, question } = setUp();
     askImport
-      .mockResolvedValueOnce(answered({ kind: "hasSubtitles", count: 312, result: 7 }))
-      .mockResolvedValueOnce(answered({ kind: "hasSubtitles", count: 5, result: 8 }));
+      .mockResolvedValueOnce(
+        answered({ kind: "hasSubtitles", count: 312, result: 7, hasChanges: true }),
+      )
+      .mockResolvedValueOnce(
+        answered({ kind: "hasSubtitles", count: 5, result: 8, hasChanges: false }),
+      );
     const done = files.importFor(VIDEO);
     const first = await question();
     files.replace(first);
     const second = await question();
-    expect(second).toMatchObject({ count: 5 });
+    expect(second).toMatchObject({ count: 5, hasChanges: false });
     // A late click for the first question does not answer the second one.
     files.replace(first);
     files.keep(first);
@@ -199,15 +222,15 @@ describe("the question of an import", () => {
     await done;
     expect(askImport.mock.calls.map(([{ replaces }]) => replaces)).toEqual([
       null,
-      7,
-      8,
+      { result: 7, hasChanges: true },
+      { result: 8, hasChanges: false },
     ]);
   });
 
   it("ends the import with no notice after Cancel", async () => {
     const { files, state, askImport, question } = setUp();
     askImport.mockResolvedValueOnce(
-      answered({ kind: "hasSubtitles", count: 1, result: 7 }),
+      answered({ kind: "hasSubtitles", count: 1, result: 7, hasChanges: false }),
     );
     const done = files.importFor(VIDEO);
     files.keep(await question());
@@ -242,7 +265,7 @@ describe("an export", () => {
       language: "zh",
     } as const;
     askExport.mockResolvedValue(
-      answered({ kind: "ready", form: "originalVideo", ...facts }),
+      answered({ kind: "ready", form: "originalVideo", number: 9, ...facts }),
     );
     const request = { kind: "export", form: "originalVideo", sourceId: "A" } as const;
     await files.exportAs({ ...request, format: "json" });
@@ -325,6 +348,93 @@ describe("an export", () => {
       kind: "exportFailed",
       failure: { step: "file", code: "writeFailed", detail: "disk full" },
     });
+  });
+});
+
+describe("the report of a written file (ADR 095)", () => {
+  const EXPORTED = {
+    kind: "exported",
+    path: "/out/talk.srt",
+    videosWithoutSubtitles: 2,
+  };
+
+  /** An export whose file is written, and whose report waits for its answer. */
+  async function reporting() {
+    const h = setUp();
+    let answer = (_result: AskMainWindowResult<SubtitlesExportedAnswer>): void =>
+      undefined;
+    h.reportExport.mockReturnValueOnce(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    const done = h.files.exportAs(EDITED);
+    await vi.waitFor(() => {
+      expect(h.reportExport).toHaveBeenCalled();
+    });
+    return { ...h, done, answer };
+  }
+
+  it("has the number of the answer that gave the cues", async () => {
+    const { files, reportExport } = setUp();
+    await files.exportAs(EDITED);
+    expect(reportExport.mock.calls).toEqual([[{ kind: "exported", number: 4 }]]);
+  });
+
+  it("does not go when no file was written", async () => {
+    const { files, saveFile, askExport, reportExport } = setUp();
+    saveFile.mockResolvedValueOnce({ kind: "canceled" });
+    await files.exportAs(EDITED);
+    saveFile.mockResolvedValueOnce({
+      kind: "failed",
+      failure: { code: "writeFailed", detail: null },
+    });
+    await files.exportAs(EDITED);
+    saveFile.mockRejectedValueOnce(new Error("no save"));
+    await files.exportAs(EDITED);
+    askExport.mockResolvedValueOnce(
+      answered({ kind: "refused", form: "editedVideo", reason: "noPreset" }),
+    );
+    await files.exportAs(EDITED);
+    await files.importFor(VIDEO);
+    expect(reportExport).not.toHaveBeenCalled();
+  });
+
+  it("does not delay the notice, and no other task starts before its answer", async () => {
+    const h = await reporting();
+    expect(h.state()).toEqual({ isRunning: true, question: null, notice: EXPORTED });
+    await h.files.exportAs(EDITED);
+    await h.files.importFor(VIDEO);
+    expect(h.askExport).toHaveBeenCalledOnce();
+    expect(h.openFile).not.toHaveBeenCalled();
+    h.answer(answered({ kind: "noted" }));
+    await h.done;
+    expect(h.state()).toEqual({ isRunning: false, question: null, notice: EXPORTED });
+  });
+
+  it("does not bring a notice back that the user closed", async () => {
+    const h = await reporting();
+    h.files.closeNotice();
+    h.answer(answered({ kind: "noted" }));
+    await h.done;
+    expect(h.state()).toEqual({ isRunning: false, question: null, notice: null });
+  });
+
+  it("changes nothing for the user when it fails", async () => {
+    const { files, state, reportExport } = setUp();
+    reportExport
+      .mockResolvedValueOnce({
+        kind: "failed",
+        failure: { code: "noAnswer", detail: null },
+      })
+      .mockResolvedValueOnce(answered({ kind: "failed", detail: "broken" }))
+      .mockResolvedValueOnce(answered({ kind: "unknownExport" }))
+      .mockRejectedValueOnce(new Error("broken"));
+    for (let time = 1; time <= 4; time += 1) {
+      await files.exportAs(EDITED);
+      expect(reportExport).toHaveBeenCalledTimes(time);
+      expect(state()).toEqual({ isRunning: false, question: null, notice: EXPORTED });
+    }
   });
 });
 

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createStore } from "zustand/vanilla";
 import {
   cancelExport as clientCancelExport,
@@ -11,7 +11,10 @@ import {
   type ExportSubmission,
 } from "@/features/export";
 import type { ProjectContent } from "@/features/project/document";
-import type { DropContentAnswer } from "@/features/project/dropContent";
+import type {
+  DropContentAnswer,
+  DropContentLoss,
+} from "@/features/project/dropContent";
 import {
   createOpenProjectStore,
   createProjectOpenStep,
@@ -28,21 +31,37 @@ import {
   mediaAt,
   type Held,
 } from "@/features/project/projectTestSupport";
-import { createMediaStore } from "@/features/media/store";
+import { createMediaStore, mediaStore } from "@/features/media/store";
 import { ImportMediaError, type ImportMediaResult } from "@/features/media/types";
 import { importClips, type ImportClipsReport } from "@/features/sequence/importClips";
-import { createTimelineStore } from "@/features/timeline/store";
+import { createTimelineStore, timelineStore } from "@/features/timeline/store";
 import type { LoadProjectResult } from "@/features/project/types";
 import type { ProjectSaveError, ProjectSaveResult } from "@/features/project/saveStep";
 import { createProjectSaveErrorStore } from "@/features/project/saveErrorStore";
 import { projectStore } from "@/features/project/store";
 import { settingsWindowDraftStore } from "@/features/settings/settingsWindowDraft";
+import {
+  SECOND_STREAM,
+  testImported,
+  testResult,
+  testSource,
+  TWO_CLIPS,
+} from "@/components/speech/speechTestSupport";
+import { editSubtitle } from "@/features/speech/result/edit";
+import { recognizedAudioKey } from "@/features/speech/result/result";
+import { recognitionResultStore } from "@/features/speech/result/store";
+import type { SpeechRecognitionResult } from "@/features/speech/result/types";
+import {
+  NO_UNEXPORTED_SUBTITLES,
+  type UnexportedSubtitles,
+} from "@/features/speech/result/unexported";
 import type { Pts } from "@/types/project";
 import {
   countQueuedExports,
   decideQuit,
   presentQuitPrompt,
   type QuitGuardInput,
+  type QuitLoss,
 } from "./quitGuard";
 import {
   bringWindowForward,
@@ -96,6 +115,7 @@ function createInput(overrides: Partial<QuitGuardInput> = {}): QuitGuardInput {
       identity: 0,
       content: CONTENT,
     },
+    subtitles: NO_UNEXPORTED_SUBTITLES,
     exportStatus: "idle",
     exportTracking: false,
     unsavedPresetName: null,
@@ -208,6 +228,15 @@ const SAVED: ProjectSaveResult = {
   bound: true,
 };
 const SAVE_ERROR: ProjectSaveError = { kind: "invalidName", path: "/p/cut.txt" };
+
+/** The loss of a quit that loses nothing. */
+const NO_LOSS: QuitLoss = {
+  project: null,
+  subtitles: NO_UNEXPORTED_SUBTITLES,
+  exportActive: false,
+  queuedExports: 0,
+  unsavedPreset: null,
+};
 
 /** Lets each pending promise callback run. */
 async function flush(): Promise<void> {
@@ -346,6 +375,7 @@ describe("requestQuit", () => {
       kind: "quit",
       loss: {
         project: null,
+        subtitles: NO_UNEXPORTED_SUBTITLES,
         exportActive: true,
         queuedExports: 0,
         unsavedPreset: "Archive",
@@ -659,6 +689,7 @@ describe("the quit prompt for a live export after a failed Stop request", () => 
       kind: "quit",
       loss: {
         project: null,
+        subtitles: NO_UNEXPORTED_SUBTITLES,
         exportActive: true,
         queuedExports: 0,
         unsavedPreset: null,
@@ -754,6 +785,222 @@ describe("readQuitGuardInput", () => {
   });
 });
 
+describe("the changes of subtitles that no file has (ADR 095)", () => {
+  const A = testImported("/a.mp4", 10, 1);
+  const B = testImported("/b.mov", 20, 2);
+
+  beforeEach(() => {
+    const loaded = timelineStore
+      .getState()
+      .loadSequence(TWO_CLIPS, [testSource("A"), testSource("B")], []);
+    expect(loaded.ok).toBe(true);
+    mediaStore.setState({ sources: { A, B } });
+  });
+
+  afterEach(() => {
+    timelineStore.getState().clearTimeline();
+    mediaStore.setState({ sources: {} });
+  });
+
+  /** The result of the video `media` with one subtitle, as a recognition stores it. */
+  function recognize(
+    media: typeof A,
+    override?: typeof SECOND_STREAM,
+  ): SpeechRecognitionResult {
+    const { keep, removals } = recognitionResultStore.getState();
+    const result = testResult(media, {
+      audioKey: recognizedAudioKey(media, override),
+    });
+    expect(keep(result, removals)).toBe(true);
+    return result;
+  }
+
+  /** Gives the one subtitle of `result` the text, as the subtitle window does. */
+  function edit(
+    result: SpeechRecognitionResult,
+    text: string,
+  ): SpeechRecognitionResult {
+    const changed = editSubtitle(result, result.cues[0], text);
+    if (changed.kind !== "edited") {
+      throw new Error(changed.kind);
+    }
+    expect(recognitionResultStore.getState().edit(result, changed.result)).toBe(true);
+    return changed.result;
+  }
+
+  /** `videos` videos, whose `results` have the text `ONE` for their one subtitle. */
+  const changesOf = (
+    videos: number,
+    ...results: SpeechRecognitionResult[]
+  ): UnexportedSubtitles => ({
+    videos,
+    changes: new Map(results.map((result) => [result, new Map([[1000, "ONE"]])])),
+  });
+  /** One video with such a change. Each call is another recognition of it. */
+  const changeOfA = () => changesOf(1, testResult(A));
+
+  const subtitles = () => readQuitGuardInput().subtitles;
+
+  it("are read from the stores of the page: a video counts once, and only on the timeline", () => {
+    const ofA = recognize(A);
+    const ofTrackOfA = recognize(A, SECOND_STREAM);
+    const ofB = recognize(B);
+    expect(subtitles()).toEqual(NO_UNEXPORTED_SUBTITLES);
+
+    edit(ofA, "ONE");
+    edit(ofTrackOfA, "ONE");
+    expect(subtitles()).toEqual(changesOf(1, ofA, ofTrackOfA));
+    const changedB = edit(ofB, "ONE");
+    expect(subtitles().videos).toBe(2);
+
+    timelineStore.getState().removeClip(0);
+    expect(subtitles()).toEqual(changesOf(1, ofB));
+    recognitionResultStore.getState().noteExport([{ result: changedB, covered: null }]);
+    expect(subtitles().videos).toBe(0);
+    timelineStore.getState().undo();
+    expect(subtitles().videos).toBe(1);
+  });
+
+  it("ask at a quit, and do not ask again after an export of the same state", () => {
+    const { guard, confirmQuit } = setup(createInput(), {
+      readInput: () => createInput({ subtitles: subtitles() }),
+    });
+    const first = recognize(A);
+    const changed = edit(first, "ONE");
+
+    guard.requestQuit();
+    expect(guard.store.getState().prompt).toMatchObject({
+      kind: "quit",
+      loss: { project: null, subtitles: { videos: 1 } },
+    });
+    // The plain dialog has no Don't Save.
+    guard.discard();
+    expect(guard.store.getState().prompt).not.toBeNull();
+    guard.cancel();
+    expect(confirmQuit).not.toHaveBeenCalled();
+
+    recognitionResultStore.getState().noteExport([{ result: changed, covered: null }]);
+    guard.requestQuit();
+    expect(guard.store.getState().prompt).toBeNull();
+    expect(confirmQuit).toHaveBeenCalledOnce();
+  });
+
+  it("quit with no question after an Undo to the text of the recognition", () => {
+    const { guard, confirmQuit } = setup(createInput(), {
+      readInput: () => createInput({ subtitles: subtitles() }),
+    });
+    edit(recognize(A), "ONE");
+    timelineStore.getState().undo();
+    guard.requestQuit();
+    expect(guard.store.getState().prompt).toBeNull();
+    expect(confirmQuit).toHaveBeenCalledOnce();
+  });
+
+  it("are covered by the confirm of the dialog, and another change in the meantime is not", () => {
+    const { guard, confirmQuit, setInput } = setup(
+      createInput({ subtitles: changeOfA() }),
+    );
+    guard.requestQuit();
+    setInput(createInput({ subtitles: changeOfA() }));
+    guard.confirm();
+    expect(confirmQuit).not.toHaveBeenCalled();
+    expect(guard.store.getState().prompt?.kind).toBe("quit");
+    guard.confirm();
+    expect(confirmQuit).toHaveBeenCalledOnce();
+  });
+
+  it("do not ask again when an Undo or a late export report comes during the write", async () => {
+    const { noteExport } = recognitionResultStore.getState();
+    const one = edit(recognize(A), "ONE");
+    noteExport([{ result: one, covered: null }]);
+    const uno = edit(one, "Uno");
+    let input = MODIFIED_FILE;
+    const { guard, confirmQuit, saveStep } = setup(createInput(), {
+      readInput: () => ({ ...input, subtitles: subtitles() }),
+    });
+    guard.requestQuit();
+    expect(guard.store.getState().prompt).toMatchObject({
+      loss: { subtitles: { videos: 1 } },
+    });
+    guard.confirm();
+    // The export has `Uno`, and it ends after the Undo to `ONE`, which an older file has.
+    timelineStore.getState().undo();
+    noteExport([{ result: uno, covered: null }]);
+    input = SAVED_FILE;
+    saveStep.pending[0]?.resolve(SAVED);
+    await flush();
+    expect(guard.store.getState().prompt).toBeNull();
+    expect(confirmQuit).toHaveBeenCalledOnce();
+  });
+
+  it("do not ask again after Save, and other ones do", async () => {
+    for (const redo of [false, true]) {
+      const listed = changeOfA();
+      const { guard, confirmQuit, saveStep, setInput } = setup({
+        ...MODIFIED_FILE,
+        subtitles: listed,
+      });
+      guard.requestQuit();
+      guard.confirm();
+      const other = changeOfA();
+      setInput({ ...SAVED_FILE, subtitles: redo ? other : listed });
+      saveStep.pending[0]?.resolve(SAVED);
+      await flush();
+
+      expect(confirmQuit).toHaveBeenCalledTimes(redo ? 0 : 1);
+      expect(guard.store.getState().prompt).toEqual(
+        redo ? { kind: "quit", loss: { ...NO_LOSS, subtitles: other } } : null,
+      );
+    }
+  });
+
+  it("do not change Clear Timeline", () => {
+    const { guard, clearTimeline } = setup(createInput({ subtitles: changeOfA() }));
+    guard.requestClear();
+    expect(guard.store.getState().prompt).toBeNull();
+    expect(clearTimeline).toHaveBeenCalledOnce();
+  });
+
+  it("have a plain prompt before an open and a restore, whose answer is not Don't Save", async () => {
+    const loss: DropContentLoss = {
+      workToLose: false,
+      subtitles: changeOfA(),
+    };
+    for (const restore of [false, true]) {
+      const open = createOpenStepFake();
+      const { guard } = setup(MODIFIED_FILE, { createOpenStep: open.createOpenStep });
+      void (restore
+        ? guard.requestRestore(ENTRY)
+        : guard.requestOpen("/p/other.qcproj"));
+
+      const canceled = open.ask(loss);
+      expect(guard.store.getState().prompt).toEqual({
+        kind: "open",
+        project: null,
+        subtitles: loss.subtitles,
+        ...(restore ? { restore: true } : {}),
+      });
+      guard.discard();
+      expect(guard.store.getState().prompt).not.toBeNull();
+      guard.cancel();
+      await expect(canceled).resolves.toBe("cancel");
+
+      const agreed = open.ask(loss);
+      guard.confirm();
+      await expect(agreed).resolves.toBe("continue");
+      expect(guard.store.getState().prompt).toBeNull();
+
+      const saved = open.ask({ ...loss, workToLose: true });
+      expect(guard.store.getState().prompt).toMatchObject({
+        project: { fileName: "cut.qcproj" },
+        subtitles: loss.subtitles,
+      });
+      guard.confirm();
+      await expect(saved).resolves.toBe("save");
+    }
+  });
+});
+
 describe("the save prompt of the quit (ADR 072)", () => {
   it("shows the save prompt for a project with changes to save", () => {
     const { guard, focusWindow } = setup(MODIFIED_FILE);
@@ -771,6 +1018,7 @@ describe("the save prompt of the quit (ADR 072)", () => {
           modified: true,
           trimReleases: 0,
         },
+        subtitles: NO_UNEXPORTED_SUBTITLES,
         exportActive: false,
         queuedExports: 0,
         unsavedPreset: null,
@@ -849,6 +1097,7 @@ describe("the save prompt of the quit (ADR 072)", () => {
       kind: "quit",
       loss: {
         project: null,
+        subtitles: NO_UNEXPORTED_SUBTITLES,
         exportActive: false,
         queuedExports: 0,
         unsavedPreset: "Archive",
@@ -1414,12 +1663,20 @@ describe("the quit prompt with the real export stores", () => {
   });
 });
 
+/** The loss of an open that shows its save prompt, with no changes of subtitles. */
+const PROJECT_LOSS: DropContentLoss = {
+  workToLose: true,
+  subtitles: NO_UNEXPORTED_SUBTITLES,
+};
+
+type Ask = (loss: DropContentLoss) => Promise<DropContentAnswer>;
+
 /**
  * A fake open step. `open` holds its answer until the test settles it, and the step counts as
- * opening until then. `ask` calls the save prompt that the guard gave to the factory.
+ * opening until then. `ask` calls the prompt that the guard gave to the factory.
  */
 function createOpenStepFake() {
-  let ask: () => Promise<DropContentAnswer> = () => Promise.resolve("cancel");
+  let ask: Ask = () => Promise.resolve("cancel");
   let opening = false;
   const results: Held<OpenProjectResult>[] = [];
   const restores: Held<RestoreProjectResult>[] = [];
@@ -1453,11 +1710,11 @@ function createOpenStepFake() {
   };
   return {
     step,
-    createOpenStep: (next: () => Promise<DropContentAnswer>) => {
+    createOpenStep: (next: Ask) => {
       ask = next;
       return step;
     },
-    ask: () => ask(),
+    ask: (loss: DropContentLoss = PROJECT_LOSS) => ask(loss),
     results,
     restores,
   };
@@ -1743,6 +2000,7 @@ describe("the save prompt of the open of a project (ADR 072)", () => {
     expect(guard.store.getState().prompt).toEqual({
       kind: "open",
       project: { fileName: "cut.qcproj" },
+      subtitles: NO_UNEXPORTED_SUBTITLES,
     });
   });
 
@@ -1754,6 +2012,7 @@ describe("the save prompt of the open of a project (ADR 072)", () => {
     expect(guard.store.getState().prompt).toEqual({
       kind: "open",
       project: { fileName: null },
+      subtitles: NO_UNEXPORTED_SUBTITLES,
     });
   });
 
@@ -1944,6 +2203,7 @@ describe("the open of a project with the real open step", () => {
     expect(guard.store.getState().prompt).toEqual({
       kind: "open",
       project: { fileName: "cut.qcproj" },
+      subtitles: NO_UNEXPORTED_SUBTITLES,
     });
 
     guard.requestQuit();
@@ -2740,6 +3000,7 @@ describe("the answer Don't Save through later dialogs of the quit (ADR 089)", ()
       kind: "quit",
       loss: {
         project: null,
+        subtitles: NO_UNEXPORTED_SUBTITLES,
         exportActive: false,
         queuedExports: 0,
         unsavedPreset: "Archive",
@@ -2955,6 +3216,7 @@ describe("the restore is a flow of the guard (ADR 089)", () => {
     expect(guard.store.getState().prompt).toEqual({
       kind: "open",
       project: { fileName: "cut.qcproj" },
+      subtitles: NO_UNEXPORTED_SUBTITLES,
       restore: true,
     });
   });

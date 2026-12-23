@@ -3,15 +3,16 @@
  * window").
  *
  * The change gives a new result, because the results are immutable. The key, the engine, the language,
- * the times and each other cue stay, and the new result keeps the number of the subtitles
- * (`numberOfSubtitles`). The store holds the result before the change for Undo.
+ * the times and each other cue stay, and the new result keeps the first result of the chain
+ * (`firstResultOf`), and so the number of the subtitles. The store holds the result before the change
+ * for Undo.
  *
  * The module has no React, DOM or store dependency.
  */
 
 import { cleanSubtitleText, isSubtitleTextTooLong } from "../subtitles/text";
 import type { RecognitionCue } from "../recognition/types";
-import { keepNumberOfSubtitles } from "./number";
+import { keepFirstResult } from "./number";
 import type { SpeechRecognitionResult } from "./types";
 
 /** What an edit gives. */
@@ -69,6 +70,6 @@ export function editSubtitle(
       ...cues.slice(index + 1),
     ],
   };
-  keepNumberOfSubtitles(edited, result);
+  keepFirstResult(edited, result);
   return { kind: "edited", result: edited };
 }

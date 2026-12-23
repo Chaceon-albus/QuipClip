@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { Pts } from "@/types/project";
-import { keepNumberOfSubtitles, numberOfResult, numberOfSubtitles } from "./number";
+import {
+  firstResultOf,
+  keepFirstResult,
+  numberOfResult,
+  numberOfSubtitles,
+} from "./number";
 import type { SpeechRecognitionResult } from "./types";
 
 const RESULT: SpeechRecognitionResult = {
@@ -27,13 +32,31 @@ describe("numberOfResult (ADR 094)", () => {
   });
 });
 
+describe("firstResultOf (ADR 095)", () => {
+  it("is the result of the recognition or of the import, also after many edits and an Undo", () => {
+    const recognized = { ...RESULT };
+    const first = { ...RESULT };
+    const second = { ...RESULT };
+    // The second edit comes after an Undo of the first one.
+    const other = { ...RESULT };
+    keepFirstResult(first, recognized);
+    keepFirstResult(second, first);
+    keepFirstResult(other, recognized);
+    for (const result of [recognized, first, second, other]) {
+      expect(firstResultOf(result)).toBe(recognized);
+    }
+    const later = { ...RESULT };
+    expect(firstResultOf(later)).toBe(later);
+  });
+});
+
 describe("numberOfSubtitles (ADR 095)", () => {
   it("stays through a chain of edits, while each result has its own number", () => {
     const recognized = { ...RESULT };
     const first = { ...RESULT };
     const second = { ...RESULT };
-    keepNumberOfSubtitles(first, recognized);
-    keepNumberOfSubtitles(second, first);
+    keepFirstResult(first, recognized);
+    keepFirstResult(second, first);
     const subtitles = numberOfSubtitles(recognized);
     expect(numberOfSubtitles(first)).toBe(subtitles);
     expect(numberOfSubtitles(second)).toBe(subtitles);
@@ -45,7 +68,7 @@ describe("numberOfSubtitles (ADR 095)", () => {
     const one = { ...RESULT };
     const other = { ...RESULT };
     const edited = { ...RESULT };
-    keepNumberOfSubtitles(edited, one);
+    keepFirstResult(edited, one);
     // The two kinds of numbers share one count, so no edit can meet the number of another result.
     const numbers = [
       numberOfSubtitles(one),

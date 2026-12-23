@@ -2,22 +2,27 @@
  * The import and the export of the subtitle window (ADR 094, "The import" and "The export"): the steps
  * of one task, the question before a replacement, and the notice at the end.
  *
- * One task runs at a time, from its start to its notice. A start does nothing while another task runs.
- * The start removes the notice of the task before it.
+ * One task runs at a time. It ends with its notice, and an export that wrote a file ends after step 3. A
+ * start does nothing while another task runs. The start removes the notice of the task before it.
  *
  * An import:
  *
  * 1. Rust opens the open dialog of the system on this window, and reads the file.
  * 2. The main window gets the cues for the video, and stores them.
  * 3. When the video has subtitles, the main window changes nothing and gives the number of them, with
- *    the number that names the stored result. The question then shows, and Replace sends the request
- *    again with that number. The main window can have another result by then, and the question starts
- *    again with the numbers of the new answer.
+ *    the number that names the stored result, and whether it has changes that no file has. The question
+ *    then shows, and Replace sends the request again with the last two facts. The main window can have
+ *    another result by then, or such changes that the question did not name, and the question starts
+ *    again with the facts of the new answer.
  *
  * An export:
  *
  * 1. The main window makes the cues and the suggested name of the file.
- * 2. Rust opens the save dialog of the system on this window, and writes the file.
+ * 2. Rust opens the save dialog of the system on this window, and writes the file. The notice shows then.
+ * 3. The main window gets the number of its answer, so it knows that a file has these subtitles (ADR 095,
+ *    "The changes that no file has"). It knows only its last export, so no other export starts before the
+ *    answer. A report that fails gives no notice: the file is written, and the main window then still
+ *    asks before it drops the changes.
  *
  * A cancel of the question or of a dialog of the system ends the task with no notice. Each other end
  * gives a notice: what the task did, or the step that failed with its failure.
@@ -53,6 +58,9 @@ import {
   type SubtitleImportBlock,
   type SubtitleImportRequest,
   type SubtitleVideo,
+  type SubtitlesExportedAnswer,
+  type SubtitlesExportedRequest,
+  type SubtitlesToReplace,
   type SubtitlesWindowFailure,
 } from "@/features/speech/subtitlesWindow";
 import { errorText } from "@/lib/errorText";
@@ -64,6 +72,8 @@ export interface ReplaceSubtitlesQuestion {
   readonly videoName: string;
   /** The number of the subtitles that the video has, from the answer of the main window. */
   readonly count: number;
+  /** True when these subtitles have changes that no file has, from the same answer. */
+  readonly hasChanges: boolean;
   readonly fileName: string;
 }
 
@@ -123,11 +133,11 @@ export type SubtitleFilesNotice =
   | { readonly kind: "exportFailed"; readonly failure: SubtitleExportFailure };
 
 export interface SubtitleFilesState {
-  /** True while a task runs. The two buttons of the bar are disabled then. */
+  /** True while a task runs, also in step 3 of an export. It disables the two buttons of the bar. */
   readonly isRunning: boolean;
   /** The open question, or null. */
   readonly question: ReplaceSubtitlesQuestion | null;
-  /** The notice of the last task, or null. */
+  /** The notice of the last task, or null. An export in step 3 already has its notice. */
   readonly notice: SubtitleFilesNotice | null;
 }
 
@@ -141,6 +151,10 @@ export interface SubtitleFilesDependencies {
   readonly askExport?: (
     request: SubtitleExportRequest,
   ) => Promise<AskMainWindowResult<SubtitleExportAnswer>>;
+  /** Says to the main window that the file of an export is written (`askMainWindow`). */
+  readonly reportExport?: (
+    request: SubtitlesExportedRequest,
+  ) => Promise<AskMainWindowResult<SubtitlesExportedAnswer>>;
   /** Gives the cues of a file to the main window (`askMainWindow`). */
   readonly askImport?: (
     request: SubtitleImportRequest,
@@ -164,11 +178,19 @@ export interface SubtitleFilesController {
 
 const IDLE: SubtitleFilesState = { isRunning: false, question: null, notice: null };
 
+/** What a task gives at its end. */
+interface TaskEnd {
+  readonly notice: SubtitleFilesNotice | null;
+  /** The number of the export whose file the task wrote, for step 3 of the export. */
+  readonly written?: number;
+}
+
 /** Creates the controller of a page with no task. */
 export function createSubtitleFilesController({
   openFile = () => openSubtitleFile(),
   saveFile = (request) => saveSubtitles(request),
   askExport = (request) => askMainWindow(request),
+  reportExport = (request) => askMainWindow(request),
   askImport = (request) => askMainWindow(request),
 }: SubtitleFilesDependencies = {}): SubtitleFilesController {
   const store = createStore<SubtitleFilesState>()(() => IDLE);
@@ -192,23 +214,42 @@ export function createSubtitleFilesController({
     answer?.(agreed);
   };
 
-  /** Runs one task to its notice, unless another one runs. A task that throws is a failed one. */
+  /** Step 3 of the export with the number `number`. It never rejects. */
+  const report = async (number: number): Promise<void> => {
+    try {
+      const asked = await reportExport({ kind: "exported", number });
+      if (asked.kind === "failed") {
+        console.error("Failed to report the export of the subtitles:", asked.failure);
+      } else if (asked.answer.kind !== "noted") {
+        console.error("Failed to report the export of the subtitles:", asked.answer);
+      }
+    } catch (error) {
+      console.error("Failed to report the export of the subtitles:", error);
+    }
+  };
+
+  /** Runs one task to its end, unless another one runs. A task that throws is a failed one. */
   const run = async (
-    task: () => Promise<SubtitleFilesNotice | null>,
+    task: () => Promise<TaskEnd>,
     noticeOfError: (detail: string) => SubtitleFilesNotice,
   ): Promise<void> => {
     if (store.getState().isRunning) {
       return;
     }
     store.setState({ isRunning: true, notice: null });
-    let notice: SubtitleFilesNotice | null = null;
+    let end: TaskEnd;
     try {
-      notice = await task();
+      end = await task();
     } catch (error) {
       console.error("Failed to import or export the subtitles:", error);
-      notice = noticeOfError(errorText(error));
-    } finally {
-      store.setState({ isRunning: false, question: null, notice });
+      end = { notice: noticeOfError(errorText(error)) };
+    }
+    const { notice, written } = end;
+    store.setState({ isRunning: written !== undefined, question: null, notice });
+    if (written !== undefined) {
+      await report(written);
+      // The user can have closed the notice in the meantime, so it stays as it is.
+      store.setState({ isRunning: false });
     }
   };
 
@@ -234,7 +275,7 @@ export function createSubtitleFilesController({
       return importFailed({ step: "file", ...opened.failure });
     }
     const { fileName, cues } = opened.file;
-    let replaces: number | null = null;
+    let replaces: SubtitlesToReplace | null = null;
     for (;;) {
       const asked = await askImport({ kind: "import", sourceId, cues, replaces });
       if (asked.kind === "failed") {
@@ -253,36 +294,37 @@ export function createSubtitleFilesController({
             sourceId,
             videoName: name,
             count: answer.count,
+            hasChanges: answer.hasChanges,
             fileName,
           });
           if (!agreed) {
             return null;
           }
-          replaces = answer.result;
+          replaces = { result: answer.result, hasChanges: answer.hasChanges };
         }
       }
     }
   };
 
-  const runExport = async (
-    request: SubtitleExportRequest,
-  ): Promise<SubtitleFilesNotice | null> => {
+  const runExport = async (request: SubtitleExportRequest): Promise<TaskEnd> => {
     const asked = await askExport(request);
     if (asked.kind === "failed") {
-      return exportFailed({ step: "request", ...asked.failure });
+      return { notice: exportFailed({ step: "request", ...asked.failure }) };
     }
     const { answer } = asked;
     switch (answer.kind) {
       case "refused":
-        return exportFailed(
-          answer.form === "editedVideo"
-            ? { step: "refused", form: answer.form, reason: answer.reason }
-            : { step: "refused", form: answer.form, reason: answer.reason },
-        );
+        return {
+          notice: exportFailed(
+            answer.form === "editedVideo"
+              ? { step: "refused", form: answer.form, reason: answer.reason }
+              : { step: "refused", form: answer.form, reason: answer.reason },
+          ),
+        };
       case "startsFailed":
-        return exportFailed({ step: "starts", ...answer.failure });
+        return { notice: exportFailed({ step: "starts", ...answer.failure }) };
       case "failed":
-        return exportFailed({ step: "work", detail: answer.detail });
+        return { notice: exportFailed({ step: "work", detail: answer.detail }) };
       case "ready":
         break;
     }
@@ -294,15 +336,18 @@ export function createSubtitleFilesController({
     const saved = await saveFile(file);
     switch (saved.kind) {
       case "canceled":
-        return null;
+        return { notice: null };
       case "failed":
-        return exportFailed({ step: "file", ...saved.failure });
+        return { notice: exportFailed({ step: "file", ...saved.failure }) };
       case "saved":
         return {
-          kind: "exported",
-          path: saved.path,
-          videosWithoutSubtitles:
-            answer.form === "editedVideo" ? answer.videosWithoutSubtitles : 0,
+          notice: {
+            kind: "exported",
+            path: saved.path,
+            videosWithoutSubtitles:
+              answer.form === "editedVideo" ? answer.videosWithoutSubtitles : 0,
+          },
+          written: answer.number,
         };
     }
   };
@@ -311,7 +356,7 @@ export function createSubtitleFilesController({
     store,
     importFor: (video) =>
       run(
-        () => runImport(video),
+        async () => ({ notice: await runImport(video) }),
         (detail) => importFailed({ step: "work", detail }),
       ),
     exportAs: (request) =>

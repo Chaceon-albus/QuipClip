@@ -3,9 +3,9 @@
  * requests to the main window"; ADR 095, "The change in the main window").
  *
  * The main window is the only owner of the results, so the subtitle window asks it for the cues of an
- * export, gives it the cues of an import, and asks it for the change of a cue. Rust passes a request and
- * its answer on, and it does not read them. `requestProtocol.ts` has the checked readers, and
- * `requestClient.ts` the commands.
+ * export, says when their file is written, gives it the cues of an import, and asks it for the change of
+ * a cue. Rust passes a request and its answer on, and it does not read them. `requestProtocol.ts` has
+ * the checked readers, and `requestClient.ts` the commands.
  *
  * `kind` names the request, and `SubtitlesAnswers` has the answers of each kind. A new kind needs a
  * member of `SubtitlesRequest`, a member of `SubtitlesAnswers`, and the two readers that
@@ -35,6 +35,14 @@ export type SubtitleExportRequest =
       readonly format: SubtitleFormat;
     };
 
+/** The subtitles that an import replaces, as the question to the user names them. */
+export interface SubtitlesToReplace {
+  /** The number that names the stored result (`numberOfResult`). */
+  readonly result: number;
+  /** True when the stored result has changes that no file has (ADR 095). */
+  readonly hasChanges: boolean;
+}
+
 /** Gives the cues of a file to a video (ADR 094, "The import"). */
 export interface SubtitleImportRequest {
   readonly kind: "import";
@@ -42,10 +50,10 @@ export interface SubtitleImportRequest {
   /** The cues of the file, at least one, with the times of the file (`OpenedSubtitleFile`). */
   readonly cues: readonly SubtitleCueWire[];
   /**
-   * The number of the result that the user agreed to replace (`numberOfResult`), or null before the
+   * The subtitles that the user agreed to replace, from the answer `hasSubtitles`, or null before the
    * question.
    */
-  readonly replaces: number | null;
+  readonly replaces: SubtitlesToReplace | null;
 }
 
 /**
@@ -58,9 +66,22 @@ export interface SubtitleEditRequest extends SubtitleCueName {
   readonly text: string | null;
 }
 
+/**
+ * Says that the file of an export is written (ADR 095, "The changes that no file has"). The subtitle
+ * window writes the file, so the main window does not know it otherwise.
+ */
+export interface SubtitlesExportedRequest {
+  readonly kind: "exported";
+  /** The number of the answer that gave the cues of the file (`ExportNumber`). */
+  readonly number: number;
+}
+
 /** A request of the subtitle window. */
 export type SubtitlesRequest =
-  SubtitleExportRequest | SubtitleImportRequest | SubtitleEditRequest;
+  | SubtitleExportRequest
+  | SubtitlesExportedRequest
+  | SubtitleImportRequest
+  | SubtitleEditRequest;
 
 /**
  * The answer when the work of the main window failed in a way that has no reason of its own, or when
@@ -78,6 +99,12 @@ export const ORIGINAL_VIDEO_BLOCKS = ["notOnTimeline", "noSubtitles"] as const;
 
 export type OriginalVideoBlock = (typeof ORIGINAL_VIDEO_BLOCKS)[number];
 
+/** The number of an export, in the answer that gives its cues. */
+export interface ExportNumber {
+  /** It names the export in `SubtitlesExportedRequest`. The page of the main window counts them. */
+  readonly number: number;
+}
+
 /** The answer to an export. `form` is the form of the request. */
 export type SubtitleExportAnswer =
   | ({
@@ -85,11 +112,13 @@ export type SubtitleExportAnswer =
       readonly form: "editedVideo";
       /** The number of the videos of the marked segments that have no subtitles. */
       readonly videosWithoutSubtitles: number;
-    } & SubtitlesToSave)
+    } & ExportNumber &
+      SubtitlesToSave)
   | ({
       readonly kind: "ready";
       readonly form: "originalVideo";
-    } & SubtitlesToSave &
+    } & ExportNumber &
+      SubtitlesToSave &
       SubtitleFileFacts)
   | {
       readonly kind: "refused";
@@ -107,6 +136,17 @@ export type SubtitleExportAnswer =
       readonly form: "editedVideo";
       readonly failure: PieceStartsFailure;
     }
+  | SubtitlesRequestFailed;
+
+/** The answer to the report of a written file. */
+export type SubtitlesExportedAnswer =
+  /** The main window knows now which subtitles the file has. */
+  | { readonly kind: "noted" }
+  /**
+   * The main window has no facts of an export with the number. It keeps those of one export only, the last
+   * one that started, and only until its report. It changed nothing.
+   */
+  | { readonly kind: "unknownExport" }
   | SubtitlesRequestFailed;
 
 /** Why the main window refuses an import. The result of the video stays. */
@@ -135,15 +175,15 @@ export type SubtitleImportAnswer =
     }
   /**
    * The video has subtitles that the request does not replace, and the main window changed nothing.
-   * The same request with `replaces` set to `result` replaces them.
+   * The same request with the two facts of `SubtitlesToReplace` in `replaces` replaces them. It gets
+   * this answer again when the video has another result by then, and when `hasChanges` is false here
+   * and the subtitles have changes that no file has by then.
    */
-  | {
+  | ({
       readonly kind: "hasSubtitles";
       /** The number of the subtitles of the stored result. */
       readonly count: number;
-      /** The number that names the stored result (`numberOfResult`). */
-      readonly result: number;
-    }
+    } & SubtitlesToReplace)
   | { readonly kind: "refused"; readonly reason: SubtitleImportBlock }
   | SubtitlesRequestFailed;
 
@@ -183,6 +223,7 @@ export type SubtitleEditAnswer =
 /** The answers of each kind of request. */
 export interface SubtitlesAnswers {
   readonly export: SubtitleExportAnswer;
+  readonly exported: SubtitlesExportedAnswer;
   readonly import: SubtitleImportAnswer;
   readonly edit: SubtitleEditAnswer;
 }

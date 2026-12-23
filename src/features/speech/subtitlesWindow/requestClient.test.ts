@@ -114,7 +114,12 @@ describe("takeSubtitlesRequest", () => {
 });
 
 describe("answerSubtitlesRequest", () => {
-  const answer: SubtitlesAnswer = { kind: "hasSubtitles", count: 5, result: 2 };
+  const answer: SubtitlesAnswer = {
+    kind: "hasSubtitles",
+    count: 5,
+    result: 2,
+    hasChanges: true,
+  };
 
   it("sends the number and the answer, and tells whether a call waits for it", async () => {
     const invoke = invokeWith(true);

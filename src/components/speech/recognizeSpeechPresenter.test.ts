@@ -33,6 +33,7 @@ import {
   presentRecognizeSpeechMenuItem,
   presentRecognizeSpeechOutcome,
   RECOGNITION_ERROR_KEYS,
+  RECOGNITION_REPLACE_CHANGES_NOTE_KEY,
   RECOGNITION_REPLACE_NOTE_KEY,
   recognizeSpeechBlockKey,
   SPEECH_DOWNLOAD_NOTE_KEY,
@@ -323,6 +324,17 @@ describe("the catalog keys of the dialog", () => {
       "此视频已有 1 条字幕。识别完成后会替换这些字幕。",
       "此视频已有 12 条字幕。识别完成后会替换这些字幕。",
     ]);
+  });
+
+  it("say that the subtitles have changes that no file has (ADR 095)", async () => {
+    const i18n = await createI18nInstance({ initialPreference: "en" });
+    expect(i18n.t(RECOGNITION_REPLACE_CHANGES_NOTE_KEY)).toBe(
+      "The current subtitles have changes that you did not export.",
+    );
+    await i18n.changeLanguage("zh-CN");
+    expect(i18n.t(RECOGNITION_REPLACE_CHANGES_NOTE_KEY)).toBe(
+      "现有字幕有未导出的修改。",
+    );
   });
 });
 

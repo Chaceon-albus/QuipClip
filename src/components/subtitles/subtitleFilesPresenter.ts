@@ -225,6 +225,8 @@ export function presentSubtitleFilesNotice(
 export interface ReplaceQuestionView {
   /** What the video has. */
   readonly current: SubtitleFilesText;
+  /** That these subtitles have changes that no file has (ADR 095), or null when they have none. */
+  readonly changes: SubtitleFilesText | null;
   /**
    * What Replace does. It gives no number: the import can leave out a subtitle of the file, and only the
    * main window knows which ones.
@@ -246,6 +248,7 @@ export function presentReplaceQuestion(
       key: "subtitlesWindow.replace.current",
       values: { name: video?.name ?? question.videoName, count: question.count },
     },
+    changes: question.hasChanges ? { key: "subtitlesWindow.replace.changes" } : null,
     incoming: {
       key: "subtitlesWindow.replace.incoming",
       values: { name: question.fileName },

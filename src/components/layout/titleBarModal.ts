@@ -31,8 +31,8 @@ export interface TitleBarModalInput {
   /** The export dialog is open (`useExportPanelStore`). */
   readonly exportDialogOpen: boolean;
   /**
-   * The quit prompt, the clear prompt or the save prompt is open (`QuitGuardDialog`, ADR 027,
-   * ADR 072).
+   * A prompt of the quit guard is open: the one of a quit, of Clear Timeline, of an open or of a
+   * restore (`QuitGuardDialog`, ADR 027, ADR 072, ADR 089).
    */
   readonly quitPromptOpen: boolean;
   /** The dialog of a save that failed is open (`ProjectSaveErrorDialog`, ADR 072). */

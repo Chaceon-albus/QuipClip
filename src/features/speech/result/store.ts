@@ -27,6 +27,10 @@
  *   removed a result also adds one. The page reads `removals` when it makes a request, and `keep` stores
  *   the result of that request only while `removals` has not changed since then. So a recognition that
  *   ends after one of the three events stores nothing. An Undo does not take `removals` back.
+ * - After an export wrote its file, `noteExport` keeps the states that the file has, for each chain of
+ *   edits (ADR 095, "The changes that no file has"). It never makes a change that no file has out of the
+ *   state that a subtitle has at that moment. No Undo takes the states back, because the file stays. A
+ *   new recognition and a new import start a chain that no file has.
  *
  * Neither the project file nor the autosave holds a result.
  */
@@ -34,13 +38,26 @@
 import { useStore } from "zustand";
 import { createStore, type StoreApi } from "zustand/vanilla";
 import { timelineStore, type TimelineStore } from "@/features/timeline/store";
+import { firstResultOf } from "./number";
 import type { SpeechRecognitionResult } from "./types";
+import {
+  unexportedChangesOf,
+  writtenStatesAfter,
+  type ExportedSubtitles,
+  type SubtitleChanges,
+  type WrittenStates,
+} from "./unexported";
 
 export interface RecognitionResultState {
   /** The result of each recognized audio, by its key. */
   readonly results: ReadonlyMap<string, SpeechRecognitionResult>;
   /** The number of removals since the store was made. */
   readonly removals: number;
+  /**
+   * The number of calls of `noteExport` since the store was made. Such a call can change the answers of
+   * `unexportedChanges`, and the new number tells the subscribers.
+   */
+  readonly exports: number;
 }
 
 export interface RecognitionResultActions {
@@ -64,6 +81,10 @@ export interface RecognitionResultActions {
   ) => boolean;
   /** Removes all results, and adds one to `removals`. */
   readonly removeAll: () => void;
+  /** Keeps the states that an export wrote to its file. It changes no result. */
+  readonly noteExport: (exported: readonly ExportedSubtitles[]) => void;
+  /** The changes of the subtitles of `result` that no file has (`unexported.ts`). */
+  readonly unexportedChanges: (result: SpeechRecognitionResult) => SubtitleChanges;
 }
 
 export type RecognitionResultStoreState = RecognitionResultState &
@@ -83,6 +104,8 @@ function stepTagOf(audioKey: string): string {
 export function createRecognitionResultStore(
   timeline: TimelineStore | null = null,
 ): RecognitionResultStore {
+  /** What the exports wrote, by the first result of the chain. The map keeps no result in memory. */
+  const written = new WeakMap<SpeechRecognitionResult, WrittenStates>();
   return createStore<RecognitionResultStoreState>()((set, get) => {
     /** Stores `to` in place of `from`, and returns false when `from` is not a stored result. */
     const swap = (
@@ -99,6 +122,7 @@ export function createRecognitionResultStore(
     return {
       results: new Map(),
       removals: 0,
+      exports: 0,
       keep: (result, removalsAtRequest) => {
         const { results, removals } = get();
         if (removals !== removalsAtRequest) {
@@ -126,6 +150,17 @@ export function createRecognitionResultStore(
       removeAll: () => {
         set({ results: new Map(), removals: get().removals + 1 });
       },
+      noteExport: (exported) => {
+        const { results, exports } = get();
+        for (const subtitles of exported) {
+          const first = firstResultOf(subtitles.result);
+          const now = results.get(first.audioKey) ?? null;
+          written.set(first, writtenStatesAfter(written.get(first), subtitles, now));
+        }
+        set({ exports: exports + 1 });
+      },
+      unexportedChanges: (result) =>
+        unexportedChangesOf(result, written.get(firstResultOf(result))),
     };
   });
 }

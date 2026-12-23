@@ -2,9 +2,16 @@ import { describe, expect, it } from "vitest";
 import { EXPORT_STATUSES, isExportRunLive, type ExportStatus } from "@/features/export";
 import type { SequenceSource } from "@/features/timeline/sequence";
 import type { ProjectContent } from "@/features/project/document";
+import {
+  NO_UNEXPORTED_SUBTITLES,
+  type SubtitleChanges,
+  type UnexportedSubtitles,
+} from "@/features/speech/result/unexported";
+import { testImported, testResult } from "@/components/speech/speechTestSupport";
 import { createTimelineStore } from "@/features/timeline/store";
 import type { TimelineState } from "@/features/timeline/types";
 import { createI18nInstance } from "@/i18n";
+import { countOptions } from "@/i18n/countOptions";
 import type { Pts, TickCount } from "@/types/project";
 import {
   countQueuedExports,
@@ -14,6 +21,7 @@ import {
   presentClearPrompt,
   presentOpenPrompt,
   presentQuitPrompt,
+  type OpenLoss,
   type ProjectWorkInput,
   type QuitGuardInput,
   type QuitLoss,
@@ -83,10 +91,20 @@ const MODIFIED_FILE: ProjectWorkInput = {
   content: CONTENT,
 };
 
+/** The subtitles of two videos, with changes that no file has (ADR 095). */
+const SUBTITLES_OF_TWO: UnexportedSubtitles = {
+  videos: 2,
+  changes: new Map([
+    [testResult(testImported("/a.mp4", 10, 1)), new Map([[1000, "ONE"]])],
+    [testResult(testImported("/b.mov", 20, 2)), new Map([[1000, "TWO"]])],
+  ]),
+};
+
 function createInput(overrides: Partial<QuitGuardInput> = {}): QuitGuardInput {
   return {
     timeline: createTimeline(),
     project: SAVED_PROJECT,
+    subtitles: NO_UNEXPORTED_SUBTITLES,
     exportStatus: "idle",
     exportTracking: false,
     unsavedPresetName: null,
@@ -97,6 +115,7 @@ function createInput(overrides: Partial<QuitGuardInput> = {}): QuitGuardInput {
 
 const NOTHING_LOST: QuitLoss = {
   project: null,
+  subtitles: NO_UNEXPORTED_SUBTITLES,
   exportActive: false,
   queuedExports: 0,
   unsavedPreset: null,
@@ -340,6 +359,7 @@ describe("decideQuit", () => {
       {
         timeline: createTimeline({ segmentCount: 2, hasPendingIn: true }),
         project: MODIFIED_FILE,
+        subtitles: SUBTITLES_OF_TWO,
         exportStatus: "running",
         exportTracking: true,
         unsavedPresetName: "Archive",
@@ -351,17 +371,28 @@ describe("decideQuit", () => {
       ask: true,
       loss: {
         project: projectLoss("interview.qcproj", 0),
+        subtitles: SUBTITLES_OF_TWO,
         exportActive: true,
         queuedExports: 2,
         unsavedPreset: "Archive",
       },
     });
   });
+
+  it("asks for subtitles with changes that no file has, whatever the project (ADR 095)", () => {
+    for (const project of [SAVED_PROJECT, UNSAVED_SEGMENTS]) {
+      expect(
+        decideQuit(createInput({ project, subtitles: SUBTITLES_OF_TWO }), HOLDS),
+      ).toEqual({ ask: true, loss: { ...NOTHING_LOST, subtitles: SUBTITLES_OF_TWO } });
+    }
+    expect(decideQuit(createInput(), HOLDS).ask).toBe(false);
+  });
 });
 
 describe("isLossListed", () => {
   const ALL: QuitLoss = {
     project: projectLoss("interview.qcproj", 0),
+    subtitles: SUBTITLES_OF_TWO,
     exportActive: true,
     queuedExports: 2,
     unsavedPreset: "Archive",
@@ -487,6 +518,20 @@ describe("isLossListed", () => {
     ).toEqual(projectLoss(null, 0, "trimWaits", CONTENT, false, 3));
   });
 
+  it("covers the subtitles only when the dialog counted the same changes (ADR 095)", () => {
+    const listed: QuitLoss = { ...NOTHING_LOST, subtitles: SUBTITLES_OF_TWO };
+    const [[first, changes]] = [...SUBTITLES_OF_TWO.changes];
+    const lossOf = (ofFirst: SubtitleChanges): QuitLoss => ({
+      ...NOTHING_LOST,
+      subtitles: { videos: 1, changes: new Map([[first, ofFirst]]) },
+    });
+    const one = lossOf(changes);
+    expect(isLossListed(one, listed)).toBe(true);
+    expect(isLossListed(listed, one)).toBe(false);
+    // The number of videos is the same, but a Redo gave the subtitle another text.
+    expect(isLossListed(lossOf(new Map([[1000, "Uno"]])), one)).toBe(false);
+  });
+
   it("covers the live export only when the dialog listed it", () => {
     expect(isLossListed({ ...NOTHING_LOST, exportActive: true }, NOTHING_LOST)).toBe(
       false,
@@ -562,6 +607,18 @@ describe("decideClear", () => {
     ).toEqual({ form: "plain", segments: 2, pendingIn: false });
   });
 
+  it("does not read the subtitles, because Undo brings them back (ADR 095)", () => {
+    for (const input of [
+      createInput(),
+      createInput({ timeline: WITH_SEGMENTS }),
+      createInput({ timeline: WITH_SEGMENTS, project: MODIFIED_FILE }),
+    ]) {
+      expect(decideClear({ ...input, subtitles: SUBTITLES_OF_TWO })).toEqual(
+        decideClear(input),
+      );
+    }
+  });
+
   it("clears at once with no segment, also with a pending In point alone", () => {
     expect(decideClear(createInput())).toEqual({ form: "none" });
     expect(
@@ -593,6 +650,7 @@ describe("presentQuitPrompt", () => {
   it("lists every line that applies, in a fixed order", () => {
     const view = presentQuitPrompt({
       project: null,
+      subtitles: SUBTITLES_OF_TWO,
       exportActive: true,
       queuedExports: 2,
       unsavedPreset: "Archive",
@@ -600,6 +658,7 @@ describe("presentQuitPrompt", () => {
     expect(view).toEqual({
       title: { key: "quitGuard.quit.title" },
       lines: [
+        { key: "quitGuard.loss.subtitles", values: { count: 2 } },
         { key: "quitGuard.loss.export" },
         { key: "quitGuard.loss.queued", values: { count: 2 } },
         { key: "quitGuard.loss.preset", values: { name: "Archive" } },
@@ -614,6 +673,7 @@ describe("presentQuitPrompt", () => {
     expect(
       presentQuitPrompt({
         project: projectLoss("interview.qcproj", 0),
+        subtitles: SUBTITLES_OF_TWO,
         exportActive: true,
         queuedExports: 2,
         unsavedPreset: "Archive",
@@ -622,6 +682,8 @@ describe("presentQuitPrompt", () => {
       title: { key: "quitGuard.quit.saveTitle" },
       lines: [
         { key: "quitGuard.project.file", values: { name: "interview.qcproj" } },
+        // Save does not keep the subtitles, and the line says so.
+        { key: "quitGuard.loss.subtitlesNotInProject", values: { count: 2 } },
         { key: "quitGuard.loss.export" },
         { key: "quitGuard.loss.queued", values: { count: 2 } },
         { key: "quitGuard.loss.preset", values: { name: "Archive" } },
@@ -690,14 +752,20 @@ describe("presentQuitPrompt", () => {
     ]);
   });
 
-  it("formats the line of the queued exports with its plural form", async () => {
-    for (const [language, one, other] of [
+  it("formats the line of the queued exports with its number and its plural form", async () => {
+    for (const [language, one, other, large] of [
       [
         "en",
         "1 export in the queue will not start.",
         "2 exports in the queue will not start.",
+        "1,000 exports in the queue will not start.",
       ],
-      ["zh-CN", "队列中的 1 个导出将不会开始。", "队列中的 2 个导出将不会开始。"],
+      [
+        "zh-CN",
+        "队列中的 1 个导出将不会开始。",
+        "队列中的 2 个导出将不会开始。",
+        "队列中的 1,000 个导出将不会开始。",
+      ],
     ] as const) {
       const instance = await createI18nInstance({
         initialPreference: language,
@@ -709,15 +777,18 @@ describe("presentQuitPrompt", () => {
           ...NOTHING_LOST,
           queuedExports: count,
         }).lines;
-        // The dialog formats a line through the same view of `t`.
-        const translate = instance.t as (
-          key: string,
-          values?: Readonly<Record<string, string | number>>,
-        ) => string;
-        return line === undefined ? "" : translate(line.key, line.values);
+        // The dialog formats a line in the same way.
+        const translate = instance.t as (key: string, options: object) => string;
+        return line === undefined
+          ? ""
+          : translate(
+              line.key,
+              countOptions(line.values ?? {}, instance.resolvedLanguage),
+            );
       };
       expect(format(1)).toBe(one);
       expect(format(2)).toBe(other);
+      expect(format(1000)).toBe(large);
     }
   });
 
@@ -787,8 +858,14 @@ describe("presentClearPrompt", () => {
 });
 
 describe("presentOpenPrompt (ADR 072)", () => {
+  /** The loss of the open for a project whose file has the name `fileName`. */
+  const lossOf = (fileName: string | null): OpenLoss => ({
+    project: { fileName },
+    subtitles: NO_UNEXPORTED_SUBTITLES,
+  });
+
   it("is the save prompt with its own title and the line that names the file", () => {
-    expect(presentOpenPrompt({ fileName: "interview.qcproj" })).toEqual({
+    expect(presentOpenPrompt(lossOf("interview.qcproj"))).toEqual({
       title: { key: "quitGuard.open.saveTitle" },
       lines: [{ key: "quitGuard.project.file", values: { name: "interview.qcproj" } }],
       confirm: { key: "quitGuard.save" },
@@ -800,17 +877,47 @@ describe("presentOpenPrompt (ADR 072)", () => {
   it("says that a project with no file has no file, and that QuipClip could not autosave it", () => {
     // The open asks for a project with no file only when the autosave does not hold its work
     // (ADR 089).
-    expect(presentOpenPrompt({ fileName: null }).lines).toEqual([
+    expect(presentOpenPrompt(lossOf(null)).lines).toEqual([
       { key: "quitGuard.project.noFile" },
       { key: "quitGuard.project.notAutosaved" },
     ]);
   });
 
   it("has the title of a restore before a restore, and the same lines and buttons (ADR 089)", () => {
-    const open = presentOpenPrompt({ fileName: "interview.qcproj" });
-    expect(presentOpenPrompt({ fileName: "interview.qcproj" }, true)).toEqual({
+    const open = presentOpenPrompt(lossOf("interview.qcproj"));
+    expect(presentOpenPrompt(lossOf("interview.qcproj"), true)).toEqual({
       ...open,
       title: { key: "quitGuard.open.restoreSaveTitle" },
+    });
+  });
+
+  it("names the subtitles last in the save prompt, and that no project file holds them (ADR 095)", () => {
+    const loss = { ...lossOf(null), subtitles: SUBTITLES_OF_TWO };
+    for (const restore of [false, true]) {
+      expect(presentOpenPrompt(loss, restore).lines).toEqual([
+        { key: "quitGuard.project.noFile" },
+        { key: "quitGuard.project.notAutosaved" },
+        { key: "quitGuard.loss.subtitlesNotInProject", values: { count: 2 } },
+      ]);
+    }
+  });
+
+  it("is a plain prompt with no Don't Save for subtitles alone (ADR 095)", () => {
+    const loss = { project: null, subtitles: SUBTITLES_OF_TWO };
+    const view = {
+      lines: [{ key: "quitGuard.loss.subtitles", values: { count: 2 } }],
+      destructive: true,
+      discard: null,
+    };
+    expect(presentOpenPrompt(loss)).toEqual({
+      ...view,
+      title: { key: "quitGuard.open.title" },
+      confirm: { key: "quitGuard.open.confirm" },
+    });
+    expect(presentOpenPrompt(loss, true)).toEqual({
+      ...view,
+      title: { key: "quitGuard.open.restoreTitle" },
+      confirm: { key: "quitGuard.open.restoreConfirm" },
     });
   });
 });
@@ -834,6 +941,25 @@ describe("quit guard catalog messages", () => {
     expect(t("quitGuard.project.fileTrimWaits", { name: "cut.qcproj" })).toBe(
       "QuipClip did not get the result of a segment edge trim in “cut.qcproj” in time.",
     );
+    // ADR 095: the subtitles with changes that no file has.
+    expect(t("quitGuard.loss.subtitles", { count: 1 })).toBe(
+      "The subtitles of 1 video have changes that you did not export.",
+    );
+    expect(t("quitGuard.loss.subtitles", { count: 2 })).toBe(
+      "The subtitles of 2 videos have changes that you did not export.",
+    );
+    expect(t("quitGuard.loss.subtitlesNotInProject", { count: 1 })).toBe(
+      "The subtitles of 1 video have changes that you did not export. A project file does not hold subtitles.",
+    );
+    expect(t("quitGuard.loss.subtitlesNotInProject", { count: 2 })).toBe(
+      "The subtitles of 2 videos have changes that you did not export. A project file does not hold subtitles.",
+    );
+    expect(t("quitGuard.open.title")).toBe("Open another project?");
+    expect(t("quitGuard.open.confirm")).toBe("Open");
+    expect(t("quitGuard.open.restoreTitle")).toBe(
+      "Continue the work that QuipClip kept?",
+    );
+    expect(t("quitGuard.open.restoreConfirm")).toBe("Continue");
     expect(t("quitGuard.loss.export")).toBe("The export will stop.");
     expect(t("quitGuard.loss.preset", { name: "Archive" })).toBe(
       "The unsaved changes to “Archive” will be lost.",
@@ -892,6 +1018,18 @@ describe("quit guard catalog messages", () => {
     expect(t("quitGuard.project.fileTrimWaits", { name: "cut.qcproj" })).toBe(
       "QuipClip 未能及时获得“cut.qcproj”中片段边缘修剪的结果。",
     );
+    for (const count of [1, 2]) {
+      expect(t("quitGuard.loss.subtitles", { count })).toBe(
+        `${count} 个视频的字幕有未导出的修改。`,
+      );
+      expect(t("quitGuard.loss.subtitlesNotInProject", { count })).toBe(
+        `${count} 个视频的字幕有未导出的修改。项目文件不包含字幕。`,
+      );
+    }
+    expect(t("quitGuard.open.title")).toBe("打开其他项目？");
+    expect(t("quitGuard.open.confirm")).toBe("打开");
+    expect(t("quitGuard.open.restoreTitle")).toBe("继续 QuipClip 保留的工作？");
+    expect(t("quitGuard.open.restoreConfirm")).toBe("继续");
     expect(t("quitGuard.loss.preset", { name: "Archive" })).toBe(
       "对“Archive”的未保存更改将丢失。",
     );

@@ -9,8 +9,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { audioOverrideStore } from "@/features/media/audioOverrideStore";
 import { mediaStore } from "@/features/media/store";
 import { settingsStore } from "@/features/settings/store";
+import { editSubtitle } from "@/features/speech/result/edit";
 import { recognitionResultStore } from "@/features/speech/result/store";
 import type { SpeechRecognitionResult } from "@/features/speech/result/types";
+import { readUnexportedSubtitles } from "@/features/speech/result/unexportedNow";
 import { timelineStore } from "@/features/timeline/store";
 import { TEST_MACOS, TEST_PLATFORMS } from "@/lib/platformTestSupport";
 import { isSystemFileDialogOpen } from "@/lib/systemFileDialog";
@@ -201,6 +203,67 @@ describe("the edited video of the page", () => {
       saving: null,
       failure: { step: "starts", code: "sourceNotFound", detail: "/a.mp4" },
     });
+  });
+});
+
+describe("a save of subtitles that the user edited (ADR 095)", () => {
+  /** Gives the one subtitle of the result of `media` the text. */
+  function edit(media: typeof A, text: string): void {
+    const { results, edit: store } = recognitionResultStore.getState();
+    const before = results.get(testResult(media).audioKey);
+    if (before === undefined) {
+      throw new Error("no result");
+    }
+    const changed = editSubtitle(before, before.cues[0], text);
+    if (changed.kind !== "edited") {
+      throw new Error(changed.kind);
+    }
+    expect(store(before, changed.result)).toBe(true);
+  }
+
+  const videosWithChanges = () => readUnexportedSubtitles().videos;
+
+  it("ends the question for the subtitles in the file, and a failed save does not", async () => {
+    keep(testResult(A));
+    keep(testResult(B));
+    edit(A, "ONE");
+    edit(B, "ONE");
+    expect(videosWithChanges()).toBe(2);
+    saveSubtitlesDialog.open("A");
+    vi.mocked(invoke).mockRejectedValueOnce({ code: "writeFailed", detail: "" });
+    await saveSubtitlesDialog.save();
+    expect(videosWithChanges()).toBe(2);
+    vi.mocked(invoke).mockResolvedValue({ path: "/work/a.srt" });
+    await saveSubtitlesDialog.save();
+    expect(phase()).toEqual({ kind: "closed" });
+    // The file of the original video has the subtitles of A only.
+    expect(videosWithChanges()).toBe(1);
+  });
+
+  it("of the edited video writes what its segments give", async () => {
+    // The subtitle is from 1 s to 2 s. The segment `y` has it, and `x` does not.
+    for (const [segment, videos] of [
+      [testSegment("x", "a1", "3000", "a1", "4000"), 1],
+      [testSegment("y", "a1", "0", "a1", "2000"), 0],
+    ] as const) {
+      const other = testSegment("z", "b1", "0", "b1", "2000");
+      const loaded = timelineStore
+        .getState()
+        .loadSequence(TWO_CLIPS, [testSource("A"), testSource("B")], [segment, other]);
+      expect(loaded.ok).toBe(true);
+      keep(testResult(A));
+      keep(testResult(B));
+      edit(A, "ONE");
+      vi.mocked(invoke).mockImplementation((command) =>
+        Promise.resolve(
+          command === "export_piece_starts" ? { starts: [0, 1] } : { path: "/a.srt" },
+        ),
+      );
+      saveSubtitlesDialog.open();
+      await saveSubtitlesDialog.save();
+      expect(phase()).toEqual({ kind: "closed" });
+      expect(videosWithChanges()).toBe(videos);
+    }
   });
 });
 

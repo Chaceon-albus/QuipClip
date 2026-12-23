@@ -11,8 +11,8 @@ import { presentReplaceQuestion } from "./subtitleFilesPresenter";
 import { useSubtitleFilesText } from "./useSubtitleFilesText";
 
 /**
- * The question before an import replaces the subtitles of a video (ADR 094, "The import"). `videos`
- * holds the videos of the timeline now.
+ * The question before an import replaces the subtitles of a video (ADR 094, "The import"). It names the
+ * changes of these subtitles that no file has (ADR 095). `videos` holds the videos of the timeline now.
  *
  * Cancel takes the focus when the dialog opens, so Enter never replaces by accident. When the video
  * got other subtitles before Replace, the question comes again with the new number.
@@ -55,6 +55,7 @@ export function ReplaceSubtitlesDialog({
           // The window can be 240 pixels high. The text then scrolls, and the buttons stay in view.
           <div className="-mr-2 max-h-[calc(100vh-8.5rem)] space-y-2 overflow-y-auto pr-2 wrap-anywhere whitespace-pre-wrap">
             <p>{textOf(text.current)}</p>
+            {text.changes !== null && <p>{textOf(text.changes)}</p>}
             <p>{textOf(text.incoming)}</p>
           </div>
         )

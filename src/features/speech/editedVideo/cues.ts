@@ -4,7 +4,8 @@
  *
  * `editedVideoParts` does steps 1 to 3 of the record. It needs no start, so the Save Subtitles
  * dialog can test that the edited video has a subtitle before it asks Rust for the starts.
- * `editedVideoCues` does steps 4 and 5.
+ * `editedVideoCues` does steps 4 and 5. `cuesInEditedVideo` gives the cues that have a part after step
+ * 3.
  *
  * The arithmetic of steps 1 to 3 is exact (ADR 002). It counts the time of a source from the start
  * PTS of its video, in whole units of 1 / `d` milliseconds, where `d` is the denominator of the
@@ -87,10 +88,10 @@ function isShortRest({ cue, unitsPerMs, start, end }: CuePart): boolean {
  * 3. A part that a cut made shorter than `MIN_CUT_PART_MS` goes. A cue that no cut changed stays,
  *    also a shorter one.
  */
-export function editedVideoParts(
+function cuePartsOf(
   pieces: readonly EditedVideoPiece[],
   results: ReadonlyMap<string, SpeechRecognitionResult>,
-): EditedVideoPart[] {
+): CuePart[] {
   const parts: CuePart[] = [];
   // The parts of the piece before, by their cue.
   let before = new Map<RecognitionCue, CuePart>();
@@ -138,15 +139,35 @@ export function editedVideoParts(
     }
     before = here;
   }
-  return parts
-    .filter((part) => !isShortRest(part))
-    .map(({ cue, unitsPerMs, start, end, firstPiece, firstIn, lastPiece, lastIn }) => ({
+  return parts.filter((part) => !isShortRest(part));
+}
+
+/** The parts of the cues of `results` that lie in `pieces`, by steps 1 to 3 (`cuePartsOf`). */
+export function editedVideoParts(
+  pieces: readonly EditedVideoPiece[],
+  results: ReadonlyMap<string, SpeechRecognitionResult>,
+): EditedVideoPart[] {
+  return cuePartsOf(pieces, results).map(
+    ({ cue, unitsPerMs, start, end, firstPiece, firstIn, lastPiece, lastIn }) => ({
       text: cue.text,
       firstPiece,
       startInPieceMs: Number(start - firstIn) / Number(unitsPerMs),
       lastPiece,
       endInPieceMs: Number(end - lastIn) / Number(unitsPerMs),
-    }));
+    }),
+  );
+}
+
+/**
+ * The cues of `results` that the edited video of `pieces` has, by steps 1 to 3 (`cuePartsOf`). The steps
+ * read the times of a cue and not its text, so the cues before an edit tell where the edited video would
+ * have a cue that the user deleted (ADR 095, "The changes that no file has").
+ */
+export function cuesInEditedVideo(
+  pieces: readonly EditedVideoPiece[],
+  results: ReadonlyMap<string, SpeechRecognitionResult>,
+): ReadonlySet<RecognitionCue> {
+  return new Set(cuePartsOf(pieces, results).map(({ cue }) => cue));
 }
 
 /**

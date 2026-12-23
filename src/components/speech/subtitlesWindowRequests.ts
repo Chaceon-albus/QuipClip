@@ -8,9 +8,9 @@
  * - Each request that the page took gets an answer, also when the work throws and when the request
  *   has another shape. The subtitle window waits for that answer with no limit of time. A take that
  *   failed gets an answer too, because Rust can have counted it.
- * - When the call of an answer fails, one more answer goes, and not a third one. For an import and an
- *   edit it is the same answer, because the change can be complete. The answer to an export can be
- *   large, so the second one is a short failure.
+ * - When the call of an answer fails, one more answer goes, and not a third one. For an import, an edit
+ *   and the report of a file it is the same answer, because the change can be complete. The answer to an
+ *   export can be large, so the second one is a short failure.
  * - A dialog, a menu or a file dialog of the main window does not stop an export or an import, as it
  *   stops a jump. It stops an edit, whose answer is then `busy` (`takesEdit`).
  * - Two requests have no order. Each one reads the stores at its own time.
@@ -19,6 +19,13 @@
  * video it waits for the settings first, and then reads all facts in one task, so they belong
  * together. The read of the starts of the pieces comes after that, and a later change of a store does
  * not change the cues.
+ *
+ * Each export gets a number in the order of the starts, and the answer with its cues has it. The server
+ * keeps the subtitles of one export (`ExportedSubtitles`), the last one that started. The request
+ * `exported` with its number says that the file is written (ADR 095, "The changes that no file has").
+ * Another number changes nothing. Two exports run at the same time only when the user closed the window
+ * during the first one and opened it again. No window gets the answer to the first one then, so it does
+ * not take the place of the second one.
  *
  * An import and an edit run in one task from the first check to the store of the result, so nothing
  * changes between them. `handlers` has the work of each kind of request.
@@ -33,6 +40,7 @@ import { editSubtitle } from "@/features/speech/result/edit";
 import { numberOfResult, numberOfSubtitles } from "@/features/speech/result/number";
 import { recognizedAudioKey, resultOfSource } from "@/features/speech/result/result";
 import type { RecognitionResultStore } from "@/features/speech/result/store";
+import type { ExportedSubtitles } from "@/features/speech/result/unexported";
 import type {
   AnswerSubtitlesRequestResult,
   SubtitleEditAnswer,
@@ -43,6 +51,8 @@ import type {
   SubtitleImportRequest,
   SubtitlesAnswer,
   SubtitlesAnswers,
+  SubtitlesExportedAnswer,
+  SubtitlesExportedRequest,
   SubtitlesRequest,
   SubtitlesRequestFailed,
   TakeSubtitlesRequestResult,
@@ -51,6 +61,7 @@ import { errorText } from "@/lib/errorText";
 import { importedSubtitlesOf, type SubtitledMedia } from "./importSubtitlesModel";
 import {
   editedVideoRequest,
+  exportedOriginalVideo,
   originalVideoSubtitles,
   selectedVideoOf,
   type SaveSubtitlesOffer,
@@ -148,7 +159,19 @@ export function createSubtitlesWindowRequests({
   readRecognizedAudio,
   results,
 }: SubtitlesWindowRequestsDependencies): SubtitlesWindowRequests {
-  const exportEditedVideo = async (): Promise<SubtitleExportAnswer> => {
+  /** The number of the export that started last. */
+  let exports = 0;
+  /** The subtitles of that export, from its answer to its report, or null. */
+  let lastExport: readonly ExportedSubtitles[] | null = null;
+
+  /** Keeps the subtitles of the export `number`, unless an export started after it. */
+  const keepExport = (number: number, exported: readonly ExportedSubtitles[]): void => {
+    if (number === exports) {
+      lastExport = exported;
+    }
+  };
+
+  const exportEditedVideo = async (number: number): Promise<SubtitleExportAnswer> => {
     await loadSettings();
     // One task from here to the call of `readStarts`, so the facts are from one moment.
     const { editedVideo } = readOffer();
@@ -165,9 +188,11 @@ export function createSubtitlesWindowRequests({
       starts.starts,
       name,
     );
+    keepExport(number, editedVideo.exported);
     return {
       kind: "ready",
       form: "editedVideo",
+      number,
       cues,
       suggestedName,
       videosWithoutSubtitles: editedVideo.videosWithoutSubtitles,
@@ -177,21 +202,42 @@ export function createSubtitlesWindowRequests({
   const exportSubtitles = (
     request: SubtitleExportRequest,
   ): SubtitleExportAnswer | Promise<SubtitleExportAnswer> => {
+    exports += 1;
+    lastExport = null;
+    const number = exports;
     switch (request.form) {
       case "editedVideo":
-        return exportEditedVideo();
+        return exportEditedVideo(number);
       case "originalVideo": {
         const { form, sourceId, format } = request;
         const video = selectedVideoOf(readOffer().videos, sourceId);
-        return video === null
-          ? {
-              kind: "refused",
-              form,
-              reason: readVideo(sourceId) === null ? "notOnTimeline" : "noSubtitles",
-            }
-          : { kind: "ready", form, ...originalVideoSubtitles(video, format) };
+        if (video === null) {
+          return {
+            kind: "refused",
+            form,
+            reason: readVideo(sourceId) === null ? "notOnTimeline" : "noSubtitles",
+          };
+        }
+        keepExport(number, exportedOriginalVideo(video));
+        return {
+          kind: "ready",
+          form,
+          number,
+          ...originalVideoSubtitles(video, format),
+        };
       }
     }
+  };
+
+  const noteExported = ({
+    number,
+  }: SubtitlesExportedRequest): SubtitlesExportedAnswer => {
+    if (lastExport === null || number !== exports) {
+      return { kind: "unknownExport" };
+    }
+    results.getState().noteExport(lastExport);
+    lastExport = null;
+    return { kind: "noted" };
   };
 
   const importSubtitles = ({
@@ -211,14 +257,17 @@ export function createSubtitlesWindowRequests({
     if (imported.kind === "refused") {
       return imported;
     }
-    const { results: stored, removals, keep } = results.getState();
+    const { results: stored, removals, keep, unexportedChanges } = results.getState();
     const before = stored.get(audioKey);
     // A recognition that found no speech gives a result with no cue, and so does the deletion of the
     // last cue. An import replaces neither with a question.
     if (before !== undefined && before.cues.length > 0) {
-      const number = numberOfResult(before);
-      if (number !== replaces) {
-        return { kind: "hasSubtitles", count: before.cues.length, result: number };
+      const result = numberOfResult(before);
+      const hasChanges = unexportedChanges(before).size > 0;
+      // An Undo, an export and a Redo after the question give the same result with changes that the
+      // question did not name.
+      if (replaces?.result !== result || (hasChanges && !replaces.hasChanges)) {
+        return { kind: "hasSubtitles", count: before.cues.length, result, hasChanges };
       }
     }
     // No removal can come between the read of `removals` and this call, so the store keeps it.
@@ -266,6 +315,7 @@ export function createSubtitlesWindowRequests({
   /** The work of each kind of request. */
   const handlers: Handlers = {
     export: { answer: exportSubtitles, secondAnswer: "short" },
+    exported: { answer: noteExported, secondAnswer: "same" },
     import: { answer: importSubtitles, secondAnswer: "same" },
     edit: { answer: changeSubtitle, secondAnswer: "same" },
   };

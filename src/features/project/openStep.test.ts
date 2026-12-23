@@ -17,6 +17,11 @@ import {
   type AutosaveReadResult,
 } from "@/features/recovery/autosaveTypes";
 import { importClips, runInImportLine } from "@/features/sequence/importClips";
+import type { SpeechRecognitionResult } from "@/features/speech/result/types";
+import {
+  NO_UNEXPORTED_SUBTITLES,
+  type UnexportedSubtitles,
+} from "@/features/speech/result/unexported";
 import type { SequenceSource } from "@/features/timeline/sequence";
 import { createTimelineStore } from "@/features/timeline/store";
 import type {
@@ -27,7 +32,7 @@ import type {
   SequenceSegment,
 } from "@/types/project";
 import { EMPTY_PROJECT_CONTENT, projectContentOf } from "./document";
-import type { DropContentAnswer } from "./dropContent";
+import type { DropContentAnswer, DropContentLoss } from "./dropContent";
 import {
   createProjectOpenStep,
   type OpenProjectResult,
@@ -176,6 +181,8 @@ interface HarnessOptions {
    * takes the place of `changes`.
    */
   readonly workToLose?: (holds: boolean) => boolean;
+  /** The subtitles with changes that no file has (ADR 095). None by default. */
+  readonly subtitles?: UnexportedSubtitles;
   /** True, or a function that answers, when another dialog of the window is open. */
   readonly otherDialog?: boolean | (() => boolean);
   /** The imports of the media store, for `importClips`. */
@@ -264,7 +271,7 @@ function harness(options: HarnessOptions = {}) {
   };
   const autosave = createOpenStepAutosaveFake();
   const answers = [...(options.answers ?? [])];
-  const ask = vi.fn(() => {
+  const ask = vi.fn((_loss: DropContentLoss) => {
     calls.push("ask");
     return Promise.resolve(answers.shift() ?? "cancel");
   });
@@ -336,6 +343,7 @@ function harness(options: HarnessOptions = {}) {
         ? options.changes()
         : options.changes === true;
     },
+    unexportedSubtitles: () => options.subtitles ?? NO_UNEXPORTED_SUBTITLES,
     pausePlayback,
     dropNavigation,
     resetPlayback,
@@ -1802,6 +1810,63 @@ describe("step 2 and the autosave test (ADR 089)", () => {
     });
 
     expect(h.autosave.tests).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("step 2 and the changes of subtitles that no file has (ADR 095)", () => {
+  const RESULT: SpeechRecognitionResult = {
+    engine: null,
+    language: null,
+    audioKey: "old",
+    videoStartPts: pts("0"),
+    videoTimeBase: { n: 1, d: 1000 },
+    cues: [{ startMs: 0, endMs: 1000, text: "one" }],
+  };
+  const SUBTITLES: UnexportedSubtitles = {
+    videos: 1,
+    changes: new Map([[RESULT, new Map([[0, "ONE"]])]]),
+  };
+  const ENTRY: RestoreEntry = {
+    id: "00000000000000ab",
+    file: null,
+    proposedPath: null,
+  };
+
+  it("asks for them before the open and before the restore, and Cancel changes nothing", async () => {
+    const h = harness({
+      disk: diskOf(A, B),
+      subtitles: SUBTITLES,
+      answers: ["cancel", "cancel"],
+    });
+    const before = h.snapshot();
+    const stopped = { status: "stopped", saveError: null };
+
+    await expect(h.step.open(PROJECT_PATH)).resolves.toEqual(stopped);
+    await expect(h.step.restore(ENTRY)).resolves.toEqual(stopped);
+
+    const loss = { workToLose: false, subtitles: SUBTITLES };
+    expect(h.ask.mock.calls).toEqual([[loss], [loss]]);
+    expect(h.loadProject).not.toHaveBeenCalled();
+    expect(h.snapshot()).toEqual(before);
+  });
+
+  it("does not drop the autosave of the project after the plain prompt", async () => {
+    for (const [answer, changes, dontSave] of [
+      ["continue", false, false],
+      ["dontSave", true, true],
+    ] as const) {
+      const h = harness({
+        disk: diskOf(A, B),
+        subtitles: SUBTITLES,
+        changes,
+        answers: [answer],
+      });
+      await expect(h.step.open(PROJECT_PATH)).resolves.toMatchObject({
+        status: "opened",
+      });
+      expect(h.ask).toHaveBeenCalledOnce();
+      expect(h.autosave.finish.mock.calls).toMatchObject([[{ dontSave }]]);
+    }
   });
 });
 

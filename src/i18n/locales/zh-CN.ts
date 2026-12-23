@@ -196,14 +196,21 @@ export const zhCN: TranslationCatalog = {
       fileTrimWaits: "QuipClip 未能及时获得“{{name}}”中片段边缘修剪的结果。",
     },
     open: {
+      title: "打开其他项目？",
+      confirm: "打开",
       saveTitle: "是否在打开其他项目前保存当前项目？",
+      restoreTitle: "继续 QuipClip 保留的工作？",
+      restoreConfirm: "继续",
       restoreSaveTitle: "是否在恢复 QuipClip 保留的工作前保存当前项目？",
     },
     save: "保存",
     dontSave: "不保存",
     loss: {
-      export: "导出将停止。",
       // Chinese selects the `other` plural category for every count, so it has no `_one` form.
+      subtitles_other: "{{count}} 个视频的字幕有未导出的修改。",
+      subtitlesNotInProject_other:
+        "{{count}} 个视频的字幕有未导出的修改。项目文件不包含字幕。",
+      export: "导出将停止。",
       queued_other: "队列中的 {{count}} 个导出将不会开始。",
       preset: "对“{{name}}”的未保存更改将丢失。",
       presetUnnamed: "预设的未保存更改将丢失。",
@@ -1387,6 +1394,7 @@ export const zhCN: TranslationCatalog = {
     replaceNote_zero: "此视频已有一份不含字幕的结果。重新识别会替换该结果。",
     // Chinese selects the `other` plural category for every count, so it has no `_one` form.
     replaceNote_other: "此视频已有 {{count}} 条字幕。识别完成后会替换这些字幕。",
+    replaceChangesNote: "现有字幕有未导出的修改。",
     recognize: "识别",
     starting: "正在启动语音识别…",
     progress: "已识别 {{done}} / {{total}}",
@@ -1460,6 +1468,7 @@ export const zhCN: TranslationCatalog = {
     replace: {
       title: "替换字幕？",
       current_other: "“{{name}}”现有 {{count}} 条字幕。",
+      changes: "这些字幕有未导出的修改。",
       incoming: "导入文件“{{name}}”将替换该视频现有的全部字幕。此操作无法撤销。",
       confirm: "替换",
     },

@@ -38,9 +38,11 @@ import { useTimecodePreference } from "@/features/settings/timecodePreference";
 import { useSpeechEnginePreference } from "@/features/speech/enginePreference";
 import { useSpeechLanguagePreference } from "@/features/speech/languagePreference";
 import { useResultOfSource } from "@/features/speech/result/ofSource";
+import { useHasUnexportedChanges } from "@/features/speech/result/unexportedNow";
 import { useSpeechEngineStore } from "@/features/speech/store";
 import { isSpeechLanguage } from "@/features/speech/validation";
 import { getResolvedLanguage } from "@/i18n";
+import { countOptions, type MessageValues } from "@/i18n/countOptions";
 import { isMacOS } from "@/lib/platform";
 import { admitRecognition } from "./recognizeSpeechAdmission";
 import type {
@@ -54,6 +56,7 @@ import {
   presentRecognitionProgress,
   presentRecognizeSpeechOutcome,
   recognizeSpeechBlockKey,
+  RECOGNITION_REPLACE_CHANGES_NOTE_KEY,
   RECOGNITION_REPLACE_NOTE_KEY,
   SPEECH_DOWNLOAD_NOTE_KEY,
   SPEECH_ENGINE_NAME_KEYS,
@@ -228,10 +231,12 @@ function RecognizeSpeechBody({
   cancelRef,
 }: RecognizeSpeechBodyProps) {
   const { t, i18n } = useTranslation();
-  const translate = t as (
-    key: string,
-    options?: Readonly<Record<string, string | number>>,
-  ) => string;
+  // TypeScript does not know the keys that a presenter gives.
+  const translate = (key: string, values: MessageValues = {}): string =>
+    (t as (key: string, options: object) => string)(
+      key,
+      countOptions(values, i18n.resolvedLanguage),
+    );
   const languageId = useId();
 
   // What the dialog can do now, from the stores, as `recognize` reads it at the click.
@@ -269,6 +274,7 @@ function RecognizeSpeechBody({
   );
   // The result that a new recognition replaces, and the videos of Save Subtitles (ADR 091).
   const result = useResultOfSource(sourceId);
+  const hasUnexportedChanges = useHasUnexportedChanges(result);
   const subtitledVideos = useSubtitledVideos();
   const saveSubtitlesButton = presentSaveSubtitlesButton(
     shownPhase,
@@ -397,9 +403,14 @@ function RecognizeSpeechBody({
       )}
 
       {canRecognize && result !== null && (
-        <p className="text-xs text-muted-foreground">
-          {translate(RECOGNITION_REPLACE_NOTE_KEY, { count: result.cues.length })}
-        </p>
+        <div className="space-y-1 text-xs text-muted-foreground">
+          <p>
+            {translate(RECOGNITION_REPLACE_NOTE_KEY, { count: result.cues.length })}
+          </p>
+          {hasUnexportedChanges && (
+            <p>{translate(RECOGNITION_REPLACE_CHANGES_NOTE_KEY)}</p>
+          )}
+        </div>
       )}
 
       {showsDownloadNote && (

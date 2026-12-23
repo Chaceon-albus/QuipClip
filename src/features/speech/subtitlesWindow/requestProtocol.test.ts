@@ -16,6 +16,8 @@ import {
   type SubtitleExportRequest,
   type SubtitleImportAnswer,
   type SubtitleImportRequest,
+  type SubtitlesExportedAnswer,
+  type SubtitlesExportedRequest,
   type SubtitlesRequest,
   type SubtitlesRequestFailed,
 } from "./requests";
@@ -32,6 +34,7 @@ const ORIGINAL: SubtitleExportRequest = {
   sourceId: "source-1",
   format: "json",
 };
+const EXPORTED: SubtitlesExportedRequest = { kind: "exported", number: 4 };
 const IMPORT: SubtitleImportRequest = {
   kind: "import",
   sourceId: "source-1",
@@ -51,6 +54,7 @@ const EDIT: SubtitleEditRequest = {
 const READY_EDITED = {
   kind: "ready",
   form: "editedVideo",
+  number: 4,
   cues: CUES,
   suggestedName: "talk.srt",
   videosWithoutSubtitles: 2,
@@ -58,6 +62,7 @@ const READY_EDITED = {
 const READY_ORIGINAL = {
   kind: "ready",
   form: "originalVideo",
+  number: 5,
   cues: CUES,
   suggestedName: null,
   video: "a.flv",
@@ -91,8 +96,9 @@ describe("parseSubtitlesRequest (ADR 094)", () => {
       EDITED,
       ORIGINAL,
       { ...ORIGINAL, format: "srt" },
+      EXPORTED,
       IMPORT,
-      { ...IMPORT, replaces: 3 },
+      { ...IMPORT, replaces: { result: 3, hasChanges: true } },
       EDIT,
       { ...EDIT, text: "" },
       { ...EDIT, text: null },
@@ -110,6 +116,9 @@ describe("parseSubtitlesRequest (ADR 094)", () => {
       [],
       {},
       { kind: "exported" },
+      { ...EXPORTED, number: null },
+      { ...EXPORTED, number: "4" },
+      { ...EXPORTED, number: -1 },
       // The name of a member of each object is not a kind.
       { kind: "toString" },
       { kind: ["export"], form: "editedVideo" },
@@ -120,7 +129,10 @@ describe("parseSubtitlesRequest (ADR 094)", () => {
       { ...ORIGINAL, format: undefined },
       { ...IMPORT, sourceId: 1 },
       { ...IMPORT, replaces: undefined },
-      { ...IMPORT, replaces: -1 },
+      { ...IMPORT, replaces: 3 },
+      { ...IMPORT, replaces: { result: -1, hasChanges: true } },
+      { ...IMPORT, replaces: { result: 3 } },
+      { ...IMPORT, replaces: { result: 3, hasChanges: 1 } },
       { ...IMPORT, cues: [] },
       { ...IMPORT, cues: [{ startMs: 1, endMs: 1, text: "a" }] },
       { ...IMPORT, cues: [CUES[1], CUES[0]] },
@@ -164,8 +176,13 @@ describe("parseSubtitlesAnswer (ADR 094)", () => {
   ];
   const importAnswers: SubtitleImportAnswer[] = [
     { kind: "imported", count: 812, leftOut: 0 },
-    { kind: "hasSubtitles", count: 5, result: 3 },
+    { kind: "hasSubtitles", count: 5, result: 3, hasChanges: true },
+    { kind: "hasSubtitles", count: 5, result: 3, hasChanges: false },
     ...SUBTITLE_IMPORT_BLOCKS.map((reason) => ({ kind: "refused" as const, reason })),
+  ];
+  const exportedAnswers: SubtitlesExportedAnswer[] = [
+    { kind: "noted" },
+    { kind: "unknownExport" },
   ];
   const editAnswers: SubtitleEditAnswer[] = [
     { kind: "edited", revision: 0 },
@@ -178,6 +195,7 @@ describe("parseSubtitlesAnswer (ADR 094)", () => {
     for (const [request, answers] of [
       [EDITED, editedAnswers],
       [ORIGINAL, originalAnswers],
+      [EXPORTED, exportedAnswers],
       [IMPORT, importAnswers],
       [EDIT, editAnswers],
     ] as const) {
@@ -191,7 +209,7 @@ describe("parseSubtitlesAnswer (ADR 094)", () => {
     // The main window sends it when the call of a large answer failed.
     for (const detail of ["the answer is too large", null]) {
       const failed: SubtitlesRequestFailed = { kind: "failed", detail };
-      for (const request of [EDITED, ORIGINAL, IMPORT, EDIT]) {
+      for (const request of [EDITED, ORIGINAL, EXPORTED, IMPORT, EDIT]) {
         expect(parseSubtitlesAnswer(request, sent(failed))).toStrictEqual(failed);
       }
     }
@@ -199,13 +217,23 @@ describe("parseSubtitlesAnswer (ADR 094)", () => {
 
   it("refuses an answer to another request", () => {
     for (const [request, answers] of [
-      [EDITED, [...originalAnswers, ...importAnswers, ...editAnswers]],
+      [
+        EDITED,
+        [...originalAnswers, ...exportedAnswers, ...importAnswers, ...editAnswers],
+      ],
+      [
+        EXPORTED,
+        [...editedAnswers, ...originalAnswers, ...importAnswers, ...editAnswers],
+      ],
       [ORIGINAL, [...editedAnswers, ...importAnswers, ...editAnswers]],
       [
         IMPORT,
         [...editedAnswers.slice(0, 1), ...originalAnswers.slice(0, 1), ...editAnswers],
       ],
-      [EDIT, [...editedAnswers, ...originalAnswers, ...importAnswers]],
+      [
+        EDIT,
+        [...editedAnswers, ...originalAnswers, ...exportedAnswers, ...importAnswers],
+      ],
     ] as const) {
       for (const answer of answers) {
         expect(
@@ -230,6 +258,7 @@ describe("parseSubtitlesAnswer (ADR 094)", () => {
           { ...READY_EDITED, cues: [] },
           { ...READY_EDITED, cues: null },
           { ...READY_EDITED, suggestedName: undefined },
+          { ...READY_EDITED, number: undefined },
           { ...READY_EDITED, videosWithoutSubtitles: -1 },
           { kind: "refused", form: "editedVideo", reason: "notOnTimeline" },
           { kind: "startsFailed", form: "editedVideo" },
@@ -249,6 +278,8 @@ describe("parseSubtitlesAnswer (ADR 094)", () => {
         ORIGINAL,
         [
           { ...READY_ORIGINAL, video: null },
+          { ...READY_ORIGINAL, number: undefined },
+          { ...READY_ORIGINAL, number: 1.5 },
           { ...READY_ORIGINAL, engine: "other" },
           { ...READY_ORIGINAL, engine: undefined },
           { ...READY_ORIGINAL, language: "fr" },
@@ -262,8 +293,10 @@ describe("parseSubtitlesAnswer (ADR 094)", () => {
         [
           { kind: "imported", count: 1 },
           { kind: "imported", count: 1.5, leftOut: 0 },
-          { kind: "hasSubtitles", count: 1 },
-          { kind: "hasSubtitles", result: 1 },
+          { kind: "hasSubtitles", count: 1, hasChanges: false },
+          { kind: "hasSubtitles", result: 1, hasChanges: false },
+          { kind: "hasSubtitles", count: 1, result: 1 },
+          { kind: "hasSubtitles", count: 1, result: 1, hasChanges: null },
           { kind: "refused", reason: "noSubtitles" },
         ],
       ],

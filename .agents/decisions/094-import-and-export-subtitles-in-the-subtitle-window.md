@@ -68,7 +68,9 @@ Current Subtitle.
    user whether to replace them. **Replace** sends the request again with the number of that result.
    **Cancel** ends the import. The main window replaces only the result with that number. When the
    video has another result by then, step 3 starts again with that result. (Changed on
-   2026-12-23.) The question also says when the subtitles have changes that no file has (ADR 095).
+   2026-12-23.) The question also says when the subtitles have changes that no file has (ADR 095),
+   and **Replace** sends that fact back. When the question named no such changes and the subtitles
+   have some by then, step 3 also starts again.
 4. The main window stores the cues as the result of the source (ADR 091, "The results"). The result
    has no engine and no language.
 

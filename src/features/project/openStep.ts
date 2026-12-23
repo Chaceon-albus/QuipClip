@@ -19,7 +19,8 @@
  *
  * - Step 2 asks when the project has work to lose. It reads the work to lose only at the end of
  *   an autosave test that ended while no save step ran, and it tests for another dialog in that
- *   same step (`confirmWorkToLose`).
+ *   same step (`confirmWorkToLose`). It also asks when the subtitles have changes that no file has
+ *   (ADR 095), because step 8 drops them.
  * - Step 4 sends `find_project_autosave` with the canonical path that `load_project` answered,
  *   and decides with `chooseOpenEntry`. For rule 1 the project dialog asks: Continue Autosave
  *   reads the entry and opens its document with the file bound and the project modified, and
@@ -78,6 +79,8 @@ import type {
 import { normalizeAutosaveCommandError } from "@/features/recovery/autosaveValidation";
 import { generateClipId, runInImportLine } from "@/features/sequence/importClips";
 import { sequencePlayback } from "@/features/sequence/playback";
+import type { UnexportedSubtitles } from "@/features/speech/result/unexported";
+import { readUnexportedSubtitles } from "@/features/speech/result/unexportedNow";
 import type { SequenceSource } from "@/features/timeline/sequence";
 import {
   checkSequenceLoad,
@@ -95,6 +98,7 @@ import {
   confirmWorkToLose,
   hasWorkToLoseNow,
   type DropContentAnswer,
+  type DropContentLoss,
   type WorkToLoseRead,
 } from "./dropContent";
 import { directoryOfPath, fileNameOfPath, siblingPath } from "./paths";
@@ -253,13 +257,13 @@ export type OpenProjectResult =
    */
   | { readonly status: "stale" }
   /**
-   * Another dialog of the window was open at step 2, before the save prompt or after a save that
-   * the prompt ran, so the step changed nothing.
+   * Another dialog of the window was open at step 2, before the prompt or after a save that the
+   * prompt ran, so the step changed nothing.
    */
   | { readonly status: "blocked" }
   /**
-   * The save prompt of step 2 stopped the step. `saveError` is the error of the save that the
-   * prompt ran, for the caller to show, or null.
+   * The prompt of step 2 stopped the step. `saveError` is the error of the save that the prompt
+   * ran, for the caller to show, or null.
    */
   | { readonly status: "stopped"; readonly saveError: ProjectSaveError | null }
   /** The step failed, and the user closed the dialog that showed the error. */
@@ -281,7 +285,7 @@ export type RestoreProjectResult =
   | { readonly status: "blocked" }
   /** The match of the request did not hold, as for an open. */
   | { readonly status: "stale" }
-  /** The save prompt of step 2 stopped the restore, as for an open. */
+  /** The prompt of step 2 stopped the restore, as for an open. */
   | { readonly status: "stopped"; readonly saveError: ProjectSaveError | null }
   /** The restore failed, and the user closed the dialog that showed the error. */
   | { readonly status: "failed"; readonly error: OpenProjectError };
@@ -329,8 +333,8 @@ export interface ProjectOpenDependencies {
    * at the end of an autosave test that ended while no save step ran (`isRunning`).
    */
   readonly saveStep: Pick<ProjectSaveStep, "save" | "whenIdle" | "isRunning">;
-  /** Shows the save prompt (ADR 072, "Before the content is dropped"). */
-  readonly ask: () => Promise<DropContentAnswer>;
+  /** Shows the prompt that names `loss` (ADR 072, "Before the content is dropped"; ADR 095). */
+  readonly ask: (loss: DropContentLoss) => Promise<DropContentAnswer>;
   /**
    * True while another dialog of the window is open (step 2). The step tests it at the end of
    * each autosave test, in the same step as the read of the work to lose.
@@ -345,7 +349,7 @@ export interface ProjectOpenDependencies {
   readonly pickFile: (defaultDirectory: string | null) => Promise<string | null>;
   /**
    * Makes a waiting open step of the export stale (`staleExportOpenStep`, step 2). The step calls
-   * it before the save prompt, and again directly before the project dialog shows.
+   * it before the prompt, and again directly before the project dialog shows.
    */
   readonly staleExportOpenStep: () => void;
   readonly loadProject?: (path: string) => Promise<LoadProjectResult>;
@@ -366,6 +370,11 @@ export interface ProjectOpenDependencies {
    * that ended in the same step (ADR 089). Defaults to `hasWorkToLoseNow`.
    */
   readonly workToLose?: (holds: boolean) => boolean;
+  /**
+   * The subtitles that have changes that no file has now (ADR 095). Defaults to
+   * `readUnexportedSubtitles`.
+   */
+  readonly unexportedSubtitles?: () => UnexportedSubtitles;
   /** Stops the playback. Defaults to the pause of the sequence playback. */
   readonly pausePlayback?: () => void;
   /** Drops each seek that waits. Defaults to `sequencePlayback.dropNavigation`. */
@@ -733,6 +742,9 @@ export function createProjectOpenStep(
     dependencies.workToLose ??
     ((holds: boolean) =>
       hasWorkToLoseNow(holds, { timeline, audioOverrides, project }));
+  const unexportedSubtitles =
+    dependencies.unexportedSubtitles ??
+    (() => readUnexportedSubtitles({ timeline, media }));
   const pausePlayback =
     dependencies.pausePlayback ?? (() => sequencePlayback.store.getState().pause());
   const dropNavigation =
@@ -1174,9 +1186,13 @@ export function createProjectOpenStep(
           if (dependencies.isOtherDialogOpen()) {
             return { kind: "blocked" };
           }
-          return { kind: "read", workToLose: workToLose(holds) };
+          return {
+            kind: "read",
+            workToLose: workToLose(holds),
+            subtitles: unexportedSubtitles(),
+          };
         }),
-      // An Export request that started meanwhile would open its dialog over the save prompt.
+      // An Export request that started meanwhile would open its dialog over the prompt.
       beforeAsk: () => dependencies.staleExportOpenStep(),
       // A canceled open starts no save, whatever the prompt answers.
       isCanceled: () => !alive(current),
@@ -1192,10 +1208,11 @@ export function createProjectOpenStep(
     }
     const dontSave = question.dontSave;
 
-    // Steps 3 and 4. An Export request that started during the save prompt or its write can
+    // Steps 3 and 4. An Export request that started during the prompt or its write can
     // still wait for its turn, and it would open its dialog over the project dialog. So the step
     // makes a waiting open step of the export stale again, directly before the project dialog
-    // shows, in each path: with no prompt, after Don't Save, and after a save.
+    // shows, in each path: with no prompt, after Don't Save, after the primary button of the plain
+    // prompt, and after a save.
     dependencies.staleExportOpenStep();
     store.setState({
       phase: { kind: "loading" },
