@@ -1,6 +1,6 @@
 /**
  * The checked readers of the requests of the subtitle window and of their answers (ADR 094, "The
- * requests to the main window").
+ * requests to the main window"; ADR 095).
  *
  * Rust passes a request and an answer on as it gets them, and it checks only that each one is a JSON
  * object. So the main window checks the shape of a request, and the subtitle window the shape of an
@@ -21,7 +21,10 @@ import {
 import { SPEECH_ENGINES, SPEECH_LANGUAGES } from "../types";
 import {
   ORIGINAL_VIDEO_BLOCKS,
+  SUBTITLE_EDIT_BLOCKS,
   SUBTITLE_IMPORT_BLOCKS,
+  type SubtitleEditAnswer,
+  type SubtitleEditRequest,
   type SubtitleExportAnswer,
   type SubtitleExportRequest,
   type SubtitleImportAnswer,
@@ -93,11 +96,26 @@ function parseImportRequest(
   return cues === null ? null : { kind: "import", sourceId, cues, replaces };
 }
 
+function parseEditRequest(value: Record<string, unknown>): SubtitleEditRequest | null {
+  const { clipId, subtitles, startMs, endMs, text } = value;
+  return typeof clipId === "string" &&
+    isCount(subtitles) &&
+    isCount(startMs) &&
+    isCount(endMs) &&
+    isTextOrNull(text)
+    ? { kind: "edit", clipId, subtitles, startMs, endMs, text }
+    : null;
+}
+
 const REQUEST_READERS: {
   readonly [K in Kind]: (
     value: Record<string, unknown>,
   ) => Extract<SubtitlesRequest, { readonly kind: K }> | null;
-} = { export: parseExportRequest, import: parseImportRequest };
+} = {
+  export: parseExportRequest,
+  import: parseImportRequest,
+  edit: parseEditRequest,
+};
 
 const KINDS: ReadonlySet<unknown> = new Set(Object.keys(REQUEST_READERS));
 
@@ -223,12 +241,22 @@ function parseImportAnswer(
   }
 }
 
+function parseEditAnswer(
+  _request: SubtitleEditRequest,
+  { kind, revision }: Record<string, unknown>,
+): SubtitleEditAnswer | null {
+  if (kind === "edited") {
+    return isCount(revision) ? { kind, revision } : null;
+  }
+  return isOneOf(SUBTITLE_EDIT_BLOCKS, kind) ? { kind } : null;
+}
+
 const ANSWER_READERS: {
   readonly [K in Kind]: (
     request: Extract<SubtitlesRequest, { readonly kind: K }>,
     value: Record<string, unknown>,
   ) => SubtitlesAnswers[K] | null;
-} = { export: parseExportAnswer, import: parseImportAnswer };
+} = { export: parseExportAnswer, import: parseImportAnswer, edit: parseEditAnswer };
 
 /**
  * The answer of the JSON `value` to `request`, or null when it does not have the shape of an answer

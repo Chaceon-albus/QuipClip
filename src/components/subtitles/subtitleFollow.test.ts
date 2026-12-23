@@ -123,6 +123,33 @@ describe("the following of the current subtitle", () => {
     expect(scroll).toHaveBeenCalledOnce();
   });
 
+  it("starts again when a scroll to a field brings the current row into view", () => {
+    for (const view of ["part", "all"] as const) {
+      const { follow, scroll, scrollBy, page } = setUp();
+      scrollBy("none");
+      follow.fieldShown();
+      expect(page.follows).toBe(false);
+      page.view = view;
+      follow.fieldShown();
+      expect(page.follows, view).toBe(true);
+      expect(scroll).not.toHaveBeenCalled();
+    }
+  });
+
+  it("does not end with a scroll to a field, and a due scroll stays due", () => {
+    const { change, follow, scroll, page } = setUp();
+    change("all");
+    page.held = true;
+    page.view = "none";
+    follow.fieldShown();
+    expect(page.follows).toBe(true);
+    change("none");
+    follow.fieldShown();
+    page.held = false;
+    follow.rowReleased();
+    expect(scroll).toHaveBeenCalledOnce();
+  });
+
   it("starts again when the current subtitle moves to a row that is completely in view", () => {
     const { change, scroll, scrollBy, page } = setUp();
     scrollBy("none");
@@ -227,7 +254,7 @@ describe("the wait of the following", () => {
     endWait();
     expect(scroll).not.toHaveBeenCalled();
     page.held = false;
-    follow.menuClosed();
+    follow.rowReleased();
     expect(scroll).toHaveBeenCalledOnce();
   });
 
@@ -237,7 +264,7 @@ describe("the wait of the following", () => {
     follow.pointerMoved();
     change("none");
     page.held = false;
-    follow.menuClosed();
+    follow.rowReleased();
     expect(scroll).not.toHaveBeenCalled();
     endWait();
     expect(scroll).toHaveBeenCalledOnce();

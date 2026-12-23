@@ -154,8 +154,8 @@ export interface ShortcutSnapshot {
     | "currentSegmentId"
     | "selectedSegmentIds"
     | "pendingInPts"
-    | "canUndo"
-    | "canRedo"
+    | "nextUndo"
+    | "nextRedo"
   > & {
     /**
      * The clip whose source the preview attached (ADR 052). A program play reads it for a
@@ -1216,13 +1216,22 @@ export function planShortcutCommand(
       return planFinishSegmentCommand(snapshot, hasActiveSource);
 
     case "undo":
-      // Also on a sequence with no clip, as after Clear Timeline (ADR 072).
-      return canUndoEdit(hasActiveSource, timeline.clips.length === 0, timeline.canUndo)
+      // Also on a sequence with no clip, as after Clear Timeline (ADR 072), and for the edit of a
+      // subtitle while no preview is ready (ADR 095).
+      return canUndoEdit(
+        hasActiveSource,
+        timeline.clips.length === 0,
+        timeline.nextUndo,
+      )
         ? { kind: "undo" }
         : null;
 
     case "redo":
-      return canRedoEdit(hasActiveSource, timeline.clips.length === 0, timeline.canRedo)
+      return canRedoEdit(
+        hasActiveSource,
+        timeline.clips.length === 0,
+        timeline.nextRedo,
+      )
         ? { kind: "redo" }
         : null;
 

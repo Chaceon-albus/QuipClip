@@ -8,7 +8,9 @@
  * - No update goes while an open runs. When the open answers, one update goes if the list changed
  *   in that time.
  * - Several changes in one task give one update, because the read of the facts waits for a
- *   microtask.
+ *   microtask. `sendNow` does not wait. The answer to an edit needs a revision that no list from
+ *   before the edit has (ADR 095). While an open runs, the first list from after the edit is the next
+ *   one, so it goes after the open also when the subtitles changed back in that time.
  * - An update that finds no window ends the updates until the next open. The answer of an update
  *   from before a newer open is ignored.
  * - Each list has a higher revision than the list before it. Rust and the page of the window drop
@@ -87,6 +89,13 @@ export interface SubtitlesWindowSender {
    * takes none (`canJump`).
    */
   readonly jump: (jump: SubtitleJump) => void;
+  /**
+   * Sends the list now when it changed after the last one. Gives a revision: that list and each later one
+   * have the facts of now, or newer ones. While an open runs, a changed list goes at the end of the open.
+   * When the sender knows of no open window, it sends nothing and gives 0. It learns of the close of the window
+   * from the answer to its next message, so until then it gives a revision whose list no window takes.
+   */
+  readonly sendNow: () => number;
 }
 
 /** Creates the sender of the lists and of the current rows of one page. */
@@ -108,8 +117,9 @@ export function createSubtitlesWindowSender({
   // The last list, with its facts, or null while no window is open.
   let last: { readonly facts: SubtitleListFacts; readonly list: SubtitleList } | null =
     null;
-  // True after the update of the last list failed.
-  let hasListFailed = false;
+  // True when a list must go also with the facts of the last one: after the update of the last list
+  // failed, and after `sendNow` gave a revision above that of the list of the open that runs.
+  let mustSendList = false;
   let unsubscribe: (() => void) | null = null;
   let isScheduled = false;
   // The last current row that went, or null after it failed.
@@ -124,7 +134,7 @@ export function createSubtitlesWindowSender({
       videos: facts.videos,
     };
     last = { facts, list };
-    hasListFailed = false;
+    mustSendList = false;
     return list;
   };
 
@@ -157,7 +167,7 @@ export function createSubtitlesWindowSender({
     const list = makeList(facts);
     void takeAnswer(update(list), () => {
       // The failure of an older list does not count, because the last list replaces it.
-      hasListFailed ||= last?.list === list;
+      mustSendList ||= last?.list === list;
     });
   };
 
@@ -195,7 +205,7 @@ export function createSubtitlesWindowSender({
       return;
     }
     const facts = readFacts();
-    if (last === null || hasListFailed || !sameSubtitleListFacts(last.facts, facts)) {
+    if (last === null || mustSendList || !sameSubtitleListFacts(last.facts, facts)) {
       sendList(facts);
     }
     void sendCurrentRow();
@@ -240,6 +250,17 @@ export function createSubtitlesWindowSender({
       if (target !== null && clip !== undefined) {
         seek(clip.clipId, cueStartOf(target.row, clip.probe).target);
       }
+    },
+    sendNow: () => {
+      sendChange();
+      if (last === null) {
+        return 0;
+      }
+      const { facts, list } = last;
+      mustSendList ||=
+        state === "opening" && !sameSubtitleListFacts(facts, readFacts());
+      // The next list has at least the revision after the last one.
+      return list.revision + (mustSendList ? 1 : 0);
     },
   };
 }

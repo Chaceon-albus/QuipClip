@@ -30,6 +30,7 @@
 
 import type { AudioStreamOverride } from "@/features/media/audioStream";
 import type { ImportMediaResult } from "@/features/media/types";
+import { numberOfSubtitles } from "@/features/speech/result/number";
 import { resultOfSource } from "@/features/speech/result/result";
 import type { SpeechRecognitionResult } from "@/features/speech/result/types";
 import {
@@ -227,6 +228,7 @@ export function subtitleGroupsOf({
     room -= cues.length;
     groups.push({
       clipId,
+      subtitles: numberOfSubtitles(result),
       videoName,
       rows: cues.map((cue): SubtitleRow => ({
         startMs: cue.startMs,

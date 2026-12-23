@@ -1,6 +1,8 @@
 /**
  * Timeline store of a sequence of clips: the clips, the anchored segments, the pending In mark,
- * the selection, and the history of undo and redo (ADR 007, ADR 045, ADR 052).
+ * the selection, and the history of undo and redo (ADR 007, ADR 045, ADR 052). The history also
+ * holds the steps of other parts of the page, such as the edits of the subtitles, in one order with
+ * the edits of the timeline (ADR 095). The store knows only what Undo and Redo of such a step call.
  *
  * The truth is anchored: each boundary is a clip and a source PTS (ADR 052). The interface reads
  * a derived view in which the sequence is one virtual source (`virtualTime.ts`), under the field
@@ -36,6 +38,9 @@ import {
 } from "./sequence";
 import { checkSequenceLoad } from "./sequenceLoad";
 import type {
+  HistoryStepKind,
+  OutsideChange,
+  OutsideStep,
   SegmentEdge,
   TimelineState,
   TimelineStoreState,
@@ -82,25 +87,51 @@ export function singleClipIdOf(sourceId: string): string {
 }
 
 interface TimelineHistoryEntry {
-  clips: readonly Clip[];
-  sequenceSegments: readonly SequenceSegment[];
-  pendingIn: EditPoint | null;
+  readonly kind: "timeline";
+  readonly clips: readonly Clip[];
+  readonly sequenceSegments: readonly SequenceSegment[];
+  readonly pendingIn: EditPoint | null;
   /** The selection, which also gives the current segment (`selectionOf`). */
-  selectedSegmentIds: readonly string[];
+  readonly selectedSegmentIds: readonly string[];
+  /**
+   * The changes outside the timeline that belong to the same step (`joinClear`). Only the entry of a
+   * Clear Timeline has one.
+   */
+  readonly joined: readonly OutsideChange[];
 }
+
+/** A step of the history. The kinds are those of `HistoryStepKind`. */
+type HistoryStep =
+  TimelineHistoryEntry | { readonly kind: "outside"; readonly step: OutsideStep };
 
 /**
  * Captures the restorable state of one edit. Every push site uses this factory, so the
  * entry shape lives in one place.
  */
-function historyEntry(state: TimelineTruth & TimelineState): TimelineHistoryEntry {
+function historyEntry(
+  state: TimelineTruth & TimelineState,
+  joined: readonly OutsideChange[],
+): TimelineHistoryEntry {
   return {
+    kind: "timeline",
     clips: state.clips,
     sequenceSegments: state.sequenceSegments,
     pendingIn: state.pendingIn,
     selectedSegmentIds: state.selectedSegmentIds,
+    joined,
   };
 }
+
+/** The kind of the step that comes next from `stack`, or null for an empty one. */
+function nextKind(stack: readonly HistoryStep[]): HistoryStepKind | null {
+  return stack[stack.length - 1]?.kind ?? null;
+}
+
+/** The fields of the state that say which steps the history has. */
+type HistoryState = Pick<
+  TimelineState,
+  "canUndo" | "canRedo" | "nextUndo" | "nextRedo"
+>;
 
 /**
  * The two selection fields for a list of selected identifiers. Every write of the selection
@@ -162,8 +193,7 @@ function derive(
   | keyof TimelineTruth
   | "currentSegmentId"
   | "selectedSegmentIds"
-  | "canUndo"
-  | "canRedo"
+  | keyof HistoryState
   | "replacements"
 > {
   if (truth.clips.length === 0) {
@@ -308,8 +338,25 @@ export function createTimelineStore(
 ): StoreApi<TimelineStoreState> {
   const generateId = dependencies.generateId ?? generateSegmentId;
 
-  let undoStack: TimelineHistoryEntry[] = [];
-  let redoStack: TimelineHistoryEntry[] = [];
+  let undoStack: HistoryStep[] = [];
+  let redoStack: HistoryStep[] = [];
+  /** The changes that joined the `clearTimeline` that runs now, or null while none runs. */
+  let clearJoins: OutsideChange[] | null = null;
+
+  /**
+   * What the state says about the two stacks as they are now. Each write that comes with a change of a
+   * stack takes these fields from here.
+   */
+  const historyState = (): HistoryState => {
+    const nextUndo = nextKind(undoStack);
+    const nextRedo = nextKind(redoStack);
+    return {
+      canUndo: nextUndo !== null,
+      canRedo: nextRedo !== null,
+      nextUndo,
+      nextRedo,
+    };
+  };
 
   const emptyTruth: TimelineTruth = {
     clips: [],
@@ -334,8 +381,7 @@ export function createTimelineStore(
             TimelineState,
             | "selectedSegmentIds"
             | "currentSegmentId"
-            | "canUndo"
-            | "canRedo"
+            | keyof HistoryState
             | "replacements"
           >
         >,
@@ -363,7 +409,7 @@ export function createTimelineStore(
 
     /** Pushes the state before an edit, and clears the redo stack. */
     const pushHistory = (): void => {
-      undoStack.push(historyEntry(get()));
+      undoStack.push(historyEntry(get(), clearJoins ?? []));
       redoStack = [];
     };
 
@@ -417,8 +463,7 @@ export function createTimelineStore(
       pushHistory();
       write({
         sequenceSegments: replaceSegmentAt(state.sequenceSegments, index, moved),
-        canUndo: true,
-        canRedo: false,
+        ...historyState(),
       });
     };
 
@@ -460,8 +505,7 @@ export function createTimelineStore(
         sequenceSegments: [...state.sequenceSegments, completed],
         pendingIn: null,
         ...selectionOf(makeCurrent ? [completed.id] : []),
-        canUndo: true,
-        canRedo: false,
+        ...historyState(),
       });
       return true;
     };
@@ -506,13 +550,12 @@ export function createTimelineStore(
           state.clips.length === 0 && edited.clips.length > 0
             ? state.generation + 1
             : (extra.generation ?? state.generation),
-        canUndo: true,
-        canRedo: false,
+        ...historyState(),
       });
       return true;
     };
 
-    /** Restores a history entry over the current state. */
+    /** Restores a history entry over the current state. The two stacks changed before it. */
     const restore = (entry: TimelineHistoryEntry): void => {
       const state = get();
       const next: TimelineTruth = {
@@ -539,6 +582,7 @@ export function createTimelineStore(
           state.clips.length === 0 && entry.clips.length > 0
             ? state.generation + 1
             : state.generation,
+        ...historyState(),
       });
     };
 
@@ -551,8 +595,7 @@ export function createTimelineStore(
         initialTruth?.selectedSegmentIds ??
           (initialTruth?.currentSegmentId ? [initialTruth.currentSegmentId] : []),
       ),
-      canUndo: false,
-      canRedo: false,
+      ...historyState(),
       replacements: 0,
 
       showOnlySource: (source: SequenceSource | null) => {
@@ -567,8 +610,7 @@ export function createTimelineStore(
             clips: [],
             pendingIn: null,
             ...NO_SELECTION,
-            canUndo: false,
-            canRedo: false,
+            ...historyState(),
           });
           return;
         }
@@ -594,8 +636,7 @@ export function createTimelineStore(
           attachedClipId: clipId,
           ...NO_SELECTION,
           generation: state.generation + 1,
-          canUndo: false,
-          canRedo: false,
+          ...historyState(),
         });
       },
 
@@ -672,11 +713,45 @@ export function createTimelineStore(
         const state = get();
         // Each call counts, in the same change as the clear (`replacements`).
         const replacements = state.replacements + 1;
-        if (state.clips.length === 0 && state.sequenceSegments.length === 0) {
+        const joins: OutsideChange[] = [];
+        // The listeners of the store run during the write, and `joinClear` adds to this list then.
+        clearJoins = joins;
+        try {
+          if (state.clips.length > 0 || state.sequenceSegments.length > 0) {
+            applyClipEdit({ clips: [], sequenceSegments: [] }, { replacements });
+            return;
+          }
           set({ replacements });
+        } finally {
+          clearJoins = null;
+        }
+        // The timeline did not change. A change that joined the clear still needs its step.
+        if (joins.length > 0) {
+          undoStack.push(historyEntry(state, joins));
+          redoStack = [];
+          set(historyState());
+        }
+      },
+
+      joinClear: (change) => {
+        clearJoins?.push(change);
+      },
+
+      addOutsideStep: (step) => {
+        undoStack.push({ kind: "outside", step });
+        redoStack = [];
+        set(historyState());
+      },
+
+      removeOutsideSteps: (tag) => {
+        const stays = (entry: HistoryStep) =>
+          entry.kind !== "outside" || entry.step.tag !== tag;
+        if (undoStack.every(stays) && redoStack.every(stays)) {
           return;
         }
-        applyClipEdit({ clips: [], sequenceSegments: [] }, { replacements });
+        undoStack = undoStack.filter(stays);
+        redoStack = redoStack.filter(stays);
+        set(historyState());
       },
 
       loadSequence: (clips, sources, segments) => {
@@ -702,8 +777,7 @@ export function createTimelineStore(
           // Always a new generation, so each reader of `generation` and `sourceId` sees a new
           // sequence, also when the same file was on the sequence before (ADR 072).
           generation: get().generation + 1,
-          canUndo: false,
-          canRedo: false,
+          ...historyState(),
           replacements: get().replacements + 1,
         });
         return check;
@@ -762,7 +836,7 @@ export function createTimelineStore(
         const order = compareEditPoints(inPoint, outPoint, state.clips, sources);
         if (order !== null && order >= 0) {
           pushHistory();
-          write({ ...NO_SELECTION, pendingIn: inPoint, canUndo: true, canRedo: false });
+          write({ ...NO_SELECTION, pendingIn: inPoint, ...historyState() });
           return;
         }
         moveBoundary(current, "in", inPoint);
@@ -842,8 +916,7 @@ export function createTimelineStore(
             right,
             ...state.sequenceSegments.slice(index + 1),
           ],
-          canUndo: true,
-          canRedo: false,
+          ...historyState(),
         });
       },
 
@@ -908,8 +981,7 @@ export function createTimelineStore(
             target.index,
             withSegmentName(target.segment, name),
           ),
-          canUndo: true,
-          canRedo: false,
+          ...historyState(),
         });
       },
 
@@ -955,8 +1027,7 @@ export function createTimelineStore(
         write({
           sequenceSegments,
           ...selectionOf(selection),
-          canUndo: true,
-          canRedo: false,
+          ...historyState(),
         });
         return "reordered";
       },
@@ -976,8 +1047,7 @@ export function createTimelineStore(
             (segment) => !removed.has(segment.id),
           ),
           ...NO_SELECTION,
-          canUndo: true,
-          canRedo: false,
+          ...historyState(),
         });
       },
 
@@ -1024,9 +1094,19 @@ export function createTimelineStore(
         if (previous === undefined) {
           return;
         }
-        redoStack.push(historyEntry(get()));
+        if (previous.kind === "outside") {
+          redoStack.push(previous);
+          set(historyState());
+          previous.step.undo();
+          return;
+        }
+        redoStack.push(historyEntry(get(), previous.joined));
+        // The changes that joined a clear come first. So the listeners of the timeline find the clips
+        // and what belongs to them in one change.
+        for (const change of previous.joined) {
+          change.undo();
+        }
         restore(previous);
-        set({ canUndo: undoStack.length > 0, canRedo: true });
       },
 
       redo: () => {
@@ -1034,9 +1114,17 @@ export function createTimelineStore(
         if (next === undefined) {
           return;
         }
-        undoStack.push(historyEntry(get()));
+        if (next.kind === "outside") {
+          undoStack.push(next);
+          set(historyState());
+          next.step.redo();
+          return;
+        }
+        undoStack.push(historyEntry(get(), next.joined));
         restore(next);
-        set({ canUndo: true, canRedo: redoStack.length > 0 });
+        for (const change of next.joined) {
+          change.redo();
+        }
       },
 
       clearPendingIn: () => {
@@ -1050,8 +1138,7 @@ export function createTimelineStore(
           ...emptyTruth,
           generation: get().generation,
           ...NO_SELECTION,
-          canUndo: false,
-          canRedo: false,
+          ...historyState(),
         });
       },
     };

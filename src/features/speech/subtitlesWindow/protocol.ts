@@ -35,6 +35,7 @@ export interface WireSubtitleList {
   readonly truncated: boolean;
   readonly groups: readonly {
     readonly clipId: string;
+    readonly subtitles: number;
     readonly videoName: string | null;
     readonly rows: readonly WireSubtitleRow[];
   }[];
@@ -66,8 +67,9 @@ export function encodeSubtitleList(list: SubtitleList): WireSubtitleList {
   return {
     revision: list.revision,
     truncated: list.truncated,
-    groups: list.groups.map(({ clipId, videoName, rows }) => ({
+    groups: list.groups.map(({ clipId, subtitles, videoName, rows }) => ({
       clipId,
+      subtitles,
       videoName,
       rows: rows.map(({ startMs, endMs, label, text }) => [
         startMs,
@@ -104,9 +106,10 @@ function parseGroup(value: unknown): SubtitleGroup | null {
   if (!isRecord(value) || !Array.isArray(value.rows) || value.rows.length === 0) {
     return null;
   }
-  const { clipId, videoName } = value;
+  const { clipId, subtitles, videoName } = value;
   if (
     typeof clipId !== "string" ||
+    !isCount(subtitles) ||
     (videoName !== null && typeof videoName !== "string")
   ) {
     return null;
@@ -119,7 +122,7 @@ function parseGroup(value: unknown): SubtitleGroup | null {
     }
     rows.push(row);
   }
-  return { clipId, videoName, rows };
+  return { clipId, subtitles, videoName, rows };
 }
 
 function parseVideo(value: unknown): SubtitleVideo | null {

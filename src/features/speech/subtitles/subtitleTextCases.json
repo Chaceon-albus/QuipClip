@@ -1,0 +1,110 @@
+{
+  "description": "Shared samples of the clean text of a subtitle (rule 1 of \"The cues of the two formats\" of ADR 094). The vitest of cleanSubtitleText in text.test.ts and the test of clean_text in src-tauri/src/speech/subtitle_file/tests.rs run every case. A case gives its text as `text`, or as UTF-16 code units in `utf16` when the text holds a surrogate without its pair, which a Rust string cannot hold.",
+  "cases": [
+    { "name": "one line", "text": "Hello", "clean": "Hello" },
+    { "name": "two lines", "text": "one\ntwo", "clean": "one\ntwo" },
+    { "name": "empty", "text": "", "clean": "" },
+    {
+      "name": "only white space and line feeds",
+      "text": " \n\t\n \u3000",
+      "clean": ""
+    },
+    { "name": "a tab inside", "text": "a\tb", "clean": "a b" },
+    { "name": "two tabs inside", "text": "a\t\tb", "clean": "a  b" },
+    { "name": "a tab at each end", "text": "\ta\t", "clean": "a" },
+    {
+      "name": "spaces at each end of each line",
+      "text": "  a  \n  b  ",
+      "clean": "a\nb"
+    },
+    { "name": "spaces inside", "text": "a  b", "clean": "a  b" },
+    {
+      "name": "empty lines between, before and after",
+      "text": "\n\na\n\n \nb\n\n",
+      "clean": "a\nb"
+    },
+    { "name": "a line break of Windows", "text": "a\r\nb\r\n", "clean": "a\nb" },
+    { "name": "a carriage return alone", "text": "a\rb", "clean": "ab" },
+    {
+      "name": "a vertical tab and a form feed",
+      "text": "a\u000bb\u000cc",
+      "clean": "abc"
+    },
+    { "name": "NUL and ESC", "text": "a\u0000b\u001bc", "clean": "abc" },
+    { "name": "DEL", "text": "a\u007fb", "clean": "ab" },
+    {
+      "name": "NEL inside, which is a control character and also white space",
+      "text": "a\u0085b",
+      "clean": "ab"
+    },
+    { "name": "U+009F", "text": "a\u009fb", "clean": "ab" },
+    {
+      "name": "a line of only control characters",
+      "text": "a\n\u0001\u0002\nb",
+      "clean": "a\nb"
+    },
+    {
+      "name": "white space behind a control character",
+      "text": "a \u0007",
+      "clean": "a"
+    },
+    { "name": "a no-break space at each end", "text": "\u00a0a\u00a0", "clean": "a" },
+    { "name": "a no-break space inside", "text": "a\u00a0b", "clean": "a\u00a0b" },
+    {
+      "name": "ideographic spaces at each end",
+      "text": "\u3000你好\u3000",
+      "clean": "你好"
+    },
+    {
+      "name": "an ideographic space inside",
+      "text": "你\u3000好",
+      "clean": "你\u3000好"
+    },
+    {
+      "name": "U+1680, U+2003, U+202F and U+205F at the ends",
+      "text": "\u1680\u2003a\u202f\u205f",
+      "clean": "a"
+    },
+    {
+      "name": "U+2028 inside, which is no control character",
+      "text": "a\u2028b",
+      "clean": "a\u2028b"
+    },
+    { "name": "U+2028 and U+2029 at the ends", "text": "\u2028a\u2029", "clean": "a" },
+    {
+      "name": "U+FEFF at each end, which is no white space for Rust",
+      "text": "\ufeffa\ufeff",
+      "clean": "\ufeffa\ufeff"
+    },
+    { "name": "a line of only U+FEFF", "text": "a\n\ufeff", "clean": "a\n\ufeff" },
+    {
+      "name": "a zero-width space at each end",
+      "text": "\u200ba\u200b",
+      "clean": "\u200ba\u200b"
+    },
+    {
+      "name": "U+180E, which was white space before Unicode 6.3",
+      "text": "\u180ea",
+      "clean": "\u180ea"
+    },
+    { "name": "a soft hyphen", "text": "a\u00adb", "clean": "a\u00adb" },
+    {
+      "name": "an emoji with joiners",
+      "text": "👨\u200d👩\u200d👧 ",
+      "clean": "👨\u200d👩\u200d👧"
+    },
+    { "name": "a character outside the BMP", "text": " 𠀀 ", "clean": "𠀀" },
+    {
+      "name": "the marks of the two directions",
+      "text": "\u200fשלום\u200f",
+      "clean": "\u200fשלום\u200f"
+    },
+    {
+      "name": "a high surrogate without its pair",
+      "utf16": [97, 55357, 98],
+      "clean": "ab"
+    },
+    { "name": "a low surrogate without its pair", "utf16": [97, 56832], "clean": "a" },
+    { "name": "only a surrogate without its pair", "utf16": [55357], "clean": "" }
+  ]
+}

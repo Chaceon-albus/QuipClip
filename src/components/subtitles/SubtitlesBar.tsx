@@ -39,7 +39,10 @@ function VideoName({ name }: { name: string }) {
  * window"). `presentSubtitlesBar` says what the two buttons do. The bar is there in each phase of the
  * page, also while the page has no list, and it keeps its height.
  *
- * The controller of the page holds the open menu, because the page takes no key while a menu is open.
+ * The controller of the page holds the open menu, because the page takes no key while a menu is open. It
+ * also starts each task, because a task waits for the edit before it (ADR 095, "The order"). `files` only
+ * says whether a task runs.
+ *
  * `onMenuClosed` gives the focus back when a menu closes. A press of the pointer on Import… with no
  * menu leaves the focus where it is, so the keys still go to the list.
  */
@@ -51,7 +54,7 @@ export function SubtitlesBar({
   onMenuClosed,
 }: {
   controller: SubtitlesWindowController;
-  files: SubtitleFilesController;
+  files: Pick<SubtitleFilesController, "store">;
   importRef: RefObject<HTMLButtonElement | null>;
   exportRef: RefObject<HTMLButtonElement | null>;
   onMenuClosed: () => void;
@@ -82,10 +85,8 @@ export function SubtitlesBar({
   };
 
   /** The choice of an item of `menu`. */
-  const choose = (menu: SubtitlesBarMenu, action: () => Promise<void>) => () => {
-    controller.chooseFromBarMenu(menu, () => {
-      void action();
-    });
+  const choose = (menu: SubtitlesBarMenu, action: () => void) => () => {
+    controller.chooseFromBarMenu(menu, action);
   };
 
   const importLabel = (
@@ -104,26 +105,26 @@ export function SubtitlesBar({
         </DropdownMenuLabel>
       )}
       <DropdownMenuItem
-        onSelect={choose("export", () =>
-          files.exportAs({
+        onSelect={choose("export", () => {
+          controller.exportAs({
             kind: "export",
             form: "originalVideo",
             sourceId,
             format: "srt",
-          }),
-        )}
+          });
+        })}
       >
         {t("subtitlesWindow.exportMenu.originalVideoSrt")}
       </DropdownMenuItem>
       <DropdownMenuItem
-        onSelect={choose("export", () =>
-          files.exportAs({
+        onSelect={choose("export", () => {
+          controller.exportAs({
             kind: "export",
             form: "originalVideo",
             sourceId,
             format: "json",
-          }),
-        )}
+          });
+        })}
       >
         {t("subtitlesWindow.exportMenu.originalVideoJson")}
       </DropdownMenuItem>
@@ -146,7 +147,9 @@ export function SubtitlesBar({
                 key={video.sourceId}
                 aria-label={video.name}
                 title={video.name}
-                onSelect={choose("import", () => files.importFor(video))}
+                onSelect={choose("import", () => {
+                  controller.importFor(video);
+                })}
               >
                 <VideoName name={video.name} />
               </DropdownMenuItem>
@@ -162,7 +165,7 @@ export function SubtitlesBar({
           onMouseDown={preventFocusOnMouseDown}
           onClick={() => {
             if (importFrom !== null) {
-              void files.importFor(importFrom.video);
+              controller.importFor(importFrom.video);
             }
           }}
         >
@@ -179,9 +182,9 @@ export function SubtitlesBar({
         </DropdownMenuTrigger>
         <DropdownMenuContent {...contentProps}>
           <DropdownMenuItem
-            onSelect={choose("export", () =>
-              files.exportAs({ kind: "export", form: "editedVideo" }),
-            )}
+            onSelect={choose("export", () => {
+              controller.exportAs({ kind: "export", form: "editedVideo" });
+            })}
           >
             {t("subtitlesWindow.exportMenu.editedVideo")}
           </DropdownMenuItem>

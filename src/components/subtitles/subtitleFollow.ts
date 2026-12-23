@@ -12,9 +12,9 @@
  *
  * `scrollWhenFree` is the one place where the list scrolls by itself. It does nothing while the
  * list is not measured, because the row can be at another place than the estimated heights say. It
- * does not scroll while the menu of a row is open, while the user scrolls, and for
- * `POINTER_WAIT_MS` after the last move or press of the pointer. The end of each of these calls it
- * again, and it acts on the row that is current then.
+ * does not scroll while the menu of a row is open, while the field of a row is open (ADR 095), while
+ * the user scrolls, and for `POINTER_WAIT_MS` after the last move or press of the pointer. The end of
+ * each of these calls it again, and it acts on the row that is current then.
  *
  * The module has no React and no DOM. It does not know the row: `rowView` and `scrollToRow` act on
  * the row that is current at the time of the call.
@@ -36,7 +36,7 @@ export interface SubtitleFollowDependencies {
   readonly isMeasured: () => boolean;
   /** Scrolls to the current row. */
   readonly scrollToRow: () => void;
-  /** True while the menu of a row is open, and while the user scrolls. */
+  /** True while the menu or the field of a row is open, and while the user scrolls. */
   readonly isHeld: () => boolean;
   /** Receives each change of the answer to "does the list follow?". It is true at the start. */
   readonly onChange: (follows: boolean) => void;
@@ -50,13 +50,18 @@ export interface SubtitleFollow {
   readonly userMoved: () => void;
   /**
    * Looks at the row again: at the end of a scroll of the user, and during it when the list is
-   * measured again.
+   * measured again. A due scroll stays due.
    */
   readonly lookAgain: () => void;
+  /**
+   * Reports that the list scrolled to show the field of a row (ADR 095). Such a scroll can bring the
+   * current row into view, and the list then follows again. It never ends the following.
+   */
+  readonly fieldShown: () => void;
   /** Reports a move or a press of the pointer in the list. */
   readonly pointerMoved: () => void;
-  /** Reports that the menu of a row closed. */
-  readonly menuClosed: () => void;
+  /** Reports that the menu or the field of a row closed. */
+  readonly rowReleased: () => void;
   /** Reports that the list is measured again, and that the user does not scroll. */
   readonly measured: () => void;
   /** Goes to the current row at once, and follows from there: the button. */
@@ -102,7 +107,8 @@ export function createSubtitleFollow({
 
   /**
    * This look does not wait for the measured heights. In a scroll, the list looks again when it is
-   * measured (`lookAgain`). After a key, no second look comes, so an estimate can decide.
+   * measured (`lookAgain`). After a key and after a scroll to a field, no second look comes, so an
+   * estimate can decide.
    */
   const userMoved = (): void => {
     const view = rowView();
@@ -130,6 +136,11 @@ export function createSubtitleFollow({
       }
       scrollWhenFree();
     },
+    fieldShown: () => {
+      if (mode === "away") {
+        userMoved();
+      }
+    },
     pointerMoved: () => {
       stopWaiting?.();
       stopWaiting = schedule(() => {
@@ -137,7 +148,7 @@ export function createSubtitleFollow({
         scrollWhenFree();
       }, POINTER_WAIT_MS);
     },
-    menuClosed: scrollWhenFree,
+    rowReleased: scrollWhenFree,
     measured: scrollWhenFree,
     show: () => {
       // The scroll can also find such a scroll of the user, and the click comes after it.

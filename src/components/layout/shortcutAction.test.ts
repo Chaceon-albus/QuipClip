@@ -37,8 +37,8 @@ function snapshotOf(playback: Partial<ShortcutSnapshot["playback"]> = {}) {
       currentSegmentId: null,
       selectedSegmentIds: [],
       pendingInPts: null,
-      canUndo: true,
-      canRedo: true,
+      nextUndo: "timeline",
+      nextRedo: "timeline",
     },
     viewport: { zoom: 1, maxZoom: 8 },
   } satisfies ShortcutSnapshot;

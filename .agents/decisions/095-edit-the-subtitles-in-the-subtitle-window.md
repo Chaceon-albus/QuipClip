@@ -36,16 +36,27 @@ with the cursor at its end. The time of the row stays. The row grows with the te
 - While an input method composes a text, Enter and Escape belong to the input method.
 - Each other key belongs to the field, so the page sends no action to the main window. Undo and Redo then
   act on the typing.
-- The field also saves when the focus goes to another part of the window, and when a scroll takes the row
-  out of the document.
+- The field also saves when the focus goes to another part of the window, and when a scroll of the user
+  takes the row out of the document. When a new size of the window or of a row does that, the list goes back
+  to the row. The user can be in the middle of the text then, and a field with no text deletes the subtitle.
 - When the text did not change, the field closes and sends nothing.
 - When the window loses the focus, the field stays open. The user can play the video in the main window and
   come back.
 
 One field is open at a time. After it closes, the list has the focus again, unless the user moved the focus.
 
+**The pointer.** A press of the left or of the right button on a row selects that row at once, and it saves
+an open field. The rows can move between the press and the release, because an answer or a new list can come
+in that time. On Windows, the menu of a right click opens at the release. So that menu is for the subtitle of
+the press, and a double click goes to the subtitle of its first press. When the list does not have that
+subtitle any more, no menu opens, and the double click does nothing. A menu that a key or a finger opens has
+no such press, so it is for the subtitle at its place.
+
 **The playback and the list.** An edit does not change the playback. While the field is open, the list does
-not scroll by itself, as while the menu of a row is open (ADR 091).
+not scroll to the current subtitle, as while the menu of a row is open (ADR 091). It scrolls only to keep the
+field in view. When such a scroll brings a part of the current row into view, the list follows again. It never
+ends the following. The button that goes to the current subtitle is not there, because it can cover a field in
+the last row.
 
 **The same cue.** Each recognition and each import gives its subtitles a number. An edit, an Undo and a Redo
 keep it. (The number in the question of an import is another one. It names one stored result, so each edit
@@ -56,11 +67,12 @@ another audio track, or of a later recognition, that have a cue with the same ti
 While the field is open, it stays on the same cue, with the text that the user typed. An Undo in the main
 window can change the text of that cue in the meantime. A save of the field then still writes the text of
 the field, as one more step, so Undo gives the other text back. When a new list does not have that cue, the
-field closes, and a notice says that the subtitle is gone.
+field closes and the typed text goes away with it. When that text was new, a notice says that QuipClip could
+not change the subtitle. The notice says only what happened, because an Undo can bring the row back.
 
 **A deletion** asks no question, because Undo brings the subtitle back. A key that the user holds deletes one
-subtitle. When the answer or the new list comes, the next row gets the selection, or the row before it when
-the deleted row was the last one.
+subtitle. When the answer or the new list comes, the next row that is left gets the selection. When no row
+is left after the deleted one, the nearest row before it gets the selection.
 
 ### The change in the main window
 
@@ -101,9 +113,16 @@ An import has no such rule (ADR 094). Its cues are in a file, and the user can i
 
 - After Enter, the field takes no input until the answer comes. `edited` closes it, and the row shows the new
   text from that moment.
-- `gone` closes the field, and the notice says that the subtitle is gone.
+- `edited` has a revision. The main window made each list with that revision, or with a higher one, after the
+  change. It sends the first of these lists before it answers. While it opens the subtitle window or brings it
+  forward, it sends no list (ADR 091), so that list goes after the open. When the answer comes before the list,
+  the page shows the change itself until the list comes. It drops each older list, because an older list would
+  take the change back for a moment. When the user closed the subtitle window in the meantime, no page reads
+  the answer, so its revision says nothing.
+- `gone` closes the field, and the notice says that the row of the subtitle was removed from the list.
 - After `tooLong` and `busy`, and after a request that failed, the field stays open with the typed text. The
   notice of ADR 094 gives the reason. When the row is no longer in the document, the list goes back to it.
+  When the list does not have the cue any more, the field closes too.
 - A deletion that gets one of these three answers changes nothing, and the notice gives the reason.
 - The new list can come before the answer. When it does not have the cue of the edit that runs, no notice
   comes, because the answer decides.
@@ -112,6 +131,22 @@ An import has no such rule (ADR 094). Its cues are in a file, and the user can i
 arrive before the edit that the user made first, and it would undo another step. While an edit or a deletion
 runs, each later request of the page waits for its answer: a jump, an action, an edit, a deletion, an import
 and an export. After `edited`, they run in their order. After another answer, the page drops them.
+
+A key acts on the subtitle that is selected at the press, also when its request waits. When the list still
+has that subtitle and a deletion of it did not end yet, the key acts on the one that gets the selection after
+it. So three quick presses of `Delete` delete three subtitles.
+
+An `F2` that waits opens the field only after the answer. Until then, a key without Ctrl or Cmd does nothing,
+because the user can already mean it for the text. Without this rule, a Backspace would delete the subtitle.
+A press of the pointer on a row, a menu that opens, and a later request drop the open of that field.
+
+A jump names a row of one list, and the main window takes it only for its newest list (ADR 091). So a jump
+after an edit also waits for the list that has the edit, and the requests after the jump wait with it. When
+that list does not come in one second, the page drops the jump and goes on.
+
+While an import or an export runs, the page starts no edit and no deletion. The two items of the menu are
+then disabled. When the turn of a deletion that waits comes in that time, the deletion does nothing, and the
+page drops the requests after it. The user made them for a list without that subtitle.
 
 ### Undo and Redo
 
@@ -173,7 +208,10 @@ fails, the changes still count as changes that no file has, so the prompt still 
 - ADR 052 and ADR 091: Undo of Clear Timeline also brings the subtitles back.
 - ADR 085 and ADR 091: an edit of the text of a cue, and the deletion of a cue, are now in scope.
 - ADR 091: the menu of a subtitle has three items. `F2`, `Delete` and `Backspace` belong to the list. An open
-  field is one more reason for the list not to scroll by itself.
+  field is one more reason for the list not to scroll by itself. A new list that comes while the page waits
+  for its own edit does not close an open menu. A right click on another row saves the field and opens the
+  menu, and the list with that edit would close it at once. The menu closes when the new list does not have
+  its subtitle.
 - ADR 094: `ask_main_window` has the requests `edit` and `exported`. The answer to an export has a number.
   The answer that starts the question of an import says whether the subtitles have changes that no file has.
 

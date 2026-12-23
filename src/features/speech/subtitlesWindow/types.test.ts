@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { SHORTCUT_ACTIONS } from "@/components/layout/shortcutBindings";
+import { encodeSubtitleList } from "./protocol";
 import {
   BACKEND_SUBTITLES_WINDOW_ERROR_CODES,
   MAX_SUBTITLE_ROWS,
@@ -29,6 +30,17 @@ function readRustEnum(name: string): string[] {
   expect(body).not.toBeNull();
   const variants = body![1].matchAll(/^ {4}([A-Z][A-Za-z]+),$/gm);
   return Array.from(variants, (match) => match[1][0].toLowerCase() + match[1].slice(1));
+}
+
+/** Reads the names of the fields of the Rust struct `name` of a list, in the camel case of the JSON. */
+function readRustFields(name: string): string[] {
+  const body = new RegExp(`\\npub struct ${name} \\{\\n([\\s\\S]*?)\\n\\}\\n`).exec(
+    readRust("commands/subtitles_window/list.rs"),
+  );
+  expect(body).not.toBeNull();
+  return Array.from(body![1].matchAll(/^ {4}pub ([a-z_]+):/gm), (match) =>
+    match[1].replace(/_([a-z])/g, (_match, letter: string) => letter.toUpperCase()),
+  );
 }
 
 /** Reads the limit `name` of a list, such as `100_000`. */
@@ -62,6 +74,19 @@ describe("the types of the subtitle window (ADR 091)", () => {
     expect(SUBTITLES_SHORTCUT_ACTIONS.filter((name) => !known.includes(name))).toEqual(
       [],
     );
+  });
+
+  it("writes the fields of a list that the Rust types have", () => {
+    // Rust refuses a key that it does not know, and a list without a key that is not optional.
+    const wire = encodeSubtitleList({
+      revision: 1,
+      truncated: false,
+      groups: [{ clipId: "a", subtitles: 1, videoName: null, rows: [] }],
+      videos: [{ sourceId: "a", name: "a.mp4", hasSubtitles: false }],
+    });
+    expect(Object.keys(wire)).toEqual(readRustFields("SubtitleList"));
+    expect(Object.keys(wire.groups[0])).toEqual(readRustFields("SubtitleGroup"));
+    expect(Object.keys(wire.videos[0])).toEqual(readRustFields("SubtitleVideo"));
   });
 
   it("has the limits that Rust checks", () => {

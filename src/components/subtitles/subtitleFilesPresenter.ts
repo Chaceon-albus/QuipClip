@@ -43,11 +43,11 @@ export interface SubtitleFilesText {
   readonly values?: MessageValues;
 }
 
-/** What the notice shows. */
-export interface SubtitleFilesNoticeView {
+/** What the notice shows. An edit has the same notice (`subtitleEditPresenter.ts`). */
+export interface SubtitlesNoticeView {
   /** `success` is a status, and `failure` is an alert. */
   readonly tone: "success" | "failure";
-  /** The first line of a failure, or null for a success. */
+  /** The first line of a failure, or null when the sentences after it say all. */
   readonly title: SubtitleFilesText | null;
   /** The sentences after it, at least one. */
   readonly texts: readonly SubtitleFilesText[];
@@ -105,15 +105,15 @@ export const SUBTITLE_REQUEST_ERROR_KEYS: Readonly<
 /** The message for work of the main window that failed. */
 export const SUBTITLE_WORK_FAILED_KEY = "subtitleRequestError.workFailed";
 
-/** The view of a failure with its messages and its diagnostic. */
-function failureView(
-  titleKey: string,
+/** The view of a failure with its title, its messages and its diagnostic. */
+export function failureView(
+  titleKey: string | null,
   messageKeys: readonly string[],
   detail: string | null,
-): SubtitleFilesNoticeView {
+): SubtitlesNoticeView {
   return {
     tone: "failure",
-    title: { key: titleKey },
+    title: titleKey === null ? null : { key: titleKey },
     texts: messageKeys.map((key) => ({ key })),
     path: null,
     // An empty diagnostic says nothing.
@@ -121,7 +121,7 @@ function failureView(
   };
 }
 
-function presentImportFailure(failure: SubtitleImportFailure): SubtitleFilesNoticeView {
+function presentImportFailure(failure: SubtitleImportFailure): SubtitlesNoticeView {
   const failed = (key: string, detail: string | null) =>
     failureView("subtitleImportError.title", [key], detail);
   const unconfirmed = (key: string, detail: string | null) =>
@@ -172,7 +172,7 @@ function exportFailureOf(
 /** What the notice shows for the end `notice` of a task. */
 export function presentSubtitleFilesNotice(
   notice: SubtitleFilesNotice,
-): SubtitleFilesNoticeView {
+): SubtitlesNoticeView {
   switch (notice.kind) {
     case "imported": {
       const { count, leftOut } = notice;

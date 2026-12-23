@@ -9,7 +9,13 @@ import {
   OVERSCAN_PX,
   type SubtitleListPort,
 } from "./subtitleListViewport";
-import { testGroup, testList, testRow, testRows } from "./subtitlesTestSupport";
+import {
+  MAX_PASSES,
+  testGroup,
+  testList,
+  testRow,
+  testRows,
+} from "./subtitlesTestSupport";
 
 /** The estimate of the height of a row with a short text. */
 const ESTIMATE = 32;
@@ -60,6 +66,9 @@ function setUp(heightOf: (item: number) => number = unevenHeight) {
     passes = 0;
     while (drawn !== viewport.getView()) {
       passes += 1;
+      if (passes > MAX_PASSES) {
+        throw new Error("The passes do not end.");
+      }
       drawn = viewport.getView();
       scrollTop = limit(scrollTop);
       viewport.committed(drawn);
@@ -543,6 +552,30 @@ describe("a new size", () => {
     expectFilled(page);
   });
 
+  it("draws the items at the scroll event that comes before the report of the size", () => {
+    const page = setUp();
+    page.show([testGroup("a", testRows(1000, "Yes."))]);
+    page.size.height = 3000;
+    page.scrollTo(100);
+    expectFilled(page);
+  });
+
+  it("keeps a place that waits for the commit when another size comes before it", () => {
+    const page = setUp(() => ESTIMATE);
+    page.show([testGroup("a", testRows(1000, "Yes."))]);
+    page.scrollTo(9000);
+    page.settle();
+    const [first] = page.visible();
+    const place = page.place(first);
+    // The rows above the visible part get other heights, for example after a font loaded.
+    page.measured.heightOf = (item) => (item < first ? ESTIMATE + 8 : ESTIMATE);
+    page.viewport.resized();
+    page.size.height += 100;
+    page.viewport.resized();
+    page.draw();
+    expect(page.place(first)).toBe(place);
+  });
+
   it("draws more items in a higher window", () => {
     const page = setUp();
     page.show([testGroup("a", testRows(1000, "Yes."))]);
@@ -682,6 +715,71 @@ describe("reveal", () => {
   });
 });
 
+describe("revealPart", () => {
+  const HIGH = 900;
+  /** A page whose row 40 is three times as high as the window. */
+  const setUpHighRow = (rows = 100) => {
+    const page = setUp((item) => (item === 40 ? HIGH : ESTIMATE));
+    page.show([testGroup("a", testRows(rows, "Yes."))]);
+    return {
+      ...page,
+      revealPart: (start: number, end: number) => {
+        page.viewport.revealPart(40, start, end);
+        page.draw();
+      },
+    };
+  };
+
+  it("shows a part of a row that is higher than the window by the smallest distance", () => {
+    const page = setUpHighRow();
+    page.reveal(40);
+    expect(page.place(40)).toBe(0);
+    page.revealPart(500, 532);
+    expect(page.place(40)).toBe(300 - 532);
+    // This part is in view now.
+    page.setScrollTop.mockClear();
+    page.revealPart(400, 432);
+    expect(page.setScrollTop).not.toHaveBeenCalled();
+    page.revealPart(100, 132);
+    expect(page.place(40)).toBe(-100);
+  });
+
+  it("finds the part from a far place, and in a row that grew since the last pass", () => {
+    const page = setUpHighRow();
+    page.revealPart(HIGH - 32, HIGH);
+    // The estimates of the way there decide at which edge the part is.
+    const place = page.place(40) ?? NaN;
+    expect(place + HIGH - 32).toBeGreaterThanOrEqual(0);
+    expect(place + HIGH).toBeLessThanOrEqual(300);
+    page.revealPart(0, 32);
+    page.revealPart(HIGH - 32, HIGH);
+    expect(page.place(40)).toBe(300 - HIGH);
+    // The user typed a line, and the document already has its height.
+    page.measured.heightOf = (item) => (item === 40 ? HIGH + 20 : ESTIMATE);
+    page.revealPart(HIGH - 12, HIGH + 20);
+    expect(page.place(40)).toBe(300 - HIGH - 20);
+  });
+
+  it("publishes no view without the row, also when the row lost its height", () => {
+    const page = setUpHighRow(1000);
+    page.reveal(40);
+    // The user typed 1000 lines.
+    page.measured.heightOf = (item) => (item === 40 ? 20_000 : ESTIMATE);
+    page.revealPart(19_968, 20_000);
+    const publications: (readonly [number, number])[] = [];
+    page.viewport.subscribe(() => {
+      const { first, end } = page.viewport.getView();
+      publications.push([first, end]);
+    });
+    // The user removed the text. At the old scroll position, the row would be out of the document.
+    page.measured.heightOf = () => ESTIMATE;
+    page.revealPart(0, 32);
+    expect(publications).not.toEqual([]);
+    expect(publications.filter(([first, end]) => first > 40 || end <= 40)).toEqual([]);
+    expect(page.place(40)).toBe(0);
+  });
+});
+
 describe("a key while the user scrolls", () => {
   /** Scrolls down with the wheel, and presses Home while the momentum still runs. */
   const pressHomeInMomentum = () => {
@@ -728,6 +826,59 @@ describe("a key while the user scrolls", () => {
     page.show([testGroup("a", testRows(5000, "Yes."), "a.mp4")]);
     page.settle();
     expect(page.scrollTop()).toBe(120);
+  });
+
+  it.each([
+    ["the row", 0],
+    ["another row", 100],
+  ])("does not show the row again after a scroll to a part of %s", (_, row) => {
+    const page = pressHomeInMomentum();
+    expect(page.viewport.revealPart(row, 0, ESTIMATE)).toBe(true);
+    page.draw();
+    // This scroll is the end of the one of the user.
+    expect(page.isSettling()).toBe(false);
+    expect(page.viewport.isScrolling()).toBe(false);
+    expect(page.viewport.isMovedByUser()).toBe(false);
+    // The name of the video is the first item.
+    const place = page.place(row + 1) ?? NaN;
+    expect(place).toBeGreaterThanOrEqual(0);
+    expect(place + ESTIMATE).toBeLessThanOrEqual(300);
+    // The momentum goes on.
+    const top = page.scrollTop();
+    page.wheelBy(200);
+    page.settle();
+    expect(page.scrollTop()).toBe(top + 200);
+  });
+
+  it("does not show the row again when a part of another row is in view", () => {
+    const page = pressHomeInMomentum();
+    expect(page.viewport.revealPart(5, 0, ESTIMATE)).toBe(false);
+    page.settle();
+    expect(page.scrollTop()).toBe(120);
+  });
+
+  it("shows the row again when a part of it was in view", () => {
+    const page = setUp();
+    page.show([testGroup("a", testRows(5000, "Yes."))]);
+    page.scrollTo(20_000);
+    page.reveal(0);
+    expect(page.viewport.revealPart(0, 0, ESTIMATE)).toBe(false);
+    expect(page.isSettling()).toBe(true);
+    page.wheelBy(200);
+    page.settle();
+    expect(page.place(0)).toBe(0);
+  });
+
+  it("keeps a part in view at the end of the scroll when the row is higher than the window", () => {
+    const page = setUp((item) => (item === 40 ? 900 : ESTIMATE));
+    page.show([testGroup("a", testRows(100, "Yes."))]);
+    page.scrollTo(2000);
+    page.reveal(40);
+    expect(page.isSettling()).toBe(true);
+    page.viewport.revealPart(40, 868, 900);
+    page.draw();
+    page.settle();
+    expect(page.place(40)).toBe(300 - 900);
   });
 
   it("does not bring a row back when the list was at rest", () => {
@@ -871,6 +1022,62 @@ describe("the report of a scroll of the user", () => {
     page.settle();
     expect(page.viewport.isScrolling()).toBe(false);
     expect(events).toEqual(["moved part", "moved none", "stopped none"]);
+  });
+
+  it("says who moved the list last: the user, or a new size or a new list", () => {
+    const { page } = setUpWatch();
+    const { viewport, size } = page;
+    expect(viewport.isMovedByUser()).toBe(false);
+    page.wheelBy(500);
+    expect(viewport.isMovedByUser()).toBe(true);
+    // The items of a scroll report their size too, and the list keeps its own.
+    page.resize(size.width, size.height);
+    expect(viewport.isMovedByUser()).toBe(true);
+    for (const change of [
+      () => {
+        page.resize(size.width, size.height + 1);
+      },
+      () => {
+        page.resize(size.width - 1, size.height);
+      },
+      () => {
+        page.show([testGroup("a", testRows(4000, "Yes."))]);
+      },
+      page.settle,
+    ]) {
+      change();
+      expect(viewport.isMovedByUser()).toBe(false);
+      page.wheelBy(10);
+      expect(viewport.isMovedByUser()).toBe(true);
+    }
+    // The scroll event of a new size comes before the report of that size.
+    size.height += 500;
+    page.wheelBy(-10);
+    expect(viewport.isScrolling()).toBe(true);
+    expect(viewport.isMovedByUser()).toBe(false);
+  });
+
+  it("does not come for a move of the web view that a new size caused", () => {
+    const { page, events } = setUpWatch();
+    const { viewport, size } = page;
+    // The scroll event comes before the report of the new size.
+    size.height += 500;
+    page.scrollTo(100);
+    expect(events).toEqual([]);
+    expect(viewport.isScrolling()).toBe(false);
+    // The commit of a scroll of the user takes the next size, before the scroll event of that size.
+    page.moveElement(9000);
+    viewport.scrolled();
+    size.height += 500;
+    page.moveElement(8000);
+    page.draw();
+    viewport.scrolled();
+    expect(events).toEqual(["moved none"]);
+    expect(viewport.isMovedByUser()).toBe(false);
+    // The next scroll is one of the user.
+    page.wheelBy(10);
+    expect(events).toHaveLength(2);
+    expect(viewport.isMovedByUser()).toBe(true);
   });
 
   it("does not come for a scroll of the module", () => {

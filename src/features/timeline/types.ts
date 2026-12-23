@@ -1,7 +1,7 @@
 /**
  * Domain types, store state, and action signatures for the timeline of a sequence of clips.
  *
- * See ADR 002, ADR 003, ADR 007, ADR 010 and ADR 052.
+ * See ADR 002, ADR 003, ADR 007, ADR 010, ADR 052 and ADR 095.
  * The truth is anchored: each boundary is a clip and a source PTS (ADR 052). The interface reads
  * a derived view in which the sequence is one virtual source (`virtualTime.ts`). With one clip,
  * a virtual PTS is the source PTS of that clip.
@@ -49,6 +49,29 @@ export interface TimelineTruth {
    * revision key changes with it, so the view state of a new sequence starts fresh.
    */
   readonly generation: number;
+}
+
+/**
+ * The kind of a step of the history of Undo and Redo (ADR 095).
+ *
+ * - `timeline`: an edit of the clips or of the segments, which the store holds as a snapshot.
+ * - `outside`: a change of something that this store does not hold, such as the text of a subtitle.
+ *   Its Undo and its Redo change nothing of the timeline (`OutsideStep`).
+ */
+export type HistoryStepKind = "timeline" | "outside";
+
+/** A change of something that the timeline store does not hold. The owner of that thing gives it. */
+export interface OutsideChange {
+  /** Takes the change back. */
+  readonly undo: () => void;
+  /** Makes the change again. */
+  readonly redo: () => void;
+}
+
+/** A change that is a step of the history of its own (`addOutsideStep`). */
+export interface OutsideStep extends OutsideChange {
+  /** Names the thing that the change is about. `removeOutsideSteps` removes all steps of one tag. */
+  readonly tag: string;
 }
 
 /**
@@ -106,14 +129,25 @@ export interface TimelineState extends TimelineTruth {
   readonly selectedSegmentIds: readonly string[];
 
   /**
-   * True if there is an edit action in history available to undo.
+   * True if there is a step in history available to undo. It is true exactly while `nextUndo` is
+   * not null.
    */
   readonly canUndo: boolean;
 
   /**
-   * True if there is an undone edit action available to redo.
+   * True if there is an undone step available to redo. It is true exactly while `nextRedo` is not
+   * null.
    */
   readonly canRedo: boolean;
+
+  /**
+   * The kind of the step that Undo takes back next, or null with none. Undo of an `outside` step
+   * needs no preview (`canUndoEdit`).
+   */
+  readonly nextUndo: HistoryStepKind | null;
+
+  /** The kind of the step that Redo makes again next, or null with none. */
+  readonly nextRedo: HistoryStepKind | null;
 
   /**
    * Counts the calls that replace or clear the whole sequence: each `loadSequence` that loads,
@@ -170,9 +204,35 @@ export interface TimelineActions {
 
   /**
    * Removes every clip and every segment, with one history entry (ADR 052). Each call adds one
-   * to `replacements`, also a call that finds no clip and no segment and changes nothing else.
+   * to `replacements`, also a call that finds no clip and no segment and changes nothing else. Such
+   * a call adds a history entry only when a change joined it (`joinClear`).
    */
   clearTimeline: () => void;
+
+  /**
+   * Makes `change` a part of the history entry of the `clearTimeline` that runs now (ADR 095). Undo
+   * of that entry calls `undo` of the change before it brings the clips back, and Redo calls `redo`
+   * of the change after it removed them again.
+   *
+   * A listener of the store calls it while the store reports the new `replacements`. At each other
+   * time it does nothing. `loadSequence` also changes `replacements`, and it has no entry that a
+   * change can join.
+   */
+  joinClear: (change: OutsideChange) => void;
+
+  /**
+   * Adds a step for a change that its owner has made (ADR 095). As each new step, it removes the
+   * steps of Redo. It changes nothing of the timeline, and so do its Undo and its Redo: the clips,
+   * the segments, the selection, the pending In, `generation` and `replacements` stay.
+   */
+  addOutsideStep: (step: OutsideStep) => void;
+
+  /**
+   * Removes each step with the tag `tag` from the steps of Undo and of Redo. The owner calls it when
+   * another change replaced what these steps are about, so they could change nothing any more. The
+   * other steps keep their order. A change that joined a clear stays.
+   */
+  removeOutsideSteps: (tag: string) => void;
 
   /**
    * Replaces the whole truth with `clips`, `sources` and `segments` as one step, for the open of
@@ -373,16 +433,19 @@ export interface TimelineActions {
   selectAllSegments: () => void;
 
   /**
-   * Undoes the last segment edit.
-   * Restores the clips and the segments of that edit, and its pending In mark only while its
-   * clip is on the restored sequence.
+   * Undoes the last step of the history.
+   *
+   * For an edit of the timeline, restores the clips and the segments of that edit, and its pending
+   * In mark only while its clip is on the restored sequence.
    * Restores the selection of that edit, and so its current segment, only for the segments
    * that the restored array still holds and that lie on the restored sequence.
+   *
+   * For an outside step, calls its `undo` and changes nothing of the timeline (`addOutsideStep`).
    */
   undo: () => void;
 
   /**
-   * Redoes the last undone edit.
+   * Redoes the last undone step.
    * Restores the pending In mark and the selection under the same conditions as `undo`.
    */
   redo: () => void;

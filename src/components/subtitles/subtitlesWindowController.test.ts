@@ -1,6 +1,6 @@
 /**
  * The list, the selection, the current subtitle and the menus of the subtitle window (ADR 091,
- * ADR 094).
+ * ADR 094). `subtitlesWindowEdits.test.ts` has the field, the deletion and the order of the requests.
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,10 +8,11 @@ import type {
   SubtitleVideo,
   SubtitlesWindowCallResult,
 } from "@/features/speech/subtitlesWindow";
+import { createSubtitleFilesController } from "./subtitleFilesController";
 import { createSubtitleListViewport, type ScheduleTimer } from "./subtitleListViewport";
 import { createSubtitlesWindowController } from "./subtitlesWindowController";
 import type { SubtitlesKeyEvent, SubtitlesKeyFocus } from "./subtitlesWindowKeys";
-import { testGroup, testList, testRows } from "./subtitlesTestSupport";
+import { doubleClickRow, testGroup, testList, testRows } from "./subtitlesTestSupport";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -30,14 +31,14 @@ function setUp(answer: SubtitlesWindowCallResult = DONE) {
       scheduled.splice(scheduled.indexOf(callback), 1);
     };
   };
-  const isQuestionOpen = vi.fn(() => false);
+  const files = createSubtitleFilesController();
   const viewport = createSubtitleListViewport(schedule);
   const reveal = vi.spyOn(viewport, "reveal");
   const controller = createSubtitlesWindowController({
     platform: "macos",
+    files,
     jump,
     runShortcut,
-    isQuestionOpen,
     viewport,
     schedule,
   });
@@ -68,7 +69,7 @@ function setUp(answer: SubtitlesWindowCallResult = DONE) {
     state: controller.store.getState,
     jump,
     runShortcut,
-    isQuestionOpen,
+    files,
     reveal,
     press,
     scheduled,
@@ -91,6 +92,8 @@ describe("the list", () => {
       follows: true,
       menu: null,
       barMenu: null,
+      field: null,
+      editFailure: null,
     });
     controller.showList(LIST);
     expect(state().phase).toBe("list");
@@ -520,7 +523,7 @@ describe("the menu", () => {
     controller.select(1);
     controller.openMenu(6, 40, 50);
     expect(state()).toMatchObject({ selected: 6, menu: { row: 6, x: 40, y: 50 } });
-    controller.jumpFromMenu();
+    controller.chooseFromMenu("goTo");
     expect(jump).toHaveBeenCalledExactlyOnceWith({ revision: 7, row: 6 });
   });
 
@@ -539,7 +542,7 @@ describe("the menu", () => {
     controller.openMenu(6, 40, 50);
     controller.showList({ ...LIST, revision: 8 });
     expect(state()).toMatchObject({ selected: 6, menu: null });
-    controller.jumpFromMenu();
+    controller.chooseFromMenu("goTo");
     expect(jump).not.toHaveBeenCalled();
   });
 
@@ -616,16 +619,18 @@ describe("the menus of the bar", () => {
 
 describe("the keys", () => {
   it("leaves each key to the open question of an import", () => {
-    const { controller, state, press, isQuestionOpen, runShortcut } = setUp();
+    const { controller, state, press, files, runShortcut } = setUp();
     controller.showList(LIST);
     controller.select(1);
-    isQuestionOpen.mockReturnValue(true);
+    files.store.setState({
+      question: { sourceId: "A", videoName: "a.mp4", count: 1, fileName: "a.srt" },
+    });
     expect(press("ArrowDown")).toBe(false);
     expect(press("Enter")).toBe(false);
     expect(press("i", "KeyI")).toBe(false);
     expect(state().selected).toBe(1);
     expect(runShortcut).not.toHaveBeenCalled();
-    isQuestionOpen.mockReturnValue(false);
+    files.store.setState({ question: null });
     expect(press("ArrowDown")).toBe(true);
   });
 
@@ -710,7 +715,7 @@ describe("a call that failed", () => {
     const failure = { code: "unknown", detail: null } as const;
     const { controller, state, press } = setUp({ kind: "failed", failure });
     controller.showList(LIST);
-    controller.jump(2);
+    doubleClickRow(controller, 2);
     press("i", "KeyI");
     await Promise.resolve();
     expect(error.mock.calls).toEqual([

@@ -14,7 +14,7 @@
  * a boolean, and the tests need no document.
  */
 
-import { MIN_TIMELINE_ZOOM } from "@/features/timeline";
+import { MIN_TIMELINE_ZOOM, type HistoryStepKind } from "@/features/timeline";
 
 /**
  * True while media is open and an attached element of it has loaded metadata. Every
@@ -55,28 +55,41 @@ export function canStepFrames(
 }
 
 /**
- * Undo needs an entry in the edit history, and an active source or a sequence with no clip
- * (ADR 072). So Undo works after Clear Timeline, while no video is in the preview. The edit locks
- * of the callers stay as they are.
+ * The rule of Undo and Redo for the step that comes next, or null with none.
+ *
+ * - An edit of the timeline needs an active source or a sequence with no clip (ADR 072). So Undo
+ *   works after Clear Timeline, while no video is in the preview.
+ * - A step outside the timeline, such as an edit of a subtitle, needs neither, because it changes
+ *   nothing that the preview shows a frame for (ADR 095).
+ *
+ * The edit locks of the callers stay as they are.
  */
+function canRunHistoryStep(
+  hasActiveSource: boolean,
+  isSequenceEmpty: boolean,
+  next: HistoryStepKind | null,
+): boolean {
+  return (
+    next === "outside" || (next === "timeline" && (hasActiveSource || isSequenceEmpty))
+  );
+}
+
+/** Undo needs a step in the history that can run now. `nextUndo` is the kind of the step. */
 export function canUndoEdit(
   hasActiveSource: boolean,
   isSequenceEmpty: boolean,
-  canUndo: boolean,
+  nextUndo: HistoryStepKind | null,
 ): boolean {
-  return (hasActiveSource || isSequenceEmpty) && canUndo;
+  return canRunHistoryStep(hasActiveSource, isSequenceEmpty, nextUndo);
 }
 
-/**
- * Redo needs an undone entry in the edit history, and an active source or a sequence with no
- * clip (ADR 072), as Undo does.
- */
+/** Redo needs an undone step that can run now, under the rule of Undo. */
 export function canRedoEdit(
   hasActiveSource: boolean,
   isSequenceEmpty: boolean,
-  canRedo: boolean,
+  nextRedo: HistoryStepKind | null,
 ): boolean {
-  return (hasActiveSource || isSequenceEmpty) && canRedo;
+  return canRunHistoryStep(hasActiveSource, isSequenceEmpty, nextRedo);
 }
 
 /**

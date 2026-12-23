@@ -1,9 +1,9 @@
 /**
- * What a key press does in the subtitle window (ADR 091, "The keys of the main window", and ADR 094,
- * "The bar of the subtitle window").
+ * What a key press does in the subtitle window (ADR 091, "The keys of the main window", ADR 094, "The
+ * bar of the subtitle window", and ADR 095, "The edit in the list").
  *
- * - Up, Down, Home, End and Enter with no modifier belong to the list. The key table gives four of
- *   them another action in the main window, so the list comes first.
+ * - Up, Down, Home, End, Enter, F2, Delete and Backspace with no modifier belong to the list. The key
+ *   table gives seven of them another action in the main window, so the list comes first.
  * - Each other key press goes to the key table (ADR 026). The page sends the actions that ADR 091
  *   names to the main window, with the repeat rule of the table.
  * - The page leaves each other key press alone. So `Cmd+O` and `Cmd+W` reach the menu of macOS, also
@@ -17,6 +17,14 @@
  * - While a button has the focus, Enter and Space belong to the button. The control that shows the
  *   details of a failure counts as a button.
  * - While the text of the details has the focus, Up, Down, Home and End scroll that text.
+ * - While the field of a subtitle has the focus, the page takes only two keys: Enter with no modifier
+ *   saves, and Escape closes the field. Each other key belongs to the field, so Shift+Enter starts a
+ *   new line, and Undo acts on the typing.
+ * - From the save to the answer, the field takes no input. The page then takes only the actions with
+ *   the Cmd or the Ctrl key, such as Undo. Each other key can be meant for the text, so it does nothing.
+ *
+ * A key of an input method does nothing here. In WebKit, the `keydown` of the Enter that ends a
+ * composition comes after `compositionend`. `isComposing` is false then, and the key code 229 marks it.
  *
  * The module is pure.
  */
@@ -49,7 +57,11 @@ export type SubtitlesKeyFocus =
   /** A button of the bar, of the notice or of the list, or the control that shows the details. */
   | "button"
   /** The text of the details, which can scroll. */
-  | "details";
+  | "details"
+  /** The field with the text of a subtitle. */
+  | "field"
+  /** The field after its save and before the answer. */
+  | "savingField";
 
 /** What gets the keys first: an open menu or an open dialog of the page, or else the focus. */
 export type SubtitlesKeyTarget = SubtitlesKeyFocus | "overlay";
@@ -59,12 +71,18 @@ export interface SubtitlesKeyElement {
   readonly closest: (selectors: string) => unknown;
 }
 
-/** What has the focus when the key press goes to `element`. */
+/**
+ * What has the focus when the key press goes to `element`. It gives `field` also after the save, which
+ * only the controller knows (`SubtitlesWindowController.pressKey`).
+ */
 export function subtitlesKeyFocusOf(
   element: SubtitlesKeyElement | null,
-): SubtitlesKeyFocus {
+): Exclude<SubtitlesKeyFocus, "savingField"> {
   if (element === null) {
     return "list";
+  }
+  if (element.closest("textarea") !== null) {
+    return "field";
   }
   if (element.closest("button, summary") !== null) {
     return "button";
@@ -82,6 +100,14 @@ export type SubtitlesKeyDecision =
   | { readonly kind: "move"; readonly move: SubtitleSelectionMove }
   /** Go to the selected subtitle. */
   | { readonly kind: "jump" }
+  /** Open the field of the selected subtitle. */
+  | { readonly kind: "edit" }
+  /** Delete the selected subtitle. */
+  | { readonly kind: "delete" }
+  /** Save the text of the field. */
+  | { readonly kind: "saveField" }
+  /** Close the field, and keep the text of the subtitle. */
+  | { readonly kind: "closeField" }
   /** Send the action to the main window. */
   | { readonly kind: "send"; readonly shortcut: SubtitlesShortcut };
 
@@ -93,6 +119,20 @@ const MOVES: ReadonlyMap<string, SubtitleSelectionMove> = new Map([
   ["ArrowDown", "next"],
   ["Home", "first"],
   ["End", "last"],
+]);
+
+/** The keys that act on the selected subtitle. A held key acts one time. */
+const ROW_KEYS: ReadonlyMap<string, SubtitlesKeyDecision> = new Map([
+  ["Enter", { kind: "jump" }],
+  ["F2", { kind: "edit" }],
+  ["Delete", { kind: "delete" }],
+  ["Backspace", { kind: "delete" }],
+]);
+
+/** The keys that the page takes from the field. A held key acts one time. */
+const FIELD_KEYS: ReadonlyMap<string, SubtitlesKeyDecision> = new Map([
+  ["Enter", { kind: "saveField" }],
+  ["Escape", { kind: "closeField" }],
 ]);
 
 /** The keys that scroll a web page up or down, some of them only with a modifier. */
@@ -132,13 +172,23 @@ export function decideSubtitlesKey(
   ) {
     return IGNORE;
   }
-  if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+  const hasModifier = event.ctrlKey || event.metaKey || event.altKey || event.shiftKey;
+  const once = (decision: SubtitlesKeyDecision) => (event.repeat ? CONSUME : decision);
+  if (target === "field") {
+    const decision = hasModifier ? undefined : FIELD_KEYS.get(event.key);
+    return decision === undefined ? IGNORE : once(decision);
+  }
+  if (target === "savingField" && !event.ctrlKey && !event.metaKey) {
+    return IGNORE;
+  }
+  if (!hasModifier) {
     const move = MOVES.get(event.key);
     if (move !== undefined) {
       return target === "details" ? IGNORE : { kind: "move", move };
     }
-    if (event.key === "Enter") {
-      return event.repeat ? CONSUME : { kind: "jump" };
+    const decision = ROW_KEYS.get(event.key);
+    if (decision !== undefined) {
+      return once(decision);
     }
   }
   const binding = findShortcutBinding(event, platform);

@@ -1597,3 +1597,35 @@ describe("suspend and close", () => {
     expect(h.sent()).toEqual([`write ${FIRST}`]);
   });
 });
+
+describe("a step of the history that holds no content of the project (ADR 095)", () => {
+  it("starts no autosave, and neither do its Undo, its Redo and its removal", async () => {
+    const h = harness();
+    await h.started();
+    h.markWork();
+    await vi.advanceTimersByTimeAsync(5000);
+    const before = h.sent();
+    expect(before).toHaveLength(1);
+    const change = { undo: vi.fn(), redo: vi.fn() };
+    const { addOutsideStep, undo, redo, removeOutsideSteps } = h.timeline.getState();
+    for (const run of [
+      () => {
+        addOutsideStep({ tag: "subtitles", ...change });
+      },
+      undo,
+      redo,
+      () => {
+        removeOutsideSteps("subtitles");
+      },
+    ]) {
+      run();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(h.sent()).toEqual(before);
+    }
+    expect(change.undo).toHaveBeenCalledOnce();
+    expect(change.redo).toHaveBeenCalledOnce();
+    h.rename("Intro");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(h.sent()).toHaveLength(2);
+  });
+});

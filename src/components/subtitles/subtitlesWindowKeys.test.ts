@@ -1,6 +1,6 @@
 /**
- * The keys of the subtitle window (ADR 091, "The keys of the main window", and ADR 094, "The bar of
- * the subtitle window").
+ * The keys of the subtitle window (ADR 091, "The keys of the main window", ADR 094, "The bar of the
+ * subtitle window", and ADR 095, "The edit in the list").
  */
 
 import { describe, expect, it } from "vitest";
@@ -70,6 +70,7 @@ describe("subtitlesKeyFocusOf", () => {
     expect(subtitlesKeyFocusOf(inside("button"))).toBe("button");
     expect(subtitlesKeyFocusOf(inside("summary"))).toBe("button");
     expect(subtitlesKeyFocusOf(inside("[data-scroll-keys]"))).toBe("details");
+    expect(subtitlesKeyFocusOf(inside("textarea"))).toBe("field");
   });
 });
 
@@ -103,6 +104,90 @@ describe.each(["macos", "windows"] as const)("decideSubtitlesKey on %s", (platfo
     });
   });
 
+  it("edits and deletes the selected subtitle one time for a held key", () => {
+    for (const [key, kind] of [
+      ["F2", "edit"],
+      ["Delete", "delete"],
+      ["Backspace", "delete"],
+    ] as const) {
+      for (const target of ["list", "button", "details"] as const) {
+        expect(decide(press(key, key), target), key).toEqual({ kind });
+      }
+      expect(decide(press(key, key, { repeat: true })), key).toEqual({
+        kind: "consume",
+      });
+      for (const modifier of ["shiftKey", "ctrlKey", "metaKey", "altKey"] as const) {
+        expect(decide(press(key, key, { [modifier]: true })), key).toEqual({
+          kind: "ignore",
+        });
+      }
+    }
+  });
+
+  it("takes only Enter and Escape with no modifier from the field", () => {
+    expect(decide(press("Enter", "Enter"), "field")).toEqual({ kind: "saveField" });
+    expect(decide(press("Enter", "NumpadEnter"), "field")).toEqual({
+      kind: "saveField",
+    });
+    expect(decide(press("Escape", "Escape"), "field")).toEqual({ kind: "closeField" });
+    // The Enter that chose Edit Text in the menu can still be down.
+    expect(decide(press("Enter", "Enter", { repeat: true }), "field")).toEqual({
+      kind: "consume",
+    });
+    for (const event of [
+      press("Enter", "Enter", { shiftKey: true }),
+      press("Enter", "Enter", { shiftKey: true, repeat: true }),
+      press("ArrowDown", "ArrowDown"),
+      press("Home", "Home"),
+      press(" ", "Space"),
+      press("i", "KeyI"),
+      press("F2", "F2"),
+      press("Delete", "Delete"),
+      press("Backspace", "Backspace"),
+      press("Backspace", "Backspace", { repeat: true }),
+      press("Tab", "Tab"),
+      press("z", "KeyZ", primary),
+      press("z", "KeyZ", { ...primary, shiftKey: true }),
+      press("c", "KeyC", primary),
+      press("v", "KeyV", primary),
+      press("a", "KeyA", primary),
+    ]) {
+      expect(decide(event, "field"), event.key).toEqual({ kind: "ignore" });
+    }
+  });
+
+  it("leaves Enter and Escape in the field to an input method", () => {
+    for (const key of ["Enter", "Escape"]) {
+      // The second event is that of WebKit, which comes after `compositionend`.
+      for (const taken of [{ isComposing: true }, { keyCode: 229 }]) {
+        expect(decide(press(key, key, taken), "field"), key).toEqual({
+          kind: "ignore",
+        });
+      }
+    }
+  });
+
+  it("takes only the actions with the modifier of the platform from a field that saves", () => {
+    expect(decide(press("z", "KeyZ", primary), "savingField")).toEqual(send("undo"));
+    expect(
+      decide(press("z", "KeyZ", { ...primary, shiftKey: true }), "savingField"),
+    ).toEqual(send("redo"));
+    for (const event of [
+      press("Enter", "Enter"),
+      press("Escape", "Escape"),
+      press("F2", "F2"),
+      press("Delete", "Delete"),
+      press("Backspace", "Backspace"),
+      press("i", "KeyI"),
+      press(" ", "Space"),
+      press("ArrowDown", "ArrowDown"),
+      press("ArrowLeft", "ArrowLeft", { shiftKey: true }),
+      press("c", "KeyC", primary),
+    ]) {
+      expect(decide(event, "savingField"), event.key).toEqual({ kind: "ignore" });
+    }
+  });
+
   it("sends the actions of the main window", () => {
     expect(decide(press(" ", "Space"))).toEqual(send("togglePlayback"));
     expect(decide(press("i", "KeyI"))).toEqual(send("markIn"));
@@ -132,7 +217,7 @@ describe.each(["macos", "windows"] as const)("decideSubtitlesKey on %s", (platfo
       press("o", "KeyO", primary),
       press("w", "KeyW", primary),
       press("e", "KeyE", primary),
-      press("Delete", "Delete"),
+      press("a", "KeyA", primary),
       press("p", "KeyP"),
       press("Tab", "Tab"),
       press("PageDown", "PageDown"),
@@ -186,6 +271,9 @@ describe.each(["macos", "windows"] as const)("decideSubtitlesKey on %s", (platfo
       press("ArrowLeft", "ArrowLeft"),
       press("z", "KeyZ", primary),
       press("Escape", "Escape"),
+      press("F2", "F2"),
+      press("Delete", "Delete"),
+      press("Backspace", "Backspace"),
     ]) {
       expect(decide(event, "overlay"), event.key).toEqual({ kind: "ignore" });
     }

@@ -188,6 +188,9 @@ fn tidy(cues: Vec<Cue>) -> Result<Vec<Cue>, ReadFault> {
 /// `text` as each part of QuipClip accepts it. Each tab becomes a space, and each other control
 /// character that is not a line feed goes. Then the white space at the two ends of each line goes,
 /// and each empty line goes.
+///
+/// `cleanSubtitleText` in `src/features/speech/subtitles/text.ts` applies the same rule to the text of
+/// an edit (ADR 095). The tests of the two run the same samples.
 fn clean_text(text: &str) -> String {
     let mut clean = String::new();
     for line in text.split('\n') {

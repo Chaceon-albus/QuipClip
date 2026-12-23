@@ -1384,7 +1384,7 @@ export const zhCN: TranslationCatalog = {
     },
     downloadNote:
       "如果尚未安装此语言的语音资源，macOS 会先下载这些资源。这可能需要一些时间。",
-    replaceNote_zero: "此视频上次的识别结果中没有字幕。重新识别会替换该结果。",
+    replaceNote_zero: "此视频已有一份不含字幕的结果。重新识别会替换该结果。",
     // Chinese selects the `other` plural category for every count, so it has no `_one` form.
     replaceNote_other: "此视频已有 {{count}} 条字幕。识别完成后会替换这些字幕。",
     recognize: "识别",
@@ -1441,6 +1441,9 @@ export const zhCN: TranslationCatalog = {
   subtitlesWindow: {
     title: "字幕",
     goTo: "跳转到此字幕",
+    editText: "编辑文字",
+    delete: "删除",
+    textField: "{{time}} 处字幕的文字",
     showCurrent: "显示当前字幕",
     import: "导入…",
     export: "导出",
@@ -1519,6 +1522,13 @@ export const zhCN: TranslationCatalog = {
     invalidResponse: "主窗口返回了此窗口无法识别的结果。",
     unknown: "向主窗口发送请求时发生未知错误。",
     workFailed: "主窗口中发生错误。",
+  },
+  subtitleEditError: {
+    title: "无法修改字幕",
+    unconfirmed: "无法确认字幕是否已修改",
+    gone: "无法修改字幕，因为该行已从列表中移除。",
+    tooLong: "一条字幕最多可有 1,000 个字符。",
+    busy: "主窗口现在无法修改字幕。请关闭其中打开的对话框或菜单，然后重试。",
   },
   pieceStartsError: {
     invalidRequest: "计算导出视频时间的请求无效。",

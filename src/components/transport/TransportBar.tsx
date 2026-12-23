@@ -95,8 +95,8 @@ import { useAttachedMediaStore } from "@/features/sequence/attachedMedia";
 
 const selectMedia = (s: MediaStoreState) => s.media;
 
-const selectCanUndo = (s: TimelineStoreState) => s.canUndo;
-const selectCanRedo = (s: TimelineStoreState) => s.canRedo;
+const selectNextUndo = (s: TimelineStoreState) => s.nextUndo;
+const selectNextRedo = (s: TimelineStoreState) => s.nextRedo;
 const selectIsSequenceEmpty = (s: TimelineStoreState) => s.clips.length === 0;
 const selectClips = (s: TimelineStoreState) => s.clips;
 const selectSequenceSegments = (s: TimelineStoreState) => s.sequenceSegments;
@@ -210,8 +210,8 @@ export function TransportBar() {
   // (ADR 052). The sequence has a rate only while every clip starts on one frame grid.
   const attachedProbe = useAttachedMediaStore((s) => s.media?.probe);
 
-  const canUndo = useTimelineStore(selectCanUndo);
-  const canRedo = useTimelineStore(selectCanRedo);
+  const nextUndo = useTimelineStore(selectNextUndo);
+  const nextRedo = useTimelineStore(selectNextRedo);
   const isSequenceEmpty = useTimelineStore(selectIsSequenceEmpty);
   const pendingInPts = useTimelineStore(selectPendingInPts);
   const segments = useTimelineStore(selectSegments);
@@ -403,9 +403,10 @@ export function TransportBar() {
     ? t("transport.state.exportingFrame")
     : null;
 
-  // Undo and Redo also work on a sequence with no clip, as after Clear Timeline (ADR 072).
-  const isUndoDisabled = !canUndoEdit(hasActiveSource, isSequenceEmpty, canUndo);
-  const isRedoDisabled = !canRedoEdit(hasActiveSource, isSequenceEmpty, canRedo);
+  // Undo and Redo also work on a sequence with no clip, as after Clear Timeline (ADR 072), and for
+  // the edit of a subtitle while no preview is ready (ADR 095).
+  const isUndoDisabled = !canUndoEdit(hasActiveSource, isSequenceEmpty, nextUndo);
+  const isRedoDisabled = !canRedoEdit(hasActiveSource, isSequenceEmpty, nextRedo);
   const isMarkInDisabled = !isMarkInEnabled;
   const isMarkOutDisabled = !isMarkOutEnabled;
   const isSplitDisabled = !isSplitEnabled;

@@ -313,13 +313,13 @@ describe("the catalog keys of the dialog", () => {
     const i18n = await createI18nInstance({ initialPreference: "en" });
     const noteOf = (count: number) => i18n.t(RECOGNITION_REPLACE_NOTE_KEY, { count });
     expect([0, 1, 12].map(noteOf)).toEqual([
-      "The last recognition of this video found no subtitles. A new recognition replaces that result.",
+      "This video has a result with no subtitles. A new recognition replaces it.",
       "This video already has 1 subtitle. A new recognition replaces it.",
       "This video already has 12 subtitles. A new recognition replaces them.",
     ]);
     await i18n.changeLanguage("zh-CN");
     expect([0, 1, 12].map(noteOf)).toEqual([
-      "此视频上次的识别结果中没有字幕。重新识别会替换该结果。",
+      "此视频已有一份不含字幕的结果。重新识别会替换该结果。",
       "此视频已有 1 条字幕。识别完成后会替换这些字幕。",
       "此视频已有 12 条字幕。识别完成后会替换这些字幕。",
     ]);

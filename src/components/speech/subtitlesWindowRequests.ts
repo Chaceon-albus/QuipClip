@@ -1,16 +1,18 @@
 /**
  * The side of the main window of the requests of the subtitle window (ADR 094, "The requests to the
- * main window"): it takes each request, does its work, and answers.
+ * main window"; ADR 095, "The change in the main window"): it takes each request, does its work, and
+ * answers.
  *
  * The rules:
  *
  * - Each request that the page took gets an answer, also when the work throws and when the request
  *   has another shape. The subtitle window waits for that answer with no limit of time. A take that
  *   failed gets an answer too, because Rust can have counted it.
- * - When the call of an answer fails, one more answer goes, and not a third one. For an import it is
- *   the same answer, because the import can be complete. The answer to an export can be large, so the
- *   second one is a short failure.
- * - A dialog, a menu or a file dialog of the main window does not stop a request, as it stops a jump.
+ * - When the call of an answer fails, one more answer goes, and not a third one. For an import and an
+ *   edit it is the same answer, because the change can be complete. The answer to an export can be
+ *   large, so the second one is a short failure.
+ * - A dialog, a menu or a file dialog of the main window does not stop an export or an import, as it
+ *   stops a jump. It stops an edit, whose answer is then `busy` (`takesEdit`).
  * - Two requests have no order. Each one reads the stores at its own time.
  *
  * An export makes its cues with the functions of Save Subtitles (`saveSubtitlesModel.ts`). For Edited
@@ -18,8 +20,8 @@
  * together. The read of the starts of the pieces comes after that, and a later change of a store does
  * not change the cues.
  *
- * An import runs in one task from the first check to the store of the result, so nothing changes
- * between them. `handlers` has the work of each kind of request.
+ * An import and an edit run in one task from the first check to the store of the result, so nothing
+ * changes between them. `handlers` has the work of each kind of request.
  *
  * All effects are injected, so the tests need no store and no Tauri shell.
  */
@@ -27,11 +29,14 @@
 import type { AudioStreamOverride } from "@/features/media/audioStream";
 import type { PieceStartsResult } from "@/features/speech/pieceStarts/client";
 import type { PieceStartsRequest } from "@/features/speech/pieceStarts/types";
-import { numberOfResult } from "@/features/speech/result/number";
-import { recognizedAudioKey } from "@/features/speech/result/result";
+import { editSubtitle } from "@/features/speech/result/edit";
+import { numberOfResult, numberOfSubtitles } from "@/features/speech/result/number";
+import { recognizedAudioKey, resultOfSource } from "@/features/speech/result/result";
 import type { RecognitionResultStore } from "@/features/speech/result/store";
 import type {
   AnswerSubtitlesRequestResult,
+  SubtitleEditAnswer,
+  SubtitleEditRequest,
   SubtitleExportAnswer,
   SubtitleExportRequest,
   SubtitleImportAnswer,
@@ -79,6 +84,19 @@ export interface SubtitlesWindowRequestsDependencies {
   readonly readStarts: (request: PieceStartsRequest) => Promise<PieceStartsResult>;
   /** The video of a source now, or null when no clip on the timeline has the source. */
   readonly readVideo: (sourceId: string) => TimelineVideo | null;
+  /** The video of a clip now, or null when the timeline does not have the clip. */
+  readonly readClipVideo: (clipId: string) => TimelineVideo | null;
+  /**
+   * True while the page takes an edit (ADR 095, "When the main window takes an edit"). Undo of an
+   * edit must work at each such time.
+   */
+  readonly takesEdit: () => boolean;
+  /**
+   * Sends the list with each change until now to the window. Gives a revision: each list with that revision,
+   * or with a higher one, was made after these changes. The number says nothing when the window closed
+   * (`SubtitlesWindowSender.sendNow`).
+   */
+  readonly sendList: () => number;
   /** The key of the audio that a recognition reads now, or null (`recognizedAudioNow`). */
   readonly readRecognizedAudio: () => string | null;
   /** The results of the page. */
@@ -124,6 +142,9 @@ export function createSubtitlesWindowRequests({
   readEditedVideoName,
   readStarts,
   readVideo,
+  readClipVideo,
+  takesEdit,
+  sendList,
   readRecognizedAudio,
   results,
 }: SubtitlesWindowRequestsDependencies): SubtitlesWindowRequests {
@@ -192,7 +213,8 @@ export function createSubtitlesWindowRequests({
     }
     const { results: stored, removals, keep } = results.getState();
     const before = stored.get(audioKey);
-    // A recognition that found no speech gives a result with no cue, and nothing is lost with it.
+    // A recognition that found no speech gives a result with no cue, and so does the deletion of the
+    // last cue. An import replaces neither with a question.
     if (before !== undefined && before.cues.length > 0) {
       const number = numberOfResult(before);
       if (number !== replaces) {
@@ -208,10 +230,44 @@ export function createSubtitlesWindowRequests({
     };
   };
 
+  const changeSubtitle = ({
+    clipId,
+    subtitles,
+    startMs,
+    endMs,
+    text,
+  }: SubtitleEditRequest): SubtitleEditAnswer => {
+    if (!takesEdit()) {
+      return { kind: "busy" };
+    }
+    const video = readClipVideo(clipId);
+    const before =
+      video === null
+        ? null
+        : resultOfSource(results.getState().results, video.media, video.override);
+    if (before === null || numberOfSubtitles(before) !== subtitles) {
+      return { kind: "gone" };
+    }
+    const edit = editSubtitle(before, { startMs, endMs }, text);
+    switch (edit.kind) {
+      case "unchanged":
+        // The subtitles have that text, and no step goes into the history.
+        return { kind: "edited", revision: sendList() };
+      case "edited":
+        return results.getState().edit(before, edit.result)
+          ? { kind: "edited", revision: sendList() }
+          : { kind: "gone" };
+      case "gone":
+      case "tooLong":
+        return { kind: edit.kind };
+    }
+  };
+
   /** The work of each kind of request. */
   const handlers: Handlers = {
     export: { answer: exportSubtitles, secondAnswer: "short" },
     import: { answer: importSubtitles, secondAnswer: "same" },
+    edit: { answer: changeSubtitle, secondAnswer: "same" },
   };
 
   const answerTo = async (request: SubtitlesRequest): Promise<SubtitlesAnswer> => {

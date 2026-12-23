@@ -8,7 +8,10 @@ import {
 } from "./requestProtocol";
 import {
   ORIGINAL_VIDEO_BLOCKS,
+  SUBTITLE_EDIT_BLOCKS,
   SUBTITLE_IMPORT_BLOCKS,
+  type SubtitleEditAnswer,
+  type SubtitleEditRequest,
   type SubtitleExportAnswer,
   type SubtitleExportRequest,
   type SubtitleImportAnswer,
@@ -34,6 +37,15 @@ const IMPORT: SubtitleImportRequest = {
   sourceId: "source-1",
   cues: CUES,
   replaces: null,
+};
+
+const EDIT: SubtitleEditRequest = {
+  kind: "edit",
+  clipId: "clip-1",
+  subtitles: 3,
+  startMs: 0,
+  endMs: 900,
+  text: "one\ntwo",
 };
 
 const READY_EDITED = {
@@ -81,6 +93,9 @@ describe("parseSubtitlesRequest (ADR 094)", () => {
       { ...ORIGINAL, format: "srt" },
       IMPORT,
       { ...IMPORT, replaces: 3 },
+      EDIT,
+      { ...EDIT, text: "" },
+      { ...EDIT, text: null },
     ];
     for (const request of requests) {
       expect(parseSubtitlesRequest(sent(request))).toStrictEqual(request);
@@ -94,7 +109,7 @@ describe("parseSubtitlesRequest (ADR 094)", () => {
       "export",
       [],
       {},
-      { kind: "edit" },
+      { kind: "exported" },
       // The name of a member of each object is not a kind.
       { kind: "toString" },
       { kind: ["export"], form: "editedVideo" },
@@ -109,6 +124,15 @@ describe("parseSubtitlesRequest (ADR 094)", () => {
       { ...IMPORT, cues: [] },
       { ...IMPORT, cues: [{ startMs: 1, endMs: 1, text: "a" }] },
       { ...IMPORT, cues: [CUES[1], CUES[0]] },
+      { kind: "edit" },
+      { ...EDIT, clipId: null },
+      { ...EDIT, subtitles: undefined },
+      { ...EDIT, subtitles: 1.5 },
+      { ...EDIT, startMs: -1 },
+      { ...EDIT, endMs: "900" },
+      // A request with no text must say so with null.
+      { ...EDIT, text: undefined },
+      { ...EDIT, text: 1 },
     ]) {
       expect(parseSubtitlesRequest(value), JSON.stringify(value)).toBeNull();
     }
@@ -143,12 +167,19 @@ describe("parseSubtitlesAnswer (ADR 094)", () => {
     { kind: "hasSubtitles", count: 5, result: 3 },
     ...SUBTITLE_IMPORT_BLOCKS.map((reason) => ({ kind: "refused" as const, reason })),
   ];
+  const editAnswers: SubtitleEditAnswer[] = [
+    { kind: "edited", revision: 0 },
+    // The page makes a revision from the time in microseconds.
+    { kind: "edited", revision: 1_798_000_000_000_000 },
+    ...SUBTITLE_EDIT_BLOCKS.map((kind) => ({ kind })),
+  ];
 
   it("reads each answer back as it was sent", () => {
     for (const [request, answers] of [
       [EDITED, editedAnswers],
       [ORIGINAL, originalAnswers],
       [IMPORT, importAnswers],
+      [EDIT, editAnswers],
     ] as const) {
       for (const answer of answers) {
         expect(parseSubtitlesAnswer(request, sent(answer))).toStrictEqual(answer);
@@ -160,7 +191,7 @@ describe("parseSubtitlesAnswer (ADR 094)", () => {
     // The main window sends it when the call of a large answer failed.
     for (const detail of ["the answer is too large", null]) {
       const failed: SubtitlesRequestFailed = { kind: "failed", detail };
-      for (const request of [EDITED, ORIGINAL, IMPORT]) {
+      for (const request of [EDITED, ORIGINAL, IMPORT, EDIT]) {
         expect(parseSubtitlesAnswer(request, sent(failed))).toStrictEqual(failed);
       }
     }
@@ -168,9 +199,13 @@ describe("parseSubtitlesAnswer (ADR 094)", () => {
 
   it("refuses an answer to another request", () => {
     for (const [request, answers] of [
-      [EDITED, [...originalAnswers, ...importAnswers]],
-      [ORIGINAL, [...editedAnswers, ...importAnswers]],
-      [IMPORT, [...editedAnswers.slice(0, 1), ...originalAnswers.slice(0, 1)]],
+      [EDITED, [...originalAnswers, ...importAnswers, ...editAnswers]],
+      [ORIGINAL, [...editedAnswers, ...importAnswers, ...editAnswers]],
+      [
+        IMPORT,
+        [...editedAnswers.slice(0, 1), ...originalAnswers.slice(0, 1), ...editAnswers],
+      ],
+      [EDIT, [...editedAnswers, ...originalAnswers, ...importAnswers]],
     ] as const) {
       for (const answer of answers) {
         expect(
@@ -230,6 +265,17 @@ describe("parseSubtitlesAnswer (ADR 094)", () => {
           { kind: "hasSubtitles", count: 1 },
           { kind: "hasSubtitles", result: 1 },
           { kind: "refused", reason: "noSubtitles" },
+        ],
+      ],
+      [
+        EDIT,
+        [
+          { kind: "edited" },
+          { kind: "edited", revision: null },
+          { kind: "edited", revision: "1" },
+          { kind: "edited", revision: -1 },
+          { kind: "edited", revision: 1.5 },
+          { kind: "changed", revision: 1 },
         ],
       ],
     ];

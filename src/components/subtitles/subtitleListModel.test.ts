@@ -4,17 +4,24 @@ import { describe, expect, it } from "vitest";
 import type { SubtitleGroup } from "@/features/speech/subtitlesWindow";
 import {
   createSubtitleListModel,
+  cueNameOfRow,
   EMPTY_SUBTITLE_LIST_MODEL,
   findNearSubtitle,
   findSameSubtitle,
+  isSameSubtitle,
   itemOfRow,
   itemsToShowWithRow,
   lastIndexAtMost,
   moveSubtitleSelection,
   rowAtOrAfterItem,
   rowAtOrBeforeItem,
+  rowOfCue,
+  rowsOfSubtitle,
+  rowThatStays,
   subtitleListItemAt,
   subtitleOfRow,
+  withoutSubtitle,
+  withSubtitleText,
 } from "./subtitleListModel";
 import { testGroup, testList, testRow, testRows } from "./subtitlesTestSupport";
 
@@ -26,9 +33,16 @@ const modelOf = (groups: readonly SubtitleGroup[], truncated = false) =>
  * and 7 the line at the end.
  */
 const TWO_VIDEOS = modelOf(
-  [testGroup("a", testRows(2), "a.mp4"), testGroup("b", testRows(3), "b.mp4")],
+  [testGroup("a", testRows(2), "a.mp4"), testGroup("b", testRows(3), "b.mp4", 2)],
   true,
 );
+
+/** The rows 0 to 2 and 5 to 7 are two clips of one video, and the rows 3 and 4 are another video. */
+const TWO_CLIPS_OF_A = modelOf([
+  testGroup("a1", testRows(3)),
+  testGroup("b", testRows(2), null, 2),
+  testGroup("a2", testRows(3)),
+]);
 
 describe("createSubtitleListModel", () => {
   it("counts the names, the rows and the line at the end as items", () => {
@@ -109,6 +123,8 @@ describe("findSameSubtitle", () => {
       testGroup(
         "b",
         testRows(3).map((row) => ({ ...row, label: "other" })),
+        null,
+        2,
       ),
     ]);
     expect(findSameSubtitle(next, TWO_VIDEOS, 3)).toBe(11);
@@ -123,6 +139,107 @@ describe("findSameSubtitle", () => {
     expect(findSameSubtitle(other(0, 1000), TWO_VIDEOS, 0)).toBe(0);
     expect(findSameSubtitle(other(0, 1001), TWO_VIDEOS, 0)).toBeNull();
     expect(findSameSubtitle(other(1, 1000), TWO_VIDEOS, 0)).toBeNull();
+  });
+});
+
+describe("the name of a cue", () => {
+  it("has the number of the subtitles, and finds the cue in a later list", () => {
+    const cue = cueNameOfRow(TWO_VIDEOS, 3);
+    expect(cue).toEqual({ clipId: "b", subtitles: 2, startMs: 2000, endMs: 3000 });
+    expect(rowOfCue(TWO_VIDEOS, cue)).toBe(3);
+    expect(rowOfCue(modelOf([testGroup("b", testRows(3), null, 2)]), cue)).toBe(1);
+    // The other audio track of the video has a cue with the same times.
+    expect(rowOfCue(modelOf([testGroup("b", testRows(3), null, 3)]), cue)).toBeNull();
+    expect(rowOfCue(modelOf([testGroup("a", testRows(3), null, 2)]), cue)).toBeNull();
+  });
+
+  it("names the same subtitle in each clip of its video", () => {
+    const cue = cueNameOfRow(TWO_CLIPS_OF_A, 1);
+    expect(rowOfCue(TWO_CLIPS_OF_A, cue)).toBe(1);
+    expect(rowsOfSubtitle(TWO_CLIPS_OF_A, cue)).toEqual([1, 6]);
+    const rowsWithIt = [0, 1, 2, 3, 4, 5, 6, 7].filter((row) =>
+      isSameSubtitle(cueNameOfRow(TWO_CLIPS_OF_A, row), cue),
+    );
+    expect(rowsWithIt).toEqual([1, 6]);
+    expect(rowsOfSubtitle(TWO_CLIPS_OF_A, { ...cue, endMs: 2999 })).toEqual([]);
+  });
+});
+
+describe("the changes of the page", () => {
+  it("puts a text in one row, and keeps the list as it is", () => {
+    const next = withSubtitleText(TWO_VIDEOS, cueNameOfRow(TWO_VIDEOS, 3), "new");
+    expect(subtitleOfRow(next, 3)).toEqual({ ...testRow(2000), text: "new" });
+    expect(subtitleOfRow(TWO_VIDEOS, 3).text).toBe("at 2000");
+    expect(next.groups[0].rows).toBe(TWO_VIDEOS.groups[0].rows);
+    expect(next).toMatchObject({
+      revision: TWO_VIDEOS.revision,
+      rowCount: 5,
+      itemCount: 8,
+      truncated: true,
+    });
+  });
+
+  it("puts the text in each clip of the video, and takes the subtitle out of each one", () => {
+    const cue = cueNameOfRow(TWO_CLIPS_OF_A, 6);
+    const edited = withSubtitleText(TWO_CLIPS_OF_A, cue, "new");
+    const textsOf = (model: typeof edited) =>
+      model.groups.map(({ rows }) => rows.map(({ text }) => text));
+    expect(textsOf(edited)).toEqual([
+      ["at 0", "new", "at 4000"],
+      ["at 0", "at 2000"],
+      ["at 0", "new", "at 4000"],
+    ]);
+    expect(textsOf(withoutSubtitle(edited, cue))).toEqual([
+      ["at 0", "at 4000"],
+      ["at 0", "at 2000"],
+      ["at 0", "at 4000"],
+    ]);
+  });
+
+  it("changes nothing for a cue that the list does not have", () => {
+    const cue = { ...cueNameOfRow(TWO_VIDEOS, 0), startMs: 1 };
+    expect(withSubtitleText(TWO_VIDEOS, cue, "new")).toEqual(TWO_VIDEOS);
+    expect(withoutSubtitle(TWO_VIDEOS, cue)).toEqual(TWO_VIDEOS);
+  });
+
+  it("takes one row out, and numbers the rows after it again", () => {
+    const next = withoutSubtitle(TWO_VIDEOS, cueNameOfRow(TWO_VIDEOS, 1));
+    expect(next).toMatchObject({ rowCount: 4, itemCount: 7, truncated: true });
+    expect([0, 1, 2, 3].map((row) => cueNameOfRow(next, row))).toEqual(
+      [0, 2, 3, 4].map((row) => cueNameOfRow(TWO_VIDEOS, row)),
+    );
+    expect(TWO_VIDEOS.rowCount).toBe(5);
+  });
+
+  it("takes a video out with its last row", () => {
+    const one = modelOf([
+      testGroup("a", testRows(1), "a.mp4"),
+      testGroup("b", testRows(1), null, 2),
+    ]);
+    const next = withoutSubtitle(one, cueNameOfRow(one, 0));
+    expect(next.groups.map(({ clipId }) => clipId)).toEqual(["b"]);
+    expect(withoutSubtitle(next, cueNameOfRow(next, 0))).toMatchObject({
+      rowCount: 0,
+      itemCount: 0,
+    });
+  });
+});
+
+describe("rowThatStays", () => {
+  const find = (row: number, ...gone: readonly number[]) =>
+    rowThatStays({ rowCount: 5 }, row, (other) => !gone.includes(other));
+
+  it("gives the next row that stays, or the row itself", () => {
+    expect(find(2)).toBe(2);
+    expect(find(2, 2)).toBe(3);
+    expect(find(1, 1, 2, 3)).toBe(4);
+  });
+
+  it("gives the nearest row before when no row after it stays, and null when none stays", () => {
+    expect(find(4, 4)).toBe(3);
+    expect(find(3, 1, 2, 3, 4)).toBe(0);
+    expect(find(2, 0, 1, 2, 3, 4)).toBeNull();
+    expect(rowThatStays({ rowCount: 0 }, 0, () => true)).toBeNull();
   });
 });
 

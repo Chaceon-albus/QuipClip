@@ -13,10 +13,16 @@ fn wire_list() -> serde_json::Value {
         "groups": [
             {
                 "clipId": "clip-1",
+                "subtitles": 3,
                 "videoName": "a.mp4",
                 "rows": [[1200, 2500, "00:00:01:06", "Hello"], [2500, 4000, "00:00:02:15", "a\nb"]],
             },
-            { "clipId": "clip-2", "videoName": null, "rows": [[0, 900, "00:01:00:00", "你好"]] },
+            {
+                "clipId": "clip-2",
+                "subtitles": 7,
+                "videoName": null,
+                "rows": [[0, 900, "00:01:00:00", "你好"]],
+            },
         ],
         "videos": [
             { "sourceId": "source-1", "name": "a.mp4", "hasSubtitles": true },
@@ -32,6 +38,7 @@ fn list_of(rows: Vec<SubtitleRow>) -> SubtitleList {
         truncated: false,
         groups: vec![SubtitleGroup {
             clip_id: "clip-1".to_owned(),
+            subtitles: 1,
             video_name: None,
             rows,
         }],
@@ -53,6 +60,10 @@ fn invalid_detail(value: serde_json::Value) -> String {
 fn a_list_goes_to_the_page_in_the_form_that_it_came_in() {
     let list = read_list(Some(wire_list())).unwrap();
     assert_eq!(list.groups[0].video_name.as_deref(), Some("a.mp4"));
+    assert_eq!(
+        list.groups.iter().map(|g| g.subtitles).collect::<Vec<_>>(),
+        [3, 7]
+    );
     assert_eq!(
         list.videos[1],
         SubtitleVideo {
@@ -99,8 +110,12 @@ fn a_list_of_the_wrong_shape_is_refused() {
         ("/revision", json!("1")),
         ("/truncated", json!(null)),
         ("/groups", json!(null)),
-        ("/groups/0", json!(["clip-1", null, []])),
+        ("/groups/0", json!(["clip-1", 3, null, []])),
         ("/groups/0/clipId", json!(null)),
+        ("/groups/0/subtitles", json!(null)),
+        ("/groups/0/subtitles", json!(-1)),
+        ("/groups/0/subtitles", json!(1.5)),
+        ("/groups/0/subtitles", json!("3")),
         ("/groups/0/videoName", json!(3)),
         // A row has four values.
         ("/groups/0/rows/0", json!([1200, 2500, "00:00:01:06"])),
@@ -126,6 +141,10 @@ fn a_list_of_the_wrong_shape_is_refused() {
         *wire.pointer_mut(pointer).unwrap() = value.clone();
         assert!(!invalid_detail(wire).is_empty(), "{pointer}: {value}");
     }
+    let mut unnumbered = wire_list();
+    let group = unnumbered.pointer_mut("/groups/0").unwrap();
+    group.as_object_mut().unwrap().remove("subtitles");
+    assert!(invalid_detail(unnumbered).contains("subtitles"));
     for pointer in ["", "/groups/0", "/videos/0"] {
         let mut wire = wire_list();
         wire.pointer_mut(pointer).unwrap()["other"] = json!(1);
@@ -139,6 +158,7 @@ fn the_rows_of_all_groups_count_for_the_limit() {
     let mut list = list_of(half.clone());
     list.groups.push(SubtitleGroup {
         clip_id: "clip-2".to_owned(),
+        subtitles: 2,
         video_name: None,
         rows: half,
     });
@@ -168,7 +188,7 @@ fn a_text_has_at_most_1000_characters_and_not_bytes() {
 #[test]
 fn the_other_limits_of_a_list_hold() {
     let too_large = MAX_SAFE_INTEGER + 1;
-    let faults: [(fn(&mut SubtitleList, u64), &str); 10] = [
+    let faults: [(fn(&mut SubtitleList, u64), &str); 11] = [
         (|list, large| list.revision = large, "the revision"),
         (|list, _| list.groups[0].rows.clear(), "group 0 has no row"),
         (|list, large| list.groups[0].rows[0].0 = large, "a time"),
@@ -180,6 +200,10 @@ fn the_other_limits_of_a_list_hold() {
         (
             |list, _| list.groups[0].clip_id = "c".repeat(1001),
             "the clip id of group 0",
+        ),
+        (
+            |list, large| list.groups[0].subtitles = large,
+            "the number of the subtitles of group 0",
         ),
         (
             |list, _| list.groups[0].video_name = Some("n".repeat(1001)),

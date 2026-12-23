@@ -109,8 +109,8 @@ function createSnapshot(overrides: SnapshotOverrides = {}): ShortcutSnapshot {
     segments: [],
     currentSegmentId: null,
     pendingInPts: null,
-    canUndo: false,
-    canRedo: false,
+    nextUndo: null,
+    nextRedo: null,
     ...overrides.timeline,
   };
   return {
@@ -2858,8 +2858,8 @@ describe("planShortcutCommand", () => {
             clips: [{ id: "c1", sourceId: SOURCE_ID }],
             segments: [segment("a", "0", "180000"), segment("b", "270000", "360000")],
             currentSegmentId: "a",
-            canUndo: true,
-            canRedo: true,
+            nextUndo: "timeline",
+            nextRedo: "timeline",
           },
         }),
         frameExport: acceptingFrameExport(),
@@ -2919,7 +2919,9 @@ describe("planShortcutCommand", () => {
       expect(planShortcutCommand("undo", createSnapshot())).toBeNull();
       expect(planShortcutCommand("redo", createSnapshot())).toBeNull();
 
-      const history = createSnapshot({ timeline: { canUndo: true, canRedo: true } });
+      const history = createSnapshot({
+        timeline: { nextUndo: "timeline", nextRedo: "timeline" },
+      });
       expect(planShortcutCommand("undo", history)).toEqual({ kind: "undo" });
       expect(planShortcutCommand("redo", history)).toEqual({ kind: "redo" });
     });
@@ -2929,7 +2931,12 @@ describe("planShortcutCommand", () => {
       const cleared = createSnapshot({
         probe: null,
         playback: { isAttached: false, isReady: false, presentedFrame: null },
-        timeline: { clips: [], sourceId: null, canUndo: true, canRedo: true },
+        timeline: {
+          clips: [],
+          sourceId: null,
+          nextUndo: "timeline",
+          nextRedo: "timeline",
+        },
       });
       expect(planShortcutCommand("undo", cleared)).toEqual({ kind: "undo" });
       expect(planShortcutCommand("redo", cleared)).toEqual({ kind: "redo" });
@@ -2946,8 +2953,8 @@ describe("planShortcutCommand", () => {
         playback: { isReady: false },
         timeline: {
           clips: [{ id: "c1", sourceId: "s1" }],
-          canUndo: true,
-          canRedo: true,
+          nextUndo: "timeline",
+          nextRedo: "timeline",
         },
       });
       expect(planShortcutCommand("undo", loading)).toBeNull();
@@ -2958,13 +2965,41 @@ describe("planShortcutCommand", () => {
       ).toBeNull();
     });
 
+    it("undoes and redoes an edit of a subtitle while the preview is not ready (ADR 095)", () => {
+      const loading = createSnapshot({
+        playback: { isReady: false },
+        timeline: {
+          clips: [{ id: "c1", sourceId: "s1" }],
+          nextUndo: "outside",
+          nextRedo: "outside",
+        },
+      });
+      expect(planShortcutCommand("undo", loading)).toEqual({ kind: "undo" });
+      expect(planShortcutCommand("redo", loading)).toEqual({ kind: "redo" });
+      // The step that comes next decides, and not each step of the history.
+      const mixed = createSnapshot({
+        playback: { isReady: false },
+        timeline: {
+          clips: [{ id: "c1", sourceId: "s1" }],
+          nextUndo: "timeline",
+          nextRedo: "outside",
+        },
+      });
+      expect(planShortcutCommand("undo", mixed)).toBeNull();
+      expect(planShortcutCommand("redo", mixed)).toEqual({ kind: "redo" });
+      // The trim locks stay.
+      expect(
+        planShortcutCommand("undo", { ...loading, isTrimDragging: true }),
+      ).toBeNull();
+    });
+
     it("keeps the edit actions that need no frame available during a pending seek", () => {
       const snapshot = createSnapshot({
         playback: { presentedFrame: null },
         timeline: {
           segments: [segment("a", "0", "3000")],
           currentSegmentId: "a",
-          canUndo: true,
+          nextUndo: "timeline",
         },
       });
       expect(planShortcutCommand("deleteSegment", snapshot)).not.toBeNull();

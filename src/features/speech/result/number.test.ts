@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Pts } from "@/types/project";
-import { numberOfResult } from "./number";
+import { keepNumberOfSubtitles, numberOfResult, numberOfSubtitles } from "./number";
 import type { SpeechRecognitionResult } from "./types";
 
 const RESULT: SpeechRecognitionResult = {
@@ -22,6 +22,38 @@ describe("numberOfResult (ADR 094)", () => {
     expect(numberOfResult(RESULT)).toBe(first);
     expect(numberOfResult(same)).toBe(second);
     for (const number of [first, second]) {
+      expect(Number.isSafeInteger(number) && number > 0).toBe(true);
+    }
+  });
+});
+
+describe("numberOfSubtitles (ADR 095)", () => {
+  it("stays through a chain of edits, while each result has its own number", () => {
+    const recognized = { ...RESULT };
+    const first = { ...RESULT };
+    const second = { ...RESULT };
+    keepNumberOfSubtitles(first, recognized);
+    keepNumberOfSubtitles(second, first);
+    const subtitles = numberOfSubtitles(recognized);
+    expect(numberOfSubtitles(first)).toBe(subtitles);
+    expect(numberOfSubtitles(second)).toBe(subtitles);
+    expect(new Set([recognized, first, second].map(numberOfResult)).size).toBe(3);
+    expect(numberOfSubtitles(second)).toBe(subtitles);
+  });
+
+  it("is another one for each recognition and each import, also with the same cues", () => {
+    const one = { ...RESULT };
+    const other = { ...RESULT };
+    const edited = { ...RESULT };
+    keepNumberOfSubtitles(edited, one);
+    // The two kinds of numbers share one count, so no edit can meet the number of another result.
+    const numbers = [
+      numberOfSubtitles(one),
+      numberOfResult(edited),
+      numberOfSubtitles(other),
+    ];
+    expect(new Set(numbers).size).toBe(3);
+    for (const number of numbers) {
       expect(Number.isSafeInteger(number) && number > 0).toBe(true);
     }
   });

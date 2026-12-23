@@ -2025,9 +2025,10 @@ export const en = {
     // says what macOS does if the assets are still missing.
     downloadNote:
       "If the speech assets of this language are still missing, macOS downloads them first. This can take some time.",
-    // When the video has a result. {{count}} is the number of the subtitles of that result.
+    // When the video has a result. {{count}} is the number of the subtitles of that result. It is 0
+    // when a recognition found none, and when the user deleted all of them (ADR 095).
     replaceNote_zero:
-      "The last recognition of this video found no subtitles. A new recognition replaces that result.",
+      "This video has a result with no subtitles. A new recognition replaces it.",
     replaceNote_one:
       "This video already has {{count}} subtitle. A new recognition replaces it.",
     replaceNote_other:
@@ -2101,7 +2102,7 @@ export const en = {
         "Only the subtitles in the marked segments, with the times of the exported video.",
       // A note under the description. {{count}} is the number of the videos that the marked
       // segments use and that have no subtitles: the user did not recognize the speech in them,
-      // or the recognition found none.
+      // the recognition found none, or the user deleted them.
       videosWithoutSubtitles_one:
         "{{count}} video in the marked segments has no subtitles.",
       videosWithoutSubtitles_other:
@@ -2144,8 +2145,15 @@ export const en = {
   subtitlesWindow: {
     // The title of the window, and the accessible name of the list and of the menu of a subtitle.
     title: "Subtitles",
-    // The one item of the menu of a subtitle. The main window goes to the start of that subtitle.
+    // The items of the menu of a subtitle. `goTo`: the main window goes to the start of that
+    // subtitle. `editText` opens a field in the place of the text (ADR 095). `delete` asks no
+    // question, because Undo brings the subtitle back.
     goTo: "Go to This Subtitle",
+    editText: "Edit Text",
+    delete: "Delete",
+    // The accessible name of that field. {{time}} is the start of the subtitle on the timeline, such
+    // as "00:01:05:12".
+    textField: "Text of the subtitle at {{time}}",
     // The button over the lower edge of the list, while the user reads another part of the list. It
     // scrolls the list to the subtitle at the playhead, which has a mark. The playhead stays.
     showCurrent: "Show Current Subtitle",
@@ -2166,7 +2174,7 @@ export const en = {
     empty: {
       noVideo: "No video on the timeline. Open a video first.",
       noSubtitles:
-        "No subtitles yet. Import a file, or choose Recognize Speech… in the menu of a video on the timeline.",
+        "No subtitles. Import a file, or choose Recognize Speech… in the menu of a video on the timeline.",
     },
     // The question before an import replaces the subtitles of a video. {{name}} is the name of the
     // video in `current`, and the name of the subtitle file in `incoming`.
@@ -2288,6 +2296,23 @@ export const en = {
     unknown: "An unknown error occurred during the request to the main window.",
     // The main window got the request, and its work failed.
     workFailed: "An error occurred in the main window.",
+  },
+  // The notice in the subtitle window when an edit or a deletion of a subtitle changed nothing
+  // (ADR 095). After `title` and `unconfirmed`, the notice shows a message of `subtitleRequestError`.
+  // Each other text is the complete notice.
+  subtitleEditError: {
+    title: "QuipClip could not change the subtitle",
+    // The main window gave no answer that the window can read. The change can be there all the same.
+    unconfirmed: "QuipClip could not confirm the change of the subtitle",
+    // The list did not have the row at the time of the change, for example because the user removed the
+    // video of the subtitle, or chose another audio track. An Undo can bring the row back, and another clip
+    // of the same video can have the same subtitle. So the text says only what happened.
+    gone: "QuipClip could not change the subtitle, because its row was removed from the list.",
+    // The number is MAX_CUE_TEXT_CHARACTERS (`features/speech/subtitles/text.ts`).
+    tooLong: "A subtitle can have at most 1,000 characters.",
+    // The main window takes no change while one of its dialogs or menus is open. For a short time it
+    // also takes none with no dialog, for example while it saves the project before a quit.
+    busy: "The main window cannot change a subtitle now. Close any open dialog or menu there, and try again.",
   },
   // The failures of the step before the save of the edited video (ADR 091, ADR 011): QuipClip asks
   // for the start of each marked segment in the exported video. They show under

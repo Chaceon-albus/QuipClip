@@ -159,6 +159,17 @@ export interface SubtitleListViewport {
    * one more time when the scroll stops.
    */
   readonly reveal: (row: number) => void;
+  /**
+   * Scrolls as little as possible to show a part of the row: from `start` to `end`, in pixels from the
+   * top of the row. A field in a row that is higher than the visible part shows its cursor in this way.
+   * It publishes one view at most, and that view has the row. After a text that got much shorter, a view
+   * at the old scroll position could be without it. Returns true when the list scrolls.
+   *
+   * When the list scrolls, this ends a scroll of the user that runs: no `stopped` comes for it, and no row of
+   * `reveal` shows again after it. The next scroll event of the user starts a new one. When the part is in
+   * view already, that scroll goes on, and only another row than this one does not show again.
+   */
+  readonly revealPart: (row: number, start: number, end: number) => boolean;
   /** Scrolls so that the row starts at a quarter of the height of the visible part. */
   readonly showAtQuarter: (row: number) => void;
   /** How much of the row is in view. It can be wrong while the list is not measured. */
@@ -169,8 +180,13 @@ export interface SubtitleListViewport {
    * no element is attached.
    */
   readonly isMeasured: () => boolean;
-  /** True from a scroll of the user until the user stopped for `SETTLE_MS`. */
+  /** True from a scroll of the user until the user stopped for `SETTLE_MS`, or `revealPart` ended it. */
   readonly isScrolling: () => boolean;
+  /**
+   * True while the place of the list comes from a scroll of the user. It ends with the scroll, and also with
+   * a new size of the list and with a new list. The next scroll event of the user starts it again.
+   */
+  readonly isMovedByUser: () => boolean;
   /** Sets the one watcher. A scroll of this module gives no `moved` and no `stopped`. */
   readonly watch: (watcher: (event: SubtitleListEvent) => void) => void;
   /**
@@ -223,6 +239,8 @@ export function createSubtitleListViewport(
   let overscan = OVERSCAN_PX;
   /** Stops the timer that runs while the user scrolls, or null. */
   let stopSettling: (() => void) | null = null;
+  /** See `isMovedByUser`. */
+  let isMovedByUser = false;
   /** True from a press on the scroll bar until another way to scroll takes over. */
   let isDragging = false;
   /** The row that a key moved to while the user scrolled, until the scroll stops. */
@@ -318,29 +336,63 @@ export function createSubtitleListViewport(
     return { item, top: () => layout.top(item) - distance };
   };
 
+  /**
+   * The place that shows the layout from `from` to `to` with the smallest move, or null when it shows.
+   * A part that is higher than the visible part shows its start.
+   */
+  const placeToShow = (from: number, to: number): number | null => {
+    const top = position();
+    if (from < top || to - from > height) {
+      return from === top ? null : from;
+    }
+    return to > top + height ? to - height : null;
+  };
+
   /** The place that shows the row completely with the smallest move, or null when it shows. */
   const placeToReveal = (row: number): number | null => {
     const items = itemsToShowWithRow(model, row);
-    const top = position();
-    const place = (first: number, last: number): number | null => {
-      const from = layout.top(first);
-      const to = layout.top(last + 1);
-      // An item that is higher than the visible part shows its start.
-      if (from < top || to - from > height) {
-        return from === top ? null : from;
-      }
-      return to > top + height ? to - height : null;
-    };
+    const place = (first: number, last: number): number | null =>
+      placeToShow(layout.top(first), layout.top(last + 1));
     const item = itemOfRow(model, row);
     const fits = layout.top(items.last + 1) - layout.top(items.first) <= height;
     return fits ? place(items.first, items.last) : place(item, item);
   };
 
   /**
-   * Measures the items in the document when it shows the last view, and keeps the anchor at its
-   * place. Then publishes what changed.
+   * Takes a new size of the list and the scroll position that comes with it, unless a position waits for the
+   * next commit. Returns true for a new size. A new width keeps the anchor at its place.
+   *
+   * A list that gets higher can reach the end of its content, and the web view then moves it. The scroll
+   * event of that move can come before the report of the new size. So a position that comes with a new size
+   * is not a scroll of the user.
+   */
+  const readSize = (elements: SubtitleListPort): boolean => {
+    const size = elements.size();
+    if (size.width === width && size.height === height) {
+      return false;
+    }
+    isMovedByUser = false;
+    height = size.height;
+    if (!scrollWaits) {
+      scrollTop = elements.scrollTop();
+    }
+    if (size.width !== width) {
+      const next = goal ?? keepAnchor();
+      width = size.width;
+      layout.setWidth(width);
+      aim(next);
+    }
+    return true;
+  };
+
+  /**
+   * Takes the size of the list, measures the items in the document when it shows the last view, and keeps
+   * the anchor at its place. Then publishes what changed.
    */
   const update = (): void => {
+    if (port !== null) {
+      readSize(port);
+    }
     let isChanged = false;
     if (port !== null && shown === view) {
       const anchor = anchorItem();
@@ -371,16 +423,20 @@ export function createSubtitleListViewport(
   const stopTimer = (): void => {
     stopSettling?.();
     stopSettling = null;
+    isMovedByUser = false;
   };
 
   /**
    * Takes the scroll position of the element, unless a position waits for the next commit. The
    * element can move before its scroll event comes, so each change that starts from the position
-   * takes it first. Returns true when the user scrolled.
+   * takes it first. Returns true when the user scrolled, and also for a new size.
    */
   const readPosition = (): boolean => {
     if (port === null || scrollWaits) {
       return false;
+    }
+    if (readSize(port)) {
+      return true;
     }
     const top = port.scrollTop();
     if (top === scrollTop) {
@@ -388,8 +444,10 @@ export function createSubtitleListViewport(
     }
     scrollTop = top;
     stopTimer();
+    isMovedByUser = true;
     stopSettling = schedule(() => {
       stopSettling = null;
+      isMovedByUser = false;
       if (rowAfterScroll === null) {
         readPosition();
         update();
@@ -404,7 +462,7 @@ export function createSubtitleListViewport(
     return true;
   };
 
-  /** Takes a scroll of the user, and publishes the items that it needs. */
+  /** Takes a scroll, and publishes the items that it needs. */
   const takeScroll = (): void => {
     if (!readPosition()) {
       return;
@@ -422,15 +480,20 @@ export function createSubtitleListViewport(
   };
 
   /**
-   * Takes the place of the rows as the user sees it now, for a key. The items in the document can
-   * have other heights since the last pass, for example after a font loaded. The user already sees
-   * them at their new places, so no row moves back.
+   * Takes the place of the rows as the user sees it now, and publishes nothing. The items in the
+   * document can have other heights since the last pass, for example after a font loaded. The user
+   * already sees them at their new places, so no row moves back.
    */
-  const readPlaces = (): void => {
+  const takePlaces = (): void => {
     readPosition();
     if (port !== null && shown === view) {
       layout.setHeights(port.itemHeights());
     }
+  };
+
+  /** Takes the place of the rows for a key, and publishes the items that it needs. */
+  const readPlaces = (): void => {
+    takePlaces();
     update();
   };
 
@@ -498,14 +561,6 @@ export function createSubtitleListViewport(
         return;
       }
       readPosition();
-      const size = port.size();
-      height = size.height;
-      if (size.width !== width) {
-        const next = goal ?? keepAnchor();
-        width = size.width;
-        layout.setWidth(width);
-        aim(next);
-      }
       update();
     },
     scrolled: takeScroll,
@@ -518,6 +573,7 @@ export function createSubtitleListViewport(
     },
     setModel: (next) => {
       readPosition();
+      isMovedByUser = false;
       const before = model;
       const top = position();
       let row: number | null = null;
@@ -555,6 +611,23 @@ export function createSubtitleListViewport(
       isDragging = false;
       reveal(row);
     },
+    revealPart: (row, start, end) => {
+      isDragging = false;
+      takePlaces();
+      const item = itemOfRow(model, row);
+      const place = (): number | null =>
+        placeToShow(layout.top(item) + start, layout.top(item) + end);
+      const isOutOfView = place() !== null;
+      if (isOutOfView) {
+        stopTimer();
+        aim({ item, top: () => place() ?? position() });
+      }
+      if (isOutOfView || rowAfterScroll !== row) {
+        rowAfterScroll = null;
+      }
+      update();
+      return isOutOfView;
+    },
     showAtQuarter: (row) => {
       readPlaces();
       rowAfterScroll = null;
@@ -574,6 +647,7 @@ export function createSubtitleListViewport(
     },
     isMeasured,
     isScrolling: () => stopSettling !== null,
+    isMovedByUser: () => isMovedByUser,
     watch: (watcher) => {
       report = watcher;
     },

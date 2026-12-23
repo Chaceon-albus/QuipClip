@@ -6,12 +6,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PieceStartsResult } from "@/features/speech/pieceStarts/client";
 import type { PieceStartsRequest } from "@/features/speech/pieceStarts/types";
-import { numberOfResult } from "@/features/speech/result/number";
+import { numberOfResult, numberOfSubtitles } from "@/features/speech/result/number";
 import { recognizedAudioKey } from "@/features/speech/result/result";
 import { createRecognitionResultStore } from "@/features/speech/result/store";
 import type { SpeechRecognitionResult } from "@/features/speech/result/types";
 import type {
   AnswerSubtitlesRequestResult,
+  SubtitleEditRequest,
   SubtitleImportRequest,
   SubtitlesAnswer,
   SubtitlesRequest,
@@ -77,7 +78,12 @@ function harness() {
   const videos: Record<string, TimelineVideo> = {
     A: { media: MEDIA_A, override: undefined },
   };
+  /** The clips of the timeline, each with its source. */
+  const clips: Record<string, string> = { a1: "A", a2: "A" };
+  let takesEdit = true;
   const results = createRecognitionResultStore();
+  /** The texts of the video A at each call of `sendList`. The first of these lists has the revision 11. */
+  const sentLists: (readonly string[] | undefined)[] = [];
   const loadSettings = vi.fn(() => Promise.resolve());
   const readStarts = vi.fn((_request: PieceStartsRequest) => Promise.resolve(starts));
   const readRecognizedAudio = vi.fn(() => recognized);
@@ -102,6 +108,12 @@ function harness() {
     readEditedVideoName: () => name,
     readStarts,
     readVideo: (sourceId) => videos[sourceId] ?? null,
+    readClipVideo: (clipId) => videos[clips[clipId] ?? ""] ?? null,
+    takesEdit: () => takesEdit,
+    sendList: () => {
+      const stored = results.getState().results.get(KEY_A);
+      return 10 + sentLists.push(stored?.cues.map(({ text }) => text));
+    },
     readRecognizedAudio,
     results,
   });
@@ -112,10 +124,14 @@ function harness() {
     loadSettings,
     readStarts,
     readRecognizedAudio,
+    sentLists,
     answers,
     answered,
     outcomes,
     videos,
+    setTakesEdit: (next: boolean) => {
+      takesEdit = next;
+    },
     setOffer: (next: Partial<SaveSubtitlesOffer>) => {
       offer = { ...offer, ...next };
     },
@@ -475,5 +491,149 @@ describe("an import", () => {
     expect(h.stored()).toBe(before);
     // Only then comes the question.
     expect(await h.ask(IMPORT)).toMatchObject({ kind: "hasSubtitles" });
+  });
+});
+
+describe("an edit (ADR 095)", () => {
+  const CUES = [
+    { startMs: 1000, endMs: 2000, text: "one" },
+    { startMs: 2000, endMs: 3000, text: "two" },
+  ];
+
+  /** A harness whose video has `CUES`, and the request that names the first cue. */
+  function editing() {
+    const h = harness();
+    const before = h.keep(testResult(MEDIA_A, { cues: CUES }));
+    const request: SubtitleEditRequest = {
+      kind: "edit",
+      clipId: "a1",
+      subtitles: numberOfSubtitles(before),
+      startMs: 1000,
+      endMs: 2000,
+      text: "ONE",
+    };
+    return { ...h, before, request };
+  }
+
+  it("stores the result with the new text, and keeps the number of the subtitles", async () => {
+    const h = editing();
+    expect(await h.ask(h.request)).toEqual({ kind: "edited", revision: 11 });
+    expect(h.stored()).toEqual({
+      ...h.before,
+      cues: [{ ...CUES[0], text: "ONE" }, CUES[1]],
+    });
+    // So the same name of the cue works for the next edit, also through another clip of the video.
+    expect(await h.ask({ ...h.request, clipId: "a2", text: " 1 \n\n" })).toEqual({
+      kind: "edited",
+      revision: 12,
+    });
+    expect(h.stored()?.cues[0].text).toBe("1");
+  });
+
+  it("names the list that goes to the window with the change, and sends it before the answer", async () => {
+    const h = editing();
+    await h.ask(h.request);
+    expect(h.sentLists).toEqual([["ONE", "two"]]);
+    expect(await h.ask({ ...h.request, text: null })).toEqual({
+      kind: "edited",
+      revision: 12,
+    });
+    expect(h.sentLists[1]).toEqual(["two"]);
+    // An edit that changes nothing sends no list for it.
+    await h.ask(h.request);
+    await h.ask({ ...h.request, startMs: 2000, endMs: 3000, text: "x".repeat(1001) });
+    h.setTakesEdit(false);
+    await h.ask({ ...h.request, startMs: 2000, endMs: 3000 });
+    expect(h.answers.slice(2)).toEqual([
+      { kind: "gone" },
+      { kind: "tooLong" },
+      { kind: "busy" },
+    ]);
+    expect(h.sentLists).toHaveLength(2);
+  });
+
+  it("deletes the cue with no text, and with a text that is empty when it is clean", async () => {
+    for (const text of [null, "", " \n\u3000"]) {
+      const h = editing();
+      expect(await h.ask({ ...h.request, text })).toEqual({
+        kind: "edited",
+        revision: 11,
+      });
+      expect(h.stored()?.cues).toEqual([CUES[1]]);
+    }
+  });
+
+  it("keeps the result object for the same text, and says that the subtitle has it", async () => {
+    const h = editing();
+    expect(await h.ask({ ...h.request, text: "one " })).toEqual({
+      kind: "edited",
+      revision: 11,
+    });
+    expect(h.stored()).toBe(h.before);
+  });
+
+  it("finds no cue for each other name", async () => {
+    const h = editing();
+    for (const change of [
+      { clipId: "b1" },
+      { subtitles: h.request.subtitles + 1 },
+      { startMs: 1001 },
+      { endMs: 1999 },
+    ]) {
+      expect(await h.ask({ ...h.request, ...change }), JSON.stringify(change)).toEqual({
+        kind: "gone",
+      });
+    }
+    expect(h.stored()).toBe(h.before);
+    h.results.getState().removeAll();
+    expect(await h.ask(h.request)).toEqual({ kind: "gone" });
+  });
+
+  it("does not change the subtitles of another audio track that have a cue with the same times", async () => {
+    const h = editing();
+    h.videos.A = { media: MEDIA_A, override: SECOND_STREAM };
+    const other = h.keep(testResult(MEDIA_A, { cues: CUES }, SECOND_STREAM));
+    expect(await h.ask(h.request)).toEqual({ kind: "gone" });
+    expect([...h.results.getState().results.values()]).toEqual([h.before, other]);
+    expect(h.results.getState().results.get(other.audioKey)).toBe(other);
+    expect(h.stored()).toBe(h.before);
+  });
+
+  it("does not change the subtitles of a later recognition or import", async () => {
+    const h = editing();
+    const later = h.keep(testResult(MEDIA_A, { cues: CUES }));
+    expect(await h.ask(h.request)).toEqual({ kind: "gone" });
+    expect(h.stored()).toBe(later);
+  });
+
+  it("refuses a text above the limit", async () => {
+    const h = editing();
+    expect(await h.ask({ ...h.request, text: "字".repeat(1001) })).toEqual({
+      kind: "tooLong",
+    });
+    expect(h.stored()).toBe(h.before);
+    expect(await h.ask({ ...h.request, text: "字".repeat(1000) })).toEqual({
+      kind: "edited",
+      revision: 11,
+    });
+  });
+
+  it("changes nothing while the page takes no edit, whatever the request names", async () => {
+    const h = editing();
+    h.setTakesEdit(false);
+    for (const change of [{}, { text: null }, { clipId: "b1" }, { text: "one" }]) {
+      expect(await h.ask({ ...h.request, ...change })).toEqual({ kind: "busy" });
+    }
+    expect(h.stored()).toBe(h.before);
+    h.setTakesEdit(true);
+    expect(await h.ask(h.request)).toEqual({ kind: "edited", revision: 11 });
+  });
+
+  it("gets the same answer again after a call that failed", async () => {
+    const h = editing();
+    h.outcomes.push(FAILED_CALL);
+    await h.ask(h.request);
+    const edited = { kind: "edited", revision: 11 };
+    expect(h.answers).toEqual([edited, edited]);
   });
 });

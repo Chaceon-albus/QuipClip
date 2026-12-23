@@ -19,6 +19,7 @@ const LIST: SubtitleList = {
   groups: [
     {
       clipId: "clip-1",
+      subtitles: 3,
       videoName: null,
       rows: [{ startMs: 0, endMs: 900, label: "00:00:00:00", text: "a" }],
     },
@@ -29,7 +30,14 @@ const LIST: SubtitleList = {
 const WIRE = {
   revision: 7,
   truncated: false,
-  groups: [{ clipId: "clip-1", videoName: null, rows: [[0, 900, "00:00:00:00", "a"]] }],
+  groups: [
+    {
+      clipId: "clip-1",
+      subtitles: 3,
+      videoName: null,
+      rows: [[0, 900, "00:00:00:00", "a"]],
+    },
+  ],
   videos: [{ sourceId: "source-1", name: "a.mp4", hasSubtitles: true }],
 };
 

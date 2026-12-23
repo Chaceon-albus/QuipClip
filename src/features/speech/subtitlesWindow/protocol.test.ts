@@ -14,6 +14,7 @@ const LIST: SubtitleList = {
   groups: [
     {
       clipId: "clip-1",
+      subtitles: 3,
       videoName: "a.mp4",
       rows: [
         { startMs: 1200, endMs: 2500, label: "00:00:01:06", text: "Hello" },
@@ -22,6 +23,7 @@ const LIST: SubtitleList = {
     },
     {
       clipId: "clip-2",
+      subtitles: 7,
       videoName: null,
       rows: [{ startMs: 0, endMs: 900, label: "00:01:00:00", text: "你好" }],
     },
@@ -39,13 +41,19 @@ const WIRE = {
   groups: [
     {
       clipId: "clip-1",
+      subtitles: 3,
       videoName: "a.mp4",
       rows: [
         [1200, 2500, "00:00:01:06", "Hello"],
         [2500, 4000, "00:00:02:15", "a\nb"],
       ],
     },
-    { clipId: "clip-2", videoName: null, rows: [[0, 900, "00:01:00:00", "你好"]] },
+    {
+      clipId: "clip-2",
+      subtitles: 7,
+      videoName: null,
+      rows: [[0, 900, "00:01:00:00", "你好"]],
+    },
   ],
   videos: [
     { sourceId: "source-1", name: "a.mp4", hasSubtitles: true },
@@ -102,7 +110,7 @@ describe("the JSON of a list", () => {
       { ...WIRE, truncated: 0 },
       { ...WIRE, groups: {} },
       { ...WIRE, groups: [null] },
-      { ...WIRE, groups: [["clip-1", null, []]] },
+      { ...WIRE, groups: [["clip-1", 3, null, []]] },
       { ...WIRE, videos: undefined },
       { ...WIRE, videos: {} },
       { ...WIRE, videos: [null] },
@@ -110,6 +118,10 @@ describe("the JSON of a list", () => {
       withVideo({ name: null }),
       withVideo({ hasSubtitles: 1 }),
       withGroup({ clipId: 1 }),
+      withGroup({ subtitles: undefined }),
+      withGroup({ subtitles: "7" }),
+      withGroup({ subtitles: -1 }),
+      withGroup({ subtitles: 1.5 }),
       withGroup({ videoName: undefined }),
       withGroup({ rows: [] }),
       withGroup({ rows: null }),

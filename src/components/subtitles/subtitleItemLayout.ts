@@ -17,14 +17,17 @@ import { lastIndexAtMost, type SubtitleListModel } from "./subtitleListModel";
 /** An item and its height in pixels. */
 export type ItemHeight = readonly [item: number, height: number];
 
+/** The height of one line of the text of a row in `SubtitleList.tsx`, in pixels. */
+export const LINE_HEIGHT = 20;
+/** The room above and below the text of a row, together, in pixels. */
+export const ROW_PADDING_Y = 12;
+
 /**
- * The sizes of `SubtitleList.tsx`, in pixels. Only the estimates use them. A wrong value makes the
+ * The other sizes of `SubtitleList.tsx`, in pixels. Only the estimates use them. A wrong value makes the
  * scroll bar less exact. After a key that moves the selection, it can also give a wrong answer to
  * "is the current subtitle in view?", because that look does not wait for the measured heights
  * (`subtitleFollow.ts`).
  */
-const LINE_HEIGHT = 20;
-const ROW_PADDING_Y = 12;
 const ROW_PADDING_X = 24;
 const LABEL_GAP = 12;
 const LABEL_CHARACTER_WIDTH = 7.2;

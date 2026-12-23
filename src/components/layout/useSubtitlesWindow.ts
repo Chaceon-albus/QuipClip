@@ -29,11 +29,12 @@ export function runSubtitlesWindowShortcut({
 }
 
 /**
- * Hears the jumps, the actions and the requests (ADR 094) of the subtitle window. Mount it once, in
- * the application shell. Only macOS and Windows have the window, because only they recognize speech
- * (ADR 092).
+ * Hears the jumps, the actions and the requests (ADR 094, ADR 095) of the subtitle window. Mount it
+ * once, in the application shell. Only macOS and Windows have the window, because only they recognize
+ * speech (ADR 092).
  *
- * A dialog, a menu or a file dialog of the main window stops a jump and an action, and not a request.
+ * A dialog, a menu or a file dialog of the main window stops a jump and an action. The server of the
+ * requests says what stops a request (`subtitlesWindowRequests.ts`).
  */
 export function useSubtitlesWindow(): void {
   useEffect(() => {

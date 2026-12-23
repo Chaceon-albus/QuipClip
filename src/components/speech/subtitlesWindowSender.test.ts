@@ -699,6 +699,110 @@ describe("the current row of the subtitle window", () => {
   });
 });
 
+describe("the list that goes at once", () => {
+  it("has each change until now, and its revision comes back", async () => {
+    const h = harness();
+    await h.openWindow();
+    h.moveTo(4);
+    h.moveTo(5);
+    expect(h.sender.sendNow()).toBe(2);
+    expect(h.updates.map(({ list }) => list.revision)).toEqual([2]);
+    expect(firstLabel(h.updates[0]?.list)).toBe("00:00:06.000");
+    // The update of the task has nothing more to send.
+    await settle();
+    expect(h.updates).toHaveLength(1);
+    // The current row goes with it, as with each other list.
+    expect(h.currents()).toEqual([
+      [1, null],
+      [2, null],
+    ]);
+  });
+
+  it("does not go when the last list has each change", async () => {
+    const h = harness();
+    await h.openWindow();
+    expect(h.sender.sendNow()).toBe(1);
+    h.moveTo(5);
+    await settle();
+    expect(h.sender.sendNow()).toBe(2);
+    expect(h.updates).toHaveLength(1);
+  });
+
+  it("goes again after it failed", async () => {
+    const h = harness();
+    await h.openWindow();
+    h.moveTo(5);
+    await settle();
+    h.updates[0]?.answer(FAILED);
+    await settle();
+    expect(h.sender.sendNow()).toBe(3);
+    expect(h.updates.map(({ list }) => list.revision)).toEqual([2, 3]);
+  });
+
+  it("goes at the end of an open that runs, and its revision comes back before that", async () => {
+    const h = harness();
+    await h.openWindow();
+    void h.sender.open();
+    expect(h.sender.sendNow()).toBe(2);
+    h.moveTo(5);
+    expect(h.sender.sendNow()).toBe(3);
+    h.moveTo(6);
+    expect(h.sender.sendNow()).toBe(3);
+    expect(h.updates).toHaveLength(0);
+    h.opens[1]?.answer({ kind: "opened" });
+    await settle();
+    expect(h.updates.map(({ list }) => list.revision)).toEqual([3]);
+    expect(firstLabel(h.updates[0]?.list)).toBe("00:00:07.000");
+    expect(h.sender.sendNow()).toBe(3);
+    expect(h.updates).toHaveLength(1);
+  });
+
+  it("goes at that time also when the subtitles changed back", async () => {
+    const h = harness();
+    await h.openWindow();
+    void h.sender.open();
+    h.moveTo(5);
+    expect(h.sender.sendNow()).toBe(3);
+    h.moveTo(0);
+    expect(h.sender.sendNow()).toBe(3);
+    h.opens[1]?.answer({ kind: "opened" });
+    await settle();
+    expect(h.updates.map(({ list }) => list.revision)).toEqual([3]);
+    expect(firstLabel(h.updates[0]?.list)).toBe("00:00:01.000");
+    // One time only.
+    h.moveTo(0);
+    await settle();
+    expect(h.updates).toHaveLength(1);
+  });
+
+  it("keeps its promise when that open fails: the next list has a higher revision", async () => {
+    const h = harness();
+    await h.openWindow();
+    void h.sender.open();
+    h.moveTo(5);
+    expect(h.sender.sendNow()).toBe(3);
+    h.opens[1]?.answer(FAILED);
+    await settle();
+    await h.openWindow();
+    expect(h.opens[2]?.list.revision).toBe(3);
+    expect(firstLabel(h.opens[2]?.list)).toBe("00:00:06.000");
+    expect(h.updates).toHaveLength(0);
+  });
+
+  it("is not there with no window", async () => {
+    const h = harness();
+    expect(h.sender.sendNow()).toBe(0);
+    await h.openWindow();
+    h.moveTo(5);
+    await settle();
+    h.updates[0]?.answer({ kind: "noWindow" });
+    await settle();
+    h.moveTo(6);
+    expect(h.sender.sendNow()).toBe(0);
+    expect(h.updates).toHaveLength(1);
+  });
+});
+
 describe("a jump of the subtitle window", () => {
   it("goes to the start of the cue of the row", async () => {
     const h = harness();

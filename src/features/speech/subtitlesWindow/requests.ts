@@ -1,10 +1,11 @@
 /**
  * The requests that the subtitle window sends to the main window, and their answers (ADR 094, "The
- * requests to the main window").
+ * requests to the main window"; ADR 095, "The change in the main window").
  *
  * The main window is the only owner of the results, so the subtitle window asks it for the cues of an
- * export, and gives it the cues of an import. Rust passes a request and its answer on, and it does
- * not read them. `requestProtocol.ts` has the checked readers, and `requestClient.ts` the commands.
+ * export, gives it the cues of an import, and asks it for the change of a cue. Rust passes a request and
+ * its answer on, and it does not read them. `requestProtocol.ts` has the checked readers, and
+ * `requestClient.ts` the commands.
  *
  * `kind` names the request, and `SubtitlesAnswers` has the answers of each kind. A new kind needs a
  * member of `SubtitlesRequest`, a member of `SubtitlesAnswers`, and the two readers that
@@ -19,6 +20,7 @@ import type {
   SubtitleFormat,
   SubtitlesToSave,
 } from "../subtitles/types";
+import type { SubtitleCueName } from "./types";
 
 /**
  * Asks for the cues of a file (ADR 094, "The export"). The form Edited video is always SubRip. The
@@ -46,8 +48,19 @@ export interface SubtitleImportRequest {
   readonly replaces: number | null;
 }
 
+/**
+ * Changes the text of one cue, or deletes the cue (ADR 095). It names the cue as the list does. The
+ * main window cleans the text (`cleanSubtitleText`).
+ */
+export interface SubtitleEditRequest extends SubtitleCueName {
+  readonly kind: "edit";
+  /** The new text. Null deletes the cue, and so does a text that is empty when it is clean. */
+  readonly text: string | null;
+}
+
 /** A request of the subtitle window. */
-export type SubtitlesRequest = SubtitleExportRequest | SubtitleImportRequest;
+export type SubtitlesRequest =
+  SubtitleExportRequest | SubtitleImportRequest | SubtitleEditRequest;
 
 /**
  * The answer when the work of the main window failed in a way that has no reason of its own, or when
@@ -134,10 +147,44 @@ export type SubtitleImportAnswer =
   | { readonly kind: "refused"; readonly reason: SubtitleImportBlock }
   | SubtitlesRequestFailed;
 
+/** Why the main window did not make the change of an edit. */
+export const SUBTITLE_EDIT_BLOCKS = [
+  /** The clip is not on the timeline, or its subtitles have another number or no such cue. */
+  "gone",
+  /** The clean text has more characters than `save_subtitles` takes. */
+  "tooLong",
+  /** The main window takes no edit now, for example while a dialog is open in it. */
+  "busy",
+] as const;
+
+export type SubtitleEditBlock = (typeof SUBTITLE_EDIT_BLOCKS)[number];
+
+/** The answer to an edit. After each one but `edited`, the subtitles are as they were. */
+export type SubtitleEditAnswer =
+  /**
+   * The subtitles have the change. An edit that gives the same text changes nothing, and it has this
+   * answer too.
+   */
+  | {
+      readonly kind: "edited";
+      /**
+       * The main window made each list with this revision, or with a higher one, after the change. A list
+       * with a lower revision can be older than the change. The first list from after the change can come
+       * to the subtitle window before this answer or after it.
+       *
+       * The number says nothing when the subtitle window closed in the meantime. No page reads the answer
+       * then.
+       */
+      readonly revision: number;
+    }
+  | { readonly kind: SubtitleEditBlock }
+  | SubtitlesRequestFailed;
+
 /** The answers of each kind of request. */
 export interface SubtitlesAnswers {
   readonly export: SubtitleExportAnswer;
   readonly import: SubtitleImportAnswer;
+  readonly edit: SubtitleEditAnswer;
 }
 
 /** The answers to the request `R`. */

@@ -59,8 +59,8 @@ function createSnapshot(
       currentSegmentId: null,
       selectedSegmentIds: [],
       pendingInPts: null,
-      canUndo: false,
-      canRedo: false,
+      nextUndo: null,
+      nextRedo: null,
     },
     viewport: { zoom: 1, maxZoom: 8 },
   };

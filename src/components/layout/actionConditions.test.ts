@@ -83,24 +83,31 @@ describe("actionConditions", () => {
     }
   });
 
-  it("lets undo and redo run with a history entry, and an active source or no clip", () => {
-    for (const hasActiveSource of BOOLEANS) {
-      for (const isSequenceEmpty of BOOLEANS) {
-        for (const hasEntry of BOOLEANS) {
-          const expected = (hasActiveSource || isSequenceEmpty) && hasEntry;
-          expect(canUndoEdit(hasActiveSource, isSequenceEmpty, hasEntry)).toBe(
-            expected,
+  it("lets undo and redo of a timeline edit run with an active source or no clip", () => {
+    for (const canRun of [canUndoEdit, canRedoEdit]) {
+      for (const hasActiveSource of BOOLEANS) {
+        for (const isSequenceEmpty of BOOLEANS) {
+          expect(canRun(hasActiveSource, isSequenceEmpty, "timeline")).toBe(
+            hasActiveSource || isSequenceEmpty,
           );
-          expect(canRedoEdit(hasActiveSource, isSequenceEmpty, hasEntry)).toBe(
-            expected,
-          );
+          expect(canRun(hasActiveSource, isSequenceEmpty, null)).toBe(false);
+        }
+      }
+      // After Clear Timeline no video is in the preview, and Undo still runs (ADR 072).
+      expect(canRun(false, true, "timeline")).toBe(true);
+      // A sequence with clips and no ready video in the preview keeps the old rule.
+      expect(canRun(false, false, "timeline")).toBe(false);
+    }
+  });
+
+  it("lets undo and redo of a step outside the timeline run with no ready preview (ADR 095)", () => {
+    for (const canRun of [canUndoEdit, canRedoEdit]) {
+      for (const hasActiveSource of BOOLEANS) {
+        for (const isSequenceEmpty of BOOLEANS) {
+          expect(canRun(hasActiveSource, isSequenceEmpty, "outside")).toBe(true);
         }
       }
     }
-    // After Clear Timeline no video is in the preview, and Undo still runs (ADR 072).
-    expect(canUndoEdit(false, true, true)).toBe(true);
-    // A sequence with clips and no ready video in the preview keeps the old rule.
-    expect(canUndoEdit(false, false, true)).toBe(false);
   });
 
   it("deletes only while at least one segment is selected", () => {

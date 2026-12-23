@@ -80,11 +80,12 @@ describe("SubtitlesWindowRoot", () => {
   // The main window owns the subtitles, the playback and the timeline (ADR 091). A copy of one of
   // its stores in this page would have another state. A quit listener could answer the quit
   // question of the main window (ADR 027).
-  it("reaches the editor only through the key table", () => {
+  it("reaches the editor only through the key table and the labels of its keys", () => {
     const layout = relative.filter((module) => module.startsWith("components/layout/"));
     expect(layout.sort()).toEqual([
       "components/layout/contextMenuPolicy.ts",
       "components/layout/shortcutBindings.ts",
+      "components/layout/shortcutLabels.ts",
       "components/layout/useContextMenuPolicy.ts",
     ]);
     const features = new Set(

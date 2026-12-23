@@ -3,29 +3,32 @@ import { useTranslation } from "react-i18next";
 import { CircleCheck, TriangleAlert, X } from "lucide-react";
 import { DiagnosticDetails } from "@/components/common/DiagnosticDetails";
 import { Notice } from "@/components/common/Notice";
+import { preventFocusOnMouseDown } from "@/components/common/preventFocusOnMouseDown";
 import { Button } from "@/components/ui/button";
-import type { SubtitleFilesNotice } from "./subtitleFilesController";
-import { presentSubtitleFilesNotice } from "./subtitleFilesPresenter";
+import type { SubtitlesNoticeView } from "./subtitleFilesPresenter";
 import { useSubtitleFilesText } from "./useSubtitleFilesText";
 
 /**
- * The notice between the bar and the list: how the last import or export ended (ADR 094). It takes one
- * line when its text fits. It takes half of the window at most, and it scrolls then.
+ * The notice between the bar and the list: how the last import or export ended (ADR 094), or why an edit
+ * changed nothing (ADR 095). It takes one line when its text fits. It takes half of the window at most,
+ * and it scrolls then.
  *
  * `onFocusLost` gives the focus to another place when the notice goes away with the focus in it.
+ *
+ * A press of the pointer on Dismiss leaves the focus where it is. A field that lost the focus would
+ * save, and a text that is still too long would bring the notice back.
  */
 export function SubtitlesNotice({
-  notice,
+  view: { tone, title, texts, path, detail },
   onClose,
   onFocusLost,
 }: {
-  notice: SubtitleFilesNotice;
+  view: SubtitlesNoticeView;
   onClose: () => void;
   onFocusLost: () => void;
 }) {
   const { t } = useTranslation();
   const textOf = useSubtitleFilesText();
-  const { tone, title, texts, path, detail } = presentSubtitleFilesNotice(notice);
   const noticeRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const element = noticeRef.current;
@@ -65,6 +68,7 @@ export function SubtitlesNotice({
             size="icon-xs"
             className="-my-1 -mr-1.5"
             aria-label={t("subtitlesWindow.notice.dismiss")}
+            onMouseDown={preventFocusOnMouseDown}
             onClick={onClose}
           >
             <X aria-hidden="true" />

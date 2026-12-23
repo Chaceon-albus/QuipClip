@@ -80,10 +80,13 @@ describe("the videos of the page", () => {
     expect(videoIds()).toEqual(["B"]);
     timelineStore.getState().undo();
     expect(videoIds()).toEqual(["A", "B"]);
+    // The Undo of Clear Timeline brings the results back with the clips (ADR 095).
     timelineStore.getState().clearTimeline();
     expect(videoIds()).toEqual([]);
     timelineStore.getState().undo();
     expect(timelineStore.getState().clips).toHaveLength(2);
+    expect(videoIds()).toEqual(["A", "B"]);
+    timelineStore.getState().redo();
     expect(videoIds()).toEqual([]);
   });
 });

@@ -11,6 +11,7 @@
 //!   "groups": [
 //!     {
 //!       "clipId": "clip-1",
+//!       "subtitles": 3,
 //!       "videoName": "a.mp4",
 //!       "rows": [[1200, 2500, "00:00:01:06", "Hello"]]
 //!     }
@@ -23,8 +24,10 @@
 //!   a higher one than the list before it.
 //! - `truncated` is true when the main window left out rows because of [`MAX_ROWS`].
 //! - A group is one clip that has a result with a cue. The groups come in the order of the
-//!   timeline, and each one has at least one row. `videoName` is the name to show above the rows,
-//!   or null when the window shows no name, because the timeline has one clip.
+//!   timeline, and each one has at least one row. `subtitles` is the number of the subtitles of the
+//!   clip: each recognition and each import gives another number, and an edit keeps it (ADR 095).
+//!   `videoName` is the name to show above the rows, or null when the window shows no name, because
+//!   the timeline has one clip.
 //! - A row is an array of four values, in this order: the start and the end of the cue in whole
 //!   milliseconds from the start PTS of the video, the start of the cue on the timeline as text in
 //!   the timecode format of the ruler, and the text of the cue. A line feed starts a new line of
@@ -40,9 +43,10 @@
 //!
 //! # The identity and the number of a row
 //!
-//! The clip of the group, the start and the end identify a cue, because the cues of one video do
-//! not overlap. The page keeps its selection with these three values. The label does not identify a
-//! cue: it changes with the place of the clip and with the timecode format.
+//! The clip of the group, the number of its subtitles, the start and the end identify a cue, because
+//! the cues of one result do not overlap. The page keeps its selection with these four values, and an
+//! edit names its cue with them. The label does not identify a cue: it changes with the place of the
+//! clip and with the timecode format.
 //!
 //! The number of a row counts the rows of all groups in their order, from 0. `jump_to_subtitle` and
 //! `set_current_subtitle` send it with the revision of the list that has the row.
@@ -73,7 +77,8 @@ const MAX_VIDEOS: usize = 100_000;
 /// The most characters of the id of a clip or of a source, and of the name of a video.
 const MAX_NAME_CHARS: usize = 1_000;
 
-/// The largest safe integer of JavaScript: the largest revision and the largest time.
+/// The largest safe integer of JavaScript: the largest revision, the largest number of subtitles and
+/// the largest time.
 pub(super) const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 /// The list of the subtitle window. See the module comment.
@@ -93,6 +98,7 @@ pub struct SubtitleList {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SubtitleGroup {
     pub clip_id: String,
+    pub subtitles: u64,
     pub video_name: Option<String>,
     pub rows: Vec<SubtitleRow>,
 }
@@ -115,7 +121,7 @@ impl SubtitleList {
     /// The rules of a list. The answer names the first fault, for the diagnostic of
     /// `invalidRequest` (ADR 011):
     ///
-    /// - a revision or a time above [`MAX_SAFE_INTEGER`];
+    /// - a revision, a number of subtitles or a time above [`MAX_SAFE_INTEGER`];
     /// - more than [`MAX_ROWS`] rows in all groups;
     /// - more than [`MAX_VIDEOS`] videos;
     /// - a group with no row, so the limit of the rows is also a limit of the groups;
@@ -152,6 +158,11 @@ impl SubtitleList {
             }
             check_length(&group.clip_id, MAX_NAME_CHARS)
                 .map_err(|fault| format!("the clip id of group {index} {fault}"))?;
+            if group.subtitles > MAX_SAFE_INTEGER {
+                return Err(format!(
+                    "the number of the subtitles of group {index} is more than {MAX_SAFE_INTEGER}"
+                ));
+            }
             if let Some(name) = &group.video_name {
                 check_length(name, MAX_NAME_CHARS)
                     .map_err(|fault| format!("the video name of group {index} {fault}"))?;

@@ -8,20 +8,28 @@
  * A list can have 100,000 rows. The model keeps the rows of the message and adds only the first
  * numbers of each group, so it makes no object for a row.
  *
- * The clip, the start and the end identify a cue, also in a later list. The search for a cue in
- * another list uses the time order of the rows of a group.
+ * The clip, the number of its subtitles, the start and the end identify a cue, also in a later list
+ * (ADR 095, "The same cue"). The search for a cue in another list uses the time order of the rows of a
+ * group.
+ *
+ * Two clips of one video have the same subtitles, so a subtitle can have a row in each of them. When the
+ * answer to an edit or to a deletion comes before the list that has the change, the page shows the change in
+ * each of these rows until that list comes. `withSubtitleText` and `withoutSubtitle` make the model for that
+ * time. It keeps the revision of the list. After `withoutSubtitle`, its row numbers are not those of that
+ * list.
  *
  * The module is pure.
  */
 
-import type { SubtitleList, SubtitleRow } from "@/features/speech/subtitlesWindow";
+import type {
+  SubtitleCueName,
+  SubtitleGroup,
+  SubtitleList,
+  SubtitleRow,
+} from "@/features/speech/subtitlesWindow";
 
 /** The rows of one clip, and their place in the list. */
-export interface SubtitleListGroup {
-  readonly clipId: string;
-  /** The name of the video above the rows, or null for no name. */
-  readonly videoName: string | null;
-  readonly rows: readonly SubtitleRow[];
+export interface SubtitleListGroup extends SubtitleGroup {
   /** The number of the first row. */
   readonly firstRow: number;
   /** The number of the first item: the name when the group has one, or else the first row. */
@@ -66,13 +74,22 @@ export const EMPTY_SUBTITLE_LIST_MODEL: SubtitleListModel = {
 };
 
 /** Numbers the items and the rows of `list`. */
-export function createSubtitleListModel(list: SubtitleList): SubtitleListModel {
+export function createSubtitleListModel(
+  list: Pick<SubtitleList, "revision" | "groups" | "truncated">,
+): SubtitleListModel {
   const groups: SubtitleListGroup[] = [];
   let rowCount = 0;
   let itemCount = 0;
   let labelLength = 0;
-  for (const { clipId, videoName, rows } of list.groups) {
-    groups.push({ clipId, videoName, rows, firstRow: rowCount, firstItem: itemCount });
+  for (const { clipId, subtitles, videoName, rows } of list.groups) {
+    groups.push({
+      clipId,
+      subtitles,
+      videoName,
+      rows,
+      firstRow: rowCount,
+      firstItem: itemCount,
+    });
     rowCount += rows.length;
     itemCount += rows.length + (videoName === null ? 0 : 1);
     for (const { label } of rows) {
@@ -200,25 +217,128 @@ function groupOfClip(
   return model.groups.find((group) => group.clipId === clipId) ?? null;
 }
 
+/** The name of the cue of the row `row`. It names the same cue in each later list. */
+export function cueNameOfRow(model: SubtitleListModel, row: number): SubtitleCueName {
+  const { clipId, subtitles } = groupOfRow(model, row);
+  const { startMs, endMs } = subtitleOfRow(model, row);
+  return { clipId, subtitles, startMs, endMs };
+}
+
 /**
- * The row of `model` that has the cue of the row `row` of `before`: the same clip, the same start
- * and the same end. Null when `model` does not have that cue.
+ * True when the two names name one subtitle of one recognition or of one import. The clips can differ,
+ * because two clips of one video have the same subtitles.
+ */
+export function isSameSubtitle(a: SubtitleCueName, b: SubtitleCueName): boolean {
+  return a.subtitles === b.subtitles && a.startMs === b.startMs && a.endMs === b.endMs;
+}
+
+/** The number of the row of the subtitle in the rows of `group`, from 0, or null. */
+function indexInGroup(
+  { subtitles, rows }: SubtitleGroup,
+  { subtitles: wanted, startMs, endMs }: SubtitleCueName,
+): number | null {
+  if (subtitles !== wanted) {
+    return null;
+  }
+  const index = lastIndexAtMost(rows.length, (i) => rows[i].startMs, startMs);
+  return index >= 0 && rows[index].startMs === startMs && rows[index].endMs === endMs
+    ? index
+    : null;
+}
+
+/** The row of the cue `cue` in its clip, or null when `model` does not have it. */
+export function rowOfCue(
+  model: SubtitleListModel,
+  cue: SubtitleCueName,
+): number | null {
+  const group = groupOfClip(model, cue.clipId);
+  const index = group === null ? null : indexInGroup(group, cue);
+  return group === null || index === null ? null : group.firstRow + index;
+}
+
+/** The rows of the subtitle `cue` in all clips that have it, in their order. */
+export function rowsOfSubtitle(
+  model: SubtitleListModel,
+  cue: SubtitleCueName,
+): number[] {
+  return model.groups.flatMap((group) => {
+    const index = indexInGroup(group, cue);
+    return index === null ? [] : [group.firstRow + index];
+  });
+}
+
+/**
+ * The row of `model` that has the cue of the row `row` of `before`. Null when `model` does not have
+ * that cue.
  */
 export function findSameSubtitle(
   model: SubtitleListModel,
   before: SubtitleListModel,
   row: number,
 ): number | null {
-  const group = groupOfClip(model, groupOfRow(before, row).clipId);
-  if (group === null) {
-    return null;
+  return rowOfCue(model, cueNameOfRow(before, row));
+}
+
+/**
+ * The first row from `row` on for which `stays` is true, or else the nearest one before `row`. Null when
+ * there is none. It gives the row that has the selection after a deletion.
+ */
+export function rowThatStays(
+  { rowCount }: Pick<SubtitleListModel, "rowCount">,
+  row: number,
+  stays: (row: number) => boolean,
+): number | null {
+  for (let next = row; next < rowCount; next += 1) {
+    if (stays(next)) {
+      return next;
+    }
   }
-  const { startMs, endMs } = subtitleOfRow(before, row);
-  const { rows } = group;
-  const index = lastIndexAtMost(rows.length, (i) => rows[i].startMs, startMs);
-  return index >= 0 && rows[index].startMs === startMs && rows[index].endMs === endMs
-    ? group.firstRow + index
-    : null;
+  for (let next = row - 1; next >= 0; next -= 1) {
+    if (stays(next)) {
+      return next;
+    }
+  }
+  return null;
+}
+
+/** `model` with other rows in each clip that has the subtitle `cue`. A group with no row goes away. */
+function withOtherRows(
+  model: SubtitleListModel,
+  cue: SubtitleCueName,
+  change: (rows: readonly SubtitleRow[], index: number) => readonly SubtitleRow[],
+): SubtitleListModel {
+  const { revision, truncated, groups } = model;
+  return createSubtitleListModel({
+    revision,
+    truncated,
+    groups: groups
+      .map((group) => {
+        const index = indexInGroup(group, cue);
+        return index === null ? group : { ...group, rows: change(group.rows, index) };
+      })
+      .filter((group) => group.rows.length > 0),
+  });
+}
+
+/** `model` with the text `text` in each row of the subtitle `cue`. */
+export function withSubtitleText(
+  model: SubtitleListModel,
+  cue: SubtitleCueName,
+  text: string,
+): SubtitleListModel {
+  return withOtherRows(model, cue, (rows, index) =>
+    rows.map((row, other) => (other === index ? { ...row, text } : row)),
+  );
+}
+
+/** `model` without the rows of the subtitle `cue`. */
+export function withoutSubtitle(
+  model: SubtitleListModel,
+  cue: SubtitleCueName,
+): SubtitleListModel {
+  return withOtherRows(model, cue, (rows, index) =>
+    rows.filter((_, other) => other !== index),
+  );
 }
 
 /**

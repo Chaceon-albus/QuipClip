@@ -3,6 +3,8 @@ import {
   MAX_SUBTITLE_ROWS,
   MAX_SUBTITLE_TEXT_CHARACTERS,
 } from "@/features/speech/subtitlesWindow";
+import { editSubtitle } from "@/features/speech/result/edit";
+import { numberOfSubtitles } from "@/features/speech/result/number";
 import type { SpeechRecognitionResult } from "@/features/speech/result/types";
 import { buildVirtualTimeline } from "@/features/timeline/virtualTime";
 import { MILLISECONDS_TIMECODE_DISPLAY, type TimecodeDisplay } from "@/lib/timecode";
@@ -76,6 +78,7 @@ describe("the list of the subtitles", () => {
       groups: [
         {
           clipId: "a1",
+          subtitles: numberOfSubtitles(RESULT_A),
           videoName: "a.mp4",
           rows: [
             { startMs: 0, endMs: 900, label: "00:00:00:00", text: "zero" },
@@ -84,11 +87,13 @@ describe("the list of the subtitles", () => {
         },
         {
           clipId: "b1",
+          subtitles: numberOfSubtitles(RESULT_B),
           videoName: "b.mp4",
           rows: [{ startMs: 500, endMs: 900, label: "00:00:10:13", text: "two" }],
         },
         {
           clipId: "a2",
+          subtitles: numberOfSubtitles(RESULT_A),
           videoName: "a.mp4",
           rows: [
             { startMs: 0, endMs: 900, label: "00:00:20:00", text: "zero" },
@@ -97,6 +102,22 @@ describe("the list of the subtitles", () => {
         },
       ],
     });
+  });
+
+  it("has the same number of the subtitles after an edit, and another one for another audio (ADR 095)", () => {
+    const numbersOf = (results: ReadonlyMap<string, SpeechRecognitionResult>) =>
+      listOf(stateOf(TWO_CLIPS, { results })).groups.map(({ subtitles }) => subtitles);
+    const before = numbersOf(resultsOf(RESULT_A, RESULT_B));
+    expect(new Set(before).size).toBe(2);
+    const edit = editSubtitle(RESULT_A, { startMs: 0, endMs: 900 }, "ZERO");
+    if (edit.kind !== "edited") {
+      throw new Error(`the edit gave ${edit.kind}`);
+    }
+    expect(numbersOf(resultsOf(edit.result, RESULT_B))).toEqual(before);
+    // Another recognition with the same cues.
+    const again = numbersOf(resultsOf({ ...RESULT_A }, RESULT_B));
+    expect(again[0]).not.toBe(before[0]);
+    expect(again[1]).toBe(before[1]);
   });
 
   it("leaves out a clip with no result, with no cue, and with no media", () => {

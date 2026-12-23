@@ -200,6 +200,7 @@ describe("subtitlesWindow", () => {
       groups: [
         {
           clipId: "a1",
+          subtitles: expect.any(Number) as number,
           videoName: "a.mp4 (one)",
           rows: [[1000, 2000, "00:00:01:01", "one"]],
         },

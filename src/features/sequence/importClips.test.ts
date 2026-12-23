@@ -103,7 +103,7 @@ describe("importClips", () => {
       canUndoEdit(
         false,
         h.timeline.getState().clips.length === 0,
-        h.timeline.getState().canUndo,
+        h.timeline.getState().nextUndo,
       ),
     ).toBe(true);
 

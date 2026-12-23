@@ -294,7 +294,8 @@ Subtitle**. A double click and Enter do the same action with no menu. The arrow 
 Home and End move the selection. When a new list comes, the selection stays on the same cue: the
 same clip, and the same start and end in the video. It goes away when the new list does not have
 that cue. A new list closes an open menu. (Changed on 2026-12-23.) The menu also has the items
-**Edit Text** and **Delete**, with the keys `F2`, `Delete` and `Backspace` (ADR 095).
+**Edit Text** and **Delete**, with the keys `F2`, `Delete` and `Backspace`. The list that comes with an
+edit of the user keeps the menu open while it has the subtitle of the menu (ADR 095).
 
 The main window computes the target on the grid of the clip of the row, not on the sequence,
 because clips with different frame rates have no common grid:

@@ -699,6 +699,35 @@ fn json_also_keeps_the_two_texts_that_subrip_does_not() {
     );
 }
 
+// The clean text.
+
+/// The samples of `src/features/speech/subtitles/subtitleTextCases.json`, which the vitest of
+/// `cleanSubtitleText` in `src/features/speech/subtitles/text.test.ts` runs too, so the two rules
+/// cannot drift.
+#[test]
+fn a_text_is_clean_as_the_shared_cases_of_the_frontend_say() {
+    let table: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../src/features/speech/subtitles/subtitleTextCases.json"
+    ))
+    .expect("the shared cases are JSON");
+    let cases = table["cases"].as_array().expect("the cases are a list");
+    assert!(cases.len() >= 30, "the shared cases were read");
+    for case in cases {
+        let label = case["name"].as_str().expect("each case has a name");
+        let clean = case["clean"].as_str().expect("each case has a clean text");
+        let Some(text) = case.get("text") else {
+            // A surrogate without its pair. A Rust string cannot hold it, so only the frontend can
+            // get this text.
+            let units: Vec<u16> = serde_json::from_value(case["utf16"].clone())
+                .expect("a case without text has UTF-16 units");
+            assert!(String::from_utf16(&units).is_err(), "{label}");
+            continue;
+        };
+        let text = text.as_str().expect("a case text is a string");
+        assert_eq!(clean_text(text), clean, "{label}");
+    }
+}
+
 // The time of a read.
 
 #[test]

@@ -36,14 +36,32 @@ export interface SubtitleRow {
 }
 
 /**
- * The rows of one clip, at least one. The `clipId` of the group with the `startMs` and the `endMs`
- * of a row identifies a cue, also in a later list.
+ * The rows of one clip, at least one. The `clipId` and the `subtitles` of the group with the
+ * `startMs` and the `endMs` of a row identify a cue, also in a later list (`SubtitleCueName`).
  */
 export interface SubtitleGroup {
   readonly clipId: string;
+  /**
+   * The number of the subtitles that the clip has now, from 1 (ADR 095, "The same cue"). Each
+   * recognition and each import gives another number, and an edit keeps it. So a cue of another audio
+   * track that has the same times is another cue.
+   */
+  readonly subtitles: number;
   /** The name of the video above the rows, or null when the window shows no name. */
   readonly videoName: string | null;
   readonly rows: readonly SubtitleRow[];
+}
+
+/**
+ * What names one cue in each list that has it: the clip, the number of its subtitles, the start and
+ * the end (ADR 095, "The same cue"). The text is no part of it, because an edit changes the text. The
+ * label is none either: it changes with the place of the clip and with the timecode format.
+ */
+export interface SubtitleCueName {
+  readonly clipId: string;
+  readonly subtitles: number;
+  readonly startMs: number;
+  readonly endMs: number;
 }
 
 /** One video of the timeline, for the import and the export of the subtitle window (ADR 094). */
