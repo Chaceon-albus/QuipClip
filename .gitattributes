@@ -16,6 +16,8 @@
 *.yml   text eol=lf
 *.yaml  text eol=lf
 *.sh    text eol=lf
+*.ps1   text eol=lf
+*.cmake text eol=lf
 
 *.png   binary
 *.jpg   binary

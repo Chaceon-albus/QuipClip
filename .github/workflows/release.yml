@@ -126,14 +126,23 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      # ADR 092. The same step as in ci.yml: the build of transcribe.cpp for Windows compiles
+      # its Vulkan backend with the Vulkan SDK, and macOS uses Metal. The script pins the
+      # SHA-256 of the installer that it downloads.
+      - name: Install the Vulkan SDK
+        if: runner.os == 'Windows'
+        timeout-minutes: 15
+        shell: pwsh
+        run: ./scripts/install-vulkan-sdk.ps1
+
       # This step stops when Cargo.lock does not agree with Cargo.toml. The build then
       # cannot change the lock file without a message.
       - run: cargo fetch --locked --manifest-path src-tauri/Cargo.toml
 
       - run: pnpm tauri build --target ${{ matrix.target }}
 
-      # ADR 085. The executable links transcribe.cpp, and the bundle carries the Apple worker,
-      # so the step starts both speech workers from the signed bundle that the upload takes.
+      # ADR 085. On macOS, the executable links transcribe.cpp, and the bundle carries the Apple
+      # worker, so the step starts both speech workers from the signed bundle that the upload takes.
       # It covers the start of each worker, not Metal or the Speech framework, because a runner
       # can lack them. The notices of transcribe.cpp must be in the bundle too.
       - name: Check the speech workers and the notices in the bundle
@@ -184,6 +193,104 @@ jobs:
           notices="$app/Contents/Resources/licenses/transcribe-cpp.txt"
           if [ ! -s "$notices" ]; then
             echo "::error::The bundle has no notices file of transcribe.cpp at $notices."
+            exit 1
+          fi
+
+      # ADR 092. On Windows, transcribe.cpp is a set of DLLs in the folder speech of the bundle.
+      # Only the speech worker loads them, so QuipClip starts without them, and a user would see
+      # a missing DLL only at a recognition. The step unpacks the installer that the upload takes,
+      # with the 7-Zip of the runner image. It never runs the installer. It checks the files, and
+      # it starts the speech worker from the unpacked files. The runner has no GPU, so the step
+      # covers the load of the library and of a CPU module, not Vulkan.
+      # quipclip.exe is a GUI program. PowerShell does not wait for such a program, but bash waits
+      # for it, and gives its exit code and its stdout. The time limit stops a quipclip.exe that does
+      # not end, for example one that opens its window in place of the worker.
+      - name: Check the speech worker, its library and the notices in the installer
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        shell: bash
+        env:
+          BUNDLE_DIR: src-tauri/target/${{ matrix.target }}/release/bundle/nsis
+        run: |
+          set -euo pipefail
+          count=$(find "$BUNDLE_DIR" -maxdepth 1 -name '*-setup.exe' | wc -l)
+          if [ "$count" -ne 1 ]; then
+            echo "::error::$BUNDLE_DIR holds $count installers, not one."
+            exit 1
+          fi
+          installer=$(find "$BUNDLE_DIR" -maxdepth 1 -name '*-setup.exe')
+
+          # mkdir fails when the folder exists, so the folder has only the files of the installer.
+          app="$RUNNER_TEMP/speech-check-installer"
+          mkdir "$app"
+          if ! 7z x -y -bd -bso0 "-o$app" "$installer"; then
+            echo "::error::7-Zip cannot unpack $installer."
+            exit 1
+          fi
+          echo "Unpacked $installer to $app."
+
+          # The library, its Vulkan module, and the nine CPU modules that transcribe.cpp 0.6.0
+          # builds with the compiler of Visual Studio.
+          dlls=(transcribe.dll ggml.dll ggml-base.dll ggml-vulkan.dll)
+          for cpu in x64 sse42 sandybridge haswell skylakex cannonlake cascadelake icelake alderlake; do
+            dlls+=("ggml-cpu-$cpu.dll")
+          done
+          speech="$app/speech"
+          for dll in "${dlls[@]}"; do
+            if [ ! -f "$speech/$dll" ]; then
+              echo "::error::The folder speech of the installer has no $dll."
+              exit 1
+            fi
+          done
+          # comm -13 gives the lines that only the second list has: the other files and folders.
+          extra=$(LC_ALL=C comm -13 \
+            <(printf '%s\n' "${dlls[@]}" | LC_ALL=C sort) \
+            <(find "$speech" -mindepth 1 -printf '%P\n' | LC_ALL=C sort))
+          if [ -n "$extra" ]; then
+            echo "::error::The folder speech of the installer has more than the library: ${extra//$'\n'/, }."
+            exit 1
+          fi
+
+          # A new Windows does not have the Visual C++ Redistributable, but the runner has it. So
+          # the start of the worker below would not show that a DLL needs it. The names of the
+          # imports are plain text in a DLL. grep gives 1 when it finds nothing, and 2 on a fault.
+          for dll in "${dlls[@]}"; do
+            status=0
+            LC_ALL=C grep -a -i -q -E 'msvcp140|vcruntime140|vcomp140|concrt140' "$speech/$dll" || status=$?
+            if [ "$status" -eq 0 ]; then
+              echo "::error::$dll names a DLL of the Visual C++ Redistributable, so it needs that package."
+              exit 1
+            elif [ "$status" -ne 1 ]; then
+              echo "::error::grep cannot read $dll."
+              exit 1
+            fi
+          done
+          echo "The folder speech has the ${#dlls[@]} DLLs of the library, and no other file."
+
+          # The worker writes the version of transcribe.cpp, which Cargo.toml pins to 0.6.0. With
+          # --version it also loads the modules, and it fails when it finds no CPU. It must exit
+          # with 0, and its stdout must be the line and one newline, byte for byte, as in the step
+          # for macOS.
+          out="$RUNNER_TEMP/speech-worker-stdout.txt"
+          expected_out="$RUNNER_TEMP/speech-worker-expected.txt"
+          expected="transcribe.cpp 0.6.0"
+          status=0
+          "$app/quipclip.exe" --speech-worker --version > "$out" || status=$?
+          if [ "$status" -ne 0 ]; then
+            echo "::error::quipclip.exe --speech-worker --version ended with the exit code $status, not 0."
+            exit 1
+          fi
+          printf '%s\n' "$expected" > "$expected_out"
+          if ! cmp -s "$out" "$expected_out"; then
+            echo "::error::quipclip.exe --speech-worker --version did not write exactly the line \"$expected\". It wrote:"
+            cat -v "$out"
+            exit 1
+          fi
+          echo "quipclip.exe --speech-worker --version: $expected"
+
+          notices="$app/licenses/transcribe-cpp.txt"
+          if [ ! -s "$notices" ]; then
+            echo "::error::The installer has no notices file of transcribe.cpp at licenses/transcribe-cpp.txt."
             exit 1
           fi
 

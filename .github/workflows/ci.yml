@@ -48,9 +48,16 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
 
+      # ADR 092. These three files decide how Windows builds transcribe.cpp, but cargo does not
+      # build it again when the SDK or the toolchain file changes. So an old cache would keep the
+      # old library. The action puts `key` into its restore key too, so after a change of a file
+      # it restores no old cache. By itself, it has .cargo/config.toml only in its exact key, and
+      # its restore key would still find the old cache. The hash is in the key of the macOS cache
+      # too, so macOS also builds one time with no cache after a change.
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
+          key: ${{ hashFiles('.cargo/config.toml', 'scripts/install-vulkan-sdk.ps1', 'src-tauri/cmake/windows-msvc.cmake') }}
 
       - run: pnpm install --frozen-lockfile
 
@@ -63,6 +70,16 @@ jobs:
       - run: pnpm test
 
       - run: pnpm build
+
+      # ADR 092. On Windows, the build of transcribe.cpp compiles its Vulkan backend, which
+      # needs the headers, the import library and the shader compiler of the Vulkan SDK. The
+      # runner image has no Vulkan SDK. The script sets VULKAN_SDK for the later steps. macOS
+      # builds transcribe.cpp with Metal, which comes with Xcode.
+      - name: Install the Vulkan SDK
+        if: runner.os == 'Windows'
+        timeout-minutes: 15
+        shell: pwsh
+        run: ./scripts/install-vulkan-sdk.ps1
 
       - name: cargo fmt
         run: cargo fmt --check
