@@ -49,8 +49,8 @@ pub struct PlanSource<'a> {
     /// "Other rules": the renderer re-probes rather than trusting stale project metadata).
     pub probe: &'a MediaProbe,
     /// What the export read about the frames of the audio stream of [`MediaProbe::audio`] inside
-    /// the pieces of this source, from `ffmpeg::probe::probe_audio_gaps`. Empty when the export
-    /// read none, or the read failed.
+    /// the pieces of this source and [`SEEK_MARGIN_SECONDS`] in front of each, from
+    /// `ffmpeg::probe::probe_audio_gaps`. Empty when the export read none, or the read failed.
     ///
     /// The fill of a chain holds the silence of each gap of [`AudioFrames::gaps`] in memory, so the
     /// plan bounds the longest gap of each piece with the silence in front of the first sample
@@ -4320,8 +4320,8 @@ mod tests {
 
     #[test]
     fn the_first_frame_may_lie_up_to_one_packet_and_a_rounding_after_the_in_point() {
-        // A Matroska read leaves out the frame that holds the In point, and a decoder can drop
-        // that frame after its seek. Matroska and FLV time the frames in whole milliseconds.
+        // Audio that starts one packet late is one packet of error. Matroska and FLV time the
+        // frames in whole milliseconds.
         let latest = Rational::new(10, 1)
             .unwrap()
             .add(aac_frame())
@@ -4338,6 +4338,80 @@ mod tests {
         assert!(copies_both(&at(latest)));
         let later = latest.add(Rational::new(1, 48_000).unwrap()).unwrap();
         assert_refused_both(CopyRefusal::LateStart, &at(later));
+    }
+
+    #[test]
+    fn a_gap_that_holds_the_in_point_is_a_late_first_frame() {
+        assert_refused_both(
+            CopyRefusal::LateStart,
+            &read("9", &[("9.95", "10.05")], "15.01"),
+        );
+        assert_refused_both(
+            CopyRefusal::LateStart,
+            &read("5", &[("9", "10.5")], "15.01"),
+        );
+        // The recording stopped at 600 s and came back at 720 s. The In point is the first picture
+        // behind the break, and the first audio frame lies a little later. The bound is one packet
+        // and a rounding, 23.33 ms.
+        let mut probe = copy_probe();
+        probe.audio.as_mut().unwrap().duration = Some(decimal("800"));
+        let back_at = |to: &str| {
+            copy_of(
+                ExportStreams::VideoAndAudio,
+                &[seconds_boundary("720", "725")],
+                &probe,
+                &sample_preset(),
+                &read("599", &[("600", to)], "725.01"),
+            )
+            .audio_copy_refusal
+        };
+        assert_eq!(back_at("720.013"), None);
+        assert_eq!(back_at("720.0233"), None);
+        assert_eq!(back_at("720.0234"), Some(CopyRefusal::LateStart));
+    }
+
+    #[test]
+    fn a_gap_less_than_one_longest_frame_behind_the_in_point_is_a_late_first_packet() {
+        // AAC at 32000 Hz: a frame from -16 ms to 16 ms, and the next one at 48 ms. The gap is one
+        // packet long, but the copy leaves out the first packet, so it starts 48 ms late.
+        let first_lost = AudioFrames {
+            longest_frame: Some(decimal("0.032")),
+            ..read("-0.016", &[("0.016", "0.048")], "5.01")
+        };
+        for streams in [ExportStreams::VideoAndAudio, ExportStreams::AudioOnly] {
+            assert_refused(
+                CopyRefusal::LateStart,
+                streams,
+                &[seconds_boundary("0", "5")],
+                &copy_probe(),
+                &sample_preset(),
+                &first_lost,
+            );
+        }
+        let frames_of = |longest: &str, gap: (&str, &str)| AudioFrames {
+            longest_frame: Some(decimal(longest)),
+            ..read("9", &[gap], "15.01")
+        };
+        // Frames of 20 ms. The frame behind a gap that starts less than one frame behind the In point
+        // can start one packet and 2 ms behind that point. So a gap of one packet can start up to 2 ms
+        // behind it.
+        assert!(copies_both(&frames_of("0.02", ("10", "10.02"))));
+        assert!(copies_both(&frames_of("0.02", ("10.002", "10.022"))));
+        for gap in [("10.0021", "10.0221"), ("10.0199", "10.0399")] {
+            assert_refused_both(CopyRefusal::LateStart, &frames_of("0.02", gap));
+        }
+        // From one frame on, a packet starts in front of the gap, and only the length of the gap
+        // counts.
+        assert!(copies_both(&frames_of("0.02", ("10.02", "10.04"))));
+        assert_refused_both(CopyRefusal::Gap, &frames_of("0.02", ("10.02", "10.0401")));
+        // Frames of 120 ms: the longest frame is not capped here, and the bound of the start is.
+        assert_refused_both(
+            CopyRefusal::LateStart,
+            &frames_of("0.12", ("10.11", "10.115")),
+        );
+        assert!(copies_both(&frames_of("0.12", ("10.05", "10.062"))));
+        assert!(copies_both(&frames_of("0.12", ("10.12", "10.18"))));
+        assert_refused_both(CopyRefusal::Gap, &frames_of("0.12", ("10.12", "10.1801")));
     }
 
     #[test]
@@ -4389,14 +4463,12 @@ mod tests {
 
     #[test]
     fn a_gap_longer_than_one_packet_inside_the_segment_is_an_encode() {
-        // 85 ms behind the frame that holds the In point: the gaps of the bound join it, and the
-        // fine gaps show it.
-        let joined = read("9.99", &[("10.011", "10.096")], "15.01");
+        // 85 ms inside the segment: the gaps of the bound join it, and the fine gaps show it.
+        let joined = read("9.99", &[("12", "12.085")], "15.01");
         assert!(joined.gaps.iter().all(|gap| gap.from.is_none()));
         assert_refused_both(CopyRefusal::Gap, &joined);
-        // A gap that starts inside the segment and ends after it, and one that holds the In point.
+        // A gap that starts inside the segment and ends after it.
         assert_refused_both(CopyRefusal::Gap, &read("9.99", &[("14.9", "15.5")], "16"));
-        assert_refused_both(CopyRefusal::Gap, &read("9", &[("9.95", "10.05")], "15.01"));
         // A gap of one packet or less is one packet of error, as at the ends.
         assert!(copies_both(&read("9.99", &[("12", "12.02")], "15.01")));
         // A gap that ends in front of the In point leaves the segment covered.
@@ -4413,6 +4485,8 @@ mod tests {
         assert!(copies_both(&ending(one)));
         let earlier = one.sub(Rational::new(1, 48_000).unwrap()).unwrap();
         assert_refused_both(CopyRefusal::EarlyEnd, &ending(earlier));
+        // Audio that ends in front of the In point: the read found frames, and none in the segment.
+        assert_refused_both(CopyRefusal::EarlyEnd, &read("5", &[], "9.9"));
     }
 
     #[test]

@@ -104,8 +104,8 @@ pub use graph::{build_audio_graph, build_filter_graph, build_video_graph};
 pub use inputs::{assign_inputs, InputAssignment, MAX_EXPORT_INPUTS};
 pub use output::PendingOutput;
 pub use plan::{
-    build_plan, output_channel_count, PathFacts, PathIdentity, PlanRequest, PlanSource,
-    SegmentBoundary,
+    build_plan, input_seek_seconds, output_channel_count, PathFacts, PathIdentity, PlanRequest,
+    PlanSource, SegmentBoundary,
 };
 pub use process::{
     run_export_process, ExportProcessOutcome, ExportProcessRequest, ExportProcessStatus,
@@ -832,11 +832,11 @@ export_error_codes! {
     /// [`crate::ffmpeg::probe::PROBE_TIMEOUT`] and was killed. A stalled re-probe holds the
     /// single export slot, so it is bounded rather than waited on.
     FfprobeTimedOut => "ffprobeTimedOut",
-    /// Produced by `commands::export::run_export_job_with`: preparation did not end within
-    /// `commands::export::PREPARATION_TIMEOUT`. A step of preparation that waits in the file
-    /// system, such as the discovery of ffmpeg on a share that stopped answering, cannot be
-    /// interrupted, so the export thread stops waiting for it and releases the slot. The detail
-    /// names the stage of preparation that was running.
+    /// Produced by `commands::export::run_export_job_with`: preparation, without the reads of the
+    /// audio gaps, did not end within `commands::export::PREPARATION_TIMEOUT` for each source. A
+    /// step of preparation that waits in the file system, such as the discovery of ffmpeg on a
+    /// share that stopped answering, cannot be interrupted, so the export thread stops waiting for
+    /// it and releases the slot. The detail names the stage of preparation that was running.
     PreparationTimedOut => "preparationTimedOut",
     /// Produced by [`plan::build_plan`] and `commands::export::resolve_request`: the request
     /// carried zero pieces.
@@ -989,8 +989,9 @@ export_error_codes! {
     /// - By the run that waits in the queue, when a cancel takes it out of the queue (ADR 049).
     ///
     /// Preparation already holds the export slot and can last up to `PREPARATION_TIMEOUT` for
-    /// each source (ADR 050), so a cancel there ends the run rather than letting it work through
-    /// every remaining step and then start `ffmpeg`.
+    /// each source without the reads of the audio gaps, which can take hours (ADR 050, ADR 096).
+    /// So a cancel there ends the run rather than letting it work through every remaining step and
+    /// then start `ffmpeg`.
     Canceled => "canceled",
     /// Produced by `commands::export::run_export_job_with` when preparation panicked or its
     /// helper thread could not be started, and by `commands::export::run_export_worker` when the
