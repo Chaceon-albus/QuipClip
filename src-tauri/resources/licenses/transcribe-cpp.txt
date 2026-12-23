@@ -1,9 +1,14 @@
 Licences of code in QuipClip that comes from transcribe.cpp 0.6.0
 
-QuipClip for macOS links transcribe.cpp 0.6.0 statically into its executable. The build
-compiles the source of the Rust crate transcribe-cpp-sys 0.6.0 with CMake. This source
-contains transcribe.cpp with all of its model architectures. It also contains a copy of
-ggml with the CPU and Metal backends.
+QuipClip for macOS and QuipClip for Windows use transcribe.cpp 0.6.0. The build compiles the
+source of the Rust crate transcribe-cpp-sys 0.6.0 with CMake. This source contains
+transcribe.cpp with all of its model architectures. It also contains a copy of ggml.
+
+- On macOS, the executable of QuipClip contains the library, with the CPU and Metal backends
+  of ggml.
+- On Windows, the library is a set of DLLs in the folder speech beside the executable, with
+  the CPU and Vulkan backends of ggml. The file ggml-vulkan.dll also contains code of
+  Vulkan-Headers, Vulkan-Hpp and SPIRV-Headers.
 
 The source names other projects as the origin of some of its code. This file gives the
 licences of transcribe.cpp, of ggml and of these projects. The file THIRD-PARTY-LICENSES.md
@@ -190,6 +195,89 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ================================================================================
+Vulkan-Headers and Vulkan-Hpp 1.4.370
+================================================================================
+
+Licence:
+MIT License. The headers are under the Apache License 2.0 or the MIT License. This file uses
+the MIT License. The first lines of vulkan/vulkan.hpp in the Vulkan SDK 1.4.370.0 say:
+
+  // Copyright 2015-2026 The Khronos Group Inc.
+  // SPDX-License-Identifier: Apache-2.0 OR MIT
+
+The first copyright line below comes from these lines, and vulkan/vulkan_core.h has the same
+line. The second one comes from vulkan/vk_platform.h, which these headers include. The headers
+do not contain the terms of the licence. The terms are a copy of the terms of the MIT License
+in ggml/LICENSE.
+
+Code:
+  ggml/src/ggml-vulkan/ compiles these headers of the Vulkan SDK into ggml-vulkan.dll. Only
+    QuipClip for Windows contains this code.
+
+Copyright 2015-2026 The Khronos Group Inc.
+Copyright 2014-2026 The Khronos Group Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+================================================================================
+SPIRV-Headers
+================================================================================
+
+Licence:
+MIT License. The first lines of spirv/unified1/spirv.hpp in the Vulkan SDK 1.4.370.0 say:
+
+  // Copyright: 2014-2024 The Khronos Group Inc.
+  // License: MIT
+  //
+  // MODIFICATIONS TO THIS FILE MAY MEAN IT NO LONGER ACCURATELY REFLECTS
+  // KHRONOS STANDARDS. THE UNMODIFIED, NORMATIVE VERSIONS OF KHRONOS
+  // SPECIFICATIONS AND HEADER INFORMATION ARE LOCATED AT
+  // https://www.khronos.org/registry/
+
+The copyright line below comes from these lines. The header does not contain the terms of the
+licence. The terms are a copy of the terms of the MIT License in ggml/LICENSE.
+
+Code:
+  ggml/src/ggml-vulkan/ compiles spirv/unified1/spirv.hpp of the Vulkan SDK into
+    ggml-vulkan.dll. Only QuipClip for Windows contains this code.
+
+Copyright: 2014-2024 The Khronos Group Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+================================================================================
 YaRN
 ================================================================================
 
@@ -204,8 +292,8 @@ The copyright line below comes from these lines. The terms are a copy of the ter
 MIT License in ggml/LICENSE.
 
 Code:
-  ggml/src/ggml-cpu/ops.cpp, ggml/src/ggml-metal/kernels/rope.metal: the YaRN
-    part of RoPE.
+  ggml/src/ggml-cpu/ops.cpp, ggml/src/ggml-metal/kernels/rope.metal,
+    ggml/src/ggml-vulkan/vulkan-shaders/rope_funcs.glsl: the YaRN part of RoPE.
 
 Copyright (c) 2023 Jeffrey Quesnelle and Bowen Peng.
 
@@ -263,8 +351,8 @@ MIT License. The first two lines below come from that LICENSE file. The terms ar
 the terms in ggml/LICENSE.
 
 Code:
-  ggml/src/ggml-cpu/vec.h: ggml_v_expf for Arm NEON, adapted from an optimized
-    routine of Arm Limited, as this file says.
+  ggml/src/ggml-cpu/vec.h: ggml_v_expf for Arm NEON, AVX-512, AVX2 and SSE2,
+    adapted from an optimized routine of Arm Limited, as this file says.
 
 MIT OR Apache-2.0 WITH LLVM-exception
 

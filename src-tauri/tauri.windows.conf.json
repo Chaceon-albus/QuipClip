@@ -1,6 +1,10 @@
 {
   "bundle": {
-    "targets": ["nsis"]
+    "targets": ["nsis"],
+    "resources": {
+      "binaries/speech/*.dll": "speech",
+      "resources/licenses/transcribe-cpp.txt": "licenses/transcribe-cpp.txt"
+    }
   },
   "app": {
     "windows": [

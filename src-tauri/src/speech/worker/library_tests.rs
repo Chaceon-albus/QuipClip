@@ -1,9 +1,13 @@
-//! Tests of the worker with transcribe.cpp linked in (ADR 085).
+//! Tests of the worker with transcribe.cpp (ADR 085, ADR 092).
 //!
-//! The first two tests need no model. The two `#[ignore]` tests need files that these variables
-//! give: the end-to-end test needs the model, the VAD and a WAV of 16 kHz mono speech, and a
+//! The first two tests need no model. The `#[ignore]` tests need files that these variables give:
+//! the end-to-end test needs the model, the VAD and a WAV of 16 kHz mono speech, and on macOS a
 //! session in which Metal works (a sandbox that refuses Metal makes ggml abort). The comparison of
 //! the two forms of the VAD needs only the VAD and the WAV.
+//!
+//! On Windows, three more tests run the end-to-end test again in a process of its own, with
+//! variables of ggml that hide the GPU or limit its memory. They need a discrete GPU with 6 GiB of
+//! free memory, and a WAV with at least 16 segments of speech, such as three minutes of a talk.
 //!
 //! - `QUIPCLIP_SPEECH_MODEL`: the GGUF of Fun-ASR-Nano.
 //! - `QUIPCLIP_SPEECH_VAD`: the GGUF of the Silero VAD.
@@ -21,8 +25,9 @@ use std::time::Instant;
 
 use transcribe_cpp::{Backend, Model, ModelOptions, VadOptions};
 
-use super::engine::{run_with, SpeechStream};
+use super::engine::run_with;
 use super::segmenter::Segment;
+use super::stream::SpeechStream;
 use super::{EXIT_FAILED, EXIT_FINISHED, EXIT_OUTPUT_FAILED, SAMPLE_RATE};
 
 fn os_args(args: &[&str]) -> impl Iterator<Item = OsString> {
@@ -85,11 +90,15 @@ fn a_wrong_command_line_fails_before_a_model_loads() {
 static NATIVE_DEBUG_STATE: Mutex<()> = Mutex::new(());
 
 /// Waits until no other test runs a model. A test that panicked while it held the lock leaves
-/// nothing to repair, so a poisoned lock is still taken.
+/// nothing to repair, so a poisoned lock is still taken. On Windows this also loads the library,
+/// for the test that calls it without the worker.
 fn one_test_with_models() -> MutexGuard<'static, ()> {
-    NATIVE_DEBUG_STATE
+    let guard = NATIVE_DEBUG_STATE
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+        .unwrap_or_else(PoisonError::into_inner);
+    #[cfg(windows)]
+    super::dlls::load().expect("the DLLs of the library");
+    guard
 }
 
 fn path_from(variable: &str) -> PathBuf {
@@ -180,7 +189,7 @@ fn seconds(samples: u64) -> f64 {
 }
 
 #[test]
-#[ignore = "needs the model, the VAD, a WAV and Metal; see the module comment"]
+#[ignore = "needs the model, the VAD, a WAV, and Metal on macOS; see the module comment"]
 fn the_worker_recognizes_a_wav_end_to_end() {
     let _one_at_a_time = one_test_with_models();
     let model = path_from("QUIPCLIP_SPEECH_MODEL");
@@ -272,6 +281,68 @@ fn the_worker_recognizes_a_wav_end_to_end() {
     for (start, end, text) in segments.iter().take(8) {
         println!("  {start:9.3} {end:9.3} {text}");
     }
+}
+
+/// Runs the end-to-end test in a process of its own with `variables`, checks that it passes, and
+/// gives what it wrote to stderr. ggml reads its variables when it registers the devices, one time
+/// in each process, so another process is the only way to change them.
+#[cfg(windows)]
+fn stderr_of_the_end_to_end_test_with(variables: &[(&str, &str)]) -> String {
+    let (_crate_name, module) = module_path!()
+        .split_once("::")
+        .expect("this module is in a crate");
+    let executable = std::env::current_exe().expect("the executable of the tests");
+    let output = crate::procutil::command_without_console(executable)
+        .args(["--ignored", "--nocapture", "--exact"])
+        .arg(format!("{module}::the_worker_recognizes_a_wav_end_to_end"))
+        .envs(variables.iter().copied())
+        .output()
+        .expect("the executable of the tests runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    println!("{stdout}\n{stderr}");
+    assert!(output.status.success(), "{}", output.status);
+    assert!(stdout.contains("1 passed"), "the test did not run");
+    stderr.into_owned()
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "needs the model, the VAD and a WAV; see the module comment"]
+fn the_worker_recognizes_on_the_cpu_when_there_is_no_gpu() {
+    let _one_at_a_time = one_test_with_models();
+    let stderr = stderr_of_the_end_to_end_test_with(&[("GGML_VK_VISIBLE_DEVICES", "none")]);
+    assert!(stderr.contains("the recognition runs on the CPU in batches of at most 8"));
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "needs the model, the VAD, a WAV and a discrete GPU; see the module comment"]
+fn a_batch_with_too_little_memory_is_tried_again_with_half_the_size() {
+    let _one_at_a_time = one_test_with_models();
+    // Bytes of one buffer. A batch of 16 needs a larger one, and a batch of 8 does not.
+    let limit = "600000000";
+    let stderr = stderr_of_the_end_to_end_test_with(&[
+        ("GGML_VK_FORCE_MAX_BUFFER_SIZE", limit),
+        ("GGML_VK_FORCE_MAX_ALLOCATION_SIZE", limit),
+    ]);
+    assert!(stderr
+        .contains("a batch of 16 segments has too little memory, so the largest batch is now 8"));
+    assert!(!stderr.contains("continues on the CPU"));
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "needs the model, the VAD, a WAV and a discrete GPU; see the module comment"]
+fn a_gpu_that_cannot_hold_the_model_leaves_the_recognition_to_the_cpu() {
+    let _one_at_a_time = one_test_with_models();
+    let limit = "60000000";
+    let stderr = stderr_of_the_end_to_end_test_with(&[
+        ("GGML_VK_FORCE_MAX_BUFFER_SIZE", limit),
+        ("GGML_VK_FORCE_MAX_ALLOCATION_SIZE", limit),
+    ]);
+    assert!(stderr.contains("so the CPU takes it"));
+    assert!(stderr.contains("the recognition runs on the CPU in batches of at most 8"));
 }
 
 /// The samples that both lists of segments cover. Each list is in order and has no overlap.

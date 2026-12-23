@@ -18,4 +18,6 @@ pub mod worker;
 /// True on the targets where QuipClip recognizes speech: macOS only (ADR 085). On another target
 /// the commands of the speech model and `speech_engine_status` refuse each request with
 /// `unsupportedTarget`.
+///
+/// The transcribe worker runs on Windows too (ADR 092), but no command starts it there yet.
 pub const SUPPORTED: bool = cfg!(target_os = "macos");

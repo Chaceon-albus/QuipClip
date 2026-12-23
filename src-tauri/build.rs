@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -80,10 +81,14 @@ const APP_COMMANDS: &[&str] = &[
 ];
 
 fn main() {
-    // The Apple worker comes first, because tauri-build checks that each file of
-    // `bundle.externalBin` exists, and copies it.
+    // The Apple worker and the DLLs of transcribe.cpp come first, because tauri-build checks that
+    // each file of `bundle.externalBin` and of `bundle.resources` exists, and copies it.
     if let Err(error) = build_apple_worker() {
         println!("the Apple worker cannot be built (ADR 085): {error}");
+        std::process::exit(1);
+    }
+    if let Err(error) = prepare_speech_library() {
+        println!("the DLLs of transcribe.cpp cannot be prepared (ADR 092): {error}");
         std::process::exit(1);
     }
     let attributes = tauri_build::Attributes::new()
@@ -402,6 +407,173 @@ fn install_apple_worker(
 #[allow(clippy::disallowed_methods)]
 fn xcrun() -> Command {
     Command::new("xcrun")
+}
+
+/// The library of the transcribe worker on Windows. The executable imports it with a delayed load,
+/// and `src/speech/worker/dlls.rs` loads it.
+const SPEECH_LIBRARY: &str = "transcribe.dll";
+
+/// The folder of the DLLs of transcribe.cpp, in the package directory. git ignores `binaries/`.
+/// `tauri.windows.conf.json` lists `binaries/speech/*.dll` in `bundle.resources`, so the bundle has
+/// the DLLs in the folder `speech` beside the executable. tauri-build copies them to the same place
+/// beside the executable of a plain cargo build.
+const SPEECH_LIBRARY_FOLDER: &str = "binaries/speech";
+
+/// Prepares the DLLs of transcribe.cpp (ADR 092), when the target is Windows:
+///
+/// - It delays the load of `transcribe.dll`. The import library of the sys crate would otherwise
+///   make Windows load the DLL when the executable starts, and QuipClip would not start without
+///   it. The linker gets the two arguments for each target of the package and not only for the
+///   executable, because the unit tests of the library crate call transcribe.cpp too.
+/// - It makes [`SPEECH_LIBRARY_FOLDER`] hold exactly the DLLs that the build of the sys crate made.
+///   A debug build and a release build of QuipClip share this folder. Each has its own build of the
+///   DLLs, but the sys crate always makes a release build of the same source, so either copy is
+///   right for both.
+/// - It gives the unit tests the folder of that build, as `QUIPCLIP_SPEECH_LIBRARY_DIR`. An
+///   executable of the tests has no folder `speech` beside it. Only test code reads the variable,
+///   so no other executable contains the path.
+///
+/// cargo runs this script again when the sys crate gives another folder or is built again, because
+/// this package depends on `transcribe-cpp` directly.
+fn prepare_speech_library() -> Result<(), String> {
+    // The target, not the host: a build script always runs on the host.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return Ok(());
+    }
+    println!("cargo:rustc-link-arg=/DELAYLOAD:{SPEECH_LIBRARY}");
+    println!("cargo:rustc-link-arg=delayimp.lib");
+    // The unit test target of `main.rs` has no test and no call of the library, and the linker would
+    // warn at each `cargo test` that it has nothing to delay there (LNK4199).
+    println!("cargo:rustc-link-arg=/IGNORE:4199");
+
+    let built = PathBuf::from(env::var_os("DEP_TRANSCRIBE_CPP_RUNTIME_DIR").ok_or(
+        "the crate transcribe-cpp gave no folder of DLLs (DEP_TRANSCRIBE_CPP_RUNTIME_DIR is not \
+         set). It gives one when it has the feature `dynamic-backends`",
+    )?);
+    println!(
+        "cargo:rustc-env=QUIPCLIP_SPEECH_LIBRARY_DIR={}",
+        built.display()
+    );
+    let libraries = read_libraries(&built)?;
+    if !libraries.iter().any(|(name, _)| name == SPEECH_LIBRARY) {
+        return Err(format!("{} has no {SPEECH_LIBRARY}", built.display()));
+    }
+    install_libraries(&built, &libraries, Path::new(SPEECH_LIBRARY_FOLDER))
+}
+
+/// The name of each DLL of `folder` and the time at which it changed.
+fn read_libraries(folder: &Path) -> Result<Vec<(OsString, SystemTime)>, String> {
+    let unreadable =
+        |error: std::io::Error| format!("{} cannot be read: {error}", folder.display());
+    let mut libraries = Vec::new();
+    for entry in fs::read_dir(folder).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        let is_library = Path::new(&entry.file_name())
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("dll"));
+        if is_library {
+            let modified = entry.metadata().and_then(|metadata| metadata.modified());
+            libraries.push((entry.file_name(), modified.map_err(unreadable)?));
+        }
+    }
+    Ok(libraries)
+}
+
+/// Makes `destination` hold the `libraries` of `built` and nothing else.
+///
+/// tauri-build asks cargo to run this script again when a file of the folder or the folder itself
+/// changes, and cargo compares their times with the start of the last run of the script. A time of
+/// this run would therefore run the script, and compile the crate, again on the next build. So:
+///
+/// - A file that already has the right content stays as it is.
+/// - A copy gets the time of the file that the sys crate made, which is before this run.
+/// - The folder gets the latest of these times, because each change in it gave it the time of now.
+fn install_libraries(
+    built: &Path,
+    libraries: &[(OsString, SystemTime)],
+    destination: &Path,
+) -> Result<(), String> {
+    fs::create_dir_all(destination)
+        .map_err(|error| format!("{} cannot be made: {error}", destination.display()))?;
+    let unreadable =
+        |error: std::io::Error| format!("{} cannot be read: {error}", destination.display());
+    for entry in fs::read_dir(destination).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        if !libraries.iter().any(|(name, _)| *name == entry.file_name()) {
+            fs::remove_file(entry.path()).map_err(|error| {
+                format!(
+                    "{} is not a DLL of this build, and it cannot be removed: {error}",
+                    entry.path().display()
+                )
+            })?;
+        }
+    }
+    let mut newest = SystemTime::UNIX_EPOCH;
+    for (name, modified) in libraries {
+        newest = newest.max(*modified);
+        let (from, to) = (built.join(name), destination.join(name));
+        if !has_same_content(&from, &to)? {
+            install_library(&from, &to, *modified)?;
+        }
+    }
+    set_folder_time(destination, newest).map_err(|error| {
+        format!(
+            "the time of {} cannot be set: {error}",
+            destination.display()
+        )
+    })
+}
+
+/// Whether `to` exists with the content of `from`.
+fn has_same_content(from: &Path, to: &Path) -> Result<bool, String> {
+    let unreadable =
+        |path: &Path, error: std::io::Error| format!("{} cannot be read: {error}", path.display());
+    let length = match fs::metadata(to) {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(unreadable(to, error)),
+    };
+    let expected = fs::metadata(from).map_err(|error| unreadable(from, error))?;
+    if expected.len() != length {
+        return Ok(false);
+    }
+    let expected = fs::read(from).map_err(|error| unreadable(from, error))?;
+    let content = fs::read(to).map_err(|error| unreadable(to, error))?;
+    Ok(expected == content)
+}
+
+/// Copies the DLL `from` to `to`, with the time `modified`. As for the Apple worker, a temporary
+/// name comes first, so a build that stops leaves no partial DLL. The next run of this script
+/// removes a file that keeps that name.
+fn install_library(from: &Path, to: &Path, modified: SystemTime) -> Result<(), String> {
+    let partial = to.with_extension(format!("{}.partial", std::process::id()));
+    let result = fs::copy(from, &partial)
+        .and_then(|_| fs::File::options().write(true).open(&partial))
+        .and_then(|file| file.set_modified(modified))
+        .and_then(|()| fs::rename(&partial, to));
+    result.map_err(|error| {
+        let _ = fs::remove_file(&partial);
+        format!("the DLL cannot be put at {}: {error}", to.display())
+    })
+}
+
+/// Gives `folder` the time `modified`.
+fn set_folder_time(folder: &Path, modified: SystemTime) -> std::io::Result<()> {
+    let mut options = fs::File::options();
+    // Windows opens a folder only with FILE_FLAG_BACKUP_SEMANTICS, and a change of its time needs
+    // the access FILE_WRITE_ATTRIBUTES. The other hosts take a folder that is open for reading.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    #[cfg(not(windows))]
+    options.read(true);
+    options.open(folder)?.set_modified(modified)
 }
 
 /// Names `path` to cargo, when the path exists. When a build script names a missing path,

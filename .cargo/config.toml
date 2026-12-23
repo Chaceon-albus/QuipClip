@@ -1,0 +1,10 @@
+# The build of transcribe.cpp for Windows (ADR 092, "The library").
+#
+# The build script of `transcribe-cpp-sys` runs CMake through the `cmake` crate. That crate looks
+# for a variable with the name of the target first, so this toolchain file applies to this target
+# only, and a build for macOS does not read it. The file gives the reasons of its options. `cargo`
+# reads this configuration when it starts in the root of the repository or in a folder below it,
+# such as `src-tauri`. With `relative = true`, the path starts at the parent of `.cargo`. A variable
+# with this name in the environment of the developer has priority over the value here.
+[env]
+CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc = { value = "src-tauri/cmake/windows-msvc.cmake", relative = true }

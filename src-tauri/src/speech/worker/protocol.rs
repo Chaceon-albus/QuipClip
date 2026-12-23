@@ -19,7 +19,7 @@
 
 use std::io::{self, Write};
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 use super::SAMPLE_RATE;
 
 /// Writes the lines of the protocol to the parent.
@@ -33,7 +33,7 @@ impl<W: Write> Output<W> {
     }
 
     /// A segment from sample `start` up to sample `end`, with its text.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", windows, test))]
     pub(super) fn segment(&mut self, start: u64, end: u64, text: &str) -> io::Result<()> {
         self.line(&format!(
             r#"{{"kind":"segment","start":{},"end":{},"text":{}}}"#,
@@ -44,7 +44,7 @@ impl<W: Write> Output<W> {
     }
 
     /// The audio before sample `samples` is finished.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", windows, test))]
     pub(super) fn progress(&mut self, samples: u64) -> io::Result<()> {
         self.line(&format!(
             r#"{{"kind":"progress","seconds":{}}}"#,
@@ -52,7 +52,7 @@ impl<W: Write> Output<W> {
         ))
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", windows, test))]
     pub(super) fn finished(&mut self) -> io::Result<()> {
         self.line(r#"{"kind":"finished"}"#)
     }
@@ -67,7 +67,7 @@ impl<W: Write> Output<W> {
 
     /// The answer to `--version`: the name and the version of the library on one line of plain
     /// text, for the check of the bundle (ADR 085, "Checks of the bundle").
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", windows, test))]
     pub(super) fn version(&mut self, library_version: &str) -> io::Result<()> {
         self.line(&format!("transcribe.cpp {library_version}"))
     }
@@ -96,7 +96,7 @@ fn json_string(text: &str) -> String {
 /// One sample is exactly 0.0000625 s, so each count has a finite decimal form with at most seven
 /// digits after the point. The worker writes that form, with no trailing zero. A parser then gets
 /// the nearest double to the exact time, and two different counts never print the same.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 fn seconds(samples: u64) -> String {
     let whole = samples / SAMPLE_RATE;
     let fraction = samples % SAMPLE_RATE;

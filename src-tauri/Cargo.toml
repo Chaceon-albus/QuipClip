@@ -112,9 +112,29 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 # source. No workflow of this repository sets it. The lock file gains four packages: these two,
 # `transcribe-cpp-types` (the plain data types, pure Rust) and the build helper `cmake` 0.1. The
 # other dependencies of the two crates, `log`, `thiserror` 2, `serde_json` and `cc`, are already
-# in it. Only a macOS build compiles the four new packages, and they declare Rust 1.82 or lower.
+# in it. Only a build for macOS or for Windows (the next table) compiles the four new packages, and
+# they declare Rust 1.82 or lower.
 transcribe-cpp = "=0.6.0"
 transcribe-cpp-sys = "=0.6.0"
+
+# The same library on Windows (ADR 092), at the same exact versions for the same reason. It does not
+# get the default features, which only add Metal. With `vulkan` and `dynamic-backends`, the build
+# script of the sys crate compiles transcribe.cpp and ggml with CMake as DLLs: the library, the
+# Vulkan backend, and one CPU backend for each group of processors. So a build for Windows needs
+# CMake and the Vulkan SDK, which the build finds through the variable `VULKAN_SDK`. The backends
+# are modules that ggml loads at run time, because a static link would import the Vulkan loader into
+# the executable, and QuipClip would then not start on a computer with no Vulkan driver. `build.rs`
+# puts the DLLs into the bundle and delays the load of the library, and `.cargo/config.toml` in the
+# root of the repository gives CMake the compiler options. The lock file gains no package.
+[target.'cfg(windows)'.dependencies]
+transcribe-cpp = { version = "=0.6.0", default-features = false, features = [
+    "vulkan",
+    "dynamic-backends",
+] }
+transcribe-cpp-sys = { version = "=0.6.0", default-features = false, features = [
+    "vulkan",
+    "dynamic-backends",
+] }
 
 [dev-dependencies]
 # The asset protocol tests compare the parser of `asset_protocol.rs` with `http-range` 0.1, the

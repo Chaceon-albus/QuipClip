@@ -140,5 +140,6 @@ tmbootpicker.efi
 dist
 dist-ssr
 *.local
-# The Apple worker that build.rs compiles for the bundle (ADR 085).
+# What build.rs prepares for the bundle: the Apple worker on macOS (ADR 085), and the DLLs of
+# transcribe.cpp on Windows (ADR 092).
 src-tauri/binaries/

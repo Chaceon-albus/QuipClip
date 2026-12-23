@@ -31,7 +31,7 @@
 //!
 //! # When a segment is final
 //!
-//! The worker recognizes each segment as soon as nothing can change it any more, and keeps only
+//! The worker takes each segment out as soon as nothing can change it any more, and keeps only
 //! the audio that a segment can still need ([`Segmenter::needed_from`]). The start and its
 //! padding are final when the segment opens, because the segment before it has already been kept
 //! or dropped. The padding of the end depends on the next segment that is kept. That segment
