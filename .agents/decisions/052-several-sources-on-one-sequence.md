@@ -95,6 +95,13 @@ the range is the whole source:
   value null, so an MPEG-PS source or an AVI with B-frames gets no end. A read with no keyframe
   is read once more from the start. (Added on 2026-10-28, after the probe measurements.)
 
+  (Added on 2026-12-22.) The read gives ffprobe an interval with a length of 1,000,000,000
+  seconds, and not an interval with no end. An ffprobe without the FFmpeg commit 53ea3dddae
+  (2026-12-20) does not initialize the end that an interval does not name. So it can stop too
+  early. It then exits with 0 and writes no message. With ffprobe 9.1, 17 of 1000 reads of a
+  short MP4 gave no packet, and such an import got no end. With the length, each of 1000 reads
+  gave all the packets.
+
 A clip whose source has a null `videoStartPts` has no range. It holds no edit point, and no
 segment can cross it.
 

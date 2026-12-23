@@ -904,6 +904,21 @@ struct RawPacketStream {
 /// keyframe, and it costs a few hundred packets of JSON.
 const VIDEO_TAIL_MARGIN_SECONDS: i64 = 10;
 
+/// The length of the interval that one run of [`probe_video_end`] reads, in seconds: more than 31
+/// years, so the run always comes to the end of the file.
+///
+/// An interval that names no end, such as `12.5%`, asks for the same packets. But an ffprobe
+/// without the FFmpeg commit 53ea3dddae (2026-12-20) does not initialize the end that the interval
+/// does not name, and it can take the value that is there for a real one. The run then stops too
+/// early, with exit code 0 and nothing on stderr. In a measurement on 2026-12-22 with ffprobe 9.1
+/// on Windows, 17 of 1000 runs with `0.000000%` listed no packet of an MP4 of 2 s. With this
+/// length, each of 1000 runs listed them all.
+///
+/// ffprobe counts the length from the first packet of the video stream that the run reads. So the
+/// length also fits a file whose timestamps start at a large value. An absolute end could come
+/// before them.
+const VIDEO_TAIL_LENGTH_SECONDS: i64 = 1_000_000_000;
+
 /// The deadline of one run of [`probe_video_end`].
 ///
 /// Shorter than [`PROBE_TIMEOUT`]: the import waits for this run after the first one, and it
@@ -960,7 +975,7 @@ fn read_video_tail(
     probe: &MediaProbe,
     start: Rational,
 ) -> Option<VideoTail> {
-    let interval = format!("{}%", format_seconds(start, 6)?);
+    let interval = video_tail_interval(start)?;
     let stream = probe.video_stream_index.to_string();
     let arguments = [
         OsStr::new("-v"),
@@ -989,6 +1004,13 @@ fn read_video_tail(
         parse_video_tail_json(json, probe)
     })
     .ok()
+}
+
+/// The interval of [`read_video_tail`] for `-read_intervals`: from `start` seconds, with the length
+/// [`VIDEO_TAIL_LENGTH_SECONDS`]. `None` when `start` cannot be written as a decimal.
+fn video_tail_interval(start: Rational) -> Option<String> {
+    let start = format_seconds(start, 6)?;
+    Some(format!("{start}%+{VIDEO_TAIL_LENGTH_SECONDS}"))
 }
 
 /// The exact time of the first video frame of `probe` in seconds, or `None` when the probe gives
@@ -5666,6 +5688,19 @@ mod tests {
     }
 
     #[test]
+    fn the_tail_read_names_the_length_of_its_interval() {
+        // An interval with no end, `0.000000%`, reads the same packets, but a released ffprobe can
+        // stop too early in it (`VIDEO_TAIL_LENGTH_SECONDS`).
+        let interval =
+            |start: &str| Rational::from_decimal_str(start).and_then(video_tail_interval);
+        assert_eq!(interval("0").as_deref(), Some("0.000000%+1000000000"));
+        assert_eq!(
+            interval("1023.4").as_deref(),
+            Some("1023.400000%+1000000000")
+        );
+    }
+
+    #[test]
     fn the_end_of_an_flv_is_its_last_frame_plus_the_nominal_interval_rounded_up() {
         // 30 fps in 1/1000 is 33.33 ticks, so 34.
         let probe = flv_probe();
@@ -5734,7 +5769,7 @@ mod tests {
         let mut probe = tail_probe();
         probe.format_start_time = Rational::new(0, 1);
         probe.approximate_duration_seconds = Some(50.0);
-        let script = "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = -read_intervals ]; then\n    shift\n    if [ \"$1\" = 0.000000% ]; then\n      echo '{\"packets\":[{\"pts\":0,\"duration\":512,\"flags\":\"K__\"},{\"pts\":1024,\"duration\":512,\"flags\":\"___\"},{\"pts\":512,\"duration\":512,\"flags\":\"___\"}]}'\n    else\n      echo '{\"packets\":[{\"pts\":512,\"duration\":512,\"flags\":\"___\"}]}'\n    fi\n    exit 0\n  fi\n  shift\ndone\nexit 1\n";
+        let script = "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = -read_intervals ]; then\n    shift\n    if [ \"$1\" = 0.000000%+1000000000 ]; then\n      echo '{\"packets\":[{\"pts\":0,\"duration\":512,\"flags\":\"K__\"},{\"pts\":1024,\"duration\":512,\"flags\":\"___\"},{\"pts\":512,\"duration\":512,\"flags\":\"___\"}]}'\n    else\n      echo '{\"packets\":[{\"pts\":512,\"duration\":512,\"flags\":\"___\"}]}'\n    fi\n    exit 0\n  fi\n  shift\ndone\nexit 1\n";
         let (directory, program) = fake_ffprobe(script);
         let media = directory.path.join("source.ts");
         assert_eq!(
