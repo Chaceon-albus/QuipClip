@@ -117,6 +117,7 @@ document summarizes them and shows how the parts fit together.
 | [`093-end-each-child-process-on-windows-with-a-job-object.md`](../.agents/decisions/093-end-each-child-process-on-windows-with-a-job-object.md)                         | On Windows, a kill ends a child process and each process that it started                   |
 | [`094-import-and-export-subtitles-in-the-subtitle-window.md`](../.agents/decisions/094-import-and-export-subtitles-in-the-subtitle-window.md)                           | The subtitle window imports SRT and JSON files, and exports to both formats                |
 | [`095-edit-the-subtitles-in-the-subtitle-window.md`](../.agents/decisions/095-edit-the-subtitles-in-the-subtitle-window.md)                                             | The user edits and deletes subtitles in the list, with the Undo of the timeline            |
+| [`096-cut-a-piece-at-its-long-audio-gaps.md`](../.agents/decisions/096-cut-a-piece-at-its-long-audio-gaps.md)                                                           | The plan cuts the audio of a piece at long gaps, so silence does not fill the memory       |
 
 ## Shape
 

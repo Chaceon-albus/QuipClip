@@ -4,7 +4,7 @@
 - Date: 2026-10-27
 - Deciders: capric98
 - Amends: ADR 016, ADR 017, ADR 049
-- Amended by: ADR 053, ADR 055
+- Amended by: ADR 053, ADR 055, ADR 096
 
 ## Context
 
@@ -37,8 +37,9 @@ every 50 ms.
 - **Preparation takes more than 180 seconds.** That is 6 × `PROBE_TIMEOUT`, more than the
   bounded steps can take together. (Changed on 2026-10-28.) Preparation runs those steps once
   for each source of the pieces (ADR 053). One limit then covers the whole preparation: 180
-  seconds multiplied by the number of those sources. The export thread sets the stop flag, waits
-  up to 2 seconds,
+  seconds multiplied by the number of those sources. (Changed on 2026-12-23: the read of the audio
+  gaps has a limit of its own, ADR 096. The limit of the preparation does not count that read, up to
+  the limit of the read.) The export thread sets the stop flag, waits up to 2 seconds,
   and reports `preparationTimedOut`. The detail names the stage of preparation that ran, such as
   `discovery` or `reservation`. A Stop that comes in those 2 seconds reports `canceled`.
 
@@ -74,7 +75,11 @@ the whole preparation covers discovery too.
 
 - A Stop during preparation takes effect within about 2 seconds, also when a call is blocked.
 - A preparation that hangs blocks the queue for at most about 3 minutes. Then the run fails with
-  `preparationTimedOut`, and the next export starts.
+  `preparationTimedOut`, and the next export starts. (Changed on 2026-12-23: the read of the audio
+  gaps has a limit of its own, which grows with the size of the file, ADR 096. An `ffprobe` that hangs
+  there holds the queue for that limit, and then the preparation goes on. A call of the system that
+  hangs there can hold the queue for that limit and for the rest of the limit of the preparation. Then
+  the run fails with `preparationTimedOut`.)
 - A helper that the export thread gave up can outlive the release of the slot. During that time
   it can hold a reserved temporary file until its blocked call returns. An exit that comes then
   can leave that file behind, as an exit that runs out of its wait can today (ADR 017).

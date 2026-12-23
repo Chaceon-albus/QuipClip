@@ -5,7 +5,7 @@
 - Deciders: capric98
 - Amends: ADR 004, ADR 014, ADR 016, ADR 017, ADR 040, ADR 043, ADR 046, ADR 048, ADR 050,
   ADR 053, ADR 054
-- Amended by: ADR 057, ADR 068, ADR 093
+- Amended by: ADR 057, ADR 068, ADR 093, ADR 096
 
 ## Context
 
@@ -115,6 +115,10 @@ fails, and it tries again at the next export.
 
 (Changed on 2026-12-22.) On Windows, an `ffmpeg` that runs ends with QuipClip, also after a crash
 (ADR 093). The sweep keeps its rule, because a different program can also hold the directory.
+
+(Changed on 2026-12-23.) The read of the audio gaps has a limit of its own, which grows with the
+size of the file. A preparation then ends after at most 17 hours, so the 24 hours stay above it
+(ADR 096).
 
 (Changed on 2026-11-01.) The work directory is in the subdirectory `work` of the cache
 directory, not at its top (ADR 057). The cleanup at start of ADR 057 also runs the sweep, in
@@ -267,7 +271,9 @@ command can name only one head ends. Each FLV source gets the FLV input of ADR 0
 - The slice check of ADR 046 decodes only the slices that start an input. So it runs at most
   `MAX_EXPORT_INPUTS` `ffprobe` processes in its one time limit, as before.
 - (Added on 2026-10-28.) The read of the audio gaps still opens one slice for each group of
-  touching pieces, and the slice check no longer decodes each of those slices. The reader of
+  touching pieces, and the slice check no longer decodes each of those slices. (Changed on
+  2026-12-23, ADR 096: the read starts 5 s in front of each piece. So two pieces with at most 5 s
+  between them are in one group.) The reader of
   ADR 046 still refuses a file with a known change of the decoder configuration. A change that
   the reader misses gives the same decode in the export, which reads the same bytes.
 - The cache of ADR 046 keeps the keyframe table. It no longer holds `head.flv` for the export.
@@ -293,14 +299,16 @@ command can name only one head ends. Each FLV source gets the FLV input of ADR 0
   (Changed on 2026-11-01: the cleanup at start of ADR 057 deletes all of `flv-cache`.)
 - (Added on 2026-10-28.) Each FLV source now runs the locate and the slice check of ADR 046. Its
   bounded reads can then take up to 150 s, and the option probe adds up to 20 s once for each
-  export, against the limit of 180 s for each source (ADR 050). The locate has no time bound of
-  its own. Before this record, a later FLV source skipped both steps. So one large FLV source on a
-  slow share can now fail with `preparationTimedOut`, where it exported through the input seek
-  before.
+  export, against the limit of 180 s for each source (ADR 050). (Changed on 2026-12-23: the read of
+  the audio gaps, one of these reads, no longer counts against the 180 s, ADR 096.) The locate has no
+  time bound of its own. Before this record, a later FLV source skipped both steps. So one large
+  FLV source on a slow share can now fail with `preparationTimedOut`, where it exported through the
+  input seek before.
 - An export of many FLV sources opens each of them in the source cache of the preview. So the
   preview can lose its keyframe tables sooner (`KEPT_SOURCES` and `KEEP_SOURCES` of ADR 046).
 - `MAX_AUDIO_PREFIXES` of ADR 014 was set by the command-line budget. That reason is gone. This
-  record keeps its value of 16. A later record can raise it.
+  record keeps its value of 16. A later record can raise it. (Changed on 2026-12-23: ADR 096 removes
+  the prefixes.)
 - The frontend and the backend count the runs with the same rule. A shared table of cases tests
   both.
 - An `ffmpeg` older than 2.0 reads neither spelling, and its export fails with

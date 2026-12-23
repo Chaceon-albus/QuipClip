@@ -4,7 +4,7 @@
 - Date: 2026-10-27
 - Deciders: capric98
 - Amends: ADR 016, ADR 017, ADR 020, ADR 024, ADR 025, ADR 027, ADR 029, ADR 031, ADR 041
-- Amended by: ADR 050, ADR 051, ADR 053, ADR 061
+- Amended by: ADR 050, ADR 051, ADR 053, ADR 061, ADR 096
 
 ## Context
 
@@ -138,6 +138,8 @@ start the next run during the exit. A request after the close fails with `export
   ffmpeg on a share that stopped answering (ADR 016), holds the slot. The runs after it wait,
   and a cancel takes effect only when that step returns. (Changed on 2026-10-27: preparation
   ends after 180 seconds, or about 2 seconds after a Stop, and the next run starts, ADR 050.)
+  (Changed on 2026-12-23: the read of the audio gaps has a limit of its own, which grows with the
+  size of the file, ADR 096.)
 - The record of published runs keeps 64 runs (ADR 029), so Show File works for each run of a
   long batch.
 - The revision check has the limits of ADR 010. It does not see a replacement of the same size

@@ -4,7 +4,7 @@
 - Date: 2026-12-21
 - Deciders: capric98
 - Amends: ADR 002, ADR 026, ADR 038, ADR 052, ADR 074, ADR 082, ADR 084, ADR 085
-- Amended by: ADR 092, ADR 094, ADR 095
+- Amended by: ADR 092, ADR 094, ADR 095, ADR 096
 
 ## Context
 
@@ -78,7 +78,8 @@ A recognition can fail for the reasons of the preparation of an export. The user
 part of the video from the request, so the messages of the dialog no longer name segments or a
 preset. The message of `audioGapTooLong` says that the audio of the video has a gap of more than
 60 seconds, or more than 60 seconds of silence that QuipClip must keep in memory, so it cannot
-recognize this video.
+recognize this video. (Changed on 2026-12-23: a long gap no longer stops a recognition. The message
+says that the audio has too many long gaps, ADR 096.)
 
 The dialog shows the name of the video, the engine, the duration of the video and the language.
 When the video has a result, the dialog says that a new recognition replaces it. The other rules
@@ -474,7 +475,9 @@ for a web view that draws the text a little wider. The size at start does not ch
 - QuipClip refuses a video when it finds a gap of more than 60 seconds inside its audio. The
   export has the same limit for one segment (ADR 014), but there the user can mark two segments
   around the gap. When the read of the gaps fails or takes too long, QuipClip does not refuse the
-  video, as in ADR 014.
+  video, as in ADR 014. (Changed on 2026-12-23: QuipClip cuts the audio at its long gaps, so it
+  recognizes such a video. It refuses a video only when the silence that the plan counts is still more
+  than 60 s after the cuts that ADR 096 permits.)
 - The Edited video form has the times of an export with the preset that the setup step would use,
   as ADR 085 says for its file.
 - With no exact frame grid, or in a recording whose frames lie far from their nominal starts, a

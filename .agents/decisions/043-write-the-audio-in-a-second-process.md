@@ -4,7 +4,7 @@
 - Date: 2026-10-03
 - Deciders: capric98
 - Amends: ADR 014, ADR 016, ADR 017, ADR 018, ADR 036
-- Amended by: ADR 046, ADR 048, ADR 053, ADR 055, ADR 061
+- Amended by: ADR 046, ADR 048, ADR 053, ADR 055, ADR 061, ADR 096
 
 ## Context
 
@@ -212,6 +212,8 @@ first sample, in every export, because every chain that reads the stream ends in
   in the audio process (ADR 014 measurement 20).
   (Changed on 2026-10-03: a prefix streams the silence in front of a late start, ADR 014
   measurement 27. The plan bounds the silence of the gaps, measurement 28.)
+  (Changed on 2026-12-23: the cuts of ADR 096 replace the prefix. They also stream the silence of long
+  gaps inside the stream.)
 - A segment that the audio does not cover to its Out point gets audio of its length in ticks, as a
   covered segment does. When another segment follows it, the timeline of the following segments
   moves by the difference between that length and the length of the video, a fraction of a

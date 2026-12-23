@@ -4,7 +4,7 @@
 - Date: 2026-10-28
 - Deciders: capric98
 - Amends: ADR 004, ADR 014, ADR 023, ADR 024, ADR 043, ADR 048, ADR 049, ADR 050
-- Amended by: ADR 055
+- Amended by: ADR 055, ADR 096
 
 ## Context
 
@@ -166,7 +166,8 @@ Every export graph that carries video starts with `sws_flags=lanczos+accurate_rn
 the final `format`, or from 10 bits to 8 bits. Without that prefix those converters use bicubic,
 also in an export of one source (measured: `auto_scale_0 … flags:0x00000004`). With the prefix
 they use Lanczos with accurate rounding and full chroma interpolation. The prefix costs about 45
-bytes of the command-line budget for each graph.
+bytes of the command-line budget for each graph. (Changed on 2026-12-23: `format=<pix>` now stands
+between the fit step and `fps` in each chain, so these converters run there, ADR 096.)
 
 An explicit preset size now uses the same fit step. Before this record it stretched the picture.
 This is a change for a single-source export too.

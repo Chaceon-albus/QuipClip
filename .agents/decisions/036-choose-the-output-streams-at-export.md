@@ -4,7 +4,7 @@
 - Date: 2026-10-02
 - Deciders: capric98
 - Amends: ADR 014, ADR 016, ADR 023, ADR 024, ADR 025
-- Amended by: ADR 043, ADR 048, ADR 061, ADR 087
+- Amended by: ADR 043, ADR 048, ADR 061, ADR 087, ADR 096
 
 ## Context
 
@@ -52,6 +52,9 @@ the same three values, and a test compares them with the Rust names.
   014 measurement 27. A silence prefix streams the rest.)
   (Changed on 2026-10-03: the longest gap inside the stream of each segment counts too, when it is
   longer than the silence in front of the first sample, ADR 014 measurement 28.)
+  (Changed on 2026-12-23, ADR 096: the plan first cuts the pieces of the segments at their long gaps.
+  Each piece then counts only its longest gap of at least 1.25 s that has no cut. The plan refuses the
+  segments only when the sum is still more than 60 s after the cuts that ADR 096 permits.)
 - (Added on 2026-10-02.) `audioOnly` refuses a source whose audio stream holds no packets with
   `sourceHasNoAudio` (ADR 014 measurement 26), because it would write only silence. Before this
   change, the plan refused a stream without packets and without a sample rate, as in MPEG-TS,
