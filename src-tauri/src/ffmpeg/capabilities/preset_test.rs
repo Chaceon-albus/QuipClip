@@ -301,9 +301,10 @@ impl Drop for OutputCleanup<'_> {
 /// result for the preset.
 ///
 /// A test that runs when the application quits is not awaited, as a smoke test is not: the exit
-/// handler of `lib.rs` waits for an export only (ADR 017). The ffmpeg child can then outlive the
-/// application for up to [`PRESET_TEST_TIMEOUT`], and its output stays in the cache directory.
-/// The next test of a later process deletes it (`remove_stale_outputs`).
+/// handler of `lib.rs` waits for an export only (ADR 017). Its output then stays in the cache
+/// directory, and the next test of a later process deletes it (`remove_stale_outputs`). On macOS
+/// and Linux, the ffmpeg child can outlive the application for up to [`PRESET_TEST_TIMEOUT`].
+/// Windows ends it with the application (ADR 093).
 pub fn run_test_command(
     _turn: &EncoderTurn,
     program: &Path,

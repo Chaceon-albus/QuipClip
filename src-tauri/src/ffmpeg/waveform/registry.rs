@@ -5,7 +5,7 @@
 //! floor at its own time and cancels the running job, so a late request of the old page can
 //! neither start a job nor keep the slot. The exit closes the registry.
 
-use std::process::Child;
+use crate::procutil::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -272,10 +272,8 @@ mod tests {
         } else {
             &["-c", "sleep 30"]
         };
-        let child = crate::procutil::command_without_console(program)
-            .args(arguments)
-            .spawn()
-            .unwrap();
+        let mut command = crate::procutil::command_without_console(program);
+        let child = crate::procutil::spawn(command.args(arguments)).unwrap();
         let child = Arc::new(Mutex::new(child));
         handle.adopt(child.clone());
         let status = child.lock().unwrap().wait().unwrap();

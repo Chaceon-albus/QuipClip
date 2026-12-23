@@ -54,11 +54,20 @@ pub(crate) const SUBTITLES_WINDOW_LABEL: &str = commands::subtitles_window::SUBT
 /// It is a bound and not a wait for the slot: an exit that could be delayed indefinitely is
 /// worse than an orphaned process, because only the user can end it. Whatever has not
 /// finished by then is left to the operating system, exactly as it was before this handler
-/// existed.
+/// existed. Windows ends the child processes with the application (ADR 093). macOS and Linux let
+/// them run on.
 const EXIT_CANCEL_BUDGET: Duration = Duration::from_secs(5);
 
 /// How often the exit handler looks at the export slot while it waits.
 const EXIT_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// How long the exit waits at least for the start of a child process that is under way (ADR 093).
+///
+/// An export that never stops uses the whole [`EXIT_CANCEL_BUDGET`]. This wait comes after it, and
+/// a start needs a few milliseconds. With no time left for it, the exit would leave a process behind
+/// that nothing ends.
+#[cfg(windows)]
+const EXIT_START_WAIT: Duration = Duration::from_millis(500);
 
 /// The one exit wait of the process (ADR 017, ADR 027).
 ///
@@ -88,6 +97,13 @@ impl ExitWait {
     /// call returns that same deadline, so a later wait gets only what remains of the budget.
     fn deadline(&self, now: Instant, budget: Duration) -> Instant {
         *self.deadline.get_or_init(|| now + budget)
+    }
+
+    /// The deadline of the wait for the start of a child process: [`Self::deadline`], but at least
+    /// [`EXIT_START_WAIT`] from `now`.
+    #[cfg(windows)]
+    fn start_deadline(&self, now: Instant, budget: Duration) -> Instant {
+        self.deadline(now, budget).max(now + EXIT_START_WAIT)
     }
 
     /// True for the first caller only, so a wait that ran out is logged once.
@@ -379,9 +395,9 @@ pub fn run() {
 
     // Built rather than run, for the exit events alone. The export worker is a detached
     // thread, so when `main` returns nothing unwinds it: neither the guard that kills and
-    // reaps `ffmpeg` nor the guard that deletes the reserved temporary file runs. The child
-    // is then reparented and keeps encoding gigabytes into a file that is never renamed and
-    // never removed.
+    // reaps `ffmpeg` nor the guard that deletes the reserved temporary file runs. The file is
+    // then never renamed and never removed. On macOS and Linux, the child is reparented and
+    // keeps encoding gigabytes into it. Windows ends the child with the application (ADR 093).
     //
     // `ExitRequested` is the event to act on: it comes while the windows are still open, and
     // it can be prevented. `Exit` is the fallback for the exits that raise nothing else: the
@@ -426,7 +442,7 @@ pub fn run() {
         // After an `ExitRequested` that was not prevented, the export was already asked to
         // stop and the deadline is already set, so this call waits only for what remains of
         // the budget. An exit that passes through both handlers waits at most
-        // `EXIT_CANCEL_BUDGET` in total.
+        // `EXIT_CANCEL_BUDGET` in total. On Windows, the last step can add `EXIT_START_WAIT`.
         tauri::RunEvent::Exit => {
             stop_preview_windows(handle);
             stop_waveform_jobs(handle);
@@ -436,6 +452,9 @@ pub fn run() {
             stop_speech_model_install(handle);
             stop_apple_speech_probe(handle);
             stop_export_before_exit(handle);
+            // Last, because a thread that one of the calls above stops can still start a process.
+            #[cfg(windows)]
+            stop_child_starts_before_exit();
         }
         // The cleanup at start of the cache directory and of the old FLV cache runs once in each
         // run of the application, off the main thread, also when the user never shows an
@@ -612,13 +631,29 @@ fn stop_export_before_exit(handle: &tauri::AppHandle) {
             let _ = window.hide();
         }
     }
-    // The answer is not discarded. A wait that ran out leaves an `ffmpeg` child and a
-    // reserved temporary file behind. That is the one outcome of this handler worth a line in
-    // the log a user can send back with a report of an orphaned process or a stray file.
+    // The answer is not discarded. A wait that ran out leaves a reserved temporary file behind,
+    // and on macOS and Linux an `ffmpeg` child too (ADR 093). That is the one outcome of this
+    // handler worth a line in the log a user can send back with a report of an orphaned process
+    // or a stray file.
     if stop_export_within_deadline(&registry, &EXIT_WAIT, Instant::now(), EXIT_CANCEL_BUDGET) {
         eprintln!("quit: the export slot was still held after {EXIT_CANCEL_BUDGET:?}");
     }
     stop_frame_export_before_exit(frames.as_deref());
+}
+
+/// Refuses every later start of a child process, and waits for the start that is under way
+/// (ADR 093, ADR 017 amendment).
+///
+/// Windows ends each child process with the application, but only when the process is in its job
+/// object. An exit during a start would leave a process that never runs and that nothing ends. A
+/// start takes a few milliseconds. The wait takes at most what remains of the budget, or
+/// [`EXIT_START_WAIT`] when that is longer.
+#[cfg(windows)]
+fn stop_child_starts_before_exit() {
+    let deadline = EXIT_WAIT.start_deadline(Instant::now(), EXIT_CANCEL_BUDGET);
+    if !procutil::close_for_exit(deadline) {
+        eprintln!("quit: a child process was still starting when the wait for it ran out");
+    }
 }
 
 /// Waits for the Export Frame command until the exit deadline, and logs a wait that ran out
@@ -887,6 +922,21 @@ mod tests {
 
         // A later handler, a whole budget later, gets the same deadline and not a new one.
         assert_eq!(wait.deadline(first + budget, budget), deadline);
+    }
+
+    /// An exit that has no time left for a start leaves a process behind for good (ADR 093).
+    #[cfg(windows)]
+    #[test]
+    fn an_exit_that_used_its_budget_still_waits_for_the_start_of_a_child() {
+        let wait = ExitWait::new();
+        let first = Instant::now();
+        let deadline = wait.deadline(first, EXIT_CANCEL_BUDGET);
+
+        assert_eq!(wait.start_deadline(first, EXIT_CANCEL_BUDGET), deadline);
+        assert_eq!(
+            wait.start_deadline(deadline, EXIT_CANCEL_BUDGET),
+            deadline + EXIT_START_WAIT
+        );
     }
 
     #[test]

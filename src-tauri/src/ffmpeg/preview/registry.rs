@@ -9,9 +9,9 @@
 use crate::ffmpeg::capabilities::smoke::{kill_and_reap, start_thread};
 use crate::flv::cache::{evict, Revision, SourceCache, KEEP_SOURCES};
 use crate::flv::FlvSource;
+use crate::procutil::Child;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::thread;
@@ -523,15 +523,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_reap_of_the_processes_of_a_window_waits_no_longer_than_its_bound() {
-        use crate::procutil::command_without_console;
+        use crate::procutil::{self, command_without_console};
         use std::process::Stdio;
-        let child = command_without_console("/bin/sleep")
-            .arg("30")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let child = procutil::spawn(
+            command_without_console("/bin/sleep")
+                .arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .unwrap();
         let pid = child.id();
         let child = Arc::new(Mutex::new(child));
 
@@ -559,15 +560,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_process_that_ends_by_the_deadline_is_reaped_at_once() {
-        use crate::procutil::command_without_console;
+        use crate::procutil::{self, command_without_console};
         use std::process::Stdio;
-        let mut child = command_without_console("/bin/sleep")
-            .arg("30")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = procutil::spawn(
+            command_without_console("/bin/sleep")
+                .arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .unwrap();
         child.kill().unwrap();
         let child = Arc::new(Mutex::new(child));
         let unended = reap_by(
@@ -622,10 +624,8 @@ mod tests {
     fn a_process_adopted_after_the_kill_is_killed_at_once() {
         let handle = WindowHandle::new(1, Lane::Video, Arc::new(AtomicBool::new(false)));
         handle.kill();
-        let child = crate::procutil::command_without_console("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut command = crate::procutil::command_without_console("sleep");
+        let child = crate::procutil::spawn(command.arg("30")).unwrap();
         let child = Arc::new(Mutex::new(child));
         handle.adopt(child.clone());
         let status = child.lock().unwrap().try_wait().unwrap();

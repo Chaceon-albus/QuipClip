@@ -43,9 +43,9 @@
 //! # The child is owned by a drop guard, like everything else in this module tree
 //!
 //! The callback runs on the supervising thread, so a panic in it unwinds through the middle of
-//! the supervision loop, and dropping a [`Child`] neither kills nor reaps the process it names.
-//! [`ChildGuard`] therefore owns the child from the moment of the spawn and kills and reaps it
-//! on the way out of every path, the unwind included -- the same discipline
+//! the supervision loop, and on Unix dropping a [`Child`] neither kills nor reaps the process it
+//! names. [`ChildGuard`] therefore owns the child from the moment of the spawn and kills and reaps
+//! it on the way out of every path, the unwind included -- the same discipline
 //! [`super::registry::ExportSlot`] applies to the export slot and
 //! [`super::output::PendingOutput`] applies to the temporary file, and for the same reason: a
 //! panic is an exit path no `?` and no `match` covers. Without it, an orphaned `ffmpeg` outlives
@@ -112,21 +112,23 @@
 //! process dies, and its write fails when the encoder dies, and either ends the thread and closes
 //! its two handles.
 //!
-//! # Kill the child, not a shell around it
+//! # Kill the encoder, not only what started it
 //!
-//! Killing a process does not kill its children, and the pipes this module drains are
-//! inherited by every one of them: a child that is really a shell wrapping `ffmpeg` would
-//! die on cancel while `ffmpeg` kept the pipes open, and the joins below would then block
-//! until the encode finished on its own -- turning cancellation into a wait. The renderer
-//! spawns the `ffmpeg` executable directly, with no shell, so `kill` closes both pipes at
-//! once and every join returns immediately. The tests keep to the same rule.
+//! The pipes this module drains are inherited by every process that the child starts. A child
+//! that only wraps `ffmpeg` and dies alone on a cancel would leave `ffmpeg` with the pipes open,
+//! and the joins below would then block until the encode finished on its own -- turning
+//! cancellation into a wait. The renderer puts no shell around `ffmpeg`. On Windows, the program
+//! that the user has as `ffmpeg` can still be a launcher that starts the real one, as after an
+//! installation with scoop. [`Child::kill`] ends both there (ADR 093), so it closes the pipes and
+//! every join returns. On Unix a kill ends the one process that was spawned, so the Unix tests
+//! put no shell around the process that they kill.
 
 use super::{ProgressReader, ProgressSnapshot};
 use crate::ffmpeg::capabilities::smoke::{read_capped_tail, stderr_tail};
-use crate::procutil::command_without_console;
+use crate::procutil::{self, command_without_console, Child};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -179,8 +181,9 @@ const MAX_PROGRESS_LINE_BYTES: usize = 64 * 1024;
 pub struct ExportProcessRequest<'a> {
     /// The `ffmpeg` executable, as located by [`crate::ffmpeg::locate`].
     ///
-    /// This must be `ffmpeg` itself and not a shell that runs it; the module documentation
-    /// explains what a wrapper process does to cancellation.
+    /// This must not be a shell that runs `ffmpeg`. On Windows it can be a launcher that the user
+    /// has as `ffmpeg`. The module documentation explains what a process around `ffmpeg` does to
+    /// cancellation.
     pub ffmpeg: &'a Path,
     /// The complete argument list, in ADR 014's order.
     ///
@@ -384,7 +387,7 @@ pub fn run_export_process<F: FnMut(&ProgressSnapshot)>(
     // a guard from the moment it exists, as the encoder is below, so a failed spawn of the
     // encoder kills it on the way out.
     let mut audio = match audio_arguments {
-        Some(audio_arguments) => Some(ChildGuard::new(
+        Some(audio_arguments) => Some(ChildGuard::new(procutil::spawn(
             ffmpeg_command()
                 .args(audio_arguments)
                 // The audio process reads only its own inputs, so it gets a null stdin for the
@@ -393,9 +396,8 @@ pub fn run_export_process<F: FnMut(&ProgressSnapshot)>(
                 // The stream the encoder reads as `pipe:0`: WAV of PCM (ADR 043), or NUT of the
                 // copied packets (ADR 048).
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?,
-        )),
+                .stderr(Stdio::piped()),
+        )?)),
         None => None,
     };
     let encoder_stdin = match audio.as_mut() {
@@ -416,9 +418,9 @@ pub fn run_export_process<F: FnMut(&ProgressSnapshot)>(
     };
 
     // Owned by a guard from the moment it exists. Everything below can unwind -- the caller's
-    // progress callback most of all -- and a bare `Child` local would survive that unwind as an
-    // orphaned encoder; see [`ChildGuard`].
-    let mut child = ChildGuard::new(
+    // progress callback most of all -- and on Unix a bare `Child` local would survive that unwind as
+    // an orphaned encoder; see [`ChildGuard`].
+    let mut child = ChildGuard::new(procutil::spawn(
         ffmpeg_command()
             .args(arguments)
             // A null handle, or the audio process's stdout. With the pipe, `-nostdin` still
@@ -428,9 +430,8 @@ pub fn run_export_process<F: FnMut(&ProgressSnapshot)>(
             // `-progress pipe:1` writes here. Piped, never inherited: this is the data this
             // module exists to read.
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?,
-    );
+            .stderr(Stdio::piped()),
+    )?);
 
     let audio_stderr_thread = audio.as_mut().map(|audio| {
         let stderr = audio
@@ -552,7 +553,9 @@ pub fn run_export_process<F: FnMut(&ProgressSnapshot)>(
     }
 
     // Every join runs before the `?` on `poll_result`. Killing a child, or a child exiting
-    // on its own, closes its pipes, so each reader reaches end of stream and returns.
+    // on its own, closes its pipes, so each reader reaches end of stream and returns. A launcher
+    // that ended before its program is the exception: the program holds the pipes, and the joins
+    // wait for its end.
     let encoder_stderr = stderr_thread.join().unwrap_or_default();
     let audio_stderr = audio_stderr_thread
         .map(|thread| thread.join().unwrap_or_default())
@@ -772,7 +775,8 @@ fn drain_progress<F: FnMut(&ProgressSnapshot)>(
 /// that no `?` and no `match` covers"; [`super::output::PendingOutput`] deletes its reservation
 /// on every exit path, "a panic included". This module owns something neither of those owns --
 /// an operating-system process -- and a plain `Child` local is the one thing here that an
-/// unwind does *not* clean up: dropping a `Child` neither kills nor reaps it, by design.
+/// unwind does *not* clean up. On Unix, dropping a `Child` neither kills nor reaps it, by design.
+/// On Windows the drop ends the process (ADR 093), but it does not wait for that end.
 ///
 /// The panic that matters is the caller's own progress callback, which runs on this thread
 /// inside the supervision loop. Measured before this guard existed: a callback that panicked on
@@ -816,6 +820,10 @@ impl Drop for ChildGuard {
     /// from that stored status without touching the operating system. That same stored status
     /// is what makes the kill safe rather than reckless -- it is why this cannot signal a pid
     /// the operating system has since handed to an unrelated process.
+    ///
+    /// On Windows the kill ends the job object of the child in place of that (ADR 093). It is as
+    /// safe, because only the child and what it started are in that job, and it does nothing to a
+    /// job whose processes have all ended.
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -831,13 +839,14 @@ impl Drop for ChildGuard {
 ///
 /// # Why the `InvalidInput` arm is kept, and what it is not
 ///
-/// It is **not** the documented shape of that race. Rust 1.98's [`Child::kill`] says that if the
-/// child has already exited, `Ok(())` is returned, and it states that the `ErrorKind` a failure
-/// maps to is not part of its compatibility contract. So `InvalidInput` is neither promised for
-/// this case nor, on this code path, reachable. `kill_and_reap` is called from the cancel branch
+/// It is **not** the documented shape of that race. Rust 1.98's [`std::process::Child::kill`] says
+/// that if the child has already exited, `Ok(())` is returned, and it states that the `ErrorKind` a
+/// failure maps to is not part of its compatibility contract. So `InvalidInput` is neither promised
+/// for this case nor, on this code path, reachable. `kill_and_reap` is called from the cancel branch
 /// and from the failure branch of the supervision loop. There the `Child` has just been polled, or
 /// an earlier poll already collected its status, and every one of those states leaves `kill`
-/// returning `Ok`.
+/// returning `Ok`. On Windows, [`Child::kill`] ends a job object in place of that call (ADR 093),
+/// and a job whose processes have all ended gives `Ok(())` too.
 ///
 /// The arm stays because the cost of keeping it is one match arm and the cost of dropping it is
 /// an export that reports a spurious `io::Error` -- losing the stderr and the frame count with
@@ -887,8 +896,8 @@ mod tests {
     ///
     /// One process per arm, and that is a requirement rather than tidiness. `exec` replaces the
     /// shell with `sleep`, which keeps the pid the shell just printed; PowerShell's `$PID` is
-    /// its own, and it sleeps in that same process. A shell that forked instead would die on
-    /// the kill while its child kept the inherited pipes open, and the joins in
+    /// its own, and it sleeps in that same process. On Unix, a shell that forked instead would
+    /// die on the kill while its child kept the inherited pipes open, and the joins in
     /// `run_export_process` would then block for the full 120 seconds -- in tests that are
     /// asserting the opposite.
     #[cfg(unix)]
@@ -1220,6 +1229,50 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_cancel_ends_the_program_behind_a_launcher() {
+        // `cmd.exe` stands in for a launcher, as the `ffmpeg` of a scoop installation is one. It
+        // starts a first `ping`, writes one block, and then waits for a second `ping`. Both hold
+        // the stderr pipe that they inherit, and each one runs for about 60 seconds. The cancel
+        // must end them with `cmd.exe` (ADR 093): the join of the stderr reader would otherwise
+        // block until they end by themselves.
+        let arguments = [
+            "/d",
+            "/c",
+            "start /b ping -n 60 127.0.0.1 >NUL&echo frame=1&echo progress=continue&\
+             ping -n 60 127.0.0.1 >NUL",
+        ]
+        .map(str::to_owned);
+        let cancel = AtomicBool::new(false);
+        let mut canceled_at = None;
+
+        let outcome = run_export_process(
+            ExportProcessRequest {
+                ffmpeg: Path::new("cmd.exe"),
+                arguments: &arguments,
+                audio_arguments: None,
+                working_directory: None,
+                cancel: &cancel,
+                poll: TEST_POLL,
+            },
+            |_| {
+                cancel.store(true, Ordering::SeqCst);
+                canceled_at.get_or_insert_with(Instant::now);
+            },
+        )
+        .expect("the process should spawn and then be killed");
+
+        let after_cancel = canceled_at
+            .expect("the callback runs at least once")
+            .elapsed();
+        assert_eq!(outcome.status, ExportProcessStatus::Canceled);
+        assert!(
+            after_cancel < Duration::from_secs(5),
+            "expected the cancel to end each process promptly, took {after_cancel:?}"
+        );
+    }
+
     #[test]
     fn a_panicking_callback_leaves_no_survivor_and_no_zombie() {
         // Measured before `ChildGuard` existed: this unwinds past the kill, past the wait, and
@@ -1508,8 +1561,8 @@ mod tests {
         }
     }
 
-    /// The pair of PowerShell scripts. PowerShell sleeps and copies in its own process, where
-    /// `cmd.exe` would start a grandchild that keeps the pipes open after the kill.
+    /// The pair of PowerShell scripts. PowerShell sleeps and copies in its own process, so each
+    /// side of the pair is one process, as on Unix.
     #[cfg(windows)]
     fn pair(audio: &str, encoder: &str) -> Pair {
         let script = |script: &str| {

@@ -114,6 +114,7 @@ document summarizes them and shows how the parts fit together.
 | [`090-handle-three-cases-of-a-newer-settings-document.md`](../.agents/decisions/090-handle-three-cases-of-a-newer-settings-document.md)                                 | Stale saves behind a Restore fail, re-adding a preset needs room, results match fields     |
 | [`091-recognize-a-whole-video-and-list-its-subtitles.md`](../.agents/decisions/091-recognize-a-whole-video-and-list-its-subtitles.md)                                   | A recognition reads one whole video, and a window lists its subtitles                      |
 | [`092-recognize-speech-on-windows-with-vulkan.md`](../.agents/decisions/092-recognize-speech-on-windows-with-vulkan.md)                                                 | On Windows, Fun-ASR-Nano runs on a discrete GPU with Vulkan, or on the CPU                 |
+| [`093-end-each-child-process-on-windows-with-a-job-object.md`](../.agents/decisions/093-end-each-child-process-on-windows-with-a-job-object.md)                         | On Windows, a kill ends a child process and each process that it started                   |
 
 ## Shape
 
@@ -141,7 +142,7 @@ document summarizes them and shows how the parts fit together.
 |  flv/        FLV tags, keyframe locator, keyframe cache     |
 |  settings/   the settings file                              |
 |  fsutil.rs   atomic file replacement                        |
-|  procutil.rs child processes without a console window       |
+|  procutil.rs the start and the end of child processes       |
 |  project/    the .qcproj file                               |
 |  time.rs     Rational and decimal-string timestamp types    |
 +------------------|------------------------------------------+
@@ -500,7 +501,8 @@ before the rename. See ADR 016.
 An application exit cancels a running export and waits a bounded time for it to end, so a quit
 does not leave `ffmpeg` encoding into a temporary file that nothing will remove. See ADR 017.
 Before that, the exit closes the export queue: it refuses every later export and drops the
-exports that wait, so no export starts during the wait (ADR 049).
+exports that wait, so no export starts during the wait (ADR 049). On Windows, each child process is
+in a job object, so the exit ends all of them (ADR 093).
 
 The window close and the custom macOS Quit item both reach one frontend decision (ADR 027). It
 checks for work of the project that a quit would lose (ADR 089), an active or queued export,

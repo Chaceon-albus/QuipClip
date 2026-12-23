@@ -24,12 +24,12 @@ use crate::flv::tag::{
     PREVIOUS_TAG_SIZE_LEN, TAG_HEADER_LEN,
 };
 use crate::flv::FlvSource;
-use crate::procutil::command_without_console;
+use crate::procutil::{self, command_without_console, Child};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -174,16 +174,17 @@ struct Spawned {
 }
 
 fn spawn(ffmpeg: &Path, arguments: &[String], piped_stdin: bool) -> io::Result<Spawned> {
-    let mut child = command_without_console(ffmpeg)
-        .args(arguments)
-        .stdin(if piped_stdin {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = procutil::spawn(
+        command_without_console(ffmpeg)
+            .args(arguments)
+            .stdin(if piped_stdin {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
     let stdin = child.stdin.take();
     let stdout = child.stdout.take().expect("stdout was requested as piped");
     let stderr = child.stderr.take().expect("stderr was requested as piped");

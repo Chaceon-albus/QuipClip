@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-09-20
 - Deciders: capric98
-- Amended by: ADR 043, ADR 047, ADR 085
+- Amended by: ADR 043, ADR 047, ADR 085, ADR 093
 
 ## Context
 
@@ -60,6 +60,10 @@ application.
 The constructor changes only the console window. The caller keeps full control of the
 program, the arguments, the three streams, the timeout and the termination.
 
+(Changed on 2026-12-22.) The module also starts each child process, with `procutil::spawn` (ADR
+093). On Windows, it decides which processes a kill ends. The caller still decides when the kill
+comes.
+
 ## Consequences
 
 - A first capability probe, a media import and an export show no console window on Windows.
@@ -70,8 +74,9 @@ program, the arguments, the three streams, the timeout and the termination.
 - Windows ignores the flag in three conditions: the target is not a console program, the
   caller also passes `CREATE_NEW_CONSOLE`, or the caller also passes `DETACHED_PROCESS`.
   Windows reports no error for any of the three. This crate passes no other creation flag.
-  A configured path that names a program which is not a console program is possible (ADR
-  005), and such a program shows whatever window it makes for itself.
+  (Changed on 2026-12-22: it also passes `CREATE_SUSPENDED`, which does not change the
+  console (ADR 093).) A configured path that names a program which is not a console program
+  is possible (ADR 005), and such a program shows whatever window it makes for itself.
 - A macOS build compiles no Windows code. A cross-compilation check lints the Windows code
   from macOS, and the Windows job of the continuous integration workflow compiles it and
   runs the tests. Neither one looks at the screen. Only a person who starts the application

@@ -4,7 +4,7 @@
 - Date: 2026-11-22
 - Deciders: capric98
 - Amends: ADR 016, ADR 017, ADR 024, ADR 036, ADR 043, ADR 048, ADR 049, ADR 054
-- Amended by: ADR 070, ADR 080, ADR 085
+- Amended by: ADR 070, ADR 080, ADR 085, ADR 093
 
 ## Context
 
@@ -418,7 +418,8 @@ therefore never shorter. When the audio is shorter, the job ends `failed` with `
   it ends at the stop flag of the preparation. When the application ended first, the probe ends
   on its own, or a write to the closed pipe of the application can end it. FFmpeg 9.0.2 did not
   always end at once when its error output was closed. This is the exit of the envelope job of
-  ADR 056, which gives the job no part of the budget of ADR 017.
+  ADR 056, which gives the job no part of the budget of ADR 017. (Changed on 2026-12-22.) On
+  Windows, the exit of the application ends the probe (ADR 093).
 - A thread that reads a pipe that a child of the process keeps open stays behind until the pipe
   closes. It holds no slot.
 - The start command decodes the request itself, so a request of the wrong shape is

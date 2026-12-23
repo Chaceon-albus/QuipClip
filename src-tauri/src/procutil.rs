@@ -1,4 +1,4 @@
-//! The one constructor every child process in this crate is started from.
+//! The one constructor and the one start of every child process in this crate.
 //!
 //! A release build of QuipClip is a Windows GUI-subsystem process, so it owns no console of its
 //! own. Windows still gives a console program a console: when the parent has none, the operating
@@ -18,27 +18,49 @@
 //! export without video spawns one `ffprobe` more, through `ffmpeg::probe`, to read its output
 //! back.
 //!
-//! `CREATE_NO_WINDOW` is the process creation flag that suppresses the allocation, and
-//! [`command_without_console`] is the only place in this crate that sets it. ADR 018 makes that a
+//! `CREATE_NO_WINDOW` is the process creation flag that suppresses the allocation, and this module
+//! is the only place in this crate that sets it. ADR 018 makes that a
 //! rule rather than a habit: `std::process::Command::new` must not appear anywhere else under
 //! `src-tauri/src/`, the tests included. A spawn that bypasses this module brings the window back,
 //! and it brings it back invisibly -- the flag, the extension trait that sets it and the whole
 //! failure mode are `#[cfg(windows)]`, so on macOS the mistake compiles, lints and passes every
 //! test. `clippy.toml` is what stops it: it disallows `std::process::Command::new` for the whole
-//! crate, so a spawn added anywhere else fails the gate on either platform, and the two
-//! `#[allow(clippy::disallowed_methods)]` in this file are the single exemption under `src/`.
+//! crate, so a spawn added anywhere else fails the gate on either platform, and each
+//! `#[allow(clippy::disallowed_methods)]` under `src/` is in this module or in its tests.
 //! The build script holds two more, both at compile time and outside the application: one for git
 //! (ADR 047) and one for xcrun, which compiles the Apple speech worker (ADR 085).
 //!
-//! The constructor configures the console window and nothing else. The program, the arguments, the
-//! three standard streams, the timeout discipline and how the child is ended all stay with the
-//! caller, which is what keeps each call site one token wide: `run_with_timeout`
+//! A process that the caller can end is a [`Child`], and [`spawn`] is the only place that starts
+//! one. On Windows, the `ffmpeg` that QuipClip finds can be a launcher: a small program that starts
+//! the real one and waits for it. A kill of the launcher alone can leave the real program behind,
+//! so [`spawn`] puts each child into a job object of its own, and [`Child`] ends the job (ADR 093).
+//! `clippy.toml` therefore disallows `std::process::Command::spawn` as well: a spawn that bypasses
+//! this module goes wrong only on Windows, and mostly with such a program. `Command::output` and
+//! `Command::status` stay allowed, but only the tests call them. They wait until the program ends by
+//! itself, so no caller can end it.
+//!
+//! The job also ends the child when QuipClip exits. A new process is not in its job at once, and an
+//! exit at that moment would leave it behind for good. So the last step of the exit on Windows is
+//! `close_for_exit`, which waits for such a start and refuses every later one.
+//!
+//! This module decides the console window and what a kill reaches, and nothing else. The program,
+//! the arguments, the three standard streams, the timeout discipline and the moment of a kill all
+//! stay with the caller, which is what keeps each call site one token wide: `run_with_timeout`
 //! (`ffmpeg::capabilities::smoke`), `run_probe_process` (`ffmpeg::probe`) and `run_export_process`
 //! (`ffmpeg::export::process`, ADR 016) keep their stdio configuration, their drain threads, their
 //! poll-and-kill timeouts and their `ChildGuard` exactly as they were.
 
+#[cfg(windows)]
+mod job;
+#[cfg(windows)]
+mod starts;
+
+#[cfg(windows)]
+pub use starts::close_for_exit;
+
 use std::ffi::OsStr;
-use std::process::Command;
+use std::io;
+use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
 
 /// A [`Command`] for `program` that starts no console window on Windows.
 ///
@@ -68,9 +90,9 @@ pub fn command_without_console(program: impl AsRef<OsStr>) -> Command {
     // `creation_flags` replaces the caller's whole flag word rather than adding to it: a second
     // call here would drop this constant instead of joining it. (What `std` itself contributes --
     // `CREATE_UNICODE_ENVIRONMENT` always, and `EXTENDED_STARTUPINFO_PRESENT` where it needs it --
-    // sits outside that word and is unaffected either way.) Nothing else in this crate sets a
-    // creation flag, so there is nothing here to preserve; a future caller that needs one has to
-    // combine it with this constant rather than set it in a call of its own.
+    // sits outside that word and is unaffected either way.) Only `spawn` below sets a creation flag
+    // too, and it combines it with this constant, so there is nothing here to preserve; a future
+    // caller that needs one has to do the same rather than set it in a call of its own.
     command.creation_flags(CREATE_NO_WINDOW);
     command
 }
@@ -100,10 +122,16 @@ pub fn command_without_console(program: impl AsRef<OsStr>) -> Command {
 ///   settings first, so the user can name any executable there, and a GUI program named that way
 ///   shows its own window whatever creation flags its parent passed.
 ///
-/// This crate passes no creation flag other than this one, and [`command_without_console`] is the
-/// only place that could.
+/// This crate passes one more creation flag, [`CREATE_SUSPENDED`], and this module is the only
+/// place that could pass another.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// `CREATE_SUSPENDED`: create the process, but do not let it run before a resume.
+///
+/// [`spawn`] passes it, so a child is in its job before it can start another process.
+#[cfg(windows)]
+const CREATE_SUSPENDED: u32 = 0x4;
 
 /// A [`Command`] for `program`, on a platform where no console window is ever allocated.
 ///
@@ -115,6 +143,151 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(not(windows))]
 pub fn command_without_console(program: impl AsRef<OsStr>) -> Command {
     Command::new(program)
+}
+
+/// Start `command`, which [`command_without_console`] made, as a [`Child`].
+///
+/// Call this in place of `std::process::Command::spawn` for every spawn in this crate, tests
+/// included (ADR 093). It gives the errors of that call. It also gives an error when the new process
+/// cannot run, and when QuipClip exits ([`close_for_exit`]).
+///
+/// The child is in a job object before it runs, so each process that it starts is in that job too.
+/// When Windows refuses the job, the child runs with no job, as every child did before ADR 093, and
+/// the log says so.
+#[cfg(windows)]
+#[allow(clippy::disallowed_methods)]
+pub fn spawn(command: &mut Command) -> io::Result<Child> {
+    use std::os::windows::process::CommandExt;
+
+    let job = job::Job::new();
+    // Held until the child runs. An exit of QuipClip in that time would leave a process that is in
+    // no job and that never runs, so the exit waits for this guard.
+    let start = starts::STARTS.begin()?;
+    command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+    let started = command.spawn();
+    // A later use of this command, as `Command::output`, must not start a process that never runs.
+    command.creation_flags(CREATE_NO_WINDOW);
+    let mut process = started?;
+
+    let job = job.and_then(|job| job.assign(&process).map(|()| job));
+    if let Err(error) = job::resume(&process) {
+        // The process cannot run, and it would stay as it is for good.
+        let _ = process.kill();
+        let _ = process.wait();
+        return Err(error);
+    }
+    // Not before this point. No test finds a drop that comes between the start and the job.
+    drop(start);
+    let job = job
+        .inspect_err(|error| {
+            eprintln!(
+                "child process: Windows gave no job object, so a kill can leave a process that \
+                 this one starts: {error}"
+            );
+        })
+        .ok();
+    Ok(Child {
+        stdin: process.stdin.take(),
+        stdout: process.stdout.take(),
+        stderr: process.stderr.take(),
+        process,
+        job,
+    })
+}
+
+/// Start `command`, which [`command_without_console`] made, as a [`Child`].
+///
+/// Call this in place of `std::process::Command::spawn` for every spawn in this crate, tests
+/// included (ADR 093). On this platform it is that call.
+#[cfg(not(windows))]
+#[allow(clippy::disallowed_methods)]
+pub fn spawn(command: &mut Command) -> io::Result<Child> {
+    let mut process = command.spawn()?;
+    Ok(Child {
+        stdin: process.stdin.take(),
+        stdout: process.stdout.take(),
+        stderr: process.stderr.take(),
+        process,
+    })
+}
+
+/// How often [`Child::wait`] looks whether the processes of a killed child are gone.
+///
+/// In the measurement of ADR 093, they were gone less than 1 ms after the kill in half of the cases.
+#[cfg(windows)]
+const KILLED_POLL: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// A process that [`spawn`] started, with the calls of [`std::process::Child`] that this crate uses.
+///
+/// **On Windows, a kill ends the process and each process that it started** (ADR 093). A child can
+/// be a launcher there, as the `ffmpeg` of a scoop installation is. `TerminateProcess`, which
+/// `std::process::Child::kill` calls, ends one process and nothing that it started. A program that
+/// is left behind keeps the source and the output open, and the pipes of its launcher too, so the
+/// threads that read them never come to an end. So a child has a job object ([`job`]):
+///
+/// - [`Child::kill`] ends each process of the job.
+/// - After a kill, [`Child::wait`] and [`Child::try_wait`] report the end when all of them are gone.
+///   Their files and pipes are closed then.
+/// - The drop of a `Child` ends the processes that are left, with or without a kill before. The
+///   system does the same when QuipClip exits or crashes. It cannot do that for a process that is
+///   not in its job yet. An exit waits for such a start (`close_for_exit`). A crash in it leaves a
+///   process that never runs.
+///
+/// A child that ends by itself is reported at once, as by `std`.
+///
+/// **On macOS and Linux this is a [`std::process::Child`] and no more.** A kill ends one process,
+/// and a drop neither kills nor reaps it.
+#[derive(Debug)]
+pub struct Child {
+    /// The pipe to the stdin of the process, when the command asked for one.
+    pub stdin: Option<ChildStdin>,
+    /// The pipe from the stdout of the process, when the command asked for one.
+    pub stdout: Option<ChildStdout>,
+    /// The pipe from the stderr of the process, when the command asked for one.
+    pub stderr: Option<ChildStderr>,
+    process: std::process::Child,
+    /// `None` when Windows refused the job ([`spawn`]).
+    #[cfg(windows)]
+    job: Option<job::Job>,
+}
+
+impl Child {
+    /// The id of the process that was started: the id of the launcher when the program is one.
+    #[must_use]
+    pub fn id(&self) -> u32 {
+        self.process.id()
+    }
+
+    /// Send the kill, without waiting for the end. A child that ended by itself gives no error.
+    pub fn kill(&mut self) -> io::Result<()> {
+        #[cfg(windows)]
+        if let Some(job) = &mut self.job {
+            return job.kill();
+        }
+        self.process.kill()
+    }
+
+    /// Close the stdin of the child and wait for its end.
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        // As `std` does it: a child that reads its stdin to the end would otherwise never end.
+        drop(self.stdin.take());
+        let status = self.process.wait()?;
+        #[cfg(windows)]
+        while self.job.as_mut().is_some_and(|job| !job.has_ended()) {
+            std::thread::sleep(KILLED_POLL);
+        }
+        Ok(status)
+    }
+
+    /// The exit status when the child has ended, or `None`, without waiting.
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let status = self.process.try_wait()?;
+        #[cfg(windows)]
+        if status.is_some() && self.job.as_mut().is_some_and(|job| !job.has_ended()) {
+            return Ok(None);
+        }
+        Ok(status)
+    }
 }
 
 #[cfg(test)]
@@ -204,13 +377,14 @@ mod tests {
         // so nothing about Windows is established until the Windows job runs them.
         let (program, arguments) = line_writing_command();
 
-        let mut child = command_without_console(program)
-            .args(&arguments)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("a command from the constructor must spawn");
+        let mut child = spawn(
+            command_without_console(program)
+                .args(&arguments)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )
+        .expect("a command from the constructor must spawn");
         let mut captured = String::new();
         child
             .stdout

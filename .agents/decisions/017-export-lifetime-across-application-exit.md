@@ -4,7 +4,7 @@
 - Date: 2026-09-06
 - Deciders: capric98
 - Amended by: ADR 027, ADR 043, ADR 046, ADR 049, ADR 050, ADR 055, ADR 056, ADR 059, ADR 061,
-  ADR 069, ADR 085
+  ADR 069, ADR 085, ADR 093
 
 ## Context
 
@@ -58,6 +58,10 @@ worse than an orphaned process, because only the user can end it, and the window
 closing. Whatever has not finished at the deadline is left exactly as it would have been
 without the handler.
 
+(Changed on 2026-12-22.) On Windows, the exit of QuipClip ends its child processes (ADR 093). So
+the encoder ends there also when the deadline passes. The temporary file and the work directory
+can still stay.
+
 The wait watches the slot, not the run identifier it cancelled. `ExportSlot` drops after both
 the child guard and the reservation guard, so a free slot is the signal that the worker ran its
 guards to completion.
@@ -90,6 +94,11 @@ not wait for them. A recognition writes no output file, and the system frees its
 the model when QuipClip ends. The install changes a file of the model directory only by an atomic
 replace of `fsutil`, so a kill leaves at most a temporary file, which the cleanup at start removes
 (ADR 057). So the handler gives these jobs no part of the budget either.
+
+(Added on 2026-12-22.) On Windows, the handler of `RunEvent::Exit` has one more step, after all
+others (ADR 093). It refuses each later start of a child process, and it waits for the start that
+is under way. A start takes a few milliseconds. The step uses what is left of the same budget, and
+at least 500 ms.
 
 (Added on 2026-10-27.) Exports can wait in a queue (ADR 049). The handler first closes the
 queue: it refuses every later export and drops the exports that wait, with no event. Then it

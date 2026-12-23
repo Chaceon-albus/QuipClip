@@ -5,7 +5,7 @@
 - Deciders: capric98
 - Amends: ADR 004, ADR 014, ADR 016, ADR 017, ADR 040, ADR 043, ADR 046, ADR 048, ADR 050,
   ADR 053, ADR 054
-- Amended by: ADR 057, ADR 068
+- Amended by: ADR 057, ADR 068, ADR 093
 
 ## Context
 
@@ -112,6 +112,9 @@ until its processes start. 24 hours is far above the time limit of preparation (
 sweep does not remove the directory of an export of another QuipClip process that runs now. On
 Windows, an `ffmpeg` that outlives a crash keeps its current directory open. Then the sweep
 fails, and it tries again at the next export.
+
+(Changed on 2026-12-22.) On Windows, an `ffmpeg` that runs ends with QuipClip, also after a crash
+(ADR 093). The sweep keeps its rule, because a different program can also hold the directory.
 
 (Changed on 2026-11-01.) The work directory is in the subdirectory `work` of the cache
 directory, not at its top (ADR 057). The cleanup at start of ADR 057 also runs the sweep, in

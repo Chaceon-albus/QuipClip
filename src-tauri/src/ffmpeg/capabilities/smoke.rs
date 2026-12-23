@@ -11,10 +11,10 @@
 //! requires ffmpeg to be installed.
 
 use super::{CodecKind, EncoderStatus};
-use crate::procutil::command_without_console;
+use crate::procutil::{self, command_without_console, Child};
 use std::io::{self, Read};
 use std::path::Path;
-use std::process::{Child, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
@@ -214,11 +214,11 @@ fn is_utf8_char_boundary(byte: u8) -> bool {
 /// Run `program` with `args`, killing it if it has not finished by `timeout`.
 ///
 /// `std` has no `wait_timeout`, and the obvious thread-plus-channel shape is wrong here:
-/// `Child::wait_with_output` consumes the `Child`, so once it moves into a waiter thread
-/// nothing outside that thread can kill it, and a hung hardware encoder is exactly the
+/// `std::process::Child::wait_with_output` consumes the `Child`, so once it moves into a waiter
+/// thread nothing outside that thread can kill it, and a hung hardware encoder is exactly the
 /// case a smoke test must survive. Instead this function keeps the `Child` and polls
-/// [`std::process::Child::try_wait`] every `poll` interval until `timeout` elapses, then
-/// kills and reaps the process itself.
+/// [`Child::try_wait`] every `poll` interval until `timeout` elapses, then kills and reaps the
+/// process itself.
 ///
 /// The child's stderr is piped and drained on a separate thread from the moment it spawns.
 /// This is not an optimization: a chatty ffmpeg build fills the stderr pipe's OS buffer
@@ -270,15 +270,15 @@ pub fn run_with_timeout_in(
         command.current_dir(directory);
     }
     let stopped = || place.stop.is_some_and(|stop| stop.load(Ordering::SeqCst));
-    let mut child = command
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(match stdout {
             StdoutCapture::Capture => Stdio::piped(),
             StdoutCapture::Discard => Stdio::null(),
         })
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let mut child = procutil::spawn(&mut command)?;
 
     let stderr = child
         .stderr
@@ -863,8 +863,8 @@ mod tests {
     fn a_hanging_process_is_killed_and_reported_as_timed_out() {
         // One process, no shell. A shell that forked would die on `Child::kill` while `sleep`
         // kept the inherited stderr write handle open, and the drain-thread join at the end of
-        // `run_with_timeout` would then block for the full 10 seconds -- the Windows failure the
-        // counterpart arm below was fixed for.
+        // `run_with_timeout` would then block for the full 10 seconds. On Windows a kill ends both
+        // processes (ADR 093), so the counterpart arm below runs one inside the other.
         let program = Path::new("/bin/sleep");
         let args = vec!["10".to_owned()];
         let started = Instant::now();
@@ -935,16 +935,14 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_hanging_process_is_killed_and_reported_as_timed_out() {
-        // `ping -n 20 127.0.0.1` occupies a process for about 19 seconds and needs no tool
-        // outside a default install. It must run as one process, not through `cmd.exe /c`:
-        // `cmd.exe` stays alive as the parent of `ping`, so `Child::kill` terminates only
-        // `cmd.exe` while `ping` keeps the inherited stderr write handle open. The pipe then
-        // reaches end of stream only when `ping` exits on its own, and the drain-thread join
-        // at the end of `run_with_timeout` blocks for that full runtime -- which is what the
-        // elapsed-time assertion below catches. `pid_reporting_sleeper` in
-        // `ffmpeg::export::process`'s tests states the same one-process-per-arm requirement.
-        let program = Path::new("ping.exe");
-        let args = vec!["-n".to_owned(), "20".to_owned(), "127.0.0.1".to_owned()];
+        // `cmd.exe` stands in for a launcher, as the `ffmpeg` of a scoop installation is one. It
+        // starts `ping`, which runs for about 19 seconds and needs no tool outside a default
+        // install, and it waits for it. The kill must end both (ADR 093): a `ping` that is left
+        // keeps the inherited stderr write handle open. The pipe then reaches end of stream only
+        // when `ping` exits on its own, and the drain-thread join at the end of `run_with_timeout`
+        // blocks for that full runtime -- which is what the elapsed-time assertion below catches.
+        let program = Path::new("cmd.exe");
+        let args = ["/d", "/c", "ping -n 20 127.0.0.1"].map(str::to_owned);
         let started = Instant::now();
 
         let outcome = run_with_timeout(
@@ -1003,13 +1001,14 @@ mod tests {
         // the child ended between the last poll and the kill. It must read as success and
         // must not block, because the two drain-thread joins are behind it.
         let program = std::env::current_exe().expect("the test binary has a path");
-        let mut child = command_without_console(program)
-            .arg("--list")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("the test binary should spawn");
+        let mut child = procutil::spawn(
+            command_without_console(program)
+                .arg("--list")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .expect("the test binary should spawn");
         // Poll rather than sleep, so the child is known to have exited before the kill.
         while child.try_wait().expect("try_wait must answer").is_none() {
             thread::sleep(Duration::from_millis(10));

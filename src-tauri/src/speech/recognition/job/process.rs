@@ -17,8 +17,9 @@
 //!   text, which start at a character.
 
 use crate::ffmpeg::waveform::registry::JobHandle;
+use crate::procutil::{self, Child};
 use std::io::{self, Read};
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -49,7 +50,7 @@ pub type Kill = dyn Fn(&mut Child) -> io::Result<()> + Send + Sync;
 /// by its name.
 pub type StartThread = dyn Fn(&str, Box<dyn FnOnce() + Send>) -> io::Result<()> + Send + Sync;
 
-/// Starts a process. The application calls `Command::spawn`, and a test also cancels the job or
+/// Starts a process. The application calls `procutil::spawn`, and a test also cancels the job or
 /// takes a lock during the start.
 pub type Spawn = dyn Fn(&mut Command) -> io::Result<Child> + Send + Sync;
 
@@ -67,7 +68,7 @@ impl Hooks {
         Arc::new(Self {
             kill: Box::new(Child::kill),
             start_thread: Box::new(start_named_thread),
-            spawn: Box::new(Command::spawn),
+            spawn: Box::new(procutil::spawn),
         })
     }
 }

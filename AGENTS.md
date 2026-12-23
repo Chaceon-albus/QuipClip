@@ -46,7 +46,7 @@ src-tauri/      Rust backend
   src/traffic_lights.rs  the macOS window buttons
   src/download.rs   the download of a file that a manifest pins
   src/fsutil.rs     atomic file replacement
-  src/procutil.rs   child processes without a Windows console window
+  src/procutil.rs   the start and the end of a child process
   src/project/      the project file
   src/recovery/     the recovery file
   src/time.rs       the Rational type

@@ -53,10 +53,10 @@
 //! version before 26.0 ([`super::version`]).
 
 use super::probe::{parse_probe_output, ProbeReport, MAX_PROBE_OUTPUT};
-use crate::procutil::command_without_console;
+use crate::procutil::{self, command_without_console, Child};
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -483,7 +483,7 @@ impl ProbeService {
         }
         // The start runs outside the lock, so that neither a request nor the exit waits for it.
         // The run stays the current probe, so no other probe starts meanwhile.
-        let mut child = match command.spawn() {
+        let mut child = match procutil::spawn(&mut command) {
             Ok(child) => child,
             Err(error) => {
                 return failed(

@@ -15,12 +15,12 @@ use super::wav::{self, WavError};
 use crate::ffmpeg::export::verify::AUDIO_DURATION_SHORT_TOLERANCE_MS;
 use crate::ffmpeg::export::ExportErrorCode;
 use crate::ffmpeg::waveform::registry::JobHandle;
-use crate::procutil::command_without_console;
+use crate::procutil::{self, command_without_console, Child};
 use crate::time::Rational;
 use serde::Serialize;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
-use std::process::{Child, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread;
@@ -463,13 +463,14 @@ enum ReaderEvent {
 /// later, so it holds no slot.
 pub fn run(handle: &JobHandle, request: &RunRequest<'_>, sink: &dyn LoudnessSink) -> RunOutcome {
     let total_us = microseconds(request.expected_duration);
-    let spawned = command_without_console(request.ffmpeg)
-        .args(request.arguments)
-        .current_dir(request.working_directory)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+    let spawned = procutil::spawn(
+        command_without_console(request.ffmpeg)
+            .args(request.arguments)
+            .current_dir(request.working_directory)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
     let mut child = match spawned {
         Ok(child) => child,
         Err(error) => return RunOutcome::Failed(RunCode::SpawnFailed, Some(error.to_string())),

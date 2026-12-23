@@ -12,7 +12,7 @@ use super::{
 };
 use crate::ffmpeg::export::ExportErrorCode;
 use crate::ffmpeg::waveform::registry::{JobHandle, WaveformJobs};
-use crate::procutil::command_without_console;
+use crate::procutil::{self, command_without_console, Child};
 use crate::speech::recognition::registry::RecognitionJobs;
 use crate::speech::recognition::starts::PieceStarts;
 use std::io;
@@ -200,7 +200,7 @@ fn hooks(survive: bool, refused: &'static str) -> Arc<Hooks> {
         kill: if survive {
             Box::new(|_| Ok(()))
         } else {
-            Box::new(std::process::Child::kill)
+            Box::new(Child::kill)
         },
         start_thread: Box::new(move |name, body| {
             if name == refused {
@@ -209,7 +209,7 @@ fn hooks(survive: bool, refused: &'static str) -> Arc<Hooks> {
                 start_named_thread(name, body)
             }
         }),
-        spawn: Box::new(Command::spawn),
+        spawn: Box::new(procutil::spawn),
     })
 }
 
@@ -449,7 +449,7 @@ fn a_cancel_after_a_failure_and_before_the_end_wins() {
             child.kill()
         }),
         start_thread: Box::new(start_named_thread),
-        spawn: Box::new(Command::spawn),
+        spawn: Box::new(procutil::spawn),
     });
     let worker = r#"echo '{"kind":"failed","code":"recognitionFailed","detail":"x"}'; exit 1"#;
     let outcome = fake.run_with(
@@ -474,7 +474,7 @@ fn cancel_on_kill(handle: &JobHandle) -> Arc<Hooks> {
             child.kill()
         }),
         start_thread: Box::new(start_named_thread),
-        spawn: Box::new(Command::spawn),
+        spawn: Box::new(procutil::spawn),
     })
 }
 
@@ -509,11 +509,11 @@ fn a_cancel_while_the_worker_starts_starts_no_ffmpeg() {
     let spawns = Arc::new(Mutex::new(0));
     let count = Arc::clone(&spawns);
     let hooks = Arc::new(Hooks {
-        kill: Box::new(std::process::Child::kill),
+        kill: Box::new(Child::kill),
         start_thread: Box::new(start_named_thread),
         spawn: Box::new(move |command| {
             *count.lock().unwrap() += 1;
-            let child = command.spawn();
+            let child = procutil::spawn(command);
             // The cancel comes during the start of the worker.
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
             child
@@ -546,7 +546,7 @@ fn the_run_holds_no_lock_of_the_job_while_it_starts_a_process() {
             let spawns = Arc::new(Mutex::new(0));
             let signaled = Arc::clone(&handle);
             let hooks = Arc::new(Hooks {
-                kill: Box::new(std::process::Child::kill),
+                kill: Box::new(Child::kill),
                 start_thread: Box::new(start_named_thread),
                 spawn: Box::new(move |command| {
                     let mut count = spawns.lock().unwrap();
@@ -554,7 +554,7 @@ fn the_run_holds_no_lock_of_the_job_while_it_starts_a_process() {
                     if *count == 2 {
                         signaled.signal();
                     }
-                    command.spawn()
+                    procutil::spawn(command)
                 }),
             });
             let outcome = fake.run_with(
@@ -1063,18 +1063,12 @@ fn a_refused_reaper_leaves_the_process_to_the_job_thread() {
 fn the_job_thread_reaps_each_process_also_when_one_survives_its_kills() {
     // The kill of the first process does nothing until the second process got its kill. A reap
     // of one process at a time stays at the first one, and never kills the second.
-    let first = Arc::new(Mutex::new(
-        command_without_console("/bin/sleep")
-            .arg("30")
-            .spawn()
-            .unwrap(),
-    ));
-    let second = Arc::new(Mutex::new(
-        command_without_console("/bin/sleep")
-            .arg("30")
-            .spawn()
-            .unwrap(),
-    ));
+    let sleep = || {
+        let child = procutil::spawn(command_without_console("/bin/sleep").arg("30")).unwrap();
+        Arc::new(Mutex::new(child))
+    };
+    let first = sleep();
+    let second = sleep();
     let first_pid = first.lock().unwrap().id();
     let second_pid = second.lock().unwrap().id();
     let unreaped = Unreaped::default();
@@ -1084,7 +1078,7 @@ fn the_job_thread_reaps_each_process_also_when_one_survives_its_kills() {
         let unreaped = Arc::clone(&unreaped);
         thread::spawn(move || {
             let second_killed = std::sync::atomic::AtomicBool::new(false);
-            let kill = move |child: &mut std::process::Child| -> io::Result<()> {
+            let kill = move |child: &mut Child| -> io::Result<()> {
                 if child.id() == second_pid {
                     second_killed.store(true, std::sync::atomic::Ordering::SeqCst);
                     return child.kill();
@@ -1148,7 +1142,7 @@ fn a_worker_that_exited_before_the_end_of_the_audio_fails_when_the_reader_of_its
     let fake = Fake::new("early-exit");
     let closed = fake.path("closed");
     let hooks = Arc::new(Hooks {
-        kill: Box::new(std::process::Child::kill),
+        kill: Box::new(Child::kill),
         start_thread: Box::new(move |name, body| {
             if name != LINES_THREAD {
                 return start_named_thread(name, body);
@@ -1163,7 +1157,7 @@ fn a_worker_that_exited_before_the_end_of_the_audio_fails_when_the_reader_of_its
                 }),
             )
         }),
-        spawn: Box::new(Command::spawn),
+        spawn: Box::new(procutil::spawn),
     });
     let outcome = fake.run_with(
         &job(),
@@ -1292,7 +1286,7 @@ fn a_cancel_that_comes_while_the_cleanup_waits_for_the_error_output_ends_the_wai
             child.kill()
         }),
         start_thread: Box::new(start_named_thread),
-        spawn: Box::new(Command::spawn),
+        spawn: Box::new(procutil::spawn),
     });
     let canceler = {
         let handle = Arc::clone(&handle);

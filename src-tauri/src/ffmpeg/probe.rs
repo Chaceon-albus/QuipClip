@@ -2,7 +2,7 @@
 //! export that writes no video ([`probe_output_audio`]).
 
 use crate::ffmpeg::capabilities::smoke::{kill_and_reap, read_capped, start_drain};
-use crate::procutil::command_without_console;
+use crate::procutil::{self, command_without_console};
 use crate::time::{format_seconds, pts_seconds, FrameCount, Pts, Rational, TickCount};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -2039,12 +2039,13 @@ fn run_probe_process(
     poll: Duration,
     cancel: Option<&AtomicBool>,
 ) -> io::Result<ProbeRun> {
-    let mut child = command_without_console(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = procutil::spawn(
+        command_without_console(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
 
     let stdout = child
         .stdout
@@ -3986,16 +3987,16 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_stalled_probe_is_killed_at_the_deadline_instead_of_waited_on() {
-        // `ping -n 20 127.0.0.1` occupies a process for about nineteen seconds and needs no
-        // tool outside a default install. It must run as one process, not through `cmd.exe /c`:
-        // `cmd.exe` stays alive as the parent of `ping`, so `Child::kill` terminates only
-        // `cmd.exe` while `ping` keeps the inherited pipe write handles open, and the drain
-        // joins then block for that full runtime.
+        // `cmd.exe` stands in for a launcher, as the `ffprobe` of a scoop installation is one. It
+        // starts `ping`, which runs for about nineteen seconds and needs no tool outside a default
+        // install, and it waits for it. The kill must end both (ADR 093): a `ping` that is left
+        // keeps the inherited pipe write handles open, and the drain joins then block for that full
+        // runtime.
         let started = Instant::now();
 
         let run = run_probe_process(
-            Path::new("ping.exe"),
-            &[OsStr::new("-n"), OsStr::new("20"), OsStr::new("127.0.0.1")],
+            Path::new("cmd.exe"),
+            &["/d", "/c", "ping -n 20 127.0.0.1"].map(OsStr::new),
             Duration::from_millis(200),
             Duration::from_millis(10),
             None,
@@ -4056,8 +4057,8 @@ mod tests {
     fn a_canceled_probe_is_killed_at_once_instead_of_waiting_for_the_deadline() {
         // The Windows twin of the test above, with the process of the Windows deadline test.
         let (end, elapsed) = run_and_cancel(
-            Path::new("ping.exe"),
-            &[OsStr::new("-n"), OsStr::new("20"), OsStr::new("127.0.0.1")],
+            Path::new("cmd.exe"),
+            &["/d", "/c", "ping -n 20 127.0.0.1"].map(OsStr::new),
         );
 
         assert!(matches!(end, ProbeEnd::Canceled), "{end:?}");

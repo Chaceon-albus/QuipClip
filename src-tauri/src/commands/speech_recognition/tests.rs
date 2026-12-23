@@ -402,10 +402,8 @@ fn finished() -> EndMessage {
 #[cfg(unix)]
 #[test]
 fn the_job_thread_reaps_after_the_end_each_process_that_no_thread_reaps() {
-    let child = crate::procutil::command_without_console("/bin/sleep")
-        .arg("30")
-        .spawn()
-        .unwrap();
+    let mut command = crate::procutil::command_without_console("/bin/sleep");
+    let child = crate::procutil::spawn(command.arg("30")).unwrap();
     let child = Arc::new(Mutex::new(child));
     let held = held();
     let unreaped = Arc::clone(&held.unreaped);

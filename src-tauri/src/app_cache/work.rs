@@ -286,7 +286,7 @@ fn is_transient_removal_error(error: &io::Error) -> bool {
 /// entry of it, its metadata, its modification time, or a removal.
 ///
 /// The sweep makes one attempt for each path and never waits. A directory that stays held, such
-/// as the current directory of an `ffmpeg` that outlived a crash, would otherwise cost the wait of
+/// as one that a different program has open, would otherwise cost the wait of
 /// [`WORK_DIRECTORY_REMOVAL_BUDGET`] in each preparation.
 pub fn remove_stale_work_directories(parent: &Path, kind: WorkDirectoryKind) {
     let live = LIVE
