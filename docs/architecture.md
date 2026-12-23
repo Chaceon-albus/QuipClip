@@ -508,9 +508,9 @@ in a job object, so the exit ends all of them (ADR 093).
 The window close and the custom macOS Quit item both reach one frontend decision (ADR 027). It
 checks for work of the project that a quit would lose (ADR 089), an active or queued export,
 and an unsaved preset draft. When it finds one of them, it asks. Else it calls the
-`confirm_quit` command with no prompt. A quit drops a pending In point and the results of the
-recognitions of speech, and does not ask about them (ADR 089, ADR 091). An import adds clips and
-replaces nothing, so it does not ask to save. Clear Timeline asks when segments exist (ADR
+`confirm_quit` command with no prompt. A quit drops a pending In point and all subtitles, and does
+not ask about them (ADR 089, ADR 091, ADR 094). An import of videos adds clips and replaces nothing,
+so it does not ask to save. Clear Timeline asks when segments exist (ADR
 052). Exits that cannot be prevented, such as the Dock Quit or a logout, still cancel the
 export and wait.
 
@@ -634,7 +634,7 @@ tests, and they gain their command when the preview proxy and the export rendere
 
 ## Speech recognition
 
-See ADR 085, ADR 091 and ADR 092. The feature is on macOS and on Windows. On another target, the
+See ADR 085, ADR 091, ADR 092 and ADR 094. The feature is on macOS and on Windows. On another target, the
 menus, the transport bar and the Settings window have no item for it, and each command gives
 `unsupportedTarget`.
 
@@ -687,11 +687,11 @@ export presets and the segments do not change a recognition:
 3. The job makes the cues from the segments. The time of a cue counts from the start PTS of the
    video.
 
-The main window keeps one result for each recognized audio, for the session. The key of a result
-is the file with its revision, and the effective audio stream. So an edit of the segments needs
-no new recognition, and a change of the audio track gives the result of the new track, or none.
-The open of a project, the restore of an autosave and Clear Timeline remove all results. No file
-holds them.
+The main window keeps one result for each recognized audio, for the session. An import of a
+subtitle file also gives such a result (ADR 094). The key of a result is the file with its revision,
+and the effective audio stream. So an edit of the segments needs no new recognition, and a change of
+the audio track gives the result of the new track, or none. The open of a project, the restore of an
+autosave and Clear Timeline remove all results. A project file and an autosave do not hold them.
 
 The results have three uses:
 
@@ -704,7 +704,8 @@ The results have three uses:
   then opens the save dialog from Rust and writes one SubRip file.
 - **The subtitle window.** The Subtitles button of the transport bar opens a native window that
   lists the subtitles of the timeline. A row goes to its time in the preview. The list marks the
-  subtitle at the playhead and follows it.
+  subtitle at the playhead and follows it. The window also imports a subtitle file for a video, and
+  exports the two forms of Save Subtitles. It can export Original video as JSON.
 
 The subtitle window follows the rules of the Settings window (ADR 038), and ADR 091 lists the
 differences. It stays above the main window. On macOS, Rust sets its level from the focus. On
@@ -719,12 +720,23 @@ of the list itself, and its button takes Enter and Space while it has the focus.
 each other key press against the key table, and sends the actions that ADR 091 names to the main
 window.
 
+An import and an export need an answer from the main window (ADR 094). The page asks with the command
+`ask_main_window`, and Rust sends the number of the request to the main window. The main window takes
+the request, does the work and answers it. Rust then returns the answer to the page. The page itself
+calls the two commands that read and write the files:
+
+- For an import, `open_subtitle_file` opens the open dialog and reads the file. The main window then
+  stores the cues, answers that the video has subtitles, or refuses the import with a reason.
+- For an export, the main window makes the cues. `save_subtitles` then opens the save dialog on the
+  subtitle window and writes the file.
+
 The Rust code is in `src-tauri/src/speech/`: `apple/` holds the probe of the Apple worker,
-`model/` the model, `worker/` the transcribe worker, `recognition/` the job and the cues, and
-`status.rs` the state of the engines. The commands are `src-tauri/src/commands/speech_model.rs`,
-`speech_status.rs`, `speech_recognition.rs`, `export_piece_starts.rs`, `subtitles.rs` and
-`subtitles_window.rs`. `page_window.rs` there holds the code that the subtitle window and the
-Settings window share.
+`model/` the model, `worker/` the transcribe worker, `recognition/` the job and the cues,
+`subtitle_file/` the two formats of a subtitle file, and `status.rs` the state of the engines. The
+commands are `src-tauri/src/commands/speech_model.rs`, `speech_status.rs`, `speech_recognition.rs`,
+`export_piece_starts.rs`, `subtitles.rs` and `subtitles_window.rs`. `subtitles/open.rs` holds the
+open of a subtitle file, and `subtitles_window/requests.rs` the requests to the main window.
+`page_window.rs` holds the code that the subtitle window and the Settings window share.
 
 The page code is in `src/features/speech/`. The folder itself holds the state and the choice of
 the engines, and the names of the videos. Its folders are:
@@ -734,13 +746,15 @@ the engines, and the names of the videos. Its folders are:
 - `result/`: the results.
 - `pieceStarts/`: the client of `export_piece_starts`.
 - `editedVideo/`: the cues with the times of the export.
-- `subtitles/`: the client of the save.
-- `subtitlesWindow/`: the clients and the messages of the subtitle window.
+- `subtitles/`: the clients of the open and the save of a subtitle file.
+- `subtitlesWindow/`: the clients, the messages and the requests of the subtitle window.
 
 The dialogs Recognize Speech and Save Subtitles are in `src/components/speech/`. That folder also
-holds the side of the main window of the subtitle window: the list, the messages and the jump.
-The page of the subtitle window is in `src/components/subtitles/`, and `subtitleFollow.ts` there
-decides when the list scrolls to the current subtitle. The Speech tab is
+holds the side of the main window of the subtitle window: the list, the messages, the jump and the
+answers to the requests (`subtitlesWindowRequests.ts`). The page of the subtitle window is in
+`src/components/subtitles/`. There, `subtitleFollow.ts` decides when the list scrolls to the current
+subtitle, and `subtitleFilesController.ts` has the steps of an import and of an export. The Speech
+tab is
 `src/components/settings/SpeechSection.tsx`. The subtitle on the preview is
 `src/components/preview/SubtitleOverlay.tsx`. `subtitleTextStore.ts` beside it gives its text and
 the current cue, with the rules in `subtitleTextStep.ts` and `subtitleCueModel.ts`.
