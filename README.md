@@ -38,6 +38,7 @@ QuipClip can do these things:
 - Recognize the speech of a video in Chinese, English or Japanese. QuipClip shows the
   subtitles in the preview and in a list, and saves them as an SRT or JSON file.
 - Import subtitles from an SRT file, or from a JSON file that QuipClip saved.
+- Correct the text of a subtitle, or delete a subtitle.
 - Find `ffmpeg`, and test which encoders work on your machine.
 - Download `ffmpeg` after you agree, when QuipClip finds none.
 - Show the interface in English or Simplified Chinese, with a light or a dark theme.
@@ -244,9 +245,20 @@ The list marks the subtitle at the playhead, and scrolls to it during playback. 
 a different part of the list, the list does not scroll automatically. To go back to the subtitle at
 the playhead, click **Show Current Subtitle**. The list then scrolls automatically again.
 
-To save the subtitles as an SRT file, click **Export** in the subtitle window. You can also click
-**Save Subtitles…** in the Recognize Speech dialog, or select **File** > **Save Subtitles…**. The SRT
-file has one of these two contents:
+An engine can recognize a word wrongly, so check the subtitles before you use them. To correct the
+text of a subtitle, select the subtitle in the list and press `F2`. You can also right-click it and
+select **Edit Text**. `Enter` saves the text, and `Shift+Enter` starts a new line. A click on a
+different subtitle also saves the text. `Esc` closes the field and keeps the old text. If you close
+the window while the field is open, QuipClip does not save the text. While the field is open, the
+list does not scroll to the subtitle at the playhead.
+
+To delete a subtitle, select it and press `Delete`, or right-click it and select **Delete**. If you
+save an empty text, QuipClip also deletes the subtitle. **Undo** and **Redo** also apply to corrected
+and deleted subtitles. You cannot change the times of a subtitle.
+
+To save the subtitles as an SRT file, click **Export** in the subtitle window. You can also select
+**File** > **Save Subtitles…**. After a recognition, you can also click **Save Subtitles…** in the
+Recognize Speech dialog. The SRT file has one of these two contents:
 
 - **Edited video**: only the subtitles in the marked segments, with the times of the exported
   video.
@@ -273,15 +285,15 @@ that video, as in **Original video**. When the video already has subtitles, Quip
 replaces them.
 
 QuipClip keeps the subtitles of the last successful recognition or import for each audio track of
-each video. They are lost when you quit, open a project, restore an autosave or clear the timeline.
-A project file does not hold them. To use them again later, export each video with **Original Video
-(JSON)…**, and import that file after you open the project. The file has only the subtitles of the
-audio track that the video uses at that time. To keep the subtitles of another audio track, select
-that track, and export again with a different file name. Before you import a file, select its audio
-track.
+each video. It does not keep them after you quit, open a project or restore an autosave. A project
+file does not hold them. If a video on the timeline has subtitles with changes that you did not
+export, QuipClip asks before it drops the changes. When you clear the timeline, QuipClip also removes
+the subtitles, and **Undo** restores them.
 
-An engine can recognize a word wrongly, so check the subtitles before you use them. QuipClip cannot
-change their text.
+To use the subtitles again later, export each video with **Original Video (JSON)…**. After you open
+the project, import each file. A file has only the subtitles of the audio track that the video uses
+at that time. To keep the subtitles of another audio track, select that track, and export again with
+a different file name. Before you import a file, select its audio track.
 
 To save your work, press `Cmd+S`, or select **File** > **Save**. When the project has no file,
 **Save** asks for a file name. **Save As…** asks for a file name each time. A project file has
@@ -321,7 +333,7 @@ QuipClip keeps the latest work of each project as an autosave in its data folder
 an autosave while the timeline has one or more segments, or while a project file has changes
 that are not saved. QuipClip writes the autosave about 1 second after a change, so the last
 edits before an exit can be absent from it. An autosave does not hold an In point with no Out
-point, the selection, or the history of Undo.
+point, the selection, the subtitles, or the history of Undo.
 
 **Autosaves to Keep** in the General tab of Settings sets the number of autosaves to keep: 5,
 10, 20, 50, or 100. The default is 20. When there are more autosaves than this number, QuipClip
