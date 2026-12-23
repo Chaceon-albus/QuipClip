@@ -19,17 +19,19 @@ import { TEST_LINUX, TEST_MACOS, TEST_WINDOWS } from "@/lib/platformTestSupport"
 import type { RecognizeSpeechPhase } from "./recognizeSpeechDialogController";
 import { SUBTITLE_FORMS } from "./saveSubtitlesModel";
 import {
-  EDITED_VIDEO_BLOCK_KEYS,
-  PIECE_STARTS_ERROR_KEYS,
   presentSaveSubtitlesButton,
   presentSaveSubtitlesMenuItem,
   saveSubtitlesFailureKey,
   SUBTITLE_FORM_KEYS,
+} from "./saveSubtitlesPresenter";
+import { testVideo } from "./speechTestSupport";
+import {
+  EDITED_VIDEO_BLOCK_KEYS,
+  PIECE_STARTS_ERROR_KEYS,
   SUBTITLE_SAVE_ERROR_KEYS,
   SUBTITLE_SAVE_ERROR_TITLE_KEY,
   VIDEOS_WITHOUT_SUBTITLES_KEY,
-} from "./saveSubtitlesPresenter";
-import { testVideo } from "./speechTestSupport";
+} from "./subtitleFailureKeys";
 
 const VIDEO_A = testVideo("A");
 
@@ -48,6 +50,7 @@ const OTHER_PHASES: readonly RecognizeSpeechPhase[] = [
     engine: "funAsrNano",
     language: "zh",
     duration: "00:00:10",
+    audioKey: VIDEO_A.result.audioKey,
     before: { kind: "open" },
     progress: null,
   },
@@ -125,6 +128,22 @@ describe("the button Save Subtitles… of the Recognize Speech dialog", () => {
         enabled: false,
       });
     }
+  });
+
+  it("is enabled after an import for the same audio, also when the recognition found no subtitle", () => {
+    const { audioKey } = VIDEO_A.result;
+    const nothingFound: RecognizeSpeechPhase = {
+      kind: "ended",
+      outcome: { kind: "finished", cueCount: 0, audioKey },
+    };
+    expect(presentSaveSubtitlesButton(nothingFound, "A", [])).toEqual({
+      shown: true,
+      enabled: false,
+    });
+    const imported = { ...VIDEO_A.result, engine: null, language: null };
+    expect(
+      presentSaveSubtitlesButton(nothingFound, "A", [{ ...VIDEO_A, result: imported }]),
+    ).toEqual({ shown: true, enabled: true });
   });
 
   it("is not enabled when the source has the result of another audio track now", () => {

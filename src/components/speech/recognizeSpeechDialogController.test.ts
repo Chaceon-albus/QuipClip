@@ -25,6 +25,7 @@ import {
   createRecognizeSpeechDialog,
   createRecognizeSpeechDialogStore,
   isRecognizeSpeechDialogOpen,
+  recognizedAudioNow,
   type RecognizeSpeechNow,
   type RecognizeSpeechPhase,
   type RecognizeSpeechTarget,
@@ -273,6 +274,7 @@ describe("Recognize", () => {
       engine: "appleSpeech",
       language: "ja",
       duration: "00:00:10.000",
+      audioKey: VIDEO_A.audioKey,
       progress: null,
       before: { kind: "open" },
     });
@@ -770,6 +772,41 @@ describe("Cancel", () => {
     h.dialog.open(TARGET);
     h.dialog.cancel();
     expect(h.phase()).toEqual({ kind: "open" });
+  });
+});
+
+// An import of subtitles for this audio is refused, because the end of the job would replace it.
+describe("the audio that a recognition reads now (ADR 094)", () => {
+  it("is the audio of the job that runs, also after a change of the audio track", () => {
+    const h = harness();
+    const now = () => recognizedAudioNow(h.store.getState());
+    expect(now()).toBeNull();
+    h.dialog.open(TARGET);
+    expect(now()).toBeNull();
+    h.dialog.recognize();
+    expect(now()).toBe(VIDEO_A.audioKey);
+    h.setNow({ video: videoOf("A", MEDIA_A, SECOND_STREAM) });
+    h.job(0).handlers.onProgress({ doneSeconds: 1, totalSeconds: 4 });
+    expect(now()).toBe(VIDEO_A.audioKey);
+    h.job(0).handlers.onEnd(FINISHED);
+    expect(h.kept()).toMatchObject([{ audioKey: VIDEO_A.audioKey }]);
+    expect(now()).toBeNull();
+  });
+
+  it("is nothing after Cancel and after a close, because the page stores no result then", () => {
+    const h = harness();
+    const now = () => recognizedAudioNow(h.store.getState());
+    h.dialog.open(TARGET);
+    h.dialog.recognize();
+    h.dialog.cancel();
+    expect(now()).toBeNull();
+    h.job(0).handlers.onEnd(FINISHED);
+    expect(h.kept()).toEqual([]);
+    h.dialog.recognize();
+    h.dialog.close();
+    expect(now()).toBeNull();
+    h.job(1).handlers.onEnd(FINISHED);
+    expect(h.kept()).toEqual([]);
   });
 });
 

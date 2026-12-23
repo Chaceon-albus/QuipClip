@@ -1,0 +1,479 @@
+/**
+ * The requests of the subtitle window in the main window (ADR 094): the answer to each request, the
+ * second answer after a call that failed, and the rules of an export and of an import.
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { PieceStartsResult } from "@/features/speech/pieceStarts/client";
+import type { PieceStartsRequest } from "@/features/speech/pieceStarts/types";
+import { numberOfResult } from "@/features/speech/result/number";
+import { recognizedAudioKey } from "@/features/speech/result/result";
+import { createRecognitionResultStore } from "@/features/speech/result/store";
+import type { SpeechRecognitionResult } from "@/features/speech/result/types";
+import type {
+  AnswerSubtitlesRequestResult,
+  SubtitleImportRequest,
+  SubtitlesAnswer,
+  SubtitlesRequest,
+  TakeSubtitlesRequestResult,
+} from "@/features/speech/subtitlesWindow";
+import type { EditedVideoChoice, SaveSubtitlesOffer } from "./saveSubtitlesModel";
+import {
+  pts,
+  SECOND_STREAM,
+  testImported,
+  testPreset,
+  testResult,
+  testVideo,
+} from "./speechTestSupport";
+import {
+  createSubtitlesWindowRequests,
+  type TimelineVideo,
+} from "./subtitlesWindowRequests";
+
+const MEDIA_A = testImported("/a.mp4", 10, 1);
+const KEY_A = recognizedAudioKey(MEDIA_A, undefined);
+
+const SCOPE: PieceStartsRequest = {
+  sources: [],
+  pieces: [{ sourceId: "A", inPts: pts("0"), outPts: pts("2000") }],
+  segmentCount: 1,
+  preset: testPreset(),
+};
+
+/** An edited video of one piece, with one part whose text is `text`. */
+const readyWith = (text: string, videosWithoutSubtitles = 0): EditedVideoChoice => ({
+  kind: "ready",
+  scope: SCOPE,
+  parts: [
+    { text, firstPiece: 0, startInPieceMs: 100, lastPiece: 0, endInPieceMs: 900 },
+  ],
+  videosWithoutSubtitles,
+});
+
+const IMPORT: SubtitleImportRequest = {
+  kind: "import",
+  sourceId: "A",
+  cues: [
+    { startMs: 100, endMs: 900, text: "new" },
+    { startMs: 1000, endMs: 1500, text: "newer" },
+  ],
+  replaces: null,
+};
+
+const FAILED_CALL: AnswerSubtitlesRequestResult = {
+  kind: "failed",
+  failure: { code: "unknown", detail: "the response is too large" },
+};
+
+function harness() {
+  let offer: SaveSubtitlesOffer = {
+    editedVideo: readyWith("one"),
+    videos: [testVideo("A"), testVideo("B")],
+  };
+  let name: string | null = "talk.srt";
+  let starts: PieceStartsResult = { kind: "starts", starts: [1.5] };
+  let recognized: string | null = null;
+  const videos: Record<string, TimelineVideo> = {
+    A: { media: MEDIA_A, override: undefined },
+  };
+  const results = createRecognitionResultStore();
+  const loadSettings = vi.fn(() => Promise.resolve());
+  const readStarts = vi.fn((_request: PieceStartsRequest) => Promise.resolve(starts));
+  const readRecognizedAudio = vi.fn(() => recognized);
+  const answers: SubtitlesAnswer[] = [];
+  /** The number of the request of each answer. */
+  const answered: number[] = [];
+  /** What the calls of the answer give, in their order. After the last one, each call succeeds. */
+  const outcomes: (AnswerSubtitlesRequestResult | Error)[] = [];
+  const take = vi.fn<(number: number) => Promise<TakeSubtitlesRequestResult>>();
+  const requests = createSubtitlesWindowRequests({
+    take,
+    answer: (number, answer) => {
+      answered.push(number);
+      answers.push(answer);
+      const outcome = outcomes.shift() ?? { kind: "answered" };
+      return outcome instanceof Error
+        ? Promise.reject(outcome)
+        : Promise.resolve(outcome);
+    },
+    loadSettings,
+    readOffer: () => offer,
+    readEditedVideoName: () => name,
+    readStarts,
+    readVideo: (sourceId) => videos[sourceId] ?? null,
+    readRecognizedAudio,
+    results,
+  });
+  return {
+    requests,
+    results,
+    take,
+    loadSettings,
+    readStarts,
+    readRecognizedAudio,
+    answers,
+    answered,
+    outcomes,
+    videos,
+    setOffer: (next: Partial<SaveSubtitlesOffer>) => {
+      offer = { ...offer, ...next };
+    },
+    setName: (next: string | null) => {
+      name = next;
+    },
+    setStarts: (next: PieceStartsResult) => {
+      starts = next;
+    },
+    setRecognized: (next: string | null) => {
+      recognized = next;
+    },
+    keep: (result: SpeechRecognitionResult) => {
+      const { keep, removals } = results.getState();
+      expect(keep(result, removals)).toBe(true);
+      return result;
+    },
+    stored: () => results.getState().results.get(KEY_A),
+    /** Serves `request`, and gives the last answer to it. */
+    ask: async (request: SubtitlesRequest): Promise<SubtitlesAnswer | undefined> => {
+      take.mockResolvedValueOnce({ kind: "request", request });
+      await requests.serve(1);
+      return answers[answers.length - 1];
+    },
+  };
+}
+
+beforeEach(() => {
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("the answer to a request", () => {
+  it("goes for the number of the request, one time", async () => {
+    const h = harness();
+    h.take.mockResolvedValue({ kind: "request", request: IMPORT });
+    await h.requests.serve(7);
+    expect(h.take).toHaveBeenCalledWith(7);
+    expect(h.answers).toEqual([{ kind: "imported", count: 2, leftOut: 0 }]);
+    expect(h.answered).toEqual([7]);
+  });
+
+  it("does not go for a request that is no longer there", async () => {
+    const h = harness();
+    h.take.mockResolvedValue({ kind: "none" });
+    await h.requests.serve(7);
+    expect(h.answers).toEqual([]);
+  });
+
+  it("is a failure for a request of another shape, and for a take that failed or threw", async () => {
+    const h = harness();
+    h.take.mockResolvedValueOnce({ kind: "unreadable" });
+    await h.requests.serve(1);
+    h.take.mockResolvedValueOnce({
+      kind: "failed",
+      failure: { code: "unknown", detail: "no response" },
+    });
+    await h.requests.serve(2);
+    h.take.mockRejectedValueOnce(new Error("broken"));
+    await h.requests.serve(3);
+    expect(h.answers).toEqual([
+      { kind: "failed", detail: null },
+      { kind: "failed", detail: "no response" },
+      { kind: "failed", detail: "broken" },
+    ]);
+    expect(h.answered).toEqual([1, 2, 3]);
+  });
+
+  it("is a failure with the diagnostic when the work throws", async () => {
+    const h = harness();
+    h.readRecognizedAudio.mockImplementation(() => {
+      throw new Error("no store");
+    });
+    expect(await h.ask(IMPORT)).toEqual({ kind: "failed", detail: "no store" });
+    h.readStarts.mockRejectedValueOnce(new Error("no starts"));
+    expect(await h.ask({ kind: "export", form: "editedVideo" })).toEqual({
+      kind: "failed",
+      detail: "no starts",
+    });
+    expect(h.answers).toHaveLength(2);
+  });
+
+  it("is also there when the work throws a value that has no text", async () => {
+    const h = harness();
+    h.readStarts.mockRejectedValueOnce(Object.create(null));
+    expect(await h.ask({ kind: "export", form: "editedVideo" })).toMatchObject({
+      kind: "failed",
+    });
+    h.take.mockRejectedValueOnce(Object.create(null));
+    await h.requests.serve(2);
+    expect(h.answers).toHaveLength(2);
+    expect(h.answers[1]).toMatchObject({ kind: "failed" });
+    expect(h.answered).toEqual([1, 2]);
+  });
+
+  it("goes again as it was for an import, and not a third time", async () => {
+    const h = harness();
+    h.outcomes.push(FAILED_CALL, FAILED_CALL);
+    await h.ask(IMPORT);
+    const imported = { kind: "imported", count: 2, leftOut: 0 };
+    expect(h.answers).toEqual([imported, imported]);
+    expect(h.answered).toEqual([1, 1]);
+  });
+
+  it("goes again as a short failure for an export", async () => {
+    const h = harness();
+    h.outcomes.push(FAILED_CALL, new Error("still broken"));
+    await h.ask({
+      kind: "export",
+      form: "originalVideo",
+      sourceId: "A",
+      format: "srt",
+    });
+    expect(h.answers).toMatchObject([
+      { kind: "ready" },
+      { kind: "failed", detail: "the response is too large" },
+    ]);
+    // A call that threw counts as a call that failed.
+    h.outcomes.push(new Error("too large"));
+    await h.ask({ kind: "export", form: "editedVideo" });
+    expect(h.answers.slice(2)).toMatchObject([
+      { kind: "ready" },
+      { kind: "failed", detail: "too large" },
+    ]);
+    expect(h.answered).toEqual([1, 1, 1, 1]);
+  });
+
+  it("does not go again when nobody waits for it", async () => {
+    const h = harness();
+    h.outcomes.push({ kind: "notWaiting" });
+    await h.ask(IMPORT);
+    expect(h.answers).toHaveLength(1);
+  });
+});
+
+describe("an export of the edited video", () => {
+  const request: SubtitlesRequest = { kind: "export", form: "editedVideo" };
+
+  it("has the cues with the times of the export, the name and the videos with no subtitles", async () => {
+    const h = harness();
+    h.setOffer({ editedVideo: readyWith("one", 2) });
+    expect(await h.ask(request)).toEqual({
+      kind: "ready",
+      form: "editedVideo",
+      cues: [{ startMs: 1600, endMs: 2400, text: "one" }],
+      suggestedName: "talk.srt",
+      videosWithoutSubtitles: 2,
+    });
+    expect(h.readStarts).toHaveBeenCalledWith(SCOPE);
+  });
+
+  it("waits for the read of the settings, and then takes all facts at one time", async () => {
+    const h = harness();
+    h.setOffer({
+      editedVideo: {
+        kind: "blocked",
+        reason: "loadingSettings",
+        videosWithoutSubtitles: 0,
+      },
+    });
+    let ended = (): void => undefined;
+    h.loadSettings.mockReturnValueOnce(
+      new Promise((resolve) => {
+        ended = resolve;
+      }),
+    );
+    // A change of the stores while Rust computes the starts does not change the cues or the name.
+    h.readStarts.mockImplementationOnce(() => {
+      h.setOffer({ editedVideo: readyWith("three", 4) });
+      h.setName("third.srt");
+      return Promise.resolve({ kind: "starts", starts: [0] });
+    });
+    const answer = h.ask(request);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(h.answers).toEqual([]);
+    h.setOffer({ editedVideo: readyWith("two", 1) });
+    h.setName("second.srt");
+    ended();
+    expect(await answer).toEqual({
+      kind: "ready",
+      form: "editedVideo",
+      cues: [{ startMs: 100, endMs: 900, text: "two" }],
+      suggestedName: "second.srt",
+      videosWithoutSubtitles: 1,
+    });
+  });
+
+  it("gives the reason of the Save Subtitles dialog, and asks for no start then", async () => {
+    const h = harness();
+    h.setOffer({
+      editedVideo: {
+        kind: "blocked",
+        reason: "settingsFailed",
+        videosWithoutSubtitles: 0,
+      },
+    });
+    expect(await h.ask(request)).toEqual({
+      kind: "refused",
+      form: "editedVideo",
+      reason: "settingsFailed",
+    });
+    expect(h.readStarts).not.toHaveBeenCalled();
+  });
+
+  it("gives the failure of export_piece_starts", async () => {
+    const h = harness();
+    const failure = { code: "noAudio", detail: "stream 1" } as const;
+    h.setStarts({ kind: "failed", failure });
+    expect(await h.ask(request)).toEqual({
+      kind: "startsFailed",
+      form: "editedVideo",
+      failure,
+    });
+  });
+});
+
+describe("an export of an original video", () => {
+  const requestOf = (sourceId: string): SubtitlesRequest => ({
+    kind: "export",
+    form: "originalVideo",
+    sourceId,
+    format: "json",
+  });
+
+  it("has the cues of the video of the request, the name and the facts", async () => {
+    const h = harness();
+    expect(await h.ask(requestOf("B"))).toEqual({
+      kind: "ready",
+      form: "originalVideo",
+      cues: [{ startMs: 0, endMs: 1000, text: "B" }],
+      suggestedName: "b.json",
+      video: "b.mp4",
+      engine: "funAsrNano",
+      language: "en",
+    });
+    // Only the edited video needs the settings.
+    expect(h.loadSettings).not.toHaveBeenCalled();
+  });
+
+  it("never takes another video in place of one that has no subtitles or that is gone", async () => {
+    const h = harness();
+    h.setOffer({ videos: [testVideo("B")] });
+    expect(await h.ask(requestOf("A"))).toEqual({
+      kind: "refused",
+      form: "originalVideo",
+      reason: "noSubtitles",
+    });
+    delete h.videos.A;
+    expect(await h.ask(requestOf("A"))).toEqual({
+      kind: "refused",
+      form: "originalVideo",
+      reason: "notOnTimeline",
+    });
+  });
+});
+
+describe("an import", () => {
+  it("stores the cues as the result of the audio track that the source has at the request", async () => {
+    const h = harness();
+    h.videos.A = { media: MEDIA_A, override: SECOND_STREAM };
+    expect(await h.ask(IMPORT)).toEqual({ kind: "imported", count: 2, leftOut: 0 });
+    const key = recognizedAudioKey(MEDIA_A, SECOND_STREAM);
+    expect([...h.results.getState().results.keys()]).toEqual([key]);
+    expect(h.results.getState().results.get(key)).toMatchObject({
+      engine: null,
+      language: null,
+      cues: IMPORT.cues,
+    });
+  });
+
+  it("gives the number of the cues that it left out, and of those that the video has now", async () => {
+    const h = harness();
+    h.videos.A = {
+      media: testImported("/a.mp4", 10, 1, {
+        // The video starts 950 ms after the container.
+        videoStartPts: pts("950"),
+        formatStartTime: { n: 0, d: 1 },
+      }),
+      override: undefined,
+    };
+    expect(await h.ask(IMPORT)).toEqual({ kind: "imported", count: 1, leftOut: 1 });
+    expect(h.stored()?.cues).toEqual([{ startMs: 50, endMs: 550, text: "newer" }]);
+  });
+
+  it("asks before it replaces subtitles, and changes nothing until then", async () => {
+    const h = harness();
+    const before = h.keep(testResult(MEDIA_A));
+    const question = {
+      kind: "hasSubtitles",
+      count: 1,
+      result: numberOfResult(before),
+    } as const;
+    expect(await h.ask(IMPORT)).toEqual(question);
+    expect(h.stored()).toBe(before);
+    expect(await h.ask({ ...IMPORT, replaces: question.result })).toEqual({
+      kind: "imported",
+      count: 2,
+      leftOut: 0,
+    });
+    expect(h.stored()?.cues).toEqual(IMPORT.cues);
+  });
+
+  it("asks again when the video has another result by then", async () => {
+    const h = harness();
+    const first = numberOfResult(h.keep(testResult(MEDIA_A)));
+    const second = h.keep(
+      testResult(MEDIA_A, {
+        cues: [
+          { startMs: 0, endMs: 1, text: "x" },
+          { startMs: 1, endMs: 2, text: "y" },
+          { startMs: 2, endMs: 3, text: "z" },
+        ],
+      }),
+    );
+    expect(await h.ask({ ...IMPORT, replaces: first })).toEqual({
+      kind: "hasSubtitles",
+      count: 3,
+      result: numberOfResult(second),
+    });
+    expect(h.stored()).toBe(second);
+  });
+
+  it("asks nothing when the result has no cue, or when it is gone by then", async () => {
+    const h = harness();
+    const empty = h.keep(testResult(MEDIA_A, { cues: [] }));
+    expect(await h.ask(IMPORT)).toMatchObject({ kind: "imported" });
+    expect(h.stored()).not.toBe(empty);
+    h.results.getState().removeAll();
+    expect(await h.ask({ ...IMPORT, replaces: numberOfResult(empty) })).toMatchObject({
+      kind: "imported",
+    });
+  });
+
+  it("is refused for each reason, in the order of the checks, and the result stays", async () => {
+    const h = harness();
+    const before = h.keep(testResult(MEDIA_A));
+    // Each step removes the reason of the step before it.
+    const late = { ...IMPORT, cues: [{ startMs: 0, endMs: 100, text: "early" }] };
+    const noStart = testImported("/a.mp4", 10, 1, { videoStartPts: null });
+    const lateStart = testImported("/a.mp4", 10, 1, {
+      videoStartPts: pts("950"),
+      formatStartTime: { n: 0, d: 1 },
+    });
+    delete h.videos.A;
+    h.setRecognized(KEY_A);
+    expect(await h.ask(late)).toEqual({ kind: "refused", reason: "notOnTimeline" });
+    h.videos.A = { media: noStart, override: undefined };
+    expect(await h.ask(late)).toEqual({ kind: "refused", reason: "recognitionRuns" });
+    // A recognition of another audio does not count.
+    h.setRecognized("another audio");
+    expect(await h.ask(late)).toEqual({ kind: "refused", reason: "noStartPts" });
+    h.videos.A = { media: lateStart, override: undefined };
+    expect(await h.ask(late)).toEqual({ kind: "refused", reason: "noCueLeft" });
+    expect(h.stored()).toBe(before);
+    // Only then comes the question.
+    expect(await h.ask(IMPORT)).toMatchObject({ kind: "hasSubtitles" });
+  });
+});

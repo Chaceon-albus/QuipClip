@@ -1,5 +1,6 @@
 /**
- * The results of the recognitions of speech of the session (ADR 091, "The results").
+ * The results of the recognitions of speech of the session (ADR 091, "The results"), and the results
+ * that the imports of subtitle files give (ADR 094, "The import").
  *
  * The store holds one result for each key of a recognized audio (`recognizedAudioKey`), and a
  * count of the removals. The rules:
@@ -7,6 +8,8 @@
  * - A recognition that finishes stores its result (`keep`), in place of the result with the same
  *   key. A recognition that fails or that the user cancels does not call `keep`, so each result
  *   stays.
+ * - An import stores its result in the same way. The controller of the requests of the subtitle
+ *   window decides when an import can replace a result (`subtitlesWindowRequests.ts`).
  * - The open of a project file, the Continue of an autosave entry (ADR 089, "Continue an entry"),
  *   and Clear Timeline remove all results. Each of the three changes `replacements` of the
  *   timeline store, and `installRecognitionResultRemoval` removes the results at each such change.

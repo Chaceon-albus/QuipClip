@@ -257,7 +257,7 @@ describe("the read of the settings for the edited video", () => {
     const load = vi.fn(() => read.promise);
     const store = createSettingsStore({ loadSettings: load });
     expect(presetStateOf(store)).toBe("loading");
-    loadSettingsWhenMissing(store);
+    void loadSettingsWhenMissing(store);
     // The store sets the status at once, and calls the read from its queue.
     expect(store.getState().status).toBe("loading");
     expect(presetStateOf(store)).toBe("loading");
@@ -274,13 +274,13 @@ describe("the read of the settings for the edited video", () => {
   it("gives a read that failed apart from a missing preset, and reads again at the next call", async () => {
     const load = vi.fn(() => Promise.reject(new SettingsError({ code: "readFailed" })));
     const store = createSettingsStore({ loadSettings: load });
-    loadSettingsWhenMissing(store);
+    void loadSettingsWhenMissing(store);
     await vi.waitFor(() => {
       expect(store.getState().status).toBe("error");
     });
     expect(store.getState().settings).toBeNull();
     expect(presetStateOf(store)).toBe("failed");
-    loadSettingsWhenMissing(store);
+    void loadSettingsWhenMissing(store);
     expect(presetStateOf(store)).toBe("loading");
     await vi.waitFor(() => {
       expect(load).toHaveBeenCalledTimes(2);
@@ -300,10 +300,10 @@ describe("the read of the settings for the edited video", () => {
         Promise.reject(new SettingsError({ code: "readFailed" })),
       );
     const store = createSettingsStore({ loadSettings: load });
-    loadSettingsWhenMissing(store);
+    void loadSettingsWhenMissing(store);
     // The Settings window writes revision 2 while read A runs, and the main window adopts it.
     store.getState().adoptExternal({ ...testSettings(), revision: 2 });
-    loadSettingsWhenMissing(store);
+    void loadSettingsWhenMissing(store);
     readA.resolve({ settings: testSettings(), seeded: false });
     await vi.waitFor(() => {
       expect(store.getState().status).toBe("ready");
@@ -318,9 +318,9 @@ describe("the read of the settings for the edited video", () => {
     const readA = deferred<LoadSettingsResult>();
     const load = vi.fn(() => readA.promise);
     const store = createSettingsStore({ loadSettings: load });
-    loadSettingsWhenMissing(store);
+    void loadSettingsWhenMissing(store);
     store.getState().adoptExternal({ ...testSettings(), revision: 2 });
-    loadSettingsWhenMissing(store);
+    void loadSettingsWhenMissing(store);
     readA.reject(new SettingsError({ code: "readFailed" }));
     await vi.waitFor(() => {
       expect(store.getState().status).toBe("error");
@@ -329,6 +329,33 @@ describe("the read of the settings for the edited video", () => {
     expect(store.getState().settings?.revision).toBe(2);
     // The failure counts only with no document.
     expect(presetStateOf(store)).toBe("ready");
+  });
+
+  it("resolves at the end of the read, with success or failure, also for a read that runs", async () => {
+    const reads = [deferred<LoadSettingsResult>(), deferred<LoadSettingsResult>()];
+    const load = vi
+      .fn<() => Promise<LoadSettingsResult>>()
+      .mockImplementationOnce(() => reads[0].promise)
+      .mockImplementationOnce(() => reads[1].promise);
+    const store = createSettingsStore({ loadSettings: load });
+    const statuses: string[] = [];
+    const wait = async () => {
+      await loadSettingsWhenMissing(store);
+      statuses.push(store.getState().status);
+    };
+    const first = [wait(), wait()];
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(statuses).toEqual([]);
+    reads[0].reject(new SettingsError({ code: "readFailed" }));
+    await Promise.all(first);
+    expect(statuses).toEqual(["error", "error"]);
+    const second = wait();
+    reads[1].resolve({ settings: testSettings(), seeded: false });
+    await second;
+    expect(statuses).toEqual(["error", "error", "ready"]);
+    // With a document there is nothing to wait for.
+    await wait();
+    expect(load).toHaveBeenCalledTimes(2);
   });
 
   it("shares the read with the open step of Export, which waits for it, and keeps a document that came during it", async () => {
@@ -348,7 +375,7 @@ describe("the read of the settings for the edited video", () => {
         ? readA.promise
         : Promise.reject(new SettingsError({ code: "readFailed" }));
     });
-    loadSettingsWhenMissing(settingsStore);
+    void loadSettingsWhenMissing(settingsStore);
     // The Settings window writes revision 2, and the main window adopts it while A runs.
     settingsStore.getState().adoptExternal({ ...testSettings(), revision: 2 });
     // The store shows the adopted document only when read A settles, so Export finds no
@@ -389,7 +416,7 @@ describe("the read of the settings for the edited video", () => {
         { loadSettings: load },
         { settings, status: "ready" },
       );
-      loadSettingsWhenMissing(store);
+      void loadSettingsWhenMissing(store);
       expect(store.getState().status).toBe("ready");
     }
     await new Promise<void>((resolve) => setTimeout(resolve, 0));

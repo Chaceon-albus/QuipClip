@@ -46,13 +46,12 @@ import {
   type EditedVideoChoice,
   type SubtitledVideo,
 } from "./saveSubtitlesModel";
+import { saveSubtitlesFailureKey, SUBTITLE_FORM_KEYS } from "./saveSubtitlesPresenter";
 import {
   EDITED_VIDEO_BLOCK_KEYS,
-  saveSubtitlesFailureKey,
-  SUBTITLE_FORM_KEYS,
   SUBTITLE_SAVE_ERROR_TITLE_KEY,
   VIDEOS_WITHOUT_SUBTITLES_KEY,
-} from "./saveSubtitlesPresenter";
+} from "./subtitleFailureKeys";
 
 type OpenPhase = Extract<SaveSubtitlesPhase, { kind: "open" }>;
 

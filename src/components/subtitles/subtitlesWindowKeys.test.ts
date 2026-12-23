@@ -1,9 +1,13 @@
-/** The keys of the subtitle window (ADR 091, "The keys of the main window"). */
+/**
+ * The keys of the subtitle window (ADR 091, "The keys of the main window", and ADR 094, "The bar of
+ * the subtitle window").
+ */
 
 import { describe, expect, it } from "vitest";
 import {
   decideSubtitlesKey,
   isScrollKey,
+  subtitlesKeyFocusOf,
   type SubtitlesKeyDecision,
   type SubtitlesKeyEvent,
   type SubtitlesKeyTarget,
@@ -50,6 +54,22 @@ describe("isScrollKey", () => {
     for (const key of ["Shift", "Meta", "Control", "Alt", "Tab", "p", "ArrowRight"]) {
       expect(isScrollKey(key), key).toBe(false);
     }
+  });
+});
+
+describe("subtitlesKeyFocusOf", () => {
+  /** An element inside elements that match the simple selectors of `matches`. */
+  const inside = (...matches: string[]) => ({
+    closest: (selectors: string) =>
+      selectors.split(", ").some((selector) => matches.includes(selector)) ? {} : null,
+  });
+
+  it("finds a button, the control of the details and their text, and else the list", () => {
+    expect(subtitlesKeyFocusOf(null)).toBe("list");
+    expect(subtitlesKeyFocusOf(inside())).toBe("list");
+    expect(subtitlesKeyFocusOf(inside("button"))).toBe("button");
+    expect(subtitlesKeyFocusOf(inside("summary"))).toBe("button");
+    expect(subtitlesKeyFocusOf(inside("[data-scroll-keys]"))).toBe("details");
   });
 });
 
@@ -147,9 +167,32 @@ describe.each(["macos", "windows"] as const)("decideSubtitlesKey on %s", (platfo
     expect(decide(press("i", "KeyI"), "button")).toEqual(send("markIn"));
   });
 
-  it("leaves a key to the open menu, to an input method and to an earlier handler", () => {
+  it("leaves the keys that scroll the details to their text, and no other key", () => {
+    for (const key of ["ArrowUp", "ArrowDown", "Home", "End"]) {
+      expect(decide(press(key, key)).kind, key).toBe("move");
+      expect(decide(press(key, key), "details"), key).toEqual({ kind: "ignore" });
+    }
+    expect(decide(press(" ", "Space"), "details")).toEqual(send("togglePlayback"));
+    expect(decide(press("i", "KeyI"), "details")).toEqual(send("markIn"));
+  });
+
+  it("leaves each key to an open menu and to an open dialog", () => {
+    for (const event of [
+      press("ArrowDown", "ArrowDown"),
+      press("Enter", "Enter"),
+      press("Enter", "Enter", { repeat: true }),
+      press(" ", "Space"),
+      press("i", "KeyI"),
+      press("ArrowLeft", "ArrowLeft"),
+      press("z", "KeyZ", primary),
+      press("Escape", "Escape"),
+    ]) {
+      expect(decide(event, "overlay"), event.key).toEqual({ kind: "ignore" });
+    }
+  });
+
+  it("leaves a key to an input method and to an earlier handler", () => {
     const down = press("ArrowDown", "ArrowDown");
-    expect(decide(down, "menu")).toEqual({ kind: "ignore" });
     for (const taken of [
       { isComposing: true },
       { keyCode: 229 },

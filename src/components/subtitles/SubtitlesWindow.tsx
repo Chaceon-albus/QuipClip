@@ -14,12 +14,17 @@ import {
   startCurrentSubtitleListener,
   startSubtitleListListener,
 } from "@/features/speech/subtitlesWindow";
+import { ReplaceSubtitlesDialog } from "./ReplaceSubtitlesDialog";
+import { createSubtitleFilesController } from "./subtitleFilesController";
 import { SubtitleList } from "./SubtitleList";
+import { SubtitlesBar } from "./SubtitlesBar";
+import { SubtitlesNotice } from "./SubtitlesNotice";
 import {
   createSubtitlesWindowController,
   type SubtitleMenu,
   type SubtitlesWindowController,
 } from "./subtitlesWindowController";
+import { subtitlesKeyFocusOf } from "./subtitlesWindowKeys";
 
 /** The Tauri window of this page, or null outside the Tauri shell. */
 function getNativeWindow(): ReturnType<typeof getCurrentWindow> | null {
@@ -112,31 +117,87 @@ function SubtitleRowMenu({
 }
 
 /**
- * The subtitle window (ADR 091). `SubtitlesWindowRoot` renders it as the whole page of the window
- * that Rust builds with the label `subtitles`. The window has the system title bar, so this view
- * has no title and no close control. The page has no part in the close of the window.
+ * The subtitle window (ADR 091): the bar with the import and the export (ADR 094), the notice of the
+ * last one, and the list, or a text in its place. `SubtitlesWindowRoot` renders it as the whole page
+ * of the window that Rust builds with the label `subtitles`. The window has the system title bar, so
+ * this view has no title and no close control. The page has no part in the close of the window.
  *
  * The window starts hidden, and the view shows it after its first render. The view reads the list
  * and the current row when it listens for new ones, so it misses none (`startSubtitleListListener`
  * and `startCurrentSubtitleListener`).
+ *
+ * After a menu, the question or the notice closes, the list takes the focus. With no list, the first
+ * button of the bar that is enabled takes it. After the question, it does so only when the user started
+ * the import with the keyboard.
  */
 export function SubtitlesWindow() {
   const { t, i18n } = useTranslation();
+  const [files] = useState(() => createSubtitleFilesController());
   const [controller] = useState(() =>
-    createSubtitlesWindowController({ platform: getShortcutPlatform() }),
+    createSubtitlesWindowController({
+      platform: getShortcutPlatform(),
+      isQuestionOpen: () => files.store.getState().question !== null,
+    }),
   );
   const phase = useStore(controller.store, (state) => state.phase);
+  const videos = useStore(controller.store, (state) => state.videos);
+  const isRunning = useStore(files.store, (state) => state.isRunning);
+  const notice = useStore(files.store, (state) => state.notice);
   const rowCount = useSyncExternalStore(
     controller.viewport.subscribe,
     () => controller.viewport.getView().model.rowCount,
   );
-  // Before the first answer the window shows nothing, so it does not say for a moment that there
-  // are no subtitles.
+  // Before the first answer the window shows only the bar, so it does not say for a moment that
+  // there are no subtitles.
   const content = phase !== "list" ? phase : rowCount > 0 ? "rows" : "empty";
   const listRef = useRef<HTMLDivElement>(null);
+  const importRef = useRef<HTMLButtonElement>(null);
+  const exportRef = useRef<HTMLButtonElement>(null);
+  /** The element that takes the focus when the element that has it goes away. */
+  const focusTarget = useCallback(
+    (): HTMLElement | null =>
+      listRef.current ??
+      [importRef.current, exportRef.current].find(
+        (button) => button !== null && !button.disabled,
+      ) ??
+      null,
+    [],
+  );
+  const restoreFocus = useCallback(() => {
+    focusTarget()?.focus({ preventScroll: true });
+  }, [focusTarget]);
   const focusList = useCallback(() => {
     listRef.current?.focus({ preventScroll: true });
   }, []);
+
+  // The start of a task disables the buttons of the bar, so a button that has the focus gets no key
+  // then. The list takes the focus when there is one. If not, a button takes it at the end of the
+  // task, but only when the user started the task with the keyboard. After a click, the button would
+  // show the ring of the keyboard focus.
+  const startedWithKeyboard = useRef(false);
+  useEffect(
+    () =>
+      files.store.subscribe((state, before) => {
+        // The buttons are not disabled yet. A web view can take the focus from a button when it
+        // becomes disabled, so the effect below would be too late.
+        if (state.isRunning && !before.isRunning) {
+          startedWithKeyboard.current =
+            document.activeElement?.matches(":focus-visible") === true;
+        }
+      }),
+    [files],
+  );
+  /** The element that takes the focus at the end of the question and of the task. */
+  const taskFocusTarget = useCallback(
+    () => listRef.current ?? (startedWithKeyboard.current ? focusTarget() : null),
+    [focusTarget],
+  );
+  useEffect(() => {
+    const active = document.activeElement;
+    if (active === null || active === document.body || active.matches(":disabled")) {
+      taskFocusTarget()?.focus({ preventScroll: true });
+    }
+  }, [isRunning, taskFocusTarget]);
 
   useEffect(
     () =>
@@ -164,10 +225,10 @@ export function SubtitlesWindow() {
   // handler, as in the key layer of the main window (ADR 021).
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      // The button Show Current Subtitle is the only button of the page.
-      const isOnButton =
-        event.target instanceof Element && event.target.closest("button") !== null;
-      if (controller.pressKey(event, isOnButton)) {
+      const focus = subtitlesKeyFocusOf(
+        event.target instanceof Element ? event.target : null,
+      );
+      if (controller.pressKey(event, focus)) {
         event.preventDefault();
         event.stopPropagation();
       }
@@ -207,19 +268,40 @@ export function SubtitlesWindow() {
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-background text-foreground">
+      <SubtitlesBar
+        controller={controller}
+        files={files}
+        importRef={importRef}
+        exportRef={exportRef}
+        onMenuClosed={restoreFocus}
+      />
+      {notice === null ? null : (
+        <SubtitlesNotice
+          notice={notice}
+          onClose={files.closeNotice}
+          onFocusLost={restoreFocus}
+        />
+      )}
       {content === "rows" ? (
         <SubtitleList controller={controller} listRef={listRef} />
       ) : null}
       {content === "empty" || content === "unread" ? (
-        <p className="m-auto px-6 text-center text-sm text-muted-foreground">
+        <p className="m-auto px-6 text-center text-sm text-balance text-muted-foreground">
           {t(
-            content === "empty"
-              ? "subtitlesWindow.empty"
-              : "subtitlesWindow.readFailed",
+            content === "unread"
+              ? "subtitlesWindow.readFailed"
+              : videos.length === 0
+                ? "subtitlesWindow.empty.noVideo"
+                : "subtitlesWindow.empty.noSubtitles",
           )}
         </p>
       ) : null}
-      <SubtitleRowMenu controller={controller} onClosed={focusList} />
+      <SubtitleRowMenu controller={controller} onClosed={restoreFocus} />
+      <ReplaceSubtitlesDialog
+        files={files}
+        videos={videos}
+        focusAfterClose={taskFocusTarget}
+      />
     </div>
   );
 }

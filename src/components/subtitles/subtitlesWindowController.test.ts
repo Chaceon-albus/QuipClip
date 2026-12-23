@@ -1,10 +1,16 @@
-/** The list, the selection, the current subtitle and the menu of the subtitle window (ADR 091). */
+/**
+ * The list, the selection, the current subtitle and the menus of the subtitle window (ADR 091,
+ * ADR 094).
+ */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { SubtitlesWindowCallResult } from "@/features/speech/subtitlesWindow";
+import type {
+  SubtitleVideo,
+  SubtitlesWindowCallResult,
+} from "@/features/speech/subtitlesWindow";
 import { createSubtitleListViewport, type ScheduleTimer } from "./subtitleListViewport";
 import { createSubtitlesWindowController } from "./subtitlesWindowController";
-import type { SubtitlesKeyEvent } from "./subtitlesWindowKeys";
+import type { SubtitlesKeyEvent, SubtitlesKeyFocus } from "./subtitlesWindowKeys";
 import { testGroup, testList, testRows } from "./subtitlesTestSupport";
 
 afterEach(() => {
@@ -24,12 +30,14 @@ function setUp(answer: SubtitlesWindowCallResult = DONE) {
       scheduled.splice(scheduled.indexOf(callback), 1);
     };
   };
+  const isQuestionOpen = vi.fn(() => false);
   const viewport = createSubtitleListViewport(schedule);
   const reveal = vi.spyOn(viewport, "reveal");
   const controller = createSubtitlesWindowController({
     platform: "macos",
     jump,
     runShortcut,
+    isQuestionOpen,
     viewport,
     schedule,
   });
@@ -37,7 +45,7 @@ function setUp(answer: SubtitlesWindowCallResult = DONE) {
     key: string,
     code = key,
     options: Partial<SubtitlesKeyEvent> = {},
-    isOnButton = false,
+    focus: SubtitlesKeyFocus = "list",
   ) =>
     controller.pressKey(
       {
@@ -53,13 +61,14 @@ function setUp(answer: SubtitlesWindowCallResult = DONE) {
         defaultPrevented: false,
         ...options,
       },
-      isOnButton,
+      focus,
     );
   return {
     controller,
     state: controller.store.getState,
     jump,
     runShortcut,
+    isQuestionOpen,
     reveal,
     press,
     scheduled,
@@ -76,10 +85,12 @@ describe("the list", () => {
     const { controller, state } = setUp();
     expect(state()).toEqual({
       phase: "loading",
+      videos: [],
       selected: null,
       current: null,
       follows: true,
       menu: null,
+      barMenu: null,
     });
     controller.showList(LIST);
     expect(state().phase).toBe("list");
@@ -546,17 +557,98 @@ describe("the menu", () => {
   });
 });
 
+describe("the menus of the bar", () => {
+  const videos: readonly SubtitleVideo[] = [
+    { sourceId: "A", name: "a.mp4", hasSubtitles: true },
+    { sourceId: "B", name: "b.mp4", hasSubtitles: false },
+  ];
+
+  it("open one at a time, and a late close of the other one closes nothing", () => {
+    const { controller, state } = setUp();
+    controller.showList({ ...LIST, videos });
+    expect(state().videos).toBe(videos);
+    controller.setBarMenu("import", true);
+    expect(state().barMenu).toBe("import");
+    controller.setBarMenu("export", true);
+    controller.setBarMenu("import", false);
+    expect(state().barMenu).toBe("export");
+    controller.setBarMenu("export", false);
+    expect(state().barMenu).toBeNull();
+  });
+
+  it.each(["import", "export"] as const)(
+    "gives each key to the open menu %s",
+    (menu) => {
+      const { controller, state, press, jump, runShortcut } = setUp();
+      controller.showList({ ...LIST, videos });
+      controller.select(1);
+      controller.setBarMenu(menu, true);
+      expect(press("ArrowDown")).toBe(false);
+      expect(press("Enter")).toBe(false);
+      expect(press(" ", "Space")).toBe(false);
+      expect(press("i", "KeyI", {}, "button")).toBe(false);
+      expect(state().selected).toBe(1);
+      expect(jump).not.toHaveBeenCalled();
+      expect(runShortcut).not.toHaveBeenCalled();
+      controller.setBarMenu(menu, false);
+      expect(press("ArrowDown")).toBe(true);
+    },
+  );
+
+  it.each(["import", "export"] as const)(
+    "closes %s when a new list comes, and an item then chooses nothing",
+    (menu) => {
+      const { controller, state, press } = setUp();
+      const action = vi.fn();
+      controller.showList({ ...LIST, videos });
+      controller.setBarMenu(menu, true);
+      controller.chooseFromBarMenu(menu, action);
+      expect(action).toHaveBeenCalledOnce();
+      controller.showList({ ...LIST, revision: 8, videos });
+      expect(state().barMenu).toBeNull();
+      // The menu fades out, with the items of the new list.
+      controller.chooseFromBarMenu(menu, action);
+      expect(action).toHaveBeenCalledOnce();
+      expect(press("ArrowDown")).toBe(true);
+    },
+  );
+});
+
 describe("the keys", () => {
+  it("leaves each key to the open question of an import", () => {
+    const { controller, state, press, isQuestionOpen, runShortcut } = setUp();
+    controller.showList(LIST);
+    controller.select(1);
+    isQuestionOpen.mockReturnValue(true);
+    expect(press("ArrowDown")).toBe(false);
+    expect(press("Enter")).toBe(false);
+    expect(press("i", "KeyI")).toBe(false);
+    expect(state().selected).toBe(1);
+    expect(runShortcut).not.toHaveBeenCalled();
+    isQuestionOpen.mockReturnValue(false);
+    expect(press("ArrowDown")).toBe(true);
+  });
+
   it("leaves Enter and Space to the button that has the focus", () => {
     const { controller, press, jump, runShortcut } = setUp();
     controller.showList(LIST);
     controller.select(1);
-    expect(press("Enter", "Enter", {}, true)).toBe(false);
-    expect(press(" ", "Space", {}, true)).toBe(false);
+    expect(press("Enter", "Enter", {}, "button")).toBe(false);
+    expect(press(" ", "Space", {}, "button")).toBe(false);
     expect(jump).not.toHaveBeenCalled();
     expect(runShortcut).not.toHaveBeenCalled();
-    expect(press("ArrowDown", "ArrowDown", {}, true)).toBe(true);
+    expect(press("ArrowDown", "ArrowDown", {}, "button")).toBe(true);
     expect(controller.store.getState().selected).toBe(2);
+  });
+
+  it("leaves Up and Down to the details of a failure, and takes the other keys there", () => {
+    const { controller, press, runShortcut } = setUp();
+    controller.showList(LIST);
+    controller.select(1);
+    expect(press("ArrowDown", "ArrowDown", {}, "details")).toBe(false);
+    expect(controller.store.getState().selected).toBe(1);
+    expect(press("i", "KeyI", {}, "details")).toBe(true);
+    expect(runShortcut).toHaveBeenCalledOnce();
   });
 
   it("moves the selection and scrolls to it", () => {

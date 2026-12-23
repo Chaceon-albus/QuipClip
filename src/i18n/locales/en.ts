@@ -392,7 +392,7 @@ export const en = {
       // segment that Mark In would start at the playhead. The item of the macOS File menu has the
       // same name with "…" after it.
       exportFrame: "Export Frame",
-      // Opens the window that lists the recognized subtitles (ADR 091), on macOS and Windows only.
+      // Opens the window that lists the subtitles (ADR 091), on macOS and Windows only.
       // The title of that window is `subtitlesWindow.title`.
       subtitles: "Subtitles",
     },
@@ -461,13 +461,6 @@ export const en = {
       // a part that it could not read (`preview.decodeStall.readFailed`).
       readStalled:
         "The preview stopped at a part it could not read. Move the playhead to try again.",
-    },
-    // The Subtitles button (ADR 091) while no video on the timeline has a recognized subtitle. The
-    // reason is the second line of its tooltip. It names the item Recognize Speech… of the menu of
-    // a video on the timeline.
-    subtitlesButton: {
-      noSubtitles:
-        "No subtitles yet. Choose Recognize Speech… in the menu of a video on the timeline.",
     },
   },
   // The names of the keys that are words, for the key chips of the tooltips and menus. Each
@@ -2146,8 +2139,8 @@ export const en = {
     folder: "{{name}} ({{folder}})",
     clip: "{{name}} (clip {{number}}, {{folder}})",
   },
-  // The subtitle window (ADR 091), a window of its own that lists the recognized subtitles of the
-  // videos on the timeline.
+  // The subtitle window (ADR 091), a window of its own that lists the subtitles of the videos on the
+  // timeline. It can be 280 pixels wide.
   subtitlesWindow: {
     // The title of the window, and the accessible name of the list and of the menu of a subtitle.
     title: "Subtitles",
@@ -2156,8 +2149,48 @@ export const en = {
     // The button over the lower edge of the list, while the user reads another part of the list. It
     // scrolls the list to the subtitle at the playhead, which has a mark. The playhead stays.
     showCurrent: "Show Current Subtitle",
-    // The complete content of the window when no video on the timeline has a subtitle.
-    empty: "No subtitles.",
+    // The two buttons of the bar above the list (ADR 094). Import… opens the open dialog of the
+    // system, or a menu with the names of the videos. Export opens the menu of `exportMenu`.
+    import: "Import…",
+    export: "Export",
+    // The items of the menu of Export. The two forms are those of `saveSubtitles`: the edited video
+    // is what an export of the marked segments gives. SRT and JSON are the formats of the file.
+    exportMenu: {
+      editedVideo: "Edited Video (SRT)…",
+      originalVideoSrt: "Original Video (SRT)…",
+      originalVideoJson: "Original Video (JSON)…",
+    },
+    // In place of the list. `noVideo`: the timeline has no video. `noSubtitles`: no video on the
+    // timeline has a subtitle. It names the button `import` and the item Recognize Speech… of the
+    // menu of a video on the timeline (`timeline.clip.recognizeSpeech`).
+    empty: {
+      noVideo: "No video on the timeline. Open a video first.",
+      noSubtitles:
+        "No subtitles yet. Import a file, or choose Recognize Speech… in the menu of a video on the timeline.",
+    },
+    // The question before an import replaces the subtitles of a video. {{name}} is the name of the
+    // video in `current`, and the name of the subtitle file in `incoming`.
+    replace: {
+      title: "Replace the subtitles?",
+      current_one: "“{{name}}” has {{count}} subtitle.",
+      current_other: "“{{name}}” has {{count}} subtitles.",
+      incoming:
+        "An import of “{{name}}” will replace the current subtitles. You cannot undo this.",
+      confirm: "Replace",
+    },
+    // The notice under the bar when an import or an export ended well.
+    notice: {
+      imported_one: "Imported {{count}} subtitle.",
+      imported_other: "Imported {{count}} subtitles.",
+      // After `imported`. The times in a file can start before the first frame of the video.
+      leftOut_one:
+        "Left out {{count}} subtitle that ends at or before the first video frame.",
+      leftOut_other:
+        "Left out {{count}} subtitles that end at or before the first video frame.",
+      // {{name}} is the name of the file.
+      saved: "Saved the subtitles as “{{name}}”.",
+      dismiss: "Dismiss",
+    },
     // The complete content of the window when the page could not read the list.
     readFailed:
       "QuipClip could not read the subtitles. Close this window and open it again.",
@@ -2165,10 +2198,10 @@ export const en = {
     // that the list shows, such as "100,000".
     truncated: "The list shows only the first {{limit}} subtitles.",
   },
-  // The failures of Save Subtitles (ADR 085, ADR 011), in the Save Subtitles dialog. `title` is
-  // the first line. The keys below `details` are the failure codes. The diagnostic text shows in
-  // the details of the dialog, untranslated. `details.show` and `details.hide` label its
-  // disclosure. They match `export.details`.
+  // The failures of Save Subtitles (ADR 085, ADR 011), in the Save Subtitles dialog and in the notice
+  // of an export in the subtitle window (ADR 094). `title` is the first line. The keys below `details`
+  // are the failure codes. The diagnostic text shows in the details of the dialog, untranslated.
+  // `details.show` and `details.hide` label its disclosure. They match `export.details`.
   subtitleSaveError: {
     title: "QuipClip could not save the subtitles",
     details: {
@@ -2193,6 +2226,68 @@ export const en = {
     invalidResponse:
       "The command that saves the subtitles gave a result that QuipClip does not recognize.",
     unknown: "An unknown error occurred while QuipClip saved the subtitles.",
+  },
+  // The failures of an import of a subtitle file (ADR 094, ADR 011), in the notice of the subtitle
+  // window. `title` is the first line, and the message of a code or of a `block` follows. The details
+  // have the labels of `subtitleSaveError.details`.
+  subtitleImportError: {
+    title: "QuipClip could not import the subtitles",
+    // The first line and the last line when the window got no clear answer, so the import can be
+    // complete.
+    unconfirmed: "QuipClip could not confirm the import",
+    unconfirmedHint: "Look at the list before you try again.",
+    unsupportedTarget: "QuipClip can import subtitles only on macOS and Windows.",
+    readFailed: "QuipClip could not read the file.",
+    // 64 MiB is the limit of the Rust command that reads the file.
+    fileTooLarge: "The file is larger than 64 MiB.",
+    // The file is not a text, or it has an encoding that QuipClip does not read.
+    notText:
+      "QuipClip can read a text file in UTF-8, or in UTF-16 with a byte order mark. Save the file in UTF-8 with a text editor, and then import it.",
+    // A JSON file that is not a subtitle file of QuipClip, or a file with too many or too long
+    // subtitles. The details say which.
+    invalidFile: "QuipClip cannot use this file. Its content is not valid.",
+    // The number `version` of the JSON file is above the one that this QuipClip writes.
+    newerVersion:
+      "The format of the file is newer than the format that this version of QuipClip can read.",
+    noSubtitles: "The file has no subtitles.",
+    commandExecutionFailed:
+      "QuipClip could not complete the command that reads the subtitle file.",
+    invalidResponse:
+      "The command that reads the subtitle file gave a result that QuipClip does not recognize.",
+    unknown: "An unknown error occurred while QuipClip read the subtitle file.",
+    // Why the main window refused the import. The subtitles of the video stay as they are.
+    block: {
+      recognitionRuns:
+        "QuipClip is recognizing the speech of this video. Wait until it finishes, or cancel it.",
+      noStartPts:
+        "QuipClip does not know when the picture of this video starts, so it cannot place the subtitles.",
+      // An import first makes the subtitles of the file fit together. A subtitle can end earlier then
+      // than in the file.
+      noCueLeft:
+        "No subtitle is left to import. All of them end at or before the first video frame.",
+    },
+  },
+  // Why an import or an export for one video is not possible any more (ADR 094). The subtitle window
+  // offered it, and the timeline or the subtitles changed after that.
+  subtitleVideoBlock: {
+    notOnTimeline: "The video is no longer on the timeline.",
+    noSubtitles: "The video has no subtitles now.",
+  },
+  // The failures of a request of the subtitle window to the main window (ADR 094, ADR 011), under
+  // `subtitleImportError.unconfirmed`, `subtitleImportError.title` or `subtitleSaveError.title`.
+  subtitleRequestError: {
+    unsupportedTarget: "The subtitle window works only on macOS and Windows.",
+    invalidRequest: "The request to the main window is not valid.",
+    // The page of the main window loaded again, which removes all subtitles.
+    superseded: "The main window started again before it answered.",
+    closed: "QuipClip is closing.",
+    windowUnavailable: "QuipClip could not reach the main window.",
+    noAnswer: "The main window did not answer. Try again.",
+    invalidResponse:
+      "The main window gave an answer that this window does not recognize.",
+    unknown: "An unknown error occurred during the request to the main window.",
+    // The main window got the request, and its work failed.
+    workFailed: "An error occurred in the main window.",
   },
   // The failures of the step before the save of the edited video (ADR 091, ADR 011): QuipClip asks
   // for the start of each marked segment in the exported video. They show under

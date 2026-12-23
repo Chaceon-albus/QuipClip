@@ -1,10 +1,11 @@
 /**
  * The state of the subtitle window (ADR 091, "The subtitle window"): the list, the selection, the
- * current subtitle and the menu of a subtitle.
+ * current subtitle, the menu of a subtitle and the menus of the bar.
  *
  * The main window owns the subtitles and sends each list. This module keeps the selection on the
  * same cue when a new list comes, and asks the main window to go to a subtitle or to run the action
- * of a key press. It waits for no answer: the main window decides what it does.
+ * of a key press. It waits for no answer: the main window decides what it does. The import and the
+ * export of the bar wait for an answer, and `subtitleFilesController.ts` has them.
  *
  * The main window also decides which row is current, and sends it with the revision of its list.
  * The two come apart. A row of a newer list waits for that list. When the list comes first, the
@@ -13,6 +14,9 @@
  *
  * The rows on screen come from the view of `subtitleListViewport.ts`, which holds the model of the
  * list. The numbers of the rows in this state count in that model, and the two change together.
+ *
+ * While a menu or the question of an import is open, no key press does anything here
+ * (`subtitlesWindowKeys.ts`). So this module knows which menu is open, and asks for the question.
  *
  * The module has no React, DOM or Tauri dependency of its own.
  */
@@ -25,6 +29,7 @@ import {
   type CurrentSubtitle,
   type SubtitleJump,
   type SubtitleList,
+  type SubtitleVideo,
   type SubtitlesShortcut,
   type SubtitlesWindowCallResult,
 } from "@/features/speech/subtitlesWindow";
@@ -40,7 +45,12 @@ import {
   type ScheduleTimer,
   type SubtitleListViewport,
 } from "./subtitleListViewport";
-import { decideSubtitlesKey, type SubtitlesKeyEvent } from "./subtitlesWindowKeys";
+import type { SubtitlesBarMenu } from "./subtitlesBarModel";
+import {
+  decideSubtitlesKey,
+  type SubtitlesKeyEvent,
+  type SubtitlesKeyFocus,
+} from "./subtitlesWindowKeys";
 
 /** The open menu of a subtitle. */
 export interface SubtitleMenu {
@@ -58,14 +68,18 @@ export interface SubtitlesWindowState {
    * read that failed while the window has none.
    */
   readonly phase: "loading" | "list" | "unread";
+  /** The videos of the timeline, from the last list. Empty while the window has none. */
+  readonly videos: readonly SubtitleVideo[];
   /** The selected row, or null. */
   readonly selected: number | null;
   /** The row of the current subtitle, or null. */
   readonly current: number | null;
   /** False while the user reads another place of the list than the current subtitle. */
   readonly follows: boolean;
-  /** The menu, or null while it is closed. */
+  /** The menu of a subtitle, or null while it is closed. */
   readonly menu: SubtitleMenu | null;
+  /** The open menu of the bar, or null. */
+  readonly barMenu: SubtitlesBarMenu | null;
 }
 
 /** What the controller calls. A test passes fakes. */
@@ -75,6 +89,8 @@ export interface SubtitlesWindowDependencies {
   readonly runShortcut?: (
     shortcut: SubtitlesShortcut,
   ) => Promise<SubtitlesWindowCallResult>;
+  /** True while the page shows the question of an import. */
+  readonly isQuestionOpen?: () => boolean;
   readonly viewport?: SubtitleListViewport;
   /** Starts the timer of the wait after a move of the pointer. */
   readonly schedule?: ScheduleTimer;
@@ -102,11 +118,18 @@ export interface SubtitlesWindowController {
   readonly closeMenu: () => void;
   /** The item of the menu: goes to the subtitle of its row. Nothing while the menu is closed. */
   readonly jumpFromMenu: () => void;
+  /** Opens or closes a menu of the bar. The open of one closes the other. */
+  readonly setBarMenu: (menu: SubtitlesBarMenu, isOpen: boolean) => void;
   /**
-   * Acts on a key press. Returns true when the page takes it. `isOnButton` is true while the button
-   * Show Current Subtitle has the focus.
+   * Runs `action` for an item of the menu `menu` of the bar. Nothing while the menu is closed: its items
+   * stay on the page until it faded out, and a new list can put another item under the pointer.
    */
-  readonly pressKey: (event: SubtitlesKeyEvent, isOnButton: boolean) => boolean;
+  readonly chooseFromBarMenu: (menu: SubtitlesBarMenu, action: () => void) => void;
+  /**
+   * Acts on a key press while `focus` has the focus (`subtitlesKeyFocusOf`). Returns true when the
+   * page takes it.
+   */
+  readonly pressKey: (event: SubtitlesKeyEvent, focus: SubtitlesKeyFocus) => boolean;
 }
 
 /** Writes a call that failed to the console. The window has no message for it. */
@@ -123,15 +146,18 @@ export function createSubtitlesWindowController({
   platform,
   jump: sendJump = (jump) => jumpToSubtitle(jump),
   runShortcut = (shortcut) => runSubtitlesShortcut(shortcut),
+  isQuestionOpen = () => false,
   viewport = createSubtitleListViewport(),
   schedule = defaultSchedule,
 }: SubtitlesWindowDependencies): SubtitlesWindowController {
   const store = createStore<SubtitlesWindowState>()(() => ({
     phase: "loading",
+    videos: [],
     selected: null,
     current: null,
     follows: true,
     menu: null,
+    barMenu: null,
   }));
 
   let openings = 0;
@@ -207,9 +233,12 @@ export function createSubtitlesWindowController({
       // The same cue is no change of the current subtitle, so the list does not scroll to it.
       store.setState({
         phase: "list",
+        videos: list.videos,
         selected: rowNow(selected),
         current: rowNow(current),
+        // The items of an open menu can be other ones now.
         menu: null,
+        barMenu: null,
       });
       if (waiting !== null && waiting.revision <= model.revision) {
         const { revision, row } = waiting;
@@ -261,10 +290,26 @@ export function createSubtitlesWindowController({
         jump(menu.row);
       }
     },
-    pressKey: (event, isOnButton) => {
-      const { menu, selected } = store.getState();
-      const target = menu !== null ? "menu" : isOnButton ? "button" : "list";
-      const decision = decideSubtitlesKey(event, platform, target);
+    setBarMenu: (menu, isOpen) => {
+      if (isOpen) {
+        store.setState({ barMenu: menu });
+      } else if (store.getState().barMenu === menu) {
+        store.setState({ barMenu: null });
+      }
+    },
+    chooseFromBarMenu: (menu, action) => {
+      if (store.getState().barMenu === menu) {
+        action();
+      }
+    },
+    pressKey: (event, focus) => {
+      const { menu, barMenu, selected } = store.getState();
+      const hasOverlay = menu !== null || barMenu !== null || isQuestionOpen();
+      const decision = decideSubtitlesKey(
+        event,
+        platform,
+        hasOverlay ? "overlay" : focus,
+      );
       switch (decision.kind) {
         case "ignore":
           return false;

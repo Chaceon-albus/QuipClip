@@ -8,10 +8,11 @@ import { SubtitlesWindow } from "./SubtitlesWindow";
  * The root of the subtitle window (ADR 091). `main.tsx` renders it instead of `App` in the window
  * with the label `subtitles`, from the same entry chunk (ADR 032).
  *
- * It mounts what the list needs and nothing of the editor, as the root of the Settings window does
+ * It mounts what the window needs and nothing of the editor, as the root of the Settings window does
  * (ADR 038). The main window owns the subtitles, the playback and the timeline, and this page
- * reaches it only through the commands of the subtitle window. The page reads no settings file and
- * starts no capability probe, because the list shows neither.
+ * reaches it only through the commands of the subtitle window. An import and an export also go
+ * through the main window, and Rust reads and writes the files (ADR 094). The page reads no settings
+ * file and starts no capability probe, because it shows neither.
  */
 export function SubtitlesWindowRoot() {
   // The web view opens no context menu of its own. The list opens the menu of a subtitle.

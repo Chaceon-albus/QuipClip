@@ -1,5 +1,6 @@
 /**
- * What a key press does in the subtitle window (ADR 091, "The keys of the main window").
+ * What a key press does in the subtitle window (ADR 091, "The keys of the main window", and ADR 094,
+ * "The bar of the subtitle window").
  *
  * - Up, Down, Home, End and Enter with no modifier belong to the list. The key table gives four of
  *   them another action in the main window, so the list comes first.
@@ -9,8 +10,13 @@
  *   when the table has a binding for them. Windows has no such menu, so `Ctrl+O` and `Ctrl+W`
  *   run no action of QuipClip in this window.
  *
- * While the menu of a subtitle is open, the page takes no key, and the menu gets each one. While
- * the button Show Current Subtitle has the focus, Enter and Space belong to the button.
+ * What has the focus can keep keys for itself (`SubtitlesKeyTarget`):
+ *
+ * - While a menu or a dialog of the page is open, the page takes no key. This holds for the menu of a
+ *   subtitle, for the two menus of the bar, and for the question before a replacement.
+ * - While a button has the focus, Enter and Space belong to the button. The control that shows the
+ *   details of a failure counts as a button.
+ * - While the text of the details has the focus, Up, Down, Home and End scroll that text.
  *
  * The module is pure.
  */
@@ -36,8 +42,36 @@ export interface SubtitlesKeyEvent extends ShortcutKeyPress {
   readonly defaultPrevented: boolean;
 }
 
-/** What has the focus of the keys: the list, the open menu of a subtitle, or the button. */
-export type SubtitlesKeyTarget = "list" | "menu" | "button";
+/** What can have the focus of the keys while no menu and no dialog of the page is open. */
+export type SubtitlesKeyFocus =
+  /** The list, or nothing that keeps a key for itself. */
+  | "list"
+  /** A button of the bar, of the notice or of the list, or the control that shows the details. */
+  | "button"
+  /** The text of the details, which can scroll. */
+  | "details";
+
+/** What gets the keys first: an open menu or an open dialog of the page, or else the focus. */
+export type SubtitlesKeyTarget = SubtitlesKeyFocus | "overlay";
+
+/** The part of the element with the focus that the rule reads. `Element` satisfies it. */
+export interface SubtitlesKeyElement {
+  readonly closest: (selectors: string) => unknown;
+}
+
+/** What has the focus when the key press goes to `element`. */
+export function subtitlesKeyFocusOf(
+  element: SubtitlesKeyElement | null,
+): SubtitlesKeyFocus {
+  if (element === null) {
+    return "list";
+  }
+  if (element.closest("button, summary") !== null) {
+    return "button";
+  }
+  // `DiagnosticDetails` marks its text with this attribute.
+  return element.closest("[data-scroll-keys]") !== null ? "details" : "list";
+}
 
 /** What the page does with a key press. */
 export type SubtitlesKeyDecision =
@@ -90,7 +124,7 @@ export function decideSubtitlesKey(
   target: SubtitlesKeyTarget,
 ): SubtitlesKeyDecision {
   if (
-    target === "menu" ||
+    target === "overlay" ||
     (target === "button" && (event.key === "Enter" || event.key === " ")) ||
     event.defaultPrevented ||
     event.isComposing ||
@@ -101,7 +135,7 @@ export function decideSubtitlesKey(
   if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
     const move = MOVES.get(event.key);
     if (move !== undefined) {
-      return { kind: "move", move };
+      return target === "details" ? IGNORE : { kind: "move", move };
     }
     if (event.key === "Enter") {
       return event.repeat ? CONSUME : { kind: "jump" };

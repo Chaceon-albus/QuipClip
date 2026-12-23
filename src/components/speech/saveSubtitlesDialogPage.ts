@@ -72,15 +72,20 @@ export function useSaveSubtitlesOffer(): SaveSubtitlesOffer {
   );
 }
 
+/** The name that the save dialog of the system suggests for the edited video now, or null. */
+export function readEditedVideoName(): string | null {
+  return suggestedSubtitleFileName(readSubtitleNameFacts());
+}
+
 /** The Save Subtitles dialog of the page. */
 export const saveSubtitlesDialog: SaveSubtitlesDialog = createSaveSubtitlesDialog({
   store: saveSubtitlesDialogStore,
   isSupported: isSpeechPlatform,
   loadSettings: () => {
-    loadSettingsWhenMissing(settingsStore);
+    void loadSettingsWhenMissing(settingsStore);
   },
   readOffer: readSaveSubtitlesOffer,
-  readEditedVideoName: () => suggestedSubtitleFileName(readSubtitleNameFacts()),
+  readEditedVideoName,
   readStarts: (request) => readPieceStarts(request),
   // Rust opens the save dialog of the system, so the call counts as an open file dialog: the
   // items of the macOS application menu that send their action to this page do nothing until it

@@ -3,8 +3,10 @@ import {
   subtitlesWindow,
   takesSubtitlesWindowInput,
 } from "@/components/speech/subtitlesWindowPage";
+import { subtitlesWindowRequests } from "@/components/speech/subtitlesWindowRequestsPage";
 import {
   startSubtitleJumpListener,
+  startSubtitlesRequestListener,
   startSubtitlesShortcutListener,
   type SubtitlesShortcut,
 } from "@/features/speech/subtitlesWindow";
@@ -27,8 +29,11 @@ export function runSubtitlesWindowShortcut({
 }
 
 /**
- * Hears the jumps and the actions of the subtitle window. Mount it once, in the application shell.
- * Only macOS and Windows have the window, because only they recognize speech (ADR 092).
+ * Hears the jumps, the actions and the requests (ADR 094) of the subtitle window. Mount it once, in
+ * the application shell. Only macOS and Windows have the window, because only they recognize speech
+ * (ADR 092).
+ *
+ * A dialog, a menu or a file dialog of the main window stops a jump and an action, and not a request.
  */
 export function useSubtitlesWindow(): void {
   useEffect(() => {
@@ -38,6 +43,9 @@ export function useSubtitlesWindow(): void {
     const releases = [
       startSubtitleJumpListener({ onJump: subtitlesWindow.jump }),
       startSubtitlesShortcutListener({ onShortcut: runSubtitlesWindowShortcut }),
+      startSubtitlesRequestListener({
+        onRequest: (number) => void subtitlesWindowRequests.serve(number),
+      }),
     ];
     return () => {
       for (const release of releases) {

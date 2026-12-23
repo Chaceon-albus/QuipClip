@@ -233,12 +233,15 @@ export function readSubtitleNameFacts(): SubtitleNameFacts {
  *
  * A failure counts only while the store has no document (`editedVideoPresetStateOf`). A document
  * that came from another window during a read that failed stays, and the page uses it.
+ *
+ * The promise resolves at the end of the read, also when the read fails, and at once when the store
+ * has a document. An export of the subtitle window waits for it (ADR 094).
  */
 export function loadSettingsWhenMissing(
   settings: Pick<SettingsStore, "getState">,
-): void {
+): Promise<void> {
   // A failed read stays in the state of the store.
-  settings
+  return settings
     .getState()
     .loadSettingsIfMissing()
     .catch(() => undefined);

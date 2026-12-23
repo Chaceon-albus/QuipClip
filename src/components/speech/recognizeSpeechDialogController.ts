@@ -19,8 +19,9 @@
  *   engine and the languages (`ready`). It follows each change of the state of the engines and of
  *   the engine preference.
  * - `running`: a recognition runs. The phase holds the identity of the job, the engine, the
- *   language and the duration of the video that Recognize fixed, the last progress, and the phase
- *   before the start.
+ *   language, the duration of the video and the key of its audio that Recognize fixed, the last
+ *   progress, and the phase before the start. An import of subtitles for the same audio is refused
+ *   in this phase (ADR 094, `recognizedAudioNow`).
  * - `canceling`: the user canceled the job, and the page waits for its end. Rust frees the slot
  *   of the recognitions before it sends the end, so a Recognize before the end could be refused
  *   with `busy`. The dialog shows that it cancels, and Recognize is not enabled.
@@ -153,6 +154,8 @@ export type RecognizeSpeechPhase =
   | RecognizeSpeechRest
   | (RecognizeSpeechJobFacts & {
       readonly kind: "running";
+      /** The key of the audio that the job reads, and so of the result that its end stores. */
+      readonly audioKey: string;
       /** The last progress of the job, or null before the first. */
       readonly progress: RecognitionProgress | null;
     })
@@ -191,6 +194,17 @@ export function isRecognizeSpeechDialogOpen(
   state: RecognizeSpeechDialogState,
 ): boolean {
   return state.phase.kind !== "closed";
+}
+
+/**
+ * The key of the audio whose result the end of the job of `state` can store (`recognizedAudioKey`),
+ * or null. After Cancel and after a close the page stores no result of the job, so the answer is null
+ * then, also while the job still ends.
+ */
+export function recognizedAudioNow({
+  phase,
+}: Pick<RecognizeSpeechDialogState, "phase">): string | null {
+  return phase.kind === "running" ? phase.audioKey : null;
 }
 
 /** What the dialog reads from the stores when the user clicks Recognize. */
@@ -353,6 +367,7 @@ export function createRecognizeSpeechDialog(
         engine,
         language,
         duration,
+        audioKey: video.audioKey,
         progress: null,
         before: phase,
       },

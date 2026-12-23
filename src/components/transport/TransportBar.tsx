@@ -1002,8 +1002,8 @@ export function TransportBar() {
           />
         </Tooltip>
 
-        {/* Subtitles (ADR 091): the window that lists the recognized subtitles, on macOS and
-            Windows only (ADR 092). */}
+        {/* Subtitles (ADR 091): the window that lists the subtitles, on macOS and Windows
+            only (ADR 092). */}
         <SubtitlesButton />
 
         {/* Group 5: Mute and volume. A preference and not an edit action, so it needs no

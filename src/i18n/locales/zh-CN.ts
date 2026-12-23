@@ -267,9 +267,6 @@ export const zhCN: TranslationCatalog = {
       decodeStalled: "预览停在无法解码的位置。把播放头移到别处即可继续。",
       readStalled: "预览停在无法读取的位置。移动播放头即可重试。",
     },
-    subtitlesButton: {
-      noSubtitles: "暂无字幕。请在时间轴的视频菜单中选择“识别语音…”。",
-    },
   },
   // A key keeps the label that is printed on its key cap. The space bar has no printed
   // label, so it takes the Chinese name.
@@ -1389,7 +1386,7 @@ export const zhCN: TranslationCatalog = {
       "如果尚未安装此语言的语音资源，macOS 会先下载这些资源。这可能需要一些时间。",
     replaceNote_zero: "此视频上次的识别结果中没有字幕。重新识别会替换该结果。",
     // Chinese selects the `other` plural category for every count, so it has no `_one` form.
-    replaceNote_other: "此视频已有 {{count}} 条字幕。重新识别会替换这些字幕。",
+    replaceNote_other: "此视频已有 {{count}} 条字幕。识别完成后会替换这些字幕。",
     recognize: "识别",
     starting: "正在启动语音识别…",
     progress: "已识别 {{done}} / {{total}}",
@@ -1445,7 +1442,30 @@ export const zhCN: TranslationCatalog = {
     title: "字幕",
     goTo: "跳转到此字幕",
     showCurrent: "显示当前字幕",
-    empty: "没有字幕。",
+    import: "导入…",
+    export: "导出",
+    exportMenu: {
+      editedVideo: "成片（SRT）…",
+      originalVideoSrt: "原视频（SRT）…",
+      originalVideoJson: "原视频（JSON）…",
+    },
+    empty: {
+      noVideo: "时间轴上没有视频。请先打开视频。",
+      noSubtitles: "暂无字幕。请导入字幕文件，或在时间轴的视频菜单中选择“识别语音…”。",
+    },
+    // Chinese selects the `other` plural category for every count, so it has no `_one` form.
+    replace: {
+      title: "替换字幕？",
+      current_other: "“{{name}}”现有 {{count}} 条字幕。",
+      incoming: "导入文件“{{name}}”将替换该视频现有的全部字幕。此操作无法撤销。",
+      confirm: "替换",
+    },
+    notice: {
+      imported_other: "已导入 {{count}} 条字幕。",
+      leftOut_other: "已略去 {{count}} 条结束时间不晚于视频首帧的字幕。",
+      saved: "已将字幕保存为“{{name}}”。",
+      dismiss: "关闭提示",
+    },
     readFailed: "无法读取字幕。请关闭此窗口，然后重新打开。",
     truncated: "列表只显示前 {{limit}} 条字幕。",
   },
@@ -1463,6 +1483,42 @@ export const zhCN: TranslationCatalog = {
     commandExecutionFailed: "无法完成保存字幕的命令。",
     invalidResponse: "保存字幕的命令返回了无法识别的结果。",
     unknown: "保存字幕时发生未知错误。",
+  },
+  subtitleImportError: {
+    title: "无法导入字幕",
+    unconfirmed: "无法确认字幕是否已导入",
+    unconfirmedHint: "请先查看字幕列表，再决定是否重试。",
+    unsupportedTarget: "QuipClip 仅在 macOS 和 Windows 上可以导入字幕。",
+    readFailed: "无法读取该文件。",
+    fileTooLarge: "该文件超过 64 MiB。",
+    notText:
+      "QuipClip 可以读取 UTF-8 文本，以及带字节顺序标记（BOM）的 UTF-16 文本。请用文本编辑器将该文件另存为 UTF-8，然后重新导入。",
+    invalidFile: "QuipClip 无法使用该文件，因为其内容无效。",
+    newerVersion: "该文件的格式版本高于当前版本的 QuipClip 可以读取的版本。",
+    noSubtitles: "该文件中没有字幕。",
+    commandExecutionFailed: "无法完成读取字幕文件的命令。",
+    invalidResponse: "读取字幕文件的命令返回了无法识别的结果。",
+    unknown: "读取字幕文件时发生未知错误。",
+    block: {
+      recognitionRuns: "正在识别此视频的语音。请等待识别完成，或取消识别。",
+      noStartPts: "QuipClip 无法确定此视频画面的开始时间，因此无法确定字幕的位置。",
+      noCueLeft: "没有可导入的字幕。所有字幕的结束时间都不晚于视频首帧。",
+    },
+  },
+  subtitleVideoBlock: {
+    notOnTimeline: "该视频已不在时间轴上。",
+    noSubtitles: "该视频现在没有字幕。",
+  },
+  subtitleRequestError: {
+    unsupportedTarget: "字幕窗口仅在 macOS 和 Windows 上可用。",
+    invalidRequest: "发送给主窗口的请求无效。",
+    superseded: "主窗口在答复之前重新启动了。",
+    closed: "QuipClip 正在退出。",
+    windowUnavailable: "无法连接到主窗口。",
+    noAnswer: "主窗口没有响应。请重试。",
+    invalidResponse: "主窗口返回了此窗口无法识别的结果。",
+    unknown: "向主窗口发送请求时发生未知错误。",
+    workFailed: "主窗口中发生错误。",
   },
   pieceStartsError: {
     invalidRequest: "计算导出视频时间的请求无效。",
