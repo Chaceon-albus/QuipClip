@@ -51,8 +51,10 @@ src-tauri/      Rust backend
   src/recovery/     the recovery file
   src/time.rs       the Rational type
   speech-apple/     the Swift source of the Apple speech worker
+  cmake/            the CMake toolchain file of transcribe.cpp for Windows
 docs/           architecture.md, releasing.md
-scripts/        the application version, and the assets of a release
+scripts/        the version, the release assets, the FFmpeg manifest, the Vulkan SDK
+.cargo/         config.toml, which gives CMake the toolchain file
 .agents/        decisions, skills, private
 ```
 
@@ -76,6 +78,8 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test                # required when the unit changed anything under src-tauri/
 ```
+
+A Rust build needs CMake. On Windows, it also needs the Vulkan SDK (ADR 092).
 
 This is a reference list, not the gate. The `dev-workflow` skill states the gate in
 section 5, and it is the only normative copy.

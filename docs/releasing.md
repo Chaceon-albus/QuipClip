@@ -294,3 +294,8 @@ git tag -d v0.2.0
 - `release.yml` and `ci.yml` pin their actions to commits, and the pins do not update
   without a change. Update the pins and their comments by hand. Where both files use the
   same action, pin the same commit in both.
+- `scripts/install-vulkan-sdk.ps1` pins the version, the size and the SHA-256 of the Vulkan SDK
+  for the Windows jobs. Update these pins by hand too. The comment at the start of the script
+  gives the steps.
+- The Windows runner has no GPU, so no job tests the speech recognition with Vulkan. The last item
+  of ADR 092 lists what the built application must confirm.

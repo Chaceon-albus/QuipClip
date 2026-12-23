@@ -136,7 +136,7 @@ document summarizes them and shows how the parts fit together.
 |  app_cache/  the cache layout, and its cleanup at start     |
 |  ffmpeg/     locate, probe, capabilities, export, preview,  |
 |              envelope, install                              |
-|  speech/     engines, model, workers, recognition (macOS)   |
+|  speech/     engines, model, workers, recognition           |
 |  download.rs the download of a pinned file                  |
 |  flv/        FLV tags, keyframe locator, keyframe cache     |
 |  settings/   the settings file                              |
@@ -147,7 +147,7 @@ document summarizes them and shows how the parts fit together.
 +------------------|------------------------------------------+
                    |  process
                    v
-              ffmpeg / ffprobe, and the speech workers (macOS)
+              ffmpeg / ffprobe, and the speech workers
 ```
 
 Rust owns every operation that touches the file system, starts a process, or downloads a
@@ -631,27 +631,40 @@ tests, and they gain their command when the preview proxy and the export rendere
 
 ## Speech recognition
 
-See ADR 085 and ADR 091. The feature is on macOS only. On Windows, the menus, the transport bar
-and the Settings window have no item for it, and each command gives `unsupportedTarget`.
+See ADR 085, ADR 091 and ADR 092. The feature is on macOS and on Windows. On another target, the
+menus, the transport bar and the Settings window have no item for it, and each command gives
+`unsupportedTarget`.
 
 A recognition reads the speech of one whole video and gives subtitles. The item Recognize
 Speech… of the menu of a video on the timeline opens the dialog that starts it. Two engines can
 do it:
 
-| Id            | Engine                                     | Needs                 |
-| ------------- | ------------------------------------------ | --------------------- |
-| `appleSpeech` | SpeechTranscriber of macOS                 | macOS 26 or later     |
-| `funAsrNano`  | Fun-ASR-Nano in transcribe.cpp, with Metal | the model, a download |
+| Id            | Engine                         | Platform          | Needs                 |
+| ------------- | ------------------------------ | ----------------- | --------------------- |
+| `appleSpeech` | SpeechTranscriber of macOS     | macOS             | macOS 26 or later     |
+| `funAsrNano`  | Fun-ASR-Nano in transcribe.cpp | macOS and Windows | the model, a download |
 
-QuipClip uses `funAsrNano` by default, and the user can change the engine on the Speech tab of
-Settings. When the chosen engine is not available and the other one is, QuipClip uses the other
-one.
+QuipClip uses `funAsrNano` by default. On macOS, the user can change the engine on the Speech tab
+of Settings. When the chosen engine is not available and the other one is, QuipClip uses the
+other one. On Windows, `appleSpeech` is never available.
 
-Each engine runs in a worker, a child process, so a failure of Metal or of the Speech framework
-does not stop QuipClip. The transcribe worker is the QuipClip executable with the argument
-`--speech-worker`. The Apple worker is the Swift program `quipclip-speech-apple`, from
-`src-tauri/speech-apple/`. `build.rs` compiles it, and the bundle holds it beside the
-executable. transcribe.cpp is linked statically, so the bundle has no library of it.
+Each engine runs in a worker, a child process. So a failure of Metal, of a Vulkan driver or of
+the Speech framework does not stop QuipClip. The transcribe worker is the QuipClip executable
+with the argument `--speech-worker`. The Apple worker is the Swift program
+`quipclip-speech-apple`, from `src-tauri/speech-apple/`. `build.rs` compiles it, and the bundle
+holds it beside the executable.
+
+transcribe.cpp has a different form on each platform:
+
+- On macOS, it runs the model with Metal. It is linked statically, so the bundle has no library
+  of it.
+- On Windows, it is a set of DLLs in the folder `speech` beside the executable. The executable
+  imports `transcribe.dll` with a delayed load, so only the worker loads the DLLs. The worker runs
+  the model on the discrete GPU with the most free memory, through Vulkan, or else on the CPU.
+
+On Windows, the worker recognizes up to 16 segments in one batch. After an out-of-memory error
+with two or more segments, it tries the same segments again in batches of half the size. After
+each other failure on the GPU, it continues on the CPU.
 
 The user downloads the model on the Speech tab. The manifest
 `src-tauri/resources/speech-models.json` pins each file with its URLs, its size and its SHA-256.
@@ -691,14 +704,17 @@ The results have three uses:
   subtitle at the playhead and follows it.
 
 The subtitle window follows the rules of the Settings window (ADR 038), and ADR 091 lists the
-differences. The main window is the only owner of the results. It sends the complete list with a
-revision, and sends a new list after a change. Rust keeps the newest list, and the page of the
-subtitle window reads it. The main window also decides which row is current, and sends its number
-with the revision of the list. Rust keeps that beside the list. A jump sends the revision and the
-number of a row back, and the main window accepts it only for its last list. The page of the
-subtitle window takes the keys of the list itself, and its button takes Enter and Space while it
-has the focus. The page matches each other key press against the key table, and sends the actions
-that ADR 091 names to the main window.
+differences. It stays above the main window. On macOS, Rust sets its level from the focus. On
+Windows, the main window owns it, and Windows keeps it there (ADR 092).
+
+Only the main window holds the results. It sends the complete list with a revision, and sends a
+new list after a change. Rust keeps the newest list, and the page of the subtitle window reads it.
+The main window also decides which row is current, and sends its number with the revision of the
+list. Rust keeps that beside the list. A jump sends the revision and the number of a row back, and
+the main window accepts it only for its last list. The page of the subtitle window takes the keys
+of the list itself, and its button takes Enter and Space while it has the focus. The page matches
+each other key press against the key table, and sends the actions that ADR 091 names to the main
+window.
 
 The Rust code is in `src-tauri/src/speech/`: `apple/` holds the probe of the Apple worker,
 `model/` the model, `worker/` the transcribe worker, `recognition/` the job and the cues, and
@@ -1025,7 +1041,8 @@ docs/releasing.md      the steps of a release
 .agents/decisions/     one record per decision
 .agents/skills/        dev-workflow, and two skills as git submodules
 .claude/skills/        symlinks into .agents/skills, so Claude Code finds them
-scripts/               the version script and the release asset list
+scripts/               the version, the release assets, the FFmpeg manifest, the Vulkan SDK
+.cargo/                config.toml, which gives CMake the toolchain file (Windows)
 src/                   React frontend
 src-tauri/             Rust backend
 ```
@@ -1064,10 +1081,20 @@ the same checks on each release tag.
 
 TypeScript is held at 6.0, because `typescript-eslint` caps its peer range below 6.1.
 
-A build for macOS also needs CMake 3.16 or later (ADR 085). It needs Xcode or the Command Line
-Tools with the SDK of macOS 26 or later. The first build compiles transcribe.cpp and ggml,
-which takes some minutes. `build.rs` compiles the Apple worker, and it fails with a message
-when the SDK is older.
+A build also needs CMake, because the first build compiles transcribe.cpp and ggml. This takes
+some minutes. The other tools are different for each platform:
+
+- **macOS** (ADR 085) needs CMake 3.16 or later, and Xcode or the Command Line Tools with the SDK
+  of macOS 26 or later. `build.rs` compiles the Apple worker, and it fails with a message when
+  the SDK is older.
+- **Windows** (ADR 092) needs CMake 3.19 or later, and the Vulkan SDK in the folder that the
+  variable `VULKAN_SDK` names. The workflows install the SDK with `scripts/install-vulkan-sdk.ps1`,
+  which pins its version. `.cargo/config.toml` gives CMake the toolchain file
+  `src-tauri/cmake/windows-msvc.cmake`.
+
+cargo does not build transcribe.cpp again after a change of the Vulkan SDK or of the toolchain
+file. After such a change, run `cargo clean -p transcribe-cpp-sys` in `src-tauri/`, and again with
+`--release` for a release build.
 
 ## Version and release
 
