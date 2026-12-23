@@ -12,16 +12,18 @@
 //! [`measure_the_starts_with_a_real_ffmpeg`] measured the pinned values once, with FFmpeg 9.1 on
 //! macOS (`/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg` and its `ffprobe`), on 2026-12-21:
 //!
-//! 1. It wrote each source with FFmpeg: a MOV of 16x16 MPEG-4 video at the frame rate and the
-//!    video time base of the source, and 16-bit PCM at the rate of the source that is 0 for
+//! 1. It wrote each source with FFmpeg: a MOV of 16x16 MPEG-4 video at the frame rate and the video
+//!    time base of the source, and 16-bit PCM at the rate of the source that is 0 for
 //!    [`SILENCE_SECONDS`] s and then [`LEVEL`] (in stereo, the two [`STEREO_LEVELS`]). A source
-//!    lasts [`SOURCE_SECONDS`] s, but [`VIDEO_ONLY_LONG`] lasts 302 s.
+//!    lasts [`SOURCE_SECONDS`] s, but [`VIDEO_ONLY_LONG`] lasts 302 s. [`S48_GAP`] is a Matroska
+//!    file, with a gap in its audio (ADR 096). Its case was measured on 2026-12-23.
 //! 2. It probed each source with `ffprobe`, as the re-probe of an export does, and made the plan
 //!    with [`build_plan`], with no output path and the gain 0 dB, as the preparation of the
 //!    loudness measurement does, and with the streams [`ExportStreams::VideoAndAudio`]. It did not
 //!    read the first audio packet or the gaps of the audio, as the export does before its plan:
 //!    the plan had no gap to fill ([`AudioFrames::default`]), and the start of the audio came from
-//!    `ffprobe`. The audio of each source starts at 0 and has no gap.
+//!    `ffprobe`. The audio of each source starts at 0. Only the audio of [`S48_GAP`] has a gap, and
+//!    its plan got that gap by hand.
 //! 3. It built the graph and the command of the audio process of ADR 043 with the code of the
 //!    export ([`build_audio_graph`], [`build_audio_arguments`]), as the loudness measurement does,
 //!    and added the output option `-ar 16000` in front of `pipe:1`, as the job of a recognition
@@ -34,7 +36,9 @@
 //!    gives 0. That does not show that no audio came before the marker: with one silent sample at
 //!    48000 Hz before a marker of 0.5, FFmpeg 9.1 gave a first sample of 0.33833 at 16000 Hz.
 //! 5. To measure the start of a piece `k` that is not the marker, it ran the export of the pieces
-//!    before `k` and the marker. The pieces after `k` do not move the start of `k`.
+//!    before `k` and the marker. The plan of these pieces alone can cut other gaps than the plan of
+//!    the whole case, and a cut can move the audio behind it by a sample. So each piece before `k`
+//!    had its cuts from the plan of the whole case, and the marker had none.
 //!
 //! A pinned start is in samples at 16000 Hz, rounded to 0.001 sample, and a pinned length is the
 //! count of the mono samples of the WAV of the whole case.
@@ -57,7 +61,7 @@ use crate::ffmpeg::export::{
     ExportAudioMode, ExportPlan, ExportStreams, PathFacts, PathIdentity, PlanRequest, PlanSource,
     SegmentBoundary,
 };
-use crate::ffmpeg::{AudioFrames, AudioProbe, MediaProbe};
+use crate::ffmpeg::{AudioFrames, AudioGap, AudioProbe, MediaProbe};
 use crate::settings::{AudioChannels, AudioSampleRateSetting, FrameRateSetting, Preset};
 use crate::time::{Pts, Rational};
 use std::path::{Path, PathBuf};
@@ -88,19 +92,41 @@ struct Source {
     fps: i64,
     /// Its length in seconds.
     seconds: i64,
+    /// The start and the end of a gap in its audio, in seconds. A source with one is a Matroska
+    /// file, because a MOV file writes PCM without a gap.
+    gap: Option<(i64, i64)>,
 }
 
 impl Source {
     /// The name of its file.
     fn file_name(self) -> String {
+        let end = match self.gap {
+            Some((from, to)) => format!("-gap-{from}-{to}.mkv"),
+            None => ".mov".to_owned(),
+        };
         format!(
-            "source-{}-{}-{}-{}-{}.mov",
+            "source-{}-{}-{}-{}-{}{end}",
             self.rate.unwrap_or(0),
             self.channels,
             self.timescale,
             self.fps,
             self.seconds
         )
+    }
+
+    /// The answer of the read of the gaps for this source: its gap, or no frame at all.
+    fn audio_frames(self) -> AudioFrames {
+        let Some((from, to)) = self.gap else {
+            return AudioFrames::default();
+        };
+        AudioFrames {
+            gaps: vec![AudioGap {
+                from: Rational::new(from, 1),
+                to: rate(to, 1),
+            }],
+            end: Rational::new(self.seconds, 1),
+            ..AudioFrames::default()
+        }
     }
 
     /// The mean of its channels after the silence.
@@ -120,6 +146,7 @@ const fn mono(rate: u32) -> Source {
         timescale: rate as i64,
         fps: 25,
         seconds: SOURCE_SECONDS,
+        gap: None,
     }
 }
 
@@ -135,6 +162,7 @@ const S8_90K: Source = Source {
     timescale: 90_000,
     fps: 24,
     seconds: SOURCE_SECONDS,
+    gap: None,
 };
 /// A source with no audio stream.
 const VIDEO_ONLY: Source = Source {
@@ -143,6 +171,7 @@ const VIDEO_ONLY: Source = Source {
     timescale: 48_000,
     fps: 25,
     seconds: SOURCE_SECONDS,
+    gap: None,
 };
 /// A source with no audio stream that lasts 302 s.
 const VIDEO_ONLY_LONG: Source = Source {
@@ -151,6 +180,7 @@ const VIDEO_ONLY_LONG: Source = Source {
     timescale: 48_000,
     fps: 25,
     seconds: 302,
+    gap: None,
 };
 /// A source with no audio stream and a video time base of 1/32000.
 const VIDEO_ONLY_32K: Source = Source {
@@ -159,6 +189,7 @@ const VIDEO_ONLY_32K: Source = Source {
     timescale: 32_000,
     fps: 25,
     seconds: SOURCE_SECONDS,
+    gap: None,
 };
 const S48_STEREO: Source = Source {
     rate: Some(48_000),
@@ -166,6 +197,7 @@ const S48_STEREO: Source = Source {
     timescale: 48_000,
     fps: 25,
     seconds: SOURCE_SECONDS,
+    gap: None,
 };
 const S44_STEREO: Source = Source {
     rate: Some(44_100),
@@ -173,6 +205,17 @@ const S44_STEREO: Source = Source {
     timescale: 44_100,
     fps: 25,
     seconds: SOURCE_SECONDS,
+    gap: None,
+};
+
+/// A source with no audio from 1 s to 9 s. Matroska counts in milliseconds.
+const S48_GAP: Source = Source {
+    rate: Some(48_000),
+    channels: 1,
+    timescale: 1_000,
+    fps: 25,
+    seconds: SOURCE_SECONDS,
+    gap: Some((1, 9)),
 };
 
 /// One piece of a case, in the video time base of its source.
@@ -492,6 +535,26 @@ fn cases() -> Vec<Case> {
             starts: vec![(1, 5_279.947)],
             length: 21_280,
         },
+        // ADR 096: ten pieces from 0.5 s with the gap of 8 s and 17 ms of audio behind it. They
+        // need 80 s of silence, so three of them get a cut. The next piece starts inside the gap
+        // and gets its own cut.
+        Case {
+            name: "pieces with a cut in a gap of the audio",
+            pieces: {
+                let mut pieces: Vec<Piece> = (0..10).map(|_| piece(S48_GAP, 500, 8_517)).collect();
+                pieces.push(piece(S48_GAP, 4_000, 5_617));
+                with_marker(pieces, S48)
+            },
+            marker: true,
+            preset: preset(rate(24, 1), Some(44_100)),
+            starts: vec![
+                (1, 136_272.073),
+                (3, 408_816.378),
+                (10, 1_362_721.047),
+                (11, 1_452_720.858),
+            ],
+            length: 1_468_721,
+        },
     ]
 }
 
@@ -518,8 +581,8 @@ fn request_of(pieces: &[Piece]) -> (Vec<Source>, Vec<SegmentBoundary>) {
 
 /// The plan of `pieces` with `preset`, from the path and the probe of each source: no output path,
 /// the audio encoded and the gain 0 dB, as the preparation of the loudness measurement asks, and
-/// the streams [`ExportStreams::VideoAndAudio`]. No source has a read of its first audio packet or
-/// of its gaps.
+/// the streams [`ExportStreams::VideoAndAudio`]. No source has a read of its first audio packet,
+/// and the gap of [`S48_GAP`] is given by hand.
 fn plan_of(
     pieces: &[Piece],
     preset: &Preset,
@@ -528,13 +591,14 @@ fn plan_of(
 ) -> ExportPlan {
     let (sources, boundaries) = request_of(pieces);
     let probed: Vec<(PathBuf, MediaProbe)> = sources.iter().map(|source| probe(*source)).collect();
-    let frames = AudioFrames::default();
+    let frames: Vec<AudioFrames> = sources.iter().map(|source| source.audio_frames()).collect();
     let plan_sources: Vec<PlanSource<'_>> = probed
         .iter()
-        .map(|(path, probe)| PlanSource {
+        .zip(&frames)
+        .map(|((path, probe), audio_frames)| PlanSource {
             path,
             probe,
-            audio_frames: &frames,
+            audio_frames,
         })
         .collect();
     build_plan(
@@ -708,6 +772,13 @@ fn the_plan_gives_the_timing_of_each_piece() {
     assert_eq!(timing.pieces[0].audio_ticks, 13_704);
     assert_eq!(timing.pieces[0].tick_rate, 768_000);
     assert_eq!(timing.pieces[0].frames, 2);
+    // Three of the ten pieces with the gap get a cut, and so does the piece that starts inside it.
+    let cuts: Vec<usize> = plan_by_hand(case("pieces with a cut in a gap of the audio"))
+        .segments
+        .iter()
+        .map(|segment| segment.audio_cuts.len())
+        .collect();
+    assert_eq!(cuts, [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
     // The piece of 299.99 s: the plan keeps its output frame rate, and the rule reads the rate of
     // the stand-in.
     let timing = ExportTiming::from_plan(&plan_by_hand(case(
@@ -859,16 +930,26 @@ impl Tools {
             } else {
                 (step(LEVEL), "mono")
             };
+            // A frame of a tenth of a second starts at each whole second, so the gap is exact.
+            let gap = source.gap.map_or_else(String::new, |(from, to)| {
+                format!(
+                    ",asetnsamples=n={}:p=0,aselect=1-gte(t\\,{from})*lt(t\\,{to})",
+                    sample_rate / 10
+                )
+            });
             command.args(["-f", "lavfi", "-i"]).arg(format!(
-                "aevalsrc=exprs={expressions}:s={sample_rate}:c={layout}:d={}",
+                "aevalsrc=exprs={expressions}:s={sample_rate}:c={layout}:d={}{gap}",
                 source.seconds
             ));
             command.args(["-map", "0:v", "-map", "1:a", "-c:a", "pcm_s16le"]);
         }
-        command
-            .args(["-c:v", "mpeg4", "-q:v", "31", "-video_track_timescale"])
-            .arg(source.timescale.to_string())
-            .arg(&path);
+        command.args(["-c:v", "mpeg4", "-q:v", "31"]);
+        if source.gap.is_none() {
+            command
+                .arg("-video_track_timescale")
+                .arg(source.timescale.to_string());
+        }
+        command.arg(&path);
         let output = command.output().expect("ffmpeg starts");
         assert!(
             output.status.success(),
@@ -889,10 +970,14 @@ impl Tools {
         (path, probe)
     }
 
-    /// Run the audio process of the export of `pieces` with `-ar 16000`, and give the channels of
-    /// its WAV, the mono samples, and the output rate of the plan.
-    fn run(&self, pieces: &[Piece], preset: &Preset) -> (u16, Vec<f32>, u32) {
-        let plan = plan_of(pieces, preset, |source| self.probe(source), inspect_path);
+    /// The plan of `pieces` with `preset`, from the real probes of their sources.
+    fn plan(&self, pieces: &[Piece], preset: &Preset) -> ExportPlan {
+        plan_of(pieces, preset, |source| self.probe(source), inspect_path)
+    }
+
+    /// Run the audio process of `plan`, the plan of `pieces`, with `-ar 16000`, and give the
+    /// channels of its WAV, the mono samples, and the output rate of the plan.
+    fn run(&self, pieces: &[Piece], plan: &ExportPlan) -> (u16, Vec<f32>, u32) {
         assert!(
             plan.separate_audio_process(),
             "the export has an audio process"
@@ -904,9 +989,9 @@ impl Tools {
             .map(|source| rate(1, source.timescale))
             .collect();
         let inputs = assign_inputs(&boundaries, &time_bases).expect("the inputs");
-        let graph = build_audio_graph(&plan, &inputs);
+        let graph = build_audio_graph(plan, &inputs);
         let mut arguments = build_audio_arguments(
-            &plan,
+            plan,
             &inputs,
             GraphFile {
                 option: GraphFileOption::Slash,
@@ -1015,12 +1100,7 @@ fn measure_the_starts_with_a_real_ffmpeg() {
     let mut drift = Vec::new();
     for case in cases() {
         // The plan from the real probes has the timing of the plan from the probes by hand.
-        let real = plan_of(
-            &case.pieces,
-            &case.preset,
-            |source| tools.probe(source),
-            inspect_path,
-        );
+        let real = tools.plan(&case.pieces, &case.preset);
         assert_eq!(
             ExportTiming::from_plan(&real),
             ExportTiming::from_plan(&plan_by_hand(&case)),
@@ -1034,7 +1114,16 @@ fn measure_the_starts_with_a_real_ffmpeg() {
         for (k, pinned) in &case.starts {
             let mut run: Vec<Piece> = case.pieces[..*k].to_vec();
             run.push(marker);
-            let (_, samples, output_rate) = tools.run(&run, &case.preset);
+            // The pieces before `k` have the cuts of the whole case, and the marker has none.
+            let mut plan = tools.plan(&run, &case.preset);
+            for (index, segment) in plan.segments.iter_mut().enumerate() {
+                segment.audio_cuts = if index < *k {
+                    real.segments[index].audio_cuts.clone()
+                } else {
+                    vec![]
+                };
+            }
+            let (_, samples, output_rate) = tools.run(&run, &plan);
             let measured = (marker_start(&samples, level, output_rate) * 1000.0).round() / 1000.0;
             let rule = starts.starts()[*k].to_f64();
             let tolerance = tolerance(&starts, *k);
@@ -1051,7 +1140,7 @@ fn measure_the_starts_with_a_real_ffmpeg() {
             }
             measured_starts.push((*k, measured));
         }
-        let (channels, samples, _) = tools.run(&case.pieces, &case.preset);
+        let (channels, samples, _) = tools.run(&case.pieces, &real);
         let length = samples.len() as u64;
         assert_eq!(
             starts.check_length(audio_length(length, SAMPLE_RATE).unwrap()),
@@ -1084,8 +1173,8 @@ fn measure_the_starts_with_a_real_ffmpeg() {
         .into_iter()
         .next()
         .unwrap();
-    let (channels, samples, _) =
-        tools.run(&[marker(S44_STEREO), marker(S48_STEREO)], &default_preset);
+    let pieces = [marker(S44_STEREO), marker(S48_STEREO)];
+    let (channels, samples, _) = tools.run(&pieces, &tools.plan(&pieces, &default_preset));
     assert_eq!(channels, 2);
     let level = S48_STEREO.level();
     // The middle of each piece, in samples at 16000 Hz. The conversion from 44100 Hz changed the

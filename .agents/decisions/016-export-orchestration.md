@@ -3,7 +3,8 @@
 - Status: Accepted
 - Date: 2026-09-06
 - Deciders: capric98
-- Amended by: ADR 036, ADR 041, ADR 043, ADR 048, ADR 049, ADR 050, ADR 051, ADR 055, ADR 061
+- Amended by: ADR 036, ADR 041, ADR 043, ADR 048, ADR 049, ADR 050, ADR 051, ADR 055, ADR 061,
+  ADR 096
 
 ## Context
 
@@ -209,7 +210,8 @@ while it runs, so a cancel stops it at once. Preparation can therefore last up t
 (Changed on 2026-10-27.) The re-probe now stops on the cancel flag too. Preparation runs on a
 helper thread, and the export thread ends it after 180 seconds with `preparationTimedOut`, or
 about 2 seconds after a Stop, also when a call to the file system is blocked (ADR 050).
-Discovery is bounded by that limit.
+Discovery is bounded by that limit. (Changed on 2026-12-23: the 180 seconds do not count the read of
+the audio gaps, which has a limit of its own, ADR 096.)
 
 **Dismissing the dialog during preparation now cancels.** That phase stays dismissable, and the
 reason has inverted. It was dismissable because a cancel was impossible and refusing the

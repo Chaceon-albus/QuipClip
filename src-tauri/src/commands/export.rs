@@ -24,8 +24,9 @@
 //! ([`run_export_job_with`]). Some of its steps wait in the file system, and a call that a share
 //! holds cannot be interrupted. The watch bounds them: a cancel ends the run within
 //! [`PREPARATION_CANCEL_GRACE`], and a preparation that lasts longer than
-//! [`PREPARATION_TIMEOUT`] ends as `preparationTimedOut`. In both cases the run releases the
-//! slot, and the runs in the queue go on.
+//! [`PREPARATION_TIMEOUT`] for each source ends as `preparationTimedOut`. That bound does not count
+//! a read of the audio gaps, up to the limit of the read ([`GapReadClock`], ADR 096). In both cases
+//! the run releases the slot, and the runs in the queue go on.
 //!
 //! # The five obligations no type enforces
 //!
@@ -82,13 +83,13 @@ use crate::ffmpeg::export::graph_file::{
 use crate::ffmpeg::export::inputs::check_runs;
 use crate::ffmpeg::export::{
     assign_inputs, build_arguments, build_audio_arguments, build_audio_graph, build_copy_arguments,
-    build_plan, check_command_line, encoder_graph, inspect_path, output_channel_count,
-    run_export_process, verify_audio_output, verify_copied_audio_output, verify_copy_streams,
-    AudioOutputMismatch, CopyOutput, ExportAudioMode, ExportErrorCode, ExportPlan,
-    ExportProcessOutcome, ExportProcessRequest, ExportProcessStatus, ExportRegistry, ExportSlot,
-    ExportStreams, InputAssignment, PendingOutput, PlanRequest, PlanSource, ProgressSnapshot,
-    SegmentBoundary, Submission, WaitingRun, AUDIO_FILL_MIN_GAP_MILLISECONDS, MAX_EXPORT_INPUTS,
-    MAX_EXPORT_PIECES, SEEK_MARGIN_SECONDS,
+    build_plan, check_command_line, encoder_graph, input_seek_seconds, inspect_path,
+    output_channel_count, run_export_process, verify_audio_output, verify_copied_audio_output,
+    verify_copy_streams, AudioOutputMismatch, CopyOutput, ExportAudioMode, ExportErrorCode,
+    ExportPlan, ExportProcessOutcome, ExportProcessRequest, ExportProcessStatus, ExportRegistry,
+    ExportSlot, ExportStreams, InputAssignment, PendingOutput, PlanRequest, PlanSource,
+    ProgressSnapshot, SegmentBoundary, Submission, WaitingRun, AUDIO_FILL_MIN_GAP_MILLISECONDS,
+    MAX_EXPORT_INPUTS, MAX_EXPORT_PIECES, SEEK_MARGIN_SECONDS,
 };
 use crate::ffmpeg::preview::PreviewWindows;
 use crate::ffmpeg::{
@@ -102,7 +103,7 @@ use crate::time::{pts_seconds, Pts, Rational};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 
@@ -685,9 +686,9 @@ struct PreparedExport {
 ///
 /// The command answers with the run id at once, and the run prepares on its thread
 /// ([`run_export_job`]). The frontend can therefore name the run in a cancel from the moment it
-/// waits, through preparation, which can last tens of seconds, to its end. Preparation is bounded
-/// by [`PREPARATION_TIMEOUT`], and a cancel ends it within [`PREPARATION_CANCEL_GRACE`], also
-/// while a step waits in the file system.
+/// waits, through preparation, which can last minutes, to its end. Preparation is bounded by
+/// [`PREPARATION_TIMEOUT`] and the limits of the reads of the audio gaps, and a cancel ends it
+/// within [`PREPARATION_CANCEL_GRACE`], also while a step waits in the file system.
 #[tauri::command]
 pub async fn start_export(
     app: tauri::AppHandle,
@@ -1011,13 +1012,17 @@ where
         )?;
         stage.enter(PreparationStage::AudioReads);
         let audio_frames = read_audio_gaps(
-            &executables.ffprobe,
-            source,
-            source_probe,
-            &pieces,
-            scope.streams,
-            flv_input.as_ref().map(|flv| (flv, work.path())),
-            cancel,
+            GapReadRequest {
+                ffprobe: &executables.ffprobe,
+                source,
+                probe: source_probe,
+                pieces: &pieces,
+                streams: scope.streams,
+                flv: flv_input.as_ref().map(|flv| (flv, work.path())),
+                cancel,
+                stage,
+            },
+            file_size,
             &mut audio_gaps,
         )?;
         frames.push(audio_frames);
@@ -1240,18 +1245,18 @@ pub(super) struct TimingPreparation<'a> {
 /// The steps are those of [`prepare_plan_with`] with no destination, less its second pass: the FLV
 /// input of each source (ADR 046) and the read of the audio gaps ([`read_audio_gaps`]). Neither
 /// changes the timing. The FLV input goes into a plan that is complete, and [`build_plan`] reads
-/// the gaps only for the bound of `audioGapTooLong` (its check 15) and for the decision on a copy
-/// of the audio. Without the second pass, nothing needs a work directory, so this creates none, and
-/// it writes no file. The second pass is also the slow part of preparation: the read of the gaps
-/// decodes the audio of every piece.
+/// the gaps only for the cuts of the audio and their limit (its check 15) and for the decision on a
+/// copy of the audio. Without the second pass, nothing needs a work directory, so this creates
+/// none, and it writes no file. The second pass is also the slow part of preparation: the read of
+/// the gaps decodes the audio of every piece.
 ///
 /// So this gives the plan that [`prepare_plan_with`] gives for the same scope, with two
 /// differences:
 ///
 /// - No source has its FLV input, so no graph and no command may be built from this plan.
-/// - The bound of `audioGapTooLong` counts no gap inside an audio stream, so a plan that
-///   [`prepare_plan_with`] refuses for such a gap passes here. The bound still counts the silence
-///   before the first sample of a stream, because the first pass reads the start of the audio.
+/// - The plan knows only the start of each audio stream, from the first pass. So it cuts only the
+///   silence before the first sample of a stream (ADR 096), and it cannot give `audioGapTooLong`,
+///   which [`prepare_plan_with`] can give for the same scope.
 ///
 /// [`prepare_plan_with`] states the injected functions and the stop flag `cancel`. The caller
 /// bounds the steps that have no time limit ([`prepare_on_helper`]).
@@ -1499,8 +1504,9 @@ fn rate_readable_from_packets(format_names: &[String]) -> bool {
 /// The re-probe analyzes about the first 5 s of the file. In a Matroska, MPEG-TS or MPEG-PS
 /// source whose audio starts later, it reports the start of the container as the start of the
 /// audio, and in MPEG-TS and MPEG-PS a sample rate of 0 (ADR 014 measurements 22, 24 and 25). The
-/// plan reads the start for the bound on the silence in front of the audio. It refuses audio
-/// without a sample rate with `sourceAudioRateUnknown`.
+/// plan reads the start for the cut of the silence in front of the audio, when the read of the gaps
+/// failed or found no frame (ADR 096). It refuses audio without a sample rate with
+/// `sourceAudioRateUnknown`.
 ///
 /// 1. `first_audio_packet` reads the first packet of the stream. When it finds none and reports no
 ///    error, [`crate::ffmpeg::AudioProbe::take_no_packet`] marks the stream as one that holds no
@@ -1575,38 +1581,79 @@ where
     Ok(())
 }
 
+/// The plain data [`read_audio_gaps`] needs, grouped for the reason of [`PrepareRequest`].
+#[derive(Clone, Copy)]
+struct GapReadRequest<'a> {
+    ffprobe: &'a Path,
+    source: &'a Path,
+    probe: &'a MediaProbe,
+    /// The pieces of the source, in the units of its probe.
+    pieces: &'a [SegmentBoundary],
+    streams: ExportStreams,
+    /// The FLV input of the source and the work directory that holds its head.
+    flv: Option<(&'a FlvInput, &'a Path)>,
+    cancel: &'a AtomicBool,
+    /// The cell that gives the read its time and that the watchdog reads it from.
+    stage: &'a PreparationStageCell,
+}
+
+/// The size of `path` in bytes, or `None` when the file system does not give it.
+fn file_size(path: &Path) -> Option<u64> {
+    std::fs::metadata(path).ok().map(|metadata| metadata.len())
+}
+
 /// Read the gaps inside the audio stream of one source of an export inside its pieces, for the
-/// bound of the plan on the silence that the fills of the chains hold in memory (ADR 014
-/// measurement 28). `pieces` are the pieces of that source, in the units of its probe.
+/// cuts of the plan and its bound on the long gaps that get no cut (ADR 014 measurement 28, ADR
+/// 096).
 ///
 /// The read runs when the export writes audio from a stream that holds packets and has a sample
 /// rate. Otherwise no chain reads the stream, or the plan refuses the audio, and the answer is
 /// empty. The answer is empty as well when the plan refuses the segments: none, more than
 /// [`MAX_EXPORT_PIECES`], a boundary that is not a time, or an In point that is not before its
-/// Out point. The ranges of the read are the segments, in seconds on the timeline of the
-/// container, which is the timeline of `-copyts`.
+/// Out point. The ranges of the read are in seconds on the timeline of the container, which is the
+/// timeline of `-copyts`. Each is a segment and the [`SEEK_MARGIN_SECONDS`] in front of it, where
+/// the input seek of the export starts too. The Matroska demuxer leaves out the audio frame that
+/// holds the seek point, and a decoder can drop its first frame after a seek. With the margin, that
+/// frame lies in front of the segment (ADR 096). The export gives an input no seek when the margin
+/// reaches the start of the container ([`input_seek_seconds`]), and the range then has no start.
+/// A seek there can give a frame that the export does not decode, such as the priming frame of AAC
+/// in Matroska.
 ///
-/// The read only adds a bound, so it never fails the export. A read that cannot start, exits
-/// unsuccessfully, writes an answer that does not parse, or times out gives no gaps. The plan then
-/// bounds only the silence in front of the first sample, as before this read existed. A cancel
-/// that stops the read ends the run as canceled. The flag is also read before the read starts.
+/// The read decodes the audio of its ranges, which can be the whole file, so its time grows with
+/// the size of the file ([`GapReadClock::limit`], ADR 096). The size is that of the slices when the
+/// read opens the slices of an FLV input, because they stop there also when the file grows (ADR
+/// 058), and `size_of` gives it for each other source. While the read runs, the clock of
+/// [`GapReadRequest::stage`] runs, so the limit of preparation does not count that time.
+///
+/// A failure of the read does not fail the export. A read that cannot start, exits unsuccessfully,
+/// writes an answer that does not parse, or times out gives no gaps, and the reason goes to the
+/// log. The plan then knows only the start of the stream, and the fill of a chain holds the silence
+/// of each other gap in memory. A cancel that stops the read ends the run as canceled. The flag is
+/// also read before the look at the size, and again behind it, because that look can block on a
+/// share.
 ///
 /// The answer also tells where the frames start and end, and the shorter gaps between them, which
 /// the decision on a copy of the audio reads (ADR 048). A read that failed tells nothing, and the
 /// plan then encodes the audio.
-fn read_audio_gaps<Gaps>(
-    ffprobe: &Path,
-    source: &Path,
-    probe: &MediaProbe,
-    pieces: &[SegmentBoundary],
-    streams: ExportStreams,
-    flv: Option<(&FlvInput, &Path)>,
-    cancel: &AtomicBool,
+fn read_audio_gaps<Size, Gaps>(
+    request: GapReadRequest<'_>,
+    size_of: Size,
     audio_gaps: Gaps,
 ) -> Result<AudioFrames, ExportCommandError>
 where
+    Size: FnOnce(&Path) -> Option<u64>,
     Gaps: FnOnce(&Path, &Path, &AudioGapRead<'_>, &AtomicBool) -> Result<AudioFrames, ProbeError>,
 {
+    let GapReadRequest {
+        ffprobe,
+        source,
+        probe,
+        pieces,
+        streams,
+        flv,
+        cancel,
+        stage,
+    } = request;
     let Some((audio, sample_rate)) = probe
         .audio
         .as_ref()
@@ -1618,33 +1665,63 @@ where
     if pieces.is_empty() || pieces.len() > MAX_EXPORT_PIECES {
         return Ok(AudioFrames::default());
     }
-    let ranges: Option<Vec<(Rational, Rational)>> = pieces
+    // As the plan reads a container without a start time.
+    let container_start = probe
+        .format_start_time
+        .unwrap_or_else(|| Rational::new(0, 1).expect("0/1 always reduces to a valid Rational"));
+    let ranges: Option<Vec<(Option<Rational>, Rational)>> = pieces
         .iter()
         .map(|segment| {
             let start = pts_seconds(segment.in_pts, probe.video_time_base)?;
             let end = pts_seconds(segment.out_pts, probe.video_time_base)?;
-            (start < end).then_some((start, end))
+            if start >= end {
+                return None;
+            }
+            let start = match input_seek_seconds(start, container_start)? {
+                Some(seek) => Some(seek.add(container_start)?),
+                None => None,
+            };
+            Some((start, end))
         })
         .collect();
     let Some(ranges) = ranges else {
         return Ok(AudioFrames::default());
     };
-    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+    let canceled = || cancel.load(std::sync::atomic::Ordering::SeqCst);
+    if canceled() {
         return Err(ExportCommandError::new(ExportErrorCode::Canceled));
     }
-    let read = AudioGapRead {
+    let mut read = AudioGapRead {
         stream_index: audio.index,
         sample_rate,
         ranges: &ranges,
         min_gap: Rational::new(AUDIO_FILL_MIN_GAP_MILLISECONDS, 1000)
             .expect("AUDIO_FILL_MIN_GAP_MILLISECONDS/1000 always reduces to a valid Rational"),
         flv,
+        timeout: ffmpeg::PROBE_TIMEOUT,
     };
-    match audio_gaps(ffprobe, source, &read, cancel) {
+    let size = match read.slices() {
+        Some((flv, _)) => Some(flv.source_size),
+        None => size_of(source),
+    };
+    if canceled() {
+        return Err(ExportCommandError::new(ExportErrorCode::Canceled));
+    }
+    let answer = {
+        let running = stage.start_gap_read(stage.gap_read_limit(size));
+        read.timeout = running.limit;
+        audio_gaps(ffprobe, source, &read, cancel)
+    };
+    match answer {
         Ok(frames) => Ok(frames),
         Err(ProbeError::Canceled) => Err(ExportCommandError::new(ExportErrorCode::Canceled)),
+        // The process can fail in the poll in which the flag comes. That is a cancel too.
+        Err(_) if canceled() => Err(ExportCommandError::new(ExportErrorCode::Canceled)),
         // A read that failed: the plan bounds no gap inside the stream.
-        Err(_) => Ok(AudioFrames::default()),
+        Err(error) => {
+            eprintln!("export: the gaps of the audio of a source are not known: {error}");
+            Ok(AudioFrames::default())
+        }
     }
 }
 
@@ -2210,7 +2287,8 @@ fn spawn_export_job(
     }
 }
 
-/// How long preparation can last for each source before the export thread stops waiting for it.
+/// How long preparation, without the reads of the audio gaps, can last for each source before the
+/// export thread stops waiting for it.
 ///
 /// Preparation runs its bounded steps once for each source of the pieces, so the limit of a run
 /// is this value multiplied by the number of its sources ([`PreparationLimits::for_sources`], ADR
@@ -2218,13 +2296,13 @@ fn spawn_export_job(
 ///
 /// Preparation runs up to three reads of FFprobe that each have
 /// [`crate::ffmpeg::probe::PROBE_TIMEOUT`] (the re-probe and the two reads of the audio, ADR 016),
-/// and the FLV input and the read of the audio gaps add reads of their own. Once for each export,
-/// the option probe of ADR 055 runs `ffmpeg` up to twice for at most
-/// [`crate::ffmpeg::export::graph_file::PROBE_TIMEOUT`] each. Six times that bound covers all of
-/// them with a margin. The bound is for the steps that have none: a stat, a
-/// canonicalization or a read in the file system that waits on a share that stopped answering.
-/// Such a call cannot be interrupted, so at this deadline the export thread abandons the helper
-/// thread and reports `preparationTimedOut`.
+/// and the FLV input adds reads of its own. Once for each export, the option probe of ADR 055 runs
+/// `ffmpeg` up to twice for at most [`crate::ffmpeg::export::graph_file::PROBE_TIMEOUT`] each. Six
+/// times that bound covers all of them with a margin. The read of the audio gaps has a limit of its
+/// own, and its time does not count here up to that limit ([`GapReadClock`], ADR 096). The bound is
+/// for the steps that have none: a stat, a canonicalization or a read in the file system that waits
+/// on a share that stopped answering. Such a call cannot be interrupted, so at this deadline the
+/// export thread abandons the helper thread and reports `preparationTimedOut`.
 pub(crate) const PREPARATION_TIMEOUT: Duration =
     Duration::from_secs(6 * crate::ffmpeg::probe::PROBE_TIMEOUT.as_secs());
 
@@ -2275,7 +2353,7 @@ impl PreparationLimits {
 
     /// These limits for a preparation of `sources` sources: the timeout multiplied by their
     /// number, at least one. Preparation runs its bounded steps once for each source (ADR 050,
-    /// ADR 053), so one limit covers the whole preparation.
+    /// ADR 053), so one limit covers the whole preparation without the reads of the audio gaps.
     pub(super) fn for_sources(self, sources: usize) -> Self {
         let factor = u32::try_from(sources.max(1)).unwrap_or(u32::MAX);
         Self {
@@ -2350,15 +2428,92 @@ impl PreparationStage {
     }
 }
 
-/// The stage of preparation that runs now, and the source it runs for, shared by the helper
-/// thread that sets them and the export thread that reads them.
+/// The bytes of a file for which a read of the audio gaps has one second more than
+/// [`crate::ffmpeg::probe::PROBE_TIMEOUT`].
 ///
-/// Both live in one atomic word, so a read never pairs the stage of one source with the number
-/// of another: the low 8 bits hold the stage, and the bits above them one more than the index of
-/// the source whose steps run, in the order of the first piece of each source, or 0 outside the
-/// steps of a source.
+/// A network of 100 Mbit/s carries about 12 MB in a second, so the read has the time to carry the
+/// file once (ADR 096).
+const GAP_READ_BYTES_PER_SECOND: u64 = 10_000_000;
+
+/// The most time above [`crate::ffmpeg::probe::PROBE_TIMEOUT`] that all reads of the audio gaps of
+/// one preparation can take together.
+///
+/// With it, a preparation of the most sources ends after at most 17 hours. Another QuipClip process
+/// removes a work directory after 24 hours ([`remove_stale_work_directories`]).
+const GAP_READ_EXTRA_TIME: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// The time of the reads of the audio gaps of one preparation ([`read_audio_gaps`]): what each read
+/// can take, and what the reads took, which the limit of preparation does not count (ADR 096).
+///
+/// A read counts for at most its own limit. A call that blocks past that limit runs into the limit
+/// of preparation, as a call of each other step does.
 #[derive(Debug, Default)]
-pub(super) struct PreparationStageCell(AtomicUsize);
+struct GapReadClock {
+    /// The time of the reads that ended.
+    ended: Duration,
+    /// What the reads that ended took of [`GAP_READ_EXTRA_TIME`].
+    extra: Duration,
+    /// The start and the limit of the read that runs.
+    running: Option<(Instant, Duration)>,
+}
+
+impl GapReadClock {
+    /// The limit of the next read, of a file with `size` bytes. A read of a file whose size is not
+    /// known has no more than [`crate::ffmpeg::probe::PROBE_TIMEOUT`].
+    fn limit(&self, size: Option<u64>) -> Duration {
+        let seconds = size.unwrap_or(0).div_ceil(GAP_READ_BYTES_PER_SECOND);
+        let left = GAP_READ_EXTRA_TIME.saturating_sub(self.extra);
+        ffmpeg::PROBE_TIMEOUT + Duration::from_secs(seconds).min(left)
+    }
+
+    /// The time of all reads up to `now`.
+    fn time(&self, now: Instant) -> Duration {
+        self.ended + self.running_time(now)
+    }
+
+    fn running_time(&self, now: Instant) -> Duration {
+        self.running.map_or(Duration::ZERO, |(start, limit)| {
+            now.saturating_duration_since(start).min(limit)
+        })
+    }
+
+    /// The read that runs ends at `now`.
+    fn end(&mut self, now: Instant) {
+        let time = self.running_time(now);
+        self.running = None;
+        self.ended += time;
+        self.extra += time.saturating_sub(ffmpeg::PROBE_TIMEOUT);
+    }
+}
+
+/// A read of the audio gaps that runs, from [`PreparationStageCell::start_gap_read`] to its drop.
+struct RunningGapRead<'a> {
+    stage: &'a PreparationStageCell,
+    limit: Duration,
+}
+
+impl Drop for RunningGapRead<'_> {
+    fn drop(&mut self) {
+        self.stage.gap_reads().end(Instant::now());
+    }
+}
+
+/// The stage of preparation that runs now, the source it runs for, and the clock of the reads of
+/// the audio gaps, shared by the helper thread that sets them and the export thread that reads
+/// them.
+///
+/// The stage and the source live in one atomic word, so a read never pairs the stage of one source
+/// with the number of another: the low 8 bits hold the stage, and the bits above them one more than
+/// the index of the source whose steps run, in the order of the first piece of each source, or 0
+/// outside the steps of a source.
+///
+/// The clock lives behind a lock, so the export thread sees the start of a read together with its
+/// limit, and it counts a read that ends in that moment once.
+#[derive(Debug, Default)]
+pub(super) struct PreparationStageCell {
+    stage: AtomicUsize,
+    gap_reads: Mutex<GapReadClock>,
+}
 
 /// The bits of [`PreparationStageCell`] that hold the stage.
 const STAGE_BITS: u32 = 8;
@@ -2368,11 +2523,11 @@ impl PreparationStageCell {
     pub(super) fn enter(&self, stage: PreparationStage) {
         let stage = stage as usize;
         // Keep the source bits, and replace the stage bits, in one exchange.
-        let mut word = self.0.load(Ordering::SeqCst);
+        let mut word = self.stage.load(Ordering::SeqCst);
         loop {
             let next = (word >> STAGE_BITS << STAGE_BITS) | stage;
             match self
-                .0
+                .stage
                 .compare_exchange(word, next, Ordering::SeqCst, Ordering::SeqCst)
             {
                 Ok(_) => return,
@@ -2385,13 +2540,13 @@ impl PreparationStageCell {
     /// outside the steps of a source.
     fn enter_for(&self, stage: PreparationStage, index: Option<usize>) {
         let source = index.map_or(0, |index| index.saturating_add(1));
-        self.0
+        self.stage
             .store((source << STAGE_BITS) | stage as usize, Ordering::SeqCst);
     }
 
     /// The stage that runs now, and the source it runs for, read together.
     fn read(&self) -> (PreparationStage, Option<usize>) {
-        let word = self.0.load(Ordering::SeqCst);
+        let word = self.stage.load(Ordering::SeqCst);
         let stage = PreparationStage::ALL
             .get(word & ((1 << STAGE_BITS) - 1))
             .copied()
@@ -2409,6 +2564,29 @@ impl PreparationStageCell {
             Some(index) => format!("preparation stage: {stage}, source {}", index + 1),
             None => format!("preparation stage: {stage}"),
         }
+    }
+
+    fn gap_reads(&self) -> MutexGuard<'_, GapReadClock> {
+        self.gap_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The limit of the next read of the audio gaps, of a file with `size` bytes.
+    fn gap_read_limit(&self, size: Option<u64>) -> Duration {
+        self.gap_reads().limit(size)
+    }
+
+    /// Record that a read of the audio gaps with `limit` starts now. It ends when the answer drops.
+    fn start_gap_read(&self, limit: Duration) -> RunningGapRead<'_> {
+        self.gap_reads().running = Some((Instant::now(), limit));
+        RunningGapRead { stage: self, limit }
+    }
+
+    /// The time that the reads of the audio gaps took up to now, which the limit of preparation
+    /// does not count.
+    fn gap_read_time(&self) -> Duration {
+        self.gap_reads().time(Instant::now())
     }
 
     /// The stage that runs now. A cell that no step set yet reads as [`PreparationStage::Discovery`].
@@ -2500,7 +2678,8 @@ fn run_export_job(app: &tauri::AppHandle, slot: ExportSlot, job: ExportJob) {
 ///   error it caused, and a prepared export that comes in the grace is dropped here.
 /// - At the timeout, the run sets the stop flag of the helper, waits the grace in the same way,
 ///   and reports `preparationTimedOut` with the name of the stage that was running. A cancel
-///   that came during that grace wins, and the run reports `canceled`.
+///   that came during that grace wins, and the run reports `canceled`. The timeout does not count
+///   the time of the reads of the audio gaps, which have limits of their own ([`GapReadClock`]).
 /// - A helper that does not answer in the grace is abandoned. When its blocked call returns, it
 ///   reads its stop flag at the next step, and its send fails because this thread dropped the
 ///   receiver. Its answer then drops on the helper thread, and the guards of a late prepared
@@ -2627,7 +2806,8 @@ fn watch_preparation<T>(
             stop_preparation(receiver, stop, limits.grace);
             return Err(ExportCommandError::new(ExportErrorCode::Canceled));
         }
-        if started.elapsed() >= limits.timeout {
+        let counted = started.elapsed().saturating_sub(stage.gap_read_time());
+        if counted >= limits.timeout {
             // Read before the stop, which can move the helper to its next step.
             let running = stage.detail();
             stop_preparation(receiver, stop, limits.grace);
@@ -3198,7 +3378,9 @@ fn path_to_string(path: &Path) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::ffmpeg::export::{OutputTiming, PlannedSegment, PlannedVideo, MAX_EXPORT_INPUTS};
+    use crate::ffmpeg::export::{
+        AudioCut, OutputTiming, PlannedSegment, PlannedVideo, MAX_EXPORT_INPUTS,
+    };
     use crate::ffmpeg::ExecutableOrigin;
     use crate::settings::{
         AudioChannels, AudioSampleRateSetting, Container, FrameRateSetting, Quality, QualityKind,
@@ -3355,7 +3537,7 @@ pub(crate) mod tests {
                 audio_in_tick: None,
                 audio_out_tick: None,
                 frames: Some(30),
-                audio_prefix: None,
+                audio_cuts: vec![],
             }],
             container: Container::Mp4,
             total_duration: Rational::new(1, 1).unwrap(),
@@ -3615,9 +3797,10 @@ pub(crate) mod tests {
                 &AudioGapRead {
                     stream_index: 1,
                     sample_rate: 48_000,
-                    ranges: &ranges,
+                    ranges: &ranges.map(|(start, end)| (Some(start), end)),
                     min_gap: Rational::new(1, 100).unwrap(),
                     flv,
+                    timeout: ffmpeg::PROBE_TIMEOUT,
                 },
                 &AtomicBool::new(false),
             )
@@ -5072,9 +5255,11 @@ pub(crate) mod tests {
             graph_of_version_1,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:0]trim=start_pts=0:end_pts=90000,setpts=PTS-STARTPTS,fps=30/1[v0];",
+                "[v0][pa0]concat=n=1:v=1:a=1[vc][pa];",
+                "[0:0]trim=start_pts=0:end_pts=90000,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=30/1[v0];",
                 "anullsrc=r=48000:cl=mono,atrim=end_sample=48000,aformat=f=fltp:r=48000[pa0];",
-                "[v0][pa0]concat=n=1:v=1:a=1[vc][pa];[pa]anullsink",
+                "[pa]anullsink",
             )
         );
         let source_argument = path_to_string(&source);
@@ -6122,7 +6307,7 @@ pub(crate) mod tests {
     #[test]
     fn a_later_first_audio_packet_gives_the_plan_the_audio_start_the_re_probe_missed() {
         // The re-probe puts the audio at 0 s, so the plan does not see the late start and cannot
-        // bound the silence in front of it. The first packet at 12 s corrects the start.
+        // cut the silence in front of it. The first packet at 12 s corrects the start.
         let directory = TestDirectory::new();
         let cancel = AtomicBool::new(false);
         let read = RefCell::new(None);
@@ -6156,15 +6341,15 @@ pub(crate) mod tests {
             ))
         );
         // The audio has its own process whatever its start (ADR 043). The start the packet gives
-        // bounds the silence in front of it; see the next test.
+        // places the cut in front of it; see the next test.
         assert!(prepared.audio_arguments.is_some());
     }
 
     #[test]
-    fn the_corrected_audio_start_gives_the_segment_its_silence_prefix() {
+    fn the_corrected_audio_start_gives_the_segment_its_cut() {
         // A segment from 0 s to 75 s needs 70 s of silence in front of audio that starts at 70 s.
-        // The audio chain streams all of it but the margin of 0.25 s (ADR 014 measurement 27),
-        // with and without video. The re-probe alone puts the audio at 0 s, and gives no prefix.
+        // The audio chain streams all of it but 0.25 s on each side (ADR 096), with and without
+        // video. The re-probe alone puts the audio at 0 s, and gives no cut.
         for streams in [ExportStreams::VideoAndAudio, ExportStreams::AudioOnly] {
             let directory = TestDirectory::new();
             let prepared = prepare_reading_first_packet(
@@ -6176,14 +6361,20 @@ pub(crate) mod tests {
                 first_packet_at(70),
             )
             .unwrap();
-            assert_eq!(prepared.plan.segments[0].audio_prefix, Some(3_348_000));
+            assert_eq!(
+                prepared.plan.segments[0].audio_cuts,
+                [AudioCut {
+                    start: 12_000,
+                    end: 3_348_000
+                }]
+            );
             let graph = if streams == ExportStreams::VideoAndAudio {
                 audio_graph_of(&prepared)
             } else {
                 graph_of(&prepared)
             };
             assert!(
-                graph.contains("anullsrc=r=48000:cl=mono,aresample,atrim=end_sample=3348000[q0]"),
+                graph.contains("[p0_0]atrim=end_sample=12000,apad=whole_len=3348000[q0_0]"),
                 "{graph}"
             );
 
@@ -6197,7 +6388,7 @@ pub(crate) mod tests {
                 first_packet_unread,
             )
             .unwrap();
-            assert_eq!(uncorrected.plan.segments[0].audio_prefix, None);
+            assert_eq!(uncorrected.plan.segments[0].audio_cuts, []);
         }
     }
 
@@ -6280,8 +6471,8 @@ pub(crate) mod tests {
     #[test]
     fn a_segment_that_ends_before_the_corrected_start_writes_its_silence_frame_by_frame() {
         // A segment from 0 s to 65 s ends before audio that starts at 70 s. It does not reach the
-        // first sample, so it needs no prefix and counts nothing toward the bound: its chain writes
-        // 65 s of silence frame by frame (ADR 014 measurement 23).
+        // first sample, so it needs no cut: its chain writes 65 s of silence frame by frame (ADR
+        // 014 measurement 23).
         let directory = TestDirectory::new();
         let prepared = prepare_reading_first_packet(
             &directory,
@@ -6387,7 +6578,7 @@ pub(crate) mod tests {
             &directory,
             ExportStreams::VideoAndAudio,
             sample_probe_with_a_missed_audio_start(),
-            &[(60, 62), (10, 20)],
+            &[(60, 62), (3, 20)],
             &AtomicBool::new(false),
             first_packet_unread,
             |_, _, gap_read: &AudioGapRead<'_>, _| {
@@ -6407,39 +6598,84 @@ pub(crate) mod tests {
             Some((
                 1,
                 48_000,
-                vec![(whole(60), whole(62)), (whole(10), whole(20))],
+                // Each from 5 s in front of its In point, and from the start of the file when the
+                // file starts less than 5 s in front of it.
+                vec![(Some(whole(55)), whole(62)), (None, whole(20))],
                 Rational::new(1, 10).unwrap(),
             ))
         );
     }
 
     #[test]
-    fn a_long_gap_inside_the_audio_refuses_the_export_before_the_reservation() {
+    fn a_long_gap_inside_the_audio_gets_a_cut_in_the_graph_of_the_audio() {
         for streams in [ExportStreams::VideoAndAudio, ExportStreams::AudioOnly] {
             let directory = TestDirectory::new();
-            let prepare = |segments: &[(i64, i64)]| {
-                prepare_reading_gaps(
-                    &directory,
-                    streams,
-                    sample_probe_with_a_missed_audio_start(),
-                    segments,
-                    &AtomicBool::new(false),
-                    first_packet_unread,
-                    gap_from_10_to_100,
-                )
+            let prepared = prepare_reading_gaps(
+                &directory,
+                streams,
+                sample_probe_with_a_missed_audio_start(),
+                &[(5, 110)],
+                &AtomicBool::new(false),
+                first_packet_unread,
+                gap_from_10_to_100,
+            )
+            .unwrap();
+            // From 10.25 s to 99.75 s, 5.25 s behind the In point.
+            assert_eq!(
+                prepared.plan.segments[0].audio_cuts,
+                [AudioCut {
+                    start: 492_000,
+                    end: 4_788_000
+                }]
+            );
+            let graph = if streams == ExportStreams::VideoAndAudio {
+                audio_graph_of(&prepared)
+            } else {
+                graph_of(&prepared)
             };
-            match prepare(&[(5, 110)]) {
-                Err(error) => assert_eq!(error.code, ExportErrorCode::AudioGapTooLong),
-                Ok(_) => panic!("the fill of [5, 110) holds 90 s of silence"),
-            }
-            assert_eq!(leftover_reservations(&directory), 0);
-            // A segment that ends in the gap holds no audio behind it.
-            prepare(&[(5, 90)]).unwrap();
+            assert!(
+                graph.contains("[p0_0]atrim=end_sample=252000,apad=whole_len=4548000[q0_0]"),
+                "{graph}"
+            );
         }
     }
 
     #[test]
-    fn a_failed_read_of_the_gaps_bounds_no_gap_and_a_cancel_ends_the_run() {
+    fn too_many_long_gaps_refuse_the_export_before_the_reservation() {
+        // 257 gaps of 61 s, with one second of audio in front of each.
+        let too_many = |_: &Path, _: &Path, _: &AudioGapRead<'_>, _: &AtomicBool| {
+            let whole = |seconds| Rational::new(seconds, 1).unwrap();
+            Ok(AudioFrames {
+                gaps: (0..257)
+                    .map(|index| ffmpeg::AudioGap {
+                        from: Some(whole(62 * index + 1)),
+                        to: whole(62 * index + 62),
+                    })
+                    .collect(),
+                end: Some(whole(62 * 257 + 1)),
+                ..AudioFrames::default()
+            })
+        };
+        for streams in [ExportStreams::VideoAndAudio, ExportStreams::AudioOnly] {
+            let directory = TestDirectory::new();
+            let error = prepare_reading_gaps(
+                &directory,
+                streams,
+                sample_probe_with_a_missed_audio_start(),
+                &[(0, 62 * 257 + 1)],
+                &AtomicBool::new(false),
+                first_packet_unread,
+                too_many,
+            )
+            .map(|_| ())
+            .unwrap_err();
+            assert_eq!(error.code, ExportErrorCode::AudioGapTooLong);
+            assert_eq!(leftover_reservations(&directory), 0);
+        }
+    }
+
+    #[test]
+    fn a_failed_read_of_the_gaps_cuts_no_gap_and_a_cancel_ends_the_run() {
         let directory = TestDirectory::new();
         let prepare = |cancel: &AtomicBool, gaps: Result<AudioFrames, ProbeError>| {
             prepare_reading_gaps(
@@ -6459,7 +6695,10 @@ pub(crate) mod tests {
             code: Some(1),
             stderr: Vec::new(),
         };
-        prepare(&AtomicBool::new(false), Err(failed)).unwrap();
+        {
+            let unread = prepare(&AtomicBool::new(false), Err(failed)).unwrap();
+            assert_eq!(unread.plan.segments[0].audio_cuts, []);
+        }
         let canceled = prepare(&AtomicBool::new(false), Err(ProbeError::Canceled));
         assert!(
             matches!(&canceled, Err(error) if error.code == ExportErrorCode::Canceled),
@@ -6482,6 +6721,284 @@ pub(crate) mod tests {
         );
         assert!(matches!(&error, Err(error) if error.code == ExportErrorCode::Canceled));
         assert_eq!(leftover_reservations(&directory), 0);
+    }
+
+    /// Read the gaps of one piece of `source` with `size_of` and `audio_gaps`.
+    fn read_gaps_of(
+        source: &Path,
+        flv: Option<(&FlvInput, &Path)>,
+        cancel: &AtomicBool,
+        stage: &PreparationStageCell,
+        size_of: impl FnOnce(&Path) -> Option<u64>,
+        audio_gaps: impl FnOnce(
+            &Path,
+            &Path,
+            &AudioGapRead<'_>,
+            &AtomicBool,
+        ) -> Result<AudioFrames, ProbeError>,
+    ) -> Result<AudioFrames, ExportCommandError> {
+        read_audio_gaps(
+            GapReadRequest {
+                ffprobe: Path::new("ffprobe"),
+                source,
+                probe: &sample_probe_with_audio(),
+                pieces: &[SegmentBoundary {
+                    source: 0,
+                    in_pts: Pts::new(0),
+                    out_pts: Pts::new(90_000),
+                }],
+                streams: ExportStreams::VideoAndAudio,
+                flv,
+                cancel,
+                stage,
+            },
+            size_of,
+            audio_gaps,
+        )
+    }
+
+    #[test]
+    fn a_read_of_the_gaps_has_time_for_the_size_of_what_it_reads() {
+        let directory = TestDirectory::new();
+        let source = directory.path.join("source.flv");
+        fs::write(&source, b"media").unwrap();
+        let limit_of = |flv: Option<(&FlvInput, &Path)>, size_of: fn(&Path) -> Option<u64>| {
+            let limit = Cell::new(Duration::ZERO);
+            read_gaps_of(
+                &source,
+                flv,
+                &AtomicBool::new(false),
+                &PreparationStageCell::default(),
+                size_of,
+                |_, _, read, _| {
+                    limit.set(read.timeout);
+                    Ok(AudioFrames::default())
+                },
+            )
+            .unwrap();
+            limit.get().as_secs()
+        };
+        // The file on the disk has 5 bytes, a started second. A file without a size has none.
+        assert_eq!(limit_of(None, file_size), 31);
+        assert_eq!(limit_of(None, |_| None), 30);
+        assert_eq!(file_size(&directory.path.join("missing")), None);
+        // The slices of an FLV source stop at the size of the input, whatever the size of the file.
+        let flv = |offsets: usize| FlvInput {
+            head_name: "h0.flv".to_owned(),
+            source_size: 1_000_000_000,
+            segment_offsets: vec![13; offsets],
+            first_frame_offset: 13,
+        };
+        assert_eq!(
+            limit_of(Some((&flv(1), &directory.path)), |_| unreachable!()),
+            130
+        );
+        // An input that does not fit the ranges is not read in slices.
+        assert_eq!(limit_of(Some((&flv(2), &directory.path)), file_size), 31);
+    }
+
+    #[test]
+    fn the_read_of_the_gaps_has_no_start_where_the_export_has_no_input_seek() {
+        let ranges_of = |container_start: Option<Rational>, pieces: &[(i64, i64)]| {
+            let mut probe = sample_probe_with_audio();
+            probe.format_start_time = container_start;
+            // In tenths of a second.
+            let pieces: Vec<SegmentBoundary> = pieces
+                .iter()
+                .map(|&(start, end)| SegmentBoundary {
+                    source: 0,
+                    in_pts: Pts::new(start * 9_000),
+                    out_pts: Pts::new(end * 9_000),
+                })
+                .collect();
+            let ranges = RefCell::new(Vec::new());
+            read_audio_gaps(
+                GapReadRequest {
+                    ffprobe: Path::new("ffprobe"),
+                    source: Path::new("source.mp4"),
+                    probe: &probe,
+                    pieces: &pieces,
+                    streams: ExportStreams::VideoAndAudio,
+                    flv: None,
+                    cancel: &AtomicBool::new(false),
+                    stage: &PreparationStageCell::default(),
+                },
+                |_| None,
+                |_, _, read, _| {
+                    *ranges.borrow_mut() = read.ranges.to_vec();
+                    Ok(AudioFrames::default())
+                },
+            )
+            .unwrap();
+            ranges.into_inner()
+        };
+        let tenths = |tenths| Rational::new(tenths, 10).unwrap();
+        let ten = Some(tenths(100));
+        assert_eq!(ranges_of(ten, &[(120, 200)]), [(None, tenths(200))]);
+        assert_eq!(
+            ranges_of(ten, &[(160, 200)]),
+            [(Some(tenths(110)), tenths(200))]
+        );
+        // At the limit, the seek of the export is zero, and the export writes none.
+        assert_eq!(ranges_of(ten, &[(150, 200)]), [(None, tenths(200))]);
+        assert_eq!(
+            ranges_of(ten, &[(151, 200)]),
+            [(Some(tenths(101)), tenths(200))]
+        );
+        // A container without a start time starts at zero for the plan.
+        assert_eq!(
+            ranges_of(None, &[(50, 60), (51, 60)]),
+            [(None, tenths(60)), (Some(tenths(1)), tenths(60))]
+        );
+        // Each range has its margin before the ranges join: 5 s between two pieces make the ranges
+        // touch, and 5.1 s do not.
+        assert_eq!(
+            ranges_of(None, &[(200, 300), (350, 400), (351, 400)]),
+            [
+                (Some(tenths(150)), tenths(300)),
+                (Some(tenths(300)), tenths(400)),
+                (Some(tenths(301)), tenths(400)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stop_that_the_failed_read_of_the_gaps_did_not_report_ends_the_run() {
+        // The process fails in the poll in which the flag comes, and the runner looks at the exit
+        // first.
+        let cancel = AtomicBool::new(false);
+        let error = read_gaps_of(
+            Path::new("source.mp4"),
+            None,
+            &cancel,
+            &PreparationStageCell::default(),
+            |_| Some(1),
+            |_, _, _, _| {
+                cancel.store(true, Ordering::SeqCst);
+                Err(ProbeError::ProcessFailed {
+                    code: Some(1),
+                    stderr: Vec::new(),
+                })
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ExportErrorCode::Canceled);
+    }
+
+    #[test]
+    fn a_stop_during_the_look_at_the_size_starts_no_read_of_the_gaps() {
+        let cancel = AtomicBool::new(false);
+        let error = read_gaps_of(
+            Path::new("source.mp4"),
+            None,
+            &cancel,
+            &PreparationStageCell::default(),
+            |_| {
+                cancel.store(true, Ordering::SeqCst);
+                Some(1)
+            },
+            gaps_not_read,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ExportErrorCode::Canceled);
+    }
+
+    #[test]
+    fn the_time_of_a_read_of_the_gaps_ends_with_the_read_also_when_it_fails() {
+        let stage = PreparationStageCell::default();
+        read_gaps_of(
+            Path::new("source.mp4"),
+            None,
+            &AtomicBool::new(false),
+            &stage,
+            |_| Some(1),
+            |_, _, _, _| {
+                assert!(stage.gap_reads().running.is_some());
+                std::thread::sleep(Duration::from_millis(20));
+                Err(ProbeError::Spawn {
+                    source: std::io::ErrorKind::NotFound.into(),
+                })
+            },
+        )
+        .unwrap();
+        let time = stage.gap_read_time();
+        assert!(time >= Duration::from_millis(20), "{time:?}");
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(stage.gap_read_time(), time);
+    }
+
+    #[test]
+    fn the_limit_of_a_read_of_the_gaps_grows_by_one_second_for_each_started_10_mb() {
+        let clock = GapReadClock::default();
+        let seconds = |size| clock.limit(size).as_secs();
+        assert_eq!(seconds(None), 30);
+        assert_eq!(seconds(Some(0)), 30);
+        assert_eq!(seconds(Some(1)), 31);
+        assert_eq!(seconds(Some(10_000_000)), 31);
+        assert_eq!(seconds(Some(10_000_001)), 32);
+        // A recording of 19 GB.
+        assert_eq!(seconds(Some(19_000_000_000)), 30 + 1900);
+        assert_eq!(seconds(Some(u64::MAX)), 30 + 12 * 60 * 60);
+    }
+
+    #[test]
+    fn the_reads_of_the_gaps_of_one_preparation_share_12_hours_above_their_first_30_s() {
+        let hour = Duration::from_secs(3600);
+        let mut now = Instant::now();
+        let mut clock = GapReadClock::default();
+        let mut read = |size: u64, time: Duration| {
+            let limit = clock.limit(Some(size));
+            clock.running = Some((now, limit));
+            now += time;
+            clock.end(now);
+            (limit, clock.time(now))
+        };
+        let half = ffmpeg::PROBE_TIMEOUT / 2;
+        // 1 TB and more: every read asks for more than there is. A read that ends within its first
+        // 30 s takes nothing of the 12 hours, and a read takes only the time that it ran.
+        assert_eq!(read(u64::MAX, half), (12 * hour + 2 * half, half));
+        let (limit, time) = read(u64::MAX, 7 * hour + 2 * half);
+        assert_eq!(limit, 12 * hour + 2 * half);
+        assert_eq!(time, 7 * hour + 3 * half);
+        // The next source has the 5 hours that are left. It runs past its limit, and counts for no
+        // more than the limit.
+        let (limit, time) = read(u64::MAX, 9 * hour);
+        assert_eq!(limit, 5 * hour + 2 * half);
+        assert_eq!(time, 12 * hour + 5 * half);
+        // Nothing is left.
+        assert_eq!(read(u64::MAX, half).0, ffmpeg::PROBE_TIMEOUT);
+    }
+
+    #[test]
+    fn a_large_source_that_reads_fast_leaves_the_12_hours_to_the_next_one() {
+        // 432 GB ask for all of the 12 hours.
+        let size = Some(432_000_000_000);
+        let now = Instant::now();
+        let mut clock = GapReadClock::default();
+        let limit = clock.limit(size);
+        assert_eq!(limit.as_secs(), 43_200 + 30);
+        clock.running = Some((now, limit));
+        clock.end(now + Duration::from_secs(60));
+        assert_eq!(clock.limit(size).as_secs(), 43_170 + 30);
+    }
+
+    #[test]
+    fn the_clock_of_the_reads_counts_a_running_read_up_to_its_limit_and_an_ended_one_once() {
+        let start = Instant::now();
+        let at = |milliseconds| start + Duration::from_millis(milliseconds);
+        let ms = Duration::from_millis;
+        let mut clock = GapReadClock::default();
+        assert_eq!(clock.time(at(5)), Duration::ZERO);
+        clock.running = Some((at(100), ms(50)));
+        // A look from in front of the start counts nothing.
+        assert_eq!(clock.time(at(90)), Duration::ZERO);
+        assert_eq!(clock.time(at(130)), ms(30));
+        assert_eq!(clock.time(at(900)), ms(50));
+        clock.end(at(140));
+        assert_eq!(clock.time(at(140)), ms(40));
+        assert_eq!(clock.time(at(900)), ms(40));
+        clock.running = Some((at(1000), ms(50)));
+        assert_eq!(clock.time(at(1010)), ms(50));
     }
 
     #[test]
@@ -7451,6 +7968,76 @@ pub(crate) mod tests {
         cell.enter_for(PreparationStage::Plan, None);
         assert_eq!(cell.detail(), "preparation stage: plan");
         drop(release);
+    }
+
+    /// Run a preparation of the test on a helper with a limit of 1 s, and give its answer and the
+    /// time it took. A loaded machine starts the helper well within that limit.
+    fn watch(
+        prepare: impl FnOnce(&AtomicBool, &PreparationStageCell) -> Result<(), ExportCommandError>
+            + Send
+            + 'static,
+    ) -> (Result<(), ExportCommandError>, Duration) {
+        let started = Instant::now();
+        let answer = prepare_on_helper(
+            "gap-read-test",
+            &AtomicBool::new(false),
+            PreparationLimits {
+                timeout: Duration::from_secs(1),
+                grace: Duration::from_secs(10),
+                poll: Duration::from_millis(5),
+            },
+            prepare,
+        );
+        (answer, started.elapsed())
+    }
+
+    /// Wait for the stop flag, as a step that hangs until the watchdog ends it.
+    fn hang(stop: &AtomicBool) -> Result<(), ExportCommandError> {
+        while !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Err(ExportCommandError::new(ExportErrorCode::Canceled))
+    }
+
+    fn assert_timed_out(answer: Result<(), ExportCommandError>) {
+        assert_eq!(
+            answer.unwrap_err().code,
+            ExportErrorCode::PreparationTimedOut
+        );
+    }
+
+    #[test]
+    fn the_limit_of_preparation_does_not_count_a_read_of_the_gaps() {
+        let (answer, took) = watch(|_, stage| {
+            for _ in 0..2 {
+                let _read = stage.start_gap_read(Duration::from_secs(60));
+                std::thread::sleep(Duration::from_millis(700));
+            }
+            Ok(())
+        });
+        assert!(answer.is_ok(), "{answer:?}");
+        assert!(took >= Duration::from_millis(1400));
+    }
+
+    #[test]
+    fn a_step_behind_a_read_of_the_gaps_that_ended_early_gets_no_time_of_the_read() {
+        let (answer, took) = watch(|stop, stage| {
+            drop(stage.start_gap_read(Duration::from_secs(60)));
+            hang(stop)
+        });
+        assert_timed_out(answer);
+        assert!(took < Duration::from_secs(20), "{took:?}");
+    }
+
+    #[test]
+    fn a_read_of_the_gaps_that_blocks_past_its_own_limit_runs_into_the_limit_of_preparation() {
+        let (answer, took) = watch(|stop, stage| {
+            let _read = stage.start_gap_read(Duration::from_millis(500));
+            hang(stop)
+        });
+        assert_timed_out(answer);
+        assert!(took >= Duration::from_millis(1500), "{took:?}");
+        assert!(took < Duration::from_secs(20), "{took:?}");
     }
 
     #[test]
@@ -10914,6 +11501,52 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(stage.current(), PreparationStage::Arguments);
+    }
+
+    #[test]
+    fn the_sources_of_a_preparation_share_the_time_of_the_reads_of_the_gaps() {
+        let directory = TestDirectory::new();
+        let first = directory.path.join("first.mp4");
+        let second = directory.path.join("second.mp4");
+        fs::write(&first, b"first").unwrap();
+        fs::write(&second, b"second").unwrap();
+        let request = request_of(
+            &[("first", &first), ("second", &second)],
+            &[("first", 0, 90_000), ("second", 0, 90_000)],
+        );
+        let stage = PreparationStageCell::default();
+        let limits = RefCell::new(Vec::new());
+
+        prepare_export_with(
+            PrepareRequest {
+                request: &request,
+                app_data_directory: &directory.path,
+                cache_directory: &directory.path.join("cache"),
+                cancel: &AtomicBool::new(false),
+                preview_windows: &PreviewWindows::default(),
+                stage: &stage,
+                graph_file: &slash_graph_file,
+            },
+            |_| {
+                Ok(FfmpegPaths {
+                    ffmpeg: directory.path.join("ffmpeg"),
+                    ffprobe: directory.path.join("ffprobe"),
+                    origin: ExecutableOrigin::Path,
+                })
+            },
+            |_, _, _| Ok(sample_probe_with_audio()),
+            first_packet_unread,
+            sample_rate_not_read,
+            |_, _, read, _| {
+                limits.borrow_mut().push(read.timeout.as_secs());
+                // Stands for a read of 12 hours.
+                stage.gap_reads().extra = GAP_READ_EXTRA_TIME;
+                Ok(AudioFrames::default())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(limits.into_inner(), vec![31, 30]);
     }
 
     #[test]

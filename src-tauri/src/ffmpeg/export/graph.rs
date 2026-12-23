@@ -31,9 +31,9 @@
 //! - Every audio chain **starts its audio at the segment's In point**, not at its first
 //!   sample: it subtracts the In tick, and an `aresample` fills a late start and a gap with
 //!   silence. A source whose audio starts after the In point otherwise plays early against its
-//!   video; see [`audio_chain`] for the measurement. A chain whose segment starts long before
-//!   the first sample generates most of that silence as a prefix instead, which streams; see
-//!   [`audio_silence_prefix`].
+//!   video; see [`audio_chain`] for the measurement. A chain with cuts takes the middle of a long
+//!   gap out of the timeline in front of the fill, and puts it back behind the fill as silence that
+//!   streams; see [`cut_audio_chain`].
 //! - Every audio chain that `concat` does not pad **ends at the segment's length**: the last
 //!   chain of a graph with video, and every chain of a graph without video, pad their audio with
 //!   silence to the planned tick length. A segment that lies wholly before the first audio sample
@@ -62,63 +62,67 @@
 //! [`SCALER_FLAGS`]), so the scalers that ffmpeg inserts for a change of pixel format use Lanczos
 //! and not bicubic.
 //!
-//! Two filters stand outside every chain, and each reads an output of `concat` once. The `format`
-//! that sets the output pixel format reads the video, where ADR 014's chain template first ended
-//! each chain with it. Its chain comes **first** in the graph text, and that position is what
-//! keeps the output the same; see [`video_output_format`]. The `volume` of the planned gain, the
-//! gain of the preset or the gain that the request adjusted (ADR 054, ADR 061), reads the audio;
-//! see [`audio_gain_chain`]. The reason for both is the command-line budget.
+//! Two filters stand outside every chain, and each reads an output of `concat` once. A `format` of
+//! the output pixel format reads the video. Each video chain names that format too, in front of its
+//! `fps`. In the text of a graph with video, the chain of this `format` comes **first** and the
+//! `concat` **second**. Both rules are there so that ffmpeg converts a picture in front of `fps`;
+//! see [`video_output_format`]. The `volume` of the planned gain, the gain of the preset or the
+//! gain that the request adjusted (ADR 054, ADR 061), reads the audio; see [`audio_gain_chain`].
 //!
 //! No step here uses floating point. A frame rate renders as `num/den` (ADR 002), so an NTSC
 //! rate reaches ffmpeg as the exact `30000/1001`, never a rounded decimal.
 
 use super::inputs::InputAssignment;
 use super::{
-    ExportPlan, OutputTiming, PlannedAudio, PlannedSegment, PlannedVideo, SourceAudio, VideoFit,
+    AudioCut, ExportPlan, OutputTiming, PlannedAudio, PlannedSegment, PlannedVideo, SourceAudio,
+    VideoFit,
 };
 use crate::project::Resolution;
 #[cfg(doc)]
 use crate::settings::AudioChannels;
 
-/// Render the one `format` filter of the graph: from the joined video at `[vc]` to the graph's
-/// `[v]` output label, at `pixel_format`, which is [`PlannedVideo::pixel_format`].
+/// Render the first chain of a graph with video: `format`, from the joined video at `[vc]` to the
+/// graph's `[v]` output label, at `pixel_format`, which is [`PlannedVideo::pixel_format`].
 ///
 /// `settings::validate_settings` holds the name to `[a-z0-9_]`, so it cannot change the graph
 /// around it.
 ///
-/// [`build_filter_graph`] writes this as the **first** chain of the graph, ahead of every
-/// segment chain and of the `concat` that writes `[vc]`. A chain can read a label that a later
-/// chain writes. Do not move this chain to the end of the graph, beside the `concat` it reads.
+/// # Where ffmpeg converts a picture
 ///
-/// ADR 014's chain template ended every video chain in `format=yuv420p`, in front of `concat`.
-/// One filter behind `concat` writes the same output, and the position in the text is why.
-/// A `format` filter never converts anything: it only narrows the formats its link can carry,
-/// and ffmpeg inserts a converter wherever two filters cannot agree. `concat` holds one format
-/// list for its video output and every video input together, and ffmpeg merges the lists link
-/// by link, in the order the filters appear in the graph text. With this chain first, the target
-/// format reaches that shared list before any decoded format does, so each input whose format
-/// differs is converted once, in front of `concat`, as the filter in each chain converted it.
-/// With this chain last, the decoded format of one segment could reach the shared list first. A
-/// segment decoded in another format was then converted to that format in front of `concat`,
-/// and everything was converted again behind it. That needs segments that decode to different
-/// formats, such as a source joined from parts in different formats, and the measurement found
-/// it only on the source-resolution path: an explicit resolution's `scale` converts straight to
-/// the target.
+/// A `format` filter never converts anything: it only narrows the formats its link can carry, and
+/// ffmpeg inserts a converter where two filters cannot agree. That converter must stand in front of
+/// `fps`. `fps` repeats the last picture through a gap of the video and gives all repeated pictures
+/// at once. In front of `fps`, one picture is converted, and each repeated picture is a reference
+/// to it. Behind `fps`, each repeated picture is converted to a picture of its own, and all of them
+/// wait in the graph: a 10-bit export at 1280x720 took 151 MiB with no gap and 2110 MiB with a gap
+/// of 40 s (ADR 096). The graph of that measurement had neither of these two rules:
 ///
-/// This depends on ffmpeg's negotiation order, which ffmpeg does not document as a contract. A
-/// measurement on ffmpeg 9.0.2 (ADR 014, measurement 19) covers it: the framemd5 hashes of the video and of the audio are
-/// identical between this graph and a `format` in each chain, on ADR 014's six fixtures, on a
-/// 10-bit 4:2:2 source, and on sources that decode to different formats in different segments
-/// (4:2:2 beside 4:2:0, and 10-bit beside 8-bit), with one input for each segment and with one
-/// input through `split`, with and
-/// without `scale`. `the_pixel_format_chain_is_the_first_chain_of_every_graph` pins the position.
+/// - Each video chain names the pixel format in front of its `fps` ([`video_chain`]). That `format`
+///   narrows both of its links, so it pins the pixel format there, whatever the order in which
+///   ffmpeg merges the links.
+/// - The `concat` that writes `[vc]` is the second chain of the text, right behind this one and
+///   ahead of the splitters and of the chains whose labels it reads. A chain can read a label that
+///   a later chain writes. This place is for the matrix and the range, for which a video chain has
+///   no such filter. ffmpeg negotiates these two for each link since version 7.0, and it merges the
+///   links in the order the filters appear in the graph text. With the `concat` second, all pieces
+///   get one matrix and one range in front of `fps`. With the `concat` at the end of the text,
+///   ffmpeg 9.1 converted a source of another matrix or range behind `fps`, also when each chain
+///   named the pixel format. An ffmpeg before 7.0 does not negotiate the two, so it inserts no
+///   converter for them.
 ///
-/// The reason for one filter was the command-line budget, not the graph. Before ADR 055 moved the
-/// graph into a file, a filter in each chain cost its bytes once for each segment, and at the
-/// limit of pieces of ADR 014 the widest command the settings permit had 130 bytes of slack left
-/// on Windows. `,format=yuv420p` took
-/// 1500 bytes at the cap, and a 10-bit name such as `yuv420p10le` would take 400 more. As one
-/// chain, the filter and its label cost 23 bytes at `yuv420p`, whatever the segment count.
+/// This chain stays the first one, where ADR 014 measurement 19 put it.
+///
+/// The order in which ffmpeg merges the links is not a documented contract. On ffmpeg 9.1, the
+/// place of the `concat` alone also put the converter of the pixel format in front of `fps`. The
+/// `format` of each chain is there so that the pixel format does not depend on that order. ADR 096
+/// measurement 6 covers this text on ffmpeg 9.1: against the graph with neither rule, the pictures,
+/// their times and their colour tags were the same in 221 of 221 cases.
+/// `the_format_chain_and_the_concat_open_every_graph_with_video` pins the two positions.
+///
+/// ffmpeg can still put one more conversion behind the graph, so behind `fps`: for an option of the
+/// preset that asks for another range, such as `-color_range:v pc`, or for an encoder that refuses
+/// the pixel format or the range of the joined video. libx264 refuses `p010le`, and ffv1 refuses
+/// the full range.
 fn video_output_format(pixel_format: &str) -> String {
     format!("[vc]format={pixel_format}[v]")
 }
@@ -213,12 +217,11 @@ fn concat_audio_label(gain: Option<&String>) -> &'static str {
 /// piece reads an audio stream: silence has no level to change, and those plans have the longest
 /// commands of the encoder (ADR 014), which this keeps as they were.
 ///
-/// The gain is one chain behind `concat` and not a filter in each audio chain, for the reason
-/// [`video_output_format`] gives: a filter in each chain costs its bytes once for each piece. As
-/// one chain it costs at most 23 bytes: `;[ac]volume=-20.0dB[a]`, and the `c` of the `[ac]` that
-/// `concat` writes. Every chain ends in the one format of [`audio_output_format`], so `volume`
-/// receives one rate and one layout, and the planar float format of that `aformat` keeps a gain
-/// from clipping inside the graph.
+/// The gain is one chain behind `concat` and not a filter in each audio chain, because a filter in
+/// each chain costs its bytes once for each piece. As one chain it costs at most 23 bytes:
+/// `;[ac]volume=-20.0dB[a]`, and the `c` of the `[ac]` that `concat` writes. Every chain ends in
+/// the one format of [`audio_output_format`], so `volume` receives one rate and one layout, and the
+/// planar float format of that `aformat` keeps a gain from clipping inside the graph.
 fn audio_gain_chain(plan: &ExportPlan, audio: &PlannedAudio) -> Option<String> {
     (audio.gain_tenths_db != 0 && plan.reads_audio_stream()).then(|| {
         format!(
@@ -231,9 +234,9 @@ fn audio_gain_chain(plan: &ExportPlan, audio: &PlannedAudio) -> Option<String> {
 /// The flags of every scaler in the graph: Lanczos, the high-quality scaler of every `ffmpeg`
 /// build, which needs no optional library, with exact rounding and full chroma interpolation.
 ///
-/// The fit step of ADR 053 names them on its own `scale`. [`scaler_flags_prefix`] gives them to
-/// the scalers that `ffmpeg` inserts by itself, for a change of the pixel format such as 4:2:2 to
-/// 4:2:0 or 10-bit to 8-bit in front of the `format` of [`video_output_format`]. Without that
+/// The fit step of ADR 053 names them on its own `scale`. [`scaler_flags_prefix`] gives them to the
+/// scalers that `ffmpeg` inserts by itself, for a change of the pixel format such as 4:2:2 to 4:2:0
+/// or 10-bit to 8-bit in front of the `format` of a video chain ([`video_chain`]). Without that
 /// prefix those converters use bicubic: ffmpeg 9.0.2 logs `auto_scale_0` with `flags:0x00000004`,
 /// and with it the flags of this constant. `zscale` is not an alternative: zimg refuses a source
 /// without colour tags ("no path between colorspaces"), and not every build has it.
@@ -327,15 +330,26 @@ pub fn build_filter_graph(plan: &ExportPlan, inputs: &InputAssignment) -> String
     );
 
     let count = plan.segments.len();
+    let gain = audio
+        .as_ref()
+        .and_then(|(planned, _)| audio_gain_chain(plan, planned));
+    let audio_output = audio.as_ref().map(|_| concat_audio_label(gain.as_ref()));
+    let concat = concat_chain(count, video.is_some(), audio_output);
     let mut chains: Vec<String> = Vec::new();
 
-    // The scaler flags go first, as the graph syntax requires, and the pixel format next, ahead of
-    // the chains and the `concat` whose output it reads. ffmpeg negotiates in text order, and only
-    // this position converts each segment once; see `video_output_format`.
-    if let Some(video) = video {
+    // The scaler flags go first, as the graph syntax requires. With video, the pixel format and the
+    // `concat` come next, ahead of the chains whose labels the `concat` reads. ffmpeg negotiates in
+    // text order, and this order puts the converter of a picture in front of `fps`; see
+    // `video_output_format`. Without video there is no picture to convert, and the `concat` stands
+    // behind the chains.
+    let closing_concat = if let Some(video) = video {
         chains.push(scaler_flags_prefix());
         chains.push(video_output_format(&video.pixel_format));
-    }
+        chains.push(concat);
+        None
+    } else {
+        Some(concat)
+    };
 
     // Every piece has an input when the graph reads video. Without video, only a piece whose chain
     // reads an audio stream has one.
@@ -349,7 +363,7 @@ pub fn build_filter_graph(plan: &ExportPlan, inputs: &InputAssignment) -> String
 
     for (index, segment) in plan.segments.iter().enumerate() {
         if let Some(video) = video {
-            chains.push(video_chain(plan, video, &layout, index, *segment));
+            chains.push(video_chain(plan, video, &layout, index, segment));
         }
         if let Some((planned, ticks)) = &audio {
             // `concat` pads the audio of a segment to its video when another segment follows, so
@@ -370,11 +384,7 @@ pub fn build_filter_graph(plan: &ExportPlan, inputs: &InputAssignment) -> String
         }
     }
 
-    let gain = audio
-        .as_ref()
-        .and_then(|(planned, _)| audio_gain_chain(plan, planned));
-    let audio_output = audio.as_ref().map(|_| concat_audio_label(gain.as_ref()));
-    chains.push(concat_chain(count, video.is_some(), audio_output));
+    chains.extend(closing_concat);
     chains.extend(gain);
     chains.join(";")
 }
@@ -408,23 +418,24 @@ pub fn build_video_graph(plan: &ExportPlan, inputs: &InputAssignment) -> String 
         return build_filter_graph(plan, inputs);
     };
     let count = plan.segments.len();
+    let labels: String = (0..count)
+        .map(|index| format!("[v{index}][pa{index}]"))
+        .collect();
+    // The order of these three is a rule; see `video_output_format`.
     let mut chains = vec![
         scaler_flags_prefix(),
         video_output_format(&video.pixel_format),
+        format!("{labels}concat=n={count}:v=1:a=1[vc][pa]"),
     ];
     let layout = input_layout(plan, inputs, true);
     chains.extend(video_splitters(plan, &layout));
     for (index, segment) in plan.segments.iter().enumerate() {
-        chains.push(video_chain(plan, video, &layout, index, *segment));
+        chains.push(video_chain(plan, video, &layout, index, segment));
         let rate = plan
             .audio_tick_rate(index)
             .unwrap_or(audio.output_sample_rate);
         chains.push(stand_in_audio_chain(audio, rate, index, ticks[index]));
     }
-    let inputs: String = (0..count)
-        .map(|index| format!("[v{index}][pa{index}]"))
-        .collect();
-    chains.push(format!("{inputs}concat=n={count}:v=1:a=1[vc][pa]"));
     chains.push("[pa]anullsink".to_owned());
     chains.join(";")
 }
@@ -759,14 +770,14 @@ fn audio_input_pin(stream: &SourceAudio) -> String {
 
 /// Render one segment's video chain, from its input link to its `[v<index>]` output label.
 ///
-/// The chain carries no `format` filter. The pixel format is set once, behind `concat`; see
-/// [`video_output_format`].
+/// The `format` in front of `fps` names the pixel format of the output, so ffmpeg converts a
+/// picture before `fps` repeats it; see [`video_output_format`].
 fn video_chain(
     plan: &ExportPlan,
     video: &PlannedVideo,
     layout: &InputLayout,
     index: usize,
-    segment: PlannedSegment,
+    segment: &PlannedSegment,
 ) -> String {
     let source = &plan.sources[segment.source];
     let input = match layout.direct_input(index) {
@@ -801,7 +812,8 @@ fn video_chain(
         segment.in_pts.value(),
         segment.out_pts.value()
     );
-    format!("{head}{fit}{timing}[v{index}]")
+    let format = &video.pixel_format;
+    format!("{head}{fit},format={format}{timing}[v{index}]")
 }
 
 /// Render the fit step of ADR 053, with its leading comma:
@@ -850,8 +862,7 @@ fn audio_gap_fill(stream: &SourceAudio) -> String {
 /// `PTS+<magnitude>` for a negative tick, which ADR 002 permits (see
 /// [`PlannedSegment::audio_in_tick`]).
 ///
-/// A chain with a silence prefix passes the In tick plus the prefix, so that its audio starts
-/// where the prefix ends ([`audio_chain`]).
+/// A chain with cuts moves the audio behind each cut further; see [`cut_audio_chain`].
 ///
 /// The tick is the plan's [`PlannedSegment::audio_in_tick`], the same number `atrim` cuts at,
 /// in the unit the input link counts in, which [`audio_input_pin`] holds at the source rate.
@@ -961,11 +972,20 @@ enum ChainEnd {
     Exact,
 }
 
+impl ChainEnd {
+    /// The filters of this end, each behind a comma, for the audio from `in_tick` to `out_tick`.
+    fn filters(self, in_tick: i64, out_tick: i64) -> String {
+        match self {
+            Self::Open => String::new(),
+            Self::Padded => format!(",{}", audio_end_pad(in_tick, out_tick)),
+            Self::Exact => format!(",{}", audio_exact_end(in_tick, out_tick)),
+        }
+    }
+}
+
 /// Render one segment's audio chain, from its input link to its `[a<index>]` output label:
 /// the cut, the timestamp reset, the gap fill, the end that `end` names, and the output
-/// format. With a silence prefix, the reset moves the audio by the prefix as well, a `concat`
-/// joins the prefix in front of it, and `asettb` stands in front of the fill; see
-/// [`audio_silence_prefix`].
+/// format. With `cuts` ([`PlannedSegment::audio_cuts`]), [`cut_audio_chain`] renders it.
 ///
 /// When its input feeds this segment alone, this chain starts at the input link, so it carries
 /// [`audio_input_pin`] itself. When its input feeds several segments, it starts behind `asplit`,
@@ -1020,7 +1040,7 @@ fn audio_chain(
     input: Option<usize>,
     index: usize,
     ticks: (i64, i64),
-    prefix: Option<i64>,
+    cuts: &[AudioCut],
     end: ChainEnd,
 ) -> String {
     let source = match input {
@@ -1033,66 +1053,127 @@ fn audio_chain(
     };
     let (in_tick, out_tick) = ticks;
     let head = format!("{source}atrim=start_pts={in_tick}:end_pts={out_tick}");
-    let fill = audio_gap_fill(stream);
-    let pad = match end {
-        ChainEnd::Open => String::new(),
-        ChainEnd::Padded => format!(",{}", audio_end_pad(in_tick, out_tick)),
-        ChainEnd::Exact => format!(",{}", audio_exact_end(in_tick, out_tick)),
-    };
-    let format = audio_output_format(audio);
-    match prefix {
-        None => {
-            let reset = audio_timestamp_reset(in_tick);
-            format!("{head},{reset},{fill}{pad},{format}[a{index}]")
-        }
-        // The audio that the chain reads starts the prefix later, and `concat` puts the prefix in
-        // front of it, so its first sample keeps its place behind the In point. `concat` writes its
-        // timestamps in microseconds, and `asettb` gives them back the time base of one sample
-        // before the fill reads them; see `audio_silence_prefix`.
-        Some(prefix) => {
-            let reset = audio_timestamp_reset(in_tick.saturating_add(prefix));
-            let silence = audio_silence_prefix(stream, index, prefix);
-            let rate = stream.sample_rate;
-            format!(
-                "{silence};{head},{reset}[r{index}];\
-                 [q{index}][r{index}]concat=n=2:v=0:a=1,asettb=1/{rate},{fill}{pad},{format}\
-                 [a{index}]"
-            )
-        }
+    if !cuts.is_empty() {
+        return cut_audio_chain(audio, stream, &head, index, ticks, cuts, end);
     }
+    format!(
+        "{head},{},{}{},{}[a{index}]",
+        audio_timestamp_reset(in_tick),
+        audio_gap_fill(stream),
+        end.filters(in_tick, out_tick),
+        audio_output_format(audio)
+    )
 }
 
-/// Render the silence prefix of one segment ([`PlannedSegment::audio_prefix`]): `prefix` samples
-/// of silence at [`SourceAudio::sample_rate`], from no input, to the `[q<index>]` label.
+/// Render the audio chain of one segment with cuts, behind `head`, the input and the `atrim` of
+/// [`audio_chain`] (ADR 096):
 ///
-/// [`audio_chain`] joins it in front of the audio it reads, with a `concat` of its own, and the
-/// gap fill ([`audio_gap_fill`]) behind that `concat` closes the rest of the silence, from the end
-/// of the prefix to the first decoded sample. The fill writes all of its silence at once and holds
-/// it in memory: 1556 MiB for 600 s of 48000 Hz 5.1 audio in front of the first sample. The prefix
-/// writes one frame when the filter behind it asks for one, so the same chain took 29 MiB, and its
-/// samples were identical (ADR 014 measurement 27).
+/// ```text
+/// <head>,asetpts='PTS-<offset>',<fill>,asplit=<m + 1>[p<i>_0]...[p<i>_<m>];
+/// [p<i>_<k>]atrim=start_sample=<s_k>:end_sample=<s_(k+1)>,apad=whole_len=<length>[q<i>_<k>];
+/// [p<i>_<m>]atrim=start_sample=<s_m><end>[q<i>_<m>];
+/// [q<i>_0]...[q<i>_<m>]concat=n=<m + 1>:v=0:a=1,asettb=1/<rate>,asetpts=N,<format>[a<i>]
+/// ```
 ///
-/// The silence is mono, and a bare `aresample` converts it to the layout and the sample format
-/// that `concat` negotiates with the audio of the stream. So the prefix needs no layout name, and
-/// the audio of the stream is never converted for it: the measurement found the samples identical
-/// for stereo, 5.1 and a 6-channel stream without a layout name. The fill must stay behind the
-/// `concat`. In front of it, on the audio of the stream, it can convert as freely as the prefix,
-/// and `concat` then took the mono layout of the prefix for a chain that keeps the layout of the
-/// source.
+/// The fill ([`audio_gap_fill`]) makes all of the silence of a gap at once, and FFmpeg holds it in
+/// memory: 535 MiB for a gap of 600 s in 48000 Hz stereo. So the timestamps take each cut out of
+/// the timeline in front of the fill ([`audio_offset`]), and the fill makes a silence of about 0.5
+/// s for the gap. Behind the fill, `asplit` and one `atrim` for each part split the audio in the
+/// middle of that silence. The `apad` of a part puts the silence of the cut behind it back. It
+/// writes one frame when the next filter asks for one, so the same gap took 27 MiB, and the samples
+/// were the same (ADR 096 measurements 1 and 2).
 ///
-/// `concat` writes its timestamps in microseconds, and the fill reads a timestamp as samples by
-/// truncation. On 44100 Hz audio, and on In points that are not whole milliseconds, the rounding to
-/// microseconds then put the audio one sample early. `asettb=1/<rate>` between the two rounds the
-/// timestamps back to whole samples. The error of `concat` is at most about 1.5 microseconds, so
-/// the rounding is exact below about 333 kHz, and the plan gives no prefix to a faster stream.
+/// `<s_k>` is the place of cut `k` behind the fill: the audio in front of it, less the earlier
+/// cuts. Part 0 starts at sample 0, so it has no `start_sample`. A part and the silence of its cut
+/// run from the end of the cut in front of it to the end of its own cut, and that is `<length>`.
+/// `<end>` is the end of the chain ([`ChainEnd`]), for the last part alone. A padded last part has
+/// no `atrim` for its end, so audio that overlaps itself keeps its length, as in a chain without
+/// cuts.
 ///
-/// `aresample` cannot convert mono to an ambisonic layout or to `binaural`, so the plan gives no
-/// prefix to a stream of such a layout (see `plan`).
-fn audio_silence_prefix(stream: &SourceAudio, index: usize, prefix: i64) -> String {
-    format!(
-        "anullsrc=r={}:cl=mono,aresample,atrim=end_sample={prefix}[q{index}]",
-        stream.sample_rate
-    )
+/// There is one fill, in front of the split. A fill in each part would hold one silence for each
+/// part at the same time (ADR 096 measurement 10).
+///
+/// `concat` gives the parts timestamps in microseconds. The `concat` of the segments pads by the
+/// timestamps that it gets, so `asettb` and `asetpts=N` number the samples again.
+fn cut_audio_chain(
+    audio: &PlannedAudio,
+    stream: &SourceAudio,
+    head: &str,
+    index: usize,
+    ticks: (i64, i64),
+    cuts: &[AudioCut],
+    end: ChainEnd,
+) -> String {
+    let (in_tick, out_tick) = ticks;
+    let count = cuts.len() + 1;
+    let labels = |name: &str| -> String {
+        (0..count)
+            .map(|part| format!("[{name}{index}_{part}]"))
+            .collect()
+    };
+    let mut chains = vec![format!(
+        "{head},asetpts='PTS-{}',{},asplit={count}{}",
+        audio_offset(in_tick, cuts),
+        audio_gap_fill(stream),
+        labels("p")
+    )];
+    // The tick where the part starts, and its place behind the fill.
+    let mut start = in_tick;
+    let mut sample = 0;
+    for (part, cut) in cuts.iter().enumerate() {
+        let next = cut.start.saturating_sub(start).saturating_add(sample);
+        let from = if part == 0 {
+            String::new()
+        } else {
+            format!("start_sample={sample}:")
+        };
+        let length = cut.end.saturating_sub(start);
+        chains.push(format!(
+            "[p{index}_{part}]atrim={from}end_sample={next},apad=whole_len={length}[q{index}_{part}]"
+        ));
+        start = cut.end;
+        sample = next;
+    }
+    let last = cuts.len();
+    chains.push(format!(
+        "[p{index}_{last}]atrim=start_sample={sample}{}[q{index}_{last}]",
+        end.filters(start, out_tick)
+    ));
+    chains.push(format!(
+        "{}concat=n={count}:v=0:a=1,asettb=1/{},asetpts=N,{}[a{index}]",
+        labels("q"),
+        stream.sample_rate,
+        audio_output_format(audio)
+    ));
+    chains.join(";")
+}
+
+/// Render the number that the `asetpts` of a chain with `cuts` subtracts from a timestamp: the In
+/// tick plus the length of each cut that ends at or before the timestamp.
+///
+/// The text is a tree of `if(gte(PTS,<end of a cut>),<later>,<earlier>)`, and each side is again
+/// such a tree with half of the cuts that remain. The commas would end the filter, so the caller
+/// puts the expression in single quotes.
+///
+/// The tree is balanced because FFmpeg refuses an expression with 100 levels or more. FFmpeg 9.1
+/// refused a sum with one term for each cut from 100 cuts on (ADR 096).
+fn audio_offset(in_tick: i64, cuts: &[AudioCut]) -> String {
+    /// `offsets` holds each offset with the first timestamp that it is for.
+    fn tree(offsets: &[(i64, i64)]) -> String {
+        if let [(_, offset)] = offsets {
+            return offset.to_string();
+        }
+        let (earlier, later) = offsets.split_at(offsets.len() / 2);
+        let first = later[0].0;
+        format!("if(gte(PTS,{first}),{},{})", tree(later), tree(earlier))
+    }
+    let mut offset = in_tick;
+    let mut offsets = vec![(in_tick, in_tick)];
+    for cut in cuts {
+        offset = offset.saturating_add(cut.end.saturating_sub(cut.start));
+        offsets.push((cut.end, offset));
+    }
+    tree(&offsets)
 }
 
 /// Render the audio chain of one segment that reads no stream: the silence of the segment,
@@ -1148,7 +1229,7 @@ fn piece_audio_chain(
                 layout.direct_input(index),
                 index,
                 ticks,
-                segment.audio_prefix,
+                &segment.audio_cuts,
                 end,
             ),
         },
@@ -1200,7 +1281,7 @@ fn concat_chain(count: usize, has_video: bool, audio_output: Option<&str>) -> St
 mod tests {
     use super::*;
     use crate::ffmpeg::export::ExportStreams;
-    use crate::ffmpeg::export::PlannedSource;
+    use crate::ffmpeg::export::{PlannedSource, MAX_AUDIO_CUTS};
     use crate::settings::{AudioChannels, Container, Quality, QualityKind};
     use crate::time::{Pts, Rational};
     use std::path::PathBuf;
@@ -1292,7 +1373,7 @@ mod tests {
             audio_out_tick: Some(audio_out_tick),
             // 25 frames per second at the time base of 1/12800: one frame is 512 ticks.
             frames: Some(u64::try_from((out_pts - in_pts) / 512).unwrap()),
-            audio_prefix: None,
+            audio_cuts: vec![],
         }
     }
 
@@ -1394,11 +1475,12 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,apad=whole_len=10584,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[v0][a0]concat=n=1:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a0]",
             )
         );
     }
@@ -1410,14 +1492,16 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
+                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
                 "[1:2]aformat=r=44100,atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a1];",
-                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a1]",
             )
         );
     }
@@ -1429,17 +1513,20 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[v0][a0][v1][a1][v2][a2]concat=n=3:v=1:a=1[vc][a];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
+                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
                 "[1:2]aformat=r=44100,atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=48000:cl=stereo[a1];",
-                "[2:1]trim=start_pts=256000:end_pts=262144,setpts=PTS-STARTPTS,fps=25/1[v2];",
+                "[2:1]trim=start_pts=256000:end_pts=262144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v2];",
                 "[2:2]aformat=r=44100,atrim=start_pts=882000:end_pts=903168,asetpts=PTS-882000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a2];",
-                "[v0][a0][v1][a1][v2][a2]concat=n=3:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a2]",
             )
         );
     }
@@ -1454,11 +1541,13 @@ mod tests {
             build_video_graph(&plan, Inputs::PerPiece),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
-                "anullsrc=r=44100:cl=mono,atrim=end_sample=10584,aformat=f=fltp:r=48000[pa0];",
-                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
-                "anullsrc=r=44100:cl=mono,atrim=end_sample=21168,aformat=f=fltp:r=48000[pa1];",
                 "[v0][pa0][v1][pa1]concat=n=2:v=1:a=1[vc][pa];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
+                "anullsrc=r=44100:cl=mono,atrim=end_sample=10584,aformat=f=fltp:r=48000[pa0];",
+                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
+                "anullsrc=r=44100:cl=mono,atrim=end_sample=21168,aformat=f=fltp:r=48000[pa1];",
                 "[pa]anullsink",
             )
         );
@@ -1466,12 +1555,14 @@ mod tests {
             build_video_graph(&plan, Inputs::PerSource),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]split=2[sv0][sv1];",
-                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
-                "anullsrc=r=44100:cl=mono,atrim=end_sample=10584,aformat=f=fltp:r=48000[pa0];",
-                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
-                "anullsrc=r=44100:cl=mono,atrim=end_sample=21168,aformat=f=fltp:r=48000[pa1];",
                 "[v0][pa0][v1][pa1]concat=n=2:v=1:a=1[vc][pa];",
+                "[0:1]split=2[sv0][sv1];",
+                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
+                "anullsrc=r=44100:cl=mono,atrim=end_sample=10584,aformat=f=fltp:r=48000[pa0];",
+                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
+                "anullsrc=r=44100:cl=mono,atrim=end_sample=21168,aformat=f=fltp:r=48000[pa1];",
                 "[pa]anullsink",
             )
         );
@@ -1513,53 +1604,284 @@ mod tests {
         );
     }
 
+    /// Give the segment `index` of `plan` the ticks `ticks` and a cut for each pair of `cuts`.
+    fn cut_segment(plan: &mut ExportPlan, index: usize, ticks: (i64, i64), cuts: &[(i64, i64)]) {
+        let segment = &mut plan.segments[index];
+        segment.audio_in_tick = Some(ticks.0);
+        segment.audio_out_tick = Some(ticks.1);
+        segment.audio_cuts = cuts
+            .iter()
+            .map(|(start, end)| AudioCut {
+                start: *start,
+                end: *end,
+            })
+            .collect();
+    }
+
+    /// A plan of `count` fixture segments whose first segment runs from tick 1000 to tick 101000
+    /// and has a cut of 20000 ticks and one of 40000 ticks.
+    fn plan_with_two_cuts(count: usize) -> ExportPlan {
+        let mut plan = fixture_plan(count);
+        let cuts = [(11_000, 31_000), (51_000, 91_000)];
+        cut_segment(&mut plan, 0, (1_000, 101_000), &cuts);
+        plan
+    }
+
     #[test]
-    fn a_silence_prefix_streams_in_front_of_the_audio_it_shifts_in_both_shapes() {
-        // Segment 1 gets 0.25 s of prefix: the silence from no input, then the audio of the
-        // stream with its timestamps moved by the prefix, joined in front of the fill.
-        let mut plan = fixture_plan(2);
-        plan.segments[1].audio_prefix = Some(11_025);
-        let per_segment = build_audio_graph(&plan, Inputs::PerPiece);
-        assert!(
-            per_segment.contains(concat!(
-                "anullsrc=r=44100:cl=mono,aresample,atrim=end_sample=11025[q1];",
-                "[1:2]aformat=r=44100,atrim=start_pts=441000:end_pts=462168,",
-                "asetpts=PTS-452025[r1];",
-                "[q1][r1]concat=n=2:v=0:a=1,asettb=1/44100,aresample=44100:first_pts=0,",
-                "apad=whole_len=21168,atrim=end_sample=21168,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a1];",
-            )),
-            "{per_segment}"
+    fn two_cuts_split_the_filled_audio_into_three_parts() {
+        // The cuts leave 40000 samples behind the fill: 10000, 20000 and 10000. Each `apad` adds
+        // the 20000 or the 40000 samples of the cut behind its part.
+        let plan = plan_with_two_cuts(1);
+        assert_eq!(
+            build_audio_graph(&plan, Inputs::PerPiece),
+            concat!(
+                "color=s=2x2:r=25/1,trim=end_frame=6[pv0];",
+                "[0:2]aformat=r=44100,atrim=start_pts=1000:end_pts=101000,",
+                "asetpts='PTS-if(gte(PTS,31000),if(gte(PTS,91000),61000,21000),1000)',",
+                "aresample=44100:first_pts=0,asplit=3[p0_0][p0_1][p0_2];",
+                "[p0_0]atrim=end_sample=10000,apad=whole_len=30000[q0_0];",
+                "[p0_1]atrim=start_sample=10000:end_sample=30000,apad=whole_len=60000[q0_1];",
+                "[p0_2]atrim=start_sample=30000,",
+                "apad=whole_len=10000,atrim=end_sample=10000,asetpts=N[q0_2];",
+                "[q0_0][q0_1][q0_2]concat=n=3:v=0:a=1,asettb=1/44100,asetpts=N,",
+                "aformat=f=fltp:r=48000:cl=stereo[a0];",
+                "[pv0][a0]concat=n=1:v=1:a=1[pv][a]",
+            )
         );
-        let single = build_audio_graph(&plan, Inputs::PerSource);
+        // A plan that keeps the layout of the source names no layout behind the cuts either.
+        let mut source_layout = plan;
+        source_layout.audio.as_mut().unwrap().output_layout = None;
+        let graph = build_audio_graph(&source_layout, Inputs::PerPiece);
         assert!(
-            single.contains(concat!(
-                "anullsrc=r=44100:cl=mono,aresample,atrim=end_sample=11025[q1];",
-                "[sa1]atrim=start_pts=441000:end_pts=462168,asetpts=PTS-452025[r1];",
-                "[q1][r1]concat=n=2:v=0:a=1,asettb=1/44100,aresample=44100:first_pts=0,",
-            )),
-            "{single}"
-        );
-        // Segment 0 has none, and its chain is the chain without a prefix.
-        assert!(per_segment.contains("asetpts=PTS-511560,aresample=44100:first_pts=0,"));
-        // The graph without video takes the same prefix, with its own end.
-        plan.video = None;
-        let audio_only = build_filter_graph(&plan, Inputs::PerPiece);
-        assert!(
-            audio_only.contains(concat!(
-                "[q1][r1]concat=n=2:v=0:a=1,asettb=1/44100,aresample=44100:first_pts=0,",
-                "apad=whole_len=21168,asetpts=N,aformat=f=fltp:r=48000:cl=stereo[a1]",
-            )),
-            "{audio_only}"
+            graph.contains("asettb=1/44100,asetpts=N,aformat=f=fltp:r=48000[a0];"),
+            "{graph}"
         );
     }
 
     #[test]
-    fn a_prefix_moves_a_negative_in_tick_by_its_length() {
+    fn the_cuts_of_one_segment_leave_the_other_chains_as_they_were() {
+        // With one input for both segments, the chain with cuts starts behind `asplit`, and the
+        // splitter pins the rate. The next segment has no cut.
+        let graph = build_audio_graph(&plan_with_two_cuts(2), Inputs::PerSource);
+        assert!(
+            graph.starts_with("[0:2]aformat=r=44100,asplit=2[sa0][sa1];"),
+            "{graph}"
+        );
+        assert!(
+            graph.contains(concat!(
+                "[sa0]atrim=start_pts=1000:end_pts=101000,",
+                "asetpts='PTS-if(gte(PTS,31000),if(gte(PTS,91000),61000,21000),1000)',",
+                "aresample=44100:first_pts=0,asplit=3[p0_0][p0_1][p0_2];",
+            )),
+            "{graph}"
+        );
+        let uncut = build_audio_graph(&fixture_plan(2), Inputs::PerSource);
+        let behind = |graph: &str| graph[graph.find("[pv1];").unwrap()..].to_owned();
+        assert_eq!(behind(&graph), behind(&uncut));
+        assert!(!behind(&graph).contains("[p1_0]"));
+    }
+
+    #[test]
+    fn two_cut_segments_of_one_input_keep_the_gain_and_the_layout_of_an_export_without_video() {
+        let mut plan = plan_with_two_cuts(2);
+        cut_segment(&mut plan, 1, (200_000, 260_000), &[(212_000, 242_000)]);
+        plan.video = None;
+        let audio = plan.audio.as_mut().unwrap();
+        audio.output_channels = AudioChannels::Source;
+        audio.output_layout = Some("5.1".to_owned());
+        audio.gain_tenths_db = -10;
+        assert_eq!(
+            build_filter_graph(&plan, Inputs::PerSource),
+            concat!(
+                "[0:2]aformat=r=44100,asplit=2[sa0][sa1];",
+                "[sa0]atrim=start_pts=1000:end_pts=101000,",
+                "asetpts='PTS-if(gte(PTS,31000),if(gte(PTS,91000),61000,21000),1000)',",
+                "aresample=44100:first_pts=0,asplit=3[p0_0][p0_1][p0_2];",
+                "[p0_0]atrim=end_sample=10000,apad=whole_len=30000[q0_0];",
+                "[p0_1]atrim=start_sample=10000:end_sample=30000,apad=whole_len=60000[q0_1];",
+                "[p0_2]atrim=start_sample=30000,apad=whole_len=10000,asetpts=N[q0_2];",
+                "[q0_0][q0_1][q0_2]concat=n=3:v=0:a=1,asettb=1/44100,asetpts=N,",
+                "aformat=f=fltp:r=48000:cl=5.1[a0];",
+                "[sa1]atrim=start_pts=200000:end_pts=260000,",
+                "asetpts='PTS-if(gte(PTS,242000),230000,200000)',",
+                "aresample=44100:first_pts=0,asplit=2[p1_0][p1_1];",
+                "[p1_0]atrim=end_sample=12000,apad=whole_len=42000[q1_0];",
+                "[p1_1]atrim=start_sample=12000,apad=whole_len=18000,asetpts=N[q1_1];",
+                "[q1_0][q1_1]concat=n=2:v=0:a=1,asettb=1/44100,asetpts=N,",
+                "aformat=f=fltp:r=48000:cl=5.1[a1];",
+                "[a0][a1]concat=n=2:v=0:a=1[ac];[ac]volume=-1.0dB[a]",
+            )
+        );
+    }
+
+    #[test]
+    fn the_last_part_ends_as_a_chain_without_cuts_ends() {
+        // An export without video pads the audio and does not cut it, so audio that overlaps itself
+        // keeps its length.
+        let mut plan = plan_with_two_cuts(1);
+        plan.video = None;
+        let graph = build_filter_graph(&plan, Inputs::PerPiece);
+        assert!(
+            graph.contains(concat!(
+                "[p0_1]atrim=start_sample=10000:end_sample=30000,apad=whole_len=60000[q0_1];",
+                "[p0_2]atrim=start_sample=30000,apad=whole_len=10000,asetpts=N[q0_2];",
+            )),
+            "{graph}"
+        );
+        // In the graph of one process with video, `concat` pads each segment but the last.
+        let graph = build_filter_graph(&plan_with_two_cuts(2), Inputs::PerPiece);
+        assert!(
+            graph.contains("[p0_2]atrim=start_sample=30000[q0_2];"),
+            "{graph}"
+        );
+    }
+
+    #[test]
+    fn a_cut_below_zero_keeps_its_sign_inside_the_offset() {
         let mut plan = fixture_plan(1);
-        plan.segments[0].audio_in_tick = Some(-20_000);
-        plan.segments[0].audio_prefix = Some(5_000);
-        assert!(build_audio_graph(&plan, Inputs::PerPiece).contains("asetpts=PTS+15000[r0]"));
+        cut_segment(&mut plan, 0, (-20_000, 50_000), &[(-9_000, -4_000)]);
+        let graph = build_audio_graph(&plan, Inputs::PerPiece);
+        assert!(
+            graph.contains(concat!(
+                "atrim=start_pts=-20000:end_pts=50000,",
+                "asetpts='PTS-if(gte(PTS,-4000),-15000,-20000)',",
+            )),
+            "{graph}"
+        );
+        assert!(
+            graph.contains("[p0_0]atrim=end_sample=11000,apad=whole_len=16000[q0_0];"),
+            "{graph}"
+        );
+    }
+
+    #[test]
+    fn the_labels_of_a_cut_segment_take_its_number_and_not_the_number_of_its_input() {
+        // The first piece has no audio stream, so the audio process opens no input for it. The
+        // second piece reads input 0.
+        let mut plan = two_source_plan();
+        plan.segments.remove(0);
+        let (start, end) = (
+            plan.segments[1].audio_in_tick.unwrap(),
+            plan.segments[1].audio_out_tick.unwrap(),
+        );
+        let cut = (start + 12_000, start + 30_000);
+        cut_segment(&mut plan, 1, (start, end), &[cut]);
+        let graph = build_audio_graph(&plan, Inputs::PerPiece);
+        assert!(
+            graph.contains(&format!(
+                "[0:1]aformat=r=48000,atrim=start_pts={start}:end_pts={end},"
+            )),
+            "{graph}"
+        );
+        assert!(
+            graph.contains("[p1_0]atrim=end_sample=12000,apad=whole_len=30000[q1_0];"),
+            "{graph}"
+        );
+        assert!(graph.contains("[q1_0][q1_1]concat=n=2:v=0:a=1,"), "{graph}");
+    }
+
+    /// `count` cuts inside a segment that starts at `in_tick`, with lengths and distances that
+    /// differ, and the Out tick behind them.
+    fn varied_cuts(in_tick: i64, count: i64) -> (Vec<(i64, i64)>, i64) {
+        let mut tick = in_tick;
+        let cuts = (0..count)
+            .map(|index| {
+                let start = tick + 1 + index * 7_919 % 1_009;
+                let end = start + 1 + index * 104_729 % 2_003;
+                tick = end;
+                (start, end)
+            })
+            .collect();
+        (cuts, tick + 17)
+    }
+
+    #[test]
+    fn the_parts_of_a_cut_segment_add_up_to_its_length() {
+        /// The number behind each `name` of `text`, in the order of the text.
+        fn numbers(text: &str, name: &str) -> Vec<i64> {
+            text.split(name)
+                .skip(1)
+                .map(|rest| {
+                    let digits = rest.find(|c: char| !c.is_ascii_digit());
+                    rest[..digits.unwrap_or(rest.len())].parse().unwrap()
+                })
+                .collect()
+        }
+        for count in 1..=40 {
+            for in_tick in [-50_000, 0, 441_000] {
+                let (cuts, out_tick) = varied_cuts(in_tick, count);
+                let mut plan = fixture_plan(1);
+                cut_segment(&mut plan, 0, (in_tick, out_tick), &cuts);
+                plan.video = None;
+                let graph = build_filter_graph(&plan, Inputs::PerPiece);
+                let lengths = numbers(&graph, "whole_len=");
+                assert_eq!(lengths.len(), cuts.len() + 1);
+                assert_eq!(lengths.iter().sum::<i64>(), out_tick - in_tick, "{graph}");
+                // Each part starts where the part in front of it ends, and its pad adds its cut.
+                let ends = numbers(&graph, "end_sample=");
+                assert_eq!(numbers(&graph, "start_sample="), ends, "{graph}");
+                let mut start = 0;
+                for ((cut, end), length) in cuts.iter().zip(ends).zip(lengths) {
+                    assert_eq!(length, end - start + cut.1 - cut.0, "{graph}");
+                    start = end;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_offset_of_the_most_cuts_of_one_segment_stays_far_from_the_depth_that_ffmpeg_refuses() {
+        /// The value of the expression at the start of `text` for the timestamp `pts`, and the text
+        /// behind the expression.
+        fn value(text: &str, pts: i64) -> (i64, &str) {
+            let Some(rest) = text.strip_prefix("if(gte(PTS,") else {
+                let end = text.find([',', ')']).unwrap_or(text.len());
+                return (text[..end].parse().unwrap(), &text[end..]);
+            };
+            let (first, rest) = rest.split_once("),").unwrap();
+            let (later, rest) = value(rest, pts);
+            let (earlier, rest) = value(rest.strip_prefix(',').unwrap(), pts);
+            let chosen = if pts >= first.parse().unwrap() {
+                later
+            } else {
+                earlier
+            };
+            (chosen, rest.strip_prefix(')').unwrap())
+        }
+        // 256 cuts of rule 3, and one at the In point.
+        let most = i64::try_from(MAX_AUDIO_CUTS).unwrap() + 1;
+        for count in [1, 2, 3, 100, most] {
+            let (pairs, _) = varied_cuts(-1_000, count);
+            let mut plan = fixture_plan(1);
+            cut_segment(&mut plan, 0, (-1_000, 0), &pairs);
+            let text = audio_offset(-1_000, &plan.segments[0].audio_cuts);
+            let (mut depth, mut deepest) = (0, 0);
+            for character in text.chars() {
+                match character {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                deepest = deepest.max(depth);
+            }
+            // FFmpeg refuses 100 levels.
+            assert!(deepest <= 10, "{count} cuts: {deepest} levels");
+            // Each cut that ends at or before a timestamp moves it.
+            let offset = |pts: i64| -> i64 {
+                let taken = pairs.iter().filter(|(_, end)| *end <= pts);
+                -1_000 + taken.map(|(start, end)| end - start).sum::<i64>()
+            };
+            assert_eq!(value(&text, -1_000), (-1_000, ""));
+            for (start, end) in &pairs {
+                for pts in [*start, end - 1, *end] {
+                    assert_eq!(
+                        value(&text, pts),
+                        (offset(pts), ""),
+                        "{count} cuts at {pts}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1612,13 +1934,15 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "anullsrc=r=44100:cl=stereo,atrim=end_sample=10584,",
                 "aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
+                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
                 "anullsrc=r=44100:cl=stereo,atrim=end_sample=21168,",
-                "aformat=f=fltp:r=48000:cl=stereo[a1];",
-                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a1]",
             )
         );
     }
@@ -1630,14 +1954,16 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
+                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
                 "[0:1]split=2[sv0][sv1];",
-                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "anullsrc=r=44100:cl=5.1(side),atrim=end_sample=10584,",
                 "aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
+                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
                 "anullsrc=r=44100:cl=5.1(side),atrim=end_sample=21168,",
-                "aformat=f=fltp:r=48000:cl=stereo[a1];",
-                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a1]",
             )
         );
     }
@@ -1689,16 +2015,18 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
+                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
                 "[0:1]split=2[sv0][sv1];",
                 "[0:2]aformat=r=44100,asplit=2[sa0][sa1];",
-                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[sa0]atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
+                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
                 "[sa1]atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a1];",
-                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a1]",
             )
         );
     }
@@ -1710,19 +2038,22 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
+                "[v0][a0][v1][a1][v2][a2]concat=n=3:v=1:a=1[vc][a];",
                 "[0:1]split=3[sv0][sv1][sv2];",
                 "[0:2]aformat=r=44100,asplit=3[sa0][sa1][sa2];",
-                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[sa0]atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
+                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
                 "[sa1]atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=48000:cl=stereo[a1];",
-                "[sv2]trim=start_pts=256000:end_pts=262144,setpts=PTS-STARTPTS,fps=25/1[v2];",
+                "[sv2]trim=start_pts=256000:end_pts=262144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v2];",
                 "[sa2]atrim=start_pts=882000:end_pts=903168,asetpts=PTS-882000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a2];",
-                "[v0][a0][v1][a1][v2][a2]concat=n=3:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a2]",
             )
         );
     }
@@ -1814,11 +2145,12 @@ mod tests {
             build_filter_graph(&plan, Inputs::PerPiece),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[0:2]aformat=r=32000,atrim=start_pts=371200:end_pts=378880,asetpts=PTS-371200,",
                 "aresample=32000:first_pts=0,apad=whole_len=7680,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[v0][a0]concat=n=1:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a0]",
             )
         );
         // An input of one piece feeds its chains directly, so one input for the source renders
@@ -1859,30 +2191,34 @@ mod tests {
             build_filter_graph(&plan, Inputs::PerPiece),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=44100:cl=stereo[a0];",
-                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
+                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
                 "[1:2]aformat=r=44100,atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
-                "aformat=f=fltp:r=44100:cl=stereo[a1];",
-                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=44100:cl=stereo[a1]",
             )
         );
         assert_eq!(
             build_filter_graph(&plan, Inputs::PerSource),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
+                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
                 "[0:1]split=2[sv0][sv1];",
                 "[0:2]aformat=r=44100,asplit=2[sa0][sa1];",
-                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[sa0]atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=44100:cl=stereo[a0];",
-                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
+                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
                 "[sa1]atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
-                "aformat=f=fltp:r=44100:cl=stereo[a1];",
-                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=44100:cl=stereo[a1]",
             )
         );
         assert!(!build_filter_graph(&plan, Inputs::PerPiece).contains("48000"));
@@ -1898,30 +2234,34 @@ mod tests {
             build_filter_graph(&plan, Inputs::PerPiece),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=44100[a0];",
-                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
+                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
                 "[1:2]aformat=r=44100,atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
-                "aformat=f=fltp:r=44100[a1];",
-                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=44100[a1]",
             )
         );
         assert_eq!(
             build_filter_graph(&plan, Inputs::PerSource),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
+                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
                 "[0:1]split=2[sv0][sv1];",
                 "[0:2]aformat=r=44100,asplit=2[sa0][sa1];",
-                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[sa0]atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=44100[a0];",
-                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
+                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
                 "[sa1]atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
-                "aformat=f=fltp:r=44100[a1];",
-                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=44100[a1]",
             )
         );
 
@@ -1931,7 +2271,7 @@ mod tests {
         for shape in [Inputs::PerPiece, Inputs::PerSource] {
             let graph = build_filter_graph(&fixed_rate, shape);
             assert!(!graph.contains("cl="), "{graph}");
-            assert!(graph.contains(",aformat=f=fltp:r=96000[a0];"), "{graph}");
+            assert!(graph.ends_with(",aformat=f=fltp:r=96000[a0]"), "{graph}");
         }
     }
 
@@ -1942,11 +2282,12 @@ mod tests {
             build_filter_graph(&plan, Inputs::PerPiece),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,apad=whole_len=10584,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=mono[a0];",
-                "[v0][a0]concat=n=1:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=mono[a0]",
             )
         );
         // An input of one piece feeds its chains directly, so one input for the source renders
@@ -1996,9 +2337,11 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
-                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
-                "[v0][v1]concat=n=2:v=1:a=0[vc]",
+                "[v0][v1]concat=n=2:v=1:a=0[vc];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
+                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1]",
             )
         );
     }
@@ -2016,10 +2359,12 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
+                "[v0][v1]concat=n=2:v=1:a=0[vc];",
                 "[0:1]split=2[sv0][sv1];",
-                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
-                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
-                "[v0][v1]concat=n=2:v=1:a=0[vc]",
+                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
+                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1]",
             )
         );
         assert!(!graph.contains("asplit"));
@@ -2205,16 +2550,20 @@ mod tests {
     fn video_only_from_the_planner_renders_no_audio_in_both_shapes_with_and_without_source_audio() {
         let input_per_segment = concat!(
             "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-            "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
-            "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
-            "[v0][v1]concat=n=2:v=1:a=0[vc]",
+            "[v0][v1]concat=n=2:v=1:a=0[vc];",
+            "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+            "format=yuv420p,fps=25/1[v0];",
+            "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+            "format=yuv420p,fps=25/1[v1]",
         );
         let single_input = concat!(
             "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
+            "[v0][v1]concat=n=2:v=1:a=0[vc];",
             "[0:1]split=2[sv0][sv1];",
-            "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
-            "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
-            "[v0][v1]concat=n=2:v=1:a=0[vc]",
+            "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+            "format=yuv420p,fps=25/1[v0];",
+            "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+            "format=yuv420p,fps=25/1[v1]",
         );
         // A video-only export of a source with audio, of a source without it, and an export of
         // both parts from a source without audio all render the one silent graph.
@@ -2351,11 +2700,12 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,apad=whole_len=10584,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[v0][a0]concat=n=1:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a0]",
             )
         );
         assert!(!graph.contains("scale="), "{graph}");
@@ -2373,13 +2723,13 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
+                "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
                 "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
                 "scale=1920:1080:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1,",
-                "pad=1920:1080:0:0,fps=25/1[v0];",
+                "pad=1920:1080:0:0,format=yuv420p,fps=25/1[v0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,apad=whole_len=10584,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[v0][a0]concat=n=1:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a0]",
             )
         );
         assert!(
@@ -2398,11 +2748,12 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=30000/1001[v0];",
+                "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=30000/1001[v0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,apad=whole_len=10584,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[v0][a0]concat=n=1:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a0]",
             )
         );
         // 30000/1001 has no terminating decimal expansion, so any rounded spelling of it
@@ -2422,11 +2773,12 @@ mod tests {
             build_filter_graph(&plan, Inputs::PerPiece),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:2]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
+                "[0:2]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[0:5]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,apad=whole_len=10584,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[v0][a0]concat=n=1:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a0]",
             )
         );
         // An input of one piece feeds its chains directly, so one input for the source renders
@@ -2475,61 +2827,107 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_pixel_format_chain_is_the_first_chain_of_every_graph() {
-        // The two rules `video_output_format` holds, swept rather than pinned. No segment chain
-        // carries a `format`, because a filter in each chain costs its bytes once for each
-        // segment, against a command-line budget that `arguments.rs` measures at the segment cap.
-        // And the one `format` chain is the first chain of the graph text: ffmpeg negotiates
-        // pixel formats in text order, and at the end of the graph the same chain converts a
-        // segment twice when segments decode to different formats. Like the guard above, this
-        // still fails if every pinned string is updated to match a regression.
+    /// Each graph with real video of the fixture plans, with its plan: the graph of one process and
+    /// the graph of the encoder of ADR 043, for one to three pieces, with a fit step, without
+    /// audio, and with generated silence, in both shapes.
+    fn every_graph_with_video() -> Vec<(ExportPlan, String)> {
         let mut scaled = fixture_plan(3);
         fit_to(&mut scaled, 1280, 720);
-        let mut silent = fixture_plan(3);
-        silent.audio = None;
-        for segment in &mut silent.segments {
+        let mut mute = fixture_plan(3);
+        mute.audio = None;
+        for segment in &mut mute.segments {
             segment.audio_in_tick = None;
             segment.audio_out_tick = None;
         }
+        let mut silent = fixture_plan(2);
+        silent.sources[0]
+            .audio
+            .as_mut()
+            .expect("fixture stream")
+            .silence_layout = Some("stereo".to_owned());
 
+        let mut graphs = Vec::new();
         for plan in [
             fixture_plan(1),
             fixture_plan(2),
             fixture_plan(3),
             scaled,
+            mute,
             silent,
         ] {
             for shape in [Inputs::PerPiece, Inputs::PerSource] {
-                let graph = build_filter_graph(&plan, shape);
-                assert!(
-                    !graph.contains(",format="),
-                    "a chain carries a format in {graph}"
-                );
-                assert_eq!(graph.matches("format=yuv420p").count(), 1, "{graph}");
-                // The graph option of the scaler flags stands in front of it, as the graph syntax
-                // requires; it is no chain.
-                assert_eq!(
-                    graph.split(';').next(),
-                    Some("sws_flags=lanczos+accurate_rnd+full_chroma_int"),
-                    "{graph}"
-                );
-                assert_eq!(
-                    graph.split(';').nth(1),
-                    Some("[vc]format=yuv420p[v]"),
-                    "{graph}"
-                );
-                // `[vc]` joins exactly two filters: `concat` writes it, the format reads it.
-                assert_eq!(graph.matches("[vc]").count(), 2, "{graph}");
-                assert_eq!(graph.matches("[v]").count(), 1, "{graph}");
+                graphs.push((plan.clone(), build_filter_graph(&plan, shape)));
+                if plan.separate_audio_process() {
+                    graphs.push((plan.clone(), build_video_graph(&plan, shape)));
+                }
+            }
+        }
+        graphs
+    }
+
+    #[test]
+    fn the_format_chain_and_the_concat_open_every_graph_with_video() {
+        // The order that `video_output_format` explains, swept rather than pinned. With the
+        // `concat` at the end of the text, ffmpeg 9.1 converted a source of another matrix or range
+        // behind `fps`, where each repeated picture becomes a picture of its own (ADR 096). ffmpeg
+        // negotiates these two since version 7.0. Like the guard above, this still fails if every
+        // pinned string is updated to match a regression.
+        for (plan, graph) in every_graph_with_video() {
+            let chains: Vec<&str> = graph.split(';').collect();
+            // The graph option of the scaler flags stands in front, as the graph syntax requires;
+            // it is no chain.
+            assert_eq!(
+                chains[0], "sws_flags=lanczos+accurate_rnd+full_chroma_int",
+                "{graph}"
+            );
+            assert_eq!(chains[1], "[vc]format=yuv420p[v]", "{graph}");
+            let count = plan.segments.len();
+            assert!(chains[2].starts_with("[v0]"), "{graph}");
+            assert!(
+                chains[2].contains(&format!("concat=n={count}:v=1:")),
+                "{graph}"
+            );
+            // `[vc]` joins exactly two filters: `concat` writes it, the format reads it.
+            assert!(chains[2].contains("[vc]"), "{graph}");
+            assert_eq!(graph.matches("[vc]").count(), 2, "{graph}");
+            assert_eq!(graph.matches("[v]").count(), 1, "{graph}");
+            assert_eq!(graph.matches("concat=").count(), 1, "{graph}");
+        }
+    }
+
+    #[test]
+    fn every_video_chain_names_the_pixel_format_right_in_front_of_fps() {
+        // The filter pins the pixel format in front of `fps`. A converter behind `fps` converts
+        // each picture that `fps` repeats through a gap of the video, and all of them wait in the
+        // graph (ADR 096). The filter follows the fit step, so the `scale` of that step converts to
+        // the format itself, and `setpts` in a chain with no fit step.
+        for (plan, graph) in every_graph_with_video() {
+            let fitted = plan.sources[0].fit.is_some();
+            let chains: Vec<&str> = graph
+                .split(';')
+                .filter(|chain| chain.contains("]trim=start_pts="))
+                .collect();
+            assert_eq!(chains.len(), plan.segments.len(), "{graph}");
+            for (index, chain) in chains.iter().enumerate() {
+                let filters: Vec<&str> = chain.split(',').collect();
+                let [.., in_front, format, fps] = filters.as_slice() else {
+                    panic!("a short chain: {chain}");
+                };
+                assert_eq!(*format, "format=yuv420p", "{chain}");
+                assert_eq!(*fps, format!("fps=25/1[v{index}]"), "{chain}");
+                let expected = if fitted {
+                    "pad=1280:720:0:0"
+                } else {
+                    "setpts=PTS-STARTPTS"
+                };
+                assert_eq!(*in_front, expected, "{chain}");
+                assert_eq!(chain.matches("format=").count(), 1, "{chain}");
             }
         }
     }
 
     #[test]
     fn the_format_behind_concat_renders_the_pixel_format_it_is_given() {
-        // One parameter carries the pixel format, so a preset value reaches the graph through
-        // this function alone.
         assert_eq!(video_output_format("yuv420p"), "[vc]format=yuv420p[v]");
         assert_eq!(video_output_format("p010le"), "[vc]format=p010le[v]");
         assert_eq!(
@@ -2539,10 +2937,9 @@ mod tests {
     }
 
     #[test]
-    fn the_planned_pixel_format_reaches_the_first_chain_and_nowhere_else() {
-        // The preset value replaces the constant of ADR 014's template, and the chain that
-        // carries it stays the first chain of the graph (measurement 19), in both shapes and
-        // with or without `scale`.
+    fn the_planned_pixel_format_reaches_the_first_chain_and_each_video_chain() {
+        // The preset value replaces the constant of ADR 014's template, in both shapes and with or
+        // without `scale`.
         for format in ["p010le", "yuv420p10le", "nv12"] {
             let mut scaled = fixture_plan(3);
             fit_to(&mut scaled, 1280, 720);
@@ -2552,20 +2949,19 @@ mod tests {
                     let graph = build_filter_graph(&plan, shape);
                     let first = format!("[vc]format={format}[v]");
                     assert_eq!(graph.split(';').nth(1), Some(first.as_str()), "{graph}");
-                    assert_eq!(graph.matches("[vc]format=").count(), 1, "{graph}");
-                    assert!(!graph.contains(",format="), "{graph}");
-                    assert!(!graph.contains("format=yuv420p["), "{graph}");
+                    assert_eq!(
+                        graph.matches(&format!(",format={format},fps=")).count(),
+                        plan.segments.len(),
+                        "{graph}"
+                    );
 
                     // Nothing else in the graph moves: the graph of the default format, with
-                    // the one name replaced, is the same string.
+                    // the name replaced, is the same string.
                     let mut default = plan.clone();
                     video_mut(&mut default).pixel_format = "yuv420p".to_owned();
+                    let default = build_filter_graph(&default, shape);
                     assert_eq!(
-                        build_filter_graph(&default, shape).replacen(
-                            "format=yuv420p",
-                            &format!("format={format}"),
-                            1
-                        ),
+                        default.replace("format=yuv420p", &format!("format={format}")),
                         graph
                     );
                 }
@@ -2622,7 +3018,7 @@ mod tests {
                         .collect();
                     assert_eq!(video_chains.len(), count, "{graph}");
                     for chain in video_chains {
-                        assert!(chain.contains(",setpts=PTS-STARTPTS,fps="), "{chain}");
+                        assert!(chain.contains(",setpts=PTS-STARTPTS,format="), "{chain}");
                     }
                 }
             }
@@ -2815,7 +3211,7 @@ mod tests {
                 audio_in_tick: Some(ticks.0),
                 audio_out_tick: Some(ticks.1),
                 frames: Some(60),
-                audio_prefix: None,
+                audio_cuts: vec![],
             }
         };
         ExportPlan {
@@ -2876,15 +3272,18 @@ mod tests {
             build_video_graph(&plan, Inputs::PerPiece),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:0]trim=start_pts=900000:end_pts=990000,setpts=PTS-STARTPTS,fps=60/1[v0];",
+                "[v0][pa0][v1][pa1][v2][pa2]concat=n=3:v=1:a=1[vc][pa];",
+                "[0:0]trim=start_pts=900000:end_pts=990000,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=60/1[v0];",
                 "anullsrc=r=48000:cl=mono,atrim=end_sample=48000,aformat=f=fltp:r=44100[pa0];",
                 "[1:1]trim=start_pts=0:end_pts=90000,setpts=PTS-STARTPTS,",
                 "scale=608:1080:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1,",
-                "pad=1920:1080:656:0,fps=60/1[v1];",
+                "pad=1920:1080:656:0,format=yuv420p,fps=60/1[v1];",
                 "anullsrc=r=44100:cl=mono,atrim=end_sample=44100,aformat=f=fltp:r=44100[pa1];",
-                "[2:0]trim=start_pts=0:end_pts=90000,setpts=PTS-STARTPTS,fps=60/1[v2];",
+                "[2:0]trim=start_pts=0:end_pts=90000,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=60/1[v2];",
                 "anullsrc=r=48000:cl=mono,atrim=end_sample=48000,aformat=f=fltp:r=44100[pa2];",
-                "[v0][pa0][v1][pa1][v2][pa2]concat=n=3:v=1:a=1[vc][pa];[pa]anullsink",
+                "[pa]anullsink",
             )
         );
         // One input for each source, in the order of its first piece. The input of two pieces is
@@ -2893,16 +3292,19 @@ mod tests {
             build_video_graph(&plan, Inputs::PerSource),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
+                "[v0][pa0][v1][pa1][v2][pa2]concat=n=3:v=1:a=1[vc][pa];",
                 "[0:0]split=2[sv0][sv2];",
-                "[sv0]trim=start_pts=900000:end_pts=990000,setpts=PTS-STARTPTS,fps=60/1[v0];",
+                "[sv0]trim=start_pts=900000:end_pts=990000,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=60/1[v0];",
                 "anullsrc=r=48000:cl=mono,atrim=end_sample=48000,aformat=f=fltp:r=44100[pa0];",
                 "[1:1]trim=start_pts=0:end_pts=90000,setpts=PTS-STARTPTS,",
                 "scale=608:1080:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1,",
-                "pad=1920:1080:656:0,fps=60/1[v1];",
+                "pad=1920:1080:656:0,format=yuv420p,fps=60/1[v1];",
                 "anullsrc=r=44100:cl=mono,atrim=end_sample=44100,aformat=f=fltp:r=44100[pa1];",
-                "[sv2]trim=start_pts=0:end_pts=90000,setpts=PTS-STARTPTS,fps=60/1[v2];",
+                "[sv2]trim=start_pts=0:end_pts=90000,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=60/1[v2];",
                 "anullsrc=r=48000:cl=mono,atrim=end_sample=48000,aformat=f=fltp:r=44100[pa2];",
-                "[v0][pa0][v1][pa1][v2][pa2]concat=n=3:v=1:a=1[vc][pa];[pa]anullsink",
+                "[pa]anullsink",
             )
         );
     }

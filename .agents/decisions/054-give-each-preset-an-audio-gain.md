@@ -4,7 +4,7 @@
 - Date: 2026-10-28
 - Deciders: capric98
 - Amends: ADR 013, ADR 014, ADR 023, ADR 040, ADR 041
-- Amended by: ADR 055, ADR 061
+- Amended by: ADR 055, ADR 061, ADR 096
 
 ## Context
 
@@ -146,7 +146,8 @@ This record does not add `loudnorm`. A later record that adds it must meet these
   `concat` and after the final `aformat`, not the whole source file.
 - The analysis decodes all the audio of the pieces. It belongs in the run stage, not in the
   preparation. The preparation has a time limit of 30 s for each child process, and one limit
-  for the whole preparation of 180 s multiplied by the number of sources (ADR 050).
+  for the whole preparation of 180 s multiplied by the number of sources (ADR 050). (Changed on
+  2026-12-23: the read of the audio gaps has a longer limit of its own, ADR 096.)
 - The export must control the analysis process as it controls its other processes: cancel,
   exit, and the constructor without a console (ADR 016, ADR 017, ADR 018).
 - The FFmpeg documentation says that `loudnorm` resamples to 192 kHz inside the filter. After

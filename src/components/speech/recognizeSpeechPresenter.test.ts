@@ -255,9 +255,6 @@ describe("the catalog keys of the dialog", () => {
       "utf8",
     );
     const pieces = /\npub const MAX_EXPORT_PIECES: usize = (\d+);\n/.exec(source);
-    const silence = /\npub const MAX_HELD_AUDIO_SILENCE_SECONDS: i64 = (\d+);\n/.exec(
-      source,
-    );
     const inputs = /\npub const MAX_EXPORT_INPUTS: usize = (\d+);\n/.exec(
       readFileSync(
         fileURLToPath(
@@ -267,7 +264,6 @@ describe("the catalog keys of the dialog", () => {
       ),
     );
     expect(pieces).not.toBeNull();
-    expect(silence).not.toBeNull();
     expect(inputs).not.toBeNull();
     for (const catalog of [en, zhCN]) {
       expect(catalog.speechRecognitionError.piecesOutOfOrder).toContain(
@@ -276,16 +272,13 @@ describe("the catalog keys of the dialog", () => {
       expect(catalog.speechRecognitionError.tooManySegments).toContain(
         ` ${pieces![1]} `,
       );
-      expect(catalog.speechRecognitionError.audioGapTooLong).toContain(
-        ` ${silence![1]} `,
-      );
     }
-    // The message of a gap that ADR 091 gives: a gap, or silence that QuipClip keeps in memory.
+    // The message of the gaps that ADR 096 gives.
     expect(en.speechRecognitionError.audioGapTooLong).toBe(
-      "The audio of this video has a gap of more than 60 seconds, or more than 60 seconds of silence that QuipClip must keep in memory. So QuipClip cannot recognize this video.",
+      "The audio of this video has too many long gaps. So QuipClip cannot recognize this video.",
     );
     expect(zhCN.speechRecognitionError.audioGapTooLong).toBe(
-      "此视频的音频中有超过 60 秒的中断，或 QuipClip 需要在内存中保留超过 60 秒的静音。因此 QuipClip 无法识别此视频。",
+      "此视频的音频中有过多较长的中断。因此 QuipClip 无法识别此视频。",
     );
   });
 

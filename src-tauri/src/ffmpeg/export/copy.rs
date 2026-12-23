@@ -92,10 +92,10 @@ pub const COPY_MAX_EDGE_MILLISECONDS: i64 = 60;
 /// The copy keeps the packets that start inside the segment. A segment shorter than the distance
 /// between two packet starts can hold none, and the copy then writes a stream without packets: the
 /// encoder stops at the end of its pipe before any video, and a file without video holds no stream
-/// (ADR 048). The rules of [`decide`] leave at most two frames between the In point and the next
-/// packet start, one frame in front of the first frame of the read and one gap of one frame, so
-/// three frames always hold a packet start. One frame of video at 24 to 60 frames per second is
-/// shorter than three frames of every codec of [`COPYABLE_AUDIO`].
+/// (ADR 048). With the rules of [`decide`], the next packet starts at most one of the longest frame
+/// and [`FINE_GAP_MILLISECONDS`] after the In point. So three frames hold a packet start when the
+/// longest frame lasts more than 1 ms. The shortest packet of [`COPYABLE_AUDIO`] is the 2.5 ms of
+/// Opus. Only a frame that the end of a stream cuts can be shorter.
 pub const SHORT_SEGMENT_PACKETS: i64 = 3;
 
 /// Why a plan encodes the audio that the request asked it to copy.
@@ -116,15 +116,16 @@ pub enum CopyRefusal {
     /// A boundary of the segment is not a time, or the In point lies before zero, where an output
     /// `-ss` was not measured.
     Boundary,
-    /// The read of the frames inside the segment found none, or failed. Nothing then shows that
-    /// the stream holds packets to copy there.
+    /// The read of the frames in front of the segment and inside it found none, or failed. Nothing
+    /// then shows that the stream holds packets to copy there.
     NoFrames,
     /// The segment lasts less than [`SHORT_SEGMENT_PACKETS`] of the longest frame of the read, and
     /// may hold no packet start to copy.
     ShortSegment,
-    /// The audio starts after the In point.
+    /// The audio starts after the In point, or starts again after a gap at the In point, by more
+    /// than the plan accepts.
     LateStart,
-    /// The audio has a gap inside the segment.
+    /// The audio has a gap inside the segment, behind the first packet.
     Gap,
     /// The audio ends before the Out point.
     EarlyEnd,
@@ -142,7 +143,8 @@ pub struct CopyQuestion<'a> {
     /// The segments of the request.
     pub segments: &'a [SegmentBoundary],
     /// What the read of the frames inside the segments found (`ffmpeg::probe::probe_audio_gaps`).
-    /// Empty when the read found no frame, or failed.
+    /// The read starts at least [`super::SEEK_MARGIN_SECONDS`] in front of each In point, or at the
+    /// start of the file. Empty when the read found no frame, or failed.
     pub frames: &'a AudioFrames,
 }
 
@@ -150,23 +152,27 @@ pub struct CopyQuestion<'a> {
 /// plan encodes the audio instead.
 ///
 /// The checks run in the order of [`CopyRefusal`], and the first failure wins. The last five read
-/// the frames that the export read inside the segment ([`AudioFrames`]); the probe of the stream is
-/// not enough, because it can report audio that covers a segment that holds none. One packet is
-/// the longest frame of the read, capped at [`COPY_MAX_EDGE_MILLISECONDS`]:
+/// the frames that the export read in front of the segment and inside it ([`AudioFrames`]); the
+/// probe of the stream is not enough, because it can report audio that covers a segment that holds
+/// none. One packet is the longest frame of the read, capped at [`COPY_MAX_EDGE_MILLISECONDS`]:
 ///
 /// - A read that found no frame, or failed, gives no copy.
 /// - A segment shorter than [`SHORT_SEGMENT_PACKETS`] of the longest frame, not capped, gives no
 ///   copy.
 /// - The first frame of the read may start up to one packet after the In point, and
 ///   [`FINE_GAP_MILLISECONDS`] more for the timestamps of Matroska and FLV, which are whole
-///   milliseconds. The read of a Matroska source leaves out the frame that holds the In point, and
-///   a decoder can drop that frame after its seek, so the first frame of a stream that covers the
-///   In point lies within one packet after it (ADR 048 measurement 14). A later first frame is a
-///   late start.
-/// - A gap between two frames ([`AudioFrames::fine_gaps`]) that reaches into the segment and is
-///   longer than one packet is a gap. A shorter one is one packet of error, as at the ends.
+///   milliseconds. A later first frame is a late start.
+/// - A gap ([`AudioFrames::fine_gaps`]) that starts in front of the In point, at it, or less than
+///   the longest frame, not capped, after it, can be the reason that the first packet of the copy
+///   comes late: the copy leaves out a packet that starts in front of the In point. So the frame
+///   behind such a gap has the bound of the first frame of the read, whatever the length of the
+///   gap. A later one is a late start. An In point on the first picture after a break of the
+///   recording can lie some milliseconds in front of the audio, and still copies.
+/// - A gap that starts later, in front of the Out point, and is longer than one packet is a gap. A
+///   shorter one is one packet of error, as at the ends.
 /// - The end of the last frame may lie up to one packet before the Out point. The read stops at the
-///   first packet at or after the Out point, so an earlier end is an early end.
+///   first packet at or after the Out point, so an earlier end is an early end. Audio that ends in
+///   front of the In point is one too.
 ///
 /// # Errors
 ///
@@ -237,11 +243,16 @@ pub fn decide(question: &CopyQuestion<'_>) -> Result<CopiedAudio, CopyRefusal> {
     if first.sub(start).ok_or(CopyRefusal::Boundary)? > latest_first {
         return Err(CopyRefusal::LateStart);
     }
+    let first_packet_end = start.add(longest).ok_or(CopyRefusal::Boundary)?;
     for gap in &frames.fine_gaps {
         let Some(from) = gap.from else {
             continue;
         };
-        if from < end && gap.to > start && gap.to.sub(from).ok_or(CopyRefusal::Boundary)? > packet {
+        if from < first_packet_end {
+            if gap.to.sub(start).ok_or(CopyRefusal::Boundary)? > latest_first {
+                return Err(CopyRefusal::LateStart);
+            }
+        } else if from < end && gap.to.sub(from).ok_or(CopyRefusal::Boundary)? > packet {
             return Err(CopyRefusal::Gap);
         }
     }

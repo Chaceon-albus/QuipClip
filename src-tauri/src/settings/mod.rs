@@ -581,12 +581,11 @@ pub struct Preset {
     /// The pixel format of the output video, as ffmpeg names it: 1 to
     /// [`MAX_PIXEL_FORMAT_CHARS`] characters from `[a-z0-9_]`.
     ///
-    /// The graph converts the joined video to this format in its first chain (ADR 014
-    /// measurement 19), and the renderer also writes `-pix_fmt <format>` after `-c:v`, so that
-    /// ffmpeg warns when the encoder cannot take the format. That warning shows only in a run
-    /// at warning level, such as the test of a preset; the export runs at error level. The
-    /// settings module does not know which formats an encoder takes, for the reason ADR 013
-    /// gives about quality ranges.
+    /// Each video chain of the graph converts its pictures to this format (ADR 096), and the
+    /// renderer also writes `-pix_fmt <format>` after `-c:v`, so that ffmpeg warns when the
+    /// encoder cannot take the format. That warning shows only in a run at warning level, such as
+    /// the test of a preset; the export runs at error level. The settings module does not know
+    /// which formats an encoder takes, for the reason ADR 013 gives about quality ranges.
     ///
     /// An absent key reads as [`DEFAULT_PIXEL_FORMAT`]. A save always writes the key.
     #[serde(default = "default_pixel_format")]

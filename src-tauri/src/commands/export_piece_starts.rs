@@ -26,13 +26,13 @@
 //! - The option probe of ADR 055, the graph file and the command. They come after the plan, and no
 //!   FFmpeg runs here.
 //! - The FLV input (ADR 046) and the read of the audio gaps. The plan does not read the first, and
-//!   it reads the second only to refuse an export whose fills hold too much silence. That read
-//!   decodes the audio of every piece, so it can take many seconds.
+//!   it reads the second only for the cuts of the audio and their limit, which change no start (ADR
+//!   096). That read decodes the audio of every piece, so it can take minutes.
 //! - The work directory (ADR 055), which only these steps use.
 //!
-//! So a gap inside the audio of a source gives no `audioGapTooLong` here, and the starts are still
-//! the starts of the plan. The export of the same pieces reads the gaps itself and applies the limit
-//! of ADR 014 to the gaps that it finds.
+//! So the plan knows no gap between two audio frames. It cuts only the silence before the first
+//! sample of a source, and it cannot give `audioGapTooLong`. The export of the same pieces reads
+//! the gaps itself, and it can give that code.
 //!
 //! # Two calls, a reload and an exit
 //!
@@ -111,7 +111,7 @@ pub struct ExportPieceStarts {
 ///
 /// The codes after `NoAudio` are codes of the preparation of an export, with the meaning that
 /// [`ExportErrorCode`] gives them, in the order of `PREPARATION_END_CODES` of a recognition. That
-/// list has four more codes, which only the steps that this command leaves out can give:
+/// list has five more codes, which need a step that this command leaves out: `audioGapTooLong`,
 /// `workDirectoryUnavailable`, `graphFileUnsupported`, `ffmpegSpawnFailed` and
 /// `ffmpegProcessFailed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -144,9 +144,6 @@ pub enum PieceStartsErrorCode {
     AudioStreamChanged,
     SourceFrameRateUnknown,
     SourceAudioRateUnknown,
-    /// Only for the silence before the first sample of an audio stream: this command does not
-    /// read the gaps inside a stream (see the module comment).
-    AudioGapTooLong,
     /// The command could not complete in a way that has no code, or the preparation failed with a
     /// code that is not in this list. The diagnostic then names that code.
     CommandExecutionFailed,
@@ -177,7 +174,6 @@ impl PieceStartsErrorCode {
             ExportErrorCode::AudioStreamChanged => Self::AudioStreamChanged,
             ExportErrorCode::SourceFrameRateUnknown => Self::SourceFrameRateUnknown,
             ExportErrorCode::SourceAudioRateUnknown => Self::SourceAudioRateUnknown,
-            ExportErrorCode::AudioGapTooLong => Self::AudioGapTooLong,
             ExportErrorCode::CommandExecutionFailed => Self::CommandExecutionFailed,
             ExportErrorCode::PiecesOutOfOrder => Self::PiecesOutOfOrder,
             ExportErrorCode::TooManySources => Self::TooManySources,

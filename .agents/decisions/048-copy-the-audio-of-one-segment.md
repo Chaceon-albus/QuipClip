@@ -4,7 +4,7 @@
 - Date: 2026-10-23
 - Deciders: capric98
 - Amends: ADR 014, ADR 016, ADR 023, ADR 024, ADR 036, ADR 043, ADR 046
-- Amended by: ADR 052, ADR 053, ADR 055, ADR 061, ADR 068
+- Amended by: ADR 052, ADR 053, ADR 055, ADR 061, ADR 068, ADR 096
 
 ## Context
 
@@ -177,9 +177,17 @@ in this order:
 7. The first frame of the read starts at most one packet and 2 ms after the In point. The read
    of a Matroska source leaves out the frame that holds the In point. A decoder can also drop
    the first frame after a seek. The 2 ms cover the millisecond timestamps of Matroska and FLV.
+   (Changed on 2026-12-23, ADR 096: the read now starts 5 s in front of the In point, or at the start of
+   the file. So it can find a gap that starts in front of the In point, at it, or less than one frame
+   behind it. A copy can then have no packet between the In point and the end of the gap. This check
+   also applies to the first frame behind such a gap. One frame is here the longest frame of the read,
+   not capped at 60 ms. A frame above that cap can hold the In point, and the copy then starts up to
+   one such frame late. With Opus frames of 80 ms, a copy started 74 ms late. In MP4, that was so
+   before this change too.)
 8. No gap between two frames that reaches into the segment is longer than one packet. The read
    reports these gaps joined across 2 ms only, so it also shows the short holes that the bound
-   of ADR 014 joins across 0.1 s.
+   of ADR 014 joins across 0.1 s. (Changed on 2026-12-23, ADR 096: this check applies to the gaps that
+   start one such frame or more behind the In point.)
 9. The last frame of the read ends at most one packet before the Out point.
 
 One packet is the longest frame of the read, and at most 60 ms. The check of an export without

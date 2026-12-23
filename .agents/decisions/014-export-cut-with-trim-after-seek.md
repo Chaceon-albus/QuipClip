@@ -4,7 +4,7 @@
 - Date: 2026-09-04
 - Deciders: capric98
 - Amended by: ADR 023, ADR 036, ADR 040, ADR 043, ADR 046, ADR 048, ADR 053, ADR 054, ADR 055,
-  ADR 068
+  ADR 068, ADR 096
 
 ## Context
 
@@ -117,7 +117,8 @@ These measurements come from ffmpeg 9.0.1. They use six fixtures:
     a 10-bit part, and two generated inputs of different formats. In 68 runs, the graph with
     the format chain first matched the graph with `format` in each chain, for video and for
     audio. A later FFmpeg can change the order of the merge. This measurement must then be
-    repeated.
+    repeated. (Changed on 2026-12-23: each chain also has the format again, in front of `fps`, and
+    `concat` is the second chain of the text. ADR 096 measurement 6 compares that graph.)
 
     A change of the pixel format inside one input is a different case. FFmpeg then rebuilds the
     graph and loses frames, in every position of `format`. This happens with one input on a
@@ -407,7 +408,8 @@ These measurements come from ffmpeg 9.0.1. They use six fixtures:
     length of its video, 26 frames. The new chain gave 2.400 s, the sum of the two segments. A
     source with audio gave 2.400 s too.
 
-27. (Added on 2026-10-03.) A silence prefix streams the silence in front of a late audio start.
+27. (Added on 2026-10-03. ADR 096 removed the prefix on 2026-12-23.) A silence prefix streams the
+    silence in front of a late audio start.
     The fill of measurement 20 writes all of its silence at once and holds it in memory. The
     prefix generates the silence of a segment with `anullsrc`, one frame at a time, and joins it in
     front of the audio of the stream with a `concat` of its own:
@@ -754,7 +756,8 @@ stream also gets no prefix when its layout is ambisonic or `binaural`, because `
 convert the mono silence to these layouts. Every other layout took the prefix with identical
 samples, layouts of a custom order and layouts without a name included. The bound of 60 s now
 counts only the silence that the fills hold in memory: the silence of each segment less its
-prefix. So a single segment no longer reaches the bound.
+prefix. So a single segment no longer reaches the bound. (Changed on 2026-12-23: ADR 096 removes the
+prefix. A cut of the silence before the first sample takes its place.)
 
 (Changed on 2026-10-03.) Before the plan, the export reads the gaps inside the audio stream within
 its segments (measurement 28). The bound of 60 s now also counts the longest gap of each segment
@@ -770,7 +773,13 @@ reports no start, when the read found a frame in front of the gap. Otherwise tha
 silence in front of the first sample, which counts less the prefix of the segment. The read runs
 when the export writes audio from a stream that holds packets. A read that fails, or that takes
 longer than the 30 s of the probe timeout, bounds no gap, as before. The constant of the bound is
-now `MAX_HELD_AUDIO_SILENCE_SECONDS`. It was `MAX_LEADING_AUDIO_SILENCE_SECONDS`.
+now `MAX_HELD_AUDIO_SILENCE_SECONDS`. It was `MAX_LEADING_AUDIO_SILENCE_SECONDS`. (Changed on
+2026-12-23, ADR 096: the plan first cuts each gap of at least 1.25 s that holds an In point. The start
+of the stream that the probe reports counts only when the read found no frame. Each piece (ADR 053)
+then counts only its longest gap of at least 1.25 s that has no cut. A piece without such a gap counts
+nothing. When the sum is more than the bound, the plan cuts the pieces at their longest gaps. It
+refuses the export when 256 more cuts are not enough. The read of each piece starts at the seek that an
+input for this piece alone has. The read gets more time for a large file.)
 
 (Changed on 2026-10-02.) The video chain no longer ends in `format=yuv420p`. One chain at the
 start of the graph text sets the pixel format of the joined video, and `concat` writes `[vc]`:
@@ -789,7 +798,8 @@ bytes were free. The format chain must stay first in the text (measurement 19). 
 plan that the settings permit measures 30136 bytes at the cap, which leaves 1607 bytes of the
 Windows budget free, and 105 segments fit. (Changed on 2026-10-02: the preset now names the
 pixel format, and its encoder options can add 1024 bytes. The widest plan measures 31620 bytes
-and leaves 123 bytes free, and 100 segments fit, ADR 040.)
+and leaves 123 bytes free, and 100 segments fit, ADR 040.) (Changed on 2026-12-23: each video chain
+has the pixel format in front of `fps`, and `concat` follows the first chain, ADR 096.)
 
 The chains end in `concat`, in project array order. `scale` and `setsar=1` appear only when
 the preset gives an explicit resolution, and the leading `aformat` pins the input link to the
@@ -1008,7 +1018,8 @@ copies.
   2026-10-02.) The plan refuses more than 60 s of silence in front of the first sample, summed
   over the segments (measurement 21). A gap inside the stream stays unbounded, because the probe
   does not report it. (Changed on 2026-10-03: the plan bounds the gaps that the export reads
-  before it, measurement 28.) The padding after the end of the stream
+  before it, measurement 28.) (Changed on 2026-12-23: a cut replaces the prefix, and the plan also
+  cuts long gaps inside the stream, ADR 096.) The padding after the end of the stream
   stays unbounded too: this change does not bound it. (Changed on 2026-10-02.) `apad`
   (measurement 23) writes the padding of each chain that `concat` does not pad. It does not keep
   that padding in memory. The padding of `concat`, for a segment with another segment behind it,
@@ -1098,18 +1109,21 @@ copies.
   that margin in memory. The fill writes silence only for a gap of more than 0.1 s. So the cut
   stays exact only while the first decoded sample lies at most 0.15 s before the start that the
   plan reads. In every measured source the first decoded sample came at that start or after it.
-  A source that broke this rule would play the audio of the segment up to 0.1 s early.
+  A source that broke this rule would play the audio of the segment up to 0.1 s early. (Changed on
+  2026-12-23: ADR 096 removes the prefix. Its cut stays exact while the first decoded sample lies at
+  most 0.25 s before that start.)
 - (Added on 2026-10-03.) The export decodes the audio of its segments once before it starts, to
   find the gaps (measurement 28). That adds about 1.6 s for each hour of stereo AAC in the
   segments. A slow disk adds more, because ffprobe reads the file through those parts. ffprobe
   ends the read of a segment at the first audio packet after its Out point. So when the audio ends
   before the Out point, the read continues to the end of the file. A read that takes longer than
   30 s bounds no gap. So does an answer that reaches the capture limit of 16 MiB, which is about
-  five hours of audio.
+  five hours of audio. (Changed on 2026-12-23: the read gets more time for a large file, and its
+  answer has no size limit, ADR 096.)
 - (Added on 2026-10-03.) The bound adds the counts of all segments. So it can refuse an export
   whose segments write their gaps one after the other and fit in memory. A single gap of more than
   60 s refuses its segment: a gap of 90 s took 152 MiB. A later change can split a segment at a
-  long gap instead.
+  long gap instead. (Changed on 2026-12-23: ADR 096 does this.)
 - (Added on 2026-10-03.) The bound assumes that a chain gets no frames while it waits for its turn
   in `concat`. That is true with one input for each segment. With one input (`SingleInput`), a
   waiting chain gets every frame through `asplit` and keeps its whole output, with or without

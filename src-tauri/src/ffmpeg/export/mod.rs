@@ -104,8 +104,8 @@ pub use graph::{build_audio_graph, build_filter_graph, build_video_graph};
 pub use inputs::{assign_inputs, InputAssignment, MAX_EXPORT_INPUTS};
 pub use output::PendingOutput;
 pub use plan::{
-    build_plan, output_channel_count, PathFacts, PathIdentity, PlanRequest, PlanSource,
-    SegmentBoundary,
+    build_plan, input_seek_seconds, output_channel_count, PathFacts, PathIdentity, PlanRequest,
+    PlanSource, SegmentBoundary,
 };
 pub use process::{
     run_export_process, ExportProcessOutcome, ExportProcessRequest, ExportProcessStatus,
@@ -203,30 +203,28 @@ pub enum ExportAudioMode {
 /// is a judgement of ADR 055, not a measured maximum.
 pub const MAX_EXPORT_PIECES: usize = 256;
 
-/// The longest silence, in whole seconds, that the segments of an export may need FFmpeg to
-/// hold in memory, all together: in front of the first sample of the source audio stream, and in
-/// the gaps inside the stream.
+/// The bound, in whole seconds, on the sum of the longest long gap with no cut
+/// ([`LONG_AUDIO_GAP_MILLISECONDS`]) of each segment of an export.
 ///
-/// The part of a segment before that sample becomes silence. When the segment reaches the
-/// sample, the audio chain fills that part (`graph::audio_chain`), and FFmpeg holds the whole
-/// fill in memory before it writes any of it. ADR 014 measurement 21 measured the fill alone on
-/// AAC audio, at this bound: 95 MiB on 48000 Hz stereo, 215 MiB on 48000 Hz 5.1, and 532 MiB on
-/// 96000 Hz 7.1. The plan refuses more with [`ExportErrorCode::AudioGapTooLong`].
+/// The fill of an audio chain (`graph::audio_gap_fill`) makes the silence of a gap in the audio,
+/// and FFmpeg holds the silence of the whole gap in memory until the fill has passed it on. ADR 014
+/// measurement 21 measured the fill alone on AAC audio, at this bound: 95 MiB on 48000 Hz stereo,
+/// 215 MiB on 48000 Hz 5.1, and 532 MiB on 96000 Hz 7.1.
 ///
-/// A segment with a silence prefix ([`PlannedSegment::audio_prefix`]) gets most of that silence
-/// streamed, and only the rest counts. A segment that ends at or before the sample needs no fill
-/// either. The end pad of its chain (`graph::audio_end_pad`) writes its silence frame by frame,
-/// and holds none of it (ADR 014 measurement 23). Every audio chain carries that pad since the
-/// audio has its own process (ADR 043), so such a segment counts nothing toward this bound.
+/// The fill passes the silence of one gap on before it reads the frame behind the next one, so one
+/// chain holds one silence at a time (ADR 014 measurement 28). A segment whose timestamps go back
+/// can hold more (ADR 096 measurement 14). So each segment counts one gap. The chains of all
+/// segments can fill at the same time, so the bound is on the sum. While the sum is more than the
+/// bound, the plan cuts the longest gap that is left ([`PlannedSegment::audio_cuts`]), up to
+/// [`MAX_AUDIO_CUTS`] times. It refuses more with [`ExportErrorCode::AudioGapTooLong`].
 ///
-/// The fill also makes the silence of a gap inside the stream, longer than
-/// [`AUDIO_FILL_MIN_GAP_MILLISECONDS`], and holds all of it in memory too (ADR 014 measurement
-/// 28). The export reads those gaps inside the segments before it plans
-/// (`ffmpeg::probe::probe_audio_gaps`). The fill passes the silence of one gap on before it reads
-/// the frame behind the next, so one chain holds one silence at a time. Each segment counts the
-/// longer of its silence in front of the first sample, less the prefix, and the longest gap that
-/// it holds audio behind. The silence after the last frame of a segment counts nothing, because
-/// the end pad writes it.
+/// This does not bound all of the silence in memory. A gap that is not long counts nothing, and
+/// neither does the silence that a cut leaves of its gap, 0.5 s
+/// ([`AUDIO_CUT_MARGIN_MILLISECONDS`]).
+///
+/// The silence behind the last frame of a segment counts nothing, and neither does a segment that
+/// ends before the first frame. The end pad of the chain (`graph::audio_end_pad`) writes that
+/// silence frame by frame, and holds none of it (ADR 014 measurement 23).
 pub const MAX_HELD_AUDIO_SILENCE_SECONDS: i64 = 60;
 
 /// The longest gap, in milliseconds, between two frames of the audio that the fill of a chain
@@ -239,25 +237,31 @@ pub const MAX_HELD_AUDIO_SILENCE_SECONDS: i64 = 60;
 /// longer gaps.
 pub const AUDIO_FILL_MIN_GAP_MILLISECONDS: i64 = 100;
 
-/// The silence, in milliseconds, that a silence prefix leaves in front of the first audio
-/// packet of its segment, for the fill of the chain to close (ADR 014 measurement 27).
+/// The shortest long gap, in milliseconds (ADR 096).
 ///
-/// The prefix ends before the first packet, and the fill (`graph::audio_gap_fill`) writes the
-/// rest from the real timestamp of the first decoded sample. The fill writes silence only for a
-/// gap of more than 0.1 s, so the cut stays exact while the first decoded sample lies at most
-/// 0.15 s before the start that the plan reads. That start is the first packet or the start that
-/// the probe reports, and the first decoded sample lies at it or after it, by the priming of the
-/// encoder, which is at most 2112 samples, 48 ms at 44100 Hz. The fill holds this margin in
-/// memory, so it counts toward [`MAX_HELD_AUDIO_SILENCE_SECONDS`].
-pub const AUDIO_PREFIX_MARGIN_MILLISECONDS: i64 = 250;
+/// A long gap of a segment is a stretch of at least this length with no audio, in front of an audio
+/// frame of the segment. Only a long gap gets a cut ([`PlannedSegment::audio_cuts`]), and only a
+/// long gap counts toward [`MAX_HELD_AUDIO_SILENCE_SECONDS`]: the memory of a shorter silence
+/// stayed small (ADR 096 measurements 3 and 4).
+pub const LONG_AUDIO_GAP_MILLISECONDS: i64 = 1250;
 
-/// The most segments of one export that get a silence prefix ([`PlannedSegment::audio_prefix`]).
+/// The silence, in milliseconds, that a cut leaves of its gap on each side, for the fill of the
+/// chain to make ([`AudioCut`]).
 ///
-/// A prefix costs about 120 bytes of the filter graph of its process. Before ADR 055 moved the
-/// graph into a file, the widest command line had not that much for every segment. The segments
-/// with the longest silence in front of the first sample get the prefixes. Any other segment fills
-/// its silence in memory, and that counts toward [`MAX_HELD_AUDIO_SILENCE_SECONDS`].
-pub const MAX_AUDIO_PREFIXES: usize = 16;
+/// The chain splits the audio in the middle of that silence, behind the fill. The fill can run up
+/// to 0.1 s away from the timestamps of the audio, because it closes no shorter gap
+/// ([`AUDIO_FILL_MIN_GAP_MILLISECONDS`]). The rest of the margin covers up to 0.15 s of audio at
+/// the edge of the gap that the read of the gaps did not see. So the split does not lie in the
+/// audio.
+pub const AUDIO_CUT_MARGIN_MILLISECONDS: i64 = 250;
+
+/// The most cuts that one export gets to bring the sum of its longest gaps down to
+/// [`MAX_HELD_AUDIO_SILENCE_SECONDS`].
+///
+/// A cut takes time: one hour of stereo with 257 cuts took 33 s, where the fill alone took less
+/// than 4 s (ADR 096 measurement 3). The cuts of the gaps that start at an In point are not in this
+/// count. A segment has at most one of them, so [`MAX_EXPORT_PIECES`] bounds them.
+pub const MAX_AUDIO_CUTS: usize = 256;
 
 /// The seek margin ADR 014 selects, in whole seconds.
 ///
@@ -285,6 +289,21 @@ pub enum OutputTiming {
     ConstantFrameRate(Rational),
 }
 
+/// The part of one long gap that the audio chain of a segment takes out of the timeline, in front
+/// of its fill (ADR 096).
+///
+/// Both ticks are in the unit and on the timeline of [`PlannedSegment::audio_in_tick`]. The gap
+/// goes on for about [`AUDIO_CUT_MARGIN_MILLISECONDS`] on each side of the cut, so the fill makes a
+/// silence of about 0.5 s for it. Behind the fill, the chain puts the length of the cut back as
+/// silence that streams (`graph::audio_chain`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioCut {
+    /// The first tick that the cut takes out.
+    pub start: i64,
+    /// The first tick behind the cut.
+    pub end: i64,
+}
+
 /// One planned segment: the raw source PTS boundary, the seek that reaches it cheaply, and
 /// the audio tick boundary that lands on the same instant.
 ///
@@ -293,7 +312,7 @@ pub enum OutputTiming {
 /// builder's `trim`/`setpts` chain reads them verbatim. `seek_seconds` and the audio ticks
 /// are the two values [`plan::build_plan`] derives from that boundary ahead of time, so the
 /// argument builder and the graph builder never repeat the arithmetic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedSegment {
     /// The index of the source of this piece in [`ExportPlan::sources`].
     ///
@@ -347,18 +366,14 @@ pub struct PlannedSegment {
     /// pads the audio of the segment to the length of its video, as it does in the encoder (ADR
     /// 043).
     pub frames: Option<u64>,
-    /// The number of samples of silence, at [`SourceAudio::sample_rate`] of its source, that the
-    /// audio chain of this segment generates in front of the audio it reads, or `None` for no
-    /// prefix.
+    /// The cuts in the long gaps of the segment's audio, in ascending order (ADR 096). Empty when
+    /// the chain of the segment reads no stream, or when its fill makes all of its silence.
     ///
-    /// [`plan::build_plan`] gives a prefix to a segment that starts at least 1 s plus
-    /// [`AUDIO_PREFIX_MARGIN_MILLISECONDS`] before the first sample of the source audio and reaches
-    /// that sample, to at most [`MAX_AUDIO_PREFIXES`] segments, and only for a stream of at most
-    /// 192000 Hz whose layout is not ambisonic or `binaural`, which the mono silence of the prefix
-    /// cannot be converted to. The prefix is the time from the In point to the first sample, less
-    /// the margin. The fill of the chain holds its silence in memory, and the prefix streams it
-    /// instead (`graph::audio_silence_prefix`, ADR 014 measurement 27).
-    pub audio_prefix: Option<i64>,
+    /// The cuts lie inside the segment and do not touch: with `m` cuts, `in < start_1 < end_1 <
+    /// start_2 < ... < end_m < out`. [`plan::build_plan`] cuts each long gap that starts at the In
+    /// point, and then the longest gaps of the export, until the longest long gaps with no cut, one
+    /// of each segment, add up to at most [`MAX_HELD_AUDIO_SILENCE_SECONDS`].
+    pub audio_cuts: Vec<AudioCut>,
 }
 
 /// The video part of a plan: the stream it reads, how the output frames are timed and sized,
@@ -385,8 +400,8 @@ pub struct PlannedVideo {
     pub quality: Quality,
     /// The pixel format of the output video, verbatim from the preset.
     ///
-    /// The graph converts the joined video to it in its first chain, and the argument builder
-    /// writes it as `-pix_fmt` after `-c:v`.
+    /// Each video chain of the graph converts its pictures to it (ADR 096), and the argument
+    /// builder writes it as `-pix_fmt` after `-c:v`.
     pub pixel_format: String,
     /// The encoder options of the video stream, verbatim from the preset, in the order the
     /// argument builder writes them: each one as `-<name>:v <value>`, after the quality flags.
@@ -832,11 +847,11 @@ export_error_codes! {
     /// [`crate::ffmpeg::probe::PROBE_TIMEOUT`] and was killed. A stalled re-probe holds the
     /// single export slot, so it is bounded rather than waited on.
     FfprobeTimedOut => "ffprobeTimedOut",
-    /// Produced by `commands::export::run_export_job_with`: preparation did not end within
-    /// `commands::export::PREPARATION_TIMEOUT`. A step of preparation that waits in the file
-    /// system, such as the discovery of ffmpeg on a share that stopped answering, cannot be
-    /// interrupted, so the export thread stops waiting for it and releases the slot. The detail
-    /// names the stage of preparation that was running.
+    /// Produced by `commands::export::run_export_job_with`: preparation, without the reads of the
+    /// audio gaps, did not end within `commands::export::PREPARATION_TIMEOUT` for each source. A
+    /// step of preparation that waits in the file system, such as the discovery of ffmpeg on a
+    /// share that stopped answering, cannot be interrupted, so the export thread stops waiting for
+    /// it and releases the slot. The detail names the stage of preparation that was running.
     PreparationTimedOut => "preparationTimedOut",
     /// Produced by [`plan::build_plan`] and `commands::export::resolve_request`: the request
     /// carried zero pieces.
@@ -925,19 +940,15 @@ export_error_codes! {
     /// A plan without video and without audio would write nothing, and one of an empty stream only
     /// silence, so the export is refused before anything is reserved.
     SourceHasNoAudio => "sourceHasNoAudio",
-    /// Produced by [`plan::build_plan`]: the export writes audio, and the silence that the fills
-    /// of its chains hold in memory adds up to more than [`MAX_HELD_AUDIO_SILENCE_SECONDS`].
+    /// Produced by [`plan::build_plan`]: the export writes audio, and the longest long gaps with no
+    /// cut ([`LONG_AUDIO_GAP_MILLISECONDS`]), one of each segment, add up to more than
+    /// [`MAX_HELD_AUDIO_SILENCE_SECONDS`], also after [`MAX_AUDIO_CUTS`] cuts.
     ///
-    /// Each segment counts the longer of two silences: its part before the first sample of the
-    /// source audio stream, less its silence prefix, and the longest gap inside the stream that it
-    /// holds audio behind. FFmpeg holds each of them in memory until the fill has passed it on. For
-    /// the part before the first sample, every export counts only the segments that reach it,
-    /// because the end pad of each chain that reads the stream writes the silence of the others
-    /// frame by frame, without holding it (`graph::audio_end_pad`): every chain of an export
-    /// without video, and every chain of the audio process of an export with video (ADR 043). An
-    /// export with [`ExportStreams::VideoOnly`] reads no audio, so it never produces this code. A
-    /// gap inside the stream counts only when the read of the gaps in front of the plan succeeded
-    /// (`ffmpeg::probe::probe_audio_gaps`).
+    /// A long gap that starts at the In point always gets a cut, so it counts nothing, and the
+    /// silence at the end of a segment is no long gap. An export with [`ExportStreams::VideoOnly`]
+    /// reads no audio, so it never produces this code. The gaps between two audio frames come from
+    /// the read of the gaps in front of the plan (`ffmpeg::probe::probe_audio_gaps`). So a source
+    /// without that read, or whose read failed, adds nothing to the sum.
     AudioGapTooLong => "audioGapTooLong",
     /// Reserved: the preset names an encoder the capability probe did not report as
     /// working.
@@ -989,8 +1000,9 @@ export_error_codes! {
     /// - By the run that waits in the queue, when a cancel takes it out of the queue (ADR 049).
     ///
     /// Preparation already holds the export slot and can last up to `PREPARATION_TIMEOUT` for
-    /// each source (ADR 050), so a cancel there ends the run rather than letting it work through
-    /// every remaining step and then start `ffmpeg`.
+    /// each source without the reads of the audio gaps, which can take hours (ADR 050, ADR 096).
+    /// So a cancel there ends the run rather than letting it work through every remaining step and
+    /// then start `ffmpeg`.
     Canceled => "canceled",
     /// Produced by `commands::export::run_export_job_with` when preparation panicked or its
     /// helper thread could not be started, and by `commands::export::run_export_worker` when the

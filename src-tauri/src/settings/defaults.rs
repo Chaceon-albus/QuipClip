@@ -793,9 +793,11 @@ mod tests {
     fn golden_graph(pixel_format: &str) -> String {
         format!(
             "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format={pixel_format}[v];\
-             [0:0]trim=start_pts=900000:end_pts=1080000,setpts=PTS-STARTPTS,fps=30/1[v0];\
+             [v0][pa0]concat=n=1:v=1:a=1[vc][pa];\
+             [0:0]trim=start_pts=900000:end_pts=1080000,setpts=PTS-STARTPTS,\
+             format={pixel_format},fps=30/1[v0];\
              anullsrc=r=48000:cl=mono,atrim=end_sample=96000,aformat=f=fltp:r=48000[pa0];\
-             [v0][pa0]concat=n=1:v=1:a=1[vc][pa];[pa]anullsink"
+             [pa]anullsink"
         )
     }
 
