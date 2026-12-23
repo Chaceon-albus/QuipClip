@@ -382,7 +382,7 @@ final class AudioInput: @unchecked Sendable {
     private func readChunk() throws(Failure) -> AVAudioPCMBuffer? {
         while true {
             let count = bytes.withUnsafeMutableBytes { buffer in
-                read(STDIN_FILENO, buffer.baseAddress! + carried, buffer.count - carried)
+                Darwin.read(STDIN_FILENO, buffer.baseAddress! + carried, buffer.count - carried)
             }
             if count == -1 {
                 if errno == EINTR {
@@ -438,8 +438,8 @@ final class AudioInput: @unchecked Sendable {
             }
             carried = available - used
             samples += UInt64(whole)
-            let read = samples
-            countLock.withLock { publishedSamples = read }
+            let total = samples
+            countLock.withLock { publishedSamples = total }
             return chunk
         }
     }
