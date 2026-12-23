@@ -210,7 +210,9 @@ export type StartRecognition = (
 
 export interface RecognizeSpeechDialogDependencies {
   readonly store: RecognizeSpeechDialogStore;
-  /** True on a target that has speech recognition (macOS). The dialog opens only there. */
+  /**
+   * True on a platform that recognizes speech (`isSpeechPlatform`). The dialog opens only there.
+   */
   readonly isSupported: () => boolean;
   /** Reads the admission and the video of the source `sourceId` from the stores now. */
   readonly readNow: (sourceId: string) => RecognizeSpeechNow;

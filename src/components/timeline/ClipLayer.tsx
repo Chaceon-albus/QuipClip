@@ -8,10 +8,10 @@
  * `ClipLabels` shows the file name of each clip at the top left of its bar, with a menu that
  * shows, cancels or hides the audio envelope of the source of the clip (ADR 056), chooses the
  * audio track of a source with two or more audio streams (ADR 070), opens the Recognize Speech
- * dialog for the source of the clip on macOS (ADR 091), moves the clip, removes it, or clears the
- * timeline. The labels are interactive, and interactive content cannot be inside the
- * `role="slider"` element of the lane, so they are a sibling of the slider, as the segment layer
- * is.
+ * dialog for the source of the clip on macOS and Windows (ADR 091, ADR 092), moves the clip,
+ * removes it, or clears the timeline. The labels are interactive, and interactive content cannot
+ * be inside the `role="slider"` element of the lane, so they are a sibling of the slider, as the
+ * segment layer is.
  *
  * Both read the place of each clip from the virtual axis of the timeline store, so they agree
  * with the segments and the playhead by construction: every position is a percent of the same
@@ -63,7 +63,7 @@ import {
   useTimelineStore,
   type TimelineStoreState,
 } from "@/features/timeline";
-import { isMacOS } from "@/lib/platform";
+import { isSpeechPlatform } from "@/lib/platform";
 import {
   audioTrackItemText,
   presentAudioTrackMenu,
@@ -239,7 +239,7 @@ export function ClipLabels({
         );
         const media = sources[layout.sourceId];
         const recognizeSpeech = presentRecognizeSpeechMenuItem(
-          isMacOS(),
+          isSpeechPlatform(),
           media,
           audioOverrides[layout.sourceId],
         );

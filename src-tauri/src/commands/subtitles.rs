@@ -5,15 +5,15 @@
 //! [`save_subtitles`] does these steps. Step 1 runs in the async command, and steps 2 to 6 run on
 //! one thread of the blocking pool of the async runtime, never on the main thread:
 //!
-//! 1. It refuses each request on a target other than macOS with `unsupportedTarget`, before it
-//!    reads the request.
+//! 1. It refuses each request on a target other than macOS and Windows with `unsupportedTarget`,
+//!    before it reads the request.
 //! 2. It decodes the request, in which the request and each cue must be a JSON object, and checks
 //!    it ([`check_request`]). A refusal is `invalidRequest`, with the fault as its diagnostic
 //!    (ADR 011), and no dialog opens.
 //! 3. It makes the text of the file ([`subrip_text`]).
 //! 4. It opens the save dialog of the system ([`choose_with_system_dialog`]), with the filter
-//!    SubRip (`*.srt`) and the suggested name. No path from the dialog is `canceled` (see "The
-//!    dialog").
+//!    SubRip (`*.srt`) and the suggested name. On Windows, the dialog gets a name that Windows takes
+//!    ([`offered_name`]). No path from the dialog is `canceled` (see "The dialog").
 //! 5. It adds `.srt` to a chosen name that does not end with `.srt` in any letter case
 //!    ([`with_subrip_extension`]).
 //! 6. It writes the file with [`fsutil::write_bytes_atomically`] (ADR 015), so a failure leaves
@@ -38,6 +38,11 @@
 //! the call of this command as an open file dialog (`trackSystemFileDialog`), so the items of
 //! that menu that send their action to the main page do nothing until the command ends. Quit and
 //! Settings… do not send their action to the page, so that rule does not apply to them.
+//!
+//! On Windows the dialog is a modal dialog that the main window owns, so the main window takes no
+//! input while it shows. The dialog adds `.srt`, the first extension of the filter, to a typed name
+//! that has no extension of a known type: a test gave `clip.srt` for `clip` and `clip.final.srt` for
+//! `clip.final`. It leaves a name such as `clip.txt` as it is, and step 5 then adds `.srt`.
 //!
 //! A reload of the main page while the sheet shows gives a page that does not count this call,
 //! and the save dialogs that the page opens for Save As, Export Frame and the output path of the
@@ -84,8 +89,12 @@ pub const MAX_SUGGESTED_NAME_CHARS: usize = 1_000;
 const SUBRIP_EXTENSION: &str = "srt";
 
 /// The name of the one filter of the save dialog. The panel of macOS does not show it: it reads
-/// only the extensions of a filter.
+/// only the extensions of a filter. The dialog of Windows shows it in its list of file types.
 const SUBRIP_FILTER_NAME: &str = "SubRip";
+
+/// The characters that a file name of Windows cannot hold, except for `/` and the control
+/// characters, which [`check_suggested_name`] refuses on each target.
+const WINDOWS_REFUSED_CHARACTERS: [char; 8] = ['\\', ':', '*', '?', '"', '<', '>', '|'];
 
 /// One cue of the request, as the result of the page holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -133,7 +142,7 @@ pub struct SavedSubtitles {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SubtitlesErrorCode {
-    /// The target is not macOS (ADR 085, "Scope").
+    /// The target is neither macOS nor Windows (ADR 092, "Scope").
     UnsupportedTarget,
     /// The request has the wrong shape, or it fails a rule of [`check_request`]. The diagnostic
     /// names the fault.
@@ -172,7 +181,7 @@ fn invalid_request(detail: String) -> SubtitlesError {
     }
 }
 
-/// `unsupportedTarget` when `supported` is false: on each target other than macOS.
+/// `unsupportedTarget` when `supported` is false: on each target other than macOS and Windows.
 fn check_target(supported: bool) -> Result<(), SubtitlesError> {
     if supported {
         Ok(())
@@ -230,10 +239,30 @@ fn save_subtitles_with(
     })
 }
 
-/// Open the save dialog of the system as a sheet of `window`, with the filter SubRip and
-/// `suggested_name`, and wait for the answer: the chosen path, or `None` when the user canceled
-/// the dialog or the system could not show it. It blocks the thread that calls it, which must not
-/// be the main thread (see the module comment).
+/// The name that the save dialog offers for the suggested `name`, or `None` for no name.
+///
+/// On macOS, that is `name`. With `windows`, each character that a file name of Windows cannot hold
+/// becomes `_`, and the spaces and the full stops at the end go. The proposed name of an export
+/// follows the same rule for the name of a segment (`segmentFileName.ts`, ADR 067). A video or a
+/// project that Windows holds has such a name already. But the name can come from the proposed path
+/// of a project from another system (ADR 073). The dialog opens with each name, and it refuses a
+/// name with one of these characters only when the user saves.
+///
+/// A name that Windows reserves, such as `CON.srt`, and a name that is too long stay as they are.
+/// The dialog names the fault, and the user can change the name there.
+fn offered_name(name: &str, windows: bool) -> Option<String> {
+    if !windows {
+        return Some(name.to_owned());
+    }
+    let name = name.replace(WINDOWS_REFUSED_CHARACTERS, "_");
+    let name = name.trim_end_matches([' ', '.']);
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// Open the save dialog of the system on `window`, with the filter SubRip and the name that
+/// [`offered_name`] makes from `suggested_name`, and wait for the answer: the chosen path, or
+/// `None` when the user canceled the dialog or the system could not show it. It blocks the thread
+/// that calls it, which must not be the main thread (see the module comment).
 fn choose_with_system_dialog<R: Runtime>(
     window: &Window<R>,
     suggested_name: Option<&str>,
@@ -243,7 +272,7 @@ fn choose_with_system_dialog<R: Runtime>(
         .file()
         .set_parent(window)
         .add_filter(SUBRIP_FILTER_NAME, &[SUBRIP_EXTENSION]);
-    if let Some(name) = suggested_name {
+    if let Some(name) = suggested_name.and_then(|name| offered_name(name, cfg!(windows))) {
         dialog = dialog.set_file_name(name);
     }
     match dialog.blocking_save_file() {

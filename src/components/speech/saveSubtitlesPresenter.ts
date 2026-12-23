@@ -18,18 +18,21 @@ import type {
 
 /** The item Save Subtitles… of the File menu of the title bar. */
 export interface SaveSubtitlesMenuItemView {
-  /** True on macOS. The other targets recognize no speech, so they have no item. */
+  /** True when the platform recognizes speech (`isSpeechPlatform`). Else there is no item. */
   readonly shown: boolean;
-  /** True on macOS while a video on the timeline has a result with a cue. */
+  /** True while the item shows and a video on the timeline has a result with a cue. */
   readonly enabled: boolean;
 }
 
-/** The item of the title bar on the platform of `isMac`, for the videos of `subtitledVideosOf`. */
+/**
+ * The item of the title bar for the videos of `subtitledVideosOf`. `recognizesSpeech` says whether
+ * the platform recognizes speech (`isSpeechPlatform`).
+ */
 export function presentSaveSubtitlesMenuItem(
-  isMac: boolean,
+  recognizesSpeech: boolean,
   videos: readonly SubtitledVideo[],
 ): SaveSubtitlesMenuItemView {
-  return { shown: isMac, enabled: isMac && videos.length > 0 };
+  return { shown: recognizesSpeech, enabled: recognizesSpeech && videos.length > 0 };
 }
 
 /** The button Save Subtitles… of the Recognize Speech dialog. */

@@ -8,8 +8,7 @@
 //! keeps the last result.
 //!
 //! The module compiles on each target, so that its tests run on each target. On a target other
-//! than macOS, the command `speech_engine_status` refuses each request with `unsupportedTarget`
-//! before it uses this module ([`crate::speech::SUPPORTED`]).
+//! than macOS, QuipClip starts neither the worker nor a probe ([`SUPPORTED`]).
 
 pub mod probe;
 pub mod service;
@@ -18,6 +17,12 @@ pub mod version;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+
+/// True on the target that has the engine `appleSpeech`: macOS only. Windows recognizes speech too
+/// ([`crate::speech::SUPPORTED`]), but only with `funAsrNano` (ADR 092). There,
+/// `speech_engine_status` says that `appleSpeech` is not available, with the reason
+/// `unsupportedTarget`, and a recognition with it is refused with `engineUnavailable`.
+pub const SUPPORTED: bool = cfg!(target_os = "macos");
 
 /// The name of the Apple worker in `Contents/MacOS/` of the bundle. `tauri.macos.conf.json` lists
 /// `binaries/quipclip-speech-apple` in `bundle.externalBin`, and the bundler removes the target

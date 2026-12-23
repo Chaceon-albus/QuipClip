@@ -29,11 +29,6 @@ function press(
   };
 }
 
-const decide = (
-  event: SubtitlesKeyEvent,
-  target: SubtitlesKeyTarget = "list",
-): SubtitlesKeyDecision => decideSubtitlesKey(event, "macos", target);
-
 const send = (action: string, repeat = false) => ({
   kind: "send",
   shortcut: { action, repeat },
@@ -58,7 +53,16 @@ describe("isScrollKey", () => {
   });
 });
 
-describe("decideSubtitlesKey", () => {
+describe.each(["macos", "windows"] as const)("decideSubtitlesKey on %s", (platform) => {
+  const decide = (
+    event: SubtitlesKeyEvent,
+    target: SubtitlesKeyTarget = "list",
+  ): SubtitlesKeyDecision => decideSubtitlesKey(event, platform, target);
+  /** The modifier of the platform: Cmd on macOS, Ctrl on Windows. */
+  const primary = platform === "macos" ? { metaKey: true } : { ctrlKey: true };
+  /** The modifier of the other platform. */
+  const foreign = platform === "macos" ? { ctrlKey: true } : { metaKey: true };
+
   it("gives Up, Down, Home and End to the list, also while they repeat", () => {
     for (const [key, move] of [
       ["ArrowUp", "previous"],
@@ -99,18 +103,15 @@ describe("decideSubtitlesKey", () => {
   });
 
   it("takes Undo with the modifier of the platform", () => {
-    const command = press("z", "KeyZ", { metaKey: true });
-    const control = press("z", "KeyZ", { ctrlKey: true });
-    expect(decideSubtitlesKey(command, "macos", "list")).toEqual(send("undo"));
-    expect(decideSubtitlesKey(control, "macos", "list")).toEqual({ kind: "ignore" });
-    expect(decideSubtitlesKey(control, "windows", "list")).toEqual(send("undo"));
+    expect(decide(press("z", "KeyZ", primary))).toEqual(send("undo"));
+    expect(decide(press("z", "KeyZ", foreign))).toEqual({ kind: "ignore" });
   });
 
   it("leaves the keys of the menu of macOS and the other actions of the table alone", () => {
     for (const event of [
-      press("o", "KeyO", { metaKey: true }),
-      press("w", "KeyW", { metaKey: true }),
-      press("e", "KeyE", { metaKey: true }),
+      press("o", "KeyO", primary),
+      press("w", "KeyW", primary),
+      press("e", "KeyE", primary),
       press("Delete", "Delete"),
       press("p", "KeyP"),
       press("Tab", "Tab"),

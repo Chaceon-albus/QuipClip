@@ -12,6 +12,7 @@ import { settingsStore } from "@/features/settings/store";
 import { recognitionResultStore } from "@/features/speech/result/store";
 import type { SpeechRecognitionResult } from "@/features/speech/result/types";
 import { timelineStore } from "@/features/timeline/store";
+import { TEST_MACOS, TEST_PLATFORMS } from "@/lib/platformTestSupport";
 import { isSystemFileDialogOpen } from "@/lib/systemFileDialog";
 import {
   readSaveSubtitlesOffer,
@@ -32,8 +33,6 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
 }));
 
-const MAC = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)";
-const WINDOWS = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
 const A = testImported("/a.mp4", 10, 1);
 const B = testImported("/b.mov", 20, 2);
 
@@ -47,7 +46,7 @@ const phase = () => saveSubtitlesDialog.store.getState().phase;
 const videoIds = () => readSubtitledVideos().map((video) => video.sourceId);
 
 beforeEach(() => {
-  vi.stubGlobal("navigator", { userAgent: MAC });
+  vi.stubGlobal("navigator", { userAgent: TEST_MACOS.userAgent });
   vi.mocked(invoke).mockReset();
   settingsStore.setState({ settings: testSettings(), status: "ready" });
   const loaded = timelineStore
@@ -236,16 +235,23 @@ describe("the save of the original video", () => {
     });
   });
 
-  it("does not open with no subtitle, and does not open on Windows", () => {
+  it("does not open with no subtitle", () => {
     saveSubtitlesDialog.open();
     expect(phase()).toEqual({ kind: "closed" });
     keep(testResult(A, { cues: [] }));
     saveSubtitlesDialog.open();
     expect(phase()).toEqual({ kind: "closed" });
-    keep(testResult(A));
-    vi.stubGlobal("navigator", { userAgent: WINDOWS });
-    saveSubtitlesDialog.open();
-    expect(phase()).toEqual({ kind: "closed" });
     expect(vi.mocked(invoke)).not.toHaveBeenCalled();
   });
+
+  it.each(TEST_PLATFORMS)(
+    "opens on $name only when the platform recognizes speech (ADR 092)",
+    ({ userAgent, recognizesSpeech }) => {
+      vi.stubGlobal("navigator", { userAgent });
+      keep(testResult(A));
+      saveSubtitlesDialog.open();
+      expect(phase().kind).toBe(recognizesSpeech ? "open" : "closed");
+      expect(vi.mocked(invoke)).not.toHaveBeenCalled();
+    },
+  );
 });

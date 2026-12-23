@@ -10,6 +10,7 @@ import { describe, expect, it } from "vitest";
 import { createI18nInstance } from "@/i18n";
 import { en } from "@/i18n/locales/en";
 import { zhCN } from "@/i18n/locales/zh-CN";
+import type { AudioStreamOverride } from "@/features/media/audioStream";
 import {
   RECOGNITION_END_ERROR_CODES,
   RECOGNITION_PREPARATION_ERROR_CODES,
@@ -17,6 +18,13 @@ import {
   RECOGNITION_START_ERROR_CODES,
 } from "@/features/speech/recognition/types";
 import { SPEECH_ENGINES, SPEECH_LANGUAGES } from "@/features/speech/types";
+import { isMacOSUserAgent, isSpeechPlatformUserAgent } from "@/lib/platform";
+import {
+  TEST_LINUX,
+  TEST_MACOS,
+  TEST_WINDOWS,
+  type TestPlatform,
+} from "@/lib/platformTestSupport";
 import { RECOGNIZE_SPEECH_BLOCKS } from "./recognizeSpeechAdmission";
 import {
   blockOffersSpeechSettings,
@@ -26,7 +34,7 @@ import {
   presentRecognizeSpeechOutcome,
   RECOGNITION_ERROR_KEYS,
   RECOGNITION_REPLACE_NOTE_KEY,
-  RECOGNIZE_SPEECH_BLOCK_KEYS,
+  recognizeSpeechBlockKey,
   SPEECH_DOWNLOAD_NOTE_KEY,
   SPEECH_ENGINE_NAME_KEYS,
   SPEECH_LANGUAGE_NAME_KEYS,
@@ -116,12 +124,59 @@ describe("the catalog keys of the dialog", () => {
 
   it("have a message for each reason that offers no Recognize", () => {
     for (const reason of RECOGNIZE_SPEECH_BLOCKS) {
-      expectInBothCatalogs(RECOGNIZE_SPEECH_BLOCK_KEYS[reason]);
+      expectInBothCatalogs(recognizeSpeechBlockKey(reason, true));
+      expectInBothCatalogs(recognizeSpeechBlockKey(reason, false));
     }
     expect(RECOGNIZE_SPEECH_BLOCKS.filter(blockOffersSpeechSettings)).toEqual([
       "engineStateFailed",
       "noEngine",
     ]);
+  });
+
+  it("name the model on Windows, which has one engine, and give the note of the Speech tab on macOS (ADR 092)", () => {
+    const keysOn = ({ userAgent }: TestPlatform) =>
+      RECOGNIZE_SPEECH_BLOCKS.map((reason) =>
+        recognizeSpeechBlockKey(reason, isMacOSUserAgent(userAgent)),
+      );
+    // The reasons before `noEngine` have one text on both platforms.
+    const shared = [
+      "speechRecognition.block.noLength",
+      "settings.speech.loading",
+      "settings.speech.loadFailed",
+    ];
+    expect(keysOn(TEST_MACOS)).toEqual([...shared, "settings.speech.noEngine"]);
+    expect(keysOn(TEST_WINDOWS)).toEqual([
+      ...shared,
+      "speechRecognition.block.noModel",
+    ]);
+    // The text names the engine and the tab as the other texts do.
+    for (const catalog of [en, zhCN]) {
+      expect(catalog.speechRecognition.block.noModel).toContain(
+        catalog.settings.speech.engine.funAsrNano,
+      );
+      expect(catalog.speechRecognition.block.noModel).toContain(
+        catalog.settings.tab.speech,
+      );
+    }
+  });
+
+  it("name no part of macOS in a text that Windows shows for Fun-ASR-Nano", () => {
+    // `unsupportedTarget` names the two platforms, and Windows does not give it.
+    const errors = Object.entries(RECOGNITION_ERROR_KEYS)
+      .filter(([code]) => code !== "unsupportedTarget")
+      .map(([, key]) => key);
+    const keys = [
+      ...DIALOG_KEYS.filter((key) => key !== SPEECH_DOWNLOAD_NOTE_KEY),
+      ...RECOGNIZE_SPEECH_BLOCKS.map((reason) =>
+        recognizeSpeechBlockKey(reason, false),
+      ),
+      ...errors,
+    ];
+    for (const key of keys) {
+      for (const catalog of [en, zhCN]) {
+        expect(messageAt(catalog, key), key).not.toMatch(/macOS|\bMac\b|⌘|Cmd/);
+      }
+    }
   });
 
   it("have a name for each engine and each language", () => {
@@ -178,7 +233,10 @@ describe("the catalog keys of the dialog", () => {
   it("name no marked segment and no export preset: a recognition reads one whole video (ADR 091)", () => {
     const keys = [
       ...DIALOG_KEYS,
-      ...Object.values(RECOGNIZE_SPEECH_BLOCK_KEYS),
+      ...RECOGNIZE_SPEECH_BLOCKS.flatMap((reason) => [
+        recognizeSpeechBlockKey(reason, true),
+        recognizeSpeechBlockKey(reason, false),
+      ]),
       ...Object.values(RECOGNITION_ERROR_KEYS),
     ];
     for (const key of keys) {
@@ -272,22 +330,33 @@ describe("the item of the menu of a clip (ADR 091)", () => {
   const media = testImported("/a.mp4", 10, 1);
   const silent = testImported("/a.mp4", 10, 1, { audio: null });
 
-  it("shows on macOS only, and is enabled while the source has an effective audio stream", () => {
-    const enabled = { shown: true, enabled: true };
-    const disabled = { shown: true, enabled: false };
-    expect(presentRecognizeSpeechMenuItem(true, media, undefined)).toEqual(enabled);
-    expect(presentRecognizeSpeechMenuItem(true, media, SECOND_STREAM)).toEqual(enabled);
-    expect(presentRecognizeSpeechMenuItem(true, silent, undefined)).toEqual(disabled);
-    expect(presentRecognizeSpeechMenuItem(true, undefined, undefined)).toEqual(
-      disabled,
-    );
-    // An FLV source has the stream of its probe only (ADR 070).
-    const flv = testImported("/a.flv", 10, 1, { formatNames: ["flv"], audio: null });
-    expect(presentRecognizeSpeechMenuItem(true, flv, PREFERRED_AUDIO)).toEqual(
-      disabled,
-    );
-    // Windows has no item.
-    expect(presentRecognizeSpeechMenuItem(false, media, undefined)).toEqual({
+  it.each([TEST_MACOS, TEST_WINDOWS])(
+    "shows on $name, and is enabled while the source has an effective audio stream",
+    ({ userAgent }) => {
+      const itemOf = (
+        source: Parameters<typeof presentRecognizeSpeechMenuItem>[1],
+        override?: AudioStreamOverride,
+      ) =>
+        presentRecognizeSpeechMenuItem(
+          isSpeechPlatformUserAgent(userAgent),
+          source,
+          override,
+        );
+      const enabled = { shown: true, enabled: true };
+      const disabled = { shown: true, enabled: false };
+      expect(itemOf(media)).toEqual(enabled);
+      expect(itemOf(media, SECOND_STREAM)).toEqual(enabled);
+      expect(itemOf(silent)).toEqual(disabled);
+      expect(itemOf(undefined)).toEqual(disabled);
+      // An FLV source has the stream of its probe only (ADR 070).
+      const flv = testImported("/a.flv", 10, 1, { formatNames: ["flv"], audio: null });
+      expect(itemOf(flv, PREFERRED_AUDIO)).toEqual(disabled);
+    },
+  );
+
+  it("does not show on another platform (ADR 092)", () => {
+    const recognizesSpeech = isSpeechPlatformUserAgent(TEST_LINUX.userAgent);
+    expect(presentRecognizeSpeechMenuItem(recognizesSpeech, media, undefined)).toEqual({
       shown: false,
       enabled: false,
     });

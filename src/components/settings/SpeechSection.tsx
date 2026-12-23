@@ -26,6 +26,7 @@ import {
 import type { SpeechEngine } from "@/features/speech/types";
 import { getResolvedLanguage } from "@/i18n";
 import { stripVerbatimPrefix } from "@/lib/fileName";
+import { isMacOS } from "@/lib/platform";
 import { isFocusLost } from "./presetDraftGuard";
 import {
   isSpeechConfirmationShown,
@@ -34,9 +35,11 @@ import {
   presentSpeechEngines,
   presentSpeechModel,
   shownSpeechEngineStatus,
+  speechEnginesHintKey,
   speechModelAnnouncementKey,
   type SpeechEngineNameKey,
   type SpeechEngineNoteKey,
+  type SpeechEnginesHintKey,
   type SpeechEngineStateKey,
   type SpeechModelInstallMessageKey,
   type SpeechModelPhaseKey,
@@ -52,6 +55,7 @@ import { formatCacheSize } from "./waveformCachePresenter";
 /** The keys that the presenter returns. The catalog test checks each one in both languages. */
 type PresentedKey =
   | SpeechModelAnnouncementKey
+  | SpeechEnginesHintKey
   | SpeechEngineNameKey
   | SpeechEngineStateKey
   | SpeechEngineNoteKey
@@ -72,7 +76,7 @@ type TranslatePresented = (
 /**
  * The Speech tab of the Settings window (ADR 085): the engines of speech recognition, and the
  * model of Fun-ASR-Nano with its download and its removal. The Settings window shows the tab on
- * macOS only.
+ * macOS and Windows only (ADR 092).
  *
  * The tab mounts the sync of the state of the engines, which reads the state when the tab mounts
  * and again on each `speech:engines-changed`. Rust sends that event when an install of the model
@@ -144,7 +148,8 @@ function selectEngine(engine: SpeechEngine): void {
 /**
  * One radio button for each engine, with its state. While the choice is `automatic`, the tab
  * selects the engine that QuipClip uses. The radio button of an engine that is not available is
- * disabled, and its state line says why.
+ * disabled, and its state line says why. Windows has one engine, so this part shows only its text
+ * there, and whether the read of the state runs or failed (`presentSpeechEngines`).
  */
 function SpeechEnginesField() {
   const { t } = useTranslation();
@@ -160,12 +165,14 @@ function SpeechEnginesField() {
   );
   const confirmed = useSpeechModelStore((state) => state.confirmed);
   const choice = useSpeechEnginePreference((state) => state.engine);
+  const macOS = isMacOS();
   const view = presentSpeechEngines(
     {
       status: shownSpeechEngineStatus(engines.status, engines.statusRead, confirmed),
       phase: engines.phase,
     },
     choice,
+    macOS,
   );
 
   return (
@@ -173,7 +180,9 @@ function SpeechEnginesField() {
       <h3 id={headingId} className="font-heading text-sm font-medium">
         {t("settings.speech.section")}
       </h3>
-      <p className="text-xs text-muted-foreground">{t("settings.speech.hint")}</p>
+      <p className="text-xs text-muted-foreground">
+        {translate(speechEnginesHintKey(macOS))}
+      </p>
       {view.kind === "loading" && (
         <p className="text-xs text-muted-foreground">{t("settings.speech.loading")}</p>
       )}
@@ -184,56 +193,59 @@ function SpeechEnginesField() {
       )}
       {view.kind === "ready" && (
         <>
-          <div
-            role="radiogroup"
-            aria-labelledby={headingId}
-            className="flex flex-col gap-2"
-          >
-            {view.rows.map((row) => {
-              const nameId = `${rowId}-${row.engine}-name`;
-              const stateId = `${rowId}-${row.engine}-state`;
-              return (
-                <div
-                  key={row.engine}
-                  className="space-y-2 rounded-md border border-border p-2 has-checked:border-primary"
-                >
-                  <label className="flex cursor-pointer items-start gap-2 has-disabled:cursor-default">
-                    <input
-                      type="radio"
-                      name="speech-engine"
-                      className="mt-1"
-                      value={row.engine}
-                      checked={row.selected}
-                      disabled={row.disabled}
-                      aria-labelledby={nameId}
-                      aria-describedby={stateId}
-                      onChange={() => {
-                        selectEngine(row.engine);
-                      }}
-                      onClick={() => {
-                        selectEngine(row.engine);
-                      }}
-                    />
-                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                      <span id={nameId} className="font-medium text-foreground">
-                        {translate(row.nameKey)}
+          {/* Windows has no row. A screen reader must not find a group with no radio button. */}
+          {view.rows.length > 0 && (
+            <div
+              role="radiogroup"
+              aria-labelledby={headingId}
+              className="flex flex-col gap-2"
+            >
+              {view.rows.map((row) => {
+                const nameId = `${rowId}-${row.engine}-name`;
+                const stateId = `${rowId}-${row.engine}-state`;
+                return (
+                  <div
+                    key={row.engine}
+                    className="space-y-2 rounded-md border border-border p-2 has-checked:border-primary"
+                  >
+                    <label className="flex cursor-pointer items-start gap-2 has-disabled:cursor-default">
+                      <input
+                        type="radio"
+                        name="speech-engine"
+                        className="mt-1"
+                        value={row.engine}
+                        checked={row.selected}
+                        disabled={row.disabled}
+                        aria-labelledby={nameId}
+                        aria-describedby={stateId}
+                        onChange={() => {
+                          selectEngine(row.engine);
+                        }}
+                        onClick={() => {
+                          selectEngine(row.engine);
+                        }}
+                      />
+                      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <span id={nameId} className="font-medium text-foreground">
+                          {translate(row.nameKey)}
+                        </span>
+                        <span id={stateId} className="text-xs text-muted-foreground">
+                          {translate(row.stateKey)}
+                        </span>
                       </span>
-                      <span id={stateId} className="text-xs text-muted-foreground">
-                        {translate(row.stateKey)}
-                      </span>
-                    </span>
-                  </label>
-                  {row.detail !== null && (
-                    <DiagnosticDetails
-                      summary={t("settings.speech.details.show")}
-                      openSummary={t("settings.speech.details.hide")}
-                      text={row.detail}
-                    />
-                  )}
-                </div>
-              );
-            })}
-          </div>
+                    </label>
+                    {row.detail !== null && (
+                      <DiagnosticDetails
+                        summary={t("settings.speech.details.show")}
+                        openSummary={t("settings.speech.details.hide")}
+                        text={row.detail}
+                      />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
           {view.noteKey !== null && (
             <p className="text-xs text-muted-foreground">{translate(view.noteKey)}</p>
           )}

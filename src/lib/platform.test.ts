@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   PLATFORM_ATTRIBUTE,
@@ -5,10 +7,13 @@ import {
   interfacePlatformOf,
   isMacOS,
   isMacOSUserAgent,
+  isSpeechPlatform,
+  isSpeechPlatformUserAgent,
   isWindows,
   isWindowsUserAgent,
   type PlatformRoot,
 } from "@/lib/platform";
+import { TEST_PLATFORMS } from "@/lib/platformTestSupport";
 
 describe("platform detection", () => {
   describe("isMacOSUserAgent", () => {
@@ -106,6 +111,57 @@ describe("platform detection", () => {
       });
       expect(isWindows()).toBe(true);
     });
+  });
+
+  describe("isSpeechPlatformUserAgent (ADR 085, ADR 092)", () => {
+    it.each(TEST_PLATFORMS)(
+      "gives $recognizesSpeech for $name",
+      ({ userAgent, recognizesSpeech }) => {
+        expect(isSpeechPlatformUserAgent(userAgent)).toBe(recognizesSpeech);
+      },
+    );
+
+    it("returns false for an empty string", () => {
+      expect(isSpeechPlatformUserAgent("")).toBe(false);
+    });
+
+    it("names the targets of `speech::SUPPORTED` in Rust", () => {
+      // On a target that only the page knows, each speech command refuses. On a target that only
+      // Rust knows, the page does not show the feature.
+      const source = readFileSync(
+        fileURLToPath(new URL("../../src-tauri/src/speech/mod.rs", import.meta.url)),
+        "utf8",
+      );
+      const supported = /\bpub const SUPPORTED: bool =([^;]*);/.exec(source);
+      expect(supported).not.toBeNull();
+      const targets = Array.from(
+        supported![1].matchAll(/target_os = "(\w+)"/g),
+        (match) => match[1],
+      );
+      const platforms = TEST_PLATFORMS.filter(({ userAgent }) =>
+        isSpeechPlatformUserAgent(userAgent),
+      ).map(({ name }) => name.toLowerCase());
+      expect(targets.sort()).toEqual(platforms.sort());
+    });
+  });
+
+  describe("isSpeechPlatform", () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it("returns false when there is no navigator", () => {
+      vi.stubGlobal("navigator", undefined);
+      expect(isSpeechPlatform()).toBe(false);
+    });
+
+    it.each(TEST_PLATFORMS)(
+      "reads the user agent of the current environment on $name",
+      ({ userAgent, recognizesSpeech }) => {
+        vi.stubGlobal("navigator", { userAgent });
+        expect(isSpeechPlatform()).toBe(recognizesSpeech);
+      },
+    );
   });
 
   describe("interfacePlatformOf", () => {

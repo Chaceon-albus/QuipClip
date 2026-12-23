@@ -82,6 +82,21 @@ describe("effectiveSpeechEngine (ADR 085)", () => {
     );
   });
 
+  it("uses Fun-ASR-Nano on Windows for each stored choice, and no engine without its model (ADR 092)", () => {
+    const windows = (model: SpeechModelState): SpeechEngineStatus => ({
+      appleSpeech: { available: false, reason: "unsupportedTarget", locales: [] },
+      funAsrNano: { model },
+    });
+    for (const choice of SPEECH_ENGINE_CHOICES) {
+      for (const model of SPEECH_MODEL_STATES) {
+        expect(
+          effectiveSpeechEngine(choice, windows(model)),
+          `${choice} ${model}`,
+        ).toBe(model === "available" ? "funAsrNano" : null);
+      }
+    }
+  });
+
   it("gives no engine while the state is not known", () => {
     for (const choice of SPEECH_ENGINE_CHOICES) {
       expect(effectiveSpeechEngine(choice, null)).toBeNull();

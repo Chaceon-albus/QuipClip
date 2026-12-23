@@ -48,9 +48,9 @@
 //! limit. Call it on a thread that may block, such as a blocking task of the async runtime, and
 //! not on the thread of the event loop.
 //!
-//! The service is not specific to macOS. The command refuses the request on another target before
-//! it calls the service, and the version check keeps the service from starting the worker on a
-//! version of macOS before 26.0 ([`super::version`]).
+//! The service is not specific to macOS. On another target, the command never calls it
+//! ([`super::SUPPORTED`]), and on macOS the version check keeps it from starting the worker on a
+//! version before 26.0 ([`super::version`]).
 
 use super::probe::{parse_probe_output, ProbeReport, MAX_PROBE_OUTPUT};
 use crate::procutil::command_without_console;

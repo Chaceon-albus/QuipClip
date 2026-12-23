@@ -25,8 +25,9 @@
  * operation ended (`features/speech/model/store.ts`). The number does not tell when Rust read the
  * disk: a read asked before the end can wait behind another read and reach Rust after the end.
  *
- * On a target other than macOS, Rust refuses with `unsupportedTarget`, and the phase is
- * `unsupported`.
+ * On a target that is not macOS and not Windows, Rust refuses with `unsupportedTarget`, and the
+ * phase is `unsupported` (ADR 092). On Windows, Rust gives a state in which `appleSpeech` is not
+ * available, and no read starts a probe.
  */
 
 import { useEffect } from "react";

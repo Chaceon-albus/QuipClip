@@ -8,8 +8,10 @@ import {
   type SpeechModelOfferState,
   type SpeechModelRemovalState,
 } from "@/features/speech/model";
+import type { SpeechEnginePhase } from "@/features/speech/store";
 import {
   APPLE_SPEECH_REASONS,
+  SPEECH_ENGINE_CHOICES,
   SPEECH_ENGINES,
   SPEECH_MODEL_STATES,
   type AppleSpeechReason,
@@ -20,6 +22,8 @@ import {
 import { en } from "@/i18n/locales/en";
 import { zhCN } from "@/i18n/locales/zh-CN";
 import { createI18nInstance } from "@/i18n";
+import { isMacOSUserAgent } from "@/lib/platform";
+import { TEST_MACOS, TEST_WINDOWS } from "@/lib/platformTestSupport";
 import {
   isSpeechConfirmationShown,
   isSpeechConfirmEnabled,
@@ -31,6 +35,7 @@ import {
   selectedSpeechEngine,
   shownSpeechEngineStatus,
   shownSpeechModelState,
+  speechEnginesHintKey,
   speechModelAnnouncementKey,
   type SpeechEngineRow,
   type SpeechModelResultKinds,
@@ -121,12 +126,16 @@ function model(
   );
 }
 
-/** The rows of a view that must be ready. */
+/** The input `macOS` of the presenter on each platform that shows the tab. */
+const MACOS = isMacOSUserAgent(TEST_MACOS.userAgent);
+const WINDOWS = isMacOSUserAgent(TEST_WINDOWS.userAgent);
+
+/** The rows on macOS of a view that must be ready. */
 function rows(
   state: SpeechEngineStatus,
   choice: SpeechEngineChoice,
 ): readonly SpeechEngineRow[] {
-  const view = presentSpeechEngines({ status: state, phase: "ready" }, choice);
+  const view = presentSpeechEngines({ status: state, phase: "ready" }, choice, MACOS);
   if (view.kind !== "ready") {
     throw new Error(`not ready: ${view.kind}`);
   }
@@ -136,6 +145,8 @@ function rows(
 describe("the catalogs", () => {
   it("hold every message that the presenter names, in both languages", () => {
     const keys = [
+      speechEnginesHintKey(MACOS),
+      speechEnginesHintKey(WINDOWS),
       ...SPEECH_ENGINES.map((engine) => `settings.speech.engine.${engine}`),
       "settings.speech.available",
       ...APPLE_SPEECH_REASONS.map((reason) => `settings.speech.reason.${reason}`),
@@ -193,37 +204,60 @@ describe("selectedSpeechEngine", () => {
   });
 });
 
-describe("presentSpeechEngines", () => {
-  it("says that the state loads, or that the first read failed", () => {
-    expect(presentSpeechEngines({ status: null, phase: "idle" }, "automatic")).toEqual({
-      kind: "loading",
-    });
-    expect(
-      presentSpeechEngines({ status: null, phase: "loading" }, "automatic"),
-    ).toEqual({
-      kind: "loading",
-    });
-    expect(presentSpeechEngines({ status: null, phase: "error" }, "automatic")).toEqual(
-      {
-        kind: "failed",
-      },
-    );
-    expect(
-      presentSpeechEngines({ status: null, phase: "unsupported" }, "automatic"),
-    ).toEqual({ kind: "failed" });
+describe("speechEnginesHintKey", () => {
+  it("asks for an engine on macOS, and names the one engine on Windows (ADR 092)", () => {
+    expect(speechEnginesHintKey(MACOS)).toBe("settings.speech.hint");
+    expect(speechEnginesHintKey(WINDOWS)).toBe("settings.speech.hintWindows");
+    for (const catalog of [en, zhCN]) {
+      expect(catalog.settings.speech.hintWindows).toContain(
+        catalog.settings.speech.engine.funAsrNano,
+      );
+    }
   });
+});
 
-  it("keeps the last state after a read that failed, and says so", () => {
-    const view = presentSpeechEngines(
-      { status: status("available", "available"), phase: "error" },
-      "automatic",
-    );
-    expect(view).toMatchObject({ kind: "ready", loadFailed: true });
-    const ready = presentSpeechEngines(
-      { status: status("available", "available"), phase: "ready" },
-      "automatic",
-    );
-    expect(ready).toMatchObject({ kind: "ready", loadFailed: false });
+describe("presentSpeechEngines", () => {
+  it.each([TEST_MACOS, TEST_WINDOWS])(
+    "says that the state loads, or that the first read failed, on $name",
+    ({ userAgent }) => {
+      const macOS = isMacOSUserAgent(userAgent);
+      const kindOf = (phase: SpeechEnginePhase) =>
+        presentSpeechEngines({ status: null, phase }, "automatic", macOS);
+      expect(kindOf("idle")).toEqual({ kind: "loading" });
+      expect(kindOf("loading")).toEqual({ kind: "loading" });
+      expect(kindOf("error")).toEqual({ kind: "failed" });
+      expect(kindOf("unsupported")).toEqual({ kind: "failed" });
+    },
+  );
+
+  it.each([TEST_MACOS, TEST_WINDOWS])(
+    "keeps the last state after a read that failed, and says so, on $name",
+    ({ userAgent }) => {
+      const macOS = isMacOSUserAgent(userAgent);
+      const viewOf = (phase: SpeechEnginePhase) =>
+        presentSpeechEngines(
+          { status: status("available", "available"), phase },
+          "automatic",
+          macOS,
+        );
+      expect(viewOf("error")).toMatchObject({ kind: "ready", loadFailed: true });
+      expect(viewOf("ready")).toMatchObject({ kind: "ready", loadFailed: false });
+    },
+  );
+
+  it("gives no row and no note on Windows, for each stored choice and model state (ADR 092)", () => {
+    for (const choice of SPEECH_ENGINE_CHOICES) {
+      for (const state of SPEECH_MODEL_STATES) {
+        expect(
+          presentSpeechEngines(
+            { status: status("unsupportedTarget", state), phase: "ready" },
+            choice,
+            WINDOWS,
+          ),
+          `${choice} ${state}`,
+        ).toEqual({ kind: "ready", rows: [], noteKey: null, loadFailed: false });
+      }
+    }
   });
 
   it("gives one row for each engine, available and enabled", () => {
@@ -289,6 +323,7 @@ describe("presentSpeechEngines", () => {
     const view = presentSpeechEngines(
       { status: status("speechUnavailable", "available"), phase: "ready" },
       "appleSpeech",
+      MACOS,
     );
     expect(view).toMatchObject({
       kind: "ready",
@@ -304,6 +339,7 @@ describe("presentSpeechEngines", () => {
     const other = presentSpeechEngines(
       { status: status("available", "incomplete"), phase: "ready" },
       "funAsrNano",
+      MACOS,
     );
     expect(other).toMatchObject({ noteKey: "settings.speech.fallback.appleSpeech" });
   });
@@ -314,12 +350,14 @@ describe("presentSpeechEngines", () => {
         presentSpeechEngines(
           { status: status("macosTooOld", "missing"), phase: "ready" },
           choice,
+          MACOS,
         ),
       ).toMatchObject({ noteKey: "settings.speech.noEngine" });
       expect(
         presentSpeechEngines(
           { status: status("available", "available"), phase: "ready" },
           choice,
+          MACOS,
         ),
       ).toMatchObject({ noteKey: null });
     }
@@ -328,6 +366,7 @@ describe("presentSpeechEngines", () => {
       presentSpeechEngines(
         { status: status("available", "missing"), phase: "ready" },
         "automatic",
+        MACOS,
       ),
     ).toMatchObject({ noteKey: null });
   });

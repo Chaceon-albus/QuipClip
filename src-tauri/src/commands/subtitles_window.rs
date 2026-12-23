@@ -2,10 +2,13 @@
 //! subtitles of the clips.
 //!
 //! It follows the rules of the Settings window (`settings_window`, ADR 038): there is at most one
-//! of it, it has the title bar of the system and no parent, it loads the page of the main window,
-//! and it stays hidden until the first render of its page. `page_window` holds the parts that the
-//! two windows share. Only macOS has this window: on each other target, each command here gives
+//! of it, it has the title bar of the system, it loads the page of the main window, and it stays
+//! hidden until the first render of its page. `page_window` holds the parts that the two windows
+//! share. macOS and Windows have this window. On each other target, each command here gives
 //! `unsupportedTarget` before it reads its arguments, so no window with this label ever exists.
+//!
+//! The window is above the main window. On macOS it has no parent, and Rust sets its level ("The
+//! level"). On Windows the main window owns it ("The owner").
 //!
 //! # The messages
 //!
@@ -40,7 +43,32 @@
 //!   thread one after the other, so the main window gets the jumps and the actions in the order in
 //!   which the calls arrive.
 //!
+//! # The owner
+//!
+//! On Windows, the main window is the owner of the window (ADR 092, "The subtitle window"). Windows
+//! then does these things, and Rust sets no level:
+//!
+//! - It keeps the window above the main window, also while the main window is maximized or in full
+//!   screen. The windows of other applications can cover both.
+//! - It hides the window while the main window is minimized, and shows it again with the main
+//!   window. A window that the page did not show yet stays hidden. There is one exception, which
+//!   comes from the page: it shows the window after its first render. When the user minimizes the
+//!   main window between the click on Subtitles and that first show, the window appears alone and
+//!   takes the focus.
+//! - It gives the window no button in the taskbar. So the window has no minimize button either:
+//!   nothing could bring it back alone.
+//! - It destroys the window before the main window. So the event of the end of this window comes
+//!   first, and [`main_window_ended`] then finds no window to destroy.
+//! - It activates the main window when the focused window closes.
+//!
+//! A build needs the handle of the main window. When the main window is gone, or its destroy is
+//! under way, there is none, and the opening gives `windowUnavailable`. No page is left then that
+//! could read the answer.
+//!
 //! # The level
+//!
+//! Only macOS has this part ([`LEVEL_FOLLOWS_FOCUS`]). On Windows, a change from a high level to a
+//! normal one would put the window above the windows of other applications (ADR 092).
 //!
 //! The window is above the other windows of QuipClip while a window of QuipClip has the focus, and
 //! a normal window otherwise ([`level_for_focus`]). [`update_level`] applies the level after each
@@ -114,7 +142,9 @@ const INITIAL_INNER_SIZE: LogicalSize<f64> = LogicalSize {
 };
 
 /// The room for the title bar of the system in [`initial_height`], in logical pixels. It is more
-/// than the height of that title bar on each version of macOS that QuipClip runs on.
+/// than the height of that title bar on each version of macOS that QuipClip runs on. On Windows it
+/// is more than the title bar and the borders above and below the web view: Windows 10 gives them
+/// 39 pixels at a scale of 100 %, and fewer logical pixels at each larger scale.
 const TITLE_BAR_ROOM: f64 = 40.0;
 
 /// The smallest size of the web view, in logical pixels (ADR 091).
@@ -136,7 +166,7 @@ const CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SubtitlesWindowErrorCode {
-    /// The target is not macOS (ADR 091, "Scope").
+    /// The target is neither macOS nor Windows (ADR 092, "Scope").
     UnsupportedTarget,
     /// The arguments have the wrong shape, pass a limit of ADR 091, or name an unknown action. The
     /// diagnostic names the fault.
@@ -172,7 +202,7 @@ fn invalid_request(detail: String) -> SubtitlesWindowError {
     }
 }
 
-/// `unsupportedTarget` when `supported` is false: on each target other than macOS.
+/// `unsupportedTarget` when `supported` is false: on each target other than macOS and Windows.
 fn check_target(supported: bool) -> Result<(), SubtitlesWindowError> {
     if supported {
         Ok(())
@@ -551,7 +581,7 @@ impl<R: Runtime> ListWindow for TauriWindow<'_, R> {
 
     fn build(&self) -> Result<Self::Built, String> {
         let build = self.app.state::<SubtitlesWindowState>().builds.next();
-        let window = WebviewWindowBuilder::new(
+        let builder = WebviewWindowBuilder::new(
             self.app,
             SUBTITLES_WINDOW_LABEL,
             WebviewUrl::App("index.html".into()),
@@ -570,9 +600,10 @@ impl<R: Runtime> ListWindow for TauriWindow<'_, R> {
         .disable_drag_drop_handler()
         // The fallback when the main window cannot be measured. `place_by_main_window` moves the
         // window before it shows.
-        .center()
-        .build()
-        .map_err(|error| error.to_string())?;
+        .center();
+        #[cfg(windows)]
+        let builder = owned_by_main_window(self.app, builder)?;
+        let window = builder.build().map_err(|error| error.to_string())?;
         Ok((window, build))
     }
 
@@ -584,6 +615,8 @@ impl<R: Runtime> ListWindow for TauriWindow<'_, R> {
         start_reveal_fallback(
             self.app,
             SUBTITLES_WINDOW_LABEL,
+            // The main window owns this window on Windows only (see the module comment).
+            cfg!(windows),
             build,
             move |app, window| {
                 let wanted = app.state::<SubtitlesWindowState>().may_reveal(revision);
@@ -612,6 +645,27 @@ impl<R: Runtime> ListWindow for TauriWindow<'_, R> {
     }
 }
 
+/// Makes the main window the owner of the window that `builder` builds, with no minimize button
+/// (see the module comment). It fails when the main window is gone, or when its destroy is under
+/// way.
+#[cfg(windows)]
+fn owned_by_main_window<'a, R: Runtime>(
+    app: &'a AppHandle<R>,
+    builder: WebviewWindowBuilder<'a, R, AppHandle<R>>,
+) -> Result<WebviewWindowBuilder<'a, R, AppHandle<R>>, String> {
+    let main = app
+        .get_webview_window(crate::MAIN_WINDOW_LABEL)
+        .ok_or_else(|| "there is no main window to own the window".to_owned())?;
+    builder
+        .owner(&main)
+        .map(|builder| builder.minimizable(false))
+        .map_err(|error| format!("the main window cannot own the window: {error}"))
+}
+
+/// True on the target where the level of the window follows the focus: macOS. On Windows the main
+/// window owns the window instead (ADR 092).
+const LEVEL_FOLLOWS_FOCUS: bool = cfg!(target_os = "macos");
+
 /// The level of the subtitle window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WindowLevel {
@@ -634,8 +688,11 @@ fn level_for_focus(focused: impl IntoIterator<Item = bool>) -> WindowLevel {
 
 /// Applies the level on the main thread. On the main thread it runs at once, and from another
 /// thread the event loop runs it. So two applications of the level never mix, and the last one
-/// reads the newest focus.
+/// reads the newest focus. It does nothing on a target other than macOS ([`LEVEL_FOLLOWS_FOCUS`]).
 pub fn update_level<R: Runtime>(app: &AppHandle<R>) {
+    if !LEVEL_FOLLOWS_FOCUS {
+        return;
+    }
     let handle = app.clone();
     if let Err(error) = app.run_on_main_thread(move || apply_level(&handle)) {
         eprintln!("subtitles window: the level was not set: {error}");

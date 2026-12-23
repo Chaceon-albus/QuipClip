@@ -32,7 +32,7 @@ import { useSettingsChangedSync } from "@/features/settings/settingsSync";
 import { useSettingsWindowDraftMirror } from "@/features/settings/settingsWindowDraft";
 import { useSequencePlaybackStore } from "@/features/sequence";
 import { startSpeechEngineSync } from "@/features/speech/store";
-import { isMacOS } from "@/lib/platform";
+import { isSpeechPlatform } from "@/lib/platform";
 
 export function AppShell() {
   useKeyboardShortcuts();
@@ -74,9 +74,9 @@ export function AppShell() {
   // system shows outside the window.
   useEffect(() => startWindowTitleSync(), []);
   // The state of the speech engines of this window (ADR 085): one read now, and one more at each
-  // `speech:engines-changed`. The Recognize Speech dialog reads it. Only macOS recognizes speech,
-  // so the other targets start nothing.
-  useEffect(() => (isMacOS() ? startSpeechEngineSync() : undefined), []);
+  // `speech:engines-changed`. The Recognize Speech dialog reads it. Only macOS and Windows
+  // recognize speech (ADR 092), so another platform starts nothing.
+  useEffect(() => (isSpeechPlatform() ? startSpeechEngineSync() : undefined), []);
 
   const runtimeBrowserDurationSeconds = useSequencePlaybackStore(
     (state) => state.runtimeBrowserDurationSeconds,
@@ -127,12 +127,12 @@ export function AppShell() {
             menus opens it through its controller. A quit prompt opens above it. */}
         <AutosavesDialog />
         {/* The one mount of the Recognize Speech dialog (ADR 085, ADR 091). The item "Recognize
-            Speech…" of the menu of a clip opens it through its controller, on macOS only. A quit
-            prompt opens above it. */}
+            Speech…" of the menu of a clip opens it through its controller, on macOS and Windows
+            only (ADR 092). A quit prompt opens above it. */}
         <RecognizeSpeechDialog />
         {/* The one mount of the Save Subtitles dialog (ADR 091). The item "Save Subtitles…" of
-            the File menus of macOS and the button of the Recognize Speech dialog open it through
-            its controller. A quit prompt opens above it. */}
+            the File menus and the button of the Recognize Speech dialog open it through its
+            controller, on macOS and Windows only (ADR 092). A quit prompt opens above it. */}
         <SaveSubtitlesDialog />
         {/*
          * The one mount of the quit guard dialog. Its portal opens after any dialog that is

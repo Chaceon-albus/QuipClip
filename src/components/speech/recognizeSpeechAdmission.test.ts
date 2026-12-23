@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import type { SpeechEngineState } from "@/features/speech/store";
 import {
   APPLE_SPEECH_LOCALES,
+  SPEECH_ENGINE_CHOICES,
   type AppleSpeechStatus,
   type SpeechEngineStatus,
   type SpeechLanguage,
@@ -141,6 +142,26 @@ describe("the engine and the language list", () => {
         }),
       ),
     ).toMatchObject({ engine: "appleSpeech" });
+  });
+
+  it("offers Fun-ASR-Nano on Windows for each stored choice, and no Recognize without its model (ADR 092)", () => {
+    const windows: AppleSpeechStatus = {
+      available: false,
+      reason: "unsupportedTarget",
+      locales: [],
+    };
+    for (const engineChoice of SPEECH_ENGINE_CHOICES) {
+      expect(
+        admitRecognition(facts({ engines: engines(status(windows)), engineChoice })),
+        engineChoice,
+      ).toMatchObject({ kind: "ready", engine: "funAsrNano", downloadNote: false });
+      expect(
+        admitRecognition(
+          facts({ engines: engines(status(windows, "missing")), engineChoice }),
+        ),
+        engineChoice,
+      ).toEqual({ kind: "blocked", reason: "noEngine" });
+    }
   });
 
   it("lists Chinese, English and Japanese for Fun-ASR-Nano, with no download", () => {

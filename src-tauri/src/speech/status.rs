@@ -17,8 +17,11 @@
 //! }
 //! ```
 //!
-//! `appleSpeech` is available when all three conditions of ADR 085 are true. The first that is
-//! false gives the `reason`, a stable code (ADR 011), and `available` is then false:
+//! `appleSpeech` exists only on macOS. On Windows, `available` is false with the reason
+//! `unsupportedTarget`, `locales` is empty, and QuipClip starts no worker (ADR 092).
+//!
+//! On macOS, `appleSpeech` is available when all three conditions of ADR 085 are true. The first
+//! that is false gives the `reason`, a stable code (ADR 011), and `available` is then false:
 //!
 //! 1. `macosVersionUnknown`: `kern.osproductversion` gave no version. `macosTooOld`: the version is
 //!    lower than 26.0. With either, QuipClip does not start the worker.
@@ -94,10 +97,13 @@ impl Language {
 /// The languages in the order of [`LOCALES`].
 const LANGUAGES: [Language; 3] = [Language::Zh, Language::En, Language::Ja];
 
-/// Why `appleSpeech` is not available.
+/// Why `appleSpeech` is not available. `src/features/speech/types.ts` lists the same names in the
+/// same order, and a test there reads this enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AppleSpeechReason {
+    /// The target does not have the engine: it is not macOS (ADR 092).
+    UnsupportedTarget,
     /// `kern.osproductversion` gave no version of macOS.
     MacosVersionUnknown,
     /// The version of macOS is lower than 26.0.
@@ -152,14 +158,16 @@ pub struct SpeechEngineStatus {
     pub fun_asr_nano: FunAsrNanoStatus,
 }
 
-/// The state of both engines. `probe` runs only on macOS 26.0 or later, and `model_state` runs
+/// The state of both engines. `apple_supported` says whether the target has `appleSpeech`
+/// ([`super::apple::SUPPORTED`]). `probe` runs only on macOS 26.0 or later, and `model_state` runs
 /// after it.
 pub fn engine_status(
+    apple_supported: bool,
     version: Option<MacosVersion>,
     probe: impl FnOnce() -> ProbeOutcome,
     model_state: impl FnOnce() -> ModelState,
 ) -> SpeechEngineStatus {
-    let apple_speech = apple_speech_status(version, probe);
+    let apple_speech = apple_speech_status(apple_supported, version, probe);
     SpeechEngineStatus {
         apple_speech,
         fun_asr_nano: FunAsrNanoStatus {
@@ -168,8 +176,10 @@ pub fn engine_status(
     }
 }
 
-/// The state of `appleSpeech`, with the conditions of ADR 085 in their order.
+/// The state of `appleSpeech`: the target first (ADR 092), and then the conditions of ADR 085 in
+/// their order.
 fn apple_speech_status(
+    supported: bool,
     version: Option<MacosVersion>,
     probe: impl FnOnce() -> ProbeOutcome,
 ) -> AppleSpeechStatus {
@@ -179,6 +189,9 @@ fn apple_speech_status(
         detail: None,
         locales,
     };
+    if !supported {
+        return not_available(AppleSpeechReason::UnsupportedTarget, Vec::new());
+    }
     match version {
         None => return not_available(AppleSpeechReason::MacosVersionUnknown, Vec::new()),
         Some(version) if !version.runs_apple_worker() => {
@@ -267,10 +280,11 @@ mod tests {
         })
     }
 
-    /// The state of `appleSpeech`, and whether the probe ran.
+    /// The state of `appleSpeech` on macOS, and whether the probe ran.
     fn apple(version: Option<MacosVersion>, outcome: ProbeOutcome) -> (AppleSpeechStatus, bool) {
         let probed = Cell::new(false);
         let status = engine_status(
+            true,
             version,
             || {
                 probed.set(true);
@@ -291,6 +305,31 @@ mod tests {
             assert_eq!(serde_json::from_value::<Language>(name).unwrap(), language);
         }
         assert!(serde_json::from_value::<Language>(serde_json::json!("de")).is_err());
+    }
+
+    #[test]
+    fn a_target_without_the_engine_gives_its_reason_and_no_probe() {
+        // The target decides first, whatever the version and the probe would give (ADR 092).
+        for version in [None, version("15.7.1"), version("26.1")] {
+            let status = engine_status(
+                false,
+                version,
+                || -> ProbeOutcome { panic!("a probe ran") },
+                || ModelState::Available,
+            );
+            assert_eq!(
+                serde_json::to_value(&status).unwrap(),
+                json!({
+                    "appleSpeech": {
+                        "available": false,
+                        "reason": "unsupportedTarget",
+                        "locales": []
+                    },
+                    "funAsrNano": { "model": "available" }
+                }),
+                "{version:?}"
+            );
+        }
     }
 
     #[test]
@@ -419,6 +458,7 @@ mod tests {
     fn the_model_state_is_read_after_the_probe() {
         let order = std::cell::RefCell::new(Vec::new());
         let status = engine_status(
+            true,
             version("26.0"),
             || {
                 order.borrow_mut().push("probe");
@@ -436,6 +476,7 @@ mod tests {
     #[test]
     fn the_answer_has_the_shape_that_the_page_reads() {
         let status = engine_status(
+            true,
             version("26.1"),
             || report(true, [true, true, false], [true, false, false]),
             || ModelState::Available,
@@ -454,7 +495,7 @@ mod tests {
                 "funAsrNano": { "model": "available" }
             })
         );
-        let status = engine_status(None, probe_failure, || ModelState::Missing);
+        let status = engine_status(true, None, probe_failure, || ModelState::Missing);
         assert_eq!(
             serde_json::to_value(&status).unwrap(),
             json!({
@@ -466,7 +507,9 @@ mod tests {
                 "funAsrNano": { "model": "missing" }
             })
         );
-        let status = engine_status(version("26.0"), probe_failure, || ModelState::Incomplete);
+        let status = engine_status(true, version("26.0"), probe_failure, || {
+            ModelState::Incomplete
+        });
         assert_eq!(
             serde_json::to_value(&status).unwrap(),
             json!({
@@ -484,6 +527,7 @@ mod tests {
     #[test]
     fn each_reason_and_model_state_has_its_stable_code() {
         for (reason, code) in [
+            (AppleSpeechReason::UnsupportedTarget, "unsupportedTarget"),
             (
                 AppleSpeechReason::MacosVersionUnknown,
                 "macosVersionUnknown",

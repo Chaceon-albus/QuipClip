@@ -63,7 +63,12 @@ describe("validateSpeechEngineStatus", () => {
   });
 
   it("reads each reason of an engine that is not available", () => {
-    for (const reason of ["macosVersionUnknown", "macosTooOld", "probeFailed"]) {
+    for (const reason of [
+      "unsupportedTarget",
+      "macosVersionUnknown",
+      "macosTooOld",
+      "probeFailed",
+    ]) {
       const value = answer({
         appleSpeech: { available: false, reason, locales: [] },
         funAsrNano: { model: "missing" },
@@ -112,7 +117,7 @@ describe("validateSpeechEngineStatus", () => {
       expect(validateSpeechEngineStatus(failed(detail)), String(detail)).toBeNull();
     }
     // Only probeFailed has a cause.
-    for (const reason of ["macosVersionUnknown", "macosTooOld"]) {
+    for (const reason of ["unsupportedTarget", "macosVersionUnknown", "macosTooOld"]) {
       expect(
         validateSpeechEngineStatus(
           answer({
@@ -180,6 +185,13 @@ describe("validateSpeechEngineStatus", () => {
       // Locales where the probe gave none, and none where the probe gave them.
       answer({
         appleSpeech: { available: false, reason: "probeFailed", locales: LOCALES },
+      }),
+      answer({
+        appleSpeech: {
+          available: false,
+          reason: "unsupportedTarget",
+          locales: LOCALES,
+        },
       }),
       answer({
         appleSpeech: { available: false, reason: "speechUnavailable", locales: [] },

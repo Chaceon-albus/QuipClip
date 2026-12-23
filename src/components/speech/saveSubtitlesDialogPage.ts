@@ -14,7 +14,7 @@ import { recognitionResultStore } from "@/features/speech/result/store";
 import { saveSubtitles } from "@/features/speech/subtitles/client";
 import { suggestedSubtitleFileName } from "@/features/speech/subtitles/fileName";
 import { timelineStore } from "@/features/timeline/store";
-import { isMacOS } from "@/lib/platform";
+import { isSpeechPlatform } from "@/lib/platform";
 import { trackSystemFileDialog } from "@/lib/systemFileDialog";
 import {
   loadSettingsWhenMissing,
@@ -75,7 +75,7 @@ export function useSaveSubtitlesOffer(): SaveSubtitlesOffer {
 /** The Save Subtitles dialog of the page. */
 export const saveSubtitlesDialog: SaveSubtitlesDialog = createSaveSubtitlesDialog({
   store: saveSubtitlesDialogStore,
-  isSupported: isMacOS,
+  isSupported: isSpeechPlatform,
   loadSettings: () => {
     loadSettingsWhenMissing(settingsStore);
   },

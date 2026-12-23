@@ -12,8 +12,12 @@
 //! is `async` and waits on a blocking task of the async runtime, as the commands of the speech
 //! model do, so the wait holds neither the thread of the event loop nor another command.
 //!
-//! On a target other than macOS, the command refuses each request with `unsupportedTarget`
-//! before it reads anything ([`crate::speech::SUPPORTED`]).
+//! On Windows, the command gives the state of the model, and `appleSpeech` is not available with
+//! the reason `unsupportedTarget` (ADR 092). No probe starts there, also with `refresh`, so a
+//! request waits for nothing.
+//!
+//! On a target other than macOS and Windows, the command refuses each request with
+//! `unsupportedTarget` before it reads anything ([`crate::speech::SUPPORTED`]).
 
 use crate::speech;
 use crate::speech::apple::service::ProbeService;
@@ -31,7 +35,7 @@ use tauri::{AppHandle, Manager, State};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SpeechStatusErrorCode {
-    /// The target is not macOS (ADR 085, "Scope").
+    /// The target is not macOS and not Windows (ADR 092, "Scope").
     UnsupportedTarget,
     /// The blocking task of the command did not end normally.
     CommandExecutionFailed,
@@ -50,6 +54,8 @@ pub struct SpeechStatusError {
 /// system or Tauri does not give.
 struct Request<'a> {
     supported: bool,
+    /// Whether the target has `appleSpeech` ([`speech::apple::SUPPORTED`]).
+    apple_supported: bool,
     version: Option<MacosVersion>,
     model: Option<&'a Model>,
     local_data: Option<PathBuf>,
@@ -70,6 +76,7 @@ pub async fn speech_engine_status(
         status_of(
             &Request {
                 supported: speech::SUPPORTED,
+                apple_supported: speech::apple::SUPPORTED,
                 version: version::current(),
                 model: manifest::fun_asr_nano(),
                 local_data: app.path().app_local_data_dir().ok(),
@@ -99,9 +106,12 @@ fn status_of(
     if !request.supported {
         return Err(unsupported_target());
     }
-    Ok(engine_status(request.version, probe, || {
-        installed_model_state(request.model, request.local_data.as_deref())
-    }))
+    Ok(engine_status(
+        request.apple_supported,
+        request.version,
+        probe,
+        || installed_model_state(request.model, request.local_data.as_deref()),
+    ))
 }
 
 /// The state of the model on the disk. With no manifest or no local data directory, no model can
@@ -140,11 +150,12 @@ mod tests {
     }
 
     #[test]
-    fn a_target_that_is_not_macos_is_refused_before_any_read() {
+    fn a_target_without_the_feature_is_refused_before_any_read() {
         let model = model("https://example.test");
         let probed = Cell::new(false);
         let request = Request {
             supported: false,
+            apple_supported: false,
             version: MacosVersion::parse("26.1"),
             model: Some(&model),
             local_data: Some(PathBuf::from("local-data")),
@@ -162,11 +173,53 @@ mod tests {
     }
 
     #[test]
+    fn windows_gives_the_state_of_the_model_and_never_probes() {
+        let directory = TestDirectory::new();
+        let model = model("https://example.test");
+        let request = Request {
+            supported: true,
+            apple_supported: false,
+            version: None,
+            model: Some(&model),
+            local_data: Some(directory.path.clone()),
+        };
+        let paths = ModelPaths::new(&directory.path, &model);
+        fs::create_dir_all(paths.directory()).unwrap();
+        fs::write(paths.file(&model.files.model), MODEL_BYTES).unwrap();
+        fs::write(paths.file(&model.files.vad), VAD_BYTES).unwrap();
+        write_completion(&paths, &model).unwrap();
+        // The command passes `refresh` only to the probe, which never runs here.
+        let status = status_of(&request, || panic!("a probe ran")).unwrap();
+        assert_eq!(
+            serde_json::to_value(&status).unwrap(),
+            serde_json::json!({
+                "appleSpeech": {
+                    "available": false,
+                    "reason": "unsupportedTarget",
+                    "locales": []
+                },
+                "funAsrNano": { "model": "available" }
+            })
+        );
+    }
+
+    #[test]
+    fn this_build_has_apple_speech_on_macos_only() {
+        assert_eq!(speech::apple::SUPPORTED, cfg!(target_os = "macos"));
+        // The feature is on each target that has an engine.
+        assert_eq!(
+            speech::SUPPORTED,
+            cfg!(any(target_os = "macos", target_os = "windows"))
+        );
+    }
+
+    #[test]
     fn the_command_gives_the_state_of_both_engines() {
         let directory = TestDirectory::new();
         let model = model("https://example.test");
         let request = Request {
             supported: true,
+            apple_supported: true,
             version: MacosVersion::parse("26.1"),
             model: Some(&model),
             local_data: Some(directory.path.clone()),
@@ -194,6 +247,7 @@ mod tests {
         let probed = Cell::new(false);
         let request = Request {
             supported: true,
+            apple_supported: true,
             version: MacosVersion::parse("15.7"),
             model: None,
             local_data: None,

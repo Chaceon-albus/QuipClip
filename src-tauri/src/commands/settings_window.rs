@@ -155,8 +155,9 @@ pub enum SettingsSection {
     Ffmpeg,
     Presets,
     /// The engines of speech recognition and the speech model (ADR 085). Only the page on macOS
-    /// shows this tab. Rust takes the name on each target, and the page on another target reads
-    /// a request of this tab as a request with no tab (`availableSettingsSection`).
+    /// and on Windows shows this tab (ADR 092). Rust takes the name on each target, and the page on
+    /// another target reads a request of this tab as a request with no tab
+    /// (`availableSettingsSection`).
     Speech,
     /// The version and the source of the build (ADR 047).
     About,
@@ -371,7 +372,8 @@ fn open<R: Runtime>(
     })?;
 
     place_by_main_window(app, &window, centred_position);
-    start_reveal_fallback(app, SETTINGS_WINDOW_LABEL, build, |_, _| true);
+    // The window has no owner on either platform (see the module comment).
+    start_reveal_fallback(app, SETTINGS_WINDOW_LABEL, false, build, |_, _| true);
     Ok(())
 }
 

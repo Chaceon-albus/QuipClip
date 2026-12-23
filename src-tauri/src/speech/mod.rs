@@ -1,4 +1,5 @@
-//! The recognition of the speech of the export as subtitles (ADR 085).
+//! The recognition of the speech of the export as subtitles (ADR 085), on macOS and on Windows
+//! (ADR 092).
 //!
 //! This module holds the transcribe worker, the child process that runs Fun-ASR-Nano in
 //! transcribe.cpp, and the model of that engine, which the user downloads in Settings. [`apple`]
@@ -15,9 +16,10 @@ pub mod recognition;
 pub mod status;
 pub mod worker;
 
-/// True on the targets where QuipClip recognizes speech: macOS only (ADR 085). On another target
-/// the commands of the speech model and `speech_engine_status` refuse each request with
-/// `unsupportedTarget`.
+/// True on the targets where QuipClip recognizes speech: macOS (ADR 085) and Windows (ADR 092). On
+/// another target, each command of the feature refuses its requests with `unsupportedTarget`.
 ///
-/// The transcribe worker runs on Windows too (ADR 092), but no command starts it there yet.
-pub const SUPPORTED: bool = cfg!(target_os = "macos");
+/// Windows has only the engine `funAsrNano`. [`apple::SUPPORTED`] names the target of `appleSpeech`.
+///
+/// `src/lib/platform.test.ts` reads the names of the targets in this constant.
+pub const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "windows"));

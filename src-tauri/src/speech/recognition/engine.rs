@@ -3,11 +3,13 @@
 //! A request names its engine and its language. The start refuses an engine that is not available
 //! now with `engineUnavailable`, and never chooses the other engine:
 //!
-//! - `appleSpeech` is available when this version of macOS runs the Apple worker, and the last
-//!   result of the probe service says that the Speech framework is available and supports the
-//!   locale of the language ([`check_apple_speech`]). The start starts no probe and waits for none:
-//!   the Recognize Speech dialog asks for a new probe when it opens. A locale that macOS has not
-//!   installed passes, because the worker asks macOS to install it.
+//! - `appleSpeech` is available when this target has the engine ([`apple::SUPPORTED`], macOS
+//!   alone), this version of macOS runs the Apple worker, and the last result of the probe service
+//!   says that the Speech framework is available and supports the locale of the language
+//!   ([`check_apple_speech`]). The start starts no probe and waits for none: the Recognize Speech
+//!   dialog asks for a new probe when it opens. A locale that macOS has not installed passes,
+//!   because the worker asks macOS to install it. On Windows, the start refuses each request that
+//!   names this engine (ADR 092).
 //! - `funAsrNano` is available when the manifest of this build names the model, the folder of
 //!   the local data is known, the start takes a shared lock of the model, and the model is
 //!   available while the start holds that lock ([`locate_model`], [`lock_model`],
@@ -100,7 +102,8 @@ impl Worker {
     }
 }
 
-/// Check that `appleSpeech` is available for `language` now: `version` runs the Apple worker, and
+/// Check that `appleSpeech` is available for `language` now: this target has the engine
+/// (`supported`, [`apple::SUPPORTED`] in the application), `version` runs the Apple worker, and
 /// `last`, the last result of the probe service, is a report that says that the Speech framework
 /// is available and supports the locale of the language.
 ///
@@ -108,11 +111,15 @@ impl Worker {
 ///
 /// [`EngineRefusal::Unavailable`] with the first condition that is false.
 pub fn check_apple_speech(
+    supported: bool,
     version: Option<MacosVersion>,
     last: Option<&ProbeOutcome>,
     language: Language,
 ) -> Result<Worker, EngineRefusal> {
     let unavailable = |reason: String| Err(EngineRefusal::Unavailable(reason));
+    if !supported {
+        return unavailable("this system does not have the engine appleSpeech".to_owned());
+    }
     match version {
         None => return unavailable("the version of macOS cannot be read".to_owned()),
         Some(version) if !version.runs_apple_worker() => {
@@ -249,34 +256,57 @@ mod tests {
     fn apple_speech_needs_the_version_and_a_report_that_supports_the_locale() {
         let good = report(true, [true, false, true]);
         assert_eq!(
-            check_apple_speech(Some(TAHOE), Some(&good), Language::Zh),
+            check_apple_speech(true, Some(TAHOE), Some(&good), Language::Zh),
             Ok(Worker::AppleSpeech {
                 language: Language::Zh
             })
         );
         assert_eq!(
-            reason(check_apple_speech(Some(TAHOE), Some(&good), Language::En)),
+            reason(check_apple_speech(
+                true,
+                Some(TAHOE),
+                Some(&good),
+                Language::En
+            )),
             "the Speech framework does not support en-US"
         );
         assert_eq!(
-            reason(check_apple_speech(None, Some(&good), Language::Zh)),
+            reason(check_apple_speech(true, None, Some(&good), Language::Zh)),
             "the version of macOS cannot be read"
         );
+        // A target without the engine refuses it before it looks at the version (ADR 092).
+        for version in [None, Some(TAHOE)] {
+            assert_eq!(
+                reason(check_apple_speech(
+                    false,
+                    version,
+                    Some(&good),
+                    Language::Zh
+                )),
+                "this system does not have the engine appleSpeech"
+            );
+        }
         let sequoia = MacosVersion {
             major: 15,
             minor: 7,
             patch: 2,
         };
         assert_eq!(
-            reason(check_apple_speech(Some(sequoia), Some(&good), Language::Zh)),
+            reason(check_apple_speech(
+                true,
+                Some(sequoia),
+                Some(&good),
+                Language::Zh
+            )),
             "macOS 15.7.2 does not run the Apple worker"
         );
         assert_eq!(
-            reason(check_apple_speech(Some(TAHOE), None, Language::Zh)),
+            reason(check_apple_speech(true, Some(TAHOE), None, Language::Zh)),
             "no probe of the Apple worker ended"
         );
         assert_eq!(
             reason(check_apple_speech(
+                true,
                 Some(TAHOE),
                 Some(&report(false, [true; 3])),
                 Language::Ja
@@ -288,7 +318,12 @@ mod tests {
             detail: "é".repeat(4000),
             stderr: String::new(),
         });
-        let text = reason(check_apple_speech(Some(TAHOE), Some(&failed), Language::Ja));
+        let text = reason(check_apple_speech(
+            true,
+            Some(TAHOE),
+            Some(&failed),
+            Language::Ja,
+        ));
         assert!(text.starts_with("the last probe of the Apple worker failed: é"));
         assert!(text.len() <= 60 + MAX_PROBE_DETAIL, "{}", text.len());
         assert!(text.ends_with('…'));

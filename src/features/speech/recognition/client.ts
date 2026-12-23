@@ -288,8 +288,8 @@ export function startSpeechRecognition(
 
 /**
  * Cancels the recognition `jobId`. Rust ignores an id that it does not know, and refuses each
- * request on a target other than macOS with `unsupportedTarget`. Rust answers `null`, and
- * another answer rejects with `invalidResponse`.
+ * request on a target that is not macOS and not Windows with `unsupportedTarget`. Rust answers
+ * `null`, and another answer rejects with `invalidResponse`.
  */
 export async function cancelSpeechRecognition(
   jobId: number,

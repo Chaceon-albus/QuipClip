@@ -8,7 +8,7 @@ import {
   startSubtitlesShortcutListener,
   type SubtitlesShortcut,
 } from "@/features/speech/subtitlesWindow";
-import { isMacOS } from "@/lib/platform";
+import { isSpeechPlatform } from "@/lib/platform";
 import { runShortcutAction } from "./useKeyboardShortcuts";
 
 /**
@@ -28,11 +28,11 @@ export function runSubtitlesWindowShortcut({
 
 /**
  * Hears the jumps and the actions of the subtitle window. Mount it once, in the application shell.
- * Only macOS has the window, because only macOS recognizes speech (ADR 085).
+ * Only macOS and Windows have the window, because only they recognize speech (ADR 092).
  */
 export function useSubtitlesWindow(): void {
   useEffect(() => {
-    if (!isMacOS()) {
+    if (!isSpeechPlatform()) {
       return undefined;
     }
     const releases = [

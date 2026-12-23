@@ -53,7 +53,7 @@ pub const STALE_TEMPORARY_FILE_AGE: Duration = Duration::from_secs(24 * 60 * 60)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ModelInstallErrorCode {
-    /// The target is not macOS, or the manifest of this build has no such model.
+    /// The target is neither macOS nor Windows, or the manifest of this build has no such model.
     UnsupportedTarget,
     /// Another model install of this process runs, or another lock holds the model: an install
     /// or a removal of another process, or a recognition.

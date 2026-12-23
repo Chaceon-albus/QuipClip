@@ -575,12 +575,15 @@ export const zhCN: TranslationCatalog = {
     speech: {
       section: "语音识别",
       hint: "选择识别语音的引擎。所选引擎不可用而另一个引擎可用时，QuipClip 使用另一个引擎。",
+      hintWindows:
+        "QuipClip 使用 Fun-ASR-Nano 识别语音。计算机有独立显卡时，此引擎使用独立显卡，否则使用处理器。",
       engine: {
         appleSpeech: "macOS 语音识别",
         funAsrNano: "Fun-ASR-Nano",
       },
       available: "可用",
       reason: {
+        unsupportedTarget: "不可用。此引擎仅在 macOS 上运行。",
         macosVersionUnknown: "不可用。无法读取 macOS 的版本。",
         macosTooOld: "不可用。此引擎需要 macOS 26 或更高版本。",
         probeFailed: "不可用。无法检查 macOS 的语音识别。",
@@ -1404,6 +1407,8 @@ export const zhCN: TranslationCatalog = {
     },
     block: {
       noLength: "QuipClip 无法确定此视频的长度，因此无法识别其中的语音。",
+      noModel:
+        "QuipClip 需要 Fun-ASR-Nano 模型才能识别语音。请在“设置”的“语音”标签页中下载该模型。",
     },
   },
   saveSubtitles: {
@@ -1450,7 +1455,7 @@ export const zhCN: TranslationCatalog = {
       show: "显示详细信息",
       hide: "隐藏详细信息",
     },
-    unsupportedTarget: "QuipClip 仅在 macOS 上可以保存字幕。",
+    unsupportedTarget: "QuipClip 仅在 macOS 和 Windows 上可以保存字幕。",
     invalidRequest: "保存字幕的请求无效。",
     permissionDenied: "没有在此位置写入字幕文件的权限。",
     writeFailed: "无法写入字幕文件。",
@@ -1477,7 +1482,7 @@ export const zhCN: TranslationCatalog = {
     invalidResponse: "计算导出视频时间的命令返回了无法识别的结果。",
   },
   speechRecognitionError: {
-    unsupportedTarget: "语音识别仅在 macOS 上可用。",
+    unsupportedTarget: "语音识别仅在 macOS 和 Windows 上可用。",
     invalidRequest: "语音识别请求无效。",
     busy: "其他语音识别正在进行，或其他任务正在使用模型。请在其结束后重试。",
     superseded: "语音识别请求的时间戳过早，QuipClip 已拒绝该请求。",

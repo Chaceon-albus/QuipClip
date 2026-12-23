@@ -20,8 +20,8 @@
 //!   ([`crate::app_cache::work::SPEECH_MODEL_INSTALL_WORK_DIRECTORY`]).
 //!
 //! The module compiles on each target, so that the tests run on each target. On a target other
-//! than macOS, the commands refuse each request with `unsupportedTarget` before they use it
-//! ([`crate::speech::SUPPORTED`]).
+//! than macOS and Windows, the commands refuse each request with `unsupportedTarget` before they
+//! use it ([`crate::speech::SUPPORTED`]).
 
 pub mod cleanup;
 pub mod completion;

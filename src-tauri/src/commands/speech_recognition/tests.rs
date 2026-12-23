@@ -139,6 +139,7 @@ fn model_in(local: &TestDirectory, installed: bool) -> (Model, ModelPaths) {
 
 fn environment<'a>(model: Option<&'a Model>, local: Option<&TestDirectory>) -> Environment<'a> {
     Environment {
+        apple_supported: true,
         version: Some(MacosVersion {
             major: 26,
             minor: 0,
@@ -197,8 +198,18 @@ fn an_engine_that_is_not_available_is_refused_and_frees_the_slot() {
     let fun = request_of(Path::new("/media/a.mp4"), Engine::FunAsrNano);
     let mut no_probe = environment(Some(&model), Some(&local));
     no_probe.last_probe = None;
+    // Windows has no Apple worker and no version of macOS (ADR 092).
+    let mut windows = environment(Some(&model), Some(&local));
+    windows.apple_supported = false;
+    windows.version = None;
+    windows.last_probe = None;
     for (request, environment, detail) in [
         (&apple, no_probe, "no probe of the Apple worker ended"),
+        (
+            &apple,
+            windows,
+            "this system does not have the engine appleSpeech",
+        ),
         (
             &fun,
             environment(None, Some(&local)),
@@ -235,7 +246,13 @@ fn fun_asr_nano_holds_a_shared_lock_from_its_start() {
     let local = TestDirectory::new();
     let (model, paths) = model_in(&local, true);
     let request = request_of(Path::new("/media/a.mp4"), Engine::FunAsrNano);
-    let admitted = admit(&jobs, &request, &environment(Some(&model), Some(&local))).unwrap();
+    // The engine needs nothing of macOS: it is available also where `appleSpeech` is not, as on
+    // Windows (ADR 092).
+    let mut environment = environment(Some(&model), Some(&local));
+    environment.apple_supported = false;
+    environment.version = None;
+    environment.last_probe = None;
+    let admitted = admit(&jobs, &request, &environment).unwrap();
     assert_eq!(
         admitted.worker,
         Worker::FunAsrNano {

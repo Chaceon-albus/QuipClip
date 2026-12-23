@@ -8,7 +8,7 @@ import { useSubtitledVideos } from "@/components/speech/saveSubtitlesDialogPage"
 import { subtitlesWindow } from "@/components/speech/subtitlesWindowPage";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipTrigger } from "@/components/ui/tooltip";
-import { isMacOS } from "@/lib/platform";
+import { isSpeechPlatform } from "@/lib/platform";
 import { presentSubtitlesButton } from "./subtitlesButtonModel";
 
 /**
@@ -22,14 +22,15 @@ const openSubtitles = () => {
 };
 
 /**
- * The Subtitles button (ADR 091), on macOS only. It has no key, so its tooltip has no key chip.
- * The span is the tooltip trigger while the button is disabled, as for Export Frame.
+ * The Subtitles button (ADR 091), on macOS and Windows only (ADR 092). It has no key, so its
+ * tooltip has no key chip. The span is the tooltip trigger while the button is disabled, as for
+ * Export Frame.
  */
 export function SubtitlesButton() {
   const { t } = useTranslation();
   const videos = useSubtitledVideos();
   const reasonId = useId();
-  const button = presentSubtitlesButton(isMacOS(), videos.length);
+  const button = presentSubtitlesButton(isSpeechPlatform(), videos.length);
   if (!button.shown) {
     return null;
   }

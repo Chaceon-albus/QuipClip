@@ -33,11 +33,13 @@ export const APPLE_SPEECH_LOCALES: Readonly<Record<SpeechLanguage, string>> = {
 };
 
 /**
- * Why `appleSpeech` is not available, in the order of the conditions of ADR 085: the version of
- * macOS could not be read, it is lower than 26.0, the probe of the Apple worker failed,
- * `SpeechTranscriber.isAvailable` is false, or no locale of the three is supported.
+ * Why `appleSpeech` is not available. `unsupportedTarget` is first: the target is Windows, which
+ * does not have the engine (ADR 092). The others are in the order of the conditions of ADR 085:
+ * the version of macOS could not be read, it is lower than 26.0, the probe of the Apple worker
+ * failed, `SpeechTranscriber.isAvailable` is false, or no locale of the three is supported.
  */
 export const APPLE_SPEECH_REASONS = [
+  "unsupportedTarget",
   "macosVersionUnknown",
   "macosTooOld",
   "probeFailed",

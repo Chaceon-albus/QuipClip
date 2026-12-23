@@ -107,7 +107,8 @@ function validateLocales(value: unknown): AppleSpeechLocale[] | null {
  * Reads the state of `appleSpeech`. An available engine has no reason, the three locales, and a
  * supported locale. An engine that is not available has a known reason; it has the three locales
  * exactly when the probe gave a line, for `speechUnavailable` and `noSupportedLocale`, and a
- * `noSupportedLocale` has no supported locale. Only `probeFailed` can have a `detail`.
+ * `noSupportedLocale` has no supported locale. Only `probeFailed` can have a `detail`. So
+ * `unsupportedTarget`, the reason on Windows, has no locale and no `detail` (ADR 092).
  */
 function validateAppleSpeech(value: unknown): AppleSpeechStatus | null {
   if (!isRecord(value)) {

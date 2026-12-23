@@ -357,6 +357,27 @@ fn a_suggested_name_that_is_not_one_file_name_is_refused() {
 }
 
 #[test]
+fn the_dialog_of_windows_gets_a_name_that_windows_takes() {
+    for (suggested, offered) in [
+        ("clip.srt", Some("clip.srt")),
+        ("第1集 – é😀 [x] 100%.srt", Some("第1集 – é😀 [x] 100%.srt")),
+        ("a:b\\c*d?e\"f<g>h|i.srt", Some("a_b_c_d_e_f_g_h_i.srt")),
+        ("clip.srt. .", Some("clip.srt")),
+        (" .srt", Some(" .srt")),
+        ("...", None),
+    ] {
+        assert_eq!(
+            offered_name(suggested, true).as_deref(),
+            offered,
+            "{suggested}"
+        );
+        // macOS takes each name that passes the check of the request.
+        assert_eq!(offered_name(suggested, false).as_deref(), Some(suggested));
+        assert_eq!(fault_of(&request_of(vec![], Some(suggested))), None);
+    }
+}
+
+#[test]
 fn a_request_of_the_wrong_shape_is_refused_before_the_dialog() {
     let refused = [
         None,
@@ -607,13 +628,16 @@ fn a_write_that_fails_is_reported_with_the_rule_of_the_write_error() {
 }
 
 #[test]
-fn only_macos_takes_a_request() {
+fn only_macos_and_windows_take_a_request() {
     assert_eq!(check_target(true), Ok(()));
     assert_eq!(
         check_target(false),
         Err(refusal(SubtitlesErrorCode::UnsupportedTarget))
     );
-    assert_eq!(speech::SUPPORTED, cfg!(target_os = "macos"));
+    assert_eq!(
+        speech::SUPPORTED,
+        cfg!(any(target_os = "macos", target_os = "windows"))
+    );
     assert_eq!(
         serde_json::to_value(refusal(SubtitlesErrorCode::UnsupportedTarget)).unwrap(),
         json!({ "code": "unsupportedTarget" })

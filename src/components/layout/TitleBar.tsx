@@ -43,7 +43,7 @@ import {
   type TimelineStoreState,
 } from "@/features/timeline";
 import { splitFileName } from "@/lib/fileName";
-import { isMacOS } from "@/lib/platform";
+import { isMacOS, isSpeechPlatform } from "@/lib/platform";
 import { TITLE_BAR_FILE_MENU_MARKER, TITLE_BAR_MARKER } from "@/lib/titleBar";
 import { cn } from "@/lib/utils";
 import {
@@ -144,6 +144,7 @@ export function TitleBar() {
   // Everything that is not macOS takes the Windows branch, so Linux gets the
   // Windows title bar.
   const isMac = isMacOS();
+  const recognizesSpeech = isSpeechPlatform();
   const media = useAttachedMediaStore((state) => state.media);
   const segmentCount = useTimelineStore(selectExportSegmentCount);
   const exportStatus = useExportStore((state) => state.status);
@@ -301,9 +302,9 @@ export function TitleBar() {
     runMenuAction("openAutosaves");
   };
 
-  // The Save Subtitles dialog (ADR 091), on macOS only. The item is enabled while a video on the
-  // timeline has a result with a cue, and the dialog tests that again at its open
-  // (`saveSubtitlesDialog.open`).
+  // The Save Subtitles dialog (ADR 091), on macOS and Windows only (ADR 092). The item is enabled
+  // while a video on the timeline has a result with a cue, and the dialog tests that again at its
+  // open (`saveSubtitlesDialog.open`).
   const handleSaveSubtitles = () => {
     runMenuAction("saveSubtitles");
   };
@@ -445,10 +446,13 @@ export function TitleBar() {
                 </DropdownMenuShortcut>
               )}
             </DropdownMenuItem>
-            {/* Save Subtitles (ADR 091) is on macOS only, because Windows recognizes no speech.
-                It has no key. The item reads the results of the recognitions, so it renders only
-                on macOS, and only while the menu is open or plays its close animation. */}
-            {isMac && <SaveSubtitlesMenuItem onSelect={handleSaveSubtitles} />}
+            {/* Save Subtitles (ADR 091) is on macOS and Windows only, because no other platform
+                recognizes speech (ADR 092). It has no key. The item reads the results of the
+                recognitions, so it renders only on these two, and only while the menu is open or
+                plays its close animation. */}
+            {recognizesSpeech && (
+              <SaveSubtitlesMenuItem onSelect={handleSaveSubtitles} />
+            )}
           </DropdownMenuContent>
         </DropdownMenu>
       </div>

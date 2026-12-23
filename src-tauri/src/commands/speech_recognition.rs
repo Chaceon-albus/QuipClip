@@ -11,13 +11,14 @@
 //!
 //! The start refuses a request, and holds no slot after the refusal:
 //!
-//! - `unsupportedTarget` on a target other than macOS, for each request, before it reads it;
+//! - `unsupportedTarget` on a target other than macOS and Windows, for each request, before it
+//!   reads it;
 //! - `invalidRequest` for a request of the wrong shape, an invalid preset, or streams other than
 //!   `videoAndAudio`;
 //! - `busy`, `superseded` and `closed` from the slot, as for the measurement;
 //! - `busy` when another task holds the exclusive lock of the model of `funAsrNano`;
 //! - `engineUnavailable` when the engine of the request is not available now
-//!   ([`crate::speech::recognition::engine`]).
+//!   ([`crate::speech::recognition::engine`]), as `appleSpeech` never is on Windows (ADR 092).
 //!
 //! The job ends `finished`, `canceled`, or `failed` with a code of the export preparation or a
 //! code of the run ([`job::RunCode`]). A plan that the starts of the pieces cannot represent
@@ -146,7 +147,7 @@ pub struct StartRecognitionResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RecognitionErrorCode {
-    /// The target is not macOS (ADR 085, "Scope").
+    /// The target is neither macOS nor Windows (ADR 092, "Scope").
     UnsupportedTarget,
     /// The request has the wrong shape, its preset fails the rules of the settings file, or its
     /// streams are not `videoAndAudio`.
@@ -196,7 +197,7 @@ fn engine_refusal(refused: EngineRefusal) -> RecognitionError {
     }
 }
 
-/// `unsupportedTarget` when `supported` is false: on each target other than macOS.
+/// `unsupportedTarget` when `supported` is false: on each target other than macOS and Windows.
 fn check_target(supported: bool) -> Result<(), RecognitionError> {
     if supported {
         Ok(())
@@ -224,6 +225,8 @@ impl RecognitionSink for ChannelSink {
 /// What the check of an engine reads from the application. `None` stands for a value that this
 /// build, the system or Tauri does not give.
 struct Environment<'a> {
+    /// Whether this target has the engine `appleSpeech`.
+    apple_supported: bool,
     version: Option<MacosVersion>,
     /// The last result of the probe service of the Apple worker.
     last_probe: Option<ProbeOutcome>,
@@ -254,6 +257,7 @@ fn admit(
     match request.engine {
         Engine::AppleSpeech => {
             let worker = check_apple_speech(
+                environment.apple_supported,
                 environment.version,
                 environment.last_probe.as_ref(),
                 request.language,
@@ -335,6 +339,7 @@ pub async fn start_speech_recognition(
         &jobs,
         &request,
         &Environment {
+            apple_supported: speech::apple::SUPPORTED,
             version: version::current(),
             last_probe: probes.last_outcome(),
             model: manifest::fun_asr_nano(),
@@ -405,7 +410,7 @@ fn spawn_recognition<Recognize>(
 ///
 /// # Errors
 ///
-/// `unsupportedTarget` on a target other than macOS.
+/// `unsupportedTarget` on a target other than macOS and Windows.
 #[tauri::command(async)]
 pub fn cancel_speech_recognition(
     jobs: State<'_, Arc<RecognitionJobs>>,

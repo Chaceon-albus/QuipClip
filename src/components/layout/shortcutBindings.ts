@@ -83,8 +83,8 @@ export type ShortcutAction = (typeof SHORTCUT_ACTIONS)[number];
  * - `openAutosaves`: Autosaves…, an item of the File menus that opens the Autosaves dialog
  *   (ADR 089).
  * - `exportSelectedSegments`: Export Selected Segments, an item of the menu of a segment.
- * - `saveSubtitles`: Save Subtitles…, an item of the File menus on macOS that opens the Save
- *   Subtitles dialog (ADR 091).
+ * - `saveSubtitles`: Save Subtitles…, an item of the File menus on macOS and Windows that opens
+ *   the Save Subtitles dialog (ADR 091, ADR 092).
  */
 export const UNBOUND_SHORTCUT_ACTIONS = [
   "saveProjectAs",

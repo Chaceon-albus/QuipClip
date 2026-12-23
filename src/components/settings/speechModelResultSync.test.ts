@@ -109,6 +109,8 @@ function wiredStores(first: SpeechEngineStatus) {
       engines: presentSpeechEngines(
         { status: shownStatus, phase: state.phase },
         "automatic",
+        // macOS, which has the rows of the engines.
+        true,
       ),
       view: presentSpeechModel(shownStatus, model, "en"),
     };

@@ -6,7 +6,7 @@
 
 /** What the Subtitles button shows. */
 export interface SubtitlesButtonView {
-  /** True on macOS. The other targets recognize no speech, so they have no button. */
+  /** True when the platform recognizes speech (`isSpeechPlatform`). Else there is no button. */
   readonly shown: boolean;
   /** True while a source of a clip on the timeline has a result with a cue. */
   readonly enabled: boolean;
@@ -15,16 +15,16 @@ export interface SubtitlesButtonView {
 }
 
 /**
- * The button on the platform of `isMac`, while the timeline has `subtitledVideoCount` videos that
- * have a result with a cue.
+ * The button while the timeline has `subtitledVideoCount` videos that have a result with a cue.
+ * `recognizesSpeech` says whether the platform recognizes speech (`isSpeechPlatform`).
  */
 export function presentSubtitlesButton(
-  isMac: boolean,
+  recognizesSpeech: boolean,
   subtitledVideoCount: number,
 ): SubtitlesButtonView {
-  const enabled = isMac && subtitledVideoCount > 0;
+  const enabled = recognizesSpeech && subtitledVideoCount > 0;
   return {
-    shown: isMac,
+    shown: recognizesSpeech,
     enabled,
     reasonKey: enabled ? null : "transport.subtitlesButton.noSubtitles",
   };

@@ -279,13 +279,16 @@ fn only_the_named_actions_are_accepted() {
 // The codes and the labels.
 
 #[test]
-fn only_macos_opens_the_window() {
+fn only_macos_and_windows_open_the_window() {
     assert_eq!(check_target(true), Ok(()));
     assert_eq!(
         check_target(false).unwrap_err().code,
         SubtitlesWindowErrorCode::UnsupportedTarget
     );
-    assert_eq!(speech::SUPPORTED, cfg!(target_os = "macos"));
+    assert_eq!(
+        speech::SUPPORTED,
+        cfg!(any(target_os = "macos", target_os = "windows"))
+    );
 }
 
 #[test]
@@ -343,6 +346,8 @@ fn the_window_floats_only_while_a_window_of_the_application_has_the_focus() {
     assert_eq!(level_for_focus([true]), WindowLevel::Floating);
     assert_eq!(level_for_focus([false, false]), WindowLevel::Normal);
     assert_eq!(level_for_focus([]), WindowLevel::Normal);
+    // On Windows, the main window owns the window, so its level never changes (ADR 092).
+    assert_eq!(LEVEL_FOLLOWS_FOCUS, cfg!(target_os = "macos"));
 }
 
 // The order of the messages.

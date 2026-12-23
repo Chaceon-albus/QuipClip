@@ -10,8 +10,8 @@ import { useStore } from "zustand";
 import { createStore, type StoreApi } from "zustand/vanilla";
 
 /**
- * The tabs of the Settings window, in display order. The Speech tab shows only on macOS
- * (`settingsSectionsOf`).
+ * The tabs of the Settings window, in display order. The Speech tab shows only on a platform that
+ * recognizes speech (`settingsSectionsOf`).
  */
 export const SETTINGS_SECTIONS = [
   "general",
@@ -27,25 +27,28 @@ export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
 export const DEFAULT_SETTINGS_SECTION: SettingsSection = "general";
 
 /**
- * The tabs that the Settings window shows, in display order: each tab on macOS, and each tab but
- * Speech on another platform, where QuipClip recognizes no speech (ADR 085).
+ * The tabs that the Settings window shows, in display order. `recognizesSpeech` says whether the
+ * platform recognizes speech (`isSpeechPlatform`): macOS and Windows show each tab, and another
+ * platform shows each tab but Speech (ADR 085, ADR 092).
  */
-export function settingsSectionsOf(macOS: boolean): readonly SettingsSection[] {
-  return macOS
+export function settingsSectionsOf(
+  recognizesSpeech: boolean,
+): readonly SettingsSection[] {
+  return recognizesSpeech
     ? SETTINGS_SECTIONS
     : SETTINGS_SECTIONS.filter((section) => section !== "speech");
 }
 
 /**
  * The tab that a request or a tab change of the window may show: `section` when the window shows
- * that tab on this platform, else null. A request of the Speech tab on a platform other than
- * macOS then reads as a request with no tab, so the window keeps the tab that shows.
+ * that tab on this platform, else null. A request of the Speech tab on a platform that recognizes
+ * no speech then reads as a request with no tab, so the window keeps the tab that shows.
  */
 export function availableSettingsSection(
   section: SettingsSection | null,
-  macOS: boolean,
+  recognizesSpeech: boolean,
 ): SettingsSection | null {
-  return section !== null && settingsSectionsOf(macOS).includes(section)
+  return section !== null && settingsSectionsOf(recognizesSpeech).includes(section)
     ? section
     : null;
 }

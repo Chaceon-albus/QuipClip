@@ -982,6 +982,32 @@ describe("rowsInView", () => {
   });
 });
 
+describe("a scroll position with a fraction, as on Windows at a scale of 125 %", () => {
+  it("counts a row that an edge cuts by less than one pixel as completely in view", () => {
+    const page = setUp(() => ESTIMATE);
+    page.show([testGroup("a", testRows(100, "Yes."))]);
+    page.scrollTo(ESTIMATE * 10 + 0.4);
+    expect(page.viewport.rowView(9)).toBe("none");
+    expect(page.viewport.rowView(10)).toBe("all");
+    expect(page.viewport.rowsInView()?.first).toBe(10);
+    page.scrollTo(ESTIMATE * 10 + 1);
+    expect(page.viewport.rowView(10)).toBe("part");
+    expect(page.viewport.rowsInView()?.first).toBe(11);
+  });
+
+  it("counts the last row at the end of the list as completely in view", () => {
+    const page = setUp(() => ESTIMATE);
+    page.show([testGroup("a", testRows(100, "Yes."))]);
+    // The visible part is 300.4 pixels high, and the element gives 300.
+    page.scrollTo(100 * ESTIMATE - page.size.height - 0.4);
+    expect(page.viewport.rowView(99)).toBe("all");
+    expect(page.viewport.rowsInView()?.last).toBe(99);
+    page.scrollTo(100 * ESTIMATE - page.size.height - 1);
+    expect(page.viewport.rowView(99)).toBe("part");
+    expect(page.viewport.rowsInView()?.last).toBe(98);
+  });
+});
+
 describe("rows with other heights since the last pass", () => {
   it("starts a key from the rows that the user sees, and moves none of them", () => {
     const page = setUp(() => ESTIMATE);

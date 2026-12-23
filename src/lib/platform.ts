@@ -2,7 +2,8 @@
  * Platform detection helpers.
  *
  * Reports whether the web view runs on macOS or on Windows, by user agent substring, and
- * writes the platform branch on the document root for CSS.
+ * whether the platform recognizes speech. It also writes the platform branch on the document
+ * root for CSS.
  */
 
 /** True when the given user agent string identifies macOS. */
@@ -28,6 +29,25 @@ export function isWindowsUserAgent(userAgent: string): boolean {
 /** Reads the current environment. False when there is no navigator. */
 export function isWindows(): boolean {
   return typeof navigator !== "undefined" && isWindowsUserAgent(navigator.userAgent);
+}
+
+/**
+ * True when the given user agent string identifies a platform that recognizes speech: macOS
+ * (ADR 085) or Windows (ADR 092).
+ *
+ * It mirrors `speech::SUPPORTED` in `src-tauri/src/speech/mod.rs`, which makes each speech
+ * command refuse with `unsupportedTarget` on another target. A rule that is about the engine
+ * `appleSpeech` or about the native menu reads `isMacOS` instead.
+ */
+export function isSpeechPlatformUserAgent(userAgent: string): boolean {
+  return isMacOSUserAgent(userAgent) || isWindowsUserAgent(userAgent);
+}
+
+/** Reads the current environment. False when there is no navigator. */
+export function isSpeechPlatform(): boolean {
+  return (
+    typeof navigator !== "undefined" && isSpeechPlatformUserAgent(navigator.userAgent)
+  );
 }
 
 /**

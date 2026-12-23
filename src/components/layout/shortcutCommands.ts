@@ -1247,8 +1247,8 @@ export function planShortcutCommand(
       return canExportMedia(hasMedia) ? { kind: "export" } : null;
 
     case "saveSubtitles":
-      // ADR 091: Save Subtitles has no condition here. The dialog does not open on a target other
-      // than macOS, and while no video on the timeline has a result with a cue
+      // ADR 091: Save Subtitles has no condition here. The dialog does not open on a platform that
+      // recognizes no speech (ADR 092), and while no video on the timeline has a result with a cue
       // (`saveSubtitlesDialog.open`), because the native File menu keeps its item enabled
       // (ADR 026).
       return { kind: "saveSubtitles" };

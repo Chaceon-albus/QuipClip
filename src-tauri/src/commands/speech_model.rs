@@ -11,8 +11,8 @@
 //! When an install ends with success, and when a removal ends, Rust sends
 //! [`ENGINES_CHANGED_EVENT`] to each window.
 //!
-//! On a target other than macOS, each command refuses with `unsupportedTarget` before it reads
-//! or writes anything ([`crate::speech::SUPPORTED`]).
+//! On a target other than macOS and Windows, each command refuses with `unsupportedTarget` before
+//! it reads or writes anything ([`crate::speech::SUPPORTED`]).
 
 use crate::app_cache;
 use crate::download::{Fetch, HttpFetch};
@@ -1282,8 +1282,8 @@ mod tests {
         assert_eq!(ENGINES_CHANGED_EVENT, "speech:engines-changed");
     }
 
-    /// A request of macOS for `model`, with a local data directory and no cache directory, which
-    /// the offer does not read.
+    /// A request for `model` on a target that has the feature, with a local data directory and no
+    /// cache directory, which the offer does not read.
     fn offer_request(model: Option<Model>, local_data: &Path) -> Request {
         Request {
             supported: true,

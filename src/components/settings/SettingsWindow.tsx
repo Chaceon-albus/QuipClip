@@ -29,7 +29,7 @@ import {
 import { reportSettingsWindowDraft } from "@/features/settings/settingsWindowDraft";
 import { settingsStore, useSettingsStore } from "@/features/settings/store";
 import { startEventListener } from "@/lib/ipc";
-import { isMacOS } from "@/lib/platform";
+import { isSpeechPlatform } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 import {
   CLEAN_PRESET_DRAFT_GUARD,
@@ -50,17 +50,20 @@ import {
 } from "./PresetLibrarySection";
 import { SpeechSection } from "./SpeechSection";
 
-/** True on macOS. The platform does not change while the window lives. */
-const MACOS = isMacOS();
-
 /**
- * True when the window shows the Speech tab: on macOS only, where QuipClip recognizes speech
- * (ADR 085).
+ * True on a platform that recognizes speech: macOS and Windows (ADR 092). The platform does not
+ * change while the window lives.
  */
-const SPEECH_TAB_SHOWN = settingsSectionsOf(MACOS).includes("speech");
+const RECOGNIZES_SPEECH = isSpeechPlatform();
+
+/** True when the window shows the Speech tab: only where QuipClip recognizes speech (ADR 085). */
+const SPEECH_TAB_SHOWN = settingsSectionsOf(RECOGNIZES_SPEECH).includes("speech");
 
 const handleSectionChange = (value: string) => {
-  if (isSettingsSection(value) && availableSettingsSection(value, MACOS) !== null) {
+  if (
+    isSettingsSection(value) &&
+    availableSettingsSection(value, RECOGNIZES_SPEECH) !== null
+  ) {
     settingsPanelStore.getState().setSection(value);
   }
 };
@@ -348,7 +351,7 @@ export function SettingsWindow() {
       startSettingsWindowRequestListener({
         onRequest: (request: SettingsWindowRequest) => {
           // A request of the Speech tab on a platform with no such tab keeps the tab that shows.
-          const section = availableSettingsSection(request.section, MACOS);
+          const section = availableSettingsSection(request.section, RECOGNIZES_SPEECH);
           if (section !== null) {
             settingsPanelStore.getState().setSection(section);
           }

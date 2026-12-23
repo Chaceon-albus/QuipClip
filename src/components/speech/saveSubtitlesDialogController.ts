@@ -112,7 +112,9 @@ export function isSaveSubtitlesDialogOpen(state: SaveSubtitlesDialogState): bool
 
 export interface SaveSubtitlesDialogDependencies {
   readonly store: SaveSubtitlesDialogStore;
-  /** True on the one target of the recognition of speech, macOS. */
+  /**
+   * True on a platform that recognizes speech (`isSpeechPlatform`). The dialog opens only there.
+   */
   readonly isSupported: () => boolean;
   /** Reads the settings when the page has none (`loadSettingsWhenMissing`). */
   readonly loadSettings: () => void;

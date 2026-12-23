@@ -28,8 +28,8 @@ export const en = {
       // autosaves of QuipClip. It has the ellipsis, because it always opens a dialog.
       autosaves: "Autosaves…",
       export: "Export…",
-      // The item after Export that opens the Save Subtitles dialog (ADR 091). macOS only. It has
-      // the ellipsis, because it always opens a dialog.
+      // The item after Export that opens the Save Subtitles dialog (ADR 091). macOS and Windows
+      // only. It has the ellipsis, because it always opens a dialog.
       saveSubtitles: "Save Subtitles…",
     },
     action: {
@@ -392,8 +392,8 @@ export const en = {
       // segment that Mark In would start at the playhead. The item of the macOS File menu has the
       // same name with "…" after it.
       exportFrame: "Export Frame",
-      // Opens the window that lists the recognized subtitles (ADR 091), on macOS only. The title of
-      // that window is `subtitlesWindow.title`.
+      // Opens the window that lists the recognized subtitles (ADR 091), on macOS and Windows only.
+      // The title of that window is `subtitlesWindow.title`.
       subtitles: "Subtitles",
     },
     // The descriptions of Mark In, Mark Out and Finish. Each is the second line of its
@@ -521,7 +521,8 @@ export const en = {
       audioTrackPreviewNote:
         "The preview can play a different audio track from the one that the export uses.",
       // The item after the items of the audio that opens the Recognize Speech dialog for the video
-      // of the clip (ADR 091). macOS only. It has the ellipsis, because it always opens a dialog.
+      // of the clip (ADR 091). macOS and Windows only. It has the ellipsis, because it always opens
+      // a dialog.
       recognizeSpeech: "Recognize Speech…",
       moveLeft: "Move Clip Left",
       moveRight: "Move Clip Right",
@@ -751,7 +752,8 @@ export const en = {
       general: "General",
       ffmpeg: "FFmpeg",
       presets: "Export Presets",
-      // The tab of the speech recognition engines and of the speech model (ADR 085). macOS only.
+      // The tab of the speech recognition engines and of the speech model (ADR 085). macOS and
+      // Windows only.
       speech: "Speech",
       about: "About",
     },
@@ -896,11 +898,17 @@ export const en = {
         lgpl2: "LGPL version 2.1 or later",
       },
     },
-    // The engines of the Speech tab (ADR 085). The tab shows one radio button for each engine,
-    // with its state line under its name.
+    // The engines of the Speech tab (ADR 085). On macOS, the tab shows one radio button for each
+    // engine, with its state line under its name. Windows has only the engine Fun-ASR-Nano, so
+    // the tab shows no radio button and no state line there (ADR 092).
     speech: {
       section: "Speech Recognition",
+      // Under the heading on macOS.
       hint: "Select the engine that recognizes speech. When that engine is not available and the other engine is, QuipClip uses the other engine.",
+      // Under the heading on Windows. A discrete graphics card is one with its own memory, not
+      // the graphics unit in the processor. The processor is the CPU.
+      hintWindows:
+        "QuipClip recognizes speech with Fun-ASR-Nano. This engine uses a discrete graphics card when the computer has one. Otherwise, it uses the processor.",
       // The names of the two engines. "Fun-ASR-Nano" is the name of the model and stays as it is.
       engine: {
         appleSpeech: "macOS Speech Recognition",
@@ -908,9 +916,11 @@ export const en = {
       },
       // The state line of an engine that is available.
       available: "Available",
-      // The state line of an engine that is not available. The first five are the reasons of
+      // The state line of an engine that is not available. The first six are the reasons of
       // macOS Speech Recognition, the last two of Fun-ASR-Nano.
       reason: {
+        // Rust gives it on Windows only, where the tab shows no state line (ADR 092).
+        unsupportedTarget: "Not available. This engine runs only on macOS.",
         macosVersionUnknown:
           "Not available. QuipClip could not read the version of macOS.",
         macosTooOld: "Not available. This engine needs macOS 26 or later.",
@@ -929,7 +939,8 @@ export const en = {
       loading: "Checking the speech recognition engines…",
       loadFailed:
         "QuipClip could not read the state of the speech recognition engines.",
-      // Below the radio buttons.
+      // Below the radio buttons, and in the Recognize Speech dialog on macOS. On Windows, the
+      // dialog shows `speechRecognition.block.noModel`.
       noEngine: "No engine is available, so QuipClip cannot recognize speech.",
       // Below the radio buttons, when the engine that the user selected is not available. The
       // key is the engine that QuipClip uses in its place.
@@ -2061,12 +2072,17 @@ export const en = {
       show: "Show Details",
       hide: "Hide Details",
     },
-    // Why the dialog offers no Recognize. With no engine, the dialog shows
+    // Why the dialog offers no Recognize. With no engine on macOS, the dialog shows
     // `settings.speech.noEngine`.
     block: {
       // The probe of the file gives no start or no end of the video.
       noLength:
         "QuipClip cannot find the length of this video, so it cannot recognize the speech.",
+      // With no engine on Windows (ADR 092): Fun-ASR-Nano is the only engine there, and its model
+      // is not installed, or QuipClip could not verify it. "Speech" is `settings.tab.speech`. The
+      // dialog shows the button `openSettings`.
+      noModel:
+        "QuipClip needs the Fun-ASR-Nano model to recognize speech. Download the model on the Speech tab of Settings.",
     },
   },
   // The Save Subtitles dialog (ADR 091). It has one radio button for each form of the file. Its
@@ -2159,7 +2175,7 @@ export const en = {
       show: "Show Details",
       hide: "Hide Details",
     },
-    unsupportedTarget: "QuipClip can save subtitles only on macOS.",
+    unsupportedTarget: "QuipClip can save subtitles only on macOS and Windows.",
     // The request has the wrong form, or its subtitles or its file name break a rule of the
     // command, such as subtitles that overlap.
     invalidRequest: "The request to save the subtitles is not valid.",
@@ -2225,7 +2241,7 @@ export const en = {
   // of a fault of the request that the user cannot correct.
   speechRecognitionError: {
     // The refusals of the start.
-    unsupportedTarget: "Speech recognition is available only on macOS.",
+    unsupportedTarget: "Speech recognition is available only on macOS and Windows.",
     invalidRequest: "The speech recognition request is not valid.",
     // Another recognition holds the one slot, or a task holds the model of Fun-ASR-Nano.
     busy: "Another recognition is running, or another task is using the model. Try again when it ends.",

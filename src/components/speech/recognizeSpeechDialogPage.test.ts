@@ -12,6 +12,7 @@ import { recognizedAudioKey } from "@/features/speech/result";
 import { recognitionResultStore } from "@/features/speech/result/store";
 import { speechEngineStore } from "@/features/speech/store";
 import { timelineStore } from "@/features/timeline/store";
+import { TEST_MACOS, TEST_PLATFORMS } from "@/lib/platformTestSupport";
 import {
   readRecognizeSpeechNow,
   recognizeSpeechDialog,
@@ -29,14 +30,13 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
 }));
 
-const MAC = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)";
 const A = testImported("/a.mp4", 10, 1);
 const B = testImported("/b.mov", 20, 2);
 
 const initialEngines = speechEngineStore.getState();
 
 beforeEach(() => {
-  vi.stubGlobal("navigator", { userAgent: MAC });
+  vi.stubGlobal("navigator", { userAgent: TEST_MACOS.userAgent });
   // Each read of the engines stays pending, so the state of a test stays as the test set it.
   vi.mocked(invoke).mockReset();
   vi.mocked(invoke).mockImplementation(() => new Promise(() => undefined));
@@ -112,6 +112,17 @@ describe("the dialog of the page", () => {
       "load_settings",
     );
   });
+
+  it.each(TEST_PLATFORMS)(
+    "opens on $name only when the platform recognizes speech (ADR 092)",
+    ({ userAgent, recognizesSpeech }) => {
+      vi.stubGlobal("navigator", { userAgent });
+      recognizeSpeechDialog.open({ sourceId: "B", clipId: "clip-b", name: "b.mov" });
+      expect(recognizeSpeechDialog.store.getState().phase.kind).toBe(
+        recognizesSpeech ? "open" : "closed",
+      );
+    },
+  );
 
   it("opens Save Subtitles with the recognized video at the end of a recognition", () => {
     const { keep, removals } = recognitionResultStore.getState();

@@ -178,8 +178,8 @@ export function SubtitlesWindow() {
     };
   }, [controller]);
 
-  // The window title follows the language. The system draws it in the title bar and in the Window
-  // menu.
+  // The window title follows the language. The system draws it in the title bar, and on macOS also
+  // in the Window menu.
   const resolvedLanguage = i18n.resolvedLanguage;
   useEffect(() => {
     void getNativeWindow()

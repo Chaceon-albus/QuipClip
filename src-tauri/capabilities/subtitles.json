@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "subtitles",
-  "description": "Capability for the subtitle window, which opens on macOS only: its event listeners, title, theme, first show and focus, the reads of its list and of its current row, the jump and the action that Rust sends to the main window, and its own close",
+  "description": "Capability for the subtitle window, which opens on macOS and on Windows: its event listeners, title, theme, first show and focus, the reads of its list and of its current row, the jump and the action that Rust sends to the main window, and its own close",
   "windows": ["subtitles"],
   "permissions": [
     "core:event:allow-listen",

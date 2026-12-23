@@ -13,6 +13,8 @@ import {
 } from "@/features/export/sequenceRequest";
 import { PIECE_STARTS_FAILURE_CODES } from "@/features/speech/pieceStarts/types";
 import { SUBTITLE_SAVE_FAILURE_CODES } from "@/features/speech/subtitles/types";
+import { isSpeechPlatformUserAgent } from "@/lib/platform";
+import { TEST_LINUX, TEST_MACOS, TEST_WINDOWS } from "@/lib/platformTestSupport";
 import type { RecognizeSpeechPhase } from "./recognizeSpeechDialogController";
 import { EDITED_VIDEO_BLOCKS, SUBTITLE_FORMS } from "./saveSubtitlesModel";
 import {
@@ -83,20 +85,25 @@ function messageAt(catalog: object, key: string): unknown {
 }
 
 describe("the item Save Subtitles… of the title bar", () => {
-  it("is enabled on macOS while a video on the timeline has a subtitle", () => {
-    expect(presentSaveSubtitlesMenuItem(true, [VIDEO_A])).toEqual({
-      shown: true,
-      enabled: true,
-    });
-    expect(presentSaveSubtitlesMenuItem(true, [])).toEqual({
-      shown: true,
-      enabled: false,
-    });
-  });
+  it.each([TEST_MACOS, TEST_WINDOWS])(
+    "is enabled on $name while a video on the timeline has a subtitle",
+    ({ userAgent }) => {
+      const recognizesSpeech = isSpeechPlatformUserAgent(userAgent);
+      expect(presentSaveSubtitlesMenuItem(recognizesSpeech, [VIDEO_A])).toEqual({
+        shown: true,
+        enabled: true,
+      });
+      expect(presentSaveSubtitlesMenuItem(recognizesSpeech, [])).toEqual({
+        shown: true,
+        enabled: false,
+      });
+    },
+  );
 
-  it("is not on Windows", () => {
+  it("is not on another platform (ADR 092)", () => {
+    const recognizesSpeech = isSpeechPlatformUserAgent(TEST_LINUX.userAgent);
     for (const videos of [[VIDEO_A], []]) {
-      expect(presentSaveSubtitlesMenuItem(false, videos)).toEqual({
+      expect(presentSaveSubtitlesMenuItem(recognizesSpeech, videos)).toEqual({
         shown: false,
         enabled: false,
       });

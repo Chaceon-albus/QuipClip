@@ -275,7 +275,7 @@ describe("planNativeMenuCommand", () => {
 });
 
 describe("the command items of the Rust menu", () => {
-  it("are built on macOS only, so Windows has no Recognize Speech item and no Save Subtitles item (ADR 085)", () => {
+  it("are built on macOS only, so Windows has Save Subtitles in the File menu of the title bar alone (ADR 092)", () => {
     const lib = readFileSync(
       fileURLToPath(new URL("../../../src-tauri/src/lib.rs", import.meta.url)),
       "utf8",

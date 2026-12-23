@@ -1,7 +1,8 @@
 /**
  * Pure rules of the Speech tab of the Settings window (ADR 085): the radio button and the state
  * of each engine, the engine that the tab selects, and what the tab shows for the model, its
- * download and its removal.
+ * download and its removal. Windows has one engine, so the tab shows no radio button there
+ * (ADR 092).
  *
  * Like the other presenters, it returns catalog keys and never calls the i18n runtime.
  */
@@ -67,6 +68,19 @@ export interface SpeechEngineRow {
 export type SpeechEngineNoteKey =
   "settings.speech.noEngine" | `settings.speech.fallback.${SpeechEngine}`;
 
+/** The text under the heading of the engines. */
+export type SpeechEnginesHintKey =
+  "settings.speech.hint" | "settings.speech.hintWindows";
+
+/**
+ * The text under the heading of the engines, which the tab shows in each state. `macOS` is true on
+ * macOS (`isMacOS`), where the text asks the user to select an engine. On Windows, the text names
+ * the one engine and the hardware that it uses (ADR 092).
+ */
+export function speechEnginesHintKey(macOS: boolean): SpeechEnginesHintKey {
+  return macOS ? "settings.speech.hint" : "settings.speech.hintWindows";
+}
+
 /** What the tab shows for the engines. */
 export type SpeechEnginesView =
   /** The first read of the state of the engines has not ended. */
@@ -75,11 +89,15 @@ export type SpeechEnginesView =
   | { readonly kind: "failed" }
   | {
       readonly kind: "ready";
-      /** One row for each engine, in the order of `SPEECH_ENGINES`. */
+      /**
+       * One row for each engine on macOS, in the order of `SPEECH_ENGINES`. No row on Windows,
+       * where the user has no engine to select.
+       */
       readonly rows: readonly SpeechEngineRow[];
+      /** Always null on Windows: the state line of the model says what the user needs. */
       readonly noteKey: SpeechEngineNoteKey | null;
       /**
-       * True when the last read failed. The rows then show the state of an earlier read, or, for
+       * True when the last read failed. The tab then shows the state of an earlier read, or, for
        * the model, a state that an operation of this window confirmed after that read
        * (`shownSpeechEngineStatus`).
        */
@@ -135,20 +153,30 @@ function engineNote(
   return null;
 }
 
-/** What the tab shows for the engines, from the store of the engines and the stored choice. */
+/**
+ * What the tab shows for the engines, from the store of the engines and the stored choice. `macOS`
+ * is true on macOS (`isMacOS`). On Windows, Fun-ASR-Nano is the only engine, so the tab shows no
+ * radio button, no state line of an engine and no note (ADR 092). It still says that the state
+ * loads or that a read failed.
+ */
 export function presentSpeechEngines(
   engines: {
     readonly status: SpeechEngineStatus | null;
     readonly phase: SpeechEnginePhase;
   },
   choice: SpeechEngineChoice,
+  macOS: boolean,
 ): SpeechEnginesView {
   const { status, phase } = engines;
   if (status === null) {
-    // `unsupported` does not come on macOS, the only platform that shows the tab.
+    // `unsupported` does not come on macOS or Windows, the only platforms that show the tab.
     return phase === "error" || phase === "unsupported"
       ? { kind: "failed" }
       : { kind: "loading" };
+  }
+  const loadFailed = phase === "error";
+  if (!macOS) {
+    return { kind: "ready", rows: [], noteKey: null, loadFailed };
   }
   const selected = selectedSpeechEngine(choice, status);
   return {
@@ -162,7 +190,7 @@ export function presentSpeechEngines(
       detail: engineDetail(status, engine),
     })),
     noteKey: engineNote(choice, status),
-    loadFailed: phase === "error",
+    loadFailed,
   };
 }
 

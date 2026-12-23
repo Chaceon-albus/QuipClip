@@ -1,8 +1,9 @@
 //! What the windows that Rust builds on request share: the Settings window (`settings_window`,
 //! ADR 038) and the subtitle window (`subtitles_window`, ADR 091).
 //!
-//! Each of them loads the page of the main window, has no parent, and starts hidden. This module
-//! holds three parts of such a window:
+//! Each of them loads the page of the main window and starts hidden. The Settings window has no
+//! parent. The subtitle window has none on macOS, and on Windows the main window owns it (ADR 092).
+//! This module holds three parts of such a window:
 //!
 //! - The step of an opening that finds the window open ([`bring_forward`]).
 //! - The fallback that shows a window whose page did not show it ([`start_reveal_fallback`]).
@@ -23,6 +24,9 @@ enum ExistingWindowStep {
     Raise,
     /// The window is still hidden, because its page has not rendered yet. The first render
     /// shows it and gives it the focus, and a show now would show a blank web view.
+    ///
+    /// On Windows, a window that the main window owns is also hidden while the main window is
+    /// minimized. Windows shows it again with the main window, so there is nothing to do then.
     LeaveToPage,
 }
 
@@ -41,8 +45,8 @@ fn step_for_existing_window(minimized: bool, visible: bool) -> ExistingWindowSte
 /// Brings a window that exists forward, by [`step_for_existing_window`].
 ///
 /// Each step is best effort. A window that does not come forward is still open, and the user can
-/// find it in the Window menu or the task bar. A state that cannot be read counts as a window
-/// that shows.
+/// find it in the Window menu, in the task bar, or above the main window that owns it. A state that
+/// cannot be read counts as a window that shows.
 pub(super) fn bring_forward<R: Runtime>(window: &WebviewWindow<R>) {
     match step_for_existing_window(
         window.is_minimized().unwrap_or(false),
@@ -96,10 +100,41 @@ impl Build {
 /// would find it and do nothing.
 const REVEAL_FALLBACK_DELAY: Duration = Duration::from_secs(5);
 
-/// Whether the fallback shows the window: it is still hidden and not minimized, and it is the
-/// window that the fallback was started for, not a later window with the same label.
-fn should_reveal_after_delay(is_current: bool, visible: bool, minimized: bool) -> bool {
-    is_current && !visible && !minimized
+/// How often the fallback looks at a window that is hidden while its owner is minimized
+/// ([`FallbackStep::Wait`]).
+const OWNER_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// What the fallback does with the window after [`REVEAL_FALLBACK_DELAY`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FallbackStep {
+    /// There is nothing to do: the page showed the window, the user minimized it, or a later
+    /// window has its label.
+    Leave,
+    /// Look again later. Windows hides an owned window while its owner is minimized, and shows it
+    /// again with the owner only when it was shown before. So the fallback cannot know yet whether
+    /// the page showed the window. A show now would do nothing for a window that the page showed,
+    /// and the focus would go to a window that nobody can see.
+    Wait,
+    /// The window is still hidden, so the page did not show it: show it.
+    Reveal,
+}
+
+/// The step of the fallback for a window in this state. `is_current` is false when a later window
+/// with the same label was built. `owner_minimized` is true while the window has an owner and that
+/// owner is minimized.
+fn fallback_step(
+    is_current: bool,
+    visible: bool,
+    minimized: bool,
+    owner_minimized: bool,
+) -> FallbackStep {
+    if !is_current || visible || minimized {
+        FallbackStep::Leave
+    } else if owner_minimized {
+        FallbackStep::Wait
+    } else {
+        FallbackStep::Reveal
+    }
 }
 
 /// Shows the new window with this label after [`REVEAL_FALLBACK_DELAY`] if its page did not show
@@ -107,11 +142,16 @@ fn should_reveal_after_delay(is_current: bool, visible: bool, minimized: bool) -
 /// gets the window that the fallback found, because the label can belong to a later window by then.
 /// It does not run when the fallback has nothing to do.
 ///
+/// `owned_by_main` is true for a window that the main window owns, as the subtitle window on
+/// Windows (ADR 092). The fallback of such a window decides only while the main window is not
+/// minimized ([`FallbackStep::Wait`]).
+///
 /// The fallback runs on a thread of its own, because it only waits and then makes a few window
 /// calls.
 pub(super) fn start_reveal_fallback<R: Runtime>(
     app: &AppHandle<R>,
     label: &'static str,
+    owned_by_main: bool,
     build: Build,
     may_show: impl FnOnce(&AppHandle<R>, &WebviewWindow<R>) -> bool + Send + 'static,
 ) {
@@ -120,15 +160,26 @@ pub(super) fn start_reveal_fallback<R: Runtime>(
         .name(format!("{label}-window-reveal"))
         .spawn(move || {
             std::thread::sleep(REVEAL_FALLBACK_DELAY);
-            let Some(window) = app.get_webview_window(label) else {
-                return;
+            let window = loop {
+                let Some(window) = app.get_webview_window(label) else {
+                    return;
+                };
+                let visible = window.is_visible().unwrap_or(true);
+                let minimized = window.is_minimized().unwrap_or(false);
+                // The read of the owner comes last. When the user minimizes the main window
+                // between the reads, the window was read as it was before, or the owner is read as
+                // minimized. So a window that went away with its owner never gets the focus.
+                let owner_minimized = owned_by_main
+                    && app
+                        .get_webview_window(crate::MAIN_WINDOW_LABEL)
+                        .is_some_and(|main| main.is_minimized().unwrap_or(false));
+                match fallback_step(build.is_current(), visible, minimized, owner_minimized) {
+                    FallbackStep::Leave => return,
+                    FallbackStep::Wait => std::thread::sleep(OWNER_POLL_INTERVAL),
+                    FallbackStep::Reveal => break window,
+                }
             };
-            if should_reveal_after_delay(
-                build.is_current(),
-                window.is_visible().unwrap_or(true),
-                window.is_minimized().unwrap_or(false),
-            ) && may_show(&app, &window)
-            {
+            if may_show(&app, &window) {
                 eprintln!("{label} window: the page did not show the window; showing it");
                 let _ = window.show();
                 let _ = window.set_focus();
@@ -380,10 +431,32 @@ mod tests {
 
     #[test]
     fn the_fallback_shows_only_a_window_that_is_still_hidden() {
-        assert!(should_reveal_after_delay(true, false, false));
+        assert_eq!(
+            fallback_step(true, false, false, false),
+            FallbackStep::Reveal
+        );
         // The page showed it, or the user minimized it.
-        assert!(!should_reveal_after_delay(true, true, false));
-        assert!(!should_reveal_after_delay(true, false, true));
+        assert_eq!(fallback_step(true, true, false, false), FallbackStep::Leave);
+        assert_eq!(fallback_step(true, false, true, false), FallbackStep::Leave);
+    }
+
+    #[test]
+    fn the_fallback_waits_while_the_owner_of_a_hidden_window_is_minimized() {
+        // Windows hides an owned window with its owner, also a window that the page showed.
+        assert_eq!(fallback_step(true, false, false, true), FallbackStep::Wait);
+        // The owner is back and the window with it: the page showed the window.
+        assert_eq!(fallback_step(true, true, false, false), FallbackStep::Leave);
+        // The owner is back and the window is still hidden: the page did not show it.
+        assert_eq!(
+            fallback_step(true, false, false, false),
+            FallbackStep::Reveal
+        );
+        // The wait ends when a later window has the label, or when the window shows on its own.
+        assert_eq!(
+            fallback_step(false, false, false, true),
+            FallbackStep::Leave
+        );
+        assert_eq!(fallback_step(true, true, false, true), FallbackStep::Leave);
     }
 
     #[test]
@@ -396,7 +469,10 @@ mod tests {
         let second = builds.next();
         assert!(!first.is_current());
         assert!(second.is_current());
-        assert!(!should_reveal_after_delay(first.is_current(), false, false));
+        assert_eq!(
+            fallback_step(first.is_current(), false, false, false),
+            FallbackStep::Leave
+        );
     }
 
     #[test]

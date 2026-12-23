@@ -51,6 +51,14 @@
  * The momentum of a scroll can move the list away from the row of a key. The module then shows that
  * row one more time when the scroll stops.
  *
+ * # The fractions of a pixel
+ *
+ * WebKit on macOS gives the scroll position in whole pixels. WebView2 on Windows can give a
+ * fraction when the scale of the display is not a whole number, such as 125 %. The height of the
+ * visible part is rounded to a whole number, so it can then be less than the real height. A row at
+ * an edge of the visible part seems to be cut by less than one pixel in these cases. The module
+ * counts such a row as completely in view (`ROUNDING_PX`).
+ *
  * # The limits
  *
  * A web view gives an element at most about 33.5 million pixels. A list of 100,000 rows reaches
@@ -89,6 +97,9 @@ export const MIN_OVERSCAN_PX = 200;
 
 /** The time after the last scroll event after which the user has stopped, in milliseconds. */
 export const SETTLE_MS = 150;
+
+/** A row that passes an edge of the visible part by less than this is not cut there. */
+const ROUNDING_PX = 1;
 
 /** What the component draws. Each publication makes a new object. */
 export interface SubtitleListView {
@@ -293,7 +304,7 @@ export function createSubtitleListViewport(
   const anchorItem = (): number => {
     const top = position();
     const item = layout.itemAt(top);
-    return layout.top(item) < top &&
+    return layout.top(item) <= top - ROUNDING_PX &&
       item + 1 < model.itemCount &&
       layout.top(item + 1) < top + height
       ? item + 1
@@ -556,7 +567,7 @@ export function createSubtitleListViewport(
       const item = itemOfRow(model, row);
       const start = layout.top(item) - position();
       const end = layout.top(item + 1) - position();
-      if (start >= 0 && end <= height) {
+      if (start > -ROUNDING_PX && end < height + ROUNDING_PX) {
         return "all";
       }
       return start < height && end > 0 ? "part" : "none";
@@ -575,7 +586,9 @@ export function createSubtitleListViewport(
       const firstItem = anchorItem();
       const item = layout.itemAt(bottom);
       const lastItem =
-        layout.top(item + 1) > bottom && item > firstItem ? item - 1 : item;
+        layout.top(item + 1) >= bottom + ROUNDING_PX && item > firstItem
+          ? item - 1
+          : item;
       const first = rowAtOrAfterItem(model, firstItem);
       return { first, last: Math.max(first, rowAtOrBeforeItem(model, lastItem)) };
     },

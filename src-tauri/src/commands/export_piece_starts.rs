@@ -7,8 +7,8 @@
 //! the async command, and the other steps run on one thread of the blocking pool of the async
 //! runtime, never on the main thread:
 //!
-//! 1. It refuses each request on a target other than macOS with `unsupportedTarget`, before it
-//!    reads the request.
+//! 1. It refuses each request on a target other than macOS and Windows with `unsupportedTarget`,
+//!    before it reads the request.
 //! 2. It decodes the request and checks its preset. A refusal is `invalidRequest`, with the fault
 //!    as its diagnostic (ADR 011).
 //! 3. It prepares the plan of the export as a recognition reads it ([`recognition_scope`]), on a
@@ -117,7 +117,7 @@ pub struct ExportPieceStarts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PieceStartsErrorCode {
-    /// The target is not macOS (ADR 091, "Scope").
+    /// The target is neither macOS nor Windows (ADR 092, "Scope").
     UnsupportedTarget,
     /// The request has the wrong shape, or its preset fails the rules of the settings file. The
     /// diagnostic names the fault.
@@ -226,7 +226,7 @@ fn starts_error(failure: StartsFailure) -> PieceStartsError {
     }
 }
 
-/// `unsupportedTarget` when `supported` is false: on each target other than macOS.
+/// `unsupportedTarget` when `supported` is false: on each target other than macOS and Windows.
 fn check_target(supported: bool) -> Result<(), PieceStartsError> {
     if supported {
         Ok(())

@@ -34,8 +34,8 @@ pub(crate) const MAIN_WINDOW_LABEL: &str = "main";
 /// `commands::settings_window`.
 pub(crate) const SETTINGS_WINDOW_LABEL: &str = commands::settings_window::SETTINGS_WINDOW_LABEL;
 
-/// The label of the subtitle window, which Rust builds on request on macOS (ADR 091). See
-/// `commands::subtitles_window`.
+/// The label of the subtitle window, which Rust builds on request on macOS and on Windows (ADR 091,
+/// ADR 092). See `commands::subtitles_window`.
 pub(crate) const SUBTITLES_WINDOW_LABEL: &str = commands::subtitles_window::SUBTITLES_WINDOW_LABEL;
 
 /// How long an application exit waits for a running export to stop.
@@ -226,7 +226,8 @@ pub fn run() {
             }
         })
         .on_window_event(|window, event| {
-            // The level of the subtitle window follows the focus of every window (ADR 091).
+            // On macOS, the level of the subtitle window follows the focus of every window
+            // (ADR 091). On Windows, this does nothing (ADR 092).
             if matches!(
                 event,
                 tauri::WindowEvent::Focused(_) | tauri::WindowEvent::Destroyed
@@ -263,7 +264,8 @@ pub fn run() {
                     }
                 }
                 // The subtitle window goes with the page that owns its list, and it does not open
-                // again (ADR 091).
+                // again (ADR 091). On Windows, the main window owns it, so the system destroyed it
+                // already (ADR 092).
                 commands::subtitles_window::main_window_ended(window.app_handle());
             }
         });

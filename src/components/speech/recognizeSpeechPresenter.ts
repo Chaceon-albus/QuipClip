@@ -27,40 +27,55 @@ import type { RecognizeSpeechOutcome } from "./recognizeSpeechDialogController";
 
 /** The item Recognize Speech… of the menu of a clip. */
 export interface RecognizeSpeechMenuItemView {
-  /** True on macOS. The other targets recognize no speech, so they have no item. */
+  /** True when the platform recognizes speech (`isSpeechPlatform`). Else there is no item. */
   readonly shown: boolean;
-  /** True on macOS while the source of the clip has an effective audio stream (ADR 070). */
+  /** True while the item shows and the source has an effective audio stream (ADR 070). */
   readonly enabled: boolean;
 }
 
 /**
- * The item on the platform of `isMac` for a clip whose source has the import `media` and the audio
- * stream override `override`. `media` is undefined while the page does not hold the source.
+ * The item for a clip whose source has the import `media` and the audio stream override `override`.
+ * `media` is undefined while the page does not hold the source. `recognizesSpeech` says whether the
+ * platform recognizes speech (`isSpeechPlatform`).
  */
 export function presentRecognizeSpeechMenuItem(
-  isMac: boolean,
+  recognizesSpeech: boolean,
   media: { readonly probe: Pick<MediaProbe, "audio" | "formatNames"> } | undefined,
   override: AudioStreamOverride | undefined,
 ): RecognizeSpeechMenuItemView {
   return {
-    shown: isMac,
+    shown: recognizesSpeech,
     enabled:
-      isMac &&
+      recognizesSpeech &&
       media !== undefined &&
       effectiveAudioStreamOf(media.probe, override) !== null,
   };
 }
 
-/** The message of each reason that offers no Recognize. */
-export const RECOGNIZE_SPEECH_BLOCK_KEYS: Readonly<
-  Record<RecognizeSpeechBlock, string>
-> = {
-  noLength: "speechRecognition.block.noLength",
-  // The texts of the Speech tab of Settings for the same states of the engine store.
-  checkingEngines: "settings.speech.loading",
-  engineStateFailed: "settings.speech.loadFailed",
-  noEngine: "settings.speech.noEngine",
-};
+/**
+ * The message of `reason`, which offers no Recognize. `macOS` is true on macOS (`isMacOS`), the one
+ * platform with two engines.
+ *
+ * On Windows, Fun-ASR-Nano is the only engine, so `noEngine` means that its model is not available
+ * (ADR 092). The message then names the model and the tab that downloads it. On macOS, the message
+ * is the note of the Speech tab, and that tab says why each engine is not available.
+ */
+export function recognizeSpeechBlockKey(
+  reason: RecognizeSpeechBlock,
+  macOS: boolean,
+): string {
+  switch (reason) {
+    case "noLength":
+      return "speechRecognition.block.noLength";
+    // The texts of the Speech tab of Settings for the same states of the engine store.
+    case "checkingEngines":
+      return "settings.speech.loading";
+    case "engineStateFailed":
+      return "settings.speech.loadFailed";
+    case "noEngine":
+      return macOS ? "settings.speech.noEngine" : "speechRecognition.block.noModel";
+  }
+}
 
 /**
  * The note of the download of the speech assets (`downloadNote` of the admission). The last

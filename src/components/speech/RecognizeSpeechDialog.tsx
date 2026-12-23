@@ -41,6 +41,7 @@ import { useResultOfSource } from "@/features/speech/result/ofSource";
 import { useSpeechEngineStore } from "@/features/speech/store";
 import { isSpeechLanguage } from "@/features/speech/validation";
 import { getResolvedLanguage } from "@/i18n";
+import { isMacOS } from "@/lib/platform";
 import { admitRecognition } from "./recognizeSpeechAdmission";
 import type {
   RecognizeSpeechPhase,
@@ -52,8 +53,8 @@ import {
   failedOutcomeMessage,
   presentRecognitionProgress,
   presentRecognizeSpeechOutcome,
+  recognizeSpeechBlockKey,
   RECOGNITION_REPLACE_NOTE_KEY,
-  RECOGNIZE_SPEECH_BLOCK_KEYS,
   SPEECH_DOWNLOAD_NOTE_KEY,
   SPEECH_ENGINE_NAME_KEYS,
   SPEECH_LANGUAGE_NAME_KEYS,
@@ -96,7 +97,7 @@ const keepOpen = (event: Event) => {
 /**
  * The Recognize Speech dialog (ADR 085, "Recognize Speech…", and ADR 091, "The recognition of one
  * video"). Mount it once, in the application shell. The item Recognize Speech… of the menu of a
- * clip opens it for the source of that clip, on macOS only.
+ * clip opens it for the source of that clip, on macOS and Windows only (ADR 092).
  *
  * It shows the name of the video in each phase. With no job, the dialog reads what it can do from
  * the stores at each render (`admitRecognition`): the reason that offers no Recognize, or the
@@ -391,7 +392,7 @@ function RecognizeSpeechBody({
         // The reason that the dialog offers no Recognize. It is not an error of an action, so the
         // notice is neutral.
         <Notice role="status" icon={Info}>
-          {translate(RECOGNIZE_SPEECH_BLOCK_KEYS[blockReason])}
+          {translate(recognizeSpeechBlockKey(blockReason, isMacOS()))}
         </Notice>
       )}
 

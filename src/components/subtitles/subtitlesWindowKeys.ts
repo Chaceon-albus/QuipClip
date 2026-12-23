@@ -6,7 +6,8 @@
  * - Each other key press goes to the key table (ADR 026). The page sends the actions that ADR 091
  *   names to the main window, with the repeat rule of the table.
  * - The page leaves each other key press alone. So `Cmd+O` and `Cmd+W` reach the menu of macOS, also
- *   when the table has a binding for them.
+ *   when the table has a binding for them. Windows has no such menu, so `Ctrl+O` and `Ctrl+W`
+ *   run no action of QuipClip in this window.
  *
  * While the menu of a subtitle is open, the page takes no key, and the menu gets each one. While
  * the button Show Current Subtitle has the focus, Enter and Space belong to the button.

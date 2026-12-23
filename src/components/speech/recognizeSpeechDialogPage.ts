@@ -14,7 +14,7 @@ import { startSpeechRecognition } from "@/features/speech/recognition/client";
 import { recognitionResultStore } from "@/features/speech/result/store";
 import { speechEngineStore } from "@/features/speech/store";
 import { getResolvedLanguage } from "@/i18n";
-import { isMacOS } from "@/lib/platform";
+import { isSpeechPlatform } from "@/lib/platform";
 import { admitRecognition } from "./recognizeSpeechAdmission";
 import {
   createRecognizeSpeechDialog,
@@ -47,7 +47,7 @@ export function readRecognizeSpeechNow(sourceId: string): RecognizeSpeechNow {
 export const recognizeSpeechDialog: RecognizeSpeechDialog = createRecognizeSpeechDialog(
   {
     store: recognizeSpeechDialogStore,
-    isSupported: isMacOS,
+    isSupported: isSpeechPlatform,
     readNow: readRecognizeSpeechNow,
     refreshEngines: () => {
       // A failed read stays in the state of the store, which the dialog reads. The promise rejects
