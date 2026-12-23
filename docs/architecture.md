@@ -113,6 +113,7 @@ document summarizes them and shows how the parts fit together.
 | [`089-keep-the-latest-work-of-each-project-as-an-autosave.md`](../.agents/decisions/089-keep-the-latest-work-of-each-project-as-an-autosave.md)                         | Each project keeps its latest work as an autosave, and an import or an open offers it      |
 | [`090-handle-three-cases-of-a-newer-settings-document.md`](../.agents/decisions/090-handle-three-cases-of-a-newer-settings-document.md)                                 | Stale saves behind a Restore fail, re-adding a preset needs room, results match fields     |
 | [`091-recognize-a-whole-video-and-list-its-subtitles.md`](../.agents/decisions/091-recognize-a-whole-video-and-list-its-subtitles.md)                                   | A recognition reads one whole video, and a window lists its subtitles                      |
+| [`092-recognize-speech-on-windows-with-vulkan.md`](../.agents/decisions/092-recognize-speech-on-windows-with-vulkan.md)                                                 | On Windows, Fun-ASR-Nano runs on a discrete GPU with Vulkan, or on the CPU                 |
 
 ## Shape
 

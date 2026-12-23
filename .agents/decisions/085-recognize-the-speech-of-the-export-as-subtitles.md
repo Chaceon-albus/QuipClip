@@ -4,7 +4,7 @@
 - Date: 2026-12-18
 - Deciders: capric98
 - Amends: ADR 017, ADR 018, ADR 026, ADR 038, ADR 057, ADR 061, ADR 074
-- Amended by: ADR 091
+- Amended by: ADR 091, ADR 092
 
 ## Context
 
@@ -150,6 +150,10 @@ did not exist, so the test compared the engines with each other and by reading.
 The engines, the model, the library, the workers, the processes, the cues, the commands of a
 recognition and the checks of the bundle stay.
 
+(Changed on 2026-12-22.) ADR 092 adds the feature on Windows, with `funAsrNano` only. It gives the
+rules of Windows for the scope, the state of the engines, the library, the transcribe worker and
+the checks of the bundle. This record names only macOS in those parts, and its rules for macOS stay.
+
 ### Scope
 
 This record adds these parts on macOS:
@@ -163,7 +167,9 @@ This record adds these parts on macOS:
    file.
 
 On Windows, the File menu has neither item, the Settings window has no Speech tab, and the
-commands of this record give `unsupportedTarget`.
+commands of this record give `unsupportedTarget`. (Changed on 2026-12-22.) ADR 092 adds the
+feature on Windows, so this sentence is now true only for a target that is not macOS and not
+Windows.
 
 ### The engines
 
@@ -310,7 +316,7 @@ install.
 - Rust reads the cancel flag of the install for the last time before the install step. So the
   tab offers no cancel during that step.
 - On a target other than macOS, the Settings window has no Speech tab. A request for the section
-  `speech` changes no section.
+  `speech` changes no section. (Changed on 2026-12-22.) Windows has the tab too (ADR 092).
 
 ### The library
 
@@ -324,6 +330,9 @@ CMake. The build script of the sys crate takes a built library from the variable
 `TRANSCRIBE_DIR` in place of the source, and no workflow of this repository sets it.
 
 Only the transcribe worker calls the library. The main process never calls it.
+
+(Changed on 2026-12-22.) ADR 092 gives the library on Windows: the same versions, with Vulkan, as
+DLLs that only the worker loads.
 
 ### The workers
 
@@ -352,6 +361,9 @@ worker. The worker:
 4. Recognizes each segment with the language code, and with the inverse text normalization on.
 5. Keeps in memory only the audio of the open segment and of its padding, and not the whole
    audio.
+
+(Changed on 2026-12-22.) On Windows, the worker takes another device in step 1, and it recognizes
+several segments in one call in step 4. It then keeps the audio of the segments that wait (ADR 092).
 
 No measurement ran with these rules or with segments of at most 10 s. The implementation
 compares their segments with the whole-clip form of the VAD on the audio of the test. (Changed on
@@ -904,7 +916,8 @@ or a reload of the Settings window cancels the model install.
 
 (Changed on 2026-12-21.) The implementation makes the codes exact:
 
-- The start refuses a request with `unsupportedTarget` on a target other than macOS,
+- The start refuses a request with `unsupportedTarget` on a target other than macOS (since
+  2026-12-22, on a target that is not macOS and not Windows, by ADR 092),
   `invalidRequest`, `busy`, `superseded`, `closed` or `engineUnavailable`. These refusals are
   not ends of a job. The start takes the slot first and then checks the engine. A refusal of the
   engine frees the slot and then the model lock.
@@ -987,7 +1000,7 @@ the bundle, so a worker of another version fails the check.
 
 ### Out of scope
 
-- Windows.
+- Windows. (Changed on 2026-12-22.) ADR 092 adds it.
 - An edit of the cues, and a burn of the subtitles into the video.
 - A subtitle stream in the output of an export.
 - One file for each segment, and a recognition of a list of segments.

@@ -4,6 +4,7 @@
 - Date: 2026-12-21
 - Deciders: capric98
 - Amends: ADR 002, ADR 026, ADR 038, ADR 052, ADR 074, ADR 082, ADR 084, ADR 085
+- Amended by: ADR 092
 
 ## Context
 
@@ -38,6 +39,9 @@ accepts the first cost. "Save Subtitles" below removes the second reason.
 This record changes the feature of ADR 085 on macOS. On Windows, the menu of a video, the File
 menu and the transport bar have no item of this record, and its commands give `unsupportedTarget`.
 The move of the duration readout applies to both platforms.
+
+(Changed on 2026-12-22.) ADR 092 adds the feature on Windows. The rules of this record then apply
+there too. The level of the subtitle window has another rule on Windows.
 
 ### The recognition of one video
 
@@ -185,7 +189,8 @@ of the file of the video, with `.srt`.
 
 ### The subtitle button
 
-The transport bar has a Subtitles button directly after Export Frame, on macOS only. It is enabled
+The transport bar has a Subtitles button directly after Export Frame, on macOS only. (Changed on
+2026-12-22.) Windows has the button too (ADR 092). It is enabled
 when a source of a clip on the timeline has a result with a cue. When it is disabled, its tooltip
 says that the user can recognize the speech from the menu of a video. A click opens the subtitle
 window, or brings the open one forward. The button has no key.
@@ -203,7 +208,8 @@ that pin its commands and its permissions. These rules differ:
   in the main window would otherwise hide the list behind it. When no window of QuipClip has the
   focus, it is a normal window, so it does not cover other applications. Rust sets the level from
   the focus of all the windows of QuipClip, after each change of a focus and after each show and
-  each end of a window.
+  each end of a window. (Changed on 2026-12-22.) On Windows, the main window owns the subtitle
+  window, and Rust sets no level (ADR 092).
 - It can show on the full screen space of the main window (`fullScreenAuxiliary` of AppKit), and
   it has no full screen mode of its own.
 - A close request closes it at once, because it holds nothing that the user can lose.
