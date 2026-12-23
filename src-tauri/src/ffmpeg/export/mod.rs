@@ -385,8 +385,8 @@ pub struct PlannedVideo {
     pub quality: Quality,
     /// The pixel format of the output video, verbatim from the preset.
     ///
-    /// The graph converts the joined video to it in its first chain, and the argument builder
-    /// writes it as `-pix_fmt` after `-c:v`.
+    /// Each video chain of the graph converts its pictures to it (ADR 096), and the argument
+    /// builder writes it as `-pix_fmt` after `-c:v`.
     pub pixel_format: String,
     /// The encoder options of the video stream, verbatim from the preset, in the order the
     /// argument builder writes them: each one as `-<name>:v <value>`, after the quality flags.

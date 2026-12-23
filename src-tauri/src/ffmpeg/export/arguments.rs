@@ -2503,12 +2503,12 @@ mod tests {
             build_filter_graph(&plan, Inputs::PerPiece),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
+                "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
                 "[0:1]trim=start_pts=160000:end_pts=190030,setpts=PTS-STARTPTS,",
-                "fps=30000/1001[v0];",
+                "format=yuv420p,fps=30000/1001[v0];",
                 "[0:2]aformat=r=48000,atrim=start_pts=256000:end_pts=304048,",
                 "asetpts=PTS-256000,aresample=48000:first_pts=0,",
-                "apad=whole_len=48048,asetpts=N,aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[v0][a0]concat=n=1:v=1:a=1[vc][a]",
+                "apad=whole_len=48048,asetpts=N,aformat=f=fltp:r=48000:cl=stereo[a0]",
             )
         );
         assert_eq!(
@@ -3316,7 +3316,7 @@ mod tests {
     /// `MAX_PATH` for the source *and* the reservation, [`MAX_ENCODER_NAME_CHARS`] for both
     /// encoder names, `MAX_RESOLUTION_DIMENSION` on both axes, the longest quality arguments
     /// (`-cq 63 -b:v 0`, four arguments; see `the_constant_quality_is_the_widest_quality_kind`),
-    /// [`MAX_PIXEL_FORMAT_CHARS`] for the pixel format, which the first chain of the graph and
+    /// [`MAX_PIXEL_FORMAT_CHARS`] for the pixel format, which the graph and
     /// `-pix_fmt` both carry, the widest option lists [`widest_options`] names, MP4 for its extra
     /// `-movflags +faststart`, an NTSC rate, two-digit stream indices, the widest audio format
     /// [`widest_audio`] names, the longest audio bitrate (`-b:a 1536k`, the top of ADR 023's

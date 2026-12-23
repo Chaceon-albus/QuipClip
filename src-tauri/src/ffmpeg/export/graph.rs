@@ -62,12 +62,12 @@
 //! [`SCALER_FLAGS`]), so the scalers that ffmpeg inserts for a change of pixel format use Lanczos
 //! and not bicubic.
 //!
-//! Two filters stand outside every chain, and each reads an output of `concat` once. The `format`
-//! that sets the output pixel format reads the video, where ADR 014's chain template first ended
-//! each chain with it. Its chain comes **first** in the graph text, and that position is what
-//! keeps the output the same; see [`video_output_format`]. The `volume` of the planned gain, the
-//! gain of the preset or the gain that the request adjusted (ADR 054, ADR 061), reads the audio;
-//! see [`audio_gain_chain`]. The reason for both is the command-line budget.
+//! Two filters stand outside every chain, and each reads an output of `concat` once. A `format` of
+//! the output pixel format reads the video. Each video chain names that format too, in front of its
+//! `fps`. In the text of a graph with video, the chain of this `format` comes **first** and the
+//! `concat` **second**. Both rules are there so that ffmpeg converts a picture in front of `fps`;
+//! see [`video_output_format`]. The `volume` of the planned gain, the gain of the preset or the
+//! gain that the request adjusted (ADR 054, ADR 061), reads the audio; see [`audio_gain_chain`].
 //!
 //! No step here uses floating point. A frame rate renders as `num/den` (ADR 002), so an NTSC
 //! rate reaches ffmpeg as the exact `30000/1001`, never a rounded decimal.
@@ -80,45 +80,48 @@ use crate::project::Resolution;
 #[cfg(doc)]
 use crate::settings::AudioChannels;
 
-/// Render the one `format` filter of the graph: from the joined video at `[vc]` to the graph's
-/// `[v]` output label, at `pixel_format`, which is [`PlannedVideo::pixel_format`].
+/// Render the first chain of a graph with video: `format`, from the joined video at `[vc]` to the
+/// graph's `[v]` output label, at `pixel_format`, which is [`PlannedVideo::pixel_format`].
 ///
 /// `settings::validate_settings` holds the name to `[a-z0-9_]`, so it cannot change the graph
 /// around it.
 ///
-/// [`build_filter_graph`] writes this as the **first** chain of the graph, ahead of every
-/// segment chain and of the `concat` that writes `[vc]`. A chain can read a label that a later
-/// chain writes. Do not move this chain to the end of the graph, beside the `concat` it reads.
+/// # Where ffmpeg converts a picture
 ///
-/// ADR 014's chain template ended every video chain in `format=yuv420p`, in front of `concat`.
-/// One filter behind `concat` writes the same output, and the position in the text is why.
-/// A `format` filter never converts anything: it only narrows the formats its link can carry,
-/// and ffmpeg inserts a converter wherever two filters cannot agree. `concat` holds one format
-/// list for its video output and every video input together, and ffmpeg merges the lists link
-/// by link, in the order the filters appear in the graph text. With this chain first, the target
-/// format reaches that shared list before any decoded format does, so each input whose format
-/// differs is converted once, in front of `concat`, as the filter in each chain converted it.
-/// With this chain last, the decoded format of one segment could reach the shared list first. A
-/// segment decoded in another format was then converted to that format in front of `concat`,
-/// and everything was converted again behind it. That needs segments that decode to different
-/// formats, such as a source joined from parts in different formats, and the measurement found
-/// it only on the source-resolution path: an explicit resolution's `scale` converts straight to
-/// the target.
+/// A `format` filter never converts anything: it only narrows the formats its link can carry, and
+/// ffmpeg inserts a converter where two filters cannot agree. That converter must stand in front of
+/// `fps`. `fps` repeats the last picture through a gap of the video and gives all repeated pictures
+/// at once. In front of `fps`, one picture is converted, and each repeated picture is a reference
+/// to it. Behind `fps`, each repeated picture is converted to a picture of its own, and all of them
+/// wait in the graph: a 10-bit export at 1280x720 took 151 MiB with no gap and 2110 MiB with a gap
+/// of 40 s (ADR 096). The graph of that measurement had neither of these two rules:
 ///
-/// This depends on ffmpeg's negotiation order, which ffmpeg does not document as a contract. A
-/// measurement on ffmpeg 9.0.2 (ADR 014, measurement 19) covers it: the framemd5 hashes of the video and of the audio are
-/// identical between this graph and a `format` in each chain, on ADR 014's six fixtures, on a
-/// 10-bit 4:2:2 source, and on sources that decode to different formats in different segments
-/// (4:2:2 beside 4:2:0, and 10-bit beside 8-bit), with one input for each segment and with one
-/// input through `split`, with and
-/// without `scale`. `the_pixel_format_chain_is_the_first_chain_of_every_graph` pins the position.
+/// - Each video chain names the pixel format in front of its `fps` ([`video_chain`]). That `format`
+///   narrows both of its links, so it pins the pixel format there, whatever the order in which
+///   ffmpeg merges the links.
+/// - The `concat` that writes `[vc]` is the second chain of the text, right behind this one and
+///   ahead of the splitters and of the chains whose labels it reads. A chain can read a label that
+///   a later chain writes. This place is for the matrix and the range, for which a video chain has
+///   no such filter. ffmpeg negotiates these two for each link since version 7.0, and it merges the
+///   links in the order the filters appear in the graph text. With the `concat` second, all pieces
+///   get one matrix and one range in front of `fps`. With the `concat` at the end of the text,
+///   ffmpeg 9.1 converted a source of another matrix or range behind `fps`, also when each chain
+///   named the pixel format. An ffmpeg before 7.0 does not negotiate the two, so it inserts no
+///   converter for them.
 ///
-/// The reason for one filter was the command-line budget, not the graph. Before ADR 055 moved the
-/// graph into a file, a filter in each chain cost its bytes once for each segment, and at the
-/// limit of pieces of ADR 014 the widest command the settings permit had 130 bytes of slack left
-/// on Windows. `,format=yuv420p` took
-/// 1500 bytes at the cap, and a 10-bit name such as `yuv420p10le` would take 400 more. As one
-/// chain, the filter and its label cost 23 bytes at `yuv420p`, whatever the segment count.
+/// This chain stays the first one, where ADR 014 measurement 19 put it.
+///
+/// The order in which ffmpeg merges the links is not a documented contract. On ffmpeg 9.1, the
+/// place of the `concat` alone also put the converter of the pixel format in front of `fps`. The
+/// `format` of each chain is there so that the pixel format does not depend on that order. ADR 096
+/// measurement 6 covers this text on ffmpeg 9.1: against the graph with neither rule, the pictures,
+/// their times and their colour tags were the same in 221 of 221 cases.
+/// `the_format_chain_and_the_concat_open_every_graph_with_video` pins the two positions.
+///
+/// ffmpeg can still put one more conversion behind the graph, so behind `fps`: for an option of the
+/// preset that asks for another range, such as `-color_range:v pc`, or for an encoder that refuses
+/// the pixel format or the range of the joined video. libx264 refuses `p010le`, and ffv1 refuses
+/// the full range.
 fn video_output_format(pixel_format: &str) -> String {
     format!("[vc]format={pixel_format}[v]")
 }
@@ -213,12 +216,11 @@ fn concat_audio_label(gain: Option<&String>) -> &'static str {
 /// piece reads an audio stream: silence has no level to change, and those plans have the longest
 /// commands of the encoder (ADR 014), which this keeps as they were.
 ///
-/// The gain is one chain behind `concat` and not a filter in each audio chain, for the reason
-/// [`video_output_format`] gives: a filter in each chain costs its bytes once for each piece. As
-/// one chain it costs at most 23 bytes: `;[ac]volume=-20.0dB[a]`, and the `c` of the `[ac]` that
-/// `concat` writes. Every chain ends in the one format of [`audio_output_format`], so `volume`
-/// receives one rate and one layout, and the planar float format of that `aformat` keeps a gain
-/// from clipping inside the graph.
+/// The gain is one chain behind `concat` and not a filter in each audio chain, because a filter in
+/// each chain costs its bytes once for each piece. As one chain it costs at most 23 bytes:
+/// `;[ac]volume=-20.0dB[a]`, and the `c` of the `[ac]` that `concat` writes. Every chain ends in
+/// the one format of [`audio_output_format`], so `volume` receives one rate and one layout, and the
+/// planar float format of that `aformat` keeps a gain from clipping inside the graph.
 fn audio_gain_chain(plan: &ExportPlan, audio: &PlannedAudio) -> Option<String> {
     (audio.gain_tenths_db != 0 && plan.reads_audio_stream()).then(|| {
         format!(
@@ -231,9 +233,9 @@ fn audio_gain_chain(plan: &ExportPlan, audio: &PlannedAudio) -> Option<String> {
 /// The flags of every scaler in the graph: Lanczos, the high-quality scaler of every `ffmpeg`
 /// build, which needs no optional library, with exact rounding and full chroma interpolation.
 ///
-/// The fit step of ADR 053 names them on its own `scale`. [`scaler_flags_prefix`] gives them to
-/// the scalers that `ffmpeg` inserts by itself, for a change of the pixel format such as 4:2:2 to
-/// 4:2:0 or 10-bit to 8-bit in front of the `format` of [`video_output_format`]. Without that
+/// The fit step of ADR 053 names them on its own `scale`. [`scaler_flags_prefix`] gives them to the
+/// scalers that `ffmpeg` inserts by itself, for a change of the pixel format such as 4:2:2 to 4:2:0
+/// or 10-bit to 8-bit in front of the `format` of a video chain ([`video_chain`]). Without that
 /// prefix those converters use bicubic: ffmpeg 9.0.2 logs `auto_scale_0` with `flags:0x00000004`,
 /// and with it the flags of this constant. `zscale` is not an alternative: zimg refuses a source
 /// without colour tags ("no path between colorspaces"), and not every build has it.
@@ -327,15 +329,26 @@ pub fn build_filter_graph(plan: &ExportPlan, inputs: &InputAssignment) -> String
     );
 
     let count = plan.segments.len();
+    let gain = audio
+        .as_ref()
+        .and_then(|(planned, _)| audio_gain_chain(plan, planned));
+    let audio_output = audio.as_ref().map(|_| concat_audio_label(gain.as_ref()));
+    let concat = concat_chain(count, video.is_some(), audio_output);
     let mut chains: Vec<String> = Vec::new();
 
-    // The scaler flags go first, as the graph syntax requires, and the pixel format next, ahead of
-    // the chains and the `concat` whose output it reads. ffmpeg negotiates in text order, and only
-    // this position converts each segment once; see `video_output_format`.
-    if let Some(video) = video {
+    // The scaler flags go first, as the graph syntax requires. With video, the pixel format and the
+    // `concat` come next, ahead of the chains whose labels the `concat` reads. ffmpeg negotiates in
+    // text order, and this order puts the converter of a picture in front of `fps`; see
+    // `video_output_format`. Without video there is no picture to convert, and the `concat` stands
+    // behind the chains.
+    let closing_concat = if let Some(video) = video {
         chains.push(scaler_flags_prefix());
         chains.push(video_output_format(&video.pixel_format));
-    }
+        chains.push(concat);
+        None
+    } else {
+        Some(concat)
+    };
 
     // Every piece has an input when the graph reads video. Without video, only a piece whose chain
     // reads an audio stream has one.
@@ -370,11 +383,7 @@ pub fn build_filter_graph(plan: &ExportPlan, inputs: &InputAssignment) -> String
         }
     }
 
-    let gain = audio
-        .as_ref()
-        .and_then(|(planned, _)| audio_gain_chain(plan, planned));
-    let audio_output = audio.as_ref().map(|_| concat_audio_label(gain.as_ref()));
-    chains.push(concat_chain(count, video.is_some(), audio_output));
+    chains.extend(closing_concat);
     chains.extend(gain);
     chains.join(";")
 }
@@ -408,9 +417,14 @@ pub fn build_video_graph(plan: &ExportPlan, inputs: &InputAssignment) -> String 
         return build_filter_graph(plan, inputs);
     };
     let count = plan.segments.len();
+    let labels: String = (0..count)
+        .map(|index| format!("[v{index}][pa{index}]"))
+        .collect();
+    // The order of these three is a rule; see `video_output_format`.
     let mut chains = vec![
         scaler_flags_prefix(),
         video_output_format(&video.pixel_format),
+        format!("{labels}concat=n={count}:v=1:a=1[vc][pa]"),
     ];
     let layout = input_layout(plan, inputs, true);
     chains.extend(video_splitters(plan, &layout));
@@ -421,10 +435,6 @@ pub fn build_video_graph(plan: &ExportPlan, inputs: &InputAssignment) -> String 
             .unwrap_or(audio.output_sample_rate);
         chains.push(stand_in_audio_chain(audio, rate, index, ticks[index]));
     }
-    let inputs: String = (0..count)
-        .map(|index| format!("[v{index}][pa{index}]"))
-        .collect();
-    chains.push(format!("{inputs}concat=n={count}:v=1:a=1[vc][pa]"));
     chains.push("[pa]anullsink".to_owned());
     chains.join(";")
 }
@@ -759,8 +769,8 @@ fn audio_input_pin(stream: &SourceAudio) -> String {
 
 /// Render one segment's video chain, from its input link to its `[v<index>]` output label.
 ///
-/// The chain carries no `format` filter. The pixel format is set once, behind `concat`; see
-/// [`video_output_format`].
+/// The `format` in front of `fps` names the pixel format of the output, so ffmpeg converts a
+/// picture before `fps` repeats it; see [`video_output_format`].
 fn video_chain(
     plan: &ExportPlan,
     video: &PlannedVideo,
@@ -801,7 +811,8 @@ fn video_chain(
         segment.in_pts.value(),
         segment.out_pts.value()
     );
-    format!("{head}{fit}{timing}[v{index}]")
+    let format = &video.pixel_format;
+    format!("{head}{fit},format={format}{timing}[v{index}]")
 }
 
 /// Render the fit step of ADR 053, with its leading comma:
@@ -1394,11 +1405,12 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,apad=whole_len=10584,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[v0][a0]concat=n=1:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a0]",
             )
         );
     }
@@ -1410,14 +1422,16 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
+                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
                 "[1:2]aformat=r=44100,atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a1];",
-                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a1]",
             )
         );
     }
@@ -1429,17 +1443,20 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[v0][a0][v1][a1][v2][a2]concat=n=3:v=1:a=1[vc][a];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
+                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
                 "[1:2]aformat=r=44100,atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=48000:cl=stereo[a1];",
-                "[2:1]trim=start_pts=256000:end_pts=262144,setpts=PTS-STARTPTS,fps=25/1[v2];",
+                "[2:1]trim=start_pts=256000:end_pts=262144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v2];",
                 "[2:2]aformat=r=44100,atrim=start_pts=882000:end_pts=903168,asetpts=PTS-882000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a2];",
-                "[v0][a0][v1][a1][v2][a2]concat=n=3:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a2]",
             )
         );
     }
@@ -1454,11 +1471,13 @@ mod tests {
             build_video_graph(&plan, Inputs::PerPiece),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
-                "anullsrc=r=44100:cl=mono,atrim=end_sample=10584,aformat=f=fltp:r=48000[pa0];",
-                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
-                "anullsrc=r=44100:cl=mono,atrim=end_sample=21168,aformat=f=fltp:r=48000[pa1];",
                 "[v0][pa0][v1][pa1]concat=n=2:v=1:a=1[vc][pa];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
+                "anullsrc=r=44100:cl=mono,atrim=end_sample=10584,aformat=f=fltp:r=48000[pa0];",
+                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
+                "anullsrc=r=44100:cl=mono,atrim=end_sample=21168,aformat=f=fltp:r=48000[pa1];",
                 "[pa]anullsink",
             )
         );
@@ -1466,12 +1485,14 @@ mod tests {
             build_video_graph(&plan, Inputs::PerSource),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]split=2[sv0][sv1];",
-                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
-                "anullsrc=r=44100:cl=mono,atrim=end_sample=10584,aformat=f=fltp:r=48000[pa0];",
-                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
-                "anullsrc=r=44100:cl=mono,atrim=end_sample=21168,aformat=f=fltp:r=48000[pa1];",
                 "[v0][pa0][v1][pa1]concat=n=2:v=1:a=1[vc][pa];",
+                "[0:1]split=2[sv0][sv1];",
+                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
+                "anullsrc=r=44100:cl=mono,atrim=end_sample=10584,aformat=f=fltp:r=48000[pa0];",
+                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
+                "anullsrc=r=44100:cl=mono,atrim=end_sample=21168,aformat=f=fltp:r=48000[pa1];",
                 "[pa]anullsink",
             )
         );
@@ -1612,13 +1633,15 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "anullsrc=r=44100:cl=stereo,atrim=end_sample=10584,",
                 "aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
+                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
                 "anullsrc=r=44100:cl=stereo,atrim=end_sample=21168,",
-                "aformat=f=fltp:r=48000:cl=stereo[a1];",
-                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a1]",
             )
         );
     }
@@ -1630,14 +1653,16 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
+                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
                 "[0:1]split=2[sv0][sv1];",
-                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "anullsrc=r=44100:cl=5.1(side),atrim=end_sample=10584,",
                 "aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
+                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
                 "anullsrc=r=44100:cl=5.1(side),atrim=end_sample=21168,",
-                "aformat=f=fltp:r=48000:cl=stereo[a1];",
-                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a1]",
             )
         );
     }
@@ -1689,16 +1714,18 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
+                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
                 "[0:1]split=2[sv0][sv1];",
                 "[0:2]aformat=r=44100,asplit=2[sa0][sa1];",
-                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[sa0]atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
+                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
                 "[sa1]atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a1];",
-                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a1]",
             )
         );
     }
@@ -1710,19 +1737,22 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
+                "[v0][a0][v1][a1][v2][a2]concat=n=3:v=1:a=1[vc][a];",
                 "[0:1]split=3[sv0][sv1][sv2];",
                 "[0:2]aformat=r=44100,asplit=3[sa0][sa1][sa2];",
-                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[sa0]atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
+                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
                 "[sa1]atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=48000:cl=stereo[a1];",
-                "[sv2]trim=start_pts=256000:end_pts=262144,setpts=PTS-STARTPTS,fps=25/1[v2];",
+                "[sv2]trim=start_pts=256000:end_pts=262144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v2];",
                 "[sa2]atrim=start_pts=882000:end_pts=903168,asetpts=PTS-882000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a2];",
-                "[v0][a0][v1][a1][v2][a2]concat=n=3:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a2]",
             )
         );
     }
@@ -1814,11 +1844,12 @@ mod tests {
             build_filter_graph(&plan, Inputs::PerPiece),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[0:2]aformat=r=32000,atrim=start_pts=371200:end_pts=378880,asetpts=PTS-371200,",
                 "aresample=32000:first_pts=0,apad=whole_len=7680,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[v0][a0]concat=n=1:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a0]",
             )
         );
         // An input of one piece feeds its chains directly, so one input for the source renders
@@ -1859,30 +1890,34 @@ mod tests {
             build_filter_graph(&plan, Inputs::PerPiece),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=44100:cl=stereo[a0];",
-                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
+                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
                 "[1:2]aformat=r=44100,atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
-                "aformat=f=fltp:r=44100:cl=stereo[a1];",
-                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=44100:cl=stereo[a1]",
             )
         );
         assert_eq!(
             build_filter_graph(&plan, Inputs::PerSource),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
+                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
                 "[0:1]split=2[sv0][sv1];",
                 "[0:2]aformat=r=44100,asplit=2[sa0][sa1];",
-                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[sa0]atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=44100:cl=stereo[a0];",
-                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
+                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
                 "[sa1]atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
-                "aformat=f=fltp:r=44100:cl=stereo[a1];",
-                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=44100:cl=stereo[a1]",
             )
         );
         assert!(!build_filter_graph(&plan, Inputs::PerPiece).contains("48000"));
@@ -1898,30 +1933,34 @@ mod tests {
             build_filter_graph(&plan, Inputs::PerPiece),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=44100[a0];",
-                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
+                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
                 "[1:2]aformat=r=44100,atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
-                "aformat=f=fltp:r=44100[a1];",
-                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=44100[a1]",
             )
         );
         assert_eq!(
             build_filter_graph(&plan, Inputs::PerSource),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
+                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
                 "[0:1]split=2[sv0][sv1];",
                 "[0:2]aformat=r=44100,asplit=2[sa0][sa1];",
-                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[sa0]atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=44100[a0];",
-                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
+                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1];",
                 "[sa1]atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
-                "aformat=f=fltp:r=44100[a1];",
-                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=44100[a1]",
             )
         );
 
@@ -1931,7 +1970,7 @@ mod tests {
         for shape in [Inputs::PerPiece, Inputs::PerSource] {
             let graph = build_filter_graph(&fixed_rate, shape);
             assert!(!graph.contains("cl="), "{graph}");
-            assert!(graph.contains(",aformat=f=fltp:r=96000[a0];"), "{graph}");
+            assert!(graph.ends_with(",aformat=f=fltp:r=96000[a0]"), "{graph}");
         }
     }
 
@@ -1942,11 +1981,12 @@ mod tests {
             build_filter_graph(&plan, Inputs::PerPiece),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,apad=whole_len=10584,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=mono[a0];",
-                "[v0][a0]concat=n=1:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=mono[a0]",
             )
         );
         // An input of one piece feeds its chains directly, so one input for the source renders
@@ -1996,9 +2036,11 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
-                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
-                "[v0][v1]concat=n=2:v=1:a=0[vc]",
+                "[v0][v1]concat=n=2:v=1:a=0[vc];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
+                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1]",
             )
         );
     }
@@ -2016,10 +2058,12 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
+                "[v0][v1]concat=n=2:v=1:a=0[vc];",
                 "[0:1]split=2[sv0][sv1];",
-                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
-                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
-                "[v0][v1]concat=n=2:v=1:a=0[vc]",
+                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
+                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v1]",
             )
         );
         assert!(!graph.contains("asplit"));
@@ -2205,16 +2249,20 @@ mod tests {
     fn video_only_from_the_planner_renders_no_audio_in_both_shapes_with_and_without_source_audio() {
         let input_per_segment = concat!(
             "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-            "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
-            "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
-            "[v0][v1]concat=n=2:v=1:a=0[vc]",
+            "[v0][v1]concat=n=2:v=1:a=0[vc];",
+            "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+            "format=yuv420p,fps=25/1[v0];",
+            "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+            "format=yuv420p,fps=25/1[v1]",
         );
         let single_input = concat!(
             "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
+            "[v0][v1]concat=n=2:v=1:a=0[vc];",
             "[0:1]split=2[sv0][sv1];",
-            "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
-            "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,fps=25/1[v1];",
-            "[v0][v1]concat=n=2:v=1:a=0[vc]",
+            "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+            "format=yuv420p,fps=25/1[v0];",
+            "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
+            "format=yuv420p,fps=25/1[v1]",
         );
         // A video-only export of a source with audio, of a source without it, and an export of
         // both parts from a source without audio all render the one silent graph.
@@ -2351,11 +2399,12 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,apad=whole_len=10584,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[v0][a0]concat=n=1:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a0]",
             )
         );
         assert!(!graph.contains("scale="), "{graph}");
@@ -2373,13 +2422,13 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
+                "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
                 "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
                 "scale=1920:1080:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1,",
-                "pad=1920:1080:0:0,fps=25/1[v0];",
+                "pad=1920:1080:0:0,format=yuv420p,fps=25/1[v0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,apad=whole_len=10584,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[v0][a0]concat=n=1:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a0]",
             )
         );
         assert!(
@@ -2398,11 +2447,12 @@ mod tests {
             graph,
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=30000/1001[v0];",
+                "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
+                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=30000/1001[v0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,apad=whole_len=10584,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[v0][a0]concat=n=1:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a0]",
             )
         );
         // 30000/1001 has no terminating decimal expansion, so any rounded spelling of it
@@ -2422,11 +2472,12 @@ mod tests {
             build_filter_graph(&plan, Inputs::PerPiece),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:2]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,fps=25/1[v0];",
+                "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
+                "[0:2]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=25/1[v0];",
                 "[0:5]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,apad=whole_len=10584,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[v0][a0]concat=n=1:v=1:a=1[vc][a]",
+                "aformat=f=fltp:r=48000:cl=stereo[a0]",
             )
         );
         // An input of one piece feeds its chains directly, so one input for the source renders
@@ -2475,61 +2526,107 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_pixel_format_chain_is_the_first_chain_of_every_graph() {
-        // The two rules `video_output_format` holds, swept rather than pinned. No segment chain
-        // carries a `format`, because a filter in each chain costs its bytes once for each
-        // segment, against a command-line budget that `arguments.rs` measures at the segment cap.
-        // And the one `format` chain is the first chain of the graph text: ffmpeg negotiates
-        // pixel formats in text order, and at the end of the graph the same chain converts a
-        // segment twice when segments decode to different formats. Like the guard above, this
-        // still fails if every pinned string is updated to match a regression.
+    /// Each graph with real video of the fixture plans, with its plan: the graph of one process and
+    /// the graph of the encoder of ADR 043, for one to three pieces, with a fit step, without
+    /// audio, and with generated silence, in both shapes.
+    fn every_graph_with_video() -> Vec<(ExportPlan, String)> {
         let mut scaled = fixture_plan(3);
         fit_to(&mut scaled, 1280, 720);
-        let mut silent = fixture_plan(3);
-        silent.audio = None;
-        for segment in &mut silent.segments {
+        let mut mute = fixture_plan(3);
+        mute.audio = None;
+        for segment in &mut mute.segments {
             segment.audio_in_tick = None;
             segment.audio_out_tick = None;
         }
+        let mut silent = fixture_plan(2);
+        silent.sources[0]
+            .audio
+            .as_mut()
+            .expect("fixture stream")
+            .silence_layout = Some("stereo".to_owned());
 
+        let mut graphs = Vec::new();
         for plan in [
             fixture_plan(1),
             fixture_plan(2),
             fixture_plan(3),
             scaled,
+            mute,
             silent,
         ] {
             for shape in [Inputs::PerPiece, Inputs::PerSource] {
-                let graph = build_filter_graph(&plan, shape);
-                assert!(
-                    !graph.contains(",format="),
-                    "a chain carries a format in {graph}"
-                );
-                assert_eq!(graph.matches("format=yuv420p").count(), 1, "{graph}");
-                // The graph option of the scaler flags stands in front of it, as the graph syntax
-                // requires; it is no chain.
-                assert_eq!(
-                    graph.split(';').next(),
-                    Some("sws_flags=lanczos+accurate_rnd+full_chroma_int"),
-                    "{graph}"
-                );
-                assert_eq!(
-                    graph.split(';').nth(1),
-                    Some("[vc]format=yuv420p[v]"),
-                    "{graph}"
-                );
-                // `[vc]` joins exactly two filters: `concat` writes it, the format reads it.
-                assert_eq!(graph.matches("[vc]").count(), 2, "{graph}");
-                assert_eq!(graph.matches("[v]").count(), 1, "{graph}");
+                graphs.push((plan.clone(), build_filter_graph(&plan, shape)));
+                if plan.separate_audio_process() {
+                    graphs.push((plan.clone(), build_video_graph(&plan, shape)));
+                }
+            }
+        }
+        graphs
+    }
+
+    #[test]
+    fn the_format_chain_and_the_concat_open_every_graph_with_video() {
+        // The order that `video_output_format` explains, swept rather than pinned. With the
+        // `concat` at the end of the text, ffmpeg 9.1 converted a source of another matrix or range
+        // behind `fps`, where each repeated picture becomes a picture of its own (ADR 096). ffmpeg
+        // negotiates these two since version 7.0. Like the guard above, this still fails if every
+        // pinned string is updated to match a regression.
+        for (plan, graph) in every_graph_with_video() {
+            let chains: Vec<&str> = graph.split(';').collect();
+            // The graph option of the scaler flags stands in front, as the graph syntax requires;
+            // it is no chain.
+            assert_eq!(
+                chains[0], "sws_flags=lanczos+accurate_rnd+full_chroma_int",
+                "{graph}"
+            );
+            assert_eq!(chains[1], "[vc]format=yuv420p[v]", "{graph}");
+            let count = plan.segments.len();
+            assert!(chains[2].starts_with("[v0]"), "{graph}");
+            assert!(
+                chains[2].contains(&format!("concat=n={count}:v=1:")),
+                "{graph}"
+            );
+            // `[vc]` joins exactly two filters: `concat` writes it, the format reads it.
+            assert!(chains[2].contains("[vc]"), "{graph}");
+            assert_eq!(graph.matches("[vc]").count(), 2, "{graph}");
+            assert_eq!(graph.matches("[v]").count(), 1, "{graph}");
+            assert_eq!(graph.matches("concat=").count(), 1, "{graph}");
+        }
+    }
+
+    #[test]
+    fn every_video_chain_names_the_pixel_format_right_in_front_of_fps() {
+        // The filter pins the pixel format in front of `fps`. A converter behind `fps` converts
+        // each picture that `fps` repeats through a gap of the video, and all of them wait in the
+        // graph (ADR 096). The filter follows the fit step, so the `scale` of that step converts to
+        // the format itself, and `setpts` in a chain with no fit step.
+        for (plan, graph) in every_graph_with_video() {
+            let fitted = plan.sources[0].fit.is_some();
+            let chains: Vec<&str> = graph
+                .split(';')
+                .filter(|chain| chain.contains("]trim=start_pts="))
+                .collect();
+            assert_eq!(chains.len(), plan.segments.len(), "{graph}");
+            for (index, chain) in chains.iter().enumerate() {
+                let filters: Vec<&str> = chain.split(',').collect();
+                let [.., in_front, format, fps] = filters.as_slice() else {
+                    panic!("a short chain: {chain}");
+                };
+                assert_eq!(*format, "format=yuv420p", "{chain}");
+                assert_eq!(*fps, format!("fps=25/1[v{index}]"), "{chain}");
+                let expected = if fitted {
+                    "pad=1280:720:0:0"
+                } else {
+                    "setpts=PTS-STARTPTS"
+                };
+                assert_eq!(*in_front, expected, "{chain}");
+                assert_eq!(chain.matches("format=").count(), 1, "{chain}");
             }
         }
     }
 
     #[test]
     fn the_format_behind_concat_renders_the_pixel_format_it_is_given() {
-        // One parameter carries the pixel format, so a preset value reaches the graph through
-        // this function alone.
         assert_eq!(video_output_format("yuv420p"), "[vc]format=yuv420p[v]");
         assert_eq!(video_output_format("p010le"), "[vc]format=p010le[v]");
         assert_eq!(
@@ -2539,10 +2636,9 @@ mod tests {
     }
 
     #[test]
-    fn the_planned_pixel_format_reaches_the_first_chain_and_nowhere_else() {
-        // The preset value replaces the constant of ADR 014's template, and the chain that
-        // carries it stays the first chain of the graph (measurement 19), in both shapes and
-        // with or without `scale`.
+    fn the_planned_pixel_format_reaches_the_first_chain_and_each_video_chain() {
+        // The preset value replaces the constant of ADR 014's template, in both shapes and with or
+        // without `scale`.
         for format in ["p010le", "yuv420p10le", "nv12"] {
             let mut scaled = fixture_plan(3);
             fit_to(&mut scaled, 1280, 720);
@@ -2552,20 +2648,19 @@ mod tests {
                     let graph = build_filter_graph(&plan, shape);
                     let first = format!("[vc]format={format}[v]");
                     assert_eq!(graph.split(';').nth(1), Some(first.as_str()), "{graph}");
-                    assert_eq!(graph.matches("[vc]format=").count(), 1, "{graph}");
-                    assert!(!graph.contains(",format="), "{graph}");
-                    assert!(!graph.contains("format=yuv420p["), "{graph}");
+                    assert_eq!(
+                        graph.matches(&format!(",format={format},fps=")).count(),
+                        plan.segments.len(),
+                        "{graph}"
+                    );
 
                     // Nothing else in the graph moves: the graph of the default format, with
-                    // the one name replaced, is the same string.
+                    // the name replaced, is the same string.
                     let mut default = plan.clone();
                     video_mut(&mut default).pixel_format = "yuv420p".to_owned();
+                    let default = build_filter_graph(&default, shape);
                     assert_eq!(
-                        build_filter_graph(&default, shape).replacen(
-                            "format=yuv420p",
-                            &format!("format={format}"),
-                            1
-                        ),
+                        default.replace("format=yuv420p", &format!("format={format}")),
                         graph
                     );
                 }
@@ -2622,7 +2717,7 @@ mod tests {
                         .collect();
                     assert_eq!(video_chains.len(), count, "{graph}");
                     for chain in video_chains {
-                        assert!(chain.contains(",setpts=PTS-STARTPTS,fps="), "{chain}");
+                        assert!(chain.contains(",setpts=PTS-STARTPTS,format="), "{chain}");
                     }
                 }
             }
@@ -2876,15 +2971,18 @@ mod tests {
             build_video_graph(&plan, Inputs::PerPiece),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
-                "[0:0]trim=start_pts=900000:end_pts=990000,setpts=PTS-STARTPTS,fps=60/1[v0];",
+                "[v0][pa0][v1][pa1][v2][pa2]concat=n=3:v=1:a=1[vc][pa];",
+                "[0:0]trim=start_pts=900000:end_pts=990000,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=60/1[v0];",
                 "anullsrc=r=48000:cl=mono,atrim=end_sample=48000,aformat=f=fltp:r=44100[pa0];",
                 "[1:1]trim=start_pts=0:end_pts=90000,setpts=PTS-STARTPTS,",
                 "scale=608:1080:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1,",
-                "pad=1920:1080:656:0,fps=60/1[v1];",
+                "pad=1920:1080:656:0,format=yuv420p,fps=60/1[v1];",
                 "anullsrc=r=44100:cl=mono,atrim=end_sample=44100,aformat=f=fltp:r=44100[pa1];",
-                "[2:0]trim=start_pts=0:end_pts=90000,setpts=PTS-STARTPTS,fps=60/1[v2];",
+                "[2:0]trim=start_pts=0:end_pts=90000,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=60/1[v2];",
                 "anullsrc=r=48000:cl=mono,atrim=end_sample=48000,aformat=f=fltp:r=44100[pa2];",
-                "[v0][pa0][v1][pa1][v2][pa2]concat=n=3:v=1:a=1[vc][pa];[pa]anullsink",
+                "[pa]anullsink",
             )
         );
         // One input for each source, in the order of its first piece. The input of two pieces is
@@ -2893,16 +2991,19 @@ mod tests {
             build_video_graph(&plan, Inputs::PerSource),
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
+                "[v0][pa0][v1][pa1][v2][pa2]concat=n=3:v=1:a=1[vc][pa];",
                 "[0:0]split=2[sv0][sv2];",
-                "[sv0]trim=start_pts=900000:end_pts=990000,setpts=PTS-STARTPTS,fps=60/1[v0];",
+                "[sv0]trim=start_pts=900000:end_pts=990000,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=60/1[v0];",
                 "anullsrc=r=48000:cl=mono,atrim=end_sample=48000,aformat=f=fltp:r=44100[pa0];",
                 "[1:1]trim=start_pts=0:end_pts=90000,setpts=PTS-STARTPTS,",
                 "scale=608:1080:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1,",
-                "pad=1920:1080:656:0,fps=60/1[v1];",
+                "pad=1920:1080:656:0,format=yuv420p,fps=60/1[v1];",
                 "anullsrc=r=44100:cl=mono,atrim=end_sample=44100,aformat=f=fltp:r=44100[pa1];",
-                "[sv2]trim=start_pts=0:end_pts=90000,setpts=PTS-STARTPTS,fps=60/1[v2];",
+                "[sv2]trim=start_pts=0:end_pts=90000,setpts=PTS-STARTPTS,",
+                "format=yuv420p,fps=60/1[v2];",
                 "anullsrc=r=48000:cl=mono,atrim=end_sample=48000,aformat=f=fltp:r=44100[pa2];",
-                "[v0][pa0][v1][pa1][v2][pa2]concat=n=3:v=1:a=1[vc][pa];[pa]anullsink",
+                "[pa]anullsink",
             )
         );
     }
