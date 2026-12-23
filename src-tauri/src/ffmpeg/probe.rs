@@ -237,13 +237,12 @@ pub struct AudioProbe {
     /// its video, such as a recording that opened the microphone late, has a value above the
     /// video's start here.
     ///
-    /// The export reads this only to bound the silence that its segments need in front of the
-    /// first sample, and to tell that silence from a gap inside the stream
-    /// (`MAX_HELD_AUDIO_SILENCE_SECONDS` of the export module). [`Self::duration`]
-    /// decided, with this, whether the segments took their audio from a second input, until the
-    /// audio of an export with video got its own process (ADR 043). No decision reads the length
-    /// now. Neither is an edit boundary (ADR 002), and neither is on the import wire: the
-    /// interface does not read them.
+    /// The export reads this only to find the silence that its segments need in front of the first
+    /// sample, and only when [`probe_audio_gaps`] failed or found no frame (ADR 096).
+    /// [`Self::duration`] decided, with this, whether the segments took their audio from a second
+    /// input, until the audio of an export with video got its own process (ADR 043). No decision
+    /// reads the length now. Neither is an edit boundary (ADR 002), and neither is on the import
+    /// wire: the interface does not read them.
     ///
     /// ffprobe can report the start of the container here when the audio starts more than about
     /// 5 s into a Matroska, MPEG-TS or MPEG-PS file. An export that writes audio therefore
@@ -2737,8 +2736,9 @@ fn audio_time_base(raw: &RawStream) -> Option<Rational> {
 /// `start_time`.
 ///
 /// A value that does not parse reads as unknown and never fails the probe. The import needs the
-/// video stream only, and the export reads this only to bound the leading silence, not as an edit
-/// point, so a malformed audio field must not refuse a file that imported before.
+/// video stream only. The export takes the start of the audio from here only when its read of the
+/// frames found none, for the cut of a long silence at an In point (`export::plan::long_gaps`). It
+/// is no edit point, so a malformed audio field must not refuse a file that imported before.
 fn audio_start_time(raw: &RawStream) -> Option<Rational> {
     let exact = parse_optional_i64_value(raw.start_pts.as_ref(), "streams.audio.start_pts")
         .ok()

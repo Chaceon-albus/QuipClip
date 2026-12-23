@@ -79,9 +79,6 @@ export const PIECE_STARTS_ERROR_KEYS: Readonly<Record<PieceStartsFailureCode, st
     audioStreamChanged: "loudnessError.audioStreamChanged",
     sourceFrameRateUnknown: "exportError.sourceFrameRateUnknown",
     sourceAudioRateUnknown: "exportError.sourceAudioRateUnknown",
-    // The export text also names the gaps inside the audio, which this command does not read, and
-    // it offers an export of the video only.
-    audioGapTooLong: "pieceStartsError.audioGapTooLong",
     commandExecutionFailed: "pieceStartsError.commandExecutionFailed",
     // The export text names only the order of the segments. One segment over many clips of one
     // video can also give the code.

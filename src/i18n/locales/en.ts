@@ -1650,11 +1650,11 @@ export const en = {
       "QuipClip could not determine the sample rate of the source audio, so it cannot cut the audio exactly.",
     sourceHasNoAudio:
       "The source video has no audio, so QuipClip cannot export its audio.",
-    // 60 is MAX_HELD_AUDIO_SILENCE_SECONDS of the Rust export module. Each segment counts the
-    // longer of its silence in front of the first audio sample, less its streamed prefix, and
-    // its longest gap inside the audio stream, and the counts of all segments add up.
+    // The export cuts each long gap of the audio that starts at an In point, and at most
+    // MAX_AUDIO_CUTS other long gaps (the Rust export module). Rust gives the code when those cuts
+    // are not enough.
     audioGapTooLong:
-      "Some parts of the marked segments have no source audio. These parts are before the start of the source audio or in gaps in the source audio. QuipClip must keep the silence for some of these parts in memory. For these segments, that silence is more than 60 seconds in total. That uses too much memory. Remove the long gaps in the source audio from the segments, or export only the video.",
+      "The marked segments have too many long gaps in the source audio. Remove or shorten some segments, or export only the video.",
     encoderUnavailable: "The required encoder is not available on this system.",
     ffmpegSpawnFailed: "QuipClip could not start the FFmpeg process.",
     ffmpegProcessFailed: "FFmpeg failed during video export.",
@@ -2315,11 +2315,6 @@ export const en = {
     // the times of a segment.
     invalidSegment:
       "QuipClip could not compute the times of the marked segments in the exported video.",
-    // 60 is MAX_HELD_AUDIO_SILENCE_SECONDS of the Rust export module, as in
-    // `exportError.audioGapTooLong`. Here it counts only the silence before the start of the audio
-    // of a video.
-    audioGapTooLong:
-      "Some parts of the marked segments are before the start of the source audio. QuipClip must keep the silence for some of these parts in memory, and that silence is more than 60 seconds in total. That uses too much memory. Remove these parts from the segments.",
     // The command did not reach its end.
     commandExecutionFailed:
       "QuipClip could not complete the command that computes the times of the exported video.",
@@ -2376,11 +2371,11 @@ export const en = {
     // of 1:1000).
     invalidSegment:
       "QuipClip could not prepare the audio of this video for the speech recognition.",
-    // 60 is MAX_HELD_AUDIO_SILENCE_SECONDS of the Rust export module, as in
-    // `exportError.audioGapTooLong`. The user cannot remove a part of the video from the request,
-    // so the text offers no other action.
+    // The limit is that of `exportError.audioGapTooLong`: a cut in each long gap that starts at an
+    // In point, and at most MAX_AUDIO_CUTS other cuts. The user cannot remove a part of the video
+    // from the request, so the text offers no other action.
     audioGapTooLong:
-      "The audio of this video has a gap of more than 60 seconds, or more than 60 seconds of silence that QuipClip must keep in memory. So QuipClip cannot recognize this video.",
+      "The audio of this video has too many long gaps. So QuipClip cannot recognize this video.",
     ffmpegProcessFailed: "FFmpeg failed while QuipClip prepared the recognition.",
     // The command did not reach Rust, or Rust could not run it.
     commandExecutionFailed: "QuipClip could not run the speech recognition.",

@@ -158,14 +158,16 @@ has the parts 0 to `<m>`, and this chain:
 
 A **long gap** of a piece is a stretch of at least 1.25 s with no audio. It starts behind an audio frame, or
 at the In point. It ends at an audio frame of the same piece. So the silence at the end of a piece is no long
-gap, and the pad streams it.
+gap, and the pad streams it. At a sample rate below 4 Hz, a cut can have no length, or it can reach an edge of
+the piece. The plan then does not count the gap as a long gap.
 
 The plan takes the gaps from the read of the decoded frames (ADR 014 measurement 28). When that read failed or
 found no audio frame, the plan uses the start of the stream that the probe reports.
 
 1. The plan cuts each long gap that starts at an In point. A piece has at most one.
-2. Each piece then counts its longest long gap with no cut. A piece without such a gap counts 0. The sum adds
-   the counts of all pieces.
+2. Each piece then counts its longest long gap with no cut, in whole nanoseconds, rounded down. A piece
+   without such a gap counts 0. The sum adds the counts of all pieces. An exact sum can need a number of more
+   than 64 bits, because the audio of each source can have its own sample rate.
 3. While the sum is more than 60 s, the bound of ADR 014, the plan cuts the longest gap that is left. Of two
    equal gaps, it cuts the gap of the earlier piece, and in one piece the earlier gap.
 4. Rule 3 makes at most 256 cuts in one export (`MAX_AUDIO_CUTS`). When the sum is then still more than 60 s,

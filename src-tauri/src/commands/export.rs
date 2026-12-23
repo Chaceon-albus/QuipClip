@@ -1245,18 +1245,18 @@ pub(super) struct TimingPreparation<'a> {
 /// The steps are those of [`prepare_plan_with`] with no destination, less its second pass: the FLV
 /// input of each source (ADR 046) and the read of the audio gaps ([`read_audio_gaps`]). Neither
 /// changes the timing. The FLV input goes into a plan that is complete, and [`build_plan`] reads
-/// the gaps only for the bound of `audioGapTooLong` (its check 15) and for the decision on a copy
-/// of the audio. Without the second pass, nothing needs a work directory, so this creates none, and
-/// it writes no file. The second pass is also the slow part of preparation: the read of the gaps
-/// decodes the audio of every piece.
+/// the gaps only for the cuts of the audio and their limit (its check 15) and for the decision on a
+/// copy of the audio. Without the second pass, nothing needs a work directory, so this creates
+/// none, and it writes no file. The second pass is also the slow part of preparation: the read of
+/// the gaps decodes the audio of every piece.
 ///
 /// So this gives the plan that [`prepare_plan_with`] gives for the same scope, with two
 /// differences:
 ///
 /// - No source has its FLV input, so no graph and no command may be built from this plan.
-/// - The bound of `audioGapTooLong` counts no gap inside an audio stream, so a plan that
-///   [`prepare_plan_with`] refuses for such a gap passes here. The bound still counts the silence
-///   before the first sample of a stream, because the first pass reads the start of the audio.
+/// - The plan knows only the start of each audio stream, from the first pass. So it cuts only the
+///   silence before the first sample of a stream (ADR 096), and it cannot give `audioGapTooLong`,
+///   which [`prepare_plan_with`] can give for the same scope.
 ///
 /// [`prepare_plan_with`] states the injected functions and the stop flag `cancel`. The caller
 /// bounds the steps that have no time limit ([`prepare_on_helper`]).
@@ -1504,8 +1504,9 @@ fn rate_readable_from_packets(format_names: &[String]) -> bool {
 /// The re-probe analyzes about the first 5 s of the file. In a Matroska, MPEG-TS or MPEG-PS
 /// source whose audio starts later, it reports the start of the container as the start of the
 /// audio, and in MPEG-TS and MPEG-PS a sample rate of 0 (ADR 014 measurements 22, 24 and 25). The
-/// plan reads the start for the bound on the silence in front of the audio. It refuses audio
-/// without a sample rate with `sourceAudioRateUnknown`.
+/// plan reads the start for the cut of the silence in front of the audio, when the read of the gaps
+/// failed or found no frame (ADR 096). It refuses audio without a sample rate with
+/// `sourceAudioRateUnknown`.
 ///
 /// 1. `first_audio_packet` reads the first packet of the stream. When it finds none and reports no
 ///    error, [`crate::ffmpeg::AudioProbe::take_no_packet`] marks the stream as one that holds no
@@ -1602,8 +1603,8 @@ fn file_size(path: &Path) -> Option<u64> {
 }
 
 /// Read the gaps inside the audio stream of one source of an export inside its pieces, for the
-/// bound of the plan on the silence that the fills of the chains hold in memory (ADR 014
-/// measurement 28).
+/// cuts of the plan and its bound on the long gaps that get no cut (ADR 014 measurement 28, ADR
+/// 096).
 ///
 /// The read runs when the export writes audio from a stream that holds packets and has a sample
 /// rate. Otherwise no chain reads the stream, or the plan refuses the audio, and the answer is
@@ -1624,11 +1625,12 @@ fn file_size(path: &Path) -> Option<u64> {
 /// 058), and `size_of` gives it for each other source. While the read runs, the clock of
 /// [`GapReadRequest::stage`] runs, so the limit of preparation does not count that time.
 ///
-/// The read only adds a bound, so it never fails the export. A read that cannot start, exits
-/// unsuccessfully, writes an answer that does not parse, or times out gives no gaps, and the reason
-/// goes to the log. The plan then bounds only the silence in front of the first sample, as before
-/// this read existed. A cancel that stops the read ends the run as canceled. The flag is also read
-/// before the look at the size, and again behind it, because that look can block on a share.
+/// A failure of the read does not fail the export. A read that cannot start, exits unsuccessfully,
+/// writes an answer that does not parse, or times out gives no gaps, and the reason goes to the
+/// log. The plan then knows only the start of the stream, and the fill of a chain holds the silence
+/// of each other gap in memory. A cancel that stops the read ends the run as canceled. The flag is
+/// also read before the look at the size, and again behind it, because that look can block on a
+/// share.
 ///
 /// The answer also tells where the frames start and end, and the shorter gaps between them, which
 /// the decision on a copy of the audio reads (ADR 048). A read that failed tells nothing, and the
@@ -3376,7 +3378,9 @@ fn path_to_string(path: &Path) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::ffmpeg::export::{OutputTiming, PlannedSegment, PlannedVideo, MAX_EXPORT_INPUTS};
+    use crate::ffmpeg::export::{
+        AudioCut, OutputTiming, PlannedSegment, PlannedVideo, MAX_EXPORT_INPUTS,
+    };
     use crate::ffmpeg::ExecutableOrigin;
     use crate::settings::{
         AudioChannels, AudioSampleRateSetting, Container, FrameRateSetting, Quality, QualityKind,
@@ -3533,7 +3537,7 @@ pub(crate) mod tests {
                 audio_in_tick: None,
                 audio_out_tick: None,
                 frames: Some(30),
-                audio_prefix: None,
+                audio_cuts: vec![],
             }],
             container: Container::Mp4,
             total_duration: Rational::new(1, 1).unwrap(),
@@ -6303,7 +6307,7 @@ pub(crate) mod tests {
     #[test]
     fn a_later_first_audio_packet_gives_the_plan_the_audio_start_the_re_probe_missed() {
         // The re-probe puts the audio at 0 s, so the plan does not see the late start and cannot
-        // bound the silence in front of it. The first packet at 12 s corrects the start.
+        // cut the silence in front of it. The first packet at 12 s corrects the start.
         let directory = TestDirectory::new();
         let cancel = AtomicBool::new(false);
         let read = RefCell::new(None);
@@ -6337,15 +6341,15 @@ pub(crate) mod tests {
             ))
         );
         // The audio has its own process whatever its start (ADR 043). The start the packet gives
-        // bounds the silence in front of it; see the next test.
+        // places the cut in front of it; see the next test.
         assert!(prepared.audio_arguments.is_some());
     }
 
     #[test]
-    fn the_corrected_audio_start_gives_the_segment_its_silence_prefix() {
+    fn the_corrected_audio_start_gives_the_segment_its_cut() {
         // A segment from 0 s to 75 s needs 70 s of silence in front of audio that starts at 70 s.
-        // The audio chain streams all of it but the margin of 0.25 s (ADR 014 measurement 27),
-        // with and without video. The re-probe alone puts the audio at 0 s, and gives no prefix.
+        // The audio chain streams all of it but 0.25 s on each side (ADR 096), with and without
+        // video. The re-probe alone puts the audio at 0 s, and gives no cut.
         for streams in [ExportStreams::VideoAndAudio, ExportStreams::AudioOnly] {
             let directory = TestDirectory::new();
             let prepared = prepare_reading_first_packet(
@@ -6357,14 +6361,20 @@ pub(crate) mod tests {
                 first_packet_at(70),
             )
             .unwrap();
-            assert_eq!(prepared.plan.segments[0].audio_prefix, Some(3_348_000));
+            assert_eq!(
+                prepared.plan.segments[0].audio_cuts,
+                [AudioCut {
+                    start: 12_000,
+                    end: 3_348_000
+                }]
+            );
             let graph = if streams == ExportStreams::VideoAndAudio {
                 audio_graph_of(&prepared)
             } else {
                 graph_of(&prepared)
             };
             assert!(
-                graph.contains("anullsrc=r=48000:cl=mono,aresample,atrim=end_sample=3348000[q0]"),
+                graph.contains("[p0_0]atrim=end_sample=12000,apad=whole_len=3348000[q0_0]"),
                 "{graph}"
             );
 
@@ -6378,7 +6388,7 @@ pub(crate) mod tests {
                 first_packet_unread,
             )
             .unwrap();
-            assert_eq!(uncorrected.plan.segments[0].audio_prefix, None);
+            assert_eq!(uncorrected.plan.segments[0].audio_cuts, []);
         }
     }
 
@@ -6461,8 +6471,8 @@ pub(crate) mod tests {
     #[test]
     fn a_segment_that_ends_before_the_corrected_start_writes_its_silence_frame_by_frame() {
         // A segment from 0 s to 65 s ends before audio that starts at 70 s. It does not reach the
-        // first sample, so it needs no prefix and counts nothing toward the bound: its chain writes
-        // 65 s of silence frame by frame (ADR 014 measurement 23).
+        // first sample, so it needs no cut: its chain writes 65 s of silence frame by frame (ADR
+        // 014 measurement 23).
         let directory = TestDirectory::new();
         let prepared = prepare_reading_first_packet(
             &directory,
@@ -6597,32 +6607,75 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_long_gap_inside_the_audio_refuses_the_export_before_the_reservation() {
+    fn a_long_gap_inside_the_audio_gets_a_cut_in_the_graph_of_the_audio() {
         for streams in [ExportStreams::VideoAndAudio, ExportStreams::AudioOnly] {
             let directory = TestDirectory::new();
-            let prepare = |segments: &[(i64, i64)]| {
-                prepare_reading_gaps(
-                    &directory,
-                    streams,
-                    sample_probe_with_a_missed_audio_start(),
-                    segments,
-                    &AtomicBool::new(false),
-                    first_packet_unread,
-                    gap_from_10_to_100,
-                )
+            let prepared = prepare_reading_gaps(
+                &directory,
+                streams,
+                sample_probe_with_a_missed_audio_start(),
+                &[(5, 110)],
+                &AtomicBool::new(false),
+                first_packet_unread,
+                gap_from_10_to_100,
+            )
+            .unwrap();
+            // From 10.25 s to 99.75 s, 5.25 s behind the In point.
+            assert_eq!(
+                prepared.plan.segments[0].audio_cuts,
+                [AudioCut {
+                    start: 492_000,
+                    end: 4_788_000
+                }]
+            );
+            let graph = if streams == ExportStreams::VideoAndAudio {
+                audio_graph_of(&prepared)
+            } else {
+                graph_of(&prepared)
             };
-            match prepare(&[(5, 110)]) {
-                Err(error) => assert_eq!(error.code, ExportErrorCode::AudioGapTooLong),
-                Ok(_) => panic!("the fill of [5, 110) holds 90 s of silence"),
-            }
-            assert_eq!(leftover_reservations(&directory), 0);
-            // A segment that ends in the gap holds no audio behind it.
-            prepare(&[(5, 90)]).unwrap();
+            assert!(
+                graph.contains("[p0_0]atrim=end_sample=252000,apad=whole_len=4548000[q0_0]"),
+                "{graph}"
+            );
         }
     }
 
     #[test]
-    fn a_failed_read_of_the_gaps_bounds_no_gap_and_a_cancel_ends_the_run() {
+    fn too_many_long_gaps_refuse_the_export_before_the_reservation() {
+        // 257 gaps of 61 s, with one second of audio in front of each.
+        let too_many = |_: &Path, _: &Path, _: &AudioGapRead<'_>, _: &AtomicBool| {
+            let whole = |seconds| Rational::new(seconds, 1).unwrap();
+            Ok(AudioFrames {
+                gaps: (0..257)
+                    .map(|index| ffmpeg::AudioGap {
+                        from: Some(whole(62 * index + 1)),
+                        to: whole(62 * index + 62),
+                    })
+                    .collect(),
+                end: Some(whole(62 * 257 + 1)),
+                ..AudioFrames::default()
+            })
+        };
+        for streams in [ExportStreams::VideoAndAudio, ExportStreams::AudioOnly] {
+            let directory = TestDirectory::new();
+            let error = prepare_reading_gaps(
+                &directory,
+                streams,
+                sample_probe_with_a_missed_audio_start(),
+                &[(0, 62 * 257 + 1)],
+                &AtomicBool::new(false),
+                first_packet_unread,
+                too_many,
+            )
+            .map(|_| ())
+            .unwrap_err();
+            assert_eq!(error.code, ExportErrorCode::AudioGapTooLong);
+            assert_eq!(leftover_reservations(&directory), 0);
+        }
+    }
+
+    #[test]
+    fn a_failed_read_of_the_gaps_cuts_no_gap_and_a_cancel_ends_the_run() {
         let directory = TestDirectory::new();
         let prepare = |cancel: &AtomicBool, gaps: Result<AudioFrames, ProbeError>| {
             prepare_reading_gaps(
@@ -6642,7 +6695,10 @@ pub(crate) mod tests {
             code: Some(1),
             stderr: Vec::new(),
         };
-        prepare(&AtomicBool::new(false), Err(failed)).unwrap();
+        {
+            let unread = prepare(&AtomicBool::new(false), Err(failed)).unwrap();
+            assert_eq!(unread.plan.segments[0].audio_cuts, []);
+        }
         let canceled = prepare(&AtomicBool::new(false), Err(ProbeError::Canceled));
         assert!(
             matches!(&canceled, Err(error) if error.code == ExportErrorCode::Canceled),

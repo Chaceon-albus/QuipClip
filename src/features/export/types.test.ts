@@ -1,8 +1,6 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { en } from "@/i18n/locales/en";
-import { zhCN } from "@/i18n/locales/zh-CN";
 import {
   BACKEND_EXPORT_ERROR_CODES,
   EXPORT_AUDIO_MODES,
@@ -122,22 +120,6 @@ function readRustExportAudioModes(): string[] {
 
 describe("Export Types & Wire Constants", () => {
   describe("Rust vocabulary parity", () => {
-    it("names the Rust bound of the held audio silence in the message of audioGapTooLong", () => {
-      const source = readFileSync(
-        fileURLToPath(
-          new URL("../../../src-tauri/src/ffmpeg/export/mod.rs", import.meta.url),
-        ),
-        "utf8",
-      );
-      const bound = /\npub const MAX_HELD_AUDIO_SILENCE_SECONDS: i64 = (\d+);\n/.exec(
-        source,
-      );
-      expect(bound).not.toBeNull();
-      for (const catalog of [en, zhCN]) {
-        expect(catalog.exportError.audioGapTooLong).toContain(` ${bound![1]} `);
-      }
-    });
-
     it("copies the Rust limits of pieces and of inputs (ADR 055)", () => {
       const read = (path: string): string =>
         readFileSync(fileURLToPath(new URL(path, import.meta.url)), "utf8");

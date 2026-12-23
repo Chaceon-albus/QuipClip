@@ -994,8 +994,8 @@ mod tests {
     use crate::ffmpeg::export::inputs::{assign_inputs, check_runs, MAX_EXPORT_INPUTS};
     use crate::ffmpeg::export::plan::SegmentBoundary;
     use crate::ffmpeg::export::{
-        OutputTiming, PlannedAudio, PlannedSegment, PlannedSource, PlannedVideo, SourceAudio,
-        VideoFit, MAX_AUDIO_PREFIXES, MAX_EXPORT_PIECES,
+        AudioCut, OutputTiming, PlannedAudio, PlannedSegment, PlannedSource, PlannedVideo,
+        SourceAudio, VideoFit, MAX_EXPORT_PIECES,
     };
     use crate::project::Resolution;
     use crate::settings::{
@@ -1120,7 +1120,7 @@ mod tests {
             audio_out_tick: Some(audio_out_tick),
             // 25 frames per second at the time base of 1/12800: one frame is 512 ticks.
             frames: Some(u64::try_from((out_pts - in_pts) / 512).unwrap()),
-            audio_prefix: None,
+            audio_cuts: vec![],
         }
     }
 
@@ -1402,6 +1402,50 @@ mod tests {
             build_audio_arguments(&plan, Inputs::PerSource, AUDIO_GRAPH),
             [&head[..], &["-ss", "5", "-i", SOURCE][..], &tail[..]].concat()
         );
+    }
+
+    #[test]
+    fn the_cuts_of_the_audio_change_the_graph_and_not_a_command() {
+        let uncut = fixture_plan(3);
+        let mut cut = uncut.clone();
+        for segment in &mut cut.segments {
+            let start = segment.audio_in_tick.unwrap() + 2_000;
+            segment.audio_cuts = vec![AudioCut {
+                start,
+                end: start + 4_000,
+            }];
+        }
+        for shape in [Inputs::PerPiece, Inputs::PerSource] {
+            assert_ne!(
+                build_audio_graph(&cut, shape),
+                build_audio_graph(&uncut, shape)
+            );
+            assert_eq!(
+                build_audio_arguments(&cut, shape, AUDIO_GRAPH),
+                build_audio_arguments(&uncut, shape, AUDIO_GRAPH),
+                "{shape:?}"
+            );
+            assert_eq!(
+                build_arguments(&cut, shape, GRAPH, Path::new(OUTPUT)),
+                build_arguments(&uncut, shape, GRAPH, Path::new(OUTPUT)),
+                "{shape:?}"
+            );
+        }
+        // Without video, the one process holds the cuts.
+        let (mut cut, mut uncut) = (cut, uncut);
+        cut.video = None;
+        uncut.video = None;
+        for shape in [Inputs::PerPiece, Inputs::PerSource] {
+            assert_ne!(
+                build_filter_graph(&cut, shape),
+                build_filter_graph(&uncut, shape)
+            );
+            assert_eq!(
+                build_arguments(&cut, shape, GRAPH, Path::new(OUTPUT)),
+                build_arguments(&uncut, shape, GRAPH, Path::new(OUTPUT)),
+                "{shape:?}"
+            );
+        }
     }
 
     #[test]
@@ -3102,7 +3146,7 @@ mod tests {
                     audio_out_tick: Some(in_tick + 4_804_800),
                     // 900900 ticks of 1/90000 s at 30000/1001 frames per second.
                     frames: Some(300),
-                    audio_prefix: None,
+                    audio_cuts: vec![],
                 }
             })
             .collect();
@@ -3255,15 +3299,8 @@ mod tests {
     /// `the_widest_audio_format_is_the_one_the_widest_plan_carries_and_it_fits_at_the_cap`
     /// checks the choice.
     ///
-    /// This bound assumes a probed rate of at most six digits, and no code enforces it: the
-    /// probe accepts any rate above 0. The gap fill of each chain writes the stream's own rate
-    /// for every output choice, and a `source` output rate writes it in the closing `aformat`
-    /// too, so each digit past six adds one byte for each segment, two with `source`, and one
-    /// for the pin. A probed rate longer than six digits is therefore outside the measured
-    /// budget. The consequence is not a wrong output: at the segment cap on Windows, the command
-    /// line can exceed the limit, and the spawn then fails and reports `ffmpegSpawnFailed`. A
-    /// silence prefix writes the rate three more times, but the plan gives none to a stream
-    /// faster than 192000 Hz, so the prefixes add nothing past six digits.
+    /// The chains are in the graph file since ADR 055. Of these values, the command holds only the
+    /// encoder name, the bitrate and the options.
     fn widest_audio() -> PlannedAudio {
         PlannedAudio {
             output_sample_rate: MAX_AUDIO_SAMPLE_RATE,
@@ -3324,13 +3361,8 @@ mod tests {
     /// stand-in video of the audio process, and a seek that fills every decimal place
     /// [`SEEK_DECIMALS`] allows.
     ///
-    /// Every segment ends at the largest twelve-digit tick, so every length carries twelve digits
-    /// too: the stand-in silence of the encoder (`graph::stand_in_audio_chain`) and the end of each
-    /// chain of the audio process (`graph::audio_exact_end`) write it for each segment, the latter
-    /// twice. A length is longer than its Out tick only when the In tick is negative. A negative In
-    /// tick of fewer than about 10^10 ticks shortens `start_pts` and the reset by at least as many
-    /// bytes as it adds to the lengths. Between 10^10 and 10^11, a chain of the audio process can
-    /// grow by one byte, about 100 bytes at the cap, which the slack of the widest plan covers.
+    /// The PTS values, the ticks, the lengths and the frame counts are in the graph file since ADR
+    /// 055, not in the command. The command holds the seeks.
     fn widest_plan(count: usize) -> ExportPlan {
         let segments = (0..count)
             .map(|index| {
@@ -3345,14 +3377,8 @@ mod tests {
                     audio_in_tick: Some(in_tick),
                     audio_out_tick: Some(WIDEST_AUDIO_TICK),
                     frames: Some(WIDEST_FRAME_COUNT),
-                    // The last segments, as many as may have one, carry a prefix of twelve digits:
-                    // their indices have two digits, and each prefixed chain writes its index four
-                    // times. The audio after the prefix starts 12000 ticks before the Out point, so
-                    // the In tick plus the prefix keeps twelve digits, as in a real plan.
-                    audio_prefix: (usize::try_from(index).expect("the index fits")
-                        + MAX_AUDIO_PREFIXES
-                        >= count)
-                        .then_some(WIDEST_AUDIO_TICK - 12_000 - in_tick),
+                    // A cut is only in the graph, and the command names the file of the graph.
+                    audio_cuts: vec![],
                 }
             })
             .collect();
@@ -3432,7 +3458,6 @@ mod tests {
             };
         }
         for segment in &mut plan.segments {
-            segment.audio_prefix = None;
             if segment.source >= 2 {
                 segment.audio_in_tick = Some(0);
             }

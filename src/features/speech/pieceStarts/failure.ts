@@ -33,7 +33,6 @@ export const BACKEND_PIECE_STARTS_ERROR_CODES = [
   "audioStreamChanged",
   "sourceFrameRateUnknown",
   "sourceAudioRateUnknown",
-  "audioGapTooLong",
   "commandExecutionFailed",
   "piecesOutOfOrder",
   "tooManySources",

@@ -247,7 +247,7 @@ fn the_starts_are_the_starts_of_a_recognition_of_the_same_pieces() {
 }
 
 #[test]
-fn a_gap_inside_the_audio_refuses_a_recognition_and_does_not_change_the_starts() {
+fn a_gap_inside_the_audio_cuts_the_audio_of_a_recognition_and_does_not_change_the_starts() {
     let directory = TestDirectory::new();
     let source = source_in(&directory, "source.mp4");
     // 100 s and then 1 s of a source of 120 s.
@@ -260,8 +260,8 @@ fn a_gap_inside_the_audio_refuses_a_recognition_and_does_not_change_the_starts()
     })
     .unwrap();
     assert_eq!(answer.starts, [0.0, 100.0]);
-    // A gap of 70 s inside the first piece.
-    let error = prepare_recognition(
+    // A gap of 70 s inside the first piece. Only the recognition reads it.
+    let prepared = prepare_recognition(
         &directory,
         &parse_request(Some(value)).unwrap(),
         |_| sample_probe_with_a_missed_audio_start(),
@@ -271,27 +271,31 @@ fn a_gap_inside_the_audio_refuses_a_recognition_and_does_not_change_the_starts()
                     from: Some(r(10, 1)),
                     to: r(80, 1),
                 }],
+                end: Some(r(120, 1)),
                 ..AudioFrames::default()
             })
         },
     )
-    .unwrap_err();
-    assert_eq!(error.code, ExportErrorCode::AudioGapTooLong);
+    .unwrap();
+    assert_eq!(prepared.plan.segments[0].audio_cuts.len(), 1);
+    assert_eq!(starts_of_recognition(&prepared), answer.starts);
 }
 
 #[test]
-fn the_silence_before_the_first_sample_of_the_audio_still_counts_for_the_bound() {
+fn a_late_start_of_the_audio_does_not_change_the_starts() {
     let directory = TestDirectory::new();
     let source = source_in(&directory, "source.mp4");
-    // Audio that starts at 70 s, inside the piece, in a layout that takes no silence prefix.
-    let error = starts_reading_first_packet(
+    // Audio that starts at 70 s, inside the first piece.
+    let answer = starts_reading_first_packet(
         &directory,
-        json_of(&[("source", &source)], &[("source", 0, 75 * 90_000)]),
-        |_| {
-            let mut probe = sample_probe_with_a_missed_audio_start();
-            probe.audio.as_mut().unwrap().channel_layout = Some("binaural".to_owned());
-            Ok(probe)
-        },
+        json_of(
+            &[("source", &source)],
+            &[
+                ("source", 0, 75 * 90_000),
+                ("source", 75 * 90_000, 76 * 90_000),
+            ],
+        ),
+        |_| Ok(sample_probe_with_a_missed_audio_start()),
         |_, _, _, _| {
             Ok(Some(FirstAudioPacket {
                 time: Some(r(70, 1)),
@@ -300,9 +304,8 @@ fn the_silence_before_the_first_sample_of_the_audio_still_counts_for_the_bound()
             }))
         },
     )
-    .unwrap_err();
-    assert_eq!(error.code, PieceStartsErrorCode::AudioGapTooLong);
-    assert_eq!(error.detail, None);
+    .unwrap();
+    assert_eq!(answer.starts, [0.0, 75.0]);
 }
 
 #[test]
@@ -438,8 +441,9 @@ fn the_answer_and_an_error_have_their_wire_shapes() {
 
 #[test]
 fn each_code_of_the_preparation_keeps_its_name_or_goes_into_the_detail() {
-    // The codes that only the steps that this command leaves out can give.
+    // The codes that need a step that this command leaves out.
     let left_out = [
+        ExportErrorCode::AudioGapTooLong,
         ExportErrorCode::WorkDirectoryUnavailable,
         ExportErrorCode::GraphFileUnsupported,
         ExportErrorCode::FfmpegSpawnFailed,
@@ -459,6 +463,13 @@ fn each_code_of_the_preparation_keeps_its_name_or_goes_into_the_detail() {
     assert_eq!(
         other.detail.as_deref(),
         Some("the preparation failed with the code OutputReadOnly: x")
+    );
+    // The plan of this command cannot give this code. A fault that gives it still names it.
+    let gap = preparation_error(ExportErrorCode::AudioGapTooLong, None);
+    assert_eq!(gap.code, PieceStartsErrorCode::CommandExecutionFailed);
+    assert_eq!(
+        gap.detail.as_deref(),
+        Some("the preparation failed with the code AudioGapTooLong")
     );
 }
 

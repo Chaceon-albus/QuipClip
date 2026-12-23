@@ -1147,7 +1147,7 @@ export const zhCN: TranslationCatalog = {
     sourceAudioRateUnknown: "无法确定源音频的采样率，因此无法精确剪切音频。",
     sourceHasNoAudio: "源视频没有音频，因此无法导出其音频。",
     audioGapTooLong:
-      "标记的片段中有些部分没有源音频（位于源音频开始之前，或位于源音频的中断处）。QuipClip 必须把其中一些部分的静音保存在内存中。对于这些片段，这些静音合计超过 60 秒，会占用过多内存。请从片段中去掉源音频中较长的中断，或只导出视频。",
+      "标记的片段中，源音频有过多较长的中断。请移除或缩短一些片段，或只导出视频。",
     encoderUnavailable: "当前系统缺少所需的编码器。",
     ffmpegSpawnFailed: "无法启动 FFmpeg 进程。",
     ffmpegProcessFailed: "FFmpeg 在视频导出期间失败。",
@@ -1530,8 +1530,6 @@ export const zhCN: TranslationCatalog = {
     invalidSources: "计算导出视频时间的请求与其源文件不一致。",
     invalidSegmentCount: "计算导出视频时间的请求给出的片段数量有误。",
     invalidSegment: "无法计算已标记的片段在导出视频中的时间。",
-    audioGapTooLong:
-      "已标记的片段中有些部分位于源音频开始之前。QuipClip 必须把其中一些部分的静音保存在内存中，这些静音合计超过 60 秒，会占用过多内存。请从片段中去掉这些部分。",
     commandExecutionFailed: "无法完成计算导出视频时间的命令。",
     piecesOutOfOrder:
       "已标记的片段重复使用视频同一部分的次数过多，或其顺序与视频中的顺序相差太大。一次导出最多读取 85 组按源内顺序排列的部分。请移除或缩短一些片段。",
@@ -1555,8 +1553,7 @@ export const zhCN: TranslationCatalog = {
     invalidSegmentCount: "语音识别请求给出的视频部分数量有误。",
     tooManySegments: "语音识别请求将视频划分为超过 256 个部分。",
     invalidSegment: "QuipClip 无法为语音识别准备此视频的音频。",
-    audioGapTooLong:
-      "此视频的音频中有超过 60 秒的中断，或 QuipClip 需要在内存中保留超过 60 秒的静音。因此 QuipClip 无法识别此视频。",
+    audioGapTooLong: "此视频的音频中有过多较长的中断。因此 QuipClip 无法识别此视频。",
     ffmpegProcessFailed: "FFmpeg 在准备识别期间失败。",
     commandExecutionFailed: "QuipClip 无法运行语音识别。",
     workDirectoryUnavailable:

@@ -31,9 +31,9 @@
 //! - Every audio chain **starts its audio at the segment's In point**, not at its first
 //!   sample: it subtracts the In tick, and an `aresample` fills a late start and a gap with
 //!   silence. A source whose audio starts after the In point otherwise plays early against its
-//!   video; see [`audio_chain`] for the measurement. A chain whose segment starts long before
-//!   the first sample generates most of that silence as a prefix instead, which streams; see
-//!   [`audio_silence_prefix`].
+//!   video; see [`audio_chain`] for the measurement. A chain with cuts takes the middle of a long
+//!   gap out of the timeline in front of the fill, and puts it back behind the fill as silence that
+//!   streams; see [`cut_audio_chain`].
 //! - Every audio chain that `concat` does not pad **ends at the segment's length**: the last
 //!   chain of a graph with video, and every chain of a graph without video, pad their audio with
 //!   silence to the planned tick length. A segment that lies wholly before the first audio sample
@@ -74,7 +74,8 @@
 
 use super::inputs::InputAssignment;
 use super::{
-    ExportPlan, OutputTiming, PlannedAudio, PlannedSegment, PlannedVideo, SourceAudio, VideoFit,
+    AudioCut, ExportPlan, OutputTiming, PlannedAudio, PlannedSegment, PlannedVideo, SourceAudio,
+    VideoFit,
 };
 use crate::project::Resolution;
 #[cfg(doc)]
@@ -362,7 +363,7 @@ pub fn build_filter_graph(plan: &ExportPlan, inputs: &InputAssignment) -> String
 
     for (index, segment) in plan.segments.iter().enumerate() {
         if let Some(video) = video {
-            chains.push(video_chain(plan, video, &layout, index, *segment));
+            chains.push(video_chain(plan, video, &layout, index, segment));
         }
         if let Some((planned, ticks)) = &audio {
             // `concat` pads the audio of a segment to its video when another segment follows, so
@@ -429,7 +430,7 @@ pub fn build_video_graph(plan: &ExportPlan, inputs: &InputAssignment) -> String 
     let layout = input_layout(plan, inputs, true);
     chains.extend(video_splitters(plan, &layout));
     for (index, segment) in plan.segments.iter().enumerate() {
-        chains.push(video_chain(plan, video, &layout, index, *segment));
+        chains.push(video_chain(plan, video, &layout, index, segment));
         let rate = plan
             .audio_tick_rate(index)
             .unwrap_or(audio.output_sample_rate);
@@ -776,7 +777,7 @@ fn video_chain(
     video: &PlannedVideo,
     layout: &InputLayout,
     index: usize,
-    segment: PlannedSegment,
+    segment: &PlannedSegment,
 ) -> String {
     let source = &plan.sources[segment.source];
     let input = match layout.direct_input(index) {
@@ -861,8 +862,7 @@ fn audio_gap_fill(stream: &SourceAudio) -> String {
 /// `PTS+<magnitude>` for a negative tick, which ADR 002 permits (see
 /// [`PlannedSegment::audio_in_tick`]).
 ///
-/// A chain with a silence prefix passes the In tick plus the prefix, so that its audio starts
-/// where the prefix ends ([`audio_chain`]).
+/// A chain with cuts moves the audio behind each cut further; see [`cut_audio_chain`].
 ///
 /// The tick is the plan's [`PlannedSegment::audio_in_tick`], the same number `atrim` cuts at,
 /// in the unit the input link counts in, which [`audio_input_pin`] holds at the source rate.
@@ -972,11 +972,20 @@ enum ChainEnd {
     Exact,
 }
 
+impl ChainEnd {
+    /// The filters of this end, each behind a comma, for the audio from `in_tick` to `out_tick`.
+    fn filters(self, in_tick: i64, out_tick: i64) -> String {
+        match self {
+            Self::Open => String::new(),
+            Self::Padded => format!(",{}", audio_end_pad(in_tick, out_tick)),
+            Self::Exact => format!(",{}", audio_exact_end(in_tick, out_tick)),
+        }
+    }
+}
+
 /// Render one segment's audio chain, from its input link to its `[a<index>]` output label:
 /// the cut, the timestamp reset, the gap fill, the end that `end` names, and the output
-/// format. With a silence prefix, the reset moves the audio by the prefix as well, a `concat`
-/// joins the prefix in front of it, and `asettb` stands in front of the fill; see
-/// [`audio_silence_prefix`].
+/// format. With `cuts` ([`PlannedSegment::audio_cuts`]), [`cut_audio_chain`] renders it.
 ///
 /// When its input feeds this segment alone, this chain starts at the input link, so it carries
 /// [`audio_input_pin`] itself. When its input feeds several segments, it starts behind `asplit`,
@@ -1031,7 +1040,7 @@ fn audio_chain(
     input: Option<usize>,
     index: usize,
     ticks: (i64, i64),
-    prefix: Option<i64>,
+    cuts: &[AudioCut],
     end: ChainEnd,
 ) -> String {
     let source = match input {
@@ -1044,66 +1053,127 @@ fn audio_chain(
     };
     let (in_tick, out_tick) = ticks;
     let head = format!("{source}atrim=start_pts={in_tick}:end_pts={out_tick}");
-    let fill = audio_gap_fill(stream);
-    let pad = match end {
-        ChainEnd::Open => String::new(),
-        ChainEnd::Padded => format!(",{}", audio_end_pad(in_tick, out_tick)),
-        ChainEnd::Exact => format!(",{}", audio_exact_end(in_tick, out_tick)),
-    };
-    let format = audio_output_format(audio);
-    match prefix {
-        None => {
-            let reset = audio_timestamp_reset(in_tick);
-            format!("{head},{reset},{fill}{pad},{format}[a{index}]")
-        }
-        // The audio that the chain reads starts the prefix later, and `concat` puts the prefix in
-        // front of it, so its first sample keeps its place behind the In point. `concat` writes its
-        // timestamps in microseconds, and `asettb` gives them back the time base of one sample
-        // before the fill reads them; see `audio_silence_prefix`.
-        Some(prefix) => {
-            let reset = audio_timestamp_reset(in_tick.saturating_add(prefix));
-            let silence = audio_silence_prefix(stream, index, prefix);
-            let rate = stream.sample_rate;
-            format!(
-                "{silence};{head},{reset}[r{index}];\
-                 [q{index}][r{index}]concat=n=2:v=0:a=1,asettb=1/{rate},{fill}{pad},{format}\
-                 [a{index}]"
-            )
-        }
+    if !cuts.is_empty() {
+        return cut_audio_chain(audio, stream, &head, index, ticks, cuts, end);
     }
+    format!(
+        "{head},{},{}{},{}[a{index}]",
+        audio_timestamp_reset(in_tick),
+        audio_gap_fill(stream),
+        end.filters(in_tick, out_tick),
+        audio_output_format(audio)
+    )
 }
 
-/// Render the silence prefix of one segment ([`PlannedSegment::audio_prefix`]): `prefix` samples
-/// of silence at [`SourceAudio::sample_rate`], from no input, to the `[q<index>]` label.
+/// Render the audio chain of one segment with cuts, behind `head`, the input and the `atrim` of
+/// [`audio_chain`] (ADR 096):
 ///
-/// [`audio_chain`] joins it in front of the audio it reads, with a `concat` of its own, and the
-/// gap fill ([`audio_gap_fill`]) behind that `concat` closes the rest of the silence, from the end
-/// of the prefix to the first decoded sample. The fill writes all of its silence at once and holds
-/// it in memory: 1556 MiB for 600 s of 48000 Hz 5.1 audio in front of the first sample. The prefix
-/// writes one frame when the filter behind it asks for one, so the same chain took 29 MiB, and its
-/// samples were identical (ADR 014 measurement 27).
+/// ```text
+/// <head>,asetpts='PTS-<offset>',<fill>,asplit=<m + 1>[p<i>_0]...[p<i>_<m>];
+/// [p<i>_<k>]atrim=start_sample=<s_k>:end_sample=<s_(k+1)>,apad=whole_len=<length>[q<i>_<k>];
+/// [p<i>_<m>]atrim=start_sample=<s_m><end>[q<i>_<m>];
+/// [q<i>_0]...[q<i>_<m>]concat=n=<m + 1>:v=0:a=1,asettb=1/<rate>,asetpts=N,<format>[a<i>]
+/// ```
 ///
-/// The silence is mono, and a bare `aresample` converts it to the layout and the sample format
-/// that `concat` negotiates with the audio of the stream. So the prefix needs no layout name, and
-/// the audio of the stream is never converted for it: the measurement found the samples identical
-/// for stereo, 5.1 and a 6-channel stream without a layout name. The fill must stay behind the
-/// `concat`. In front of it, on the audio of the stream, it can convert as freely as the prefix,
-/// and `concat` then took the mono layout of the prefix for a chain that keeps the layout of the
-/// source.
+/// The fill ([`audio_gap_fill`]) makes all of the silence of a gap at once, and FFmpeg holds it in
+/// memory: 535 MiB for a gap of 600 s in 48000 Hz stereo. So the timestamps take each cut out of
+/// the timeline in front of the fill ([`audio_offset`]), and the fill makes a silence of about 0.5
+/// s for the gap. Behind the fill, `asplit` and one `atrim` for each part split the audio in the
+/// middle of that silence. The `apad` of a part puts the silence of the cut behind it back. It
+/// writes one frame when the next filter asks for one, so the same gap took 27 MiB, and the samples
+/// were the same (ADR 096 measurements 1 and 2).
 ///
-/// `concat` writes its timestamps in microseconds, and the fill reads a timestamp as samples by
-/// truncation. On 44100 Hz audio, and on In points that are not whole milliseconds, the rounding to
-/// microseconds then put the audio one sample early. `asettb=1/<rate>` between the two rounds the
-/// timestamps back to whole samples. The error of `concat` is at most about 1.5 microseconds, so
-/// the rounding is exact below about 333 kHz, and the plan gives no prefix to a faster stream.
+/// `<s_k>` is the place of cut `k` behind the fill: the audio in front of it, less the earlier
+/// cuts. Part 0 starts at sample 0, so it has no `start_sample`. A part and the silence of its cut
+/// run from the end of the cut in front of it to the end of its own cut, and that is `<length>`.
+/// `<end>` is the end of the chain ([`ChainEnd`]), for the last part alone. A padded last part has
+/// no `atrim` for its end, so audio that overlaps itself keeps its length, as in a chain without
+/// cuts.
 ///
-/// `aresample` cannot convert mono to an ambisonic layout or to `binaural`, so the plan gives no
-/// prefix to a stream of such a layout (see `plan`).
-fn audio_silence_prefix(stream: &SourceAudio, index: usize, prefix: i64) -> String {
-    format!(
-        "anullsrc=r={}:cl=mono,aresample,atrim=end_sample={prefix}[q{index}]",
-        stream.sample_rate
-    )
+/// There is one fill, in front of the split. A fill in each part would hold one silence for each
+/// part at the same time (ADR 096 measurement 10).
+///
+/// `concat` gives the parts timestamps in microseconds. The `concat` of the segments pads by the
+/// timestamps that it gets, so `asettb` and `asetpts=N` number the samples again.
+fn cut_audio_chain(
+    audio: &PlannedAudio,
+    stream: &SourceAudio,
+    head: &str,
+    index: usize,
+    ticks: (i64, i64),
+    cuts: &[AudioCut],
+    end: ChainEnd,
+) -> String {
+    let (in_tick, out_tick) = ticks;
+    let count = cuts.len() + 1;
+    let labels = |name: &str| -> String {
+        (0..count)
+            .map(|part| format!("[{name}{index}_{part}]"))
+            .collect()
+    };
+    let mut chains = vec![format!(
+        "{head},asetpts='PTS-{}',{},asplit={count}{}",
+        audio_offset(in_tick, cuts),
+        audio_gap_fill(stream),
+        labels("p")
+    )];
+    // The tick where the part starts, and its place behind the fill.
+    let mut start = in_tick;
+    let mut sample = 0;
+    for (part, cut) in cuts.iter().enumerate() {
+        let next = cut.start.saturating_sub(start).saturating_add(sample);
+        let from = if part == 0 {
+            String::new()
+        } else {
+            format!("start_sample={sample}:")
+        };
+        let length = cut.end.saturating_sub(start);
+        chains.push(format!(
+            "[p{index}_{part}]atrim={from}end_sample={next},apad=whole_len={length}[q{index}_{part}]"
+        ));
+        start = cut.end;
+        sample = next;
+    }
+    let last = cuts.len();
+    chains.push(format!(
+        "[p{index}_{last}]atrim=start_sample={sample}{}[q{index}_{last}]",
+        end.filters(start, out_tick)
+    ));
+    chains.push(format!(
+        "{}concat=n={count}:v=0:a=1,asettb=1/{},asetpts=N,{}[a{index}]",
+        labels("q"),
+        stream.sample_rate,
+        audio_output_format(audio)
+    ));
+    chains.join(";")
+}
+
+/// Render the number that the `asetpts` of a chain with `cuts` subtracts from a timestamp: the In
+/// tick plus the length of each cut that ends at or before the timestamp.
+///
+/// The text is a tree of `if(gte(PTS,<end of a cut>),<later>,<earlier>)`, and each side is again
+/// such a tree with half of the cuts that remain. The commas would end the filter, so the caller
+/// puts the expression in single quotes.
+///
+/// The tree is balanced because FFmpeg refuses an expression with 100 levels or more. FFmpeg 9.1
+/// refused a sum with one term for each cut from 100 cuts on (ADR 096).
+fn audio_offset(in_tick: i64, cuts: &[AudioCut]) -> String {
+    /// `offsets` holds each offset with the first timestamp that it is for.
+    fn tree(offsets: &[(i64, i64)]) -> String {
+        if let [(_, offset)] = offsets {
+            return offset.to_string();
+        }
+        let (earlier, later) = offsets.split_at(offsets.len() / 2);
+        let first = later[0].0;
+        format!("if(gte(PTS,{first}),{},{})", tree(later), tree(earlier))
+    }
+    let mut offset = in_tick;
+    let mut offsets = vec![(in_tick, in_tick)];
+    for cut in cuts {
+        offset = offset.saturating_add(cut.end.saturating_sub(cut.start));
+        offsets.push((cut.end, offset));
+    }
+    tree(&offsets)
 }
 
 /// Render the audio chain of one segment that reads no stream: the silence of the segment,
@@ -1159,7 +1229,7 @@ fn piece_audio_chain(
                 layout.direct_input(index),
                 index,
                 ticks,
-                segment.audio_prefix,
+                &segment.audio_cuts,
                 end,
             ),
         },
@@ -1211,7 +1281,7 @@ fn concat_chain(count: usize, has_video: bool, audio_output: Option<&str>) -> St
 mod tests {
     use super::*;
     use crate::ffmpeg::export::ExportStreams;
-    use crate::ffmpeg::export::PlannedSource;
+    use crate::ffmpeg::export::{PlannedSource, MAX_AUDIO_CUTS};
     use crate::settings::{AudioChannels, Container, Quality, QualityKind};
     use crate::time::{Pts, Rational};
     use std::path::PathBuf;
@@ -1303,7 +1373,7 @@ mod tests {
             audio_out_tick: Some(audio_out_tick),
             // 25 frames per second at the time base of 1/12800: one frame is 512 ticks.
             frames: Some(u64::try_from((out_pts - in_pts) / 512).unwrap()),
-            audio_prefix: None,
+            audio_cuts: vec![],
         }
     }
 
@@ -1534,53 +1604,284 @@ mod tests {
         );
     }
 
+    /// Give the segment `index` of `plan` the ticks `ticks` and a cut for each pair of `cuts`.
+    fn cut_segment(plan: &mut ExportPlan, index: usize, ticks: (i64, i64), cuts: &[(i64, i64)]) {
+        let segment = &mut plan.segments[index];
+        segment.audio_in_tick = Some(ticks.0);
+        segment.audio_out_tick = Some(ticks.1);
+        segment.audio_cuts = cuts
+            .iter()
+            .map(|(start, end)| AudioCut {
+                start: *start,
+                end: *end,
+            })
+            .collect();
+    }
+
+    /// A plan of `count` fixture segments whose first segment runs from tick 1000 to tick 101000
+    /// and has a cut of 20000 ticks and one of 40000 ticks.
+    fn plan_with_two_cuts(count: usize) -> ExportPlan {
+        let mut plan = fixture_plan(count);
+        let cuts = [(11_000, 31_000), (51_000, 91_000)];
+        cut_segment(&mut plan, 0, (1_000, 101_000), &cuts);
+        plan
+    }
+
     #[test]
-    fn a_silence_prefix_streams_in_front_of_the_audio_it_shifts_in_both_shapes() {
-        // Segment 1 gets 0.25 s of prefix: the silence from no input, then the audio of the
-        // stream with its timestamps moved by the prefix, joined in front of the fill.
-        let mut plan = fixture_plan(2);
-        plan.segments[1].audio_prefix = Some(11_025);
-        let per_segment = build_audio_graph(&plan, Inputs::PerPiece);
-        assert!(
-            per_segment.contains(concat!(
-                "anullsrc=r=44100:cl=mono,aresample,atrim=end_sample=11025[q1];",
-                "[1:2]aformat=r=44100,atrim=start_pts=441000:end_pts=462168,",
-                "asetpts=PTS-452025[r1];",
-                "[q1][r1]concat=n=2:v=0:a=1,asettb=1/44100,aresample=44100:first_pts=0,",
-                "apad=whole_len=21168,atrim=end_sample=21168,asetpts=N,",
-                "aformat=f=fltp:r=48000:cl=stereo[a1];",
-            )),
-            "{per_segment}"
+    fn two_cuts_split_the_filled_audio_into_three_parts() {
+        // The cuts leave 40000 samples behind the fill: 10000, 20000 and 10000. Each `apad` adds
+        // the 20000 or the 40000 samples of the cut behind its part.
+        let plan = plan_with_two_cuts(1);
+        assert_eq!(
+            build_audio_graph(&plan, Inputs::PerPiece),
+            concat!(
+                "color=s=2x2:r=25/1,trim=end_frame=6[pv0];",
+                "[0:2]aformat=r=44100,atrim=start_pts=1000:end_pts=101000,",
+                "asetpts='PTS-if(gte(PTS,31000),if(gte(PTS,91000),61000,21000),1000)',",
+                "aresample=44100:first_pts=0,asplit=3[p0_0][p0_1][p0_2];",
+                "[p0_0]atrim=end_sample=10000,apad=whole_len=30000[q0_0];",
+                "[p0_1]atrim=start_sample=10000:end_sample=30000,apad=whole_len=60000[q0_1];",
+                "[p0_2]atrim=start_sample=30000,",
+                "apad=whole_len=10000,atrim=end_sample=10000,asetpts=N[q0_2];",
+                "[q0_0][q0_1][q0_2]concat=n=3:v=0:a=1,asettb=1/44100,asetpts=N,",
+                "aformat=f=fltp:r=48000:cl=stereo[a0];",
+                "[pv0][a0]concat=n=1:v=1:a=1[pv][a]",
+            )
         );
-        let single = build_audio_graph(&plan, Inputs::PerSource);
+        // A plan that keeps the layout of the source names no layout behind the cuts either.
+        let mut source_layout = plan;
+        source_layout.audio.as_mut().unwrap().output_layout = None;
+        let graph = build_audio_graph(&source_layout, Inputs::PerPiece);
         assert!(
-            single.contains(concat!(
-                "anullsrc=r=44100:cl=mono,aresample,atrim=end_sample=11025[q1];",
-                "[sa1]atrim=start_pts=441000:end_pts=462168,asetpts=PTS-452025[r1];",
-                "[q1][r1]concat=n=2:v=0:a=1,asettb=1/44100,aresample=44100:first_pts=0,",
-            )),
-            "{single}"
-        );
-        // Segment 0 has none, and its chain is the chain without a prefix.
-        assert!(per_segment.contains("asetpts=PTS-511560,aresample=44100:first_pts=0,"));
-        // The graph without video takes the same prefix, with its own end.
-        plan.video = None;
-        let audio_only = build_filter_graph(&plan, Inputs::PerPiece);
-        assert!(
-            audio_only.contains(concat!(
-                "[q1][r1]concat=n=2:v=0:a=1,asettb=1/44100,aresample=44100:first_pts=0,",
-                "apad=whole_len=21168,asetpts=N,aformat=f=fltp:r=48000:cl=stereo[a1]",
-            )),
-            "{audio_only}"
+            graph.contains("asettb=1/44100,asetpts=N,aformat=f=fltp:r=48000[a0];"),
+            "{graph}"
         );
     }
 
     #[test]
-    fn a_prefix_moves_a_negative_in_tick_by_its_length() {
+    fn the_cuts_of_one_segment_leave_the_other_chains_as_they_were() {
+        // With one input for both segments, the chain with cuts starts behind `asplit`, and the
+        // splitter pins the rate. The next segment has no cut.
+        let graph = build_audio_graph(&plan_with_two_cuts(2), Inputs::PerSource);
+        assert!(
+            graph.starts_with("[0:2]aformat=r=44100,asplit=2[sa0][sa1];"),
+            "{graph}"
+        );
+        assert!(
+            graph.contains(concat!(
+                "[sa0]atrim=start_pts=1000:end_pts=101000,",
+                "asetpts='PTS-if(gte(PTS,31000),if(gte(PTS,91000),61000,21000),1000)',",
+                "aresample=44100:first_pts=0,asplit=3[p0_0][p0_1][p0_2];",
+            )),
+            "{graph}"
+        );
+        let uncut = build_audio_graph(&fixture_plan(2), Inputs::PerSource);
+        let behind = |graph: &str| graph[graph.find("[pv1];").unwrap()..].to_owned();
+        assert_eq!(behind(&graph), behind(&uncut));
+        assert!(!behind(&graph).contains("[p1_0]"));
+    }
+
+    #[test]
+    fn two_cut_segments_of_one_input_keep_the_gain_and_the_layout_of_an_export_without_video() {
+        let mut plan = plan_with_two_cuts(2);
+        cut_segment(&mut plan, 1, (200_000, 260_000), &[(212_000, 242_000)]);
+        plan.video = None;
+        let audio = plan.audio.as_mut().unwrap();
+        audio.output_channels = AudioChannels::Source;
+        audio.output_layout = Some("5.1".to_owned());
+        audio.gain_tenths_db = -10;
+        assert_eq!(
+            build_filter_graph(&plan, Inputs::PerSource),
+            concat!(
+                "[0:2]aformat=r=44100,asplit=2[sa0][sa1];",
+                "[sa0]atrim=start_pts=1000:end_pts=101000,",
+                "asetpts='PTS-if(gte(PTS,31000),if(gte(PTS,91000),61000,21000),1000)',",
+                "aresample=44100:first_pts=0,asplit=3[p0_0][p0_1][p0_2];",
+                "[p0_0]atrim=end_sample=10000,apad=whole_len=30000[q0_0];",
+                "[p0_1]atrim=start_sample=10000:end_sample=30000,apad=whole_len=60000[q0_1];",
+                "[p0_2]atrim=start_sample=30000,apad=whole_len=10000,asetpts=N[q0_2];",
+                "[q0_0][q0_1][q0_2]concat=n=3:v=0:a=1,asettb=1/44100,asetpts=N,",
+                "aformat=f=fltp:r=48000:cl=5.1[a0];",
+                "[sa1]atrim=start_pts=200000:end_pts=260000,",
+                "asetpts='PTS-if(gte(PTS,242000),230000,200000)',",
+                "aresample=44100:first_pts=0,asplit=2[p1_0][p1_1];",
+                "[p1_0]atrim=end_sample=12000,apad=whole_len=42000[q1_0];",
+                "[p1_1]atrim=start_sample=12000,apad=whole_len=18000,asetpts=N[q1_1];",
+                "[q1_0][q1_1]concat=n=2:v=0:a=1,asettb=1/44100,asetpts=N,",
+                "aformat=f=fltp:r=48000:cl=5.1[a1];",
+                "[a0][a1]concat=n=2:v=0:a=1[ac];[ac]volume=-1.0dB[a]",
+            )
+        );
+    }
+
+    #[test]
+    fn the_last_part_ends_as_a_chain_without_cuts_ends() {
+        // An export without video pads the audio and does not cut it, so audio that overlaps itself
+        // keeps its length.
+        let mut plan = plan_with_two_cuts(1);
+        plan.video = None;
+        let graph = build_filter_graph(&plan, Inputs::PerPiece);
+        assert!(
+            graph.contains(concat!(
+                "[p0_1]atrim=start_sample=10000:end_sample=30000,apad=whole_len=60000[q0_1];",
+                "[p0_2]atrim=start_sample=30000,apad=whole_len=10000,asetpts=N[q0_2];",
+            )),
+            "{graph}"
+        );
+        // In the graph of one process with video, `concat` pads each segment but the last.
+        let graph = build_filter_graph(&plan_with_two_cuts(2), Inputs::PerPiece);
+        assert!(
+            graph.contains("[p0_2]atrim=start_sample=30000[q0_2];"),
+            "{graph}"
+        );
+    }
+
+    #[test]
+    fn a_cut_below_zero_keeps_its_sign_inside_the_offset() {
         let mut plan = fixture_plan(1);
-        plan.segments[0].audio_in_tick = Some(-20_000);
-        plan.segments[0].audio_prefix = Some(5_000);
-        assert!(build_audio_graph(&plan, Inputs::PerPiece).contains("asetpts=PTS+15000[r0]"));
+        cut_segment(&mut plan, 0, (-20_000, 50_000), &[(-9_000, -4_000)]);
+        let graph = build_audio_graph(&plan, Inputs::PerPiece);
+        assert!(
+            graph.contains(concat!(
+                "atrim=start_pts=-20000:end_pts=50000,",
+                "asetpts='PTS-if(gte(PTS,-4000),-15000,-20000)',",
+            )),
+            "{graph}"
+        );
+        assert!(
+            graph.contains("[p0_0]atrim=end_sample=11000,apad=whole_len=16000[q0_0];"),
+            "{graph}"
+        );
+    }
+
+    #[test]
+    fn the_labels_of_a_cut_segment_take_its_number_and_not_the_number_of_its_input() {
+        // The first piece has no audio stream, so the audio process opens no input for it. The
+        // second piece reads input 0.
+        let mut plan = two_source_plan();
+        plan.segments.remove(0);
+        let (start, end) = (
+            plan.segments[1].audio_in_tick.unwrap(),
+            plan.segments[1].audio_out_tick.unwrap(),
+        );
+        let cut = (start + 12_000, start + 30_000);
+        cut_segment(&mut plan, 1, (start, end), &[cut]);
+        let graph = build_audio_graph(&plan, Inputs::PerPiece);
+        assert!(
+            graph.contains(&format!(
+                "[0:1]aformat=r=48000,atrim=start_pts={start}:end_pts={end},"
+            )),
+            "{graph}"
+        );
+        assert!(
+            graph.contains("[p1_0]atrim=end_sample=12000,apad=whole_len=30000[q1_0];"),
+            "{graph}"
+        );
+        assert!(graph.contains("[q1_0][q1_1]concat=n=2:v=0:a=1,"), "{graph}");
+    }
+
+    /// `count` cuts inside a segment that starts at `in_tick`, with lengths and distances that
+    /// differ, and the Out tick behind them.
+    fn varied_cuts(in_tick: i64, count: i64) -> (Vec<(i64, i64)>, i64) {
+        let mut tick = in_tick;
+        let cuts = (0..count)
+            .map(|index| {
+                let start = tick + 1 + index * 7_919 % 1_009;
+                let end = start + 1 + index * 104_729 % 2_003;
+                tick = end;
+                (start, end)
+            })
+            .collect();
+        (cuts, tick + 17)
+    }
+
+    #[test]
+    fn the_parts_of_a_cut_segment_add_up_to_its_length() {
+        /// The number behind each `name` of `text`, in the order of the text.
+        fn numbers(text: &str, name: &str) -> Vec<i64> {
+            text.split(name)
+                .skip(1)
+                .map(|rest| {
+                    let digits = rest.find(|c: char| !c.is_ascii_digit());
+                    rest[..digits.unwrap_or(rest.len())].parse().unwrap()
+                })
+                .collect()
+        }
+        for count in 1..=40 {
+            for in_tick in [-50_000, 0, 441_000] {
+                let (cuts, out_tick) = varied_cuts(in_tick, count);
+                let mut plan = fixture_plan(1);
+                cut_segment(&mut plan, 0, (in_tick, out_tick), &cuts);
+                plan.video = None;
+                let graph = build_filter_graph(&plan, Inputs::PerPiece);
+                let lengths = numbers(&graph, "whole_len=");
+                assert_eq!(lengths.len(), cuts.len() + 1);
+                assert_eq!(lengths.iter().sum::<i64>(), out_tick - in_tick, "{graph}");
+                // Each part starts where the part in front of it ends, and its pad adds its cut.
+                let ends = numbers(&graph, "end_sample=");
+                assert_eq!(numbers(&graph, "start_sample="), ends, "{graph}");
+                let mut start = 0;
+                for ((cut, end), length) in cuts.iter().zip(ends).zip(lengths) {
+                    assert_eq!(length, end - start + cut.1 - cut.0, "{graph}");
+                    start = end;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_offset_of_the_most_cuts_of_one_segment_stays_far_from_the_depth_that_ffmpeg_refuses() {
+        /// The value of the expression at the start of `text` for the timestamp `pts`, and the text
+        /// behind the expression.
+        fn value(text: &str, pts: i64) -> (i64, &str) {
+            let Some(rest) = text.strip_prefix("if(gte(PTS,") else {
+                let end = text.find([',', ')']).unwrap_or(text.len());
+                return (text[..end].parse().unwrap(), &text[end..]);
+            };
+            let (first, rest) = rest.split_once("),").unwrap();
+            let (later, rest) = value(rest, pts);
+            let (earlier, rest) = value(rest.strip_prefix(',').unwrap(), pts);
+            let chosen = if pts >= first.parse().unwrap() {
+                later
+            } else {
+                earlier
+            };
+            (chosen, rest.strip_prefix(')').unwrap())
+        }
+        // 256 cuts of rule 3, and one at the In point.
+        let most = i64::try_from(MAX_AUDIO_CUTS).unwrap() + 1;
+        for count in [1, 2, 3, 100, most] {
+            let (pairs, _) = varied_cuts(-1_000, count);
+            let mut plan = fixture_plan(1);
+            cut_segment(&mut plan, 0, (-1_000, 0), &pairs);
+            let text = audio_offset(-1_000, &plan.segments[0].audio_cuts);
+            let (mut depth, mut deepest) = (0, 0);
+            for character in text.chars() {
+                match character {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                deepest = deepest.max(depth);
+            }
+            // FFmpeg refuses 100 levels.
+            assert!(deepest <= 10, "{count} cuts: {deepest} levels");
+            // Each cut that ends at or before a timestamp moves it.
+            let offset = |pts: i64| -> i64 {
+                let taken = pairs.iter().filter(|(_, end)| *end <= pts);
+                -1_000 + taken.map(|(start, end)| end - start).sum::<i64>()
+            };
+            assert_eq!(value(&text, -1_000), (-1_000, ""));
+            for (start, end) in &pairs {
+                for pts in [*start, end - 1, *end] {
+                    assert_eq!(
+                        value(&text, pts),
+                        (offset(pts), ""),
+                        "{count} cuts at {pts}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2910,7 +3211,7 @@ mod tests {
                 audio_in_tick: Some(ticks.0),
                 audio_out_tick: Some(ticks.1),
                 frames: Some(60),
-                audio_prefix: None,
+                audio_cuts: vec![],
             }
         };
         ExportPlan {

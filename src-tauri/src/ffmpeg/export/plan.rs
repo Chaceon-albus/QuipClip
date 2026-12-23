@@ -11,9 +11,9 @@
 
 use super::copy::{self, CopyQuestion};
 use super::{
-    ExportAudioMode, ExportErrorCode, ExportPlan, ExportStreams, OutputTiming, PlannedAudio,
-    PlannedSegment, PlannedSource, PlannedVideo, SourceAudio, VideoFit,
-    AUDIO_PREFIX_MARGIN_MILLISECONDS, MAX_AUDIO_PREFIXES, MAX_EXPORT_PIECES,
+    AudioCut, ExportAudioMode, ExportErrorCode, ExportPlan, ExportStreams, OutputTiming,
+    PlannedAudio, PlannedSegment, PlannedSource, PlannedVideo, SourceAudio, VideoFit,
+    AUDIO_CUT_MARGIN_MILLISECONDS, LONG_AUDIO_GAP_MILLISECONDS, MAX_AUDIO_CUTS, MAX_EXPORT_PIECES,
     MAX_HELD_AUDIO_SILENCE_SECONDS, SEEK_MARGIN_SECONDS,
 };
 use crate::ffmpeg::probe::{AudioFrames, AudioGap, AudioProbe, MediaProbe};
@@ -53,8 +53,8 @@ pub struct PlanSource<'a> {
     /// `ffmpeg::probe::probe_audio_gaps`. Empty when the export read none, or the read failed.
     ///
     /// The fill of a chain holds the silence of each gap of [`AudioFrames::gaps`] in memory, so the
-    /// plan bounds the longest gap of each piece with the silence in front of the first sample
-    /// (check 15). The decision on a copy of the audio reads the rest (step 13a).
+    /// plan cuts long ones. It bounds the sum of the longest one that it leaves in each piece (check
+    /// 15). The decision on a copy of the audio reads the other fields (step 13a).
     pub audio_frames: &'a AudioFrames,
 }
 
@@ -232,19 +232,15 @@ pub enum PathFacts {
 ///     audio stream whose sample rate is absent, not positive, or larger than `u32` --
 ///     [`ExportErrorCode::SourceAudioRateUnknown`]. A video-only export never reads the
 ///     audio stream, so it skips this check.
-/// 15. The export writes audio, and the silence that the fills hold in memory adds up to more
-///     than [`MAX_HELD_AUDIO_SILENCE_SECONDS`] -- [`ExportErrorCode::AudioGapTooLong`]. That
-///     silence has two parts. The first is the part of each piece that reaches the first sample
-///     of the audio stream of its source, before that sample, less its silence prefix
-///     ([`PlannedSegment::audio_prefix`]). A piece that ends at or before the sample counts
-///     nothing, because the end pad of its chain writes its silence frame by frame, without
-///     holding it (`graph::audio_end_pad`). The second is the longest gap of
-///     [`PlanSource::audio_frames`] that the piece holds audio behind (`longest_held_gap`). Each
-///     piece counts the longer of the two, because one chain holds one of them at a time. The
-///     sum is checked once every piece is planned, because the prefixes go to the longest
-///     silences of all pieces. A probe that reports no start of the stream bounds no silence in
-///     front of the first sample, and a stream that holds no packets, or a source without a
-///     stream, bounds nothing: its chains generate their silence frame by frame.
+/// 15. The export writes audio, and the longest long gaps with no cut of the pieces, one for each
+///     piece, add up to more than [`MAX_HELD_AUDIO_SILENCE_SECONDS`], also after [`MAX_AUDIO_CUTS`]
+///     cuts of the longest gaps -- [`ExportErrorCode::AudioGapTooLong`]. The plan first cuts each
+///     long gap that starts at an In point, and those cuts are not among the [`MAX_AUDIO_CUTS`]
+///     ([`PlannedSegment::audio_cuts`], `cut_long_gaps`, ADR 096). The gaps come from
+///     [`PlanSource::audio_frames`], or from the probed start of the stream when that read found no
+///     frame (`long_gaps`). The check runs once every piece is planned, because the longest gap can
+///     be in any piece. A stream that holds no packets, or a source without a stream, bounds
+///     nothing: its chains generate their silence frame by frame.
 ///
 /// `destination` must be absolute for the same reason `source` must: a CWD-relative path
 /// would carry an ambiguous location into a pipeline that spawns a child process and later
@@ -432,14 +428,9 @@ pub fn build_plan(
     } else {
         (None, vec![None; sources.len()])
     };
-    // The silence in front of the first sample, for each piece that reaches that sample, in
-    // piece order. The prefixes and the bound read it once every piece is planned.
-    let mut leading_silences: Vec<Option<Rational>> = Vec::with_capacity(segments.len());
-    // The pieces that can carry a silence prefix, with the rate of their source.
-    let mut prefix_rates: Vec<Option<u32>> = Vec::with_capacity(segments.len());
-    // The longest gap inside the stream that the fill of each piece holds, in piece order.
-    // The bound reads it with the silence in front of the first sample.
-    let mut longest_gaps: Vec<Rational> = Vec::with_capacity(segments.len());
+    // The long gaps of the audio of all pieces, in piece order. The cuts and the bound read them
+    // once every piece is planned.
+    let mut gaps: Vec<LongGap> = Vec::new();
 
     let mut planned_segments = Vec::with_capacity(segments.len());
     let mut total_duration = zero;
@@ -451,17 +442,6 @@ pub fn build_plan(
         // Every value of a piece comes from the probe of its own source (ADR 053).
         let video_time_base = probe.video_time_base;
         let format_start_time = probe.format_start_time.unwrap_or(zero);
-        // From here on, the source audio is the stream the chain of this piece reads. A stream
-        // that holds no packets is read by no chain, so nothing below waits for it or fills in
-        // front of it, and neither does a source without a stream.
-        let read_audio = source_audio[segment.source]
-            .as_ref()
-            .filter(|audio| audio.reads_stream())
-            .and(probe.audio.as_ref());
-        // The first sample of the source audio, for the bound on the silence in front of it
-        // (`MAX_HELD_AUDIO_SILENCE_SECONDS`). Only a piece that reads audio has one.
-        let audio_start = read_audio.and_then(|audio| audio.start_time);
-
         // Every `Option`-returning step below can fail for more reasons than one segment's
         // own PTS values overflowing. `probe.video_time_base` is not re-validated here: a
         // `MediaProbe` built outside `probe::normalize` (a test, or a future caller) could
@@ -482,37 +462,6 @@ pub fn build_plan(
             .sub(in_seconds)
             .ok_or(ExportErrorCode::InvalidSegment)?;
 
-        // The part of a segment before the first sample of the audio becomes silence. A segment
-        // that ends at or before the sample needs nothing here: the end pad of its chain writes its
-        // silence frame by frame (`graph::audio_end_pad`), and every chain that reads the stream
-        // carries that pad, in an export without video and in the audio process of an export with
-        // video (ADR 043).
-        let leading_silence =
-            match audio_start.filter(|start| *start > in_seconds && *start < out_seconds) {
-                Some(start) => Some(
-                    start
-                        .sub(in_seconds)
-                        .ok_or(ExportErrorCode::InvalidSegment)?,
-                ),
-                None => None,
-            };
-        leading_silences.push(leading_silence);
-        prefix_rates.push(
-            read_audio
-                .filter(|audio| takes_audio_prefixes(audio))
-                .and_then(|audio| audio.sample_rate),
-        );
-        longest_gaps.push(match read_audio {
-            Some(_) => longest_held_gap(
-                &source.audio_frames.gaps,
-                in_seconds,
-                out_seconds,
-                audio_start,
-            )
-            .ok_or(ExportErrorCode::InvalidSegment)?,
-            None => zero,
-        });
-
         let seek_seconds = input_seek_seconds(in_seconds, format_start_time)
             .ok_or(ExportErrorCode::InvalidSegment)?;
 
@@ -522,6 +471,20 @@ pub fn build_plan(
                     .ok_or(ExportErrorCode::InvalidSegment)?;
                 let out_tick = audio_tick(segment.out_pts, video_time_base, stream.sample_rate)
                     .ok_or(ExportErrorCode::InvalidSegment)?;
+                // A stream that holds no packets is read by no chain, so no fill waits for it.
+                if stream.reads_stream() {
+                    let piece = PieceAudio {
+                        piece: planned_segments.len(),
+                        seconds: (in_seconds, out_seconds),
+                        ticks: (in_tick, out_tick),
+                        sample_rate: stream.sample_rate,
+                    };
+                    let start = probe.audio.as_ref().and_then(|audio| audio.start_time);
+                    gaps.extend(
+                        long_gaps(piece, source.audio_frames, start)
+                            .ok_or(ExportErrorCode::InvalidSegment)?,
+                    );
+                }
                 (Some(in_tick), Some(out_tick))
             }
             // A source without an audio stream reads nothing, and its silence is generated at the
@@ -570,44 +533,11 @@ pub fn build_plan(
             audio_in_tick,
             audio_out_tick,
             frames,
-            audio_prefix: None,
+            audio_cuts: Vec::new(),
         });
     }
 
-    if audio.is_some() {
-        assign_audio_prefixes(&mut planned_segments, &leading_silences, &prefix_rates)?;
-        // What the fill of each chain holds in memory: the silence in front of the first sample,
-        // less the prefix, which streams, or the longest gap inside the stream, whichever is
-        // longer. One chain holds one of them at a time (`longest_held_gap`). The chains of all
-        // pieces can build their fills at the same time, so the bound is on the sum.
-        let max_held_silence = max_held_audio_silence_rational();
-        let mut held = zero;
-        for ((segment, silence), longest_gap) in planned_segments
-            .iter()
-            .zip(&leading_silences)
-            .zip(&longest_gaps)
-        {
-            let leading = match (silence, segment.audio_prefix) {
-                (None, _) => zero,
-                (Some(silence), None) => *silence,
-                (Some(silence), Some(prefix)) => {
-                    let rate = source_audio[segment.source]
-                        .as_ref()
-                        .map(|audio| audio.sample_rate)
-                        .ok_or(ExportErrorCode::InvalidSegment)?;
-                    Rational::new(prefix, i64::from(rate))
-                        .and_then(|streamed| silence.sub(streamed))
-                        .ok_or(ExportErrorCode::InvalidSegment)?
-                }
-            };
-            held = held
-                .add(leading.max(*longest_gap))
-                .ok_or(ExportErrorCode::InvalidSegment)?;
-        }
-        if held > max_held_silence {
-            return Err(ExportErrorCode::AudioGapTooLong);
-        }
-    }
+    cut_long_gaps(&mut planned_segments, gaps)?;
 
     // The canvas and the fit step of each source, only for a plan that writes video.
     let (canvas, fits) = if output_frame_rate.is_some() {
@@ -1200,28 +1130,6 @@ fn silence_channel_count(audio: &AudioProbe) -> Option<u32> {
     }
 }
 
-/// The fastest source sample rate that gets silence prefixes. The `concat` of a prefix rounds its
-/// timestamps to microseconds, and `asettb` gives back whole samples exactly only below about
-/// 333 kHz (`graph::audio_silence_prefix`). This is the top of the range of the presets.
-const MAX_AUDIO_PREFIX_SAMPLE_RATE: u32 = 192_000;
-
-/// Whether the chains of `audio` can carry silence prefixes: a rate up to
-/// [`MAX_AUDIO_PREFIX_SAMPLE_RATE`], and a layout that `aresample` can convert the mono silence
-/// to. It cannot convert it to an ambisonic layout, which ffprobe names `ambisonic <order>` with
-/// any channels after it, nor to `binaural`, the one named layout of `ffmpeg -layouts` that fails.
-/// FFmpeg then stops with "Output channel layout ... is not supported". Every other layout took
-/// the prefix with identical samples, those of a custom order and those without a name included,
-/// and so does a stream whose layout ffprobe does not report.
-fn takes_audio_prefixes(audio: &AudioProbe) -> bool {
-    audio
-        .sample_rate
-        .is_some_and(|rate| rate <= MAX_AUDIO_PREFIX_SAMPLE_RATE)
-        && audio
-            .channel_layout
-            .as_deref()
-            .is_none_or(|layout| !layout.starts_with("ambisonic") && layout != "binaural")
-}
-
 /// Whether ffprobe's name of a layout is plain: at most [`MAX_SILENCE_LAYOUT_NAME_BYTES`] of
 /// letters, digits and `.()+-_`, as `stereo` and `5.1(side)` are.
 fn is_plain_layout_name(layout: &str) -> bool {
@@ -1231,101 +1139,177 @@ fn is_plain_layout_name(layout: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b".()+-_".contains(&byte))
 }
 
-/// Give a silence prefix ([`PlannedSegment::audio_prefix`]) to the pieces with the longest
-/// silence in front of the first audio sample, at most [`MAX_AUDIO_PREFIXES`] of them.
+/// `milliseconds` as a [`Rational`] of seconds, for the constants of the gaps.
+fn milliseconds_rational(milliseconds: i64) -> Rational {
+    Rational::new(milliseconds, 1000).expect("a count of milliseconds is a valid Rational")
+}
+
+/// A piece whose chain reads an audio stream, as [`long_gaps`] reads it.
+#[derive(Debug, Clone, Copy)]
+struct PieceAudio {
+    /// The index of the piece in the export.
+    piece: usize,
+    /// The In point and the Out point, in seconds on the timeline of the container.
+    seconds: (Rational, Rational),
+    /// [`PlannedSegment::audio_in_tick`] and [`PlannedSegment::audio_out_tick`].
+    ticks: (i64, i64),
+    /// The rate of these ticks.
+    sample_rate: u32,
+}
+
+/// One long gap of one piece ([`LONG_AUDIO_GAP_MILLISECONDS`]).
+#[derive(Debug, Clone, Copy)]
+struct LongGap {
+    /// The index of the piece in the export.
+    piece: usize,
+    /// True when the gap starts at the In point of the piece: the piece has no audio in front of
+    /// it.
+    leading: bool,
+    /// The length of the gap inside the piece, in seconds.
+    length: Rational,
+    /// The cut that takes this gap out of the fill.
+    cut: AudioCut,
+}
+
+/// The long gaps of `piece`, in the order of time, or `None` when a time overflows (ADR 096).
 ///
-/// `leading_silences` holds that silence in seconds for each piece that reaches the sample, in
-/// piece order, and `rates` the sample rate of the source of each piece whose stream can carry a
-/// prefix (`takes_audio_prefixes`), or `None`. A prefix is the silence less
-/// [`AUDIO_PREFIX_MARGIN_MILLISECONDS`], in whole samples at the rate of the source of the piece,
-/// rounded down, so it ends before the first packet whatever the rounding. A piece gets one only
-/// when the prefix is at least one second: a shorter fill costs less memory than the prefix costs
-/// bytes of the command line. The longest prefixes, compared in seconds, go first, because pieces
-/// of several sources count their samples at different rates (ADR 053). Two equal prefixes go to
-/// the earlier piece first. With one source, seconds order the prefixes as their samples did.
-fn assign_audio_prefixes(
-    segments: &mut [PlannedSegment],
-    leading_silences: &[Option<Rational>],
-    rates: &[Option<u32>],
-) -> Result<(), ExportErrorCode> {
-    let margin = Rational::new(AUDIO_PREFIX_MARGIN_MILLISECONDS, 1000)
-        .expect("AUDIO_PREFIX_MARGIN_MILLISECONDS/1000 always reduces to a valid Rational");
-    let mut candidates: Vec<(usize, i64, Rational)> = Vec::new();
-    for (index, (silence, rate)) in leading_silences.iter().zip(rates).enumerate() {
-        let (Some(silence), Some(rate)) = (silence, rate) else {
+/// The gaps are those of `frames`, the read of the decoded frames of the source. When that read
+/// failed or found no frame, only the start of the stream that the probe reports is known,
+/// `audio_start`. The audio in front of it is then the one gap. When the read found a frame, it
+/// alone decides, because the start of the probe can lie behind audio that the read saw.
+///
+/// A gap counts when a frame of the piece ends it. The silence at the end of a piece is no gap
+/// here, because the end pad of the chain writes it frame by frame (`graph::audio_end_pad`). A gap
+/// that holds the In point, and a gap with no frame in front of it, start at the In point: only the
+/// time inside the piece counts.
+///
+/// [`AudioCut::start`] is `ceil(from * rate)` plus the margin of [`AUDIO_CUT_MARGIN_MILLISECONDS`]
+/// in whole ticks, or the In tick plus that margin for a gap that starts at the In point.
+/// [`AudioCut::end`] is `floor((to - margin) * rate)`. At a sample rate of a few hertz, such a cut
+/// can have no length, or it can reach an edge of the piece. The gap is then no long gap here,
+/// because its silence has only a few samples for each second.
+fn long_gaps(
+    piece: PieceAudio,
+    frames: &AudioFrames,
+    audio_start: Option<Rational>,
+) -> Option<Vec<LongGap>> {
+    let (in_seconds, out_seconds) = piece.seconds;
+    let (in_tick, out_tick) = piece.ticks;
+    let shortest = milliseconds_rational(LONG_AUDIO_GAP_MILLISECONDS);
+    let margin = milliseconds_rational(AUDIO_CUT_MARGIN_MILLISECONDS);
+    let rate = Rational::new(i64::from(piece.sample_rate), 1)?;
+    let margin_ticks = floor_rational(margin.mul(rate)?);
+
+    let probed_start = audio_start.map(|to| AudioGap { from: None, to });
+    let gaps = if frames.end.is_some() {
+        frames.gaps.as_slice()
+    } else {
+        probed_start.as_slice()
+    };
+    // The gaps are in the order of time and do not overlap, so those that end inside the piece are
+    // one stretch of the list.
+    let first = gaps.partition_point(|gap| gap.to <= in_seconds);
+    let mut long = Vec::new();
+    for gap in gaps[first..].iter().take_while(|gap| gap.to < out_seconds) {
+        let from = gap.from.filter(|from| *from > in_seconds);
+        let length = gap.to.sub(from.unwrap_or(in_seconds))?;
+        if length < shortest {
             continue;
+        }
+        let from_tick = match from {
+            Some(from) => ceil_rational(from.mul(rate)?),
+            None => in_tick,
         };
-        let one_second = i64::from(*rate);
-        let rate = Rational::new(one_second, 1).ok_or(ExportErrorCode::InvalidSegment)?;
-        let samples = silence
-            .sub(margin)
-            .and_then(|prefix| prefix.mul(rate))
-            .ok_or(ExportErrorCode::InvalidSegment)?;
-        let prefix = i64::try_from(i128::from(samples.num()).div_euclid(i128::from(samples.den())))
-            .map_err(|_| ExportErrorCode::InvalidSegment)?;
-        if prefix >= one_second {
-            let seconds =
-                Rational::new(prefix, one_second).ok_or(ExportErrorCode::InvalidSegment)?;
-            candidates.push((index, prefix, seconds));
+        let cut = AudioCut {
+            start: from_tick.checked_add(margin_ticks)?,
+            end: floor_rational(gap.to.sub(margin)?.mul(rate)?),
+        };
+        if in_tick < cut.start && cut.start < cut.end && cut.end < out_tick {
+            long.push(LongGap {
+                piece: piece.piece,
+                leading: from.is_none(),
+                length,
+                cut,
+            });
         }
     }
-    candidates.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
-    for (index, prefix, _) in candidates.into_iter().take(MAX_AUDIO_PREFIXES) {
-        segments[index].audio_prefix = Some(prefix);
+    Some(long)
+}
+
+/// Cut the long gaps `gaps` of the pieces `segments`, which come in the order of the pieces and
+/// then of time, by the four rules of ADR 096:
+///
+/// 1. Each gap that starts at an In point gets a cut.
+/// 2. Each piece counts its longest gap with no cut in whole nanoseconds, rounded down, and a piece
+///    without one counts 0. It counts one gap, because one chain holds the silence of one gap at a
+///    time (ADR 014 measurement 28). The sum of the counts is not all of the silence in memory: the
+///    gaps that are not long and the silence that a cut leaves of its gap count nothing.
+/// 3. While the sum is more than [`MAX_HELD_AUDIO_SILENCE_SECONDS`], the longest gap that is left
+///    gets a cut. Of two equal gaps, the gap of the earlier piece comes first, and in one piece the
+///    earlier gap.
+/// 4. Rule 3 makes at most [`MAX_AUDIO_CUTS`] cuts. When the sum is then still too large, the
+///    answer is [`ExportErrorCode::AudioGapTooLong`].
+fn cut_long_gaps(
+    segments: &mut [PlannedSegment],
+    gaps: Vec<LongGap>,
+) -> Result<(), ExportErrorCode> {
+    let (leading, mut uncut): (Vec<LongGap>, Vec<LongGap>) =
+        gaps.into_iter().partition(|gap| gap.leading);
+    for gap in leading {
+        segments[gap.piece].audio_cuts.push(gap.cut);
+    }
+
+    // The sort is stable, so equal gaps keep the order of the pieces and of time.
+    uncut.sort_by_key(|gap| std::cmp::Reverse(gap.length));
+    // The lengths of the gaps of each piece with no cut, the longest last. Rule 3 takes the gaps in
+    // the order of `uncut`, so it always takes the last length of a piece.
+    //
+    // They are in whole nanoseconds (rule 2), because the exact sum of the lengths of several
+    // sources can need a numerator or a denominator that a `Rational` cannot hold. The sum of the
+    // whole nanoseconds cannot overflow, and it is less than 1 ns too low for each piece.
+    let mut lengths: Vec<Vec<i128>> = vec![Vec::new(); segments.len()];
+    for gap in uncut.iter().rev() {
+        lengths[gap.piece].push(whole_nanoseconds(gap.length));
+    }
+    let mut held: i128 = lengths.iter().filter_map(|lengths| lengths.last()).sum();
+
+    let bound = i128::from(MAX_HELD_AUDIO_SILENCE_SECONDS) * NANOSECONDS_PER_SECOND;
+    for (cuts, gap) in uncut.into_iter().enumerate() {
+        if held <= bound {
+            break;
+        }
+        if cuts == MAX_AUDIO_CUTS {
+            return Err(ExportErrorCode::AudioGapTooLong);
+        }
+        segments[gap.piece].audio_cuts.push(gap.cut);
+        held -= lengths[gap.piece].pop().unwrap_or(0);
+        held += lengths[gap.piece].last().copied().unwrap_or(0);
+    }
+    for segment in segments {
+        segment.audio_cuts.sort_by_key(|cut| cut.start);
     }
     Ok(())
 }
 
-/// [`MAX_HELD_AUDIO_SILENCE_SECONDS`] as a [`Rational`], for the same reason as
-/// [`zero_rational`].
-fn max_held_audio_silence_rational() -> Rational {
-    Rational::new(MAX_HELD_AUDIO_SILENCE_SECONDS, 1)
-        .expect("MAX_HELD_AUDIO_SILENCE_SECONDS/1 always reduces to a valid Rational")
+/// The nanoseconds in one second, for [`whole_nanoseconds`].
+const NANOSECONDS_PER_SECOND: i128 = 1_000_000_000;
+
+/// `seconds` in whole nanoseconds, rounded down.
+fn whole_nanoseconds(seconds: Rational) -> i128 {
+    (i128::from(seconds.num()) * NANOSECONDS_PER_SECOND).div_euclid(i128::from(seconds.den()))
 }
 
-/// The longest gap of `gaps` that the fill of the audio chain of the segment from `in_seconds` to
-/// `out_seconds` holds, in seconds, or `None` when the time overflows.
-///
-/// The fill makes the silence of a gap when a frame of the segment comes behind it: a gap whose
-/// `to` lies after the In point and before the Out point. It makes the silence of the part of the
-/// gap after the In point. The silence after the last frame of a segment is no gap here, because
-/// the end pad writes it frame by frame. A gap that the In point lies in, and a gap without a
-/// `from`, are the silence in front of the first frame of the segment. They count only when the
-/// stream has audio in front of the In point: its first sample, `audio_start`, lies at or before
-/// the In point, or, when the start is unknown, the read found a frame in front of the gap.
-/// Otherwise the segment starts before the first sample, and check 15 counts that silence less the
-/// prefix of the segment, or a stream without a known start bounds none of it.
-///
-/// Only the longest gap counts. When the frame behind a gap arrives, the fill makes the silence of
-/// the whole gap and keeps it in memory. It passes the silence on in frames of 4096 samples, one
-/// frame each time the next filter asks, and it reads no further frame until it has passed on all
-/// of it. So one chain holds the silence of one gap at a time. In FFmpeg 9.0.2, 306 gaps of 0.25 s,
-/// 703 gaps of 0.36 s with one frame of audio between, and two gaps of 40 s 43 ms apart each took
-/// the memory of their longest gap, and a late start of 40 s with a gap of 40 s took the memory of
-/// one of them (ADR 014 measurement 28).
-fn longest_held_gap(
-    gaps: &[AudioGap],
-    in_seconds: Rational,
-    out_seconds: Rational,
-    audio_start: Option<Rational>,
-) -> Option<Rational> {
-    let mut longest = zero_rational();
-    for gap in gaps
-        .iter()
-        .filter(|gap| gap.to > in_seconds && gap.to < out_seconds)
-    {
-        let audio_in_front = match audio_start {
-            Some(start) => start <= in_seconds,
-            None => gap.from.is_some(),
-        };
-        let from = match gap.from {
-            Some(from) if from > in_seconds => from,
-            _ if audio_in_front => in_seconds,
-            _ => continue,
-        };
-        longest = longest.max(gap.to.sub(from)?);
-    }
-    Some(longest)
+/// The largest whole number that is not above `value`, also for a negative value.
+fn floor_rational(value: Rational) -> i64 {
+    // `Rational` always stores a positive denominator, so the Euclidean quotient is the floor.
+    value.num().div_euclid(value.den())
+}
+
+/// The smallest whole number that is not below `value`, also for a negative value.
+fn ceil_rational(value: Rational) -> i64 {
+    // `Rational` stores a reduced fraction, so its denominator is 1 exactly when the value is
+    // whole. Any other value is at most half of the range, so the addition cannot overflow.
+    floor_rational(value) + i64::from(value.den() != 1)
 }
 
 /// Convert one source PTS into an audio tick at `sample_rate`, as `round(pts * time_base *
@@ -1616,7 +1600,8 @@ mod tests {
         plan_streams_with_gaps(streams, segments, probe, preset, facts, &[])
     }
 
-    /// [`plan_streams`] with the gaps `audio_gaps` that the export read inside the audio stream.
+    /// [`plan_streams`] with the gaps `audio_gaps` that the export read inside the audio stream. No
+    /// gap stands for a read that failed or found no frame.
     fn plan_streams_with_gaps(
         streams: ExportStreams,
         segments: &[SegmentBoundary],
@@ -1627,6 +1612,7 @@ mod tests {
     ) -> Result<ExportPlan, ExportErrorCode> {
         let frames = AudioFrames {
             gaps: audio_gaps.to_vec(),
+            end: audio_gaps.last().map(|gap| gap.to),
             ..AudioFrames::default()
         };
         plan_read(
@@ -2851,7 +2837,7 @@ mod tests {
             .iter()
             .map(|segment| PlannedSegment {
                 frames: None,
-                ..*segment
+                ..segment.clone()
             })
             .collect();
         assert_eq!(audio_only.segments, without_frames);
@@ -3188,9 +3174,9 @@ mod tests {
     fn a_late_audio_start_leaves_the_in_tick_at_the_in_point_for_every_choice_with_audio() {
         // The graph subtracts the In tick to start the audio of a segment at its In point
         // (`graph::audio_chain`), so the tick must name the In point itself, never the first
-        // sample of a stream that starts after it. The probed extent bounds only the leading
-        // silence, never the cut. At the sample
-        // probe's 1/90000 and 48000 Hz, 0 s and 2 s are the ticks 0 and 96000.
+        // sample of a stream that starts after it. The probed start can give the segment a cut
+        // (`long_gaps`), but it does not move this tick. At the sample probe's 1/90000 and 48000
+        // Hz, 0 s and 2 s are the ticks 0 and 96000.
         let segments = [seconds_boundary("0", "2")];
         for streams in [ExportStreams::VideoAndAudio, ExportStreams::AudioOnly] {
             for probe in [
@@ -3225,180 +3211,62 @@ mod tests {
         )
     }
 
+    /// The cut from `start` to `end` seconds at 48000 Hz.
+    fn cut(start: &str, end: &str) -> AudioCut {
+        let tick = |text: &str| {
+            let value = Rational::from_decimal_str(text)
+                .unwrap()
+                .mul(Rational::new(48_000, 1).unwrap())
+                .unwrap();
+            assert_eq!(value.den(), 1, "{text} s is a whole number of ticks");
+            value.num()
+        };
+        AudioCut {
+            start: tick(start),
+            end: tick(end),
+        }
+    }
+
+    /// The cuts of each piece of `plan`.
+    fn cuts(plan: &ExportPlan) -> Vec<Vec<AudioCut>> {
+        plan.segments
+            .iter()
+            .map(|segment| segment.audio_cuts.clone())
+            .collect()
+    }
+
     #[test]
-    fn a_long_silence_in_front_of_the_first_sample_streams_as_a_prefix() {
-        // [0.4, 61) needs 60.1 s of silence in front of the first sample at 60.5 s. The chain
-        // streams all of it but the margin of 0.25 s (ADR 014 measurement 27), so the plan does not
-        // refuse it, as it did when the fill held all of it in memory.
+    fn a_late_start_gets_a_cut_that_leaves_a_quarter_of_a_second_on_each_side() {
+        // [0.4, 61) has no audio in front of the first sample at 60.5 s.
         for streams in [ExportStreams::VideoAndAudio, ExportStreams::AudioOnly] {
             let plan = plan_late_audio(streams, &[seconds_boundary("0.4", "61")]).unwrap();
-            // 60.1 s less 0.25 s, at 48000 Hz.
-            assert_eq!(
-                plan.segments[0].audio_prefix,
-                Some(2_872_800),
-                "{streams:?}"
-            );
+            assert_eq!(cuts(&plan), [[cut("0.65", "60.25")]], "{streams:?}");
+            // The cut changes no boundary of the piece.
+            assert_eq!(plan.segments[0].audio_in_tick, Some(19_200));
+            assert_eq!(plan.segments[0].audio_out_tick, Some(61 * 48_000));
         }
+        // An export of the video alone reads no audio.
+        let plan = plan_late_audio(ExportStreams::VideoOnly, &[seconds_boundary("0.4", "61")]);
+        assert_eq!(cuts(&plan.unwrap()), [[]]);
     }
 
     #[test]
-    fn a_silence_shorter_than_a_second_and_the_margin_gets_no_prefix() {
-        // 1.25 s would give a prefix of exactly 1 s, the shortest that the plan writes.
-        let short = plan_late_audio(
-            ExportStreams::VideoAndAudio,
-            &[seconds_boundary("59.26", "61")],
-        )
-        .unwrap();
-        assert_eq!(short.segments[0].audio_prefix, None);
-        let exact = plan_late_audio(
-            ExportStreams::VideoAndAudio,
-            &[seconds_boundary("59.25", "61")],
-        )
-        .unwrap();
-        assert_eq!(exact.segments[0].audio_prefix, Some(48_000));
-        // A segment that starts after the first sample, or ends before it, gets none.
-        let around = plan_late_audio(
-            ExportStreams::VideoAndAudio,
-            &[seconds_boundary("70", "80"), seconds_boundary("0", "50")],
-        )
-        .unwrap();
-        assert!(around.segments.iter().all(|s| s.audio_prefix.is_none()));
-    }
-
-    #[test]
-    fn the_longest_silences_get_the_prefixes_and_the_rest_counts_toward_the_bound() {
-        // 20 segments, each 3.5 s in front of the first sample, and one of 30.5 s placed last.
-        // The longest silence comes first in the choice, then the earlier segments. Sixteen
-        // prefixes stream all but 0.25 s each, and five segments fill 3.5 s each in memory: 21.5 s
-        // in all, inside the bound.
-        let mut segments: Vec<SegmentBoundary> =
-            (0..20).map(|_| seconds_boundary("57", "61")).collect();
-        segments.push(seconds_boundary("30", "61"));
-        let plan = plan_late_audio(ExportStreams::VideoAndAudio, &segments).unwrap();
-        let prefixed: Vec<usize> = plan
-            .segments
-            .iter()
-            .enumerate()
-            .filter(|(_, segment)| segment.audio_prefix.is_some())
-            .map(|(index, _)| index)
-            .collect();
-        assert_eq!(prefixed.len(), MAX_AUDIO_PREFIXES);
-        assert_eq!(prefixed[..15], (0..15).collect::<Vec<_>>()[..]);
-        assert_eq!(prefixed[15], 20);
-        assert_eq!(plan.segments[20].audio_prefix, Some(30 * 48_000 + 12_000));
-    }
-
-    #[test]
-    fn a_prefix_rounds_down_to_whole_samples_at_44100_hz() {
-        // 60.5 s less 0.401 s less 0.25 s is 59.849 s, 2639340.9 samples at 44100 Hz. The prefix
-        // takes 2639340, so it ends before the margin, where rounding to nearest would take one more.
-        let mut probe = probe_with_audio_extent(Some("60.5"), Some("60"));
-        probe.audio.as_mut().unwrap().sample_rate = Some(44_100);
-        let plan = plan_with(
-            &[seconds_boundary("0.401", "61")],
-            &probe,
-            &sample_preset(),
-            valid_path_facts(),
-        )
-        .unwrap();
-        assert_eq!(plan.segments[0].audio_prefix, Some(2_639_340));
-    }
-
-    #[test]
-    fn a_stream_that_the_prefix_cannot_convert_to_gets_no_prefix() {
-        let prefix = |layout: Option<&str>, rate: u32| {
-            let mut probe = probe_with_audio_extent(Some("60.5"), Some("60"));
-            let audio = probe.audio.as_mut().unwrap();
-            audio.channel_layout = layout.map(str::to_owned);
-            audio.sample_rate = Some(rate);
-            plan_with(
-                &[seconds_boundary("30", "61")],
-                &probe,
-                &sample_preset(),
-                valid_path_facts(),
-            )
-            .unwrap()
-            .segments[0]
-                .audio_prefix
-        };
-        // No layout name, a named layout, a custom order and a layout without a name take it.
-        for layout in [
-            None,
-            Some("5.1(side)"),
-            Some("2.1"),
-            Some("2 channels (FR+FL)"),
-            Some("4 channels (FL+FR+LFE+BC)"),
-        ] {
-            assert!(prefix(layout, 48_000).is_some(), "{layout:?}");
-        }
-        // `aresample` cannot convert mono to an ambisonic layout, nor to `binaural`.
-        for layout in ["ambisonic 1", "ambisonic 2+stereo", "binaural"] {
-            assert_eq!(prefix(Some(layout), 48_000), None, "{layout}");
-        }
-        // Above 192000 Hz, the timestamps of the prefix do not round back to whole samples.
-        assert!(prefix(None, 192_000).is_some());
-        assert_eq!(prefix(None, 384_000), None);
-    }
-
-    #[test]
-    fn the_silence_that_the_fills_hold_is_bounded_together() {
-        // The first sample is at 60.5 s. The 16 pieces with the longest silence, 10.5 s each, get
-        // a prefix, and the fill of each holds only the margin of 0.25 s: 4 s together. The other
-        // pieces get no prefix, because at most 16 pieces of an export have one, and their fills
-        // hold all of their silence: 68 pieces of 0.7 s and one of 8.4 s fill the 56 s left. So
-        // the most pieces that overlap one another in one export, one run each (ADR 055), fill
-        // exactly the bound of 60 s, and one more hundredth of a second goes over it.
-        for streams in [ExportStreams::VideoAndAudio, ExportStreams::AudioOnly] {
-            let mut full: Vec<SegmentBoundary> =
-                (0..16).map(|_| seconds_boundary("50", "61")).collect();
-            full.extend((0..68).map(|_| seconds_boundary("59.8", "61")));
-            full.push(seconds_boundary("52.1", "61"));
-            assert_eq!(full.len(), MAX_EXPORT_INPUTS);
-            let plan = plan_late_audio(streams, &full).unwrap();
-            let prefixes = plan
-                .segments
-                .iter()
-                .filter(|piece| piece.audio_prefix.is_some())
-                .count();
-            assert_eq!(prefixes, MAX_AUDIO_PREFIXES, "{streams:?}");
-            let mut over = full.clone();
-            over[MAX_EXPORT_INPUTS - 1] = seconds_boundary("52.09", "61");
-            assert_eq!(
-                plan_late_audio(streams, &over).unwrap_err(),
-                ExportErrorCode::AudioGapTooLong,
-                "{streams:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_segment_before_the_audio_counts_nothing_toward_the_bound() {
-        // A segment that ends at or before the first sample gets its silence from the end pad of
-        // its chain, which holds none of it in memory (`graph::audio_end_pad`). Every chain that
-        // reads the stream carries that pad: in an export without video, and in the audio process
-        // of an export with video (ADR 043). So [0, 60.5) counts nothing, and a cut at the first
-        // sample leaves only the 30 s of [30.5, 61) to count.
-        let alone = [seconds_boundary("0", "60.5"), seconds_boundary("61", "62")];
-        let cut = [
-            seconds_boundary("0", "30.5"),
-            seconds_boundary("30.5", "61"),
+    fn a_segment_that_does_not_reach_or_does_not_wait_for_the_first_sample_gets_no_cut() {
+        // The end pad of the chain writes the silence of a segment that ends at or before the first
+        // sample, frame by frame (`graph::audio_end_pad`). A segment that starts at the first
+        // sample or behind it has no silence in front of it.
+        let segments = [
+            seconds_boundary("0", "50"),
+            seconds_boundary("0", "60.5"),
+            seconds_boundary("60.5", "130"),
+            seconds_boundary("70", "80"),
         ];
         for streams in [ExportStreams::VideoAndAudio, ExportStreams::AudioOnly] {
-            for segments in [&alone[..], &cut[..]] {
-                plan_late_audio(streams, segments).unwrap();
-            }
+            let plan = plan_late_audio(streams, &segments).unwrap();
+            assert_eq!(cuts(&plan), [[], [], [], []], "{streams:?}");
         }
-    }
-
-    #[test]
-    fn a_segment_after_the_first_sample_needs_no_leading_silence() {
-        plan_late_audio(
-            ExportStreams::VideoAndAudio,
-            &[seconds_boundary("60.5", "130")],
-        )
-        .unwrap();
-        // A stream that starts before the video, at a negative time, bounds nothing either.
-        plan_streams(
+        // A stream that starts before the video, at a negative time.
+        let plan = plan_streams(
             ExportStreams::VideoAndAudio,
             &[seconds_boundary("0", "130")],
             &probe_with_audio_extent(Some("-1"), Some("131")),
@@ -3406,22 +3274,7 @@ mod tests {
             valid_path_facts(),
         )
         .unwrap();
-    }
-
-    #[test]
-    fn the_leading_silence_is_not_bounded_without_audio_or_without_a_probed_start() {
-        let segment = [seconds_boundary("0", "120")];
-        // A video-only export reads no audio.
-        plan_late_audio(ExportStreams::VideoOnly, &segment).unwrap();
-        // A probe that reports no start of the stream bounds nothing.
-        plan_streams(
-            ExportStreams::VideoAndAudio,
-            &segment,
-            &probe_with_audio_extent(None, None),
-            &sample_preset(),
-            valid_path_facts(),
-        )
-        .unwrap();
+        assert_eq!(cuts(&plan), [[]]);
     }
 
     #[test]
@@ -3467,231 +3320,445 @@ mod tests {
         )
     }
 
+    /// The gap from `from` to `to`, in whole seconds.
+    fn whole_gap(from: i64, to: i64) -> AudioGap {
+        AudioGap {
+            from: Rational::new(from, 1),
+            to: Rational::new(to, 1).unwrap(),
+        }
+    }
+
+    /// The cuts of each piece of the export of `segments` with the gaps `gaps`, of a source whose
+    /// audio starts at 0 s.
+    fn cuts_with(
+        segments: &[SegmentBoundary],
+        gaps: &[AudioGap],
+    ) -> Result<Vec<Vec<AudioCut>>, ExportErrorCode> {
+        plan_gaps(ExportStreams::VideoAndAudio, Some("0"), segments, gaps).map(|plan| cuts(&plan))
+    }
+
     #[test]
-    fn a_gap_inside_the_stream_counts_when_its_segment_holds_audio_behind_it() {
+    fn a_long_gap_gets_a_cut_when_its_segment_holds_audio_behind_it() {
         // The audio of a Matroska source stops at 10 s and resumes at 100 s, as ffmpeg 9.0.2 cut a
-        // test source (ADR 014 measurement 28). The fill of a segment that holds the frame at 100 s
-        // writes the 90 s in front of it at once.
+        // test source (ADR 014 measurement 28).
         let gaps = [audio_gap(None, "0"), audio_gap(Some("10"), "100")];
         for streams in [ExportStreams::VideoAndAudio, ExportStreams::AudioOnly] {
-            let plan =
-                |segments: &[SegmentBoundary]| plan_gaps(streams, Some("0"), segments, &gaps);
-            assert_eq!(
-                plan(&[seconds_boundary("5", "110")]).unwrap_err(),
-                ExportErrorCode::AudioGapTooLong,
-                "{streams:?}"
-            );
-            // A segment that ends in the gap holds no audio behind it, and its end pad writes the
-            // rest of the segment frame by frame. So does a segment that ends at the frame.
-            plan(&[seconds_boundary("5", "99")]).unwrap();
-            plan(&[seconds_boundary("5", "100")]).unwrap();
-            // A segment that starts in the gap, after the first sample, fills from its In point:
-            // 50 s fit the bound, and 70 s do not.
-            plan(&[seconds_boundary("50", "110")]).unwrap();
-            assert_eq!(
-                plan(&[seconds_boundary("30", "110")]).unwrap_err(),
-                ExportErrorCode::AudioGapTooLong
-            );
-            // A segment that starts at the frame holds no gap.
-            plan(&[seconds_boundary("100", "190")]).unwrap();
+            let plan = |from: &str, to: &str| {
+                let segments = [seconds_boundary(from, to)];
+                cuts(&plan_gaps(streams, Some("0"), &segments, &gaps).unwrap())
+            };
+            assert_eq!(plan("5", "110"), [[cut("10.25", "99.75")]], "{streams:?}");
+            // A segment that ends in the gap or at its end holds no audio behind it, and its end
+            // pad writes the rest of the segment frame by frame.
+            assert_eq!(plan("5", "99"), [[]]);
+            assert_eq!(plan("5", "100"), [[]]);
+            // A segment that starts at the frame behind the gap holds no gap.
+            assert_eq!(plan("100", "190"), [[]]);
         }
-        // A video-only export reads no audio.
-        plan_gaps(
+        // An export of the video alone reads no audio.
+        let plan = plan_gaps(
             ExportStreams::VideoOnly,
             Some("0"),
             &[seconds_boundary("5", "110")],
             &gaps,
-        )
-        .unwrap();
+        );
+        assert_eq!(cuts(&plan.unwrap()), [[]]);
     }
 
     #[test]
-    fn the_gaps_of_all_segments_count_together_with_the_silence_in_front_of_the_first_sample() {
-        // Every chain can hold its fill at the same time, so the bound is on the sum, as it is for
-        // the silence in front of the first sample.
-        let gaps = [audio_gap(None, "0"), audio_gap(Some("10"), "40")];
-        let two = [seconds_boundary("5", "50"), seconds_boundary("5", "50")];
-        plan_gaps(ExportStreams::VideoAndAudio, Some("0"), &two, &gaps).unwrap();
-        let three = [
-            seconds_boundary("5", "50"),
-            seconds_boundary("5", "50"),
-            seconds_boundary("5", "50"),
-        ];
-        assert_eq!(
-            plan_gaps(ExportStreams::VideoAndAudio, Some("0"), &three, &gaps).unwrap_err(),
-            ExportErrorCode::AudioGapTooLong
-        );
-        // The audio starts at 60.5 s. [30, 61) gets a prefix and leaves its margin of 0.25 s to the
-        // fill. The read reports the silence in front of the first frame too, as a gap without a
-        // `from`, and that gap does not count twice. A gap of 59.75 s behind the first sample
-        // reaches the bound exactly, and one of 59.76 s goes over it.
-        let late = |to: &str| {
-            plan_gaps(
-                ExportStreams::VideoAndAudio,
-                Some("60.5"),
-                &[seconds_boundary("30", "61"), seconds_boundary("61", "190")],
-                &[audio_gap(None, "60.5"), audio_gap(Some("70"), to)],
-            )
+    fn a_gap_that_holds_the_in_point_counts_only_inside_the_segment() {
+        let gaps = [audio_gap(None, "0"), audio_gap(Some("600"), "720")];
+        let cuts = |from: &str| cuts_with(&[seconds_boundary(from, "730")], &gaps).unwrap();
+        // Rule 1 cuts such a gap also when the fills hold less than the bound.
+        assert_eq!(cuts("700"), [[cut("700.25", "719.75")]]);
+        assert_eq!(cuts("600"), [[cut("600.25", "719.75")]]);
+        // Only 1.25 s or more inside the segment are a long gap.
+        assert_eq!(cuts("718.75"), [[cut("719", "719.75")]]);
+        assert_eq!(cuts("718.76"), [[]]);
+        assert_eq!(cuts("719"), [[]]);
+        // A gap that starts at the In point gets its cut, and a gap that starts behind an audio
+        // frame of the segment waits for rule 3.
+        let short = [audio_gap(None, "0"), audio_gap(Some("600"), "650")];
+        let cuts = |from: &str| cuts_with(&[seconds_boundary(from, "730")], &short).unwrap();
+        assert_eq!(cuts("600"), [[cut("600.25", "649.75")]]);
+        assert_eq!(cuts("599.9"), [[]]);
+    }
+
+    #[test]
+    fn a_gap_of_less_than_a_second_and_a_quarter_does_not_count() {
+        // 49 pieces of one gap each. With 1.25 s, the sum is 61.25 s, and one cut brings it down to
+        // the 60 s of the bound. With 1.24 s, the sum would be 60.76 s, but no gap counts.
+        let pieces: Vec<SegmentBoundary> = (0..49)
+            .map(|index| boundary(index * 900_000, (index + 1) * 900_000))
+            .collect();
+        let count = |hundredths: i64| {
+            let gaps: Vec<AudioGap> = (0..49)
+                .map(|index| AudioGap {
+                    from: Rational::new(10 * index + 2, 1),
+                    to: Rational::new(100 * (10 * index + 2) + hundredths, 100).unwrap(),
+                })
+                .collect();
+            let cuts = cuts_with(&pieces, &gaps).unwrap();
+            assert!(cuts[1..].iter().all(Vec::is_empty));
+            cuts[0].clone()
         };
-        late("129.75").unwrap();
-        assert_eq!(
-            late("129.76").unwrap_err(),
-            ExportErrorCode::AudioGapTooLong
-        );
+        assert_eq!(count(125), [cut("2.25", "3")]);
+        assert_eq!(count(124), []);
     }
 
     #[test]
-    fn only_the_longest_gap_of_each_segment_counts() {
-        // One chain held the silence of one gap at a time (ADR 014 measurement 28): 306 dropouts
-        // of 0.25 s in an hour took 27 MiB, and two gaps of 40 s 43 ms apart took the memory of
-        // one.
-        let mut dropouts = vec![audio_gap(None, "0")];
-        for index in 1..=300 {
-            let end = Rational::new(12 * index, 1).unwrap();
-            dropouts.push(AudioGap {
-                from: Some(end.sub(Rational::new(1, 4).unwrap()).unwrap()),
-                to: end,
-            });
-        }
-        let hour = [seconds_boundary("5", "3605")];
-        plan_gaps(ExportStreams::VideoAndAudio, Some("0"), &hour, &dropouts).unwrap();
-        let close = [
-            audio_gap(None, "0"),
-            audio_gap(Some("10"), "50"),
-            audio_gap(Some("50.02"), "90.02"),
-        ];
-        let segment = [seconds_boundary("5", "100")];
-        plan_gaps(ExportStreams::VideoAndAudio, Some("0"), &segment, &close).unwrap();
-        // A longer gap among them goes over the bound alone.
-        let mut longer = close.to_vec();
-        longer.push(audio_gap(Some("91"), "152"));
-        assert_eq!(
-            plan_gaps(
+    fn the_start_of_the_probe_counts_only_when_the_read_found_no_frame() {
+        let segment = [seconds_boundary("0", "90")];
+        let read = |start: Option<&str>, gaps: &[AudioGap], end: Option<&str>| {
+            let plan = plan_read(
                 ExportStreams::VideoAndAudio,
-                Some("0"),
-                &[seconds_boundary("5", "160")],
-                &longer
-            )
-            .unwrap_err(),
-            ExportErrorCode::AudioGapTooLong
-        );
-        // The longest gap counts wherever it lies in the segment.
-        assert_eq!(
-            plan_gaps(
-                ExportStreams::VideoAndAudio,
-                Some("0"),
                 &segment,
-                &[
-                    audio_gap(None, "0"),
-                    audio_gap(Some("10"), "71"),
-                    audio_gap(Some("72"), "80"),
-                ],
-            )
-            .unwrap_err(),
-            ExportErrorCode::AudioGapTooLong
-        );
-        // The longest gaps of two segments add up.
-        assert_eq!(
-            plan_gaps(
-                ExportStreams::VideoAndAudio,
-                Some("0"),
-                &[seconds_boundary("5", "60"), seconds_boundary("55", "100")],
-                &close
-            )
-            .unwrap_err(),
-            ExportErrorCode::AudioGapTooLong
-        );
-    }
-
-    #[test]
-    fn a_segment_counts_the_longer_of_its_late_start_and_its_longest_gap() {
-        // [59.5, 190) starts 1 s before the first sample, too close for a prefix, so its fill
-        // holds that second. One chain holds one silence at a time: a late start of 40 s with a
-        // gap of 40 s took the memory of one of them (ADR 014 measurement 28). So a gap of 59.5 s
-        // behind it fits the bound, and a gap of 60.5 s does not.
-        let plan = |to: &str| {
-            plan_gaps(
-                ExportStreams::VideoAndAudio,
-                Some("60.5"),
-                &[seconds_boundary("59.5", "190")],
-                &[audio_gap(None, "60.5"), audio_gap(Some("70"), to)],
-            )
-        };
-        plan("129.5").unwrap();
-        assert_eq!(plan("130.5").unwrap_err(), ExportErrorCode::AudioGapTooLong);
-        // The other side: a stream in the `binaural` layout gets no prefix, so [1.5, 120) holds
-        // its 59 s in front of the first sample, and a gap of 30 s behind it adds nothing.
-        let mut probe = probe_with_audio_extent(Some("60.5"), Some("200"));
-        probe.audio.as_mut().unwrap().channel_layout = Some("binaural".to_owned());
-        let late = |from: &str| {
-            plan_streams_with_gaps(
-                ExportStreams::VideoAndAudio,
-                &[seconds_boundary(from, "120")],
-                &probe,
+                &probe_with_audio_extent(start, None),
                 &sample_preset(),
                 valid_path_facts(),
-                &[audio_gap(None, "60.5"), audio_gap(Some("70"), "100")],
-            )
+                &AudioFrames {
+                    gaps: gaps.to_vec(),
+                    end: end.map(decimal),
+                    ..AudioFrames::default()
+                },
+                ExportAudioMode::Encode,
+            );
+            cuts(&plan.unwrap()).remove(0)
         };
-        assert_eq!(late("1.5").unwrap().segments[0].audio_prefix, None);
-        assert_eq!(late("0").unwrap_err(), ExportErrorCode::AudioGapTooLong);
+        let late = [cut("0.25", "79.75")];
+        // The read failed, or it found no frame: only the probe knows the start.
+        assert_eq!(read(Some("80"), &[], None), late);
+        assert_eq!(read(None, &[], None), []);
+        // The read shows the same start: one cut, not two.
+        let start = [audio_gap(None, "80")];
+        assert_eq!(read(Some("80"), &start, Some("91")), late);
+        // The read shows a start that the probe does not report.
+        assert_eq!(read(Some("0"), &start, Some("91")), late);
+        assert_eq!(read(None, &start, Some("91")), late);
+        // The read found frames in front of the start of the probe, with no gap or with another
+        // one.
+        assert_eq!(read(Some("80"), &[], Some("91")), []);
+        let inside = [audio_gap(None, "0"), audio_gap(Some("10"), "80")];
+        assert_eq!(
+            read(Some("80"), &inside, Some("91")),
+            [cut("10.25", "79.75")]
+        );
     }
 
     #[test]
-    fn the_silence_in_front_of_the_first_frame_counts_only_behind_a_known_first_sample() {
-        // A segment that starts before the first frame and has no frame in front of it in the read
-        // fills from its In point. When the probe reports no start of the stream, that frame can
-        // be the first sample, and a stream without a known start bounds no silence in front of it.
-        let gaps = [audio_gap(None, "80")];
-        let segment = [seconds_boundary("10", "90")];
-        plan_gaps(ExportStreams::VideoAndAudio, None, &segment, &gaps).unwrap();
+    fn the_cuts_start_only_above_the_bound_and_the_longest_gap_comes_first() {
+        let pieces = [seconds_boundary("5", "50"), seconds_boundary("55", "100")];
+        let gaps = |first: &str, second: &str| {
+            [
+                audio_gap(None, "0"),
+                audio_gap(Some("10"), first),
+                audio_gap(Some("60"), second),
+            ]
+        };
+        // 30 s and 30 s are exactly the bound.
         assert_eq!(
-            plan_gaps(ExportStreams::VideoAndAudio, Some("0"), &segment, &gaps).unwrap_err(),
+            cuts_with(&pieces, &gaps("40", "90")).unwrap(),
+            [vec![], vec![]]
+        );
+        // One hundredth of a second more needs a cut, and it goes to the longer gap.
+        assert_eq!(
+            cuts_with(&pieces, &gaps("40", "90.01")).unwrap(),
+            [vec![], vec![cut("60.25", "89.76")]]
+        );
+        assert_eq!(
+            cuts_with(&pieces, &gaps("40.01", "90")).unwrap(),
+            [vec![cut("10.25", "39.76")], vec![]]
+        );
+        // Of two equal gaps, the gap of the earlier piece of the export goes first, also when it is
+        // the later one in the source.
+        let equal = gaps("45", "95");
+        assert_eq!(
+            cuts_with(&pieces, &equal).unwrap(),
+            [vec![cut("10.25", "44.75")], vec![]]
+        );
+        let reversed = [pieces[1], pieces[0]];
+        assert_eq!(
+            cuts_with(&reversed, &equal).unwrap(),
+            [vec![cut("60.25", "94.75")], vec![]]
+        );
+    }
+
+    #[test]
+    fn gaps_that_add_up_to_the_bound_in_thirds_of_a_second_need_no_cut() {
+        // The gaps last 61/3 s, 61/3 s and 58/3 s, which is 60 s together.
+        let gaps = [(1, 61), (100, 61), (200, 58)].map(|(from, thirds)| AudioGap {
+            from: Rational::new(from, 1),
+            to: Rational::new(3 * from + thirds, 3).unwrap(),
+        });
+        let segments = [
+            whole_segment(0, 50),
+            whole_segment(99, 150),
+            whole_segment(199, 250),
+        ];
+        assert_eq!(cuts_with(&segments, &gaps).unwrap(), [[], [], []]);
+    }
+
+    #[test]
+    fn one_segment_can_need_several_cuts_and_they_come_in_the_order_of_time() {
+        // The gap of 70 s gets its cut first, and it lies behind the gap of 61 s. The gap of 20 s
+        // stays in the fill.
+        let gaps = [
+            audio_gap(None, "0"),
+            audio_gap(Some("10"), "71"),
+            audio_gap(Some("80"), "150"),
+            audio_gap(Some("155"), "175"),
+        ];
+        assert_eq!(
+            cuts_with(&[seconds_boundary("5", "180")], &gaps).unwrap(),
+            [[cut("10.25", "70.75"), cut("80.25", "149.75")]]
+        );
+        // A late start in front of them gets its own cut.
+        assert_eq!(
+            cuts_with(&[seconds_boundary("-20", "180")], &gaps).unwrap(),
+            [[
+                cut("-19.75", "-0.25"),
+                cut("10.25", "70.75"),
+                cut("80.25", "149.75")
+            ]]
+        );
+    }
+
+    /// `count` gaps of `length` seconds in the order of time, one second of audio in front of each,
+    /// from `start` seconds on. The second value is the end of the last gap.
+    fn regular_gaps(start: i64, count: i64, length: i64) -> (Vec<AudioGap>, i64) {
+        let step = length + 1;
+        let gaps = (0..count)
+            .map(|index| start + index * step)
+            .map(|at| whole_gap(at + 1, at + step))
+            .collect();
+        (gaps, start + count * step)
+    }
+
+    /// The segment from `from` to `to`, in whole seconds.
+    fn whole_segment(from: i64, to: i64) -> SegmentBoundary {
+        boundary(from * 90_000, to * 90_000)
+    }
+
+    #[test]
+    fn a_segment_counts_only_its_longest_gap_with_no_cut() {
+        // Ten gaps of 16 s with nine gaps of 61 s between them: the nine get a cut, and the segment
+        // then counts 16 s, not 160 s.
+        let mut gaps = vec![audio_gap(None, "0")];
+        let mut end = 0;
+        for index in 0..19 {
+            let (gap, next) = regular_gaps(end, 1, if index % 2 == 0 { 16 } else { 61 });
+            gaps.extend(gap);
+            end = next;
+        }
+        let cuts = &cuts_with(&[whole_segment(0, end + 1)], &gaps).unwrap()[0];
+        assert_eq!(cuts.len(), 9);
+        assert!(cuts
+            .iter()
+            .all(|cut| cut.end - cut.start == 60 * 48_000 + 24_000));
+
+        // 256 gaps of 31 s, one gap of 61 s and one of 30 s: the cut of the gap of 61 s is enough.
+        let (mut gaps, end) = regular_gaps(0, 256, 31);
+        gaps.push(whole_gap(end + 1, end + 62));
+        gaps.push(whole_gap(end + 63, end + 93));
+        let cuts = &cuts_with(&[whole_segment(0, end + 94)], &gaps).unwrap()[0];
+        assert_eq!(
+            cuts,
+            &[AudioCut {
+                start: (end + 1) * 48_000 + 12_000,
+                end: (end + 62) * 48_000 - 12_000
+            }]
+        );
+    }
+
+    #[test]
+    fn a_gap_at_an_in_point_gets_its_cut_first_and_counts_nothing() {
+        // 257 gaps of 31 s in one segment, and a second segment with a late start of 30 s. The sum
+        // is 31 s, because rule 1 cuts the late start.
+        let (mut gaps, end) = regular_gaps(0, 257, 31);
+        gaps.push(whole_gap(end + 1, end + 41));
+        let segments = [whole_segment(0, end + 1), whole_segment(end + 11, end + 50)];
+        let cuts = cuts_with(&segments, &gaps).unwrap();
+        assert_eq!(cuts[0], []);
+        assert_eq!(
+            cuts[1],
+            [AudioCut {
+                start: (end + 11) * 48_000 + 12_000,
+                end: (end + 41) * 48_000 - 12_000
+            }]
+        );
+    }
+
+    #[test]
+    fn rule_three_makes_at_most_256_cuts_and_the_gaps_at_the_in_points_are_not_among_them() {
+        assert_eq!(MAX_AUDIO_CUTS, 256);
+        let count = |gaps: i64, from: i64| {
+            let (gaps, end) = regular_gaps(0, gaps, 61);
+            let mut all = vec![audio_gap(None, "0")];
+            all.extend(gaps);
+            cuts_with(&[whole_segment(from, end + 1)], &all).map(|cuts| cuts[0].len())
+        };
+        assert_eq!(count(256, 0).unwrap(), 256);
+        assert_eq!(count(257, 0).unwrap_err(), ExportErrorCode::AudioGapTooLong);
+        // The late start of 10 s takes no cut of rule 3.
+        assert_eq!(count(256, -10).unwrap(), 257);
+        assert_eq!(
+            count(257, -10).unwrap_err(),
             ExportErrorCode::AudioGapTooLong
         );
-        // A frame in front of the In point shows audio in front of it, without a known start too:
-        // [50, 110) fills 50 s from its In point, and [30, 110) fills 70 s.
-        let behind_a_frame = [audio_gap(None, "0"), audio_gap(Some("5.02"), "100.011")];
-        plan_gaps(
+    }
+
+    #[test]
+    fn the_plan_does_not_look_for_fewer_cuts_at_other_gaps() {
+        // Two segments of 257 gaps of 40 s each count 80 s. The 256 cuts all go to the first one,
+        // and it still counts its last gap.
+        let two = |first: i64| {
+            let (mut gaps, middle) = regular_gaps(0, first, 40);
+            let (more, end) = regular_gaps(middle + 1, 257, 40);
+            gaps.extend(more);
+            let segments = [
+                whole_segment(0, middle + 1),
+                whole_segment(middle + 1, end + 1),
+            ];
+            cuts_with(&segments, &gaps)
+                .map(|cuts| cuts.iter().map(|cuts| cuts.len()).collect::<Vec<_>>())
+        };
+        assert_eq!(two(257).unwrap_err(), ExportErrorCode::AudioGapTooLong);
+        assert_eq!(two(256).unwrap(), [256, 0]);
+    }
+
+    #[test]
+    fn every_segment_of_the_largest_export_can_start_late() {
+        // Segment `i` starts 2 s behind the start of a gap of 5 s, so 3 s of the gap are inside it.
+        let count = i64::try_from(MAX_EXPORT_PIECES).unwrap();
+        let gaps: Vec<AudioGap> = (0..count)
+            .map(|index| whole_gap(10 * index - 2, 10 * index + 3))
+            .collect();
+        let segments: Vec<SegmentBoundary> = (0..count)
+            .map(|index| whole_segment(10 * index, 10 * index + 5))
+            .collect();
+        for (index, cuts) in (0..).zip(cuts_with(&segments, &gaps).unwrap()) {
+            let start = 10 * index * 48_000;
+            assert_eq!(
+                cuts,
+                [AudioCut {
+                    start: start + 12_000,
+                    end: start + 3 * 48_000 - 12_000
+                }]
+            );
+        }
+    }
+
+    /// The cuts of one segment from `from` to `to` seconds at `rate` Hz, with the gaps `gaps`.
+    fn cuts_at(rate: u32, from: &str, to: &str, gaps: &[AudioGap]) -> Vec<(i64, i64)> {
+        let mut probe = probe_with_audio_extent(None, None);
+        probe.audio.as_mut().unwrap().sample_rate = Some(rate);
+        let plan = plan_streams_with_gaps(
             ExportStreams::VideoAndAudio,
-            None,
-            &[seconds_boundary("0", "5"), seconds_boundary("50", "110")],
-            &behind_a_frame,
-        )
-        .unwrap();
-        assert_eq!(
-            plan_gaps(
-                ExportStreams::VideoAndAudio,
-                None,
-                &[seconds_boundary("30", "110")],
-                &behind_a_frame,
-            )
-            .unwrap_err(),
-            ExportErrorCode::AudioGapTooLong
-        );
-        // A gap behind a frame of the segment counts without a known start.
-        assert_eq!(
-            plan_gaps(
-                ExportStreams::VideoAndAudio,
-                None,
-                &segment,
-                &[audio_gap(None, "10"), audio_gap(Some("15"), "80")],
-            )
-            .unwrap_err(),
-            ExportErrorCode::AudioGapTooLong
-        );
-        // A stream that holds no packets is read by no chain, so its gaps count nothing.
-        let mut probe = probe_with_audio_extent(Some("0"), Some("200"));
-        probe.audio.as_mut().unwrap().holds_no_packets = true;
-        plan_streams_with_gaps(
-            ExportStreams::VideoAndAudio,
-            &segment,
+            &[seconds_boundary(from, to)],
             &probe,
             &sample_preset(),
             valid_path_facts(),
-            &[audio_gap(Some("15"), "80")],
+            gaps,
+        );
+        plan.unwrap().segments[0]
+            .audio_cuts
+            .iter()
+            .map(|cut| (cut.start, cut.end))
+            .collect()
+    }
+
+    #[test]
+    fn a_cut_takes_whole_ticks_and_leaves_at_least_the_margin_of_the_gap() {
+        // At 44100 Hz, the In point at 0.001 s is tick 44, and a quarter of a second is 11025
+        // ticks.
+        let late = [audio_gap(None, "61")];
+        assert_eq!(cuts_at(44_100, "0.001", "62", &late), [(11_069, 2_679_075)]);
+        // The start of a cut rounds up, and its end rounds down: 10.0001 s is tick 441004.41, and
+        // 99.7501 s is tick 4398979.41.
+        let inside = [audio_gap(Some("10.0001"), "100.0001")];
+        assert_eq!(
+            cuts_at(44_100, "5", "110", &inside),
+            [(441_005 + 11_025, 4_398_979)]
+        );
+        // Below zero in the same directions: -90.0005 s is tick -3969022.05, and -20.2505 s is tick
+        // -893047.05.
+        let negative = [audio_gap(Some("-90.0005"), "-20.0005")];
+        assert_eq!(
+            cuts_at(44_100, "-100", "0", &negative),
+            [(-3_969_022 + 11_025, -893_048)]
+        );
+        // A quarter of a second rounds down to whole ticks: 5512 at 22050 Hz.
+        assert_eq!(cuts_at(22_050, "0", "62", &late), [(5_512, 1_339_537)]);
+        // At 2 Hz the margin is no whole tick, so the cut of a late start would start at the In
+        // point. The segment then has no cut, and its silence of 122 samples counts nothing.
+        assert_eq!(cuts_at(2, "0", "62", &late), []);
+        // At 1 Hz, this cut would end at the Out point, tick 62.
+        let to_the_end = [audio_gap(Some("1"), "62.3")];
+        assert_eq!(cuts_at(1, "0", "62.4", &to_the_end), []);
+    }
+
+    #[test]
+    fn a_gap_whose_cut_would_have_no_length_does_not_count() {
+        // 50 pieces at 1 Hz, each with a gap of 1.4 s that starts half a second behind its In
+        // point. A cut would start and end at the first tick behind the In point. The gaps add up
+        // to 70 s, but none is a long gap.
+        let pieces: Vec<SegmentBoundary> = (0..50)
+            .map(|index| whole_segment(10 * index, 10 * index + 10))
+            .collect();
+        let gaps: Vec<AudioGap> = (0..50)
+            .map(|index| AudioGap {
+                from: Rational::new(20 * index + 1, 2),
+                to: Rational::new(100 * index + 19, 10).unwrap(),
+            })
+            .collect();
+        let mut probe = probe_with_audio_extent(None, None);
+        probe.audio.as_mut().unwrap().sample_rate = Some(1);
+        let plan = plan_streams_with_gaps(
+            ExportStreams::VideoAndAudio,
+            &pieces,
+            &probe,
+            &sample_preset(),
+            valid_path_facts(),
+            &gaps,
+        );
+        assert!(cuts(&plan.unwrap()).iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn a_cut_counts_on_the_timeline_of_the_container() {
+        // An MPEG-TS source whose container starts at 1.4 s. The In point, the gap and the cut are
+        // all on that timeline, and none of them moves by the start of the container.
+        let mut probe = probe_with_audio_extent(Some("1.4"), Some("200"));
+        probe.format_start_time = Some(decimal("1.4"));
+        let plan = plan_streams_with_gaps(
+            ExportStreams::VideoAndAudio,
+            &[seconds_boundary("1.4", "111.4")],
+            &probe,
+            &sample_preset(),
+            valid_path_facts(),
+            &[audio_gap(None, "1.4"), audio_gap(Some("11.4"), "101.4")],
         )
         .unwrap();
+        assert_eq!(plan.segments[0].audio_in_tick, Some(67_200));
+        assert_eq!(cuts(&plan), [[cut("11.65", "101.15")]]);
+    }
+
+    #[test]
+    fn a_stream_that_holds_no_packets_gets_no_cut() {
+        // No chain reads such a stream.
+        let mut probe = probe_with_audio_extent(Some("80"), Some("200"));
+        probe.audio.as_mut().unwrap().holds_no_packets = true;
+        for gaps in [&[][..], &[audio_gap(Some("5"), "80")]] {
+            let plan = plan_streams_with_gaps(
+                ExportStreams::VideoAndAudio,
+                &[seconds_boundary("0", "90")],
+                &probe,
+                &sample_preset(),
+                valid_path_facts(),
+                gaps,
+            );
+            assert_eq!(cuts(&plan.unwrap()), [[]]);
+        }
     }
 
     // -- an audio stream that holds no packets -----------------------------------------------
@@ -4004,10 +4071,11 @@ mod tests {
     }
 
     #[test]
-    fn the_extent_changes_nothing_in_an_audio_only_plan_inside_the_bound() {
-        // An audio-only plan reads the extent only for the bound on the leading silence. Inside
-        // that bound, a source whose audio starts late and ends inside the segment plans the
-        // same ticks and the same expected audio as a source whose probe reports no extent.
+    fn the_extent_changes_nothing_in_an_audio_only_plan_with_no_long_gap() {
+        // An audio-only plan reads the extent only for a long gap at the In point (`long_gaps`).
+        // The start at 0.3 s gives no long gap, so a source whose audio starts there and ends
+        // inside the segment plans the same ticks and the same expected audio as a source whose
+        // probe reports no extent.
         let segments = [seconds_boundary("0", "2")];
         let plan = |probe: &MediaProbe| {
             plan_streams(
@@ -4177,10 +4245,10 @@ mod tests {
             assert_eq!(plan.audio_copy_refusal, None);
             assert_eq!(plan.audio, None);
             assert_eq!(plan.video.is_some(), streams.writes_video());
-            // No chain reads the audio, so no segment has ticks or a prefix.
+            // No chain reads the audio, so no segment has ticks or a cut.
             assert_eq!(plan.segments[0].audio_in_tick, None);
             assert_eq!(plan.segments[0].audio_out_tick, None);
-            assert_eq!(plan.segments[0].audio_prefix, None);
+            assert_eq!(plan.segments[0].audio_cuts, []);
             assert_eq!(plan.total_duration, decimal("5"));
         }
     }
@@ -4203,12 +4271,56 @@ mod tests {
         assert_eq!(encode.copied_audio, None);
         assert_eq!(encode.audio_copy_refusal, None);
         assert!(encode.audio.is_some());
-        // The fine gaps, the end and the longest frame change nothing in an encode.
+        // The fine gaps and the longest frame change nothing in an encode. The end stays, because
+        // it says that the read found a frame, so that the plan takes the gaps of the read
+        // (`long_gaps`).
         let gaps_only = AudioFrames {
             gaps: covered().gaps,
+            end: covered().end,
             ..AudioFrames::default()
         };
         assert_eq!(encode, plan(&gaps_only));
+    }
+
+    #[test]
+    fn a_copy_across_a_long_gap_is_an_encode_with_the_cut_and_the_times_of_no_gap() {
+        let segments = [seconds_boundary("5", "95")];
+        let with_the_gap = read("4.99", &[("10", "80")], "95.01");
+        for streams in [ExportStreams::VideoAndAudio, ExportStreams::AudioOnly] {
+            assert_refused(
+                CopyRefusal::Gap,
+                streams,
+                &segments,
+                &copy_probe(),
+                &sample_preset(),
+                &with_the_gap,
+            );
+            let plan = copy_of(
+                streams,
+                &segments,
+                &copy_probe(),
+                &sample_preset(),
+                &with_the_gap,
+            );
+            assert_eq!(cuts(&plan), [[cut("10.25", "79.75")]]);
+            let no_gap = plan_read(
+                streams,
+                &segments,
+                &copy_probe(),
+                &sample_preset(),
+                valid_path_facts(),
+                &read("4.99", &[], "95.01"),
+                ExportAudioMode::Encode,
+            )
+            .unwrap();
+            assert_eq!(cuts(&no_gap), [[]]);
+            // Without the cut and the reason, the two plans are the same: the duration, the frames
+            // and the ticks too.
+            let mut uncut = plan;
+            uncut.segments[0].audio_cuts.clear();
+            uncut.audio_copy_refusal = None;
+            assert_eq!(uncut, no_gap, "{streams:?}");
+        }
     }
 
     #[test]
@@ -4582,13 +4694,19 @@ mod tests {
     // -- several sources (ADR 053) ----------------------------------------------------------
 
     #[cfg(windows)]
-    const SOURCES: [&str; 3] = [
+    const SOURCES: [&str; 4] = [
         r"C:\media\source.mp4",
         r"C:\media\second.mov",
         r"C:\media\third.mkv",
+        r"C:\media\fourth.mkv",
     ];
     #[cfg(not(windows))]
-    const SOURCES: [&str; 3] = ["/media/source.mp4", "/media/second.mov", "/media/third.mkv"];
+    const SOURCES: [&str; 4] = [
+        "/media/source.mp4",
+        "/media/second.mov",
+        "/media/third.mkv",
+        "/media/fourth.mkv",
+    ];
 
     /// The path facts of [`valid_path_facts`], with every path of [`SOURCES`] a file of its own.
     fn several_path_facts() -> HashMap<PathBuf, PathFacts> {
@@ -4652,14 +4770,26 @@ mod tests {
         pieces: &[SegmentBoundary],
         preset: &Preset,
     ) -> Result<ExportPlan, ExportErrorCode> {
-        let frames = AudioFrames::default();
+        let frames = vec![AudioFrames::default(); probes.len()];
+        plan_sources_reading(streams, probes, &frames, pieces, preset)
+    }
+
+    /// [`plan_sources`] after the reads `frames` of the audio frames, one for each source.
+    fn plan_sources_reading(
+        streams: ExportStreams,
+        probes: &[MediaProbe],
+        frames: &[AudioFrames],
+        pieces: &[SegmentBoundary],
+        preset: &Preset,
+    ) -> Result<ExportPlan, ExportErrorCode> {
         let sources: Vec<PlanSource<'_>> = probes
             .iter()
+            .zip(frames)
             .zip(SOURCES)
-            .map(|(probe, path)| PlanSource {
+            .map(|((probe, audio_frames), path)| PlanSource {
                 path: Path::new(path),
                 probe,
-                audio_frames: &frames,
+                audio_frames,
             })
             .collect();
         build_plan(
@@ -4674,6 +4804,175 @@ mod tests {
             },
             inspect_from(several_path_facts()),
         )
+    }
+
+    #[test]
+    fn the_cuts_count_in_the_ticks_of_their_source_and_compare_in_seconds() {
+        // The gap of 40 s at 44100 Hz has fewer ticks than the gap of 39 s at 48000 Hz, but it is
+        // longer, so it gets the cut. The third source has no audio stream, and no cut.
+        let source = |rate: u32| MediaProbe {
+            audio: Some(audio_stream(1, rate, 2, None)),
+            ..sample_probe()
+        };
+        let read = |to: i64| AudioFrames {
+            gaps: vec![whole_gap(10, to)],
+            end: Rational::new(100, 1),
+            ..AudioFrames::default()
+        };
+        let probes = [source(48_000), source(44_100), sample_probe()];
+        let frames = [read(49), read(50), AudioFrames::default()];
+        let seconds = 90_000;
+        let pieces = [
+            piece(0, 0, 60 * seconds),
+            piece(1, 0, 60 * seconds),
+            piece(2, 0, 60 * seconds),
+        ];
+        for streams in [ExportStreams::VideoAndAudio, ExportStreams::AudioOnly] {
+            let plan =
+                plan_sources_reading(streams, &probes, &frames, &pieces, &sample_preset()).unwrap();
+            assert_eq!(
+                cuts(&plan),
+                [
+                    vec![],
+                    vec![AudioCut {
+                        start: 10 * 44_100 + 11_025,
+                        end: 50 * 44_100 - 11_025
+                    }],
+                    vec![]
+                ],
+                "{streams:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sum_of_the_gaps_of_sources_with_other_rates_does_not_overflow() {
+        // Each source has frames of 1024 samples at 0 s, at 6 s and at `last`, and one piece from
+        // 1 s to 2 s behind `last`. With `last` at 9 s, the exact sum of the gaps in front of the
+        // last frames is 31627303718152802524/2654484485759879997 s, about 11.9 s. Its numerator
+        // does not fit in an `i64`.
+        let rates = [47_999, 48_001, 48_002, 48_003];
+        let probes = rates.map(|rate| MediaProbe {
+            audio: Some(audio_stream(1, rate, 2, None)),
+            ..sample_probe()
+        });
+        let cuts_with_the_last_frame_at = |last: i64| {
+            let frames = rates.map(|rate| {
+                let whole = |seconds: i64| Rational::new(seconds, 1).unwrap();
+                let frame = Rational::new(1024, i64::from(rate)).unwrap();
+                let end_of_frame = |start: i64| whole(start).add(frame);
+                AudioFrames {
+                    gaps: vec![
+                        audio_gap(None, "0"),
+                        AudioGap {
+                            from: end_of_frame(0),
+                            to: whole(6),
+                        },
+                        AudioGap {
+                            from: end_of_frame(6),
+                            to: whole(last),
+                        },
+                    ],
+                    end: end_of_frame(last),
+                    ..AudioFrames::default()
+                }
+            });
+            let pieces = [0, 1, 2, 3].map(|source| piece(source, 90_000, (last + 2) * 90_000));
+            let plan = plan_sources_reading(
+                ExportStreams::VideoAndAudio,
+                &probes,
+                &frames,
+                &pieces,
+                &sample_preset(),
+            );
+            cuts(&plan.unwrap())
+        };
+        // The gap at the In point of each piece gets its cut, from 1.25 s to 5.75 s.
+        let mut expected = rates.map(i64::from).map(|rate| {
+            vec![AudioCut {
+                start: rate + rate / 4,
+                end: 23 * rate / 4,
+            }]
+        });
+        assert_eq!(cuts_with_the_last_frame_at(9), expected);
+        // With `last` at 26 s, the four gaps add up to 79.9 s. The gap of the highest rate is the
+        // longest one, because its frame is the shortest, and its cut is enough.
+        expected[3].push(AudioCut {
+            start: 6 * 48_003 + 1024 + 48_003 / 4,
+            end: 103 * 48_003 / 4,
+        });
+        assert_eq!(cuts_with_the_last_frame_at(26), expected);
+    }
+
+    #[test]
+    fn the_cuts_of_rule_three_count_for_the_whole_export() {
+        // One piece of each of two sources. Each piece counts 61 s until all of its gaps have a
+        // cut.
+        let source = MediaProbe {
+            audio: Some(audio_stream(1, 48_000, 2, None)),
+            ..sample_probe()
+        };
+        let probes = [source.clone(), source];
+        let counts = |second: i64| {
+            let reads = [128, second].map(|count| regular_gaps(0, count, 61));
+            let pieces = [0, 1].map(|source| piece(source, 0, (reads[source].1 + 1) * 90_000));
+            let frames = reads.map(|(gaps, end)| AudioFrames {
+                gaps,
+                end: Rational::new(end + 1, 1),
+                ..AudioFrames::default()
+            });
+            plan_sources_reading(
+                ExportStreams::VideoAndAudio,
+                &probes,
+                &frames,
+                &pieces,
+                &sample_preset(),
+            )
+            .map(|plan| [0, 1].map(|piece| cuts(&plan)[piece].len()))
+        };
+        assert_eq!(counts(128).unwrap(), [128, 128]);
+        assert_eq!(counts(129).unwrap_err(), ExportErrorCode::AudioGapTooLong);
+    }
+
+    #[test]
+    fn a_cut_needs_no_special_rate_or_layout() {
+        // The first piece holds the whole gap, and the second one starts inside it. The silence
+        // prefix that the cut at an In point replaces had exceptions for these rates and layouts
+        // (ADR 014 measurement 27).
+        let segments = [seconds_boundary("5", "90"), seconds_boundary("75", "90")];
+        let gaps = [audio_gap(None, "0"), audio_gap(Some("10"), "80")];
+        for (rate, channels, layout) in [
+            (352_800, 2, "stereo"),
+            (48_000, 2, "binaural"),
+            (48_000, 4, "ambisonic 1"),
+        ] {
+            let probe = MediaProbe {
+                audio: Some(audio_stream(1, rate, channels, Some(layout))),
+                ..sample_probe()
+            };
+            let rate = i64::from(rate);
+            for streams in [ExportStreams::VideoAndAudio, ExportStreams::AudioOnly] {
+                let plan = plan_streams_with_gaps(
+                    streams,
+                    &segments,
+                    &probe,
+                    &sample_preset(),
+                    valid_path_facts(),
+                    &gaps,
+                );
+                let cut_from = |second: i64| {
+                    [AudioCut {
+                        start: second * rate + rate / 4,
+                        end: 80 * rate - rate / 4,
+                    }]
+                };
+                assert_eq!(
+                    cuts(&plan.unwrap()),
+                    [cut_from(10), cut_from(75)],
+                    "{rate} Hz, {layout}, {streams:?}"
+                );
+            }
+        }
     }
 
     /// The canvas and the fit of each source of a plan of one piece of each of `probes`.
