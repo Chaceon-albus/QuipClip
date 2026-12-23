@@ -92,8 +92,8 @@ export interface SubtitlesWindowSender {
   /**
    * Sends the list now when it changed after the last one. Gives a revision: that list and each later one
    * have the facts of now, or newer ones. While an open runs, a changed list goes at the end of the open.
-   * When the sender knows of no open window, it sends nothing and gives 0. It learns of the close of the window
-   * from the answer to its next message, so until then it gives a revision whose list no window takes.
+   * When the sender knows of no open window, it sends nothing and gives 0. After the user closed the window,
+   * it can give another number until the answer to a message says that no window is open.
    */
   readonly sendNow: () => number;
 }

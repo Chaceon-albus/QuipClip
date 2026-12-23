@@ -644,15 +644,20 @@ describe("the field", () => {
     const { state, type, scrollTo, settle, showCursor, showCurrent, top } = setUp(
       testList([testGroup("a", testRows(300))], { revision: 7 }),
     );
-    showCurrent(35);
+    showCurrent(50);
     scrollTo(20);
     settle();
     type(21, "new");
-    // The new height brings the current subtitle into view, and that is no scroll (ADR 091).
-    showCursor(0, (sizes) => {
-      sizes.height = 20 * ROW_HEIGHT;
+    const lastLine = 11 * ROW_HEIGHT;
+    // This scroll does not bring the current subtitle into view.
+    showCursor(lastLine, ({ heights }) => heights.set(21, 12 * ROW_HEIGHT));
+    expect(top()).toBe(23);
+    expect(state().follows).toBe(false);
+    // The new height does, and that is no scroll (ADR 091).
+    showCursor(lastLine, (sizes) => {
+      sizes.height = 45 * ROW_HEIGHT;
     });
-    expect(top()).toBe(20);
+    expect(top()).toBe(23);
     expect(state().follows).toBe(false);
   });
 
@@ -716,6 +721,26 @@ describe("the field", () => {
     expect(top()).toBe(57.5);
   });
 
+  it("does not end the following when it comes back at the end of the scroll", () => {
+    const { state, type, scrollTo, settle, resize, showCurrent, top } = setUp(
+      testList([testGroup("a", testRows(300))], { revision: 7 }),
+    );
+    showCurrent(35);
+    scrollTo(0);
+    settle();
+    type(5, "new");
+    scrollTo(20);
+    scrollTo(32.5);
+    expect(state()).toMatchObject({ follows: true, field: { isSaving: false } });
+    resize((sizes) => {
+      // The end of the scroll is the first to see the new height, which takes the row out of the document.
+      sizes.height += 16;
+      settle();
+    });
+    expect(top()).toBe(5);
+    expect(state().follows).toBe(true);
+  });
+
   it("holds the scroll to the current subtitle until it closes", () => {
     const { controller, press, top, showCurrent } = setUp(
       testList([testGroup("a", testRows(100))], { revision: 7 }),
@@ -757,6 +782,54 @@ describe("a new list while the field is open", () => {
     show([a, c, b]);
     expect(state()).toMatchObject({ field: { row: 106 }, current, follows });
   });
+
+  it("does not follow again for a subtitle that is not current any more", () => {
+    const [a, b] = [testGroup("a", testRows(100)), testGroup("b", testRows(100))];
+    const { controller, state, type, press, show, showCurrent, scrollTo, settle, top } =
+      setUp(testList([a, b], { revision: 7 }));
+    showCurrent(109);
+    type(100, "new");
+    scrollTo(88);
+    settle();
+    expect(state()).toMatchObject({ follows: false, field: { row: 100 } });
+    // The row that is current now comes before its list.
+    controller.showCurrent({ revision: 8, row: 10 });
+    show([b, a]);
+    expect(top()).toBe(0);
+    expect(state()).toMatchObject({ current: 10, follows: false, field: { row: 0 } });
+    press("Escape", "field");
+    expect(top()).toBe(0);
+  });
+
+  it.each([
+    ["lost", "one\ntwo\nthree", ROW_HEIGHT, true],
+    ["got", "one", ROW_HEIGHT + 40, false],
+  ])(
+    "follows by the height of the field when the text %s two lines",
+    (_, text, height, follows) => {
+      const [a, b] = [
+        testGroup("a", testRows(100)),
+        testGroup(
+          "b",
+          testRows(100).map((row, index) => (index === 0 ? { ...row, text } : row)),
+        ),
+      ];
+      const { state, type, show, showCurrent, scrollTo, settle, resize, top } = setUp(
+        testList([a, b], { revision: 7 }),
+      );
+      // The last row in view when the field is at the top and has one line.
+      showCurrent(109);
+      type(100, "new");
+      scrollTo(88);
+      settle();
+      expect(state()).toMatchObject({ follows: false, field: { row: 100 } });
+      // The new list has only the saved text, so its first heights are not those of the field.
+      resize(({ heights }) => heights.set(0, height));
+      show([b, a]);
+      expect(top()).toBe(0);
+      expect(state()).toMatchObject({ current: 9, follows, field: { row: 0 } });
+    },
+  );
 
   it("keeps the field on its cue with the typed text, also when the text of the cue changed", async () => {
     const { controller, state, type, show, calls, answer, texts } = setUp();

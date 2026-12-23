@@ -54,8 +54,9 @@ export interface SubtitleFollow {
    */
   readonly lookAgain: () => void;
   /**
-   * Reports that the list scrolled to show the field of a row (ADR 095). Such a scroll can bring the
-   * current row into view, and the list then follows again. It never ends the following.
+   * Reports that the list is measured after it scrolled to show the field of a row (ADR 095). Such a
+   * scroll can bring the current row into view, and the list then follows again. It never ends the
+   * following.
    */
   readonly fieldShown: () => void;
   /** Reports a move or a press of the pointer in the list. */
@@ -107,8 +108,7 @@ export function createSubtitleFollow({
 
   /**
    * This look does not wait for the measured heights. In a scroll, the list looks again when it is
-   * measured (`lookAgain`). After a key and after a scroll to a field, no second look comes, so an
-   * estimate can decide.
+   * measured (`lookAgain`). After a key, no second look comes, so an estimate can decide.
    */
   const userMoved = (): void => {
     const view = rowView();

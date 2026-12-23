@@ -410,16 +410,25 @@ export function createSubtitlesWindowController({
   });
   /** True from the move of the list back to the row of the field until the list is measured again. */
   let isGoingBack = false;
+  /** True from a scroll to a part of the field until the list is measured again. */
+  let isFieldShown = false;
   viewport.watch((event) => {
     switch (event) {
       case "moved":
         follow.userMoved();
         break;
       case "stopped":
-        follow.lookAgain();
+        // The list can go back to the field at the same moment. Then the look comes when it is measured.
+        if (!isFieldShown) {
+          follow.lookAgain();
+        }
         break;
       case "measured":
         isGoingBack = false;
+        if (isFieldShown) {
+          isFieldShown = false;
+          follow.fieldShown();
+        }
         if (viewport.isScrolling()) {
           follow.lookAgain();
         } else {
@@ -471,7 +480,7 @@ export function createSubtitlesWindowController({
   /** Shows the part of the row of the field from `start` to `end` pixels below its top. */
   const showPartOfField = (row: number, start: number, end: number): void => {
     if (viewport.revealPart(row, start, end)) {
-      follow.fieldShown();
+      isFieldShown = true;
     }
   };
 
@@ -523,7 +532,6 @@ export function createSubtitlesWindowController({
       ...state,
     });
     if (field?.isSaving === false && fieldRow !== null && !isInDocument(fieldRow)) {
-      // Only now, because this can look at the current row, which has its number in `next` now.
       bringFieldBack(fieldRow);
     }
   };
