@@ -4,7 +4,7 @@
 - Date: 2026-12-18
 - Deciders: capric98
 - Amends: ADR 017, ADR 018, ADR 026, ADR 038, ADR 057, ADR 061, ADR 074
-- Amended by: ADR 091, ADR 092
+- Amended by: ADR 091, ADR 092, ADR 094
 
 ## Context
 
@@ -877,7 +877,9 @@ A cancel of the dialog gives `canceled`. A destination that `fsutil` refuses as 
   not show. So `canceled` stands for both, and the page shows nothing for both.
 - `permissionDenied` has a detail only when the system gave the error, as in the other commands
   that write a file. `writeFailed` always has its detail.
-- One save runs at a time. A second click or menu action does nothing while a save runs.
+- One save runs at a time. A second click or menu action does nothing while a save runs. (Changed on
+  2026-12-23.) By ADR 094, the subtitle window can also save, and as JSON too. Rust then refuses a
+  second save with `busy`.
 - After a save, the dialog Recognize Speech names the file while it shows the outcome of the
   recognition whose result was saved. A save from a menu shows no message, as Save As does. A
   cancel shows nothing. A failure opens a dialog with the message and the detail, also when the

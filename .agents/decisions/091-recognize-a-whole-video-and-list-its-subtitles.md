@@ -4,7 +4,7 @@
 - Date: 2026-12-21
 - Deciders: capric98
 - Amends: ADR 002, ADR 026, ADR 038, ADR 052, ADR 074, ADR 082, ADR 084, ADR 085
-- Amended by: ADR 092
+- Amended by: ADR 092, ADR 094
 
 ## Context
 
@@ -101,6 +101,9 @@ The result of a source is the result with the key that the source has now. So:
   none. After a change back, it has its first result again.
 - Two clips of one source have the same result.
 
+(Changed on 2026-12-23.) An import of a subtitle file also gives a result (ADR 094). That result has
+no engine and no language.
+
 A new recognition of the same key that works replaces its result. A recognition that fails or that
 the user cancels keeps it. The open of a project, the Continue of an autosave entry and Clear
 Timeline remove all results, as ADR 085 says. The removal of a clip keeps the result, so an Undo
@@ -193,7 +196,8 @@ The transport bar has a Subtitles button directly after Export Frame, on macOS o
 2026-12-22.) Windows has the button too (ADR 092). It is enabled
 when a source of a clip on the timeline has a result with a cue. When it is disabled, its tooltip
 says that the user can recognize the speech from the menu of a video. A click opens the subtitle
-window, or brings the open one forward. The button has no key.
+window, or brings the open one forward. The button has no key. (Changed on 2026-12-23.) By ADR 094,
+the button is always enabled, because the window can import subtitles.
 
 ### The subtitle window
 
@@ -215,6 +219,9 @@ that pin its commands and its permissions. These rules differ:
 - A close request closes it at once, because it holds nothing that the user can lose.
 - Rust destroys it when the main window is destroyed, and when the page of the main window loads
   again.
+
+(Changed on 2026-12-23.) ADR 094 adds a bar above the list, with an import and an export of the
+subtitles. The page then asks the main window through three commands of that record.
 
 **The list.** The window shows the clips that have a result with a cue, in the order of the
 timeline. Each row has the time on the timeline to which its jump goes, in the timecode format of
