@@ -5,6 +5,7 @@
 - Deciders: capric98
 - Amends: ADR 014, ADR 016, ADR 036, ADR 043, ADR 046, ADR 048, ADR 049, ADR 050, ADR 053, ADR 054, ADR 055,
   ADR 091
+- Amended by: ADR 097
 
 ## Context
 
@@ -303,7 +304,8 @@ one frame behind the In point counts in the same way. A copy can have no packet 
 - The rate, the format or the layout of the audio can change inside a piece. The audio behind the change then
   comes too late, and the piece gets too long (measurement 13). Each export of such a piece has this fault
   today. But the plan refused the piece when it also had a gap of more than 60 s. Now it accepts the piece.
-- The preparation of a long recording takes as long as the reads of its marked parts. When the audio ends
+- The preparation of a long recording takes as long as the reads of its marked parts. The interface shows
+  the progress of these reads (ADR 097). When the audio ends
   before an Out point, ffprobe reads to the end of the file (ADR 014). Each range that starts inside a gap
   reads that gap again. Before, the read ended after 30 s, and the export went on without the gaps.
 - An ffprobe that hangs holds the queue for the whole limit of the read, which is about 17 minutes for a file

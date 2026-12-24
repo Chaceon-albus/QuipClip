@@ -118,6 +118,7 @@ document summarizes them and shows how the parts fit together.
 | [`094-import-and-export-subtitles-in-the-subtitle-window.md`](../.agents/decisions/094-import-and-export-subtitles-in-the-subtitle-window.md)                           | The subtitle window imports SRT and JSON files, and exports to both formats                |
 | [`095-edit-the-subtitles-in-the-subtitle-window.md`](../.agents/decisions/095-edit-the-subtitles-in-the-subtitle-window.md)                                             | The user edits and deletes subtitles in the list, with the Undo of the timeline            |
 | [`096-cut-a-piece-at-its-long-audio-gaps.md`](../.agents/decisions/096-cut-a-piece-at-its-long-audio-gaps.md)                                                           | The plan cuts the audio of a piece at long gaps, so silence does not fill the memory       |
+| [`097-show-the-check-of-the-audio-while-a-job-prepares.md`](../.agents/decisions/097-show-the-check-of-the-audio-while-a-job-prepares.md)                               | A job that prepares shows how far the check of its audio is                                |
 
 ## Shape
 

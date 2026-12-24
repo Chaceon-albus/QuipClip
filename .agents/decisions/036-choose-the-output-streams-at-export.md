@@ -4,7 +4,7 @@
 - Date: 2026-10-02
 - Deciders: capric98
 - Amends: ADR 014, ADR 016, ADR 023, ADR 024, ADR 025
-- Amended by: ADR 043, ADR 048, ADR 061, ADR 087, ADR 096
+- Amended by: ADR 043, ADR 048, ADR 061, ADR 087, ADR 096, ADR 097
 
 ## Context
 
@@ -78,7 +78,8 @@ the same three values, and a test compares them with the Rust names.
 
 An audio-only progress block has no `frame` key. The start payload therefore holds no
 `expectedFrames`, the run sends no progress event, and the interface shows an indeterminate
-progress for the whole encode (ADR 025).
+progress for the whole encode (ADR 025). (Added on 2026-12-23: while the export prepares, it shows
+the percent of the check of the audio, ADR 097.)
 
 The success check reads the output file. After FFmpeg exits with status 0:
 
@@ -208,7 +209,8 @@ Audio group and the size estimate follow the copy. The blocker and the marks of 
   when the audio of the source reaches none of its segments. The plan does not refuse it, as it
   does not refuse the same segments with video.
 
-- An audio-only export has no progress percentage, no speed and no time estimate.
+- An audio-only export has no progress percentage, no speed and no time estimate. (Changed on
+  2026-12-23: this is so for the encode, ADR 097.)
 - A loss of audio shorter than 0.10 s plus the overhang of the output passes the check: about
   0.10 s in `.m4a`, and up to about 0.42 s for `aac_at` in `.mka` at 8 kHz.
 - `libmp3lame` in `.m4a` fails at 8 kHz and 11.025 kHz, and `aac_at` fails at 96 kHz and 192 kHz.

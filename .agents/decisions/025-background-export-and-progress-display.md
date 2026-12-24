@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-09-22
 - Deciders: capric98
-- Amended by: ADR 036, ADR 049, ADR 051
+- Amended by: ADR 036, ADR 049, ADR 051, ADR 097
 
 ## Context
 
@@ -218,6 +218,10 @@ only (ADR 002).
 (Changed on 2026-10-02.) An audio-only export (ADR 036) has no `expectedFrames`, and its progress
 blocks carry no `frame`, so the run sends no progress event. Its bar is indeterminate for the whole
 encode, and the interface shows no speed and no time estimate.
+
+(Added on 2026-12-23.) While an export prepares, the read of the audio gaps can take minutes. The
+dialog and the status bar then show "Checking the audio" with a percent and a determinate bar (ADR
+097). The Dock and the task bar stay indeterminate.
 
 (Changed on 2026-09-24.) The dialog also shows the elapsed time of the run. One small store,
 `src/features/export/runTiming.ts`, records when a run starts and ends, from the same store

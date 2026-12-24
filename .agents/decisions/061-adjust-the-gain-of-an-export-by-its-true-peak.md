@@ -4,7 +4,7 @@
 - Date: 2026-11-22
 - Deciders: capric98
 - Amends: ADR 016, ADR 017, ADR 024, ADR 036, ADR 043, ADR 048, ADR 049, ADR 054
-- Amended by: ADR 070, ADR 080, ADR 085, ADR 093
+- Amended by: ADR 070, ADR 080, ADR 085, ADR 093, ADR 097
 
 ## Context
 
@@ -372,7 +372,8 @@ measurement is the highest true peak of the channels.
 **Messages.** The channel carries JSON messages:
 
 - A progress message, at most 4 times each second: the duration of the audio that the job read,
-  and the duration of the export.
+  and the duration of the export. (Added on 2026-12-23: a message of its own gives the progress of
+  the read of the audio gaps before that, ADR 097.)
 - One end message: the status `complete`, `canceled` or `failed`, an error code, the integrated
   loudness in LUFS and the true peak in dBTP as numbers, or `null` where the meter gives no value.
   A failure also gives the last lines of the error output of FFmpeg, untranslated (ADR 011).

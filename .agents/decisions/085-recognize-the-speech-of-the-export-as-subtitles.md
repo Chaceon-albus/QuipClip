@@ -4,7 +4,7 @@
 - Date: 2026-12-18
 - Deciders: capric98
 - Amends: ADR 017, ADR 018, ADR 026, ADR 038, ADR 057, ADR 061, ADR 074
-- Amended by: ADR 091, ADR 092, ADR 094, ADR 095
+- Amended by: ADR 091, ADR 092, ADR 094, ADR 095, ADR 097
 
 ## Context
 
@@ -905,7 +905,8 @@ A cancel of the dialog gives `canceled`. A destination that `fsutil` refuses as 
 loudness measurement does, and returns the job id at once. The channel gives `progress` (the
 seconds done and the seconds of the audio), and then one end: `finished` with the cues, the
 starts of the pieces and the length of the audio, `failed` with a code, or `canceled`. One
-recognition runs at a time in the application. A second one gets `busy`.
+recognition runs at a time in the application. A second one gets `busy`. (Added on 2026-12-23: the
+channel can give `preparing` before the first `progress`, ADR 097.)
 
 The start refuses a request with `invalidRequest`, `superseded` or `closed`, with the rules of
 the start of the loudness measurement (ADR 061). Its other error codes are the codes of the

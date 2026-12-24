@@ -4,6 +4,7 @@
 - Date: 2026-10-28
 - Deciders: capric98
 - Amends: ADR 016, ADR 025, ADR 049
+- Amended by: ADR 097
 
 ## Context
 
@@ -115,7 +116,8 @@ page waits for its answer. It reads the snapshot again at most once per page.
 - A batch that ended before the reload is not restored. Its files stay on the disk, and the
   page cannot show them with Show File.
 - A restored run shows no speed and no time estimate until its next progress report, because
-  the snapshot holds no `fps`.
+  the snapshot holds no `fps`. (Added on 2026-12-23: the snapshot also does not hold the progress of a
+  run that prepares, ADR 097.)
 - A run whose start reached the backend after the snapshot sends no event until it starts.
   Until then, the page does not know it, and the quit guard does not count it. A quit then
   stops it with no question (ADR 027). When the runs that the page knows end, the page can

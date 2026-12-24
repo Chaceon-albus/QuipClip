@@ -4,7 +4,7 @@
 - Date: 2026-10-27
 - Deciders: capric98
 - Amends: ADR 016, ADR 017, ADR 049
-- Amended by: ADR 053, ADR 055, ADR 096
+- Amended by: ADR 053, ADR 055, ADR 096, ADR 097
 
 ## Context
 
@@ -27,7 +27,8 @@ The user asked for a time limit, and for a Stop that does not wait for a blocked
 The export thread starts a helper thread for the preparation and gives it a stop flag of its own.
 The flag starts set when the user stopped the run before it began, and then no helper starts.
 The export thread waits for the answer with a time limit, and checks the cancel flag of the run
-every 50 ms.
+every 50 ms. (Added on 2026-12-23: this thread also sends the progress of the read of the audio
+gaps, ADR 097.)
 
 - **An answer comes.** The run goes on as before. An error that comes after a Stop reports
   `canceled`, because the Stop caused it or raced it.
