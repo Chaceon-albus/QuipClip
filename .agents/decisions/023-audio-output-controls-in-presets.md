@@ -4,7 +4,7 @@
 - Date: 2026-09-22
 - Deciders: capric98
 - Amends: ADR 006, ADR 013, ADR 014
-- Amended by: ADR 036, ADR 040, ADR 048, ADR 053, ADR 054, ADR 080
+- Amended by: ADR 036, ADR 040, ADR 048, ADR 053, ADR 054, ADR 080, ADR 098
 
 ## Context
 
@@ -76,7 +76,10 @@ chain ends at the same rate and with the same layout.
 When the encoder cannot accept the requested format, ffmpeg converts the samples in front of
 the encoder (measurement 3). The application does not narrow the choices for each encoder,
 for the reason ADR 013 gives about quality ranges: a preset can name an encoder that this
-machine does not have.
+machine does not have. (Added on 2026-12-24.) FFmpeg does not convert the layout for each encoder.
+For example, `libopus` refuses `5.1(side)`, and the export fails. Two filters can depend on the
+encoder. In an export without video with `libmp3lame`, the graph in front of a source and the end
+of each chain can name stereo in place of a layout with more than two channels (ADR 098).
 
 ### An old file reads as the old behavior
 

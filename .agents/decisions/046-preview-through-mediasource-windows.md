@@ -6,7 +6,7 @@
 - Amends: ADR 002, ADR 003, ADR 014, ADR 017, ADR 019, ADR 022, ADR 026, ADR 028, ADR 039,
   ADR 043
 - Amended by: ADR 048, ADR 055, ADR 056, ADR 057, ADR 058, ADR 062, ADR 064, ADR 070, ADR 079,
-  ADR 096
+  ADR 096, ADR 098
 
 ## Context
 
@@ -875,6 +875,10 @@ the export, as `h<k>.flv`. `ffmpeg` runs in that directory. So each FLV source o
 its FLV input, and the check decodes only the slices that start an input. The cache keeps the
 keyframe table.
 
+(Changed on 2026-12-23.) Each input now has the head of its own slice, with the configurations in
+force at the start of that slice (ADR 098). So an export also reads slices behind a change of the
+configuration.
+
 Then ffprobe decodes the start of each slice in one run: the first 64 packets of both streams, or
 the first 8 video packets when the check leaves out the audio. All these runs share one
 `PROBE_TIMEOUT` of 30 s. The check looks for a config change that no read has seen,
@@ -897,6 +901,12 @@ refuses the slices. Audio that starts after the 64 packets, audio timestamps tha
 advance, and more jitter than the tolerance also refuse them. The export then uses `-ss`, which
 reads more and is correct. A cancel during the locate or the check ends the export as canceled.
 
+(Changed on 2026-12-23.) ADR 098 changes this check. It compares the audio with the rate of the
+slice, and not with the probe. After a refusal, the reader scans the tag headers in front of the
+slices. A second check then asks only for the size of the first picture and for the audio stream.
+The `-ss` is not correct behind a change of the configuration: FFmpeg then decodes with the
+configuration of the file start.
+
 The input keeps `-ss` in these cases:
 
 - A path holds `|`, which `concat` cannot escape. This includes the path of the head.
@@ -904,7 +914,7 @@ The input keeps `-ss` in these cases:
 - The stream order of the window differs from the stream indices of the probe.
 - The timestamps decrease.
 - The keyframe table knows a config change in the file. One head cannot hold two
-  configurations.
+  configurations. (Changed on 2026-12-23: this case is gone, ADR 098.)
 - The start of a slice does not decode as the check requires, or the check does not end in
   time.
 
@@ -925,7 +935,8 @@ to the end of the group, with `-read_intervals %<end>`. It names the head by its
 the runs share one `PROBE_TIMEOUT`. (Changed on 2026-10-28.) At most eight runs work at the same
 time, and their answers join in the order of the groups (ADR 055). (Changed on 2026-12-23, ADR 096:
 each range starts 5 s in front of its piece before the ranges join. The runs share a limit that grows
-with the size of the file.)
+with the size of the file.) (Changed on 2026-12-23, ADR 098: each input has one range, which ends 12 s
+behind its last Out point.)
 
 (Changed on 2026-11-26.) For a source that is not an FLV, the request of a window names the
 effective audio stream of the source, and FFmpeg maps it by its absolute index, not `0:a:0`

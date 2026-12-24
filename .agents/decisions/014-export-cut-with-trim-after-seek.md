@@ -4,7 +4,7 @@
 - Date: 2026-09-04
 - Deciders: capric98
 - Amended by: ADR 023, ADR 036, ADR 040, ADR 043, ADR 046, ADR 048, ADR 053, ADR 054, ADR 055,
-  ADR 068, ADR 096
+  ADR 068, ADR 096, ADR 098
 
 ## Context
 
@@ -591,7 +591,8 @@ the budget must go down. `choose_shape` never gets a plan that no shape fits.
 
 (Changed on 2026-10-28.) ADR 055 ends the rule 92 − S. The graph is in a file, so only the
 fixed arguments and the inputs use the budget. An export joins at most 256 pieces and at most
-`MAX_EXPORT_INPUTS` (85) sources. A dated note of ADR 055 gives the measurement.
+`MAX_EXPORT_INPUTS` (85) sources. A dated note of ADR 055 gives the measurement. (Changed on
+2026-12-23: the limit is 83, ADR 098.)
 
 ### The boundary mechanism
 
@@ -779,7 +780,10 @@ of the stream that the probe reports counts only when the read found no frame. E
 then counts only its longest gap of at least 1.25 s that has no cut. A piece without such a gap counts
 nothing. When the sum is more than the bound, the plan cuts the pieces at their longest gaps. It
 refuses the export when 256 more cuts are not enough. The read of each piece starts at the seek that an
-input for this piece alone has. The read gets more time for a large file.)
+input for this piece alone has. The read gets more time for a large file.) (Changed on 2026-12-23, ADR
+098: the read has one range for each input. It starts 12 s in front of the seek of the input, but an FLV
+slice needs no such time. It ends 12 s behind the last Out point of its pieces. The ranges that overlap
+or touch join, and each joined range has a run of ffprobe of its own.)
 
 (Changed on 2026-10-02.) The video chain no longer ends in `format=yuv420p`. One chain at the
 start of the graph text sets the pixel format of the joined video, and `concat` writes `[vc]`:
@@ -799,7 +803,10 @@ plan that the settings permit measures 30136 bytes at the cap, which leaves 1607
 Windows budget free, and 105 segments fit. (Changed on 2026-10-02: the preset now names the
 pixel format, and its encoder options can add 1024 bytes. The widest plan measures 31620 bytes
 and leaves 123 bytes free, and 100 segments fit, ADR 040.) (Changed on 2026-12-23: each video chain
-has the pixel format in front of `fps`, and `concat` follows the first chain, ADR 096.)
+has the pixel format in front of `fps`, and `concat` follows the first chain, ADR 096.) (Added on
+2026-12-23: when the format of the audio of a source can change, each input of that source gets a
+small graph in front of this one. Its output takes the place of the audio link of the input, ADR
+098.)
 
 The chains end in `concat`, in project array order. `scale` and `setsar=1` appear only when
 the preset gives an explicit resolution, and the leading `aformat` pins the input link to the

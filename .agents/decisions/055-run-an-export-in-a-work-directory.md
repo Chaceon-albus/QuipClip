@@ -5,7 +5,7 @@
 - Deciders: capric98
 - Amends: ADR 004, ADR 014, ADR 016, ADR 017, ADR 040, ADR 043, ADR 046, ADR 048, ADR 050,
   ADR 053, ADR 054
-- Amended by: ADR 057, ADR 068, ADR 093, ADR 096
+- Amended by: ADR 057, ADR 068, ADR 093, ADR 096, ADR 098
 
 ## Context
 
@@ -88,6 +88,10 @@ the export tries the next number. The work directory holds these files:
 | `probe.graph` | The graph of the option probe (see below) |
 | `h<k>.flv` | The head of the FLV source at index `<k>` of the plan |
 
+(Changed on 2026-12-23, ADR 098.) `h<k>.flv` is now the head of the earliest slice of that source.
+When another slice needs another head, that head gets the next free number, from the number of
+sources on. The directory can also hold the files `n<n>`, each with the graph in front for one input.
+
 The encoder, the audio process of ADR 043, the copy process of ADR 048 and the option probe
 start with the work directory as their current directory. Their commands name these files by
 their names alone. The `ffprobe` runs of preparation keep their current directory and name a
@@ -118,7 +122,8 @@ fails, and it tries again at the next export.
 
 (Changed on 2026-12-23.) The read of the audio gaps has a limit of its own, which grows with the
 size of the file. A preparation then ends after at most 17 hours, so the 24 hours stay above it
-(ADR 096).
+(ADR 096). (Changed on 2026-12-23, ADR 098: the scan of an FLV source adds up to 30 s for each
+source. A preparation then ends after less than 18 hours.)
 
 (Changed on 2026-11-01.) The work directory is in the subdirectory `work` of the cache
 directory, not at its top (ADR 057). The cleanup at start of ADR 057 also runs the sweep, in
@@ -214,11 +219,17 @@ bytes. In the fixture of the test, whose paths are ASCII, the encoder needs 31,4
 the bytes of the real command in UTF-8, so a command with other paths can be wider than the
 fixture.
 
+(Changed on 2026-12-23.) `MAX_EXPORT_INPUTS` is 83. The graphs in front of ADR 098 cost up to 16
+bytes for each input. With them, the widest command is that of an export without video, whose
+encoder options can have 1,024 bytes. It needs 31,724 bytes with 83 inputs, and 32,085 bytes with 84.
+
 (Changed on 2026-10-28.) Preparation runs in two passes, so that the plan knows the inputs before
 the FLV step. The first pass runs the revision check, the re-probe and the correction of the
 audio of each source. Then the plan assigns the inputs. The second pass runs the FLV input and
 the read of the audio gaps of each source. When two sources each have a failure, the reported
-code can now come from the later source.
+code can now come from the later source. (Changed on 2026-12-23: since ADR 097, the second pass runs
+only the FLV input of each source, and a third pass runs the reads of the audio gaps. ADR 098 takes the
+ranges of these reads from the inputs of the export.)
 
 (Changed on 2026-10-28.) Before this record, 86 to 91 pieces that overlap, that repeat one range,
 or that run backwards exported with one input each. They need more than 85 runs, so they now
@@ -234,7 +245,8 @@ fail with `piecesOutOfOrder`.
 
 (Changed on 2026-10-28.) The measurement of the last unit gives these values:
 
-- An export uses at most 85 sources, the value of `MAX_EXPORT_INPUTS`.
+- An export uses at most 85 sources, the value of `MAX_EXPORT_INPUTS`. (Changed on 2026-12-23: the
+  value is 83, ADR 098.)
 - At 256 pieces and any count of sources from 1 to 85, the widest encoder command needs 31,448
   bytes, and the widest audio process 29,531 bytes. These are the values at 85 inputs, because
   the inputs stop at 85. The test samples the skews of the pieces among the sources, because each
@@ -243,7 +255,8 @@ fail with `piecesOutOfOrder`.
   11,647 bytes with the widest bounds that the code writes, and at most 14,719 bytes with bounds
   of the widest `i64`. A piece costs about 27 bytes in an ordinary source and at most 56. For an
   FLV source, each group of pieces reads its slice with its own command of at most 742 bytes.
-- An FLV source can give 256 groups for that read. One `ffprobe` after another could then spend
+- An FLV source can give 256 groups for that read. (Changed on 2026-12-23: each input has one range,
+  so there are at most 83 groups, ADR 098.) One `ffprobe` after another could then spend
   the whole `PROBE_TIMEOUT` on the start of the processes (measurement 6). So at most eight runs
   work at the same time. They read the same bytes within the same deadline, and their answers
   join in the order of the groups. After a failure, a panic or a Stop, no new run starts. The
@@ -267,14 +280,20 @@ The rule 92 − S of ADR 014 and ADR 053 ends.
 Each FLV source gets its own head in the work directory, `h<k>.flv`. The rule of ADR 053 that one
 command can name only one head ends. Each FLV source gets the FLV input of ADR 046.
 
-- The head is the head of the earliest slice that starts an input of that source.
+- The head is the head of the earliest slice that starts an input of that source. (Changed on
+  2026-12-23, ADR 098: each input has the head of its own slice, and a known change of the
+  configuration no longer refuses the slices.)
 - The slice check of ADR 046 decodes only the slices that start an input. So it runs at most
-  `MAX_EXPORT_INPUTS` `ffprobe` processes in its one time limit, as before.
+  `MAX_EXPORT_INPUTS` `ffprobe` processes in its one time limit, as before. (Changed on 2026-12-23,
+  ADR 098: a second check can look at the same slices again. So at most twice as many processes run,
+  in the same time limit.)
 - (Added on 2026-10-28.) The read of the audio gaps still opens one slice for each group of
   touching pieces, and the slice check no longer decodes each of those slices. (Changed on
   2026-12-23, ADR 096: the read starts 5 s in front of each piece. So two pieces with at most 5 s
-  between them are in one group.) The reader of
-  ADR 046 still refuses a file with a known change of the decoder configuration. A change that
+  between them are in one group.) (Changed again on 2026-12-23, ADR 098: each input has one range,
+  with the slice and the head of that input. The ranges that overlap or touch are one group.) The reader of
+  ADR 046 still refuses a file with a known change of the decoder configuration. (Changed on
+  2026-12-23: it no longer does, ADR 098.) A change that
   the reader misses gives the same decode in the export, which reads the same bytes.
 - The cache of ADR 046 keeps the keyframe table. It no longer holds `head.flv` for the export.
 - When a head cannot be written, that source uses the input seek, as before.

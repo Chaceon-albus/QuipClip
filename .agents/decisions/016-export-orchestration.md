@@ -4,7 +4,7 @@
 - Date: 2026-09-06
 - Deciders: capric98
 - Amended by: ADR 036, ADR 041, ADR 043, ADR 048, ADR 049, ADR 050, ADR 051, ADR 055, ADR 061,
-  ADR 096
+  ADR 096, ADR 098
 
 ## Context
 
@@ -41,7 +41,8 @@ exactly those codes and those payloads.
 `workDirectoryUnavailable` and `graphFileUnsupported`. Each one goes to the end of that order when
 the unit that uses it lands. Preparation also
 runs the option probe of ADR 055. It is the only `ffmpeg` process before the export that reads
-no source.
+no source. (Changed on 2026-12-23: ADR 098 adds the code `audioFormatChangeUnsupported`, and one
+more such process.)
 
 ## Decision
 

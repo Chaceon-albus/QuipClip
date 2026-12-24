@@ -4,7 +4,7 @@
 - Date: 2026-10-27
 - Deciders: capric98
 - Amends: ADR 016, ADR 017, ADR 049
-- Amended by: ADR 053, ADR 055, ADR 096, ADR 097
+- Amended by: ADR 053, ADR 055, ADR 096, ADR 097, ADR 098
 
 ## Context
 
@@ -40,7 +40,8 @@ gaps, ADR 097.)
   for each source of the pieces (ADR 053). One limit then covers the whole preparation: 180
   seconds multiplied by the number of those sources. (Changed on 2026-12-23: the read of the audio
   gaps has a limit of its own, ADR 096. The limit of the preparation does not count that read, up to
-  the limit of the read.) The export thread sets the stop flag, waits up to 2 seconds,
+  the limit of the read. The scan of an FLV source for its configurations has such a limit too, ADR
+  098.) The export thread sets the stop flag, waits up to 2 seconds,
   and reports `preparationTimedOut`. The detail names the stage of preparation that ran, such as
   `discovery` or `reservation`. A Stop that comes in those 2 seconds reports `canceled`.
 

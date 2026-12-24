@@ -4,6 +4,7 @@
 - Date: 2026-11-26
 - Deciders: capric98
 - Amends: ADR 014, ADR 048, ADR 055
+- Amended by: ADR 098
 
 ## Context
 
@@ -66,7 +67,8 @@ preset refuses (ADR 040).
 
 The option adds 21 bytes to the encoder command, as the test of ADR 055 counts them. In the
 fixture of that test, whose paths are ASCII, the widest encoder command now has 31,469 bytes
-with 85 inputs and 31,814 bytes with 86 inputs. The limit of 85 inputs stays.
+with 85 inputs and 31,814 bytes with 86 inputs. The limit of 85 inputs stays. (Changed on
+2026-12-23: the limit is 83, ADR 098.)
 
 The guard of ADR 055 refuses a command of more than 31,743 bytes in UTF-8 before FFmpeg starts.
 A command that had from 31,723 to 31,743 bytes before this record is now refused, with

@@ -4,6 +4,7 @@
 - Date: 2026-11-26
 - Deciders: capric98
 - Amends: ADR 017, ADR 026
+- Amended by: ADR 098
 
 ## Context
 
@@ -83,7 +84,9 @@ The command probes the source and reads the video stream that an export reads. I
 
 - For an FLV, the input of ADR 046, bound to the recorded revision, in a work directory of its
   own (ADR 055). When that input is not available, the command fails. It does not read the
-  whole file.
+  whole file. (Changed on 2026-12-23, ADR 098: a change of the configuration that the reader knows
+  no longer makes this input unavailable. The command takes the configurations in force at its slice.
+  It runs no scan for a change that the reader does not know.)
 - For each other source, the file with `-copyts`. The input seek is the PTS in seconds, less the
   start time of the container, less 5 seconds. The command has no input seek when that value is
   not above zero (ADR 014).

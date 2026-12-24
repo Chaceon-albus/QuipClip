@@ -5,7 +5,7 @@
 - Deciders: capric98
 - Amends: ADR 014, ADR 016, ADR 036, ADR 043, ADR 046, ADR 048, ADR 049, ADR 050, ADR 053, ADR 054, ADR 055,
   ADR 091
-- Amended by: ADR 097
+- Amended by: ADR 097, ADR 098
 
 ## Context
 
@@ -138,6 +138,10 @@ has the parts 0 to `<m>`, and this chain:
     in front of the gap. For a gap that starts at the In point, `<in>` takes the place of `ceil(from *
     <sourceRate>)`.
   - `<b_k> = floor((t - 1/4) * <sourceRate>)`, where `t` is the start of the audio frame behind the gap.
+  - (Added on 2026-12-23, ADR 098.) A source whose calculated timestamps the export removes needs more time in
+    front of the cut. There, `<sourceRate>` takes the place of `floor(<sourceRate> / 4)` in `<a_k>`. So the cut
+    leaves 1.25 s of the gap, by the times of the read. The silence that the fill makes can be longer or
+    shorter, because the audio of such a source can end at another time.
 - `<r_k>` is the length of cut `k`, which is `<b_k> - <a_k>`. `<s_k>` is the place of cut `k` behind the fill.
   That is `<a_k> - <in>` less the length of each earlier cut. `<s_0>` is 0, and part 0 has no `start_sample`.
 - `<offset>` is `<in>` plus the length of each cut in front of the audio frame. The graph writes it as
@@ -153,7 +157,7 @@ has the parts 0 to `<m>`, and this chain:
 - The `concat` of the parts gives times in microseconds. The `concat` of the pieces pads by the times that it
   gets, so `asettb` and `asetpts=N` number the samples again.
 - A piece with no cut keeps the chain that it has today without a prefix, byte for byte. A piece that reads no
-  stream has no cut.
+  stream has no cut. (Changed on 2026-12-23: ADR 098 can change the start and the end of such a chain.)
 
 ### Which gaps the plan cuts
 
@@ -204,6 +208,10 @@ the silence in the layout of the audio, so FFmpeg converts no mono silence.
   start of the file. Before, the read started at the In point, and it did not see some of the audio behind
   that point (measurement 12). The bound on the memory did not need that audio. But a cut moves timestamps, so
   the plan must know where the audio is.
+  (Changed on 2026-12-23, ADR 098: the read has one range for each input. It starts 12 s in front of the seek of
+  the input, but an FLV slice needs no such time. It ends 12 s behind the last Out point of its pieces. The gaps
+  still come only from the frames in the ranges of this record. Each joined range has a run of ffprobe of its
+  own, for each container.)
 - Each range gets this start first. Then the ranges of a source that overlap or touch join, as before. So two
   pieces with at most 5 s between them give one range. For an FLV source that the export reads in slices, the
   read opens one slice for each joined range. It takes the earliest slice of the pieces in that range (ADR
@@ -220,14 +228,16 @@ the silence in the layout of the audio, so FFmpeg converts no mono silence.
   hours. When a read ends, QuipClip takes off only the time that the read used above its 30 s. That is the
   time that passed, also when the runs for several slices work at the same time.
 - An export has at most 85 sources (ADR 055). So a preparation ends after at most 17 hours. That is before the
-  24 hours after which another QuipClip process removes its work directory.
+  24 hours after which another QuipClip process removes its work directory. (Changed on 2026-12-23, ADR
+  098: an export has at most 83 sources. The scan of an FLV source shares the 12 hours, and it has 30 s of its
+  own. So a preparation ends after less than 18 hours.)
 - QuipClip takes the answer line by line while ffprobe writes it. It keeps only the results that the answer
   gives today: the gaps, the gaps joined across 2 ms, the end and the longest frame. So the answer has no size
   limit any more. These results grow with the number of gaps, so they have a limit. While the answer arrives,
   QuipClip joins each frame with the stretch of audio in front of it, across 2 ms. When one run of ffprobe
   gives more than 1,000,000 stretches, the read fails at once. That is also so when a later frame would join
   two of them. The read also fails when the joined answer of all runs for a source has more than 1,000,000
-  gaps of this kind.
+  gaps of this kind. (Changed on 2026-12-23: the read also keeps the list of the formats, ADR 098.)
 - A Stop ends the read, as before.
 - A read that fails still does not fail the job. The plan then knows only the start of the stream, and the
   fill holds the silence of each other gap. The reason goes to the log.
@@ -304,6 +314,7 @@ one frame behind the In point counts in the same way. A copy can have no packet 
 - The rate, the format or the layout of the audio can change inside a piece. The audio behind the change then
   comes too late, and the piece gets too long (measurement 13). Each export of such a piece has this fault
   today. But the plan refused the piece when it also had a gap of more than 60 s. Now it accepts the piece.
+  (Changed on 2026-12-23: ADR 098 repairs this.)
 - The preparation of a long recording takes as long as the reads of its marked parts. The interface shows
   the progress of these reads (ADR 097). When the audio ends
   before an Out point, ffprobe reads to the end of the file (ADR 014). Each range that starts inside a gap

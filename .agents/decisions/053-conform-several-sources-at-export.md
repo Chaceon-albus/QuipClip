@@ -4,7 +4,7 @@
 - Date: 2026-10-28
 - Deciders: capric98
 - Amends: ADR 004, ADR 014, ADR 023, ADR 024, ADR 043, ADR 048, ADR 049, ADR 050
-- Amended by: ADR 055, ADR 096
+- Amended by: ADR 055, ADR 096, ADR 098
 
 ## Context
 
@@ -75,6 +75,7 @@ pieces fit than the rule allows. ADR 014 gives the reason to keep the simple rul
 
 (Changed again on 2026-10-28.) ADR 055 replaces the rule 92 − S. An export joins at most 256
 pieces and at most `MAX_EXPORT_INPUTS` (85) sources. The OPEN step also counts the runs of ADR 055.
+(Changed on 2026-12-23: the limit is 83, ADR 098.)
 
 Preparation runs once for each source that a piece names: the revision check, the probe, the
 audio correction, the FLV input and the gap read of ADR 014, ADR 046 and ADR 049. The plan then
@@ -242,6 +243,14 @@ With one source, each rule gives the value of today.
   reads `<count>c` above 8 only for 10, 12, 14, 16 and 24 channels, and FFmpeg 4.3 to 5.0 reads
   none of them. The silence of a layout of more than 8 channels without a plain name is
   therefore stereo. When such a silence meets a stream of that layout, the output is stereo.
+
+(Changed on 2026-12-23.) The channels or the layout of the audio of a source can change. When its
+pieces hold another layout than the probe reports, the layout of the source in these rules is the
+widest one inside its pieces. When the pieces of one source hold more than one layout, each chain
+names a layout at its end, also with one source (ADR 098). An export without video with
+`libmp3lame` is an exception, because this encoder takes only mono and stereo. When a piece there
+holds another layout than the probe reports, and the chosen layout has more than two channels,
+each chain names stereo.
 
 The second process of ADR 043 keeps its shape. It runs when at least one piece reads audio from a
 stream. The other pieces get their silence chains in that process, as a stream without packets

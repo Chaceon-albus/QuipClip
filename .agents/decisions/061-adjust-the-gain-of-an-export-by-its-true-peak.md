@@ -4,7 +4,7 @@
 - Date: 2026-11-22
 - Deciders: capric98
 - Amends: ADR 016, ADR 017, ADR 024, ADR 036, ADR 043, ADR 048, ADR 049, ADR 054
-- Amended by: ADR 070, ADR 080, ADR 085, ADR 093, ADR 097
+- Amended by: ADR 070, ADR 080, ADR 085, ADR 093, ADR 097, ADR 098
 
 ## Context
 
@@ -301,6 +301,11 @@ little and the loudness by much less. QuipClip does not know the layouts and the
 encoder takes. The user accepted this gap: the common encoders take the common formats, and a
 user who needs a format that they do not take is not a user of QuipClip. With a layout and a rate
 that the encoder takes, the measurement reads the audio that the encoder receives.
+
+(Added on 2026-12-24.) In an export without video with `libmp3lame`, QuipClip can now do the mix
+to stereo in place of FFmpeg. The graph in front of a source does it, or the final `aformat` of
+each chain (ADR 098). The measurement leaves this mix out too. Its graph has the layouts that it
+has for each other encoder, so it reads the audio before the mix, as above.
 
 Two plans have no process that filters audio:
 

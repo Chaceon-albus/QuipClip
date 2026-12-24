@@ -4,7 +4,7 @@
 - Date: 2026-11-26
 - Deciders: capric98
 - Amends: ADR 007, ADR 026
-- Amended by: ADR 067
+- Amended by: ADR 067, ADR 098
 
 ## Context
 
@@ -147,4 +147,5 @@ without a request of the user. The sort button of the dialog is such a request.
   when neither is selected nor has the focus.
 - A new order can need more inputs (ADR 055). After the earlier checks pass, the export
   refuses an order that needs more than 85 input runs, with `piecesOutOfOrder`, as before.
+  (Changed on 2026-12-23: the limit is 83, ADR 098.)
 - The dialog does not rename a segment. Rename Segment does that (ADR 065).

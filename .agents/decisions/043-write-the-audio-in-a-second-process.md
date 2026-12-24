@@ -4,7 +4,7 @@
 - Date: 2026-10-03
 - Deciders: capric98
 - Amends: ADR 014, ADR 016, ADR 017, ADR 018, ADR 036
-- Amended by: ADR 046, ADR 048, ADR 053, ADR 055, ADR 061, ADR 096
+- Amended by: ADR 046, ADR 048, ADR 053, ADR 055, ADR 061, ADR 096, ADR 098
 
 ## Context
 
@@ -150,7 +150,9 @@ The `null` muxer opens no file. The stand-in video must go to that output and no
 
 (Changed on 2026-10-28.) Both processes run in the work directory of ADR 055. Each one reads its
 graph from a file there: `encoder.graph` and `audio.graph`. Each process chooses its inputs
-from the pieces that it reads, by the rules of ADR 055.
+from the pieces that it reads, by the rules of ADR 055. (Added on 2026-12-23: the audio process can
+have one more graph for each input, in front of the graph in `audio.graph`. An input can also have an
+option that removes calculated timestamps, ADR 098.)
 
 (Changed on 2026-10-17.) An FLV input of both processes opens a `concat` of `head.flv` and a
 `subfile` slice in place of `[-ss <seek>] -i <source>` (ADR 046). Both processes run in the

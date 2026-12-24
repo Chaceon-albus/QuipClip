@@ -4,7 +4,7 @@
 - Date: 2026-11-09
 - Deciders: capric98
 - Amends: ADR 010, ADR 024, ADR 046, ADR 056
-- Amended by: ADR 072
+- Amended by: ADR 072, ADR 098
 
 ## Context
 
@@ -162,7 +162,8 @@ takes the end of the video of such a source from the project file.
   of the export stop in front of it, as for a recording that was killed (ADR 046). The slices
   of the export of a recording that was killed now also end in front of its incomplete last tag.
 - When the FLV input of an export is not possible, the export keeps the input seek (ADR 046): for
-  a changed configuration, for timestamps that decrease, or for another stream order. FFmpeg then
+  a changed configuration, for timestamps that decrease, or for another stream order. (Changed on
+  2026-12-23: a changed configuration no longer has this effect, ADR 098.) FFmpeg then
   reads the whole file, also the bytes after the size of the revision. The `trim` filters cut at
   the times of the segments. But a restart of the timestamps just after that size can put frames
   of the later part into a segment that ends at the end of the clip. This record does not limit

@@ -4,7 +4,7 @@
 - Date: 2026-10-23
 - Deciders: capric98
 - Amends: ADR 014, ADR 016, ADR 023, ADR 024, ADR 036, ADR 043, ADR 046
-- Amended by: ADR 052, ADR 053, ADR 055, ADR 061, ADR 068, ADR 096
+- Amended by: ADR 052, ADR 053, ADR 055, ADR 061, ADR 068, ADR 096, ADR 098
 
 ## Context
 
@@ -189,6 +189,11 @@ in this order:
    of ADR 014 joins across 0.1 s. (Changed on 2026-12-23, ADR 096: this check applies to the gaps that
    start one such frame or more behind the In point.)
 9. The last frame of the read ends at most one packet before the Out point.
+10. (Added on 2026-12-23, ADR 098.) The audio between the In point and the Out point has one format,
+    and it is the one that the copied stream declares for all of its packets. That is the format of
+    the probe, or for an FLV slice the format in its head. So the head must have the first audio
+    configuration of the file, or none. The place of a change of the sample rate is known to one or two
+    seconds only, so a change that near also refuses the copy.
 
 One packet is the longest frame of the read, and at most 60 ms. The check of an export without
 video allows its audio to end 100 ms early (ADR 036), so the cap leaves a margin of 40 ms. The
@@ -279,7 +284,8 @@ start twice. The tolerance of +0.50 s covers that.
   report of the run repeats either value.)
 - The setup step shows no size estimate while the copy is on.
 - The copy does not check for a change of the codec configuration inside the segment, such as a
-  new sample rate after a reconnect of a live recording. An MP4 holds one configuration.
+  new sample rate after a reconnect of a live recording. An MP4 holds one configuration. (Changed on
+  2026-12-23: another sample rate, other channels or another layout now refuse the copy, ADR 098.)
 - These results come from FFmpeg 9.0.2 on Windows. The cut by an output `-ss` and `-to` under
   `-copyts`, and the codecs that NUT keeps, are not in the documentation of FFmpeg. The rule of
   the first frame depends on how the Matroska demuxer reads and how a decoder drops frames after
