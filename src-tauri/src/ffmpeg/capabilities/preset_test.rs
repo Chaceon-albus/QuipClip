@@ -235,6 +235,8 @@ fn planned_audio(preset: &Preset, sample_rate: u32) -> PlannedAudio {
         output_channels: preset.audio_channels,
         absent_layout: output_layout.clone().unwrap_or_else(|| "stereo".to_owned()),
         output_layout,
+        // The command does not read it.
+        channel_count: None,
         encoder: preset.audio_encoder.clone(),
         bitrate: preset.audio_bitrate,
         options: preset.audio_options.clone(),

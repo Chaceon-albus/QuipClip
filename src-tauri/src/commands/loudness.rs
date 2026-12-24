@@ -374,7 +374,6 @@ where
         plan,
         arguments,
         work,
-        channels: _,
     } = prepare_audio_with(
         preparation,
         None,

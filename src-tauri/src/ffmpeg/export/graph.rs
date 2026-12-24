@@ -141,10 +141,11 @@ fn video_output_format(pixel_format: &str) -> String {
 ///
 /// Every chain reads the same audio stream, or generates silence in one layout
 /// ([`audio_silence_chain`]), and renders this same filter, so every chain ends at one rate and
-/// with one layout, and `concat` still receives inputs that agree. For
-/// [`AudioChannels::Source`] the filter names no channel layout at all, so each chain keeps
-/// the source stream's layout; ADR 023 measurement 3 found that ffmpeg then converts in front
-/// of an encoder that cannot take that layout, so no filter here depends on the encoder.
+/// with one layout, and `concat` still receives inputs that agree. The filter names a channel
+/// layout when the plan has one, and [`PlannedAudio::output_layout`] says when that is so.
+/// Without one, each chain keeps the layout of its stream. ADR 023 measurement 3 found that
+/// ffmpeg then converts in front of an encoder that cannot take that layout, so no filter here
+/// depends on the encoder.
 ///
 /// The filter spells its options by their short names: `f` for `sample_fmts`, `r` for
 /// `sample_rates`, and `cl` for `channel_layouts`. ffmpeg declares each short name as a second
@@ -160,10 +161,6 @@ fn video_output_format(pixel_format: &str) -> String {
 /// stands at the head of the chain. Both are needed, for opposite reasons: this one converts
 /// the cut audio to the one format `concat` joins at; that one stops ffmpeg from converting
 /// the audio *before* the cut, which would read the boundary ticks in the wrong unit.
-///
-/// With several sources the layout is [`PlannedAudio::output_layout`]: the layout of the preset,
-/// or, for [`AudioChannels::Source`], none when the sources share one layout and the widest
-/// layout of the sources when they do not, so `concat` never chooses one (ADR 053).
 pub(crate) fn audio_output_format(audio: &PlannedAudio) -> String {
     let layout = audio
         .output_layout
@@ -1429,6 +1426,7 @@ mod tests {
             output_sample_rate: 48_000,
             output_channels: AudioChannels::Stereo,
             output_layout: Some("stereo".to_owned()),
+            channel_count: Some(2),
             absent_layout: "stereo".to_owned(),
             encoder: "aac".to_owned(),
             bitrate: None,

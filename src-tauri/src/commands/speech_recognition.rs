@@ -591,6 +591,7 @@ fn finish_recognition(
             )
         }
     };
+    let audio = prepared.plan.audio.as_ref();
     let mut ffmpeg = command_without_console(&prepared.ffmpeg);
     ffmpeg.args(arguments).current_dir(prepared.work.path());
     run(
@@ -598,7 +599,7 @@ fn finish_recognition(
         RunRequest {
             ffmpeg,
             worker,
-            channels: export_channels(prepared.channels),
+            channels: export_channels(audio.and_then(|audio| audio.channel_count)),
             starts: &starts,
         },
         &held.hooks,
@@ -609,9 +610,9 @@ fn finish_recognition(
 }
 
 /// The count of channels that the pump checks in the WAV: the count of the plan
-/// ([`crate::ffmpeg::export::output_channel_count`]). `None` when the probes do not give it, a
-/// layout with a plain name and no count, or a count that the WAV cannot hold: the pump then
-/// takes any count that the WAV reader takes.
+/// ([`crate::ffmpeg::export::PlannedAudio::channel_count`]). `None` when the plan does not know it,
+/// or for a count that the WAV cannot hold: the pump then takes any count that the WAV reader
+/// takes.
 fn export_channels(count: Option<u32>) -> Option<u16> {
     count.and_then(|count| u16::try_from(count).ok())
 }

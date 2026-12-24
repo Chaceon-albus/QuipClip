@@ -51,7 +51,7 @@
 
 use super::flv_input::{FlvInput, InputSlice};
 use super::frame::{frame_graph, FrameInput, FramePlan};
-use super::graph::{build_filter_graph, build_video_graph, input_layout, GraphInput};
+use super::graph::{build_filter_graph, build_video_graph, input_layout};
 use super::graph_file::GraphFile;
 use super::inputs::InputAssignment;
 use super::{CopiedAudio, ExportPlan, PlannedAudio, PlannedVideo};
@@ -712,7 +712,7 @@ fn push_inputs(
     for input in &layout.inputs {
         let pieces = &inputs.inputs()[input.assigned].pieces;
         let path = &plan.sources[input.source].path;
-        match flv_slice(plan, input, pieces) {
+        match flv_slice(plan, inputs, input.assigned) {
             Some((flv, slice)) => push_flv_input(arguments, flv, slice, path),
             // The seek of the earliest piece of the input, which is its first piece in an
             // assignment of `assign_inputs`. This must be `input_seek_seconds`, not the seek of the
@@ -724,30 +724,23 @@ fn push_inputs(
     layout.inputs.len()
 }
 
-/// The FLV input of the source of `input` and the slice that the input opens: the earliest slice
-/// of `pieces`, the pieces of the input in the assignment, which is the slice of its first piece in
-/// an assignment of `assign_inputs`. `None` when the source has no FLV input, or no slice for a
-/// piece, which `commands::export` never makes.
+/// The FLV input of the source of the input `assigned` of `inputs`, and the slice that this input
+/// opens. `None` when the source has no FLV input, or no slice for the input, which
+/// `commands::export` never makes.
 ///
-/// [`FlvInput::slices`] holds one slice for each piece of its source, in concat order, so the slice
-/// of a piece is at the number of pieces of the same source in front of it. `commands::export`
-/// checks these slices with their heads before the export (ADR 046, ADR 055).
+/// [`FlvInput::slices`] holds one slice for each input of its source, in the order of the inputs,
+/// so the slice of an input is at the number of inputs of the same source in front of it.
+/// `commands::export` checks these slices with their heads before the export (ADR 046, ADR 055).
 fn flv_slice<'a>(
     plan: &'a ExportPlan,
-    input: &GraphInput,
-    pieces: &[usize],
+    inputs: &InputAssignment,
+    assigned: usize,
 ) -> Option<(&'a FlvInput, &'a InputSlice)> {
-    let flv = plan.sources[input.source].flv_input.as_ref()?;
-    let ordinals: Vec<usize> = pieces
-        .iter()
-        .map(|piece| {
-            plan.segments[..*piece]
-                .iter()
-                .filter(|segment| segment.source == input.source)
-                .count()
-        })
-        .collect();
-    Some((flv, flv.slice_of(&ordinals)?))
+    let (in_front, input) = inputs.inputs().split_at(assigned);
+    let source = input.first()?.source;
+    let flv = plan.sources[source].flv_input.as_ref()?;
+    let earlier = in_front.iter().filter(|input| input.source == source);
+    Some((flv, flv.slices.get(earlier.count())?))
 }
 
 /// Append one FLV input of ADR 046: the head of `slice` and the slice of the source, joined with
@@ -1125,6 +1118,7 @@ mod tests {
             output_sample_rate: 48_000,
             output_channels: AudioChannels::Stereo,
             output_layout: Some("stereo".to_owned()),
+            channel_count: Some(2),
             absent_layout: "stereo".to_owned(),
             encoder: "aac".to_owned(),
             bitrate: None,
@@ -1629,13 +1623,16 @@ mod tests {
         );
     }
 
-    /// The fixture plan of three segments with an FLV input: a slice for each segment, in concat
-    /// order, of a source of 212700000 bytes. Element 1 starts first, as in the fixture.
-    fn flv_plan() -> ExportPlan {
+    /// The fixture plan of three segments with an FLV input of a source of 212700000 bytes, with a
+    /// slice for each input of `shape`. Element 1 starts first, as in the fixture.
+    fn flv_plan(shape: Inputs) -> ExportPlan {
         let mut plan = fixture_plan(3);
         plan.sources[0].path = PathBuf::from("/media/live.flv");
-        let offsets = [9_000_000, 4_000_000, 30_000_000];
-        plan.sources[0].flv_input = Some(FlvInput::with_one_head(0, 212_700_000, &offsets));
+        let offsets: &[u64] = match shape {
+            Inputs::PerPiece => &[9_000_000, 4_000_000, 30_000_000],
+            Inputs::PerSource => &[4_000_000],
+        };
+        plan.sources[0].flv_input = Some(FlvInput::with_one_head(0, 212_700_000, offsets));
         plan
     }
 
@@ -1645,7 +1642,7 @@ mod tests {
         // by its file name. The slices start at the keyframes that the reader located, so no
         // input carries `-ss`, and `-copyts` keeps the timestamps that the `trim` boundaries use.
         assert_eq!(
-            input_arguments(&flv_plan(), Inputs::PerPiece),
+            input_arguments(&flv_plan(Inputs::PerPiece), Inputs::PerPiece),
             vec![
                 "-i",
                 "concat:h0.flv|subfile,,start,9000000,end,212700000,,:/media/live.flv",
@@ -1662,10 +1659,9 @@ mod tests {
     }
 
     #[test]
-    fn the_single_flv_input_starts_at_the_earliest_slice() {
-        // Element 1 starts first in the source, so its slice holds every segment.
+    fn the_single_flv_input_opens_the_one_slice() {
         assert_eq!(
-            input_arguments(&flv_plan(), Inputs::PerSource),
+            input_arguments(&flv_plan(Inputs::PerSource), Inputs::PerSource),
             vec![
                 "-i",
                 "concat:h0.flv|subfile,,start,4000000,end,212700000,,:/media/live.flv",
@@ -1679,7 +1675,6 @@ mod tests {
 
     #[test]
     fn the_audio_process_opens_the_same_flv_slices_as_the_encoder() {
-        let plan = flv_plan();
         let inputs = |arguments: &[String]| -> Vec<String> {
             arguments
                 .windows(2)
@@ -1688,6 +1683,7 @@ mod tests {
                 .collect()
         };
         for shape in [Inputs::PerPiece, Inputs::PerSource] {
+            let plan = flv_plan(shape);
             let audio = build_audio_arguments(&plan, shape, AUDIO_GRAPH);
             assert!(!audio.iter().any(|argument| argument == "-ss"), "{audio:?}");
             assert_eq!(
@@ -3297,6 +3293,8 @@ mod tests {
             output_sample_rate: MAX_AUDIO_SAMPLE_RATE,
             output_channels: AudioChannels::Source,
             output_layout: Some(WIDEST_CHANNEL_LAYOUT.to_owned()),
+            // The command does not read it.
+            channel_count: None,
             absent_layout: WIDEST_CHANNEL_LAYOUT.to_owned(),
             encoder: "a".repeat(MAX_ENCODER_NAME_CHARS),
             bitrate: Some(MAX_AUDIO_BITRATE_KBPS),
@@ -3565,14 +3563,14 @@ mod tests {
             && audio.is_none_or(|length| length <= WINDOWS_COMMAND_LINE_BUDGET)
     }
 
-    /// The FLV input of a source of `count` pieces whose numbers have the digits of `size`: a
-    /// slice for each piece, each from an offset just below `size`. The head has the highest number
-    /// that an export can give: each piece can have a head of its own (ADR 098), so the numbers
-    /// stay below the limit of pieces.
+    /// The FLV input of a source of at most `count` inputs whose numbers have the digits of `size`:
+    /// `count` slices, each from an offset just below `size`. The head has the highest number that
+    /// an export can give: each input can have a head of its own (ADR 098), so the numbers stay
+    /// below the limit of inputs.
     fn widest_flv_input(count: usize, size: u64) -> FlvInput {
         let count = u64::try_from(count).expect("the count fits in a u64");
         let offsets: Vec<u64> = (0..count).map(|index| size - 1 - index).collect();
-        FlvInput::with_one_head(MAX_EXPORT_PIECES - 1, size, &offsets)
+        FlvInput::with_one_head(MAX_EXPORT_INPUTS - 1, size, &offsets)
     }
 
     /// `plan` with the FLV input of [`widest_flv_input`] on its first source.
@@ -4563,10 +4561,10 @@ mod tests {
     }
 
     #[test]
-    fn the_flv_input_of_one_source_takes_the_offsets_of_its_own_pieces() {
-        // The second source holds one piece, so its one offset belongs to piece 1, and its head
-        // has the index of the second source.
-        let plan = two_source_plan(true);
+    fn an_input_opens_the_slice_of_its_own_source() {
+        // The second source has one input, so its one slice belongs to it, and its head has the
+        // index of the second source.
+        let mut plan = two_source_plan(true);
         let slice = "concat:h1.flv|subfile,,start,4000000,end,212700000,,:/media/second.flv";
         assert_eq!(
             input_arguments(&plan, Inputs::PerPiece)[4..6],
@@ -4575,6 +4573,24 @@ mod tests {
         assert_eq!(
             input_arguments(&plan, Inputs::PerSource)[4..6],
             ["-i", slice]
+        );
+        // The last input is the second one of the first source.
+        let offsets = [9_000_000, 30_000_000];
+        plan.sources[0].flv_input = Some(FlvInput::with_one_head(0, 212_700_000, &offsets));
+        let opened = |start| {
+            let head = format!("concat:h0.flv|subfile,,start,{start},end,212700000");
+            format!("{head},,:{SOURCE}")
+        };
+        assert_eq!(
+            input_arguments(&plan, Inputs::PerPiece)[..6],
+            [
+                "-i",
+                &opened(9_000_000),
+                "-i",
+                slice,
+                "-i",
+                &opened(30_000_000)
+            ]
         );
     }
 

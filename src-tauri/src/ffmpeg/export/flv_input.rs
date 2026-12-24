@@ -89,33 +89,22 @@ impl InputSlice {
     }
 }
 
-/// The FLV input of a source of an export: for each piece a slice with its head. Several pieces can
-/// have the same slice. Each input of the export opens the slice of its earliest piece
-/// ([`Self::slice_of`]).
+/// The FLV input of a source of an export: for each input of the source a slice with its head.
+/// Several inputs can have the same slice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlvInput {
     /// Where every slice ends: the end of the last complete tag within the size of the revision.
     /// For a file whose last tag is whole, the size of the file.
     pub source_size: u64,
-    /// For each piece of this source, in concat order, a slice that holds it: the one of its
-    /// position in [`FlvInputRequest::seek_positions`]. The pieces of other sources have no slice
-    /// here (ADR 053).
+    /// The slice that each input of this source opens, in the order of the inputs: the one of the
+    /// same position in [`FlvInputRequest::seek_positions`]. The inputs of other sources have no
+    /// slice here (ADR 053).
     pub slices: Vec<InputSlice>,
     /// The offset of the first frame of the file. A slice from there is the start of the file.
     pub first_frame_offset: u64,
 }
 
 impl FlvInput {
-    /// The slice that an input of this source opens: the earliest slice of its pieces. `pieces`
-    /// holds their positions among the pieces of this source, in concat order. `None` without a
-    /// piece, or when a piece has no slice.
-    #[must_use]
-    pub fn slice_of(&self, pieces: &[usize]) -> Option<&InputSlice> {
-        // `None`, which stands for a piece without a slice, is less than each slice.
-        let slices = pieces.iter().map(|piece| self.slices.get(*piece));
-        slices.min().flatten()
-    }
-
     /// How many heads the slices have besides the head of the earliest slice.
     #[must_use]
     pub fn further_heads(&self) -> usize {
@@ -181,12 +170,12 @@ impl FlvInput {
         }
     }
 
-    /// The offset of the slice of each piece.
+    /// The offset of each slice.
     pub(crate) fn offsets(&self) -> Vec<u64> {
         self.slices.iter().map(|slice| slice.offset).collect()
     }
 
-    /// The name of the head of each piece.
+    /// The name of the head of each slice.
     pub(crate) fn head_names(&self) -> Vec<&str> {
         let slices = self.slices.iter();
         slices.map(|slice| slice.head_name.as_str()).collect()
@@ -226,9 +215,8 @@ pub enum FlvInputFallback {
 pub struct FlvInputRequest<'a> {
     pub source: &'a Path,
     pub probe: &'a MediaProbe,
-    /// A seek position for each piece of this source, in concat order, in seconds on the timeline
-    /// of the source: the In point less the seek margin. It is the In point of the piece, or that
-    /// of an earlier piece of the same input when nothing opens the slice of the piece alone.
+    /// The seek position of each input of this source, in the order of the inputs, in seconds on
+    /// the timeline of the source: the In point of its earliest piece less the seek margin.
     pub seek_positions: &'a [Rational],
     /// The application cache directory, which holds the keyframe cache of the reader (ADR 057).
     pub cache_root: &'a Path,
@@ -272,9 +260,7 @@ fn unreadable(error: FlvError) -> FlvInputFallback {
 
 /// Find the slices of an export of an FLV source and write their heads.
 ///
-/// Each piece gets the slice of its seek position, with the head of that slice. The request decides
-/// whether that is a slice of its own: the read of the audio gaps can open the slice of a piece
-/// that starts no input (ADR 096).
+/// Each input of the source gets the slice of its seek position, with the head of that slice.
 pub fn locate_flv_input(
     request: &FlvInputRequest<'_>,
 ) -> Result<LocatedFlvInput, FlvInputFallback> {
@@ -345,7 +331,7 @@ pub fn locate_flv_input(
     ))?;
     // A locate records what it reads, and the table can then answer the next one without a read. So
     // the order of the locates decides which configurations they pass. It is the order of the
-    // times, and not the order of the pieces.
+    // times, and not the order of the inputs.
     let mut offset_at: BTreeMap<i64, u64> = BTreeMap::new();
     for target in targets.iter().copied().collect::<BTreeSet<i64>>() {
         let (located, _) = source
@@ -427,27 +413,24 @@ impl LocatedFlvInput {
         self.source.limit()
     }
 
-    /// Read the tag headers in front of each slice that starts at one of `starts`, from the last
-    /// configurations that the reader knows there, and record each configuration among them (ADR
-    /// 098). When the reader knows none of a kind that needs one, the scan starts at the first
-    /// frame of the file. The scan skips what an earlier read passed. Each slice starts in front of
-    /// the end of the last complete tag of the revision, so the scan takes no tag behind that one.
-    /// It reads whole blocks, so its last block can hold bytes behind that tag, but none behind the
-    /// size of the revision (ADR 058).
+    /// Read the tag headers in front of each slice, from the last configurations that the reader
+    /// knows there, and record each configuration among them (ADR 098). When the reader knows none
+    /// of a kind that needs one, the scan starts at the first frame of the file. The scan skips
+    /// what an earlier read passed. Each slice starts in front of the end of the last complete tag
+    /// of the revision, so the scan takes no tag behind that one. It reads whole blocks, so its
+    /// last block can hold bytes behind that tag, but none behind the size of the revision (ADR
+    /// 058).
     ///
     /// # Errors
     ///
-    /// [`FlvInputFallback::ScanIncomplete`] with the first start that has an unread part in front
+    /// [`FlvInputFallback::ScanIncomplete`] with the first slice that has an unread part in front
     /// of it, and [`FlvInputFallback::Canceled`] when `cancel` stopped the scan, within one block
     /// read.
-    pub fn scan(
-        &self,
-        starts: &BTreeSet<u64>,
-        cancel: &Arc<AtomicBool>,
-    ) -> Result<(), FlvInputFallback> {
+    pub fn scan(&self, cancel: &Arc<AtomicBool>) -> Result<(), FlvInputFallback> {
+        let starts = self.behind.keys().copied().collect();
         let scanned = self
             .source
-            .scan_configs(starts, &self.needs_config, Some(Arc::clone(cancel)))
+            .scan_configs(&starts, &self.needs_config, Some(Arc::clone(cancel)))
             .map_err(unreadable);
         // Also after a scan that stopped, because the reader keeps the configurations that it found
         // up to there.
@@ -500,8 +483,8 @@ fn save_table(source: &FlvSource, cache: &SourceCache) {
 
 /// Write the head of each slice of `source` from the configurations that the reader knows and those
 /// in `behind`, which holds an entry for each start in `offsets`. `offsets` holds the start of the
-/// slice of each piece of the source, in concat order. The answer is the heads, and the slice of
-/// each piece (ADR 098).
+/// slice of each input of the source, in the order of the inputs. The answer is the heads, and the
+/// slice of each input (ADR 098).
 fn make_heads(
     request: &FlvInputRequest<'_>,
     source: &FlvSource,
@@ -1132,7 +1115,7 @@ mod tests {
         ]
     }
 
-    /// For each piece, whether its head has another audio configuration than the first one.
+    /// For each slice, whether its head has another audio configuration than the first one.
     fn other_audio(input: &FlvInput) -> Vec<bool> {
         let slices = input.slices.iter();
         slices.map(|slice| slice.other_audio_config).collect()
@@ -1144,7 +1127,7 @@ mod tests {
         for place in [InFrontOfKey, BehindKey] {
             let (bytes, keys) = changed_recording(100, &[(5, place, Config::Audio(MONO_44K))]);
             let export = Export::of(&bytes);
-            // The earliest slice is the one of the second piece, and it has the number of the
+            // The earliest slice is the one of the second input, and it has the number of the
             // source.
             let positions = [seconds(14_000), seconds(2_000), seconds(10_000)];
             let input = locate_flv_input(&export.request(&positions)).unwrap().input;
@@ -1156,22 +1139,18 @@ mod tests {
             assert_eq!(tags_of(&export.head("h1.flv")), configs(0, MONO_44K));
             assert_eq!(other_audio(&input), [true, false, true]);
             assert!(input.other_audio_config());
-            // An input of several pieces opens the earliest slice of them, with the head of that
-            // one.
+            // Each input opens its slice with the head of that slice.
             let size = bytes.len();
-            for (pieces, head, offset) in [
-                (&[0, 1, 2][..], "h0.flv", keys[1]),
-                (&[0, 2], "h1.flv", keys[5]),
-                (&[0], "h1.flv", keys[7]),
-            ] {
-                let slice = input.slice_of(pieces).unwrap();
+            for (slice, (head, offset)) in input.slices.iter().zip([
+                ("h1.flv", keys[7]),
+                ("h0.flv", keys[1]),
+                ("h1.flv", keys[5]),
+            ]) {
                 assert_eq!(
                     input.url(slice, Path::new("/media/live.flv")),
                     format!("concat:{head}|subfile,,start,{offset},end,{size},,:/media/live.flv")
                 );
             }
-            assert_eq!(input.slice_of(&[]), None);
-            assert_eq!(input.slice_of(&[0, 3]), None);
         }
     }
 
@@ -1496,9 +1475,7 @@ mod tests {
             assert!(!before.other_audio_config());
             assert_eq!(located.revision_size(), bytes.len() as u64);
 
-            located
-                .scan(&before.offsets().into_iter().collect(), &stop)
-                .unwrap();
+            located.scan(&stop).unwrap();
             let answer = located.make_heads_again(&request).unwrap();
 
             assert_eq!(answer.into_iter().collect::<Vec<_>>(), changed);
@@ -1577,9 +1554,8 @@ mod tests {
         let mut located = locate_flv_input(&request).unwrap();
         assert_eq!(located.input.head_names(), ["h1.flv", "h0.flv"]);
         assert_eq!(tags_of(&export.head("h1.flv")), configs(0, MONO_44K));
-        let starts = located.input.offsets().into_iter().collect();
         let go = Arc::new(AtomicBool::new(false));
-        located.scan(&starts, &go).unwrap();
+        located.scan(&go).unwrap();
         // A read would fail now.
         fs::remove_file(&export.path).unwrap();
         let changed = located.make_heads_again(&request);
@@ -1617,10 +1593,10 @@ mod tests {
         assert_eq!(known.len(), 1);
         assert!(known[0].offset > export.reader().head().first_frame_offset);
 
-        let starts = BTreeSet::from([start]);
         let go = Arc::new(AtomicBool::new(false));
-        located.scan(&starts, &go).unwrap();
-        assert_eq!(located.make_heads_again(&request), Ok(starts));
+        located.scan(&go).unwrap();
+        let changed = located.make_heads_again(&request);
+        assert_eq!(changed, Ok(BTreeSet::from([start])));
         assert_eq!(tags_of(&export.head("h0.flv")), configs(0, MONO_44K));
     }
 
@@ -1656,10 +1632,7 @@ mod tests {
             let request = export.request(&positions);
             let mut located = locate_flv_input(&request).unwrap();
             let before = located.input.clone();
-            let starts = before.offsets().into_iter().collect();
-            located
-                .scan(&starts, &Arc::new(AtomicBool::new(false)))
-                .unwrap();
+            located.scan(&Arc::new(AtomicBool::new(false))).unwrap();
             assert_eq!(located.make_heads_again(&request), Ok(BTreeSet::new()));
             assert_eq!(located.input, before);
         }
@@ -1677,22 +1650,23 @@ mod tests {
         let positions = [seconds(16_000), seconds(2_000)];
         let request = export.request(&positions);
         let located = locate_flv_input(&request).unwrap();
-        let starts: BTreeSet<u64> = located.input.offsets().into_iter().collect();
-        let stopped = located.scan(&starts, &Arc::new(AtomicBool::new(true)));
+        let stopped = located.scan(&Arc::new(AtomicBool::new(true)));
         assert_eq!(stopped, Err(FlvInputFallback::Canceled));
         let go = Arc::new(AtomicBool::new(false));
         assert_eq!(
-            located.scan(&starts, &go),
+            located.scan(&go),
             Err(FlvInputFallback::ScanIncomplete(keys[8]))
         );
+        let unread = |starts: &[usize]| {
+            let starts = starts.iter().map(|&key| keys[key]).collect();
+            let kinds = &located.needs_config;
+            let scanned = located.source.scan_configs(&starts, kinds, None);
+            scanned.unwrap().unread
+        };
         // Nothing is damaged in front of the first slice.
-        assert_eq!(located.scan(&BTreeSet::from([keys[1]]), &go), Ok(()));
+        assert_eq!(unread(&[1]), None);
         // The answer names the first start behind the damage.
-        let more = BTreeSet::from([keys[1], keys[7], keys[8], keys[9]]);
-        assert_eq!(
-            located.scan(&more, &go),
-            Err(FlvInputFallback::ScanIncomplete(keys[7]))
-        );
+        assert_eq!(unread(&[1, 7, 8, 9]), Some(keys[7]));
         // The scan recorded the change in front of the damage, and the sidecar has it.
         let reader = reader_of(
             &PreviewWindows::default(),
@@ -1708,8 +1682,7 @@ mod tests {
         let export = Export::of(&bytes);
         let positions = [seconds(16_000), seconds(2_000)];
         let located = locate_flv_input(&export.request(&positions)).unwrap();
-        let starts: BTreeSet<u64> = located.input.offsets().into_iter().collect();
-        let scan = |stopped| located.scan(&starts, &Arc::new(AtomicBool::new(stopped)));
+        let scan = |stopped| located.scan(&Arc::new(AtomicBool::new(stopped)));
         // A window of the preview read the change and saved no sidecar yet.
         export.reader().locate(6_000, None).unwrap();
         // An open would fail now.
@@ -1769,10 +1742,7 @@ mod tests {
         let mut located = locate_flv_input(&request).unwrap();
         assert_eq!(located.revision_size(), size as u64);
         assert_eq!(located.input.offsets(), [keys[1], keys[5]]);
-        let starts = located.input.offsets().into_iter().collect();
-        located
-            .scan(&starts, &Arc::new(AtomicBool::new(false)))
-            .unwrap();
+        located.scan(&Arc::new(AtomicBool::new(false))).unwrap();
         assert_eq!(located.make_heads_again(&request), Ok(BTreeSet::new()));
         assert_eq!(located.input.head_names(), ["h0.flv"; 2]);
         // The file as it is now has another configuration at that slice.

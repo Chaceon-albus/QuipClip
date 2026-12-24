@@ -104,8 +104,8 @@ pub use graph::{build_audio_graph, build_filter_graph, build_video_graph};
 pub use inputs::{assign_inputs, InputAssignment, MAX_EXPORT_INPUTS};
 pub use output::PendingOutput;
 pub use plan::{
-    build_plan, input_seek_seconds, output_channel_count, PathFacts, PathIdentity, PlanRequest,
-    PlanSource, SegmentBoundary,
+    build_plan, input_seek_seconds, PathFacts, PathIdentity, PlanRequest, PlanSource,
+    SegmentBoundary,
 };
 pub use process::{
     run_export_process, ExportProcessOutcome, ExportProcessRequest, ExportProcessStatus,
@@ -196,11 +196,11 @@ pub enum ExportAudioMode {
 /// Since ADR 055 the filter graph is in a file of the work directory ([`graph_file`]), so a
 /// command line holds the fixed arguments and the inputs, and [`inputs`] opens at most
 /// [`inputs::MAX_EXPORT_INPUTS`] inputs in one process. A piece therefore costs no bytes of the
-/// command of the encoder or of the audio process. The one command that still grows with the
-/// pieces is the read of the audio gaps (ADR 014 measurement 28), about 27 bytes for each piece of
-/// one source. The tests of `arguments.rs` and `probe.rs` prove that every command fits the
-/// Windows budget at this count. The value bounds the memory and the run time of one export; it
-/// is a judgement of ADR 055, not a measured maximum.
+/// command of the encoder or of the audio process. The read of the audio gaps (ADR 014
+/// measurement 28) asks ffprobe for one range in each run (ADR 098), so its command does not grow
+/// with the pieces either. The tests of `arguments.rs` and `probe.rs` prove that every command fits
+/// the Windows budget. The value bounds the memory and the run time of one export; it is a
+/// judgement of ADR 055, not a measured maximum.
 pub const MAX_EXPORT_PIECES: usize = 256;
 
 /// The bound, in whole seconds, on the sum of the longest long gap with no cut
@@ -440,11 +440,29 @@ pub struct PlannedAudio {
     /// that names no layout and keeps the layout of its stream.
     ///
     /// The preset's `stereo` and `mono` name themselves. [`AudioChannels::Source`] names no
-    /// layout when every source with an audio stream has the same layout, as before ADR 053.
-    /// When the layouts differ, it names the layout of the source with the most channels, an
-    /// earlier source on a tie, so `concat` does not choose one; a layout without a plain name
-    /// gives the default layout of its channel count (`plan::silence_layout`).
+    /// layout when every source with an audio stream has the same layout, as before ADR 053. The
+    /// layout of a source is the one that the probe reports, or the widest one in its marked parts
+    /// (ADR 098). When the layouts differ, or the marked parts of one source hold more than one
+    /// layout, it names the layout of the source with the most channels, an earlier source on a
+    /// tie, so `concat` does not choose one; a layout without a plain name gives the default layout
+    /// of its channel count (`plan::silence_layout`). It names this layout too when a silence would
+    /// meet a stream whose layout has another name.
     pub output_layout: Option<String>,
+    /// The count of channels of the audio that each chain ends in, or `None` when the sources do
+    /// not give it. A recognition of speech checks the WAV of its audio process against it (ADR
+    /// 085).
+    ///
+    /// - The preset's `mono` and `stereo` have 1 and 2 channels.
+    /// - [`AudioChannels::Source`] with [`Self::output_layout`] has the count of that layout. It is
+    ///   `None` for a plain name whose count ffprobe does not report.
+    /// - [`AudioChannels::Source`] without it has the count that ffprobe reports for the layout
+    ///   that the sources share. The output then keeps the layout of the first frame that a chain
+    ///   reads, and that frame can lie in front of the marked parts. So this is `None` when the
+    ///   read of the frames found another layout in front of the last Out point of a source (ADR
+    ///   098). It is `None` too when the read found no audio there and the head of an FLV slice has
+    ///   another audio configuration than the first one of the file. The probe reports the start of
+    ///   the file.
+    pub channel_count: Option<u32>,
     /// The channel layout of the silence of a piece whose source has no audio stream: the layout
     /// of [`Self::output_layout`], or, when that is `None`, the one layout the sources share. Its
     /// silence is generated at [`Self::output_sample_rate`] in this layout (ADR 053).
@@ -510,8 +528,8 @@ pub struct SourceAudio {
     /// (`graph::audio_silence_chain`) at [`Self::sample_rate`] and reads no input.
     ///
     /// The layout is the one the chain ends in when [`PlannedAudio::output_channels`] names one,
-    /// and otherwise the layout of the stream, so the output track has the layout it would have
-    /// if the stream held audio.
+    /// and otherwise the layout that the probe reports for the stream, so the output track has the
+    /// layout it would have if the stream held audio.
     pub silence_layout: Option<String>,
 }
 
@@ -557,7 +575,7 @@ pub struct PlannedSource {
     /// The FLV input of ADR 046, which opens each input of this source as a slice of it from a
     /// keyframe, with the head of that slice, in place of an input seek, or `None` for the input
     /// seek of ADR 014. [`plan::build_plan`] leaves it `None`. `commands::export` sets it for an
-    /// FLV source whose slices passed their check, with one slice for each piece of this source.
+    /// FLV source whose slices passed their check, with one slice for each input of this source.
     /// FFmpeg runs in the work directory of the export, which holds the heads, and the command
     /// names each head by its file name (ADR 055, ADR 098).
     pub flv_input: Option<flv_input::FlvInput>,

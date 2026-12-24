@@ -622,8 +622,8 @@ fn the_audio_process_converts_to_16000_hz_with_no_gain() {
     let graph = fs::read_to_string(prepared.work.file_path(AUDIO_GRAPH_FILE)).unwrap();
     assert!(!graph.contains("volume="), "{graph}");
     // The preset of the test asks for stereo.
-    assert_eq!(prepared.channels, Some(2));
-    assert_eq!(export_channels(prepared.channels), Some(2));
+    let audio = prepared.plan.audio.as_ref().unwrap();
+    assert_eq!(audio.channel_count, Some(2));
 }
 
 #[test]
@@ -712,7 +712,7 @@ fn a_source_preset_checks_the_count_of_the_plan_and_fails_a_wav_of_another_count
     let audio = prepared.plan.audio.as_ref().unwrap();
     assert_eq!(audio.output_channels, AudioChannels::Source);
     assert_eq!(audio.output_layout.as_deref(), Some("stereo"));
-    assert_eq!(prepared.channels, Some(2));
+    assert_eq!(audio.channel_count, Some(2));
     let jobs = RecognitionJobs::default();
     let handle = jobs.begin(1).unwrap();
     let end = finish_recognition(

@@ -226,9 +226,6 @@ pub(super) struct PreparedAudio {
     /// The work directory, which holds the graph file and the FLV heads. It removes itself when it
     /// drops, after the run.
     pub(super) work: WorkDirectory,
-    /// The count of channels of the audio of the plan, or `None` when the probes do not give it
-    /// ([`PreparedPlan::audio_channels`]).
-    pub(super) channels: Option<u32>,
 }
 
 /// Do every step that a job needs before the process that writes the audio starts.
@@ -276,7 +273,6 @@ where
         inputs,
         executables,
         work,
-        audio_channels: channels,
     } = prepare_plan_with(
         PlanPreparation {
             scope,
@@ -301,7 +297,6 @@ where
         return Ok(PreparedAudio {
             ffmpeg: executables.ffmpeg,
             plan,
-            channels,
             arguments: None,
             work,
         });
@@ -342,7 +337,6 @@ where
     Ok(PreparedAudio {
         ffmpeg: executables.ffmpeg,
         plan,
-        channels,
         arguments: Some(arguments),
         work,
     })

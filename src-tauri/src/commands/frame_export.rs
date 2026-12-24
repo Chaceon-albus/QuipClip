@@ -31,7 +31,7 @@
 use super::export::{
     check_source_revision, discover_for_export, flv_input_for, prepare_on_helper,
     ExpectedSourceRevisionWire, ExportCommandError, ExportSourceWire, FlvPlace, PreparationLimits,
-    PreparationStage, PreparationStageCell, SetOnDrop, SourcePieces,
+    PreparationStage, PreparationStageCell, SetOnDrop,
 };
 use super::media::map_probe_error;
 use crate::app_cache;
@@ -629,20 +629,16 @@ fn locate_frame_flv_input(
         .checked_add(1)
         .map(Pts::new)
         .ok_or_else(|| FrameExportError::new(FrameExportErrorCode::PositionInvalid))?;
-    let pieces = [SegmentBoundary {
+    let piece = SegmentBoundary {
         source: 0,
         in_pts: request.pts,
         out_pts: end,
-    }];
-    let inputs = [vec![0]];
+    };
     let located = flv_input_for(
         ffprobe,
         source,
         source_probe,
-        SourcePieces {
-            pieces: &pieces,
-            inputs: &inputs,
-        },
+        &[vec![piece]],
         // The frame reads no audio, so the slice check decodes no audio.
         ExportStreams::VideoOnly,
         place,

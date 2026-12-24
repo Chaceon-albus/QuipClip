@@ -84,12 +84,12 @@ use crate::ffmpeg::export::inputs::check_runs;
 use crate::ffmpeg::export::{
     assign_inputs, build_arguments, build_audio_arguments, build_audio_graph, build_copy_arguments,
     build_plan, check_command_line, encoder_graph, input_seek_seconds, inspect_path,
-    output_channel_count, run_export_process, verify_audio_output, verify_copied_audio_output,
-    verify_copy_streams, AudioOutputMismatch, CopyOutput, ExportAudioMode, ExportErrorCode,
-    ExportPlan, ExportProcessOutcome, ExportProcessRequest, ExportProcessStatus, ExportRegistry,
-    ExportSlot, ExportStreams, InputAssignment, PendingOutput, PlanRequest, PlanSource,
-    ProgressSnapshot, SegmentBoundary, Submission, WaitingRun, AUDIO_FILL_MIN_GAP_MILLISECONDS,
-    MAX_EXPORT_INPUTS, MAX_EXPORT_PIECES, SEEK_MARGIN_SECONDS,
+    run_export_process, verify_audio_output, verify_copied_audio_output, verify_copy_streams,
+    AudioOutputMismatch, CopyOutput, ExportAudioMode, ExportErrorCode, ExportPlan,
+    ExportProcessOutcome, ExportProcessRequest, ExportProcessStatus, ExportRegistry, ExportSlot,
+    ExportStreams, InputAssignment, PendingOutput, PlanRequest, PlanSource, ProgressSnapshot,
+    SegmentBoundary, Submission, WaitingRun, AUDIO_FILL_MIN_GAP_MILLISECONDS, MAX_EXPORT_INPUTS,
+    MAX_EXPORT_PIECES, SEEK_MARGIN_SECONDS,
 };
 use crate::ffmpeg::preview::PreviewWindows;
 use crate::ffmpeg::{
@@ -371,17 +371,6 @@ struct ResolvedRequest<'a> {
     sources: Vec<&'a ExportSourceWire>,
     /// The pieces, in export order, each naming its source by its index in [`Self::sources`].
     pieces: Vec<SegmentBoundary>,
-}
-
-impl ResolvedRequest<'_> {
-    /// The pieces of the source `source`, in export order.
-    fn pieces_of(&self, source: usize) -> Vec<SegmentBoundary> {
-        self.pieces
-            .iter()
-            .filter(|piece| piece.source == source)
-            .copied()
-            .collect()
-    }
 }
 
 /// Check the sources and the pieces of the request in `scope`, and order the sources by their
@@ -867,9 +856,6 @@ pub(super) struct PreparedPlan {
     /// The work directory (ADR 055). It holds the FLV heads of the plan, and it removes itself
     /// when it drops.
     pub(super) work: WorkDirectory,
-    /// The count of channels of the audio of the plan ([`output_channel_count`]), or `None` for a
-    /// plan without audio or when the probes do not give the count.
-    pub(super) audio_channels: Option<u32>,
 }
 
 /// Do the steps of preparation that an export and a measurement of its audio share (ADR 061), in
@@ -882,8 +868,9 @@ pub(super) struct PreparedPlan {
 /// 3. The assignment of the inputs ([`assign_inputs`]), which needs the time base of each source
 ///    from its re-probe.
 /// 4. A second pass over the sources: the FLV input of each source ([`flv_input_for`]).
-/// 5. The ranges that the read of the audio gaps of each source reads ([`gap_ranges`]), which give
-///    `stage` the total of the check of the audio (ADR 097).
+/// 5. The ranges that the read of the audio gaps of each source reads ([`gap_ranges`]), which need
+///    to know which source has an FLV input. They give `stage` the total of the check of the audio
+///    (ADR 097).
 /// 6. A third pass over the sources: the read of [`read_audio_gaps`], which reads an FLV source
 ///    through the slices of its FLV input.
 /// 7. The plan, and the FLV input of each source attached to it.
@@ -964,10 +951,10 @@ where
     // The bounded steps run once for each source, in the order of its first piece (ADR 053), in
     // three passes. The first pass checks the revision, re-probes, and corrects the audio of each
     // source. The inputs of the export come next: they need the time base of each source from its
-    // re-probe, and the second pass needs them. That pass locates the FLV input of each source,
-    // whose slice check decodes only the slices that start an input. The third pass reads the gaps
-    // of the audio of each source (ADR 055). `run_export_job` multiplies the time limit of
-    // preparation by the number of sources (ADR 050).
+    // re-probe, and the second and the third pass need them. The second one locates the FLV input
+    // of each source, with one slice for each input. The third one reads the gaps and the formats
+    // of the audio of each source, near its inputs (ADR 055, ADR 098). `run_export_job` multiplies
+    // the time limit of preparation by the number of sources (ADR 050).
     let probed = probe_sources(
         scope,
         &resolved,
@@ -989,8 +976,8 @@ where
         .collect();
     let inputs = assign_inputs(&resolved.pieces, &time_bases).map_err(ExportCommandError::new)?;
 
-    let pieces: Vec<Vec<SegmentBoundary>> = (0..resolved.sources.len())
-        .map(|index| resolved.pieces_of(index))
+    let source_inputs: Vec<Vec<Vec<SegmentBoundary>>> = (0..resolved.sources.len())
+        .map(|index| pieces_of_inputs(&inputs, &resolved.pieces, index))
         .collect();
 
     // The second pass.
@@ -1014,10 +1001,7 @@ where
             &executables.ffprobe,
             source,
             source_probe,
-            SourcePieces {
-                pieces: &pieces[index],
-                inputs: &input_ordinals(&inputs, &resolved.pieces, index),
-            },
+            &source_inputs[index],
             scope.streams,
             FlvPlace {
                 cache_directory,
@@ -1033,8 +1017,7 @@ where
             },
             preview_windows,
             cancel,
-        )?
-        .filter(|flv| flv.slices.len() == pieces[index].len());
+        )?;
         next_head += flv_input.as_ref().map_or(0, FlvInput::further_heads);
         flv_inputs.push(flv_input);
     }
@@ -1044,8 +1027,9 @@ where
     let gap_ranges: Vec<Option<GapRanges>> = probed
         .probes
         .iter()
-        .zip(&pieces)
-        .map(|(probe, pieces)| gap_ranges(probe, pieces, scope.streams))
+        .zip(&source_inputs)
+        .zip(&flv_inputs)
+        .map(|((probe, inputs), flv)| gap_ranges(probe, inputs, flv.is_some(), scope.streams))
         .collect();
     let check = AudioCheck::new(
         gap_ranges
@@ -1095,16 +1079,11 @@ where
     for (index, flv_input) in flv_inputs.into_iter().enumerate() {
         plan.sources[index].flv_input = flv_input;
     }
-    let audio_channels = plan
-        .audio
-        .as_ref()
-        .and_then(|audio| output_channel_count(&plan_sources, audio));
     Ok(PreparedPlan {
         plan,
         inputs,
         executables,
         work,
-        audio_channels,
     })
 }
 
@@ -1411,7 +1390,6 @@ where
         inputs,
         executables,
         work,
-        audio_channels: _,
     } = prepare_plan_with(
         PlanPreparation {
             scope: request.plan_scope(),
@@ -1666,9 +1644,13 @@ struct GapRanges {
     /// The absolute index of the audio stream.
     stream_index: u32,
     sample_rate: u32,
-    /// One range for each piece of the source, in the order of the pieces, in seconds on the
-    /// timeline of the container, as [`AudioGapRead::ranges`] takes them.
+    /// One range for each input of the source, in the order of the inputs, or one range for all of
+    /// them ([`seek_reads_from_the_start`]). They are in seconds on the timeline of the container,
+    /// as [`AudioGapRead::ranges`] takes them.
     ranges: Vec<(Option<Rational>, Rational)>,
+    /// One range for each piece of the source, in the same form, as [`AudioGapRead::counted`] takes
+    /// them.
+    counted: Vec<(Option<Rational>, Rational)>,
     /// The start of the container, as the plan reads it.
     container_start: Rational,
 }
@@ -1688,8 +1670,16 @@ fn file_size(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|metadata| metadata.len())
 }
 
+/// How far the read of the audio gaps goes beyond an input on each side, in seconds (ADR 098).
+///
+/// Another rate of the audio shows only over some time, and a change just outside of the marked
+/// parts can move the audio inside of them.
+const FORMAT_MARGIN_SECONDS: i64 = 12;
+
 /// The ranges of one source of an export that [`read_audio_gaps`] reads, or `None` when the export
-/// reads no gaps of that source. `pieces` are the pieces of the source, in the units of `probe`.
+/// reads no gaps of that source. `inputs` holds the pieces of each input of the source
+/// ([`pieces_of_inputs`]), in the units of `probe`. `has_slices` tells whether these inputs open
+/// the slices of an FLV input.
 ///
 /// The read runs when the export writes audio from a stream that holds packets and has a sample
 /// rate. Otherwise no chain reads the stream, or the plan refuses the audio. There is no read as well
@@ -1697,15 +1687,31 @@ fn file_size(path: &Path) -> Option<u64> {
 /// a time, or an In point that is not before its Out point.
 ///
 /// The ranges are in seconds on the timeline of the container, which is the timeline of `-copyts`.
-/// Each is a segment and the [`SEEK_MARGIN_SECONDS`] in front of it, where the input seek of the
-/// export starts too. The Matroska demuxer leaves out the audio frame that holds the seek point, and
-/// a decoder can drop its first frame after a seek. With the margin, that frame lies in front of the
-/// segment (ADR 096). The export gives an input no seek when the margin reaches the start of the
-/// container ([`input_seek_seconds`]), and the range then has no start. A seek there can give a
-/// frame that the export does not decode, such as the priming frame of AAC in Matroska.
+///
+/// [`GapRanges::counted`] holds each segment and the [`SEEK_MARGIN_SECONDS`] in front of it, where
+/// the input seek of a segment starts too. The export gives an input no seek when the margin
+/// reaches the start of the container ([`input_seek_seconds`]), and the range then has no start.
+///
+/// [`GapRanges::ranges`] goes from [`FORMAT_MARGIN_SECONDS`] in front of the point of the input
+/// seek up to the same time behind the last segment of the input. It has no start when the input
+/// has no seek, and when the time in front of the seek reaches the start of the container. A seek
+/// there can give a frame that the export does not decode, such as the priming frame of AAC in
+/// Matroska. The slice of an FLV input starts at a keyframe in front of the seek point, and the
+/// read starts there too, because no seek can go in front of it. So with `has_slices`, the range
+/// starts at the seek point.
+///
+/// When a seek in the audio reads the file from its start ([`seek_reads_from_the_start`]), a run of
+/// ffprobe for each input would read the same part of the file again. So all inputs then have one
+/// range, from the earliest start to the latest end, and the read decodes the audio between them
+/// too. [`GapRanges::counted`] stays as it is, so the gaps do not change.
+///
+/// The Matroska demuxer leaves out the audio frame that holds the seek point, and a decoder can
+/// drop its first frame after a seek. With the times in front, that frame lies in front of the
+/// segment (ADR 096).
 fn gap_ranges(
     probe: &MediaProbe,
-    pieces: &[SegmentBoundary],
+    inputs: &[Vec<SegmentBoundary>],
+    has_slices: bool,
     streams: ExportStreams,
 ) -> Option<GapRanges> {
     let audio = probe
@@ -1713,39 +1719,74 @@ fn gap_ranges(
         .as_ref()
         .filter(|audio| streams.writes_audio() && !audio.holds_no_packets)?;
     let sample_rate = audio.sample_rate?;
-    if pieces.is_empty() || pieces.len() > MAX_EXPORT_PIECES {
+    let count: usize = inputs.iter().map(Vec::len).sum();
+    if count == 0 || count > MAX_EXPORT_PIECES {
         return None;
     }
     // As the plan reads a container without a start time.
     let container_start = probe
         .format_start_time
         .unwrap_or_else(|| Rational::new(0, 1).expect("0/1 always reduces to a valid Rational"));
-    let ranges = pieces
-        .iter()
-        .map(|segment| {
-            let start = pts_seconds(segment.in_pts, probe.video_time_base)?;
-            let end = pts_seconds(segment.out_pts, probe.video_time_base)?;
+    let margin = Rational::new(FORMAT_MARGIN_SECONDS, 1)
+        .expect("FORMAT_MARGIN_SECONDS/1 always reduces to a valid Rational");
+    let mut ranges = Vec::with_capacity(inputs.len());
+    let mut counted = Vec::with_capacity(count);
+    for pieces in inputs {
+        let mut of_input = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            let start = pts_seconds(piece.in_pts, probe.video_time_base)?;
+            let end = pts_seconds(piece.out_pts, probe.video_time_base)?;
             if start >= end {
                 return None;
             }
-            let start = match input_seek_seconds(start, container_start)? {
+            let seek = match input_seek_seconds(start, container_start)? {
                 Some(seek) => Some(seek.add(container_start)?),
                 None => None,
             };
-            Some((start, end))
-        })
-        .collect::<Option<Vec<_>>>()?;
+            of_input.push((seek, end));
+        }
+        // A range without a start is less than each other one.
+        let seek = of_input.iter().map(|(seek, _)| *seek).min()?;
+        let end = of_input.iter().map(|(_, end)| *end).max()?;
+        let start = match seek {
+            Some(seek) if !has_slices => {
+                Some(seek.sub(margin)?).filter(|start| *start > container_start)
+            }
+            seek => seek,
+        };
+        ranges.push((start, end.add(margin)?));
+        counted.append(&mut of_input);
+    }
+    if seek_reads_from_the_start(probe, has_slices) {
+        let start = ranges.iter().map(|(start, _)| *start).min()?;
+        let end = ranges.iter().map(|(_, end)| *end).max()?;
+        ranges = vec![(start, end)];
+    }
     Some(GapRanges {
         stream_index: audio.index,
         sample_rate,
         ranges,
+        counted,
         container_start,
     })
 }
 
+/// Whether a seek of ffprobe in the audio of the source reads the file from its start (ADR 098
+/// measurement 15). `has_slices` tells whether the read opens the slices of an FLV input, which
+/// need no seek.
+///
+/// An FLV has no index for its audio, also when it has a keyframe index. A Matroska file with
+/// pictures usually has none either. One without pictures can have an index, but this does not look
+/// for it.
+fn seek_reads_from_the_start(probe: &MediaProbe, has_slices: bool) -> bool {
+    let has_format = |wanted: &str| probe.format_names.iter().any(|name| name == wanted);
+    has_format("matroska") || (has_format("flv") && !has_slices)
+}
+
 /// Read the gaps inside the audio stream of one source of an export inside its pieces, for the
 /// cuts of the plan and its bound on the long gaps that get no cut (ADR 014 measurement 28, ADR
-/// 096). [`gap_ranges`] gives the ranges of the read.
+/// 096), and the formats of the audio near the pieces (ADR 098). [`gap_ranges`] gives the ranges of
+/// the read.
 ///
 /// The read decodes the audio of its ranges, which can be the whole file, so its time grows with
 /// the size of the file ([`LongReadClock::limit`], ADR 096). The size is that of the slices when
@@ -1764,8 +1805,8 @@ fn gap_ranges(
 /// share.
 ///
 /// The answer also tells where the frames start and end, and the shorter gaps between them, which
-/// the decision on a copy of the audio reads (ADR 048). A read that failed tells nothing, and the
-/// plan then encodes the audio.
+/// the decision on a copy of the audio reads (ADR 048). A read that failed tells nothing. The plan
+/// then encodes the audio, and it takes the layout that the probe reports.
 fn read_audio_gaps<Size, Gaps>(
     request: GapReadRequest<'_>,
     size_of: Size,
@@ -1792,13 +1833,14 @@ where
         stream_index: ranges.stream_index,
         sample_rate: ranges.sample_rate,
         ranges: &ranges.ranges,
+        counted: &ranges.counted,
         min_gap: Rational::new(AUDIO_FILL_MIN_GAP_MILLISECONDS, 1000)
             .expect("AUDIO_FILL_MIN_GAP_MILLISECONDS/1000 always reduces to a valid Rational"),
         flv,
         timeout: ffmpeg::PROBE_TIMEOUT,
         check,
     };
-    let size = match read.slices() {
+    let size = match flv {
         Some((flv, _)) => Some(flv.source_size),
         None => size_of(source),
     };
@@ -1825,10 +1867,9 @@ where
 }
 
 /// The FLV input of `source` in an export (ADR 046), or `None` when the source keeps the input
-/// seek of ADR 014. `pieces` holds the pieces of that source and its inputs. The seek position of
-/// each piece is its In point less [`SEEK_MARGIN_SECONDS`], as the input seek would use it. In a
-/// job that reads no audio, each piece takes the position of the earliest piece of its input
-/// instead ([`share_input_positions`]).
+/// seek of ADR 014. `inputs` holds the pieces of each input of that source ([`pieces_of_inputs`]).
+/// The seek position of an input is the In point of its earliest piece less
+/// [`SEEK_MARGIN_SECONDS`], as the input seek would use it.
 ///
 /// The locate reads the file, which on a share that stopped answering can hold a read, so a
 /// watcher copies the cancel flag of the run into the flag of the reader, which stops between two
@@ -1838,38 +1879,28 @@ where
 /// Each slice has the head with the configurations that the reader knows at its start. The reader
 /// does not know a change that no read passed. So these steps follow (ADR 098):
 ///
-/// 1. ffprobe decodes the start of each slice that starts an input ([`check_slices`] with
-///    [`SliceChecks::first`]). When all of them pass, the input is ready.
-/// 2. When a slice fails, the reader scans the tag headers in front of all slices, also of those
-///    that start no input, and the heads are written again ([`scan_flv_heads`]). Without
-///    [`FlvPlace::scan_clock`], or without time for the second check, the source keeps the input
-///    seek instead. It also keeps it when the check gave no answer or the scan did not end.
-/// 3. ffprobe looks at the slices of the inputs that the first check did not accept, and at those
-///    whose head changed ([`SliceChecks::second`]). When one of them fails, the source keeps the
-///    input seek.
-///
-/// In a job that reads the audio, a piece can have a slice that starts no input, when the export
-/// has more pieces than it can have inputs. No command of the export opens that slice: its piece
-/// reads the `split` of an input that starts earlier (ADR 055). So the checks do not look at it.
-/// The read of the audio gaps can open it ([`read_audio_gaps`]). So the scan reads the tag headers
-/// in front of it too. When no slice of an input fails, no scan runs. The head of such a slice then
-/// holds the configurations that the reader knows, and no check looked at them.
+/// 1. ffprobe decodes the start of each slice ([`check_slices`] with [`SliceChecks::first`]). When
+///    all of them pass, the input is ready.
+/// 2. When a slice fails, the reader scans the tag headers in front of all slices, and the heads
+///    are written again ([`scan_flv_heads`]). Without [`FlvPlace::scan_clock`], or without time for
+///    the second check, the source keeps the input seek instead. It also keeps it when the check
+///    gave no answer or the scan did not end.
+/// 3. ffprobe looks at the slices that the first check did not accept, and at those whose head
+///    changed ([`SliceChecks::second`]). When one of them fails, the source keeps the input seek.
 pub(super) fn flv_input_for(
     ffprobe: &Path,
     source: &Path,
     probe: &MediaProbe,
-    pieces: SourcePieces<'_>,
+    inputs: &[Vec<SegmentBoundary>],
     streams: ExportStreams,
     place: FlvPlace<'_>,
     preview_windows: &PreviewWindows,
     cancel: &AtomicBool,
 ) -> Result<Option<FlvInput>, ExportCommandError> {
     let scan = place.scan_clock.map(|stage| {
-        move |located: &mut LocatedFlvInput,
-              request: &FlvInputRequest<'_>,
-              starts: &BTreeSet<u64>| {
+        move |located: &mut LocatedFlvInput, request: &FlvInputRequest<'_>| {
             let limit = flv_scan_limit(stage, located);
-            scan_flv_heads(located, request, starts, stage, limit, cancel)
+            scan_flv_heads(located, request, stage, limit, cancel)
         }
     });
     flv_input_with(
@@ -1878,8 +1909,10 @@ pub(super) fn flv_input_for(
             work_directory: place.work_directory.path(),
             source,
             probe,
-            // The same condition as the read of the audio gaps: an export that writes no audio, or
-            // an audio stream with no packets, needs no check of the audio.
+            // An export that writes no audio, or an audio stream with no packets, needs no check of
+            // the audio. The read of the audio gaps leaves these out too (`gap_ranges`). It also
+            // leaves out a stream whose sample rate is not known, but such a stream gets this
+            // check.
             audio: probe
                 .audio
                 .as_ref()
@@ -1888,7 +1921,7 @@ pub(super) fn flv_input_for(
             cancel,
             left: ffmpeg::PROBE_TIMEOUT,
         },
-        pieces,
+        inputs,
         place,
         preview_windows,
         scan,
@@ -1899,7 +1932,7 @@ pub(super) fn flv_input_for(
 /// limit and take the place of the scan.
 fn flv_input_with<Scan>(
     mut checks: SliceChecks<'_>,
-    pieces: SourcePieces<'_>,
+    inputs: &[Vec<SegmentBoundary>],
     place: FlvPlace<'_>,
     preview_windows: &PreviewWindows,
     scan: Option<Scan>,
@@ -1908,7 +1941,6 @@ where
     Scan: FnOnce(
         &mut LocatedFlvInput,
         &FlvInputRequest<'_>,
-        &BTreeSet<u64>,
     ) -> Result<BTreeSet<u64>, FlvInputFallback>,
 {
     let SliceChecks {
@@ -1917,32 +1949,26 @@ where
         cancel,
         ..
     } = checks;
-    let SourcePieces {
-        pieces,
-        inputs: input_pieces,
-    } = pieces;
-    // The plan refuses a request with too many pieces, so the locates of such a request would
+    // The assignment refuses a request with too many inputs, so the locates of such a request would
     // be wasted.
     if !probe.format_names.iter().any(|name| name == "flv")
-        || pieces.is_empty()
-        || pieces.len() > MAX_EXPORT_PIECES
+        || inputs.is_empty()
+        || inputs.len() > MAX_EXPORT_INPUTS
     {
         return Ok(None);
     }
     let margin = Rational::new(SEEK_MARGIN_SECONDS, 1)
         .expect("SEEK_MARGIN_SECONDS/1 always reduces to a valid Rational");
-    let positions: Option<Vec<Rational>> = pieces
+    let positions: Option<Vec<Rational>> = inputs
         .iter()
-        .map(|segment| pts_seconds(segment.in_pts, probe.video_time_base)?.sub(margin))
+        .map(|pieces| {
+            let earliest = pieces.iter().map(|piece| piece.in_pts).min()?;
+            pts_seconds(earliest, probe.video_time_base)?.sub(margin)
+        })
         .collect();
-    let Some(mut positions) = positions else {
+    let Some(positions) = positions else {
         return Ok(None);
     };
-    // Only the read of the audio gaps opens a slice that starts no input, and a job that reads no
-    // audio does not run it.
-    if checks.audio.is_none() {
-        share_input_positions(&mut positions, input_pieces);
-    }
     let canceled = || ExportCommandError::new(ExportErrorCode::Canceled);
     let keeps_the_input_seek = |reason: &str| {
         eprintln!("export: the FLV source keeps the input seek: {reason}");
@@ -1981,17 +2007,12 @@ where
         }
         Err(reason) => return keeps_the_input_seek(&format!("{reason:?}")),
     };
-    // The slice of each input, as the argument builder opens it, in the order of the offsets.
-    let slices_of_inputs = |input: &FlvInput| -> Option<BTreeSet<InputSlice>> {
-        let slices = input_pieces.iter();
-        slices
-            .map(|pieces| input.slice_of(pieces).cloned())
-            .collect()
+    // Each slice once, in the order of the offsets.
+    let every_slice = |input: &FlvInput| -> BTreeSet<InputSlice> {
+        let slices = input.slices.iter();
+        slices.cloned().collect()
     };
-    let no_slice = "an input has no slice";
-    let Some(slices) = slices_of_inputs(&located.input) else {
-        return keeps_the_input_seek(no_slice);
-    };
+    let slices = every_slice(&located.input);
     let (refused, scan) = match check_slices(&located.input, &slices, |input, slice| {
         checks.first(input, slice)
     }) {
@@ -2007,17 +2028,12 @@ where
             (offset, scan)
         }
     };
-    // Also the slices that start no input, because the read of the audio gaps can open them.
-    let every_slice = located.input.slices.iter();
-    let starts = every_slice.map(|slice| slice.offset).collect();
-    let changed = match scan(&mut located, &request, &starts) {
+    let changed = match scan(&mut located, &request) {
         Ok(changed) => changed,
         Err(FlvInputFallback::Canceled) => return Err(canceled()),
         Err(reason) => return keeps_the_input_seek(&format!("{reason:?}")),
     };
-    let Some(mut again) = slices_of_inputs(&located.input) else {
-        return keeps_the_input_seek(no_slice);
-    };
+    let mut again = every_slice(&located.input);
     // The first check looked at the slices in the order of their offsets, up to the refused one.
     again.retain(|slice| slice.offset >= refused || changed.contains(&slice.offset));
     match check_slices(&located.input, &again, |input, slice| {
@@ -2031,34 +2047,15 @@ where
     }
 }
 
-/// Give each piece the seek position of the earliest piece of its input, so the reader locates and
-/// reads one slice for each input. `positions` holds the position of each piece, and `inputs` holds
-/// the pieces of each input ([`SourcePieces::inputs`]). The slice that an input opens stays the
-/// same ([`FlvInput::slice_of`]).
-fn share_input_positions(positions: &mut [Rational], inputs: &[Vec<usize>]) {
-    for pieces in inputs {
-        let of_input = pieces.iter().filter_map(|&piece| positions.get(piece));
-        let Some(earliest) = of_input.min().copied() else {
-            continue;
-        };
-        for &piece in pieces {
-            if let Some(position) = positions.get_mut(piece) {
-                *position = earliest;
-            }
-        }
-    }
-}
-
 /// The limit of the scan of `located`: the one of a read of the audio gaps of a file with the size
 /// of the revision ([`LongReadClock::limit`], ADR 098). The scan reads no byte behind that size.
 fn flv_scan_limit(stage: &PreparationStageCell, located: &LocatedFlvInput) -> Duration {
     stage.long_read_limit(Some(located.revision_size()))
 }
 
-/// Scan the tag headers in front of the slices that start at `starts`, and write the heads of
-/// `located` again from the configurations that the reader then knows (ADR 098). `starts` holds the
-/// start of each slice of `located`, so the reader then knows the configurations in front of each
-/// of them. The answer holds the offsets of the slices whose head changed.
+/// Scan the tag headers in front of the slices of `located`, and write their heads again from the
+/// configurations that the reader then knows (ADR 098). The answer holds the offsets of the slices
+/// whose head changed.
 ///
 /// The scan can read the whole file, so it has `limit`, which is that of [`flv_scan_limit`] in an
 /// export. The clock of `stage` runs until the heads are written, so the limit of preparation does
@@ -2073,14 +2070,13 @@ fn flv_scan_limit(stage: &PreparationStageCell, located: &LocatedFlvInput) -> Du
 fn scan_flv_heads(
     located: &mut LocatedFlvInput,
     request: &FlvInputRequest<'_>,
-    starts: &BTreeSet<u64>,
     stage: &PreparationStageCell,
     limit: Duration,
     cancel: &AtomicBool,
 ) -> Result<BTreeSet<u64>, FlvInputFallback> {
     let running = stage.start_flv_scan(limit);
     let (answer, late) = watch_flv_read(cancel, Some(running.limit), |stop| {
-        located.scan(starts, stop)?;
+        located.scan(stop)?;
         located.make_heads_again(&FlvInputRequest {
             cancel: Some(Arc::clone(stop)),
             ..request.clone()
@@ -2132,33 +2128,18 @@ fn watch_flv_read<T>(
     (answer, late.load(Ordering::SeqCst))
 }
 
-/// The pieces of one source of an export, in export order, and the inputs that read them: for each
-/// input of the source, in the order of the assignment, the positions of its pieces in `pieces`.
-#[derive(Clone, Copy)]
-pub(super) struct SourcePieces<'a> {
-    pub(super) pieces: &'a [SegmentBoundary],
-    pub(super) inputs: &'a [Vec<usize>],
-}
-
-/// For each input of the source `source` in `inputs`, the positions of its pieces among the pieces
-/// of that source in export order: the positions in [`ResolvedRequest::pieces_of`] and in
-/// [`FlvInput::slices`].
-fn input_ordinals(
+/// The pieces of each input of the source `source` in `inputs`, in the order of the inputs.
+fn pieces_of_inputs(
     inputs: &InputAssignment,
     pieces: &[SegmentBoundary],
     source: usize,
-) -> Vec<Vec<usize>> {
-    let ordinal = |piece: usize| {
-        pieces[..piece]
-            .iter()
-            .filter(|earlier| earlier.source == source)
-            .count()
-    };
-    inputs
+) -> Vec<Vec<SegmentBoundary>> {
+    let of_source = inputs
         .inputs()
         .iter()
-        .filter(|input| input.source == source)
-        .map(|input| input.pieces.iter().map(|piece| ordinal(*piece)).collect())
+        .filter(|input| input.source == source);
+    of_source
+        .map(|input| input.pieces.iter().map(|&piece| pieces[piece]).collect())
         .collect()
 }
 
@@ -4403,6 +4384,7 @@ pub(crate) mod tests {
                     stream_index: 1,
                     sample_rate: 48_000,
                     ranges: &ranges.map(|(start, end)| (Some(start), end)),
+                    counted: &ranges.map(|(start, end)| (Some(start), end)),
                     min_gap: Rational::new(1, 100).unwrap(),
                     flv,
                     timeout: ffmpeg::PROBE_TIMEOUT,
@@ -4485,15 +4467,13 @@ pub(crate) mod tests {
         .unwrap();
         let windows = PreviewWindows::default();
         let pieces = resolve_request(request.plan_scope()).unwrap().pieces;
+        let inputs: Vec<_> = pieces.into_iter().map(|piece| vec![piece]).collect();
         let run = |probe: &MediaProbe, cancel: &AtomicBool| {
             flv_input_for(
                 &ffprobe,
                 &source,
                 probe,
-                SourcePieces {
-                    pieces: &pieces,
-                    inputs: &[vec![0], vec![1]],
-                },
+                &inputs,
                 request.streams,
                 FlvPlace {
                     cache_directory: &cache_root,
@@ -4628,6 +4608,13 @@ pub(crate) mod tests {
         starts.iter().map(piece).collect()
     }
 
+    /// The pieces of [`flv_pieces`], each with an input of its own.
+    #[cfg(unix)]
+    fn flv_inputs(starts: &[i64]) -> Vec<Vec<SegmentBoundary>> {
+        let pieces = flv_pieces(starts).into_iter();
+        pieces.map(|piece| vec![piece]).collect()
+    }
+
     /// An ffprobe for the checks of the slices of a recording with [`recording_probe`]. It records
     /// the arguments of each run. Each slice passes both checks, but a run whose number `answers`
     /// names executes its shell commands instead.
@@ -4703,7 +4690,6 @@ pub(crate) mod tests {
     fn no_scan(
         _: &mut LocatedFlvInput,
         _: &FlvInputRequest<'_>,
-        _: &BTreeSet<u64>,
     ) -> Result<BTreeSet<u64>, FlvInputFallback> {
         unreachable!("this export starts no scan")
     }
@@ -4712,44 +4698,32 @@ pub(crate) mod tests {
     #[test]
     fn behind_a_scan_only_the_slices_without_a_pass_and_with_a_new_head_are_checked_again() {
         let (bytes, keys) = changed_recording(100, &[]);
-        // The slices start at the keyframes 0, 2, 4, 6 and 7. The first one is the start of the
-        // file, and the last one starts no input. In a job without audio, the last piece has the
-        // slice of its input instead.
-        let pieces = flv_pieces(&[6, 9, 13, 17, 19]);
-        let inputs = [vec![0], vec![1], vec![2], vec![3, 4]];
+        // The slices start at the keyframes 0, 2, 4 and 6. The first one is the start of the file,
+        // and the last one belongs to an input of two pieces.
+        let mut inputs = flv_inputs(&[6, 9, 13, 17]);
+        inputs[3].append(&mut flv_pieces(&[19]));
         for (changed, again) in [
             (vec![], vec![4, 6]),
             // The first check accepted the slice at the keyframe 2, and then its head changed.
-            (vec![0, 2, 7], vec![2, 4, 6]),
+            (vec![0, 2, 6], vec![2, 4, 6]),
         ] {
             for reads_audio in [true, false] {
-                let last = if reads_audio { 7 } else { 6 };
                 let run = FlvRun::new(&bytes);
                 // The second run refuses the slice at the keyframe 4, so the first check ends
                 // there.
                 let ffprobe = FakeProbe::new(&run.directory.path, &[(2, FakeProbe::NO_PICTURE)]);
                 let input = flv_input_with(
                     run.checks(&ffprobe.path, reads_audio),
-                    SourcePieces {
-                        pieces: &pieces,
-                        inputs: &inputs,
-                    },
+                    &inputs,
                     run.place(None),
                     &run.windows,
-                    Some(
-                        |_: &mut LocatedFlvInput,
-                         _: &FlvInputRequest<'_>,
-                         starts: &BTreeSet<u64>| {
-                            // Also the slice that starts no input.
-                            let expected = [0, 2, 4, 6, last].map(|key| keys[key]);
-                            assert_eq!(*starts, BTreeSet::from(expected));
-                            Ok(changed.iter().map(|key| keys[*key]).collect())
-                        },
-                    ),
+                    Some(|_: &mut LocatedFlvInput, _: &FlvInputRequest<'_>| {
+                        Ok(changed.iter().map(|key| keys[*key]).collect())
+                    }),
                 )
                 .unwrap()
                 .expect("the slices pass the second check");
-                assert_eq!(input.offsets(), [0, 2, 4, 6, last].map(|key| keys[key]));
+                assert_eq!(input.offsets(), [0, 2, 4, 6].map(|key| keys[key]));
                 let first = if reads_audio { "both" } else { "picture" };
                 let mut expected = vec![(first, keys[2]), (first, keys[4])];
                 for key in &again {
@@ -4765,46 +4739,40 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_job_without_audio_has_one_slice_for_each_input() {
+    fn each_input_has_the_slice_of_its_earliest_piece() {
         // The audio changes at 10 s, so slices on the two sides of the change have two heads.
         let change = (5, Place::InFrontOfKey, Config::Audio(MONO_44K));
         let (bytes, keys) = changed_recording(100, &[change]);
-        // The slices of the pieces alone start at the keyframes 6, 2, 4 and 7. The earliest piece
-        // is not the first one.
-        let pieces = flv_pieces(&[17, 9, 13, 19]);
-        let own = ([6, 2, 4, 7], ["h1.flv", "h0.flv", "h0.flv", "h1.flv"]);
-        let one = vec![vec![0, 1, 2, 3]];
-        let two = vec![vec![0, 3], vec![1, 2]];
-        for (inputs, reads_audio, (gops, heads), checked) in [
-            (&one, false, ([2; 4], ["h0.flv"; 4]), vec![2]),
-            (&one, true, own, vec![2]),
+        // The slices of the pieces alone would start at the keyframes 6, 2, 4 and 7. The earliest
+        // piece of an input is not always its first one.
+        for (inputs, gops, heads) in [
+            (vec![flv_pieces(&[17, 9, 13, 19])], vec![2], vec!["h0.flv"]),
             (
-                &two,
-                false,
-                ([6, 2, 2, 6], ["h1.flv", "h0.flv", "h0.flv", "h1.flv"]),
-                vec![2, 6],
+                vec![flv_pieces(&[17, 19]), flv_pieces(&[13, 9])],
+                vec![6, 2],
+                vec!["h1.flv", "h0.flv"],
             ),
-            (&two, true, own, vec![2, 6]),
         ] {
-            let run = FlvRun::new(&bytes);
-            let ffprobe = FakeProbe::new(&run.directory.path, &[]);
-            let input = flv_input_with(
-                run.checks(&ffprobe.path, reads_audio),
-                SourcePieces {
-                    pieces: &pieces,
-                    inputs,
-                },
-                run.place(None),
-                &run.windows,
-                Some(no_scan),
-            );
-            let input = input.unwrap().expect("each slice passes the first check");
-            assert_eq!(input.offsets(), gops.map(|gop| keys[gop]));
-            assert_eq!(input.head_names(), heads);
-            // Each input opens the slice of its earliest piece in both jobs.
-            let kind = if reads_audio { "both" } else { "picture" };
-            let checked: Vec<_> = checked.iter().map(|&gop| (kind, keys[gop])).collect();
-            assert_eq!(ffprobe.questions(), checked);
+            for reads_audio in [true, false] {
+                let run = FlvRun::new(&bytes);
+                let ffprobe = FakeProbe::new(&run.directory.path, &[]);
+                let input = flv_input_with(
+                    run.checks(&ffprobe.path, reads_audio),
+                    &inputs,
+                    run.place(None),
+                    &run.windows,
+                    Some(no_scan),
+                );
+                let input = input.unwrap().expect("each slice passes the first check");
+                let mut offsets: Vec<u64> = gops.iter().map(|&gop| keys[gop]).collect();
+                assert_eq!(input.offsets(), offsets);
+                assert_eq!(input.head_names(), heads);
+                // The check looks at each slice, in the order of the offsets.
+                offsets.sort_unstable();
+                let kind = if reads_audio { "both" } else { "picture" };
+                let checked: Vec<_> = offsets.iter().map(|&offset| (kind, offset)).collect();
+                assert_eq!(ffprobe.questions(), checked);
+            }
         }
     }
 
@@ -4819,7 +4787,6 @@ pub(crate) mod tests {
         scan: impl FnOnce(
             &mut LocatedFlvInput,
             &FlvInputRequest<'_>,
-            &BTreeSet<u64>,
         ) -> Result<BTreeSet<u64>, FlvInputFallback>,
     ) -> Result<Option<FlvInput>, ExportCommandError> {
         flv_input_with(
@@ -4827,10 +4794,7 @@ pub(crate) mod tests {
                 left,
                 ..run.checks(&ffprobe.path, true)
             },
-            SourcePieces {
-                pieces: &flv_pieces(&starts),
-                inputs: &[vec![0], vec![1]],
-            },
+            &flv_inputs(&starts),
             run.place(None),
             &run.windows,
             Some(scan),
@@ -4853,13 +4817,7 @@ pub(crate) mod tests {
             let answers = [(2, BAD_AUDIO), (3, third), (4, fourth)];
             let ffprobe = FakeProbe::new(&run.directory.path, &answers);
             let input =
-                input_of_two_slices(
-                    &run,
-                    &ffprobe,
-                    [9, 13],
-                    limit,
-                    |_, _, _| Ok(BTreeSet::new()),
-                );
+                input_of_two_slices(&run, &ffprobe, [9, 13], limit, |_, _| Ok(BTreeSet::new()));
             assert_eq!(input, Ok(None));
             let mut questions = vec![
                 ("both", keys[2]),
@@ -4896,7 +4854,7 @@ pub(crate) mod tests {
             let ffprobe = FakeProbe::new(&run.directory.path, &[(1, "exit 1")]);
             let canceled = reason == FlvInputFallback::Canceled;
             let limit = ffmpeg::PROBE_TIMEOUT;
-            let answer = input_of_two_slices(&run, &ffprobe, [9, 13], limit, |_, _, _| Err(reason));
+            let answer = input_of_two_slices(&run, &ffprobe, [9, 13], limit, |_, _| Err(reason));
             match answer {
                 Err(error) => assert!(canceled && error.code == ExportErrorCode::Canceled),
                 Ok(input) => assert!(!canceled && input.is_none()),
@@ -5017,7 +4975,7 @@ pub(crate) mod tests {
         // The scan lasts longer than the limit of the checks.
         let run = FlvRun::new(&bytes);
         let ffprobe = FakeProbe::new(&run.directory.path, &[(1, FakeProbe::NO_PICTURE)]);
-        let input = input_of_two_slices(&run, &ffprobe, [9, 13], limit, |_, _, _| {
+        let input = input_of_two_slices(&run, &ffprobe, [9, 13], limit, |_, _| {
             std::thread::sleep(limit + Duration::from_millis(100));
             Ok(BTreeSet::new())
         });
@@ -5027,7 +4985,7 @@ pub(crate) mod tests {
         let slow = "/bin/sleep 1.2; echo video,0,2.0,1920,1080";
         let ffprobe = FakeProbe::new(&run.directory.path, &[(1, slow), (2, slow)]);
         let scanned = Cell::new(false);
-        let input = input_of_two_slices(&run, &ffprobe, [9, 13], limit, |_, _, _| {
+        let input = input_of_two_slices(&run, &ffprobe, [9, 13], limit, |_, _| {
             scanned.set(true);
             Ok(BTreeSet::new())
         });
@@ -5047,17 +5005,14 @@ pub(crate) mod tests {
     #[test]
     fn a_refused_slice_gets_the_head_of_a_scan_and_a_command_without_a_scan_fails_on_it() {
         let (bytes, keys) = recording_with_an_unknown_change();
-        let pieces = flv_pieces(&[8, 19]);
+        let inputs = flv_inputs(&[8, 19]);
         let input_with =
             |run: &FlvRun, ffprobe: &FakeProbe, clock: Option<&PreparationStageCell>| {
                 flv_input_for(
                     &ffprobe.path,
                     &run.source,
                     &run.probe,
-                    SourcePieces {
-                        pieces: &pieces,
-                        inputs: &[vec![0], vec![1]],
-                    },
+                    &inputs,
                     ExportStreams::VideoAndAudio,
                     run.place(clock),
                     &run.windows,
@@ -5130,47 +5085,6 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_scan_gives_the_slice_that_starts_no_input_the_configurations_in_front_of_it() {
-        // The two pieces share the input at the keyframe 1. The audio changes at the keyframe 3,
-        // and no read in front of the scan passes that change. The read of the audio gaps opens
-        // the slice at the keyframe 7 (ADR 096).
-        let (bytes, keys) = recording_with_an_unknown_change();
-        let run = FlvRun::new(&bytes);
-        // The scan starts because the first check refuses the slice of the input.
-        let ffprobe = FakeProbe::new(&run.directory.path, &[(1, BAD_AUDIO)]);
-        let stage = PreparationStageCell::default();
-        let input = flv_input_for(
-            &ffprobe.path,
-            &run.source,
-            &run.probe,
-            SourcePieces {
-                pieces: &flv_pieces(&[8, 19]),
-                inputs: &[vec![0, 1]],
-            },
-            ExportStreams::VideoAndAudio,
-            run.place(Some(&stage)),
-            &run.windows,
-            &run.cancel,
-        )
-        .unwrap()
-        .expect("the slice of the input passes the second check");
-        assert_eq!(input.offsets(), [keys[1], keys[7]]);
-        assert_eq!(input.head_names(), ["h0.flv", "h1.flv"]);
-        assert_eq!(run.audio_of("h0.flv"), STEREO_48K);
-        assert_eq!(run.audio_of("h1.flv"), MONO_44K);
-        // The checks look at the slice of the input only.
-        assert_eq!(
-            ffprobe.questions(),
-            [
-                ("both", keys[1]),
-                ("picture", keys[1]),
-                ("streams", keys[1])
-            ]
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn a_scan_that_reaches_its_limit_differs_from_a_scan_that_a_stop_ended() {
         let (bytes, _) = recording_with_an_unknown_change();
         for (limit, stopped, expected) in [
@@ -5197,13 +5111,12 @@ pub(crate) mod tests {
                 &ffprobe,
                 [8, 19],
                 ffmpeg::PROBE_TIMEOUT,
-                |located, request, starts| {
+                |located, request| {
                     // The recording has less than 10 MB, which add one second.
                     let in_an_export = ffmpeg::PROBE_TIMEOUT + Duration::from_secs(1);
                     assert_eq!(flv_scan_limit(&stage, located), in_an_export);
                     run.cancel.store(stopped, Ordering::SeqCst);
-                    let changed =
-                        scan_flv_heads(located, request, starts, &stage, limit, &run.cancel);
+                    let changed = scan_flv_heads(located, request, &stage, limit, &run.cancel);
                     answer.set(Some(changed.clone().map(|changed| changed.len())));
                     changed
                 },
@@ -5258,9 +5171,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn each_input_of_a_source_gets_the_positions_of_its_pieces_among_that_source() {
-        // Pieces of sources 0, 1, 0, 0, 1: the pieces of source 0 are its pieces 0, 1 and 2, and
-        // of source 1 its pieces 0 and 1.
+    fn each_input_of_a_source_gets_its_pieces() {
+        // Pieces of sources 0, 1, 0, 0, 1.
         let piece = |source: usize, in_pts: i64| SegmentBoundary {
             source,
             in_pts: Pts::new(in_pts),
@@ -5288,10 +5200,17 @@ pub(crate) mod tests {
             },
         ]);
         assert_eq!(
-            input_ordinals(&inputs, &pieces, 0),
-            vec![vec![0, 2], vec![1]]
+            pieces_of_inputs(&inputs, &pieces, 0),
+            vec![vec![pieces[0], pieces[3]], vec![pieces[2]]]
         );
-        assert_eq!(input_ordinals(&inputs, &pieces, 1), vec![vec![0, 1]]);
+        assert_eq!(
+            pieces_of_inputs(&inputs, &pieces, 1),
+            vec![vec![pieces[1], pieces[4]]]
+        );
+        assert_eq!(
+            pieces_of_inputs(&inputs, &pieces, 2),
+            Vec::<Vec<SegmentBoundary>>::new()
+        );
     }
 
     #[test]
@@ -7841,6 +7760,7 @@ pub(crate) mod tests {
             gaps,
             end: Some(Rational::new(120, 1).unwrap()),
             longest_frame: Rational::new(1024, 48_000),
+            formats: Vec::new(),
         })
     }
 
@@ -7860,6 +7780,7 @@ pub(crate) mod tests {
                     gap_read.stream_index,
                     gap_read.sample_rate,
                     gap_read.ranges.to_vec(),
+                    gap_read.counted.to_vec(),
                     gap_read.min_gap,
                 ));
                 Ok(AudioFrames::default())
@@ -7872,8 +7793,10 @@ pub(crate) mod tests {
             Some((
                 1,
                 48_000,
-                // Each from 5 s in front of its In point, and from the start of the file when the
-                // file starts less than 5 s in front of it.
+                // The input of each piece: from 12 s in front of its seek to 12 s behind its end.
+                vec![(Some(whole(43)), whole(74)), (None, whole(32))],
+                // Each piece from 5 s in front of its In point, and from the start of the file when
+                // the file starts less than 5 s in front of it.
                 vec![(Some(whole(55)), whole(62)), (None, whole(20))],
                 Rational::new(1, 10).unwrap(),
             ))
@@ -8013,11 +7936,12 @@ pub(crate) mod tests {
     ) -> Result<AudioFrames, ExportCommandError> {
         let ranges = gap_ranges(
             &sample_probe_with_audio(),
-            &[SegmentBoundary {
+            &[vec![SegmentBoundary {
                 source: 0,
                 in_pts: Pts::new(0),
                 out_pts: Pts::new(90_000),
-            }],
+            }]],
+            flv.is_some(),
             ExportStreams::VideoAndAudio,
         )
         .unwrap();
@@ -8064,35 +7988,163 @@ pub(crate) mod tests {
         assert_eq!(limit_of(None, |_| None), 30);
         assert_eq!(file_size(&directory.path.join("missing")), None);
         // The slices of an FLV source stop at the size of the input, whatever the size of the file.
-        let flv = |slices: usize| FlvInput::with_one_head(0, 1_000_000_000, &vec![13; slices]);
+        let flv = FlvInput::with_one_head(0, 1_000_000_000, &[13]);
         assert_eq!(
-            limit_of(Some((&flv(1), &directory.path)), |_| unreachable!()),
+            limit_of(Some((&flv, &directory.path)), |_| unreachable!()),
             130
         );
-        // An input that does not fit the ranges is not read in slices.
-        assert_eq!(limit_of(Some((&flv(2), &directory.path)), file_size), 31);
+    }
+
+    /// The ranges of the read of the gaps for one source whose container starts at
+    /// `container_start`, with the pieces of `inputs`. Every time is in tenths of a second.
+    fn ranges_in_tenths(
+        container_start: Option<i64>,
+        inputs: &[&[(i64, i64)]],
+        has_slices: bool,
+    ) -> GapRanges {
+        let mut probe = sample_probe_with_audio();
+        probe.format_start_time = container_start.map(tenths);
+        gap_ranges_of(&probe, inputs, has_slices)
+    }
+
+    /// [`gap_ranges`] of the source `probe`, with the pieces of `inputs` in tenths of a second.
+    fn gap_ranges_of(probe: &MediaProbe, inputs: &[&[(i64, i64)]], has_slices: bool) -> GapRanges {
+        let piece = |&(start, end): &(i64, i64)| SegmentBoundary {
+            source: 0,
+            in_pts: Pts::new(start * 9_000),
+            out_pts: Pts::new(end * 9_000),
+        };
+        let inputs: Vec<Vec<SegmentBoundary>> = inputs
+            .iter()
+            .map(|pieces| pieces.iter().map(piece).collect())
+            .collect();
+        gap_ranges(probe, &inputs, has_slices, ExportStreams::VideoAndAudio).unwrap()
+    }
+
+    fn tenths(tenths: i64) -> Rational {
+        Rational::new(tenths, 10).unwrap()
+    }
+
+    #[test]
+    fn the_read_of_the_formats_goes_12_s_beyond_each_input() {
+        let some = |start, end| (Some(tenths(start)), tenths(end));
+        let none = |end| (None, tenths(end));
+        // The seek of an input lies 5 s in front of its first piece.
+        for (container_start, inputs, by_seek, with_slices) in [
+            (
+                Some(0),
+                &[&[(1_000, 1_100)][..]][..],
+                vec![some(830, 1_220)],
+                vec![some(950, 1_220)],
+            ),
+            // The 12 s reach the start of the container. At the limit, there is no start too.
+            (
+                Some(0),
+                &[&[(171, 180)], &[(170, 180)], &[(60, 180)], &[(50, 180)]],
+                vec![some(1, 300), none(300), none(300), none(300)],
+                vec![some(121, 300), some(120, 300), some(10, 300), none(300)],
+            ),
+            (
+                Some(100),
+                &[&[(271, 300)], &[(270, 300)]],
+                vec![some(101, 420), none(420)],
+                vec![some(221, 420), some(220, 420)],
+            ),
+            // A container that starts in front of zero, and one without a start time.
+            (
+                Some(-10),
+                &[&[(165, 170)], &[(160, 170)]],
+                vec![some(-5, 290), none(290)],
+                vec![some(115, 290), some(110, 290)],
+            ),
+            (
+                None,
+                &[&[(171, 180)]],
+                vec![some(1, 300)],
+                vec![some(121, 300)],
+            ),
+            // The pieces of one input are in one range, with the time between them. The earliest
+            // one is not always the first one.
+            (
+                Some(0),
+                &[
+                    &[(1_000, 1_100), (5_000, 5_010)],
+                    &[(4_000, 4_010), (2_000, 2_500)],
+                ],
+                vec![some(830, 5_130), some(1_830, 4_130)],
+                vec![some(950, 5_130), some(1_950, 4_130)],
+            ),
+        ] {
+            for (has_slices, expected) in [(false, by_seek), (true, with_slices)] {
+                let ranges = ranges_in_tenths(container_start, inputs, has_slices);
+                assert_eq!(ranges.ranges, expected, "{inputs:?} {has_slices}");
+                let pieces: usize = inputs.iter().map(|pieces| pieces.len()).sum();
+                assert_eq!(ranges.counted.len(), pieces);
+            }
+        }
+    }
+
+    #[test]
+    fn the_inputs_have_one_range_when_a_seek_in_the_audio_reads_the_file_from_its_start() {
+        let some = |start, end| (Some(tenths(start)), tenths(end));
+        let none = |end| (None, tenths(end));
+        // Far from each other, and not in order of time. The second list has an input without a
+        // seek.
+        let far: &[&[(i64, i64)]] = &[&[(6_000, 6_100)], &[(1_000, 1_100)], &[(3_000, 3_100)]];
+        let from_the_start: &[&[(i64, i64)]] = &[&[(6_000, 6_100)], &[(20, 30)]];
+        let far_apart = vec![some(5_830, 6_220), some(830, 1_220), some(2_830, 3_220)];
+        let with_none = vec![some(5_830, 6_220), none(150)];
+        for (names, has_slices, one_range) in [
+            ("matroska,webm", false, true),
+            ("flv", false, true),
+            ("flv", true, false),
+            ("mov,mp4,m4a,3gp,3g2,mj2", false, false),
+            ("mpegts", false, false),
+        ] {
+            let ranges = |inputs| {
+                let mut probe = sample_probe_with_audio();
+                probe.format_start_time = Some(tenths(0));
+                probe.format_names = names.split(',').map(str::to_owned).collect();
+                gap_ranges_of(&probe, inputs, has_slices)
+            };
+            let (far, from_the_start) = (ranges(far), ranges(from_the_start));
+            if one_range {
+                assert_eq!(far.ranges, [some(830, 6_220)], "{names}");
+                assert_eq!(from_the_start.ranges, [none(6_220)], "{names}");
+            } else if has_slices {
+                let slices = [some(5_950, 6_220), some(950, 1_220), some(2_950, 3_220)];
+                assert_eq!(far.ranges, slices, "{names}");
+            } else {
+                assert_eq!(far.ranges, far_apart, "{names}");
+                assert_eq!(from_the_start.ranges, with_none, "{names}");
+            }
+            // The ranges of the gaps stay those of the pieces.
+            assert_eq!(
+                far.counted,
+                [some(5_950, 6_100), some(950, 1_100), some(2_950, 3_100)],
+                "{names}"
+            );
+            // The check of the audio counts what the read reads.
+            let total = AudioCheck::new([Some(far.checked())]).progress().unwrap();
+            let expected = if one_range {
+                539
+            } else {
+                3 * if has_slices { 27 } else { 39 }
+            };
+            assert_eq!(total.total_us, expected * 1_000_000, "{names}");
+        }
     }
 
     #[test]
     fn the_read_of_the_gaps_has_no_start_where_the_export_has_no_input_seek() {
-        let ranges_of = |container_start: Option<Rational>, pieces: &[(i64, i64)]| {
-            let mut probe = sample_probe_with_audio();
-            probe.format_start_time = container_start;
-            // In tenths of a second.
-            let pieces: Vec<SegmentBoundary> = pieces
-                .iter()
-                .map(|&(start, end)| SegmentBoundary {
-                    source: 0,
-                    in_pts: Pts::new(start * 9_000),
-                    out_pts: Pts::new(end * 9_000),
-                })
-                .collect();
-            gap_ranges(&probe, &pieces, ExportStreams::VideoAndAudio)
-                .unwrap()
-                .ranges
+        // The ranges that count for the gaps. The slices of an FLV input change none of them.
+        let ranges_of = |container_start: Option<i64>, pieces: &[(i64, i64)]| {
+            let [seek, slices] = [false, true]
+                .map(|has_slices| ranges_in_tenths(container_start, &[pieces], has_slices));
+            assert_eq!(seek.counted, slices.counted);
+            seek.counted
         };
-        let tenths = |tenths| Rational::new(tenths, 10).unwrap();
-        let ten = Some(tenths(100));
+        let ten = Some(100);
         assert_eq!(ranges_of(ten, &[(120, 200)]), [(None, tenths(200))]);
         assert_eq!(
             ranges_of(ten, &[(160, 200)]),
@@ -8986,6 +9038,7 @@ pub(crate) mod tests {
             output_sample_rate: 48_000,
             output_channels: AudioChannels::Stereo,
             output_layout: Some("stereo".to_owned()),
+            channel_count: Some(2),
             absent_layout: "stereo".to_owned(),
             encoder: "aac".to_owned(),
             bitrate: None,
@@ -10824,6 +10877,7 @@ pub(crate) mod tests {
             fine_gaps: front,
             end: Rational::from_decimal_str("15.01"),
             longest_frame: Rational::new(1024, 48_000),
+            formats: Vec::new(),
         }
     }
 
@@ -12231,7 +12285,34 @@ pub(crate) mod tests {
         output: &Path,
         stage: &PreparationStageCell,
     ) -> (Option<u64>, u64) {
-        let (ffmpeg, ffprobe) = tools;
+        let request = real_request(&tools.1, sources, pieces, preset, streams, output);
+        let prepared = real_preparation(tools, directory, &request, stage);
+        let expected = prepared.plan.expected_frames();
+        let registry = Arc::new(ExportRegistry::default());
+        let slot = registry.begin("42-7").unwrap();
+        // The run compares the frames that ffmpeg wrote with the expected count, and fails with
+        // `frameCountMismatch` when they differ.
+        let frames = run_export_with(
+            &slot,
+            prepared,
+            "42-7",
+            |_event| {},
+            |request, on_progress| run_export_process(request, on_progress),
+            ffmpeg::probe_output_audio,
+        )
+        .unwrap();
+        (expected, frames)
+    }
+
+    /// The request of [`real_export_of_pieces`].
+    fn real_request(
+        ffprobe: &Path,
+        sources: &[&Path],
+        pieces: &[(usize, i64, i64)],
+        preset: Preset,
+        streams: ExportStreams,
+        output: &Path,
+    ) -> ExportRequestWire {
         let at = |source: usize, millis: i64| {
             let probe = ffmpeg::probe_media(ffprobe, sources[source]).unwrap();
             let tb = probe.video_time_base;
@@ -12241,7 +12322,7 @@ pub(crate) mod tests {
             assert_eq!(ticks.den(), 1, "{millis} ms is a whole number of ticks");
             Pts::new(ticks.num())
         };
-        let request = ExportRequestWire {
+        ExportRequestWire {
             sources: sources
                 .iter()
                 .enumerate()
@@ -12267,10 +12348,19 @@ pub(crate) mod tests {
             audio_mode: ExportAudioMode::Encode,
             new_batch: false,
             adjusted_audio_gain_tenths_db: None,
-        };
-        let prepared = prepare_export_with(
+        }
+    }
+
+    /// Prepare `request` with the installed ffprobe.
+    fn real_preparation(
+        tools: &(PathBuf, PathBuf),
+        directory: &TestDirectory,
+        request: &ExportRequestWire,
+        stage: &PreparationStageCell,
+    ) -> PreparedExport {
+        prepare_export_with(
             PrepareRequest {
-                request: &request,
+                request,
                 app_data_directory: &directory.path.join("app"),
                 cache_directory: &directory.path.join("cache"),
                 cancel: &AtomicBool::new(false),
@@ -12278,34 +12368,21 @@ pub(crate) mod tests {
                 stage,
                 graph_file: &probe_graph_file_option,
             },
-            |_| {
-                Ok(FfmpegPaths {
-                    ffmpeg: ffmpeg.clone(),
-                    ffprobe: ffprobe.clone(),
-                    origin: ExecutableOrigin::Path,
-                })
-            },
+            |_| Ok(real_executables(tools)),
             ffmpeg::probe_media_until_canceled,
             ffmpeg::probe_first_audio_packet,
             ffmpeg::probe_audio_sample_rate_at,
             ffmpeg::probe_audio_gaps,
         )
-        .unwrap();
-        let expected = prepared.plan.expected_frames();
-        let registry = Arc::new(ExportRegistry::default());
-        let slot = registry.begin("42-7").unwrap();
-        // The run compares the frames that ffmpeg wrote with the expected count, and fails with
-        // `frameCountMismatch` when they differ.
-        let frames = run_export_with(
-            &slot,
-            prepared,
-            "42-7",
-            |_event| {},
-            |request, on_progress| run_export_process(request, on_progress),
-            ffmpeg::probe_output_audio,
-        )
-        .unwrap();
-        (expected, frames)
+        .unwrap()
+    }
+
+    fn real_executables(tools: &(PathBuf, PathBuf)) -> FfmpegPaths {
+        FfmpegPaths {
+            ffmpeg: tools.0.clone(),
+            ffprobe: tools.1.clone(),
+            origin: ExecutableOrigin::Path,
+        }
     }
 
     /// One part of [`write_changed_flv`].
@@ -12508,6 +12585,219 @@ pub(crate) mod tests {
                     .expect("the beep is louder than the tone");
                 assert!(beep.abs_diff(96_000) < 480, "{name} {known}: {beep}");
             }
+        }
+    }
+
+    /// The preset of an export that keeps the rate and the layout of its sources.
+    fn preset_of_the_source() -> Preset {
+        let mut preset = sample_preset("active");
+        preset.audio_sample_rate = AudioSampleRateSetting::Source;
+        preset.audio_channels = AudioChannels::Source;
+        preset
+    }
+
+    /// Write an MPEG-TS of 28 s whose audio changes at 14 s from 48000 Hz stereo to `second`, the
+    /// options of the encoder of the second part. With `many`, FFmpeg writes the packets again.
+    /// Each packet of the audio then holds many frames, and all times are 1.4 s later.
+    fn write_changed_ts(ffmpeg: &Path, path: &Path, second: &[&str], many: bool) {
+        let run = |input: &[&str], output: &[&str], path: &Path| {
+            let status = crate::procutil::command_without_console(ffmpeg)
+                .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"])
+                .args(input)
+                .args(output)
+                .args(["-muxpreload", "0", "-f", "mpegts"])
+                .arg(path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        let inputs = [
+            ["-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=14"],
+            ["-f", "lavfi", "-i", "sine=440:d=14"],
+        ]
+        .concat();
+        let mut joined = Vec::new();
+        for (offset, encoder) in [("0", &["-ac", "2", "-ar", "48000"][..]), ("14", second)] {
+            let own = path.with_extension(format!("{offset}.ts"));
+            let mut output = vec!["-c:v", "libx264", "-preset", "ultrafast", "-g", "30"];
+            output.extend(["-pix_fmt", "yuv420p", "-c:a", "aac"]);
+            output.extend(encoder);
+            output.extend(["-output_ts_offset", offset, "-muxdelay", "0"]);
+            run(&inputs, &output, &own);
+            joined.extend(fs::read(&own).unwrap());
+        }
+        if many {
+            let one = path.with_extension("one.ts");
+            fs::write(&one, joined).unwrap();
+            let input = ["-copyts", "-i", one.to_str().unwrap()];
+            run(&input, &["-c", "copy"], path);
+        } else {
+            fs::write(path, joined).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_real_change_of_the_audio_decides_the_copy_and_the_layout() {
+        use crate::ffmpeg::export::copy::CopyRefusal::{FormatChange, OtherFormat};
+        let Some(tools) = real_tools() else {
+            return;
+        };
+        // The second part, the name at the end of each chain of an export of both parts, and the
+        // layout of an export of the second part alone.
+        for (second, both, behind) in [
+            (["-ac", "2", "-ar", "44100"], None, "stereo"),
+            (["-ac", "1", "-ar", "48000"], Some("stereo"), "mono"),
+            (["-ac", "6", "-ar", "48000"], Some("5.1"), "5.1"),
+        ] {
+            for many in [false, true] {
+                let directory = TestDirectory::new();
+                let source = directory.path.join("changed.ts");
+                write_changed_ts(&tools.0, &source, &second, many);
+                let prepare = |pieces: &[(usize, i64, i64)], audio_mode| {
+                    let mut request = real_request(
+                        &tools.1,
+                        &[&source],
+                        pieces,
+                        preset_of_the_source(),
+                        ExportStreams::VideoAndAudio,
+                        &directory.path.join("output.mp4"),
+                    );
+                    request.audio_mode = audio_mode;
+                    let stage = PreparationStageCell::default();
+                    real_preparation(&tools, &directory, &request, &stage).plan
+                };
+                // A segment in each part, and one across the change.
+                let (first_part, second_part) = ((0, 3_000, 7_000), (0, 20_000, 24_000));
+                for (piece, refusal) in [
+                    (first_part, None),
+                    ((0, 12_000, 18_000), Some(FormatChange)),
+                    (second_part, Some(OtherFormat)),
+                ] {
+                    let plan = prepare(&[piece], ExportAudioMode::Copy);
+                    let name = format!("{second:?} {many} {piece:?}");
+                    assert_eq!(plan.audio_copy_refusal, refusal, "{name}");
+                    assert_eq!(plan.copied_audio.is_some(), refusal.is_none(), "{name}");
+                }
+                for (pieces, output_layout, absent_layout) in [
+                    (&[first_part][..], None, "stereo"),
+                    (&[second_part], None, behind),
+                    (&[first_part, second_part], both, both.unwrap_or("stereo")),
+                    (&[second_part, first_part], both, both.unwrap_or("stereo")),
+                ] {
+                    let plan = prepare(pieces, ExportAudioMode::Encode);
+                    let audio = plan.audio.unwrap();
+                    let name = format!("{second:?} {many} {pieces:?}");
+                    assert_eq!(audio.output_layout.as_deref(), output_layout, "{name}");
+                    assert_eq!(audio.absent_layout, absent_layout, "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_real_export_of_both_sides_of_a_change_of_the_layout_has_the_wider_layout() {
+        let Some(tools) = real_tools() else {
+            return;
+        };
+        let directory = TestDirectory::new();
+        let source = directory.path.join("changed.ts");
+        write_changed_ts(&tools.0, &source, &["-ac", "1", "-ar", "48000"], false);
+        for (pieces, channels) in [
+            (&[(0, 20_000, 22_000), (0, 5_000, 7_000)][..], 2),
+            (&[(0, 20_000, 24_000)], 1),
+        ] {
+            let output = directory.path.join(format!("{channels}.mp4"));
+            let frames = real_export_of_pieces(
+                &tools,
+                &directory,
+                &[&source],
+                pieces,
+                preset_of_the_source(),
+                ExportStreams::VideoAndAudio,
+                &output,
+            );
+            assert_eq!(frames, (Some(120), 120), "{channels}");
+            let streams = read_output_streams(&tools.1, &output);
+            assert_eq!(streams.channels, Some(channels));
+            let seconds = streams.audio_seconds.unwrap();
+            assert!((seconds - 4.0).abs() < 0.05, "{channels}: {seconds} s");
+        }
+    }
+
+    #[test]
+    fn a_real_flv_slice_behind_a_change_decides_the_copy_and_the_count_of_channels() {
+        use crate::commands::audio_job::{prepare_audio_with, AudioPreparation};
+        use crate::ffmpeg::export::copy::CopyRefusal::{OtherAudioConfig, OtherFormat};
+        let Some(tools) = real_tools() else {
+            return;
+        };
+        // The audio changes to 44100 Hz mono at 10 s.
+        let directory = TestDirectory::new();
+        let source = directory.path.join("changed.flv");
+        let second = FlvPart {
+            from: 10,
+            to: 26,
+            tone: 880,
+            rate: 44_100,
+            channels: 1,
+            ..FIRST_PART
+        };
+        write_changed_flv(&tools.0, &source, &[FIRST_PART, second]);
+        // Each slice starts about 5 s in front of its segment. The first and the second one start
+        // in the first part, and the third one starts in the second part. The count of the second
+        // one is not known: its WAV has the layout of the first frame of the slice.
+        for (piece, refusal, known, channels) in [
+            ((0, 1_000, 3_000), None, Some(2), 2),
+            ((0, 12_000, 14_000), Some(OtherFormat), None, 2),
+            ((0, 22_000, 24_000), Some(OtherAudioConfig), Some(1), 1),
+        ] {
+            let mut request = real_request(
+                &tools.1,
+                &[&source],
+                &[piece],
+                preset_of_the_source(),
+                ExportStreams::VideoAndAudio,
+                &directory.path.join("output.mp4"),
+            );
+            let audio = prepare_audio_with(
+                AudioPreparation {
+                    scope: request.plan_scope(),
+                    app_data_directory: &directory.path.join("app"),
+                    cache_directory: &directory.path.join("cache"),
+                    cancel: &AtomicBool::new(false),
+                    preview_windows: &PreviewWindows::default(),
+                    stage: &PreparationStageCell::default(),
+                    graph_file: &probe_graph_file_option,
+                },
+                Some(16_000),
+                |_| Ok(real_executables(&tools)),
+                ffmpeg::probe_media_until_canceled,
+                ffmpeg::probe_first_audio_packet,
+                ffmpeg::probe_audio_sample_rate_at,
+                ffmpeg::probe_audio_gaps,
+            )
+            .unwrap();
+            assert!(audio.plan.sources[0].flv_input.is_some(), "{piece:?}");
+            let count = audio.plan.audio.unwrap().channel_count;
+            assert_eq!(count, known, "{piece:?}");
+            let wav = crate::procutil::command_without_console(&tools.0)
+                .args(audio.arguments.unwrap())
+                .current_dir(audio.work.path())
+                .output()
+                .unwrap();
+            assert!(wav.status.success(), "{piece:?}");
+            let format = wav
+                .stdout
+                .windows(4)
+                .position(|name| name == b"fmt ")
+                .unwrap();
+            let found = u16::from_le_bytes([wav.stdout[format + 10], wav.stdout[format + 11]]);
+            assert_eq!(u32::from(found), channels, "{piece:?}");
+
+            request.audio_mode = ExportAudioMode::Copy;
+            let stage = PreparationStageCell::default();
+            let plan = real_preparation(&tools, &directory, &request, &stage).plan;
+            assert_eq!(plan.audio_copy_refusal, refusal, "{piece:?}");
         }
     }
 
@@ -13163,7 +13453,6 @@ pub(crate) mod tests {
         assert_eq!(ids, vec!["b", "a"]);
         let sources: Vec<usize> = resolved.pieces.iter().map(|piece| piece.source).collect();
         assert_eq!(sources, vec![0, 1, 0]);
-        assert_eq!(resolved.pieces_of(0).len(), 2);
         assert_eq!(resolved.pieces[2].in_pts, Pts::new(90_000));
     }
 
@@ -13590,14 +13879,14 @@ pub(crate) mod tests {
                     second,
                     "h0.flv".to_owned(),
                     [true, true],
-                    (0, 7_000_000),
+                    (0, 31_000_000),
                     (audio_reads, Some(0)),
                 ),
                 (
                     first,
                     "h1.flv".to_owned(),
                     [true, true],
-                    (4_000_000, 7_000_000),
+                    (16_000_000, 31_000_000),
                     (audio_reads, Some(1)),
                 ),
             ]
@@ -13753,6 +14042,7 @@ pub(crate) mod tests {
             fine_gaps: front,
             end: Rational::new(start * 100 + 101, 100),
             longest_frame: Rational::new(1024, 48_000),
+            formats: Vec::new(),
         };
         let ffprobe = FakeProbe::new(&directory.path, &[]);
         prepare_recordings(directory, &request, &ffprobe.path, probe, &frames)
@@ -14045,8 +14335,9 @@ pub(crate) mod tests {
             .into_iter()
             .zip(paths.iter().map(PathBuf::as_path))
             .collect();
-        // Each piece has 5 s in front of it, and the first range of each source has no start. The
-        // two ranges of the first source join from 0 s to 8 s, and the range from 25 s stays alone.
+        // The range of each piece starts 17 s in front of it and ends 12 s behind it, and the first
+        // range of each source has no start. The first two ranges of the first source join from 0 s
+        // to 20 s, and the range from 43 s stays alone.
         let second = 90_000;
         let request = request_of(
             &sources,
@@ -14054,7 +14345,7 @@ pub(crate) mod tests {
                 ("first", 0, 2 * second),
                 ("silent", 0, 3 * second),
                 ("first", 6 * second, 8 * second),
-                ("first", 30 * second, 31 * second),
+                ("first", 60 * second, 61 * second),
                 ("failed", 0, 4 * second),
                 ("slow", second, 2 * second),
             ],
@@ -14118,8 +14409,8 @@ pub(crate) mod tests {
         .unwrap();
         note("end".to_owned());
 
-        // 8 s and 6 s of the first source, 4 s of the one that fails, and 2 s of the slow one.
-        let total = 20_000_000;
+        // 20 s and 30 s of the first source, 16 s of the one that fails, and 14 s of the slow one.
+        let total = 80_000_000;
         let step = |step: &str, read| (step.to_owned(), Some((read, total)));
         assert_eq!(
             seen.into_inner(),
@@ -14130,10 +14421,10 @@ pub(crate) mod tests {
                 ("probe slow".to_owned(), None),
                 step("read first", 0),
                 step("1 s of first", 1_000_000),
-                step("read failed", 14_000_000),
-                step("1 s of failed", 15_000_000),
-                step("read slow", 18_000_000),
-                step("1 s of slow", 19_000_000),
+                step("read failed", 50_000_000),
+                step("1 s of failed", 51_000_000),
+                step("read slow", 66_000_000),
+                step("1 s of slow", 67_000_000),
                 step("end", total),
             ]
         );
@@ -14142,15 +14433,17 @@ pub(crate) mod tests {
     #[test]
     fn a_preparation_that_reads_no_audio_has_no_check() {
         let no_audio = |streams, probe: MediaProbe, pieces: &[(i64, i64)]| {
-            let pieces: Vec<SegmentBoundary> = pieces
+            let inputs: Vec<Vec<SegmentBoundary>> = pieces
                 .iter()
-                .map(|&(start, end)| SegmentBoundary {
-                    source: 0,
-                    in_pts: Pts::new(start),
-                    out_pts: Pts::new(end),
+                .map(|&(start, end)| {
+                    vec![SegmentBoundary {
+                        source: 0,
+                        in_pts: Pts::new(start),
+                        out_pts: Pts::new(end),
+                    }]
                 })
                 .collect();
-            gap_ranges(&probe, &pieces, streams).is_none()
+            gap_ranges(&probe, &inputs, false, streams).is_none()
         };
         let both = ExportStreams::VideoAndAudio;
         let piece = [(0, 90_000)];

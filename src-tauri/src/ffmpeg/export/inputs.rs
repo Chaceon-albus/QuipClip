@@ -32,9 +32,9 @@
 //! inputs with the same seeks and the same FLV slices.
 //!
 //! `commands::export` computes the assignment once, after the re-probe of each source gives its
-//! time base and before the FLV input of each source, whose slice check decodes only the slices
-//! that start an input. It passes that one value to the graph builder and to the argument builder
-//! of each process.
+//! time base and before the FLV input of each source, which has one slice for each input of that
+//! source. The ranges of the read of the audio gaps come from the inputs too (ADR 098). It passes
+//! that one value to the graph builder and to the argument builder of each process.
 
 use super::plan::SegmentBoundary;
 use super::ExportErrorCode;

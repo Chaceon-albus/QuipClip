@@ -8,7 +8,7 @@
 //! where its own facts allow it, by the same lists of codecs and demuxers and the same lowest
 //! sample rate (`src/features/export/audioCopy.ts`, whose test compares them with these). The
 //! other reasons are facts that only the export reads: where the audio starts and ends inside the
-//! segment, and the gaps inside it.
+//! segment, the gaps inside it, and the format of its frames.
 //!
 //! A copy keeps whole packets, so each end of the copied audio lies within one packet of its point
 //! where the audio covers the segment. It writes no silence. Audio that starts late, ends early or
@@ -21,6 +21,7 @@
 use super::arguments::muxer_of;
 use super::plan::SegmentBoundary;
 use super::{CopiedAudio, ExportStreams};
+use crate::ffmpeg::audio_formats::{holds_change, holds_other_format, AudioLayout};
 use crate::ffmpeg::probe::{AudioFrames, MediaProbe, FINE_GAP_MILLISECONDS};
 use crate::settings::Container;
 use crate::time::{pts_seconds, Rational};
@@ -116,7 +117,7 @@ pub enum CopyRefusal {
     /// A boundary of the segment is not a time, or the In point lies before zero, where an output
     /// `-ss` was not measured.
     Boundary,
-    /// The read of the frames in front of the segment and inside it found none, or failed. Nothing
+    /// The read of the frames found none in front of the segment and inside it, or failed. Nothing
     /// then shows that the stream holds packets to copy there.
     NoFrames,
     /// The segment lasts less than [`SHORT_SEGMENT_PACKETS`] of the longest frame of the read, and
@@ -132,6 +133,12 @@ pub enum CopyRefusal {
     /// The FLV slice of the segment has a head with another audio configuration than the first one
     /// in the file ([`CopyQuestion::other_audio_config`]).
     OtherAudioConfig,
+    /// The format of the audio changes inside the segment, or so near to it that the change can lie
+    /// inside ([`holds_change`]).
+    FormatChange,
+    /// The segment holds audio with another layout, other channels or another sample rate than the
+    /// probe reports ([`holds_other_format`]).
+    OtherFormat,
 }
 
 /// What [`decide`] reads.
@@ -145,9 +152,11 @@ pub struct CopyQuestion<'a> {
     pub container: Container,
     /// The segments of the request.
     pub segments: &'a [SegmentBoundary],
-    /// What the read of the frames inside the segments found (`ffmpeg::probe::probe_audio_gaps`).
-    /// The read starts at least [`super::SEEK_MARGIN_SECONDS`] in front of each In point, or at the
-    /// start of the file. Empty when the read found no frame, or failed.
+    /// What the read of the frames near the segments found (`ffmpeg::probe::probe_audio_gaps`). The
+    /// frames that count for the gaps, the end and the longest frame are those from
+    /// [`super::SEEK_MARGIN_SECONDS`] in front of each In point, or from the start of the file, to
+    /// the Out point. When the read found none of them, only the list of the formats can hold
+    /// audio. When the read failed, the whole value is empty.
     pub frames: &'a AudioFrames,
     /// True when the export opens the segment as an FLV slice whose head holds another audio
     /// configuration than the first one in the file
@@ -159,30 +168,33 @@ pub struct CopyQuestion<'a> {
 /// plan encodes the audio instead.
 ///
 /// The checks run in the order of [`CopyRefusal`], and the first failure wins. The five in front of
-/// the last one read the frames that the export read in front of the segment and inside it
-/// ([`AudioFrames`]); the probe of the stream is not enough, because it can report audio that
-/// covers a segment that holds none. One packet is the longest frame of the read, capped at
-/// [`COPY_MAX_EDGE_MILLISECONDS`]:
+/// [`CopyRefusal::OtherAudioConfig`] ask the read of the frames ([`AudioFrames`]); the probe of the
+/// stream is not enough, because it can report audio that covers a segment that holds none.
 ///
-/// - A read that found no frame, or failed, gives no copy.
+/// The read goes on until 12 s behind the Out point, for the list of the formats. But its gaps, its
+/// end and its longest frame count only the frames that reach into the segment or into the margin
+/// in front of it, and these five checks speak of those frames only. One packet is the longest of
+/// them, capped at [`COPY_MAX_EDGE_MILLISECONDS`]:
+///
+/// - A read that found no such frame, or failed, gives no copy.
 /// - A segment shorter than [`SHORT_SEGMENT_PACKETS`] of the longest frame, not capped, gives no
 ///   copy.
-/// - The first frame of the read may start up to one packet after the In point, and
+/// - The first frame may start up to one packet after the In point, and
 ///   [`FINE_GAP_MILLISECONDS`] more for the timestamps of Matroska and FLV, which are whole
 ///   milliseconds. A later first frame is a late start.
 /// - A gap ([`AudioFrames::fine_gaps`]) that starts in front of the In point, at it, or less than
 ///   the longest frame, not capped, after it, can be the reason that the first packet of the copy
 ///   comes late: the copy leaves out a packet that starts in front of the In point. So the frame
-///   behind such a gap has the bound of the first frame of the read, whatever the length of the
-///   gap. A later one is a late start. An In point on the first picture after a break of the
-///   recording can lie some milliseconds in front of the audio, and still copies.
+///   behind such a gap has the bound of the first frame, whatever the length of the gap. A later
+///   one is a late start. An In point on the first picture after a break of the recording can lie
+///   some milliseconds in front of the audio, and still copies.
 /// - A gap that starts later, in front of the Out point, and is longer than one packet is a gap. A
 ///   shorter one is one packet of error, as at the ends.
-/// - The end of the last frame may lie up to one packet before the Out point. The read stops at the
-///   first packet at or after the Out point, so an earlier end is an early end. Audio that ends in
-///   front of the In point is one too.
+/// - The end of the last frame may lie up to one packet before the Out point. A frame that starts
+///   at the Out point still counts, so audio that goes on there ends at it or behind it. An earlier
+///   end is an early end. Audio that ends in front of the In point is one too.
 ///
-/// The last check compares the audio configuration in the head of an FLV slice with the first one
+/// The next check compares the audio configuration in the head of an FLV slice with the first one
 /// in the file. A copied stream declares the format of the head of its slice, and its packets keep
 /// the format that they have. The slice starts some seconds in front of the segment, so a change of
 /// the configuration can lie between them, and the output would then declare a wrong format (ADR
@@ -191,6 +203,11 @@ pub struct CopyQuestion<'a> {
 /// front of its slice, as for MP3 or for a slice in front of the first one. The first one is not
 /// always the format that the probe reports: when two come in front of the first audio frame, the
 /// probe has the second.
+///
+/// The last two checks ask the list of the formats ([`AudioFrames::formats`]). A copied stream
+/// declares one format for all of its packets, so a change of the format in the segment gives no
+/// copy, and neither does audio with another format than the probe reports (ADR 098). A value that
+/// the probe or the list does not know refuses nothing.
 ///
 /// # Errors
 ///
@@ -282,6 +299,12 @@ pub fn decide(question: &CopyQuestion<'_>) -> Result<CopiedAudio, CopyRefusal> {
     // file that the reader knows gives no copy.
     if question.other_audio_config {
         return Err(CopyRefusal::OtherAudioConfig);
+    }
+    if holds_change(&frames.formats, (start, end)) {
+        return Err(CopyRefusal::FormatChange);
+    }
+    if holds_other_format(&frames.formats, &AudioLayout::of(audio), (start, end)) {
+        return Err(CopyRefusal::OtherFormat);
     }
 
     Ok(CopiedAudio {

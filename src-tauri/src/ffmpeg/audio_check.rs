@@ -8,7 +8,6 @@
 
 use super::probe::joined_ranges;
 use crate::time::Rational;
-use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -97,12 +96,11 @@ impl CheckedRange {
         }
     }
 
-    /// Store that a frame ended at `end`, and tell whether the range is complete.
-    fn read_to(&self, end: Rational) -> bool {
+    /// Store that a frame ended at `end`.
+    fn read_to(&self, end: Rational) {
         let read = microseconds_between(self.start, end).min(self.length_us);
         // A timestamp can go back, and the stored part must not.
         self.read_us.fetch_max(read, Ordering::SeqCst);
-        read == self.length_us
     }
 
     /// The run that reads the range ended, so the range is complete.
@@ -167,20 +165,11 @@ pub struct SourceCheck {
 }
 
 impl SourceCheck {
-    /// For one run of ffprobe that reads all ranges of the source.
-    pub(super) fn whole_run(&self) -> RunCheck {
-        self.run(0..self.source().ranges.len())
-    }
-
-    /// For one run of ffprobe that reads only the range `index` of [`joined_ranges`].
+    /// For the run of ffprobe that reads the range `index` of [`joined_ranges`].
     pub(super) fn run_of(&self, index: usize) -> RunCheck {
-        self.run(index..index + 1)
-    }
-
-    fn run(&self, ranges: Range<usize>) -> RunCheck {
         RunCheck {
             source: self.clone(),
-            open: ranges,
+            range: index,
         }
     }
 
@@ -196,34 +185,28 @@ impl SourceCheck {
 }
 
 /// The part of a [`SourceCheck`] that one run of ffprobe fills. The runs of one source can work at
-/// the same time, because each one stores only into its own ranges.
+/// the same time, because each one stores only into its own range.
 #[derive(Debug, Clone)]
 pub(super) struct RunCheck {
     source: SourceCheck,
-    /// The ranges of the run that are not complete.
-    open: Range<usize>,
+    range: usize,
 }
 
 impl RunCheck {
     /// The run read a frame that ends at `end`, in seconds on the timeline of the container.
-    pub(super) fn read_to(&mut self, end: Rational) {
-        // The ranges are in order of time. So in front of a range that is not complete, no later
-        // one has a part.
-        while let Some(range) = self.source.source().ranges[self.open.clone()].first() {
-            if !range.read_to(end) {
-                return;
-            }
-            self.open.start += 1;
-        }
+    pub(super) fn read_to(&self, end: Rational) {
+        self.range().read_to(end);
     }
 
-    /// The run ended, so all of its ranges are done. That is also so when the run failed or took too
-    /// long, and when the audio ended in front of the end of a range. Other runs of the source can
+    /// The run ended, so its range is done. That is also so when the run failed or took too long,
+    /// and when the audio ended in front of the end of the range. Other runs of the source can
     /// still work.
     pub(super) fn end(&self) {
-        for range in &self.source.source().ranges[self.open.clone()] {
-            range.end();
-        }
+        self.range().end();
+    }
+
+    fn range(&self) -> &CheckedRange {
+        &self.source.source().ranges[self.range]
     }
 }
 
@@ -266,9 +249,12 @@ impl SourceCheck {
         .source(0)
     }
 
-    /// Store that a run which reads all ranges of the source read a frame that ends at `seconds`.
+    /// Store that the run of each range of the source read a frame that ends at `seconds`.
     pub(crate) fn read_to(&self, seconds: i64) {
-        self.whole_run().read_to(Rational::new(seconds, 1).unwrap());
+        for range in 0..self.source().ranges.len() {
+            self.run_of(range)
+                .read_to(Rational::new(seconds, 1).unwrap());
+        }
     }
 
     /// [`AudioCheck::progress`] as the read part and the total, or `None` without a total.
@@ -356,26 +342,27 @@ mod tests {
     }
 
     #[test]
-    fn the_read_part_is_the_part_of_the_ranges_in_front_of_the_end_of_the_last_frame() {
+    fn the_read_part_is_the_part_of_a_range_in_front_of_the_end_of_the_last_frame() {
         let check = check_from("0", &[&[range("10", "20"), range("40", "50")]]);
-        let mut run = check.source(0).whole_run();
-        // ffprobe can start in front of a range.
-        for (end, read) in [
-            ("4", 0),
-            ("10", 0),
-            ("12.5", 2_500_000),
+        let source = check.source(0);
+        // ffprobe can start in front of a range and read behind its end.
+        for (run, end, read) in [
+            (0, "4", 0),
+            (0, "10", 0),
+            (0, "12.5", 2_500_000),
             // A timestamp that goes back.
-            ("11", 2_500_000),
-            ("-3", 2_500_000),
-            // Between the two ranges, and in front of the second one.
-            ("30", 10_000_000),
-            ("39.9", 10_000_000),
-            ("41", 11_000_000),
-            ("15", 11_000_000),
-            ("49.5", 19_500_000),
+            (0, "11", 2_500_000),
+            (0, "-3", 2_500_000),
+            // The other run. Its range counts alone.
+            (1, "39.9", 2_500_000),
+            (1, "41", 3_500_000),
+            (1, "15", 3_500_000),
+            (0, "30", 11_000_000),
+            (0, "45", 11_000_000),
+            (1, "49.5", 19_500_000),
         ] {
-            run.read_to(seconds(end));
-            assert_eq!(value(&check), (read, 20_000_000), "{end}");
+            source.run_of(run).read_to(seconds(end));
+            assert_eq!(value(&check), (read, 20_000_000), "{run} {end}");
         }
     }
 
@@ -386,7 +373,7 @@ mod tests {
         let ranges = [range("0", "60")];
         let check = check_from("0", &[&ranges, &[], &ranges]);
         for source in [0, 2] {
-            check.source(source).whole_run().read_to(seconds("60.011"));
+            check.source(source).run_of(0).read_to(seconds("60.011"));
         }
         assert_eq!(value(&check), (119_999_999, 120_000_000));
         check.source(0).end();
@@ -400,8 +387,8 @@ mod tests {
         // The audio of the first run has a gap from 60 s up to behind the range.
         let ranges = [range("0", "600"), range("1000", "1600")];
         let check = check_from("0", &[&ranges]);
-        let mut first = check.source(0).run_of(0);
-        let mut second = check.source(0).run_of(1);
+        let first = check.source(0).run_of(0);
+        let second = check.source(0).run_of(1);
         first.read_to(seconds("60"));
         second.read_to(seconds("1120"));
         assert_eq!(value(&check), (180_000_000, 1_200_000_000));
@@ -415,18 +402,6 @@ mod tests {
         assert_eq!(value(&check), (1_199_999_999, 1_200_000_000));
         check.source(0).end();
         assert_eq!(value(&check), (1_200_000_000, 1_200_000_000));
-    }
-
-    #[test]
-    fn a_run_that_reads_all_ranges_ends_all_of_them() {
-        let check = check_from(
-            "0",
-            &[&[range("0", "10"), range("20", "30")], &[range("0", "5")]],
-        );
-        let mut run = check.source(0).whole_run();
-        run.read_to(seconds("4"));
-        run.end();
-        assert_eq!(value(&check), (20_000_000, 25_000_000));
     }
 
     #[test]
@@ -446,14 +421,15 @@ mod tests {
         let ranges = [(Some(third(2)), third(4)), (Some(third(5)), third(9))];
         let check = check_from("0", &[&ranges, &[range("0", "1")]]);
         assert_eq!(value(&check), (0, 666_666 + 1_333_333 + 1_000_000));
-        let mut run = check.source(0).whole_run();
-        run.read_to(third(3));
+        let first = check.source(0).run_of(0);
+        first.read_to(third(3));
         assert_eq!(value(&check).0, 333_333);
-        run.read_to(third(4));
+        first.read_to(third(4));
         assert_eq!(value(&check).0, 666_666);
-        run.read_to(third(8));
+        let second = check.source(0).run_of(1);
+        second.read_to(third(8));
         assert_eq!(value(&check).0, 1_666_666);
-        run.read_to(third(9));
+        second.read_to(third(9));
         assert_eq!(value(&check).0, 1_999_999);
         check.source(0).end();
         assert_eq!(value(&check).0, 1_999_999);
@@ -519,7 +495,7 @@ mod tests {
     #[test]
     fn a_range_without_a_start_reads_from_the_start_of_the_container() {
         let check = check_from("12", &[&[(None, seconds("20"))]]);
-        let mut run = check.source(0).whole_run();
+        let run = check.source(0).run_of(0);
         run.read_to(seconds("12"));
         assert_eq!(value(&check), (0, 8_000_000));
         run.read_to(seconds("14"));
@@ -531,15 +507,15 @@ mod tests {
         let first = [range("0", "10")];
         let second = [range("100", "120"), range("200", "210")];
         let check = check_from("0", &[&first, &[], &second]);
-        check.source(0).whole_run().read_to(seconds("4"));
+        check.source(0).run_of(0).read_to(seconds("4"));
         assert_eq!(value(&check), (4_000_000, 40_000_000));
         // The audio ended in front of the end of the range, or the read failed.
         check.source(0).end();
         assert_eq!(value(&check), (10_000_000, 40_000_000));
         // A frame behind the end of the read changes nothing.
-        check.source(0).whole_run().read_to(seconds("5"));
+        check.source(0).run_of(0).read_to(seconds("5"));
         assert_eq!(value(&check), (10_000_000, 40_000_000));
-        check.source(2).whole_run().read_to(seconds("110"));
+        check.source(2).run_of(0).read_to(seconds("110"));
         assert_eq!(value(&check), (20_000_000, 40_000_000));
         check.source(1).end();
         assert_eq!(value(&check), (20_000_000, 40_000_000));
@@ -572,7 +548,7 @@ mod tests {
             });
             let runs: Vec<_> = (0..8)
                 .map(|index| {
-                    let mut run = check.source(0).run_of(index);
+                    let run = check.source(0).run_of(index);
                     scope.spawn(move || {
                         let start = i64::try_from(index).unwrap() * 2000;
                         for frame in -5_000..99_950 {

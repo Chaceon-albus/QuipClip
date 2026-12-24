@@ -2,14 +2,18 @@
 //! export that writes no video ([`probe_output_audio`]).
 
 use crate::ffmpeg::audio_check::{RunCheck, SourceCheck};
+use crate::ffmpeg::audio_formats::{
+    check_length, FormatFold, FormatFrame, FrameTime, RangeFormats,
+};
 use crate::ffmpeg::capabilities::smoke::{kill_and_reap, read_capped, start_drain};
-use crate::ffmpeg::export::flv_input::InputSlice;
+use crate::ffmpeg::export::flv_input::{FlvInput, InputSlice};
 use crate::procutil::{self, command_without_console};
 use crate::time::{format_seconds, pts_seconds, FrameCount, Pts, Rational, TickCount};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::error::Error;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
@@ -52,20 +56,23 @@ const STDOUT_CAPTURE_LIMIT: usize = 16 * 1024 * 1024;
 
 /// The longest line, in bytes, that [`probe_audio_gaps`] takes for a frame.
 ///
-/// The line end counts too. A line holds two short numbers, and one empty field more for each side
-/// data of the frame. A longer line is not an answer of ffprobe, and the read fails, so it does not
-/// collect a line that has no end.
+/// The line end counts too. A line holds the six short values of a [`FrameLine`], and some empty
+/// fields for the side data of the frame. A longer line is not an answer of ffprobe, and the read
+/// fails, so it does not collect a line that has no end.
 const FRAME_LINE_LIMIT: usize = 4096;
 
 /// The most stretches of frames that one run of [`probe_audio_gaps`] can give, and the most
 /// [`AudioFrames::fine_gaps`] that all runs of a read can give together. More of them fail the
-/// read.
+/// read. The lists of the formats have the same limit (`audio_formats::check_length`).
 ///
 /// The answer of the read has no limit, and a stream with a hole of 3 ms behind each frame has a
 /// gap for each frame. So this bounds the memory of what a run keeps (ADR 096): up to 32 MB for
 /// each of its two lists. A run fails at the first stretch above the limit, also when a later frame
 /// would join two of the stretches.
-const MOST_AUDIO_GAPS: usize = 1_000_000;
+///
+/// The frames that wait for a timestamp ([`FrameFold`]), and the steps that wait for a block
+/// (`audio_formats::FormatFold`), have this limit too.
+pub(super) const MOST_AUDIO_GAPS: usize = 1_000_000;
 
 /// The largest number of stderr bytes one probe retains, matching the smoke path's cap.
 ///
@@ -209,8 +216,9 @@ pub struct AudioProbe {
     /// The channel layout of this stream as ffprobe names it, such as `stereo` or `5.1(side)`, or
     /// `None` when ffprobe reports none or `unknown`.
     ///
-    /// Only the export reads it, to generate silence in the layout of a stream that holds no
-    /// packets ([`Self::holds_no_packets`]). It is not on the import wire.
+    /// Only the export reads it. It is the layout of the source in the plan, unless the read of the
+    /// frames finds another one in the marked parts ([`super::audio_formats::source_layout`]). It
+    /// is not on the import wire.
     #[serde(skip)]
     pub channel_layout: Option<String>,
     /// The number of packets the container records for this stream, from `nb_frames`, or `None`
@@ -1320,19 +1328,19 @@ struct RawSampleRateStream {
 
 /// One stretch of the timeline in which [`probe_audio_gaps`] read no frame of an audio stream.
 ///
-/// Inside a range of the read, a gap is time in which the stream holds no frame. Between two
-/// ranges, a gap can also hold time that the read did not cover. A segment lies inside one range,
-/// so the part of a gap after its In point holds no frame.
+/// Inside a range of [`AudioGapRead::counted`], a gap is time in which the stream holds no frame.
+/// Between two ranges, a gap can also hold time whose frames do not count. A segment lies inside
+/// one range, so the part of a gap after its In point holds no frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioGap {
     /// The end of the last frame in front of the gap, in seconds on the timeline of the container,
     /// or `None` when the read found no frame in front of it.
     ///
-    /// The read of a range starts with the frame at the start of the range or a frame in front of
-    /// it, or with the frame behind it, which a decoder can drop after a seek. The read of a range
-    /// without a start starts with the first frame of the file. So when this is `None`, the
-    /// stream holds no frame between the start of the range of [`Self::to`] and [`Self::to`], give
-    /// or take one frame.
+    /// Only frames that reach into a range of [`AudioGapRead::counted`] count, so a frame that ends
+    /// in front of the first range is not here. When the read of a range starts at the start of
+    /// that range or behind it, a decoder can drop the first frame after the seek. So when this is
+    /// `None`, the stream holds no frame between the start of the range of [`Self::to`] and
+    /// [`Self::to`], give or take one frame.
     pub from: Option<Rational>,
     /// The start of the first frame behind the gap, in seconds on the timeline of the container.
     pub to: Rational,
@@ -1351,16 +1359,23 @@ pub struct AudioFrames {
     /// because the fill of a chain writes no silence for such a gap. A copy writes no silence at
     /// all, so it needs the shorter gaps too.
     pub fine_gaps: Vec<AudioGap>,
-    /// The end of the last frame that the read found, in seconds on the timeline of the
-    /// container, or `None` when it found none.
+    /// The end of the last frame that counts, in seconds on the timeline of the container, or
+    /// `None` when none does.
     ///
-    /// A read stops at the first packet at or after the end of its last range, so where the
-    /// stream covers that end, this lies at it or after it. The stretch after the last frame is
-    /// not a gap, so only this shows audio that ends inside a segment.
+    /// The read goes on behind the last range of [`AudioGapRead::counted`], and a frame that starts
+    /// at its end still counts. So where the stream covers that end, this lies at it or after it.
+    /// The stretch after the last frame is not a gap, so only this shows audio that ends inside a
+    /// segment.
     pub end: Option<Rational>,
-    /// The length of the longest frame that the read found, in seconds, or `None` when it found
-    /// none: one packet of the stream, as the copy keeps it.
+    /// The length of the longest frame that counts, in seconds, or `None` when none does: one
+    /// packet of the stream, as the copy keeps it.
     pub longest_frame: Option<Rational>,
+    /// The formats of the audio, one list for each joined range of the read, in the order of time
+    /// (ADR 098). Empty when nothing was read.
+    ///
+    /// These lists hold each frame that ffprobe reported. The other values count only the frames of
+    /// [`AudioGapRead::counted`].
+    pub formats: Vec<RangeFormats>,
 }
 
 /// The longest gap, in milliseconds, between two frames that [`AudioFrames::fine_gaps`] joins.
@@ -1379,111 +1394,218 @@ pub struct AudioGapRead<'a> {
     pub sample_rate: u32,
     /// The ranges of the timeline to read, each a start and an end in seconds, in any order. They
     /// can overlap. A range without a start reads from the start of the file, with no seek.
+    ///
+    /// The list of the formats needs more audio than the gaps ([`AudioFrames::formats`]), so these
+    /// ranges are longer than those of [`Self::counted`].
+    ///
+    /// Each range that does not touch another one costs a run of ffprobe. A file in which a seek in
+    /// the audio reads from the start needs one range for the whole read, because each run would
+    /// read the file up to its range.
     pub ranges: &'a [(Option<Rational>, Rational)],
+    /// The ranges whose frames the gaps, the end and the longest frame count, in the same form. A
+    /// frame counts when it reaches into one of them ([`CountedRanges`]).
+    pub counted: &'a [(Option<Rational>, Rational)],
     /// The longest gap that the answer leaves out. The frames on the two sides of a shorter gap
     /// join.
     pub min_gap: Rational,
-    /// The FLV input of the export (ADR 046), whose slices the read opens in place of the seeks
-    /// of `-read_intervals`, with one slice for each range, and the work directory of the export
-    /// that holds their heads (ADR 055), or `None`.
-    pub flv: Option<(&'a crate::ffmpeg::export::flv_input::FlvInput, &'a Path)>,
-    /// The deadline of the read. The runs for the slices of an FLV input share it. A read decodes
-    /// up to a whole file, so the caller gives it time for the size of the file (ADR 096).
+    /// The FLV input of the export (ADR 046), with one slice for each range of [`Self::ranges`],
+    /// and the work directory of the export that holds the heads (ADR 055). The read opens these
+    /// slices in place of a seek. `None` for a source that opens no slices.
+    pub flv: Option<(&'a FlvInput, &'a Path)>,
+    /// The deadline of the read. All its runs share it. A read decodes up to a whole file, so the
+    /// caller gives it time for the size of the file (ADR 096).
     pub timeout: Duration,
     /// Where the read stores how far it came (ADR 097). It is the check of [`Self::ranges`]. The
     /// caller ends it when the read ended ([`SourceCheck::end`]).
     pub check: &'a SourceCheck,
 }
 
-impl<'a> AudioGapRead<'a> {
-    /// [`Self::flv`], when the read opens its slices: the input has one slice for each range.
-    #[must_use]
-    pub fn slices(&self) -> Option<(&'a crate::ffmpeg::export::flv_input::FlvInput, &'a Path)> {
-        self.flv
-            .filter(|(flv, _)| flv.slices.len() == self.ranges.len())
-    }
-}
-
 /// Run the resolved ffprobe executable to find the gaps in the audio stream `read.stream_index` of
-/// `media_path` inside `read.ranges`, within `read.timeout`, and stop it when `cancel` is set.
+/// `media_path` inside `read.counted`, and the formats of the audio inside `read.ranges`, within
+/// `read.timeout`, and stop it when `cancel` is set.
 ///
 /// The fill of an export chain makes the silence of a whole gap inside the stream when the frame
 /// behind the gap arrives, and FFmpeg holds that silence in memory until the fill has passed it on
-/// (ADR 014 measurement 28). [`probe_media`] reports only where the stream starts. This run decodes
-/// the frames of the one stream inside the ranges and reads the timestamp and the number of samples
-/// of each frame, as the fill sees them. It decodes no other stream. A read of the packets alone is
-/// not enough: an MP4 file stores a gap as the length of the packet in front of it, and the decoder
-/// gives that packet the samples of one frame.
+/// (ADR 014 measurement 28). [`probe_media`] reports only where the stream starts. This read
+/// decodes the frames of the one stream inside the ranges and reads the timestamp and the number of
+/// samples of each frame, as the fill sees them. It decodes no other stream. A read of the packets
+/// alone is not enough: an MP4 file stores a gap as the length of the packet in front of it, and
+/// the decoder gives that packet the samples of one frame.
 ///
-/// The answer lists the gaps longer than `read.min_gap`, in order of time, and the end of the last
-/// frame ([`FrameFold`]). An empty `read.ranges` reads nothing. The answer of ffprobe has a line
-/// for each frame. The read takes it line by line while it arrives and keeps only the stretches
-/// between the gaps, so the length of the answer has no limit (ADR 096). The number of the
-/// stretches has one ([`MOST_AUDIO_GAPS`]). The runner and the cancel rule are those of
-/// [`probe_output_audio`] (`procutil`, ADR 018).
+/// The answer lists the gaps longer than `read.min_gap`, in order of time, the end of the last
+/// frame, and the formats of each range ([`FrameFold`]). An empty `read.ranges` reads nothing. The
+/// answer of ffprobe has a line for each frame. The read takes it line by line while it arrives and
+/// keeps only the stretches between the gaps and the changes of the format, so the length of the
+/// answer has no limit (ADR 096). What the read keeps has one ([`MOST_AUDIO_GAPS`]). The runner and
+/// the cancel rule are those of [`probe_output_audio`] (`procutil`, ADR 018).
+///
+/// The ranges that overlap or touch join, and one run reads each joined range (ADR 098). One answer
+/// for several ranges would not say where a range ends, and a seek can land in front of the end of
+/// the range before it.
+///
+/// - A run on a file seeks to the start of its range. The seek lands at or before that point in the
+///   measured containers. ffprobe stops at the first packet of the stream at or after the end. So
+///   the answer holds every frame of the range, give or take the first frame, which a decoder can
+///   drop after a seek, and some frames in front of it.
+/// - ffprobe seeks in the audio stream. An FLV has no index for its audio, with or without a
+///   keyframe index, so such a seek reads the file from its start. With [`AudioGapRead::flv`], a
+///   run therefore opens the earliest slice of its ranges, with the head of that slice, and reads
+///   it from its start. The head is named by its full path in the work directory of the export, so
+///   the run keeps the working directory of this process.
+/// - A Matroska file with pictures usually has no index for its audio either. For such a file, and
+///   for an FLV without slices, the caller gives one range, so one run reads the file once.
+///
+/// The frames that each run found join in order of time. A frame without a timestamp gets its place
+/// from the frames of its own run.
+///
+/// An export can open up to [`crate::ffmpeg::export::inputs::MAX_EXPORT_INPUTS`] inputs, and one
+/// source can have a range for each of them. The start of a process takes about 100 ms on Windows,
+/// so one run after another could spend the [`PROBE_TIMEOUT`] of a small file on the starts alone.
+/// So at most [`RANGE_READ_WORKERS`] runs work at the same time. After a failure or a cancel, no
+/// new run starts, and the runs that work end at once. The first failure in the order of the ranges
+/// is the answer.
 pub fn probe_audio_gaps(
     ffprobe_path: &Path,
     media_path: &Path,
     read: &AudioGapRead<'_>,
     cancel: &AtomicBool,
 ) -> Result<AudioFrames, ProbeError> {
-    if read.ranges.is_empty() {
-        return Ok(AudioFrames::default());
-    }
-    if let Some((flv, work_directory)) = read.slices() {
-        return probe_audio_gaps_in_slices(
-            ffprobe_path,
-            media_path,
-            read,
-            flv,
-            work_directory,
-            cancel,
-        );
-    }
-    let intervals = read_intervals_argument(read.ranges).ok_or_else(|| {
-        unreadable_frames(invalid_frames("a range cannot be written in microseconds"))
-    })?;
+    let unwritable =
+        || unreadable_frames(invalid_frames("a range cannot be written in microseconds"));
+    let counted = CountedRanges::new(read.counted).ok_or_else(unwritable)?;
+    let runs = joined_slices(read.ranges, read.flv.map(|(flv, _)| flv))
+        .into_iter()
+        .enumerate()
+        .map(|(range, (start, end, slice))| {
+            let input = match (read.flv, slice) {
+                (Some((flv, work_directory)), Some(slice)) => flv
+                    .preparation_url(slice, work_directory, media_path)
+                    .into(),
+                _ => media_path.as_os_str().to_owned(),
+            };
+            // A slice starts at the keyframe in front of the range, and FFmpeg reads it from there.
+            let start = start.filter(|_| slice.is_none());
+            Some(RangeRun {
+                range,
+                interval: read_interval_argument((start, end))?,
+                input,
+            })
+        })
+        .collect::<Option<Vec<RangeRun>>>()
+        .ok_or_else(unwritable)?;
+    let deadline = Instant::now() + read.timeout;
     let stream = read.stream_index.to_string();
-    let arguments = audio_gap_arguments(&stream, &intervals, media_path.as_os_str());
-    read_frames(
-        ffprobe_path,
-        &arguments,
-        read,
-        read.check.whole_run(),
-        read.timeout,
-        cancel,
-    )?
-    .into_frames()
-    .map_err(unreadable_frames)
+    let read_one = |run: &RangeRun, failed: &AtomicBool| -> Result<RangeFrames, ProbeError> {
+        let arguments = audio_gap_arguments(&stream, &run.interval, &run.input);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ProbeError::TimedOut {
+                timeout: read.timeout,
+                stderr: Vec::new(),
+            });
+        }
+        let fold = FrameFold::new(read.sample_rate, read.min_gap, counted.clone())
+            .map_err(unreadable_frames)?;
+        // The ranges of the runs are those of `joined_ranges`, which the check has too.
+        let check = read.check.run_of(run.range);
+        read_frames(
+            ffprobe_path,
+            &arguments,
+            read.timeout,
+            fold,
+            check,
+            remaining,
+            &[cancel, failed],
+        )
+    };
+    let answers = run_in_order(&runs, RANGE_READ_WORKERS, cancel, read_one);
+    // A Stop wins over every other answer: with runs at the same time, an earlier run can fail
+    // in the same poll in which a later one sees the flag, and a failure of the read is not fatal
+    // to its caller, a Stop is.
+    if cancel.load(Ordering::SeqCst) {
+        return Err(ProbeError::Canceled);
+    }
+    join_range_answers(answers, read.min_gap)
 }
 
-/// One run of ffprobe for [`probe_audio_gaps`], with `arguments`, within `remaining`: what the
-/// lines of its answer say about the frames.
+/// One run of [`probe_audio_gaps`].
+struct RangeRun {
+    /// The number of its joined range, in the order of time.
+    range: usize,
+    /// The value of `-read_intervals`.
+    interval: String,
+    input: OsString,
+}
+
+/// The most runs of [`probe_audio_gaps`] that work at the same time.
+///
+/// Many runs read the audio of one short range, so their time is mostly the start of the process.
+/// With 85 ranges, eight runs at a time need about 11 rounds, which is a few seconds even where a
+/// start takes 300 ms, far inside [`PROBE_TIMEOUT`]. The count is chosen for the start of the
+/// processes, not for the reads: on a network share, eight reads at a time can each be slower. The
+/// ranges of two runs do not overlap, and a file in which each run would read from the start has
+/// one range ([`AudioGapRead::ranges`]). So each run reads the head of the file and about its own
+/// range.
+const RANGE_READ_WORKERS: usize = 8;
+
+/// Join the answers of the runs of [`probe_audio_gaps`] in the order of the ranges.
+///
+/// A run without an answer never started, for a failure of another run or for a cancel. A run that
+/// ended as canceled stopped for the same reasons, so it counts as such a run too. The first real
+/// failure in the order of the ranges wins over both, so a run that stopped in front of a failure
+/// does not hide that failure. Stopped runs with no failure mean a cancel.
+fn join_range_answers(
+    answers: Vec<Option<Result<RangeFrames, ProbeError>>>,
+    min_gap: Rational,
+) -> Result<AudioFrames, ProbeError> {
+    let mut joined = FrameStretches::new(min_gap);
+    let mut formats = Vec::with_capacity(answers.len());
+    let mut stopped = false;
+    for answer in answers {
+        match answer {
+            Some(Ok(range)) => {
+                joined
+                    .join(range.found)
+                    .ok_or_else(|| unreadable_frames(time_out_of_range()))?;
+                formats.push(range.formats);
+            }
+            None | Some(Err(ProbeError::Canceled)) => stopped = true,
+            Some(Err(error)) => return Err(error),
+        }
+    }
+    if stopped {
+        return Err(ProbeError::Canceled);
+    }
+    check_length(&formats).map_err(unreadable_frames)?;
+    joined.into_frames(formats).map_err(unreadable_frames)
+}
+
+/// One run of ffprobe for [`probe_audio_gaps`], with `arguments`, within `remaining`: what `fold`
+/// makes of the lines of its answer. `timeout` is the deadline of the whole read, of which the run
+/// can have less.
 ///
 /// The thread that drains stdout reads the lines ([`read_frame_lines`]) and stores in `check` how
 /// far the frames came. `check` ends with the run, whatever its answer is. When a line cannot be
 /// read, the run ends at once, because the rest of the answer can take as long as the whole read
-/// has.
+/// has. It also ends at once, as canceled, when one of the flags `stops` is set.
 fn read_frames(
     ffprobe_path: &Path,
     arguments: &[&OsStr],
-    read: &AudioGapRead<'_>,
+    timeout: Duration,
+    fold: FrameFold,
     check: RunCheck,
     remaining: Duration,
-    cancel: &AtomicBool,
-) -> Result<FrameStretches, ProbeError> {
-    let (sample_rate, min_gap) = (read.sample_rate, read.min_gap);
-    let mut frames = check.clone();
+    stops: &[&AtomicBool],
+) -> Result<RangeFrames, ProbeError> {
+    let frames = check.clone();
     let run = run_probe_process_with(
         ffprobe_path,
         arguments,
         remaining,
         PROBE_POLL_INTERVAL,
-        Some(cancel),
+        stops,
         move |mut stdout, refused| {
-            let found = read_frame_lines(&mut stdout, sample_rate, min_gap, |end| {
-                frames.read_to(end);
-            });
+            let found = read_frame_lines(&mut stdout, fold, |end| frames.read_to(end));
             if found.is_err() {
                 refused.store(true, Ordering::SeqCst);
                 // The pipe stays open and empty until the kill, so the process does not end on a
@@ -1495,15 +1617,15 @@ fn read_frames(
     );
     check.end();
     let run = run.map_err(|source| ProbeError::Spawn { source })?;
-    finish_frames_run(run, read.timeout)
+    finish_frames_run(run, timeout)
 }
 
 /// [`finish_probe_run_with`] for a run whose reader folded the answer already. `timeout` is the
 /// deadline of the whole read, of which one run can have less.
 fn finish_frames_run(
-    run: ProbeRun<Option<Result<FrameStretches, ProbeParseError>>>,
+    run: ProbeRun<Option<Result<RangeFrames, ProbeParseError>>>,
     timeout: Duration,
-) -> Result<FrameStretches, ProbeError> {
+) -> Result<RangeFrames, ProbeError> {
     let stderr = answered(run.end, run.stderr, timeout)?;
     run.stdout
         .unwrap_or_else(|| Err(invalid_frames("the read of the answer ended early")))
@@ -1518,16 +1640,14 @@ fn unreadable_frames(source: ProbeParseError) -> ProbeError {
     }
 }
 
-/// The arguments of one read of the audio gaps: the stream `stream`, the intervals `intervals` of
-/// `-read_intervals`, and the input `input`.
+/// The arguments of one run of [`probe_audio_gaps`]: the stream `stream`, the interval `interval`
+/// of `-read_intervals`, and the input `input`.
 ///
-/// The intervals grow with the pieces of the source: [`read_intervals_argument`] writes one
-/// interval for each range that touches no other: about 27 bytes for each piece of an ordinary
-/// source (ADR 055), and at most 56 with bounds of the widest `i64`. The test `the_gap_read_of_the_most_pieces_fits_the_windows_budget` holds the command at
-/// [`crate::ffmpeg::export::MAX_EXPORT_PIECES`] pieces inside the Windows budget.
+/// ffprobe writes the values of a frame in its own order ([`FrameLine`]). The entries name no side
+/// data, because ffprobe 5.0 and older refuse such a request (ADR 098).
 fn audio_gap_arguments<'a>(
     stream: &'a str,
-    intervals: &'a str,
+    interval: &'a str,
     input: &'a OsStr,
 ) -> [&'a OsStr; 12] {
     [
@@ -1536,119 +1656,14 @@ fn audio_gap_arguments<'a>(
         OsStr::new("-select_streams"),
         OsStr::new(stream),
         OsStr::new("-show_entries"),
-        OsStr::new("frame=pts_time,nb_samples"),
+        OsStr::new("frame=pts_time,nb_samples,pkt_pos,sample_fmt,channels,channel_layout"),
         OsStr::new("-read_intervals"),
-        OsStr::new(intervals),
+        OsStr::new(interval),
         OsStr::new("-of"),
         OsStr::new("csv=p=0"),
         OsStr::new("-i"),
         input,
     ]
-}
-
-/// [`probe_audio_gaps`] for an FLV source (ADR 046). FFmpeg cannot seek in an FLV without a
-/// keyframe index, so each interval of `-read_intervals` would read the file from its start. The
-/// read therefore opens one slice for each group of ranges that overlap or touch: the source from
-/// the keyframe of the earliest range of the group, with the head of that slice (ADR 098). It reads
-/// the slice from its start to the end of the group, `-read_intervals %<end>`. The tags keep their
-/// timestamps, so the frames that each run found join in order of time. A frame without a timestamp
-/// gets its place from the frames of its own run. All the runs share one [`AudioGapRead::timeout`].
-/// Each head is named by its full path in `work_directory`, the work directory of the export, so
-/// the read keeps the working directory of this process.
-///
-/// An export can join up to [`crate::ffmpeg::export::MAX_EXPORT_PIECES`] pieces, so one source can
-/// give 256 groups. One process for each group, one after another, could then spend the
-/// [`PROBE_TIMEOUT`] of a small file on the start of the processes alone, which takes about 100 ms
-/// on Windows. So at most [`SLICE_READ_WORKERS`] runs work at the same time. Each run reads the
-/// same bytes as before, and the answers still join in the order of the groups. After a failure or
-/// a cancel, no new run starts, and the first failure in the order of the groups is the answer.
-fn probe_audio_gaps_in_slices(
-    ffprobe_path: &Path,
-    media_path: &Path,
-    read: &AudioGapRead<'_>,
-    flv: &crate::ffmpeg::export::flv_input::FlvInput,
-    work_directory: &Path,
-    cancel: &AtomicBool,
-) -> Result<AudioFrames, ProbeError> {
-    let microsecond = Rational::new(1, 1_000_000).expect("1/1000000 is a valid Rational");
-    // The number, the interval and the input of each group, in the order of the groups.
-    let runs = slice_groups(read.ranges, &flv.slices)
-        .into_iter()
-        .enumerate()
-        .map(|(group, (end, slice))| {
-            let end = end
-                .add(microsecond)
-                .and_then(|end| format_seconds(end, 6))
-                .ok_or_else(|| {
-                    unreadable_frames(invalid_frames("a range cannot be written in microseconds"))
-                })?;
-            let input = flv.preparation_url(slice, work_directory, media_path);
-            Ok((group, format!("%{end}"), input))
-        })
-        .collect::<Result<Vec<SliceRun>, ProbeError>>()?;
-    let deadline = Instant::now() + read.timeout;
-    let stream = read.stream_index.to_string();
-    let read_one = |(group, interval, input): &SliceRun| -> Result<FrameStretches, ProbeError> {
-        let arguments = audio_gap_arguments(&stream, interval, OsStr::new(input));
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(ProbeError::TimedOut {
-                timeout: read.timeout,
-                stderr: Vec::new(),
-            });
-        }
-        // The groups are the ranges of `joined_ranges`, which the check has too.
-        let check = read.check.run_of(*group);
-        read_frames(ffprobe_path, &arguments, read, check, remaining, cancel)
-    };
-    let answers = run_in_order(&runs, SLICE_READ_WORKERS, cancel, read_one);
-    // A Stop wins over every other answer: with runs at the same time, an earlier run can fail
-    // in the same poll in which a later one sees the flag, and a failure of the read is not fatal
-    // to its caller, a Stop is.
-    if cancel.load(Ordering::SeqCst) {
-        return Err(ProbeError::Canceled);
-    }
-    join_slice_answers(answers, read.min_gap)?
-        .into_frames()
-        .map_err(unreadable_frames)
-}
-
-/// One run of [`probe_audio_gaps_in_slices`]: the number of its group, its interval and its input.
-type SliceRun = (usize, String, String);
-
-/// The most runs of [`probe_audio_gaps_in_slices`] that work at the same time.
-///
-/// Each run reads the audio of one short slice, so its time is mostly the start of the process.
-/// With 256 groups, eight runs at a time need about 32 rounds, which is a few seconds even where a
-/// start takes 300 ms, far inside [`PROBE_TIMEOUT`]. The count is chosen for the start of the
-/// processes, not for the reads: on a network share, eight reads at a time can each be slower,
-/// but they read the same bytes within the same deadline.
-const SLICE_READ_WORKERS: usize = 8;
-
-/// Join the answers of the runs of [`probe_audio_gaps_in_slices`] in the order of the groups.
-///
-/// A run that never started stopped for a failure of another run or for a cancel. The first
-/// failure in the order of the groups wins over it, so a run skipped before a failure does not
-/// hide that failure. Skipped runs with no failure mean a cancel.
-fn join_slice_answers(
-    answers: Vec<Option<Result<FrameStretches, ProbeError>>>,
-    min_gap: Rational,
-) -> Result<FrameStretches, ProbeError> {
-    let mut joined = FrameStretches::new(min_gap);
-    let mut skipped = false;
-    for answer in answers {
-        match answer {
-            Some(Ok(found)) => joined
-                .join(found)
-                .ok_or_else(|| unreadable_frames(time_out_of_range()))?,
-            Some(Err(error)) => return Err(error),
-            None => skipped = true,
-        }
-    }
-    if skipped {
-        return Err(ProbeError::Canceled);
-    }
-    Ok(joined)
 }
 
 /// Sets its flag when the thread that holds it unwinds, so a run that panics stops the others as
@@ -1671,12 +1686,13 @@ impl Drop for FailOnPanic<'_> {
 ///
 /// After an `Err`, a panic of a run or a set `cancel`, no new run starts, and each job that did not
 /// start answers `None`. A run that works already ends as `run` decides: a probe run reads
-/// `cancel` too. A panic of a run reaches the caller when every worker has stopped.
+/// `cancel` too. `run` also gets a flag that is set after an `Err` or a panic, and a probe run ends
+/// at once then. A panic of a run reaches the caller when every worker has stopped.
 fn run_in_order<J: Sync, T: Send, E: Send>(
     jobs: &[J],
     workers: usize,
     cancel: &AtomicBool,
-    run: impl Fn(&J) -> Result<T, E> + Sync,
+    run: impl Fn(&J, &AtomicBool) -> Result<T, E> + Sync,
 ) -> Vec<Option<Result<T, E>>> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
@@ -1694,7 +1710,7 @@ fn run_in_order<J: Sync, T: Send, E: Send>(
                     if failed.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) {
                         break;
                     }
-                    let answer = run(job);
+                    let answer = run(job, &failed);
                     if answer.is_err() {
                         failed.store(true, Ordering::SeqCst);
                     }
@@ -1894,22 +1910,22 @@ pub fn probe_has_audio_stream(
     })
 }
 
-/// The groups of `ranges` that overlap or touch, in order of time, each as its end and the earliest
-/// slice of its ranges, which holds all of them. `slices` has one slice for each range. The groups
-/// are those of [`joined_ranges`].
-fn slice_groups<'a>(
+/// The ranges of [`joined_ranges`], each with the earliest slice of its ranges. That slice holds
+/// all of them. The slice `i` of `flv` belongs to the range `i`. Without `flv`, no range has a
+/// slice.
+fn joined_slices<'a>(
     ranges: &[(Option<Rational>, Rational)],
-    slices: &'a [InputSlice],
-) -> Vec<(Rational, &'a InputSlice)> {
-    let ranges = ranges.iter().zip(slices);
-    join_ranges(ranges.map(|(&(start, end), slice)| (start, end, slice)))
-        .into_iter()
-        .map(|(_, end, slice)| (end, slice))
-        .collect()
+    flv: Option<&'a FlvInput>,
+) -> Vec<(Option<Rational>, Rational, Option<&'a InputSlice>)> {
+    let ranges = ranges.iter().enumerate();
+    join_ranges(ranges.map(|(index, &(start, end))| {
+        let slice = flv.and_then(|flv| flv.slices.get(index));
+        (start, end, slice)
+    }))
 }
 
-/// `ranges` in order of time, where those that overlap or touch are one range. ffprobe reads one
-/// interval or one slice for each, and the check of the audio counts them (ADR 097).
+/// `ranges` in order of time, where those that overlap or touch are one range. One run of ffprobe
+/// reads each of them, and the check of the audio counts them (ADR 097).
 ///
 /// A range without a start comes first, and it touches each range that starts at or before its end.
 pub(super) fn joined_ranges(
@@ -1943,49 +1959,87 @@ fn join_ranges<Mark: Ord>(
     joined
 }
 
-/// Spell `ranges` for `-read_intervals`, or `None` when a bound cannot be written in
-/// microseconds.
+/// `range` with the bounds that a request to ffprobe names, or `None` when one of them cannot be
+/// written in microseconds.
 ///
-/// Ranges that overlap or touch join, and the intervals come in order of time. Each start moves at
-/// least 0.5 µs earlier and each end at least 0.5 µs later, so the rounding to microseconds loses
-/// no part of a range. ffprobe reads each interval from a seek to its start, which lands at or
-/// before the start in the measured containers, and stops at the first packet of the stream at or
-/// after its end. So the answer holds every frame of each range, give or take the first frame,
-/// which a decoder can drop after a seek, and some frames in front of it.
+/// The start moves 1 µs earlier and the end 1 µs later, and then each is rounded to a whole
+/// microsecond. So each bound moves outward by at least 0.5 µs, and the rounding loses no part of
+/// the range.
+fn requested_range(
+    (start, end): (Option<Rational>, Rational),
+) -> Option<(Option<Rational>, Rational)> {
+    let bound = |seconds, by| Rational::new(moved_microseconds(seconds, by)?, 1_000_000);
+    let start = match start {
+        Some(start) => Some(bound(start, -1)?),
+        None => None,
+    };
+    Some((start, bound(end, 1)?))
+}
+
+/// `seconds` moved by `by` microseconds and then rounded to whole microseconds, or `None` when the
+/// count does not fit. A half rounds away from zero, as in [`format_seconds`].
 ///
-/// A range without a start is the interval `%<end>`, which ffprobe reads from the start of the file
-/// with no seek. It is the first interval, and it touches each range that starts at or before its
-/// end.
-fn read_intervals_argument(ranges: &[(Option<Rational>, Rational)]) -> Option<String> {
-    let joined = joined_ranges(ranges);
-    let microsecond = Rational::new(1, 1_000_000)?;
-    let mut intervals = Vec::with_capacity(joined.len());
-    for (start, end) in joined {
-        let start = match start {
-            Some(start) => format_seconds(start.sub(microsecond)?, 6)?,
-            None => String::new(),
-        };
-        let end = format_seconds(end.add(microsecond)?, 6)?;
-        intervals.push(format!("{start}%{end}"));
+/// A sum of two [`Rational`]s can overflow although its rounded value fits, for example at a time
+/// base of 1/1000000007. So this calculates in `i128`.
+fn moved_microseconds(seconds: Rational, by: i128) -> Option<i64> {
+    let den = i128::from(seconds.den());
+    let moved = i128::from(seconds.num()) * 1_000_000 + by * den;
+    let magnitude = (2 * moved.abs() + den) / (2 * den);
+    i64::try_from(moved.signum() * magnitude).ok()
+}
+
+/// Spell `range` for `-read_intervals`, or `None` when [`requested_range`] has none.
+///
+/// A range without a start is the interval `%<end>`, which ffprobe reads from the start of its
+/// input with no seek.
+fn read_interval_argument(range: (Option<Rational>, Rational)) -> Option<String> {
+    let (start, end) = requested_range(range)?;
+    let start = match start {
+        Some(start) => format_seconds(start, 6)?,
+        None => String::new(),
+    };
+    Some(format!("{start}%{}", format_seconds(end, 6)?))
+}
+
+/// The ranges whose frames the gaps, the end and the longest frame count
+/// ([`AudioGapRead::counted`]), in order of time.
+///
+/// A frame reaches into a range when its end lies behind the start of the range, and its start lies
+/// at or in front of the end of the range. The bounds are those of [`requested_range`].
+#[derive(Debug, Clone)]
+struct CountedRanges(Vec<(Option<Rational>, Rational)>);
+
+impl CountedRanges {
+    /// `None` when [`requested_range`] has no bounds for a range.
+    fn new(ranges: &[(Option<Rational>, Rational)]) -> Option<Self> {
+        let joined = joined_ranges(ranges).into_iter();
+        joined.map(requested_range).collect::<Option<_>>().map(Self)
     }
-    Some(intervals.join(","))
+
+    /// Whether the frame from `start` to `end` reaches into one of the ranges.
+    fn reached_by(&self, start: Rational, end: Rational) -> bool {
+        // The first range that does not end in front of the frame. Each later one starts later.
+        let first = self.0.partition_point(|(_, to)| *to < start);
+        self.0
+            .get(first)
+            .is_some_and(|(from, _)| from.is_none_or(|from| from < end))
+    }
 }
 
 /// Read the answer of one run of [`probe_audio_gaps`] from `reader`, line by line to its end, with
-/// the rules of [`FrameFold`]. Only the line that arrives is in memory.
+/// the rules of `fold`. Only the line that arrives is in memory.
 ///
 /// Behind each line, `read_to` gets the end of the last frame that has a place, in seconds on the
-/// timeline of the container. So it gets nothing before the first timestamp.
+/// timeline of the container. So it gets nothing before the first timestamp. It gets the end of
+/// each frame of the run, also of one that [`CountedRanges`] does not count.
 ///
 /// These fail: an answer that `reader` cannot read to its end, a line longer than
 /// [`FRAME_LINE_LIMIT`], and what [`FrameFold`] refuses. The last line can have no line end.
 fn read_frame_lines(
     reader: impl Read,
-    sample_rate: u32,
-    min_gap: Rational,
+    mut fold: FrameFold,
     mut read_to: impl FnMut(Rational),
-) -> Result<FrameStretches, ProbeParseError> {
-    let mut fold = FrameFold::new(sample_rate, min_gap)?;
+) -> Result<RangeFrames, ProbeParseError> {
     let mut reader = BufReader::new(reader);
     let mut line = Vec::new();
     loop {
@@ -1996,7 +2050,7 @@ fn read_frame_lines(
             .read_until(b'\n', &mut line)
             .map_err(|_| invalid_frames("the answer cannot be read to its end"))?;
         if count == 0 {
-            return Ok(fold.finish());
+            return fold.finish();
         }
         if line.len() > FRAME_LINE_LIMIT {
             return Err(invalid_frames("a line is too long"));
@@ -2008,43 +2062,163 @@ fn read_frame_lines(
     }
 }
 
-/// The fold over the answer of one run of [`probe_audio_gaps`]: one line for each decoded frame,
-/// its `pts_time` and its `nb_samples`, in the order of the reads.
+/// One line of the answer of [`probe_audio_gaps`]: one decoded frame.
+///
+/// ffprobe writes the values that [`audio_gap_arguments`] asks for in this order, whatever the
+/// order of the request is: `pts_time`, `pkt_pos`, `sample_fmt`, `nb_samples`, `channels`, and
+/// `channel_layout`. An example is `0.027000,2338,fltp,1536,6,5.1(side)`.
+#[derive(Debug, PartialEq, Eq)]
+struct FrameLine<'a> {
+    /// `None` for `N/A`.
+    start: Option<Rational>,
+    /// False for `N/A`: ffprobe knows no byte position of the packet.
+    has_position: bool,
+    /// `None` for `N/A` and `unknown`.
+    sample_format: Option<&'a str>,
+    /// 0 for `N/A`.
+    samples: u32,
+    /// `None` for `N/A` and 0.
+    channels: Option<u32>,
+    /// `None` for `N/A` and `unknown`.
+    layout: Option<Cow<'a, str>>,
+}
+
+impl<'a> FrameLine<'a> {
+    /// Read `line`, which has no line end.
+    ///
+    /// The frame of a codec with side data, such as the downmix information of AC-3, can have empty
+    /// fields behind the six. These fail: a line with fewer fields, such as one of ffprobe 4.4,
+    /// which knows no `pts_time`, a line with another field that is not empty, and a field that is
+    /// not of its kind.
+    fn parse(line: &'a str) -> Result<Self, ProbeParseError> {
+        let no_line = || invalid_frames("a line is not six fields");
+        let mut fields = line.splitn(6, ',').map(str::trim);
+        let mut field = || fields.next().ok_or_else(no_line);
+        let start = match field()? {
+            "N/A" => None,
+            text => Some(
+                Rational::from_decimal_str(text)
+                    .ok_or_else(|| invalid_frames("a pts_time is not a decimal"))?,
+            ),
+        };
+        let has_position = match field()? {
+            "N/A" => false,
+            text => text
+                .parse::<u64>()
+                .map(|_| true)
+                .map_err(|_| invalid_frames("a pkt_pos is not a position"))?,
+        };
+        let sample_format = field()?;
+        let samples = match field()? {
+            "N/A" => 0,
+            text => text
+                .parse::<u32>()
+                .map_err(|_| invalid_frames("an nb_samples is not a count"))?,
+        };
+        let channels = match field()? {
+            "N/A" => None,
+            text => text
+                .parse::<u32>()
+                .map(|count| (count > 0).then_some(count))
+                .map_err(|_| invalid_frames("a count of channels is not a count"))?,
+        };
+        let (layout, rest) = first_csv_field(field()?).ok_or_else(no_line)?;
+        if layout.is_empty() || rest.split(',').any(|field| !field.trim().is_empty()) {
+            return Err(no_line());
+        }
+        let known = |name: &str| !matches!(name, "N/A" | "unknown");
+        Ok(Self {
+            start,
+            has_position,
+            sample_format: Some(sample_format).filter(|name| known(name)),
+            samples,
+            channels,
+            layout: Some(layout).filter(|name| known(name)),
+        })
+    }
+}
+
+/// The first field of `text`, and what follows its comma. `None` when a quote has no end, or
+/// something other than a comma follows the end.
+///
+/// `-of csv` writes a value with a comma or a quote between two quotes, and it writes each quote
+/// inside twice. The name of a layout can be such a value, because a file can give a channel a name
+/// of its own.
+fn first_csv_field(text: &str) -> Option<(Cow<'_, str>, &str)> {
+    let Some(quoted) = text.strip_prefix('"') else {
+        let (field, rest) = text.split_once(',').unwrap_or((text, ""));
+        return Some((Cow::Borrowed(field.trim()), rest));
+    };
+    let mut value = String::new();
+    let mut left = quoted;
+    loop {
+        let (part, behind) = left.split_once('"')?;
+        value.push_str(part);
+        match behind.strip_prefix('"') {
+            Some(more) => {
+                value.push('"');
+                left = more;
+            }
+            None if behind.is_empty() => return Some((Cow::Owned(value), "")),
+            None => return Some((Cow::Owned(value), behind.strip_prefix(',')?)),
+        }
+    }
+}
+
+/// The fold over the answer of one run of [`probe_audio_gaps`]: one [`FrameLine`] for each decoded
+/// frame, in the order of the read.
 ///
 /// A frame lasts its samples at `sample_rate`. The length that the container gives the packet is
 /// not read, because an MP4 file stores a gap as the length of the packet in front of it. A frame
 /// without a timestamp starts where the frame in front of it ends, as FFmpeg times it. A frame in
 /// front of the first timestamp of the answer ends where the next frame with a timestamp starts.
-/// [`FrameStretches`] joins the frames.
+/// [`FrameStretches`] joins the frames that [`CountedRanges`] counts, and [`FormatFold`] takes all
+/// frames.
 ///
-/// These fail: a line that is not UTF-8, a line that is not two fields, optionally followed by
-/// empty fields, a timestamp that is neither a decimal nor `N/A`, a sample count that is neither an
-/// integer that fits a `u32` nor `N/A`, a `sample_rate` of 0, a time that a [`Rational`] cannot
-/// hold, and more than [`MOST_AUDIO_GAPS`] stretches of frames with a gap or a step back in time
-/// between them, also when a later frame would join two of them. A frame without a sample count
-/// lasts no time.
+/// These fail: a line that is not UTF-8, a line that [`FrameLine`] refuses, a `sample_rate` of 0, a
+/// time that a [`Rational`] cannot hold, a list of the formats that is too long, times that do not
+/// go on ([`times_do_not_go_on`]), and more than [`MOST_AUDIO_GAPS`] stretches of frames with a gap
+/// or a step back in time between them, also when a later frame would join two of them. A frame
+/// without a sample count lasts no time.
+#[derive(Debug)]
 struct FrameFold {
     sample_rate: u32,
+    counted: CountedRanges,
     found: FrameStretches,
-    /// The longest frame of the lines so far, with or without a place.
-    longest_frame: Option<Rational>,
+    formats: FormatFold,
     /// The end of the frame in front, which a frame without a timestamp starts at.
     end_in_front: Option<Rational>,
-    /// The length of the frames without a timestamp in front of the first frame with one.
-    unplaced: Rational,
+    /// The frames in front of the first timestamp: the samples of a frame, and how many frames with
+    /// these samples follow each other.
+    unplaced: Vec<(u32, u64)>,
+    /// The length of these frames together.
+    unplaced_length: Rational,
+}
+
+/// What one run of [`probe_audio_gaps`] found.
+#[derive(Debug)]
+struct RangeFrames {
+    found: FrameStretches,
+    formats: RangeFormats,
 }
 
 impl FrameFold {
-    fn new(sample_rate: u32, min_gap: Rational) -> Result<Self, ProbeParseError> {
+    fn new(
+        sample_rate: u32,
+        min_gap: Rational,
+        counted: CountedRanges,
+    ) -> Result<Self, ProbeParseError> {
         if sample_rate == 0 {
             return Err(invalid_frames("the sample rate is 0"));
         }
         Ok(Self {
             sample_rate,
+            counted,
             found: FrameStretches::new(min_gap),
-            longest_frame: None,
+            formats: FormatFold::new(sample_rate),
             end_in_front: None,
-            unplaced: zero_seconds(),
+            unplaced: Vec::new(),
+            unplaced_length: zero_seconds(),
         })
     }
 
@@ -2056,68 +2230,86 @@ impl FrameFold {
         if line.is_empty() {
             return Ok(());
         }
-        let mut fields = line.split(',').map(str::trim);
-        let (Some(time), Some(samples)) = (fields.next(), fields.next()) else {
-            return Err(invalid_frames("a line is not two fields"));
-        };
-        // The side data of a frame, such as the downmix information of AC-3, adds a section that
-        // `-show_entries` leaves empty: an empty field behind the two.
-        if fields.any(|field| !field.is_empty()) {
-            return Err(invalid_frames("a line is not two fields"));
+        let line = FrameLine::parse(line)?;
+        if let (Some(start), None) = (line.start, self.end_in_front) {
+            self.place_the_first_frames(start)?;
         }
-        let start = match time {
-            "N/A" => None,
-            text => Some(
-                Rational::from_decimal_str(text)
-                    .ok_or_else(|| invalid_frames("a pts_time is not a decimal"))?,
-            ),
-        };
-        let length = match samples {
-            "N/A" => zero_seconds(),
-            text => text
-                .parse::<u32>()
-                .ok()
-                .and_then(|count| Rational::new(i64::from(count), i64::from(self.sample_rate)))
-                .ok_or_else(|| invalid_frames("an nb_samples is not a count"))?,
-        };
-        self.longest_frame = self.longest_frame.max(Some(length));
-        self.place(start, length).ok_or_else(time_out_of_range)?;
+        // Until the first timestamp, the times count from the first frame.
+        let in_front = self.end_in_front.unwrap_or(self.unplaced_length);
+        let start = line.start.unwrap_or(in_front);
+        self.formats.add(&FormatFrame {
+            start,
+            time: match (line.start, line.has_position) {
+                (Some(_), true) => FrameTime::Own,
+                (Some(_), false) => FrameTime::Calculated,
+                (None, _) => FrameTime::Absent,
+            },
+            samples: line.samples,
+            sample_format: line.sample_format,
+            channels: line.channels,
+            layout: line.layout.as_deref(),
+        })?;
+        let end = self.end_of(start, line.samples)?;
+        if line.start.is_none() && self.end_in_front.is_none() {
+            self.unplaced_length = end;
+            match self.unplaced.last_mut() {
+                Some((samples, frames)) if *samples == line.samples => *frames += 1,
+                _ => self.unplaced.push((line.samples, 1)),
+            }
+            if self.unplaced.len() > MOST_AUDIO_GAPS {
+                return Err(times_do_not_go_on());
+            }
+            return Ok(());
+        }
+        self.end_in_front = Some(end);
+        self.count(start, end)
+    }
+
+    /// Give the frames in front of the first timestamp their places: the last one ends at `end`.
+    fn place_the_first_frames(&mut self, end: Rational) -> Result<(), ProbeParseError> {
+        let mut start = end
+            .sub(self.unplaced_length)
+            .ok_or_else(time_out_of_range)?;
+        self.formats.move_by(start)?;
+        for (samples, frames) in std::mem::take(&mut self.unplaced) {
+            for _ in 0..frames {
+                let end = self.end_of(start, samples)?;
+                self.count(start, end)?;
+                start = end;
+            }
+        }
+        Ok(())
+    }
+
+    /// The end of a frame with `samples` samples that starts at `start`.
+    fn end_of(&self, start: Rational, samples: u32) -> Result<Rational, ProbeParseError> {
+        Rational::new(i64::from(samples), i64::from(self.sample_rate))
+            .and_then(|length| start.add(length))
+            .ok_or_else(time_out_of_range)
+    }
+
+    /// Count the frame from `start` to `end` when it reaches into one of the ranges.
+    fn count(&mut self, start: Rational, end: Rational) -> Result<(), ProbeParseError> {
+        if !self.counted.reached_by(start, end) {
+            return Ok(());
+        }
+        self.found.add(start, end).ok_or_else(time_out_of_range)?;
         if self.found.fine.stretches.len() > MOST_AUDIO_GAPS {
             return Err(too_many_gaps());
         }
         Ok(())
     }
 
-    /// Give the frame that lasts `length` its place, or `None` when a time overflows.
-    fn place(&mut self, start: Option<Rational>, length: Rational) -> Option<()> {
-        let start = match (start, self.end_in_front) {
-            (Some(start), _) => {
-                if self.unplaced > zero_seconds() {
-                    self.found.add(start.sub(self.unplaced)?, start)?;
-                    self.unplaced = zero_seconds();
-                }
-                start
-            }
-            (None, Some(end)) => end,
-            (None, None) => {
-                self.unplaced = self.unplaced.add(length)?;
-                return Some(());
-            }
-        };
-        let end = start.add(length)?;
-        self.found.add(start, end)?;
-        self.end_in_front = Some(end);
-        Some(())
-    }
-
     /// What the lines say about the frames.
-    fn finish(self) -> FrameStretches {
-        FrameStretches {
-            // Frames without a timestamp and nothing behind them have no place, so no length
-            // either.
-            longest_frame: self.end_in_front.and(self.longest_frame),
-            ..self.found
-        }
+    fn finish(self) -> Result<RangeFrames, ProbeParseError> {
+        Ok(RangeFrames {
+            found: self.found,
+            // Frames without a timestamp and nothing behind them have no place.
+            formats: match self.end_in_front {
+                Some(_) => self.formats.finish()?,
+                None => RangeFormats::default(),
+            },
+        })
     }
 }
 
@@ -2127,7 +2319,8 @@ impl FrameFold {
 /// Frames that overlap, or lie at most `min_gap` apart, join. The gaps are the stretches between
 /// the joined frames, and the stretch in front of the first frame, which has no `from`. The fine
 /// gaps are the same with frames joined across [`FINE_GAP_MILLISECONDS`] only. The end is the end
-/// of the last joined stretch. Without a frame there is no gap, no end and no longest frame.
+/// of the last joined stretch. Without a frame there is no gap, no end and no longest frame. All
+/// of them count only the frames of [`CountedRanges`].
 #[derive(Debug)]
 struct FrameStretches {
     covered: CoveredStretches,
@@ -2149,6 +2342,7 @@ impl FrameStretches {
 
     /// Add the frame from `start` to `end`, or `None` when a time overflows.
     fn add(&mut self, start: Rational, end: Rational) -> Option<()> {
+        self.longest_frame = self.longest_frame.max(Some(end.sub(start)?));
         self.covered.add(start, end)?;
         self.fine.add(start, end)
     }
@@ -2166,9 +2360,9 @@ impl FrameStretches {
         Some(())
     }
 
-    /// The answer of the read. It fails when a time overflows, and when the runs together found
-    /// more than [`MOST_AUDIO_GAPS`] gaps.
-    fn into_frames(self) -> Result<AudioFrames, ProbeParseError> {
+    /// The answer of the read, with the formats of each range. It fails when a time overflows, and
+    /// when the runs together found more than [`MOST_AUDIO_GAPS`] gaps.
+    fn into_frames(self, formats: Vec<RangeFormats>) -> Result<AudioFrames, ProbeParseError> {
         let (gaps, end) = self.covered.gaps_and_end().ok_or_else(time_out_of_range)?;
         let (fine_gaps, _) = self.fine.gaps_and_end().ok_or_else(time_out_of_range)?;
         if fine_gaps.len() > MOST_AUDIO_GAPS {
@@ -2179,6 +2373,7 @@ impl FrameStretches {
             fine_gaps,
             end,
             longest_frame: self.longest_frame,
+            formats,
         })
     }
 }
@@ -2188,7 +2383,7 @@ fn zero_seconds() -> Rational {
 }
 
 /// A [`ProbeParseError`] for an answer of [`probe_audio_gaps`] that cannot be read.
-fn invalid_frames(detail: &'static str) -> ProbeParseError {
+pub(super) fn invalid_frames(detail: &'static str) -> ProbeParseError {
     ProbeParseError::Invalid(ProbeDataError::InvalidFrames { detail })
 }
 
@@ -2197,8 +2392,15 @@ fn too_many_gaps() -> ProbeParseError {
     invalid_frames("the audio has too many gaps")
 }
 
+/// [`invalid_frames`] for frames whose times do not go on: more than [`MOST_AUDIO_GAPS`] steps that
+/// are too short together for a block of `audio_formats`, or as many entries for frames in front of
+/// the first timestamp.
+pub(super) fn times_do_not_go_on() -> ProbeParseError {
+    invalid_frames("the times of the audio frames do not go on")
+}
+
 /// [`invalid_frames`] for a time that a [`Rational`] cannot hold.
-fn time_out_of_range() -> ProbeParseError {
+pub(super) fn time_out_of_range() -> ProbeParseError {
     invalid_frames("a time is out of range")
 }
 
@@ -2300,7 +2502,8 @@ fn run_probe_process(
     poll: Duration,
     cancel: Option<&AtomicBool>,
 ) -> io::Result<ProbeRun> {
-    let run = run_probe_process_with(program, args, timeout, poll, cancel, |stdout, _| {
+    let stops = cancel.as_slice();
+    let run = run_probe_process_with(program, args, timeout, poll, stops, |stdout, _| {
         read_capped(stdout, STDOUT_CAPTURE_LIMIT)
     })?;
     Ok(ProbeRun {
@@ -2310,8 +2513,21 @@ fn run_probe_process(
     })
 }
 
-/// Run `program` with `args`, killing it if it has not finished by `timeout`, read its stdout with
-/// `read_stdout`, and capture its stderr.
+/// Held while [`run_probe_process_with`] starts a process, on macOS.
+///
+/// The standard library makes a pipe there, and only then keeps later processes from getting it. So
+/// a process that starts between these two steps holds the pipe of the other one open, and the read
+/// of that pipe ends only when both processes ended. The runs of [`probe_audio_gaps`] start at the
+/// same time. Without this lock, the failure of one of them could wait for the end of another one.
+#[cfg(target_os = "macos")]
+static PROBE_START: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Run `program` with `args`, killing it if it has not finished by `timeout` after the call, read
+/// its stdout with `read_stdout`, and capture its stderr.
+///
+/// The time counts from the call. So the start of the process is in it, and so is the wait for
+/// `PROBE_START` on macOS. With a count from the end of the start, a run of [`probe_audio_gaps`]
+/// could go on after the deadline of its read. Nothing stops a start that hangs.
 ///
 /// This is `capabilities::smoke::run_with_timeout` with a reader of stdout added. That runner
 /// discards stdout, and a probe's whole answer arrives on stdout, so it cannot be called
@@ -2331,8 +2547,8 @@ fn run_probe_process(
 /// stdout drain that already started is not joined then: it ends on its own at the end of the
 /// closed pipe.
 ///
-/// `cancel`, when the caller passes one, is read at every poll, after the exit status and before
-/// the deadline. A set flag ends the child as the deadline does, and the run reports
+/// The flags `stops` are read at every poll, after the exit status and before the deadline. When
+/// one of them is set, it ends the child as the deadline does, and the run reports
 /// [`ProbeEnd::Canceled`]. A child that exited in the same poll still reports its exit.
 ///
 /// `read_stdout` runs on the drain thread of stdout and must read the pipe to its end, for the
@@ -2343,16 +2559,23 @@ fn run_probe_process_with<T: Send + 'static>(
     args: &[&OsStr],
     timeout: Duration,
     poll: Duration,
-    cancel: Option<&AtomicBool>,
+    stops: &[&AtomicBool],
     read_stdout: impl FnOnce(ChildStdout, &AtomicBool) -> T + Send + 'static,
 ) -> io::Result<ProbeRun<Option<T>>> {
-    let mut child = procutil::spawn(
-        command_without_console(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped()),
-    )?;
+    let deadline = Instant::now() + timeout;
+    let mut child = {
+        #[cfg(target_os = "macos")]
+        let _start = PROBE_START
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        procutil::spawn(
+            command_without_console(program)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )?
+    };
 
     let stdout = child
         .stdout
@@ -2384,12 +2607,11 @@ fn run_probe_process_with<T: Send + 'static>(
     // bound at all. On Unix, dropping a `Child` neither kills nor reaps it, so nothing later
     // would end it.
     let polled = (|| -> io::Result<Result<ExitStatus, ProbeEnd>> {
-        let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = child.try_wait()? {
                 return Ok(Ok(status));
             }
-            if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            if stops.iter().any(|flag| flag.load(Ordering::SeqCst)) {
                 return Ok(Err(ProbeEnd::Canceled));
             }
             if refused.load(Ordering::SeqCst) {
@@ -3273,6 +3495,7 @@ fn correct_flv_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ffmpeg::audio_formats::{holds_change, source_layout, AudioLayout};
 
     #[test]
     fn parses_source_pts_metadata_without_synthesizing_frames() {
@@ -4840,20 +5063,55 @@ mod tests {
         ));
     }
 
-    /// The answer that the read of the audio gaps makes of the lines `csv` at `sample_rate`, with
-    /// the minimum gap of the export, 0.1 s.
-    fn read_frames_of(csv: &[u8], sample_rate: u32) -> Result<AudioFrames, ProbeParseError> {
-        read_frame_lines(csv, sample_rate, seconds("0.1"), |_| {})?.into_frames()
+    /// The lines of ffprobe for the frames of `csv`: for each line `<pts_time>,<nb_samples>`, a
+    /// stereo frame in `fltp` with a byte position. The line keeps what follows these two values.
+    /// Each other line stays as it is.
+    fn frame_lines(csv: &str) -> String {
+        let line = |line: &str| {
+            let (time, rest) = line.split_once(',')?;
+            let end = rest.find([',', '\r', '\n']).unwrap_or(rest.len());
+            let (samples, rest) = rest.split_at(end);
+            Some(format!("{time},0,fltp,{samples},2,stereo{rest}"))
+        };
+        csv.split_inclusive('\n')
+            .map(|text| line(text).unwrap_or_else(|| text.to_owned()))
+            .collect()
     }
 
-    /// The gaps of [`read_frames_of`], for lines that it can read.
+    /// A fold at `sample_rate` that counts each frame, with the minimum gap of the export, 0.1 s.
+    fn fold_at(sample_rate: u32) -> Result<FrameFold, ProbeParseError> {
+        let every_time = (None, Rational::new(1_000_000_000, 1).unwrap());
+        let counted = CountedRanges::new(&[every_time]).unwrap();
+        FrameFold::new(sample_rate, seconds("0.1"), counted)
+    }
+
+    /// What one run of the read of the audio gaps makes of the lines `csv` at `sample_rate`.
+    fn run_of_lines(csv: &str, sample_rate: u32) -> Result<RangeFrames, ProbeParseError> {
+        read_frame_lines(csv.as_bytes(), fold_at(sample_rate)?, |_| {})
+    }
+
+    /// The answer of a read with the one run `run`.
+    fn answer_of(run: RangeFrames) -> Result<AudioFrames, ProbeParseError> {
+        run.found.into_frames(vec![run.formats])
+    }
+
+    /// The gaps of [`frames_of`].
     fn gaps_of(csv: &str, sample_rate: u32) -> Vec<AudioGap> {
         frames_of(csv, sample_rate).gaps
     }
 
-    /// The whole answer of [`read_frames_of`], for lines that it can read.
+    /// The answer of a read whose one run gives the frames of `csv` ([`frame_lines`]), without the
+    /// formats.
     fn frames_of(csv: &str, sample_rate: u32) -> AudioFrames {
-        read_frames_of(csv.as_bytes(), sample_rate).unwrap()
+        let run = run_of_lines(&frame_lines(csv), sample_rate).unwrap();
+        without_formats(answer_of(run).unwrap())
+    }
+
+    fn without_formats(frames: AudioFrames) -> AudioFrames {
+        AudioFrames {
+            formats: Vec::new(),
+            ..frames
+        }
     }
 
     #[test]
@@ -4877,6 +5135,7 @@ mod tests {
                 fine_gaps: vec![gap(None, "1"), gap(Some("2"), "5")],
                 end: Some(seconds("6")),
                 longest_frame: Some(seconds("1")),
+                formats: vec![],
             }
         );
         // An answer without frames has no end, and frames without a place have no length.
@@ -5026,32 +5285,116 @@ mod tests {
     }
 
     #[test]
+    fn a_line_of_a_frame_gives_the_six_values_of_ffprobe() {
+        let line = |start: Option<&str>, has_position, samples, channels, layout| FrameLine {
+            start: start.map(seconds),
+            has_position,
+            sample_format: Some("fltp"),
+            samples,
+            channels,
+            layout,
+        };
+        let read = |text| FrameLine::parse(text).unwrap();
+        // Lines of ffprobe 9.1.
+        let surround = line(
+            Some("0.027"),
+            true,
+            1536,
+            Some(6),
+            Some(Cow::Borrowed("5.1(side)")),
+        );
+        assert_eq!(read("0.027000,2338,fltp,1536,6,5.1(side)"), surround);
+        // The empty fields that ffprobe 9.0.2 wrote for the side data of a frame of AC-3.
+        assert_eq!(read("0.027000,2338,fltp,1536,6,5.1(side),"), surround);
+        assert_eq!(read("0.027000,2338,fltp,1536,6,5.1(side),,"), surround);
+        let stereo = Some(Cow::Borrowed("stereo"));
+        assert_eq!(
+            read("1.421333,N/A,fltp,1024,2,stereo"),
+            line(Some("1.421333"), false, 1024, Some(2), stereo.clone())
+        );
+        assert_eq!(
+            read("N/A,547,fltp,1024,2,stereo"),
+            line(None, true, 1024, Some(2), stereo)
+        );
+        assert_eq!(
+            read("0.000000,547,fltp,1024,4,4 channels (FL+FR+LFE+TC)"),
+            line(
+                Some("0"),
+                true,
+                1024,
+                Some(4),
+                Some(Cow::Borrowed("4 channels (FL+FR+LFE+TC)"))
+            )
+        );
+        // What ffprobe does not know.
+        let unknown = line(Some("0"), true, 0, None, None);
+        assert_eq!(read("0.000000,78,fltp,N/A,0,unknown"), unknown);
+        assert_eq!(read("0.000000,78,fltp,N/A,N/A,N/A"), unknown);
+        for sample_format in ["N/A", "unknown"] {
+            let text = format!("0,78,{sample_format},4096,2,stereo");
+            assert_eq!(FrameLine::parse(&text).unwrap().sample_format, None);
+        }
+        // ffprobe writes a name with a comma or a quote between two quotes.
+        for (field, name) in [
+            ("\"2 channels (FL@a,b+FR)\"", "2 channels (FL@a,b+FR)"),
+            ("\"a \"\"b\"\", c\"", "a \"b\", c"),
+            ("\"\"\"\"", "\""),
+        ] {
+            for end in ["", ",", ",,"] {
+                let text = format!("0,78,fltp,1024,2,{field}{end}");
+                let found = FrameLine::parse(&text).unwrap().layout;
+                assert_eq!(found.as_deref(), Some(name), "{text}");
+            }
+        }
+    }
+
+    #[test]
     fn an_answer_of_frames_that_cannot_be_read_fails() {
         let fails = |csv: &[u8], rate| {
             matches!(
-                read_frames_of(csv, rate),
+                fold_at(rate).and_then(|fold| read_frame_lines(csv, fold, |_| {})),
                 Err(ProbeParseError::Invalid(
                     ProbeDataError::InvalidFrames { .. }
                 ))
             )
         };
+        const FRAME: &str = "1.5,0,fltp,1024,2,stereo";
+        assert!(!fails(FRAME.as_bytes(), 48_000));
         for csv in [
             "1.5\n",
-            "1.5,1024,5\n",
-            "1.5,1024,,5\n",
-            "x,1024\n",
-            "1.5.2,1024\n",
-            "1.5,-1\n",
-            "1.5,1.5\n",
-            "1.5,4294967296\n",
+            "1.5,1024\n",
+            // ffprobe 4.4 knows no pts_time.
+            "547,fltp,1024,2,stereo\n",
+            "N/A,fltp,1024,2,stereo\n",
+            "547,fltp,1024,2,stereo,\n",
+            "1.5,0,fltp,1024,2\n",
+            "1.5,0,fltp,1024,2,\n",
+            "1.5,0,fltp,1024,2,,\n",
+            "1.5,0,fltp,1024,2,\"\"\n",
+            "1.5,0,fltp,1024,2,stereo,5\n",
+            "1.5,0,fltp,1024,2,stereo,,5\n",
+            "1.5,0,fltp,1024,2,\"a,b\n",
+            "1.5,0,fltp,1024,2,\"a\"b\n",
+            "1.5,0,fltp,1024,2,\"a\",5\n",
+            "x,0,fltp,1024,2,stereo\n",
+            "1.5.2,0,fltp,1024,2,stereo\n",
+            ",0,fltp,1024,2,stereo\n",
+            "1.5,x,fltp,1024,2,stereo\n",
+            "1.5,-1,fltp,1024,2,stereo\n",
+            "1.5,,fltp,1024,2,stereo\n",
+            "1.5,0,fltp,-1,2,stereo\n",
+            "1.5,0,fltp,1.5,2,stereo\n",
+            "1.5,0,fltp,4294967296,2,stereo\n",
+            "1.5,0,fltp,1024,x,stereo\n",
+            "1.5,0,fltp,1024,-1,stereo\n",
         ] {
             assert!(fails(csv.as_bytes(), 48_000), "{csv:?}");
         }
-        assert!(fails(b"1.5,1024\n", 0));
-        assert!(fails(b"1.5,1024\n\xff\n", 48_000));
+        assert!(fails(FRAME.as_bytes(), 0));
+        assert!(fails(&[FRAME.as_bytes(), b"\n\xff\n"].concat(), 48_000));
         // The limit counts the whole line with its line end. One byte more is no line.
         let line = |length: usize| {
-            let mut line = b"1.5,1024".to_vec();
+            let mut line = FRAME.as_bytes().to_vec();
             line.resize(length, b',');
             line
         };
@@ -5060,7 +5403,7 @@ mod tests {
                 let mut csv = line(whole - end.len());
                 csv.extend_from_slice(end.as_bytes());
                 if !end.is_empty() {
-                    csv.extend_from_slice(b"2,1024\n");
+                    csv.extend_from_slice(FRAME.as_bytes());
                 }
                 csv
             };
@@ -5070,19 +5413,164 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_counts_when_it_reaches_into_a_range() {
+        let range = |start: Option<&str>, end| (start.map(seconds), seconds(end));
+        let counted = CountedRanges::new(&[
+            range(Some("40"), "50"),
+            range(Some("20"), "25"),
+            range(Some("24"), "30"),
+        ])
+        .unwrap();
+        // The bounds of the request lie 1 microsecond outward.
+        for (start, end, counts) in [
+            ("0", "19.999998", false),
+            ("0", "19.999999", false),
+            ("0", "20", true),
+            ("19.9999985", "19.9999995", true),
+            ("22", "22", true),
+            ("0", "100", true),
+            ("30", "31", true),
+            ("30.000001", "31", true),
+            ("30.0000011", "31", false),
+            ("31", "39.999999", false),
+            ("31", "40", true),
+            ("50.000001", "50.000001", true),
+            ("50.000002", "60", false),
+        ] {
+            let reached = counted.reached_by(seconds(start), seconds(end));
+            assert_eq!(reached, counts, "{start} {end}");
+        }
+        let from_the_start = CountedRanges::new(&[range(None, "10")]).unwrap();
+        assert!(from_the_start.reached_by(seconds("-5"), seconds("-4")));
+        assert!(!from_the_start.reached_by(seconds("10.1"), seconds("11")));
+        let nothing = CountedRanges::new(&[]).unwrap();
+        assert!(!nothing.reached_by(seconds("0"), seconds("1")));
+    }
+
+    #[test]
+    fn the_frames_outside_of_the_counted_ranges_change_only_the_formats_and_the_progress() {
+        // Frames of 1 s in the counted range from 20 s to 30 s, with a gap in it.
+        let inside = "19.5,1000\n20.5,1000\n25,1000\n26,1000\n";
+        // Frames in front of it and behind it: another length, gaps of their own, and frames
+        // without a timestamp at the start of the answer.
+        let whole =
+            format!("N/A,900\nN/A,900\n8,1000\n9,1500\n12,7000\n{inside}35,2000\n40,1000\n");
+        let read = |csv: &str| {
+            let counted = CountedRanges::new(&[(Some(seconds("20")), seconds("30"))]).unwrap();
+            let fold = FrameFold::new(1000, seconds("0.1"), counted).unwrap();
+            let mut ends = Vec::new();
+            let lines = frame_lines(csv);
+            let run = read_frame_lines(lines.as_bytes(), fold, |end| ends.push(end)).unwrap();
+            (answer_of(run).unwrap(), ends)
+        };
+        let (short, short_ends) = read(inside);
+        let (long, long_ends) = read(&whole);
+        assert_eq!(short.gaps, vec![gap(None, "19.5"), gap(Some("21.5"), "25")]);
+        assert_eq!(short.end, Some(seconds("27")));
+        assert_eq!(short.longest_frame, Some(seconds("1")));
+        assert_ne!(short.formats, long.formats);
+        assert_eq!(without_formats(short), without_formats(long));
+        assert_eq!((short_ends.len(), long_ends.len()), (4, 9));
+        // Frames without a timestamp count one by one: the first one ends in front of the range.
+        let (late, _) = read("N/A,900\nN/A,900\n20.5,1000\n");
+        assert_eq!(late.gaps, vec![gap(None, "19.6")]);
+        let (later, _) = read("N/A,900\nN/A,900\n21,1000\n");
+        assert_eq!(later.gaps, vec![gap(None, "19.2")]);
+    }
+
+    #[test]
+    fn a_frame_without_a_timestamp_starts_a_step_only_at_the_start_of_a_range() {
+        // The two frames in front of the first timestamp end at it. The change at the second one
+        // has its place there.
+        let csv = "N/A,0,fltp,1000,2,stereo\nN/A,0,fltp,1000,1,mono\n10,0,fltp,1000,1,mono\n";
+        let formats = run_of_lines(csv, 1000).unwrap().formats;
+        let stereo = AudioLayout {
+            name: Some("stereo".to_owned()),
+            channels: Some(2),
+        };
+        let part = |start, end| [(seconds(start), seconds(end))];
+        let formats = [formats];
+        let layout_in = |start, end| source_layout(&formats, &stereo, &part(start, end));
+        assert!(!layout_in("7", "8").varies);
+        assert!(layout_in("8", "8.5").varies);
+        assert!(!layout_in("10", "11").varies);
+        assert_eq!(layout_in("10", "11").layout.channels, Some(1));
+        for (start, end, holds) in [("8", "9", false), ("8.9", "9.1", true), ("9", "10", false)] {
+            let part = part(start, end)[0];
+            assert_eq!(holds_change(&formats, part), holds, "{start} {end}");
+        }
+        // Without a timestamp behind them, the frames have no place.
+        let nothing = run_of_lines("N/A,0,fltp,1000,2,stereo\n", 1000).unwrap();
+        assert_eq!(nothing.formats, RangeFormats::default());
+    }
+
+    #[test]
+    fn the_frames_in_front_of_the_first_timestamp_take_no_memory_each() {
+        // Frames of 1 s without a timestamp, then two of 0.5 s and one of 1 s.
+        let frame = |samples: u32| format!("N/A,0,fltp,{samples},2,stereo");
+        let counted = CountedRanges::new(&[(Some(seconds("10998.6")), seconds("20000"))]).unwrap();
+        let mut fold = FrameFold::new(1000, seconds("0.1"), counted).unwrap();
+        for _ in 0..10_000 {
+            fold.add_line(frame(1000).as_bytes()).unwrap();
+        }
+        for samples in [500, 500, 1000] {
+            fold.add_line(frame(samples).as_bytes()).unwrap();
+        }
+        assert_eq!(fold.unplaced, [(1000, 10_000), (500, 2), (1000, 1)]);
+        // They end at 11000 s. The first one that reaches into the range starts at 10998.5 s.
+        fold.add_line(b"11000,0,fltp,1000,2,stereo").unwrap();
+        let answer = answer_of(fold.finish().unwrap()).unwrap();
+        assert_eq!(answer.gaps, [gap(None, "10998.5")]);
+        assert_eq!(answer.end, Some(seconds("11001")));
+        assert_eq!(answer.longest_frame, Some(seconds("1")));
+        // The list has all of them, from 998 s on.
+        let stereo = AudioLayout::default();
+        for (start, end, alone) in [("900", "998", None), ("900", "998.1", Some(true))] {
+            let part = (seconds(start), seconds(end));
+            let found = source_layout(&answer.formats, &stereo, &[part]);
+            assert_eq!(found.alone, alone, "{end}");
+        }
+
+        // More than a million entries fail. A frame like the one in front of it adds none.
+        let mut fold = fold_at(1000).unwrap();
+        fold.unplaced = vec![(1000, 1); MOST_AUDIO_GAPS];
+        fold.add_line(frame(1000).as_bytes()).unwrap();
+        let error = fold.add_line(frame(500).as_bytes()).unwrap_err();
+        assert!(error.to_string().contains("do not go on"), "{error}");
+    }
+
+    #[test]
+    fn a_time_without_a_byte_position_is_a_calculated_one() {
+        // The change at the second frame can lie anywhere in the step from 0 s to 2 s when ffprobe
+        // knows no position of its packet.
+        for (position, near_the_start) in [("0", false), ("N/A", true)] {
+            let csv = format!(
+                "0,0,fltp,1000,2,stereo\n1,{position},fltp,1000,1,mono\n2,0,fltp,1000,1,mono\n"
+            );
+            let formats = [run_of_lines(&csv, 1000).unwrap().formats];
+            let holds = |start, end| holds_change(&formats, (seconds(start), seconds(end)));
+            assert_eq!(holds("0", "0.5"), near_the_start, "{position}");
+            assert!(holds("0.9", "1.1"), "{position}");
+        }
+    }
+
+    #[test]
     fn a_read_that_finds_more_than_a_million_gaps_fails() {
         // Frames of 1 ms with a hole of 3 ms behind each.
-        let mut fold = FrameFold::new(1000, seconds("0.1")).unwrap();
+        let mut fold = fold_at(1000).unwrap();
+        let rest = "0,fltp,1,2,stereo";
         for index in 0..MOST_AUDIO_GAPS {
-            let line = format!("{}.{:03},1", index * 4 / 1000, index * 4 % 1000);
+            let line = format!("{}.{:03},{rest}", index * 4 / 1000, index * 4 % 1000);
             fold.add_line(line.as_bytes()).unwrap();
         }
-        let next = fold.add_line(b"4000.000,1").unwrap_err();
+        let next = fold
+            .add_line(format!("4000.000,{rest}").as_bytes())
+            .unwrap_err();
         assert!(next.to_string().contains("too many gaps"), "{next}");
     }
 
     #[test]
-    fn the_gaps_of_all_slices_count_together_and_a_gap_that_two_of_them_read_counts_once() {
+    fn the_gaps_of_all_runs_count_together_and_a_gap_that_two_of_them_read_counts_once() {
         // Runs that each found 600 000 frames of 1 ms with holes of 3 ms, from `first` on.
         let run = |first: i64| {
             let mut found = FrameStretches::new(seconds("0.1"));
@@ -5090,13 +5578,44 @@ mod tests {
                 let at = |ms| Rational::new(ms, 1000).unwrap();
                 found.add(at(index * 4), at(index * 4 + 1)).unwrap();
             }
-            Some(Ok(found))
+            Some(Ok(RangeFrames {
+                found,
+                formats: RangeFormats::default(),
+            }))
         };
-        let read = |answers| join_slice_answers(answers, seconds("0.1")).unwrap();
-        let twice = read(vec![run(0), run(0)]).into_frames().unwrap();
+        let read = |answers| join_range_answers(answers, seconds("0.1"));
+        let twice = read(vec![run(0), run(0)]).unwrap();
         assert_eq!(twice.fine_gaps.len(), 600_000);
-        let error = read(vec![run(0), run(600_000)]).into_frames().unwrap_err();
+        let error = read(vec![run(0), run(600_000)]).unwrap_err();
         assert!(error.to_string().contains("too many gaps"), "{error}");
+    }
+
+    #[test]
+    fn the_changes_of_the_format_of_all_runs_count_together() {
+        // Each frame has another count of channels than the one in front of it.
+        let mut fold = FormatFold::new(1000);
+        for index in 0..600_000 {
+            let frame = FormatFrame {
+                start: Rational::new(index, 1000).unwrap(),
+                time: FrameTime::Own,
+                samples: 1,
+                sample_format: None,
+                channels: Some(if index % 2 == 0 { 1 } else { 2 }),
+                layout: None,
+            };
+            fold.add(&frame).unwrap();
+        }
+        let formats = fold.finish().unwrap();
+        let run = || {
+            Some(Ok(RangeFrames {
+                found: FrameStretches::new(seconds("0.1")),
+                formats: formats.clone(),
+            }))
+        };
+        let read = |answers| join_range_answers(answers, seconds("0.1"));
+        assert_eq!(read(vec![run()]).unwrap().formats.len(), 1);
+        let error = read(vec![run(), run()]).unwrap_err();
+        assert!(error.to_string().contains("changes too often"), "{error}");
     }
 
     #[test]
@@ -5111,7 +5630,7 @@ mod tests {
             }
         }
         let mut endless = Endless(0);
-        assert!(read_frame_lines(&mut endless, 48_000, seconds("0.1"), |_| {}).is_err());
+        assert!(read_frame_lines(&mut endless, fold_at(48_000).unwrap(), |_| {}).is_err());
         assert!(endless.0 < 100_000, "{} bytes", endless.0);
     }
 
@@ -5124,11 +5643,12 @@ mod tests {
                 if std::mem::replace(&mut self.0, true) {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
-                buffer[..9].copy_from_slice(b"1.5,1024\n");
-                Ok(9)
+                let line = b"1.5,0,fltp,1024,2,stereo\n";
+                buffer[..line.len()].copy_from_slice(line);
+                Ok(line.len())
             }
         }
-        assert!(read_frame_lines(Broken(false), 48_000, seconds("0.1"), |_| {}).is_err());
+        assert!(read_frame_lines(Broken(false), fold_at(48_000).unwrap(), |_| {}).is_err());
     }
 
     #[test]
@@ -5143,17 +5663,38 @@ mod tests {
         }
         // With a gap, a frame without a timestamp, Windows line ends, and no end of the last line.
         let csv = "10.000,1024\r\nN/A,1024\r\n\r\n12.5,1024,\r\n12.521,1024";
-        let found = read_frame_lines(Slow(csv.as_bytes()), 48_000, seconds("0.1"), |_| {})
-            .unwrap()
-            .into_frames()
-            .unwrap();
-        assert_eq!(found, frames_of(csv, 48_000));
+        let lines = frame_lines(csv);
+        let slow = Slow(lines.as_bytes());
+        let found = read_frame_lines(slow, fold_at(48_000).unwrap(), |_| {}).unwrap();
+        let found = answer_of(found).unwrap();
+        let whole = answer_of(run_of_lines(&lines, 48_000).unwrap()).unwrap();
+        assert_eq!(found, whole);
         assert_eq!(found.gaps.len(), 2);
         assert!(found.end.is_some_and(|end| end > seconds("12.54")));
     }
 
+    /// The interval and the offset of the slice of each run of a read of `ranges`, for the slices
+    /// from `offsets`.
+    fn runs_of(
+        ranges: &[(Option<Rational>, Rational)],
+        offsets: &[u64],
+    ) -> Vec<(Option<String>, Option<u64>)> {
+        let flv = FlvInput::with_one_head(0, 1_000, offsets);
+        joined_slices(ranges, (!offsets.is_empty()).then_some(&flv))
+            .into_iter()
+            .map(|(start, end, slice)| {
+                let interval = read_interval_argument((start, end));
+                (interval, slice.map(|slice| slice.offset))
+            })
+            .collect()
+    }
+
+    fn run(interval: &str, offset: Option<u64>) -> (Option<String>, Option<u64>) {
+        (Some(interval.to_owned()), offset)
+    }
+
     #[test]
-    fn the_read_intervals_join_overlapping_ranges_in_order_and_round_outward() {
+    fn the_runs_join_overlapping_ranges_in_order_and_round_outward() {
         let ranges = [
             (Some(seconds("60")), seconds("62.5")),
             (Some(seconds("0")), seconds("2")),
@@ -5166,28 +5707,59 @@ mod tests {
             ),
         ];
         assert_eq!(
-            read_intervals_argument(&ranges).as_deref(),
-            Some(
-                "-1.500001%-0.999999,-0.000001%4.000001,59.999999%62.500001,\
-                 100.333332%100.666668"
-            )
+            runs_of(&ranges, &[]),
+            vec![
+                run("-1.500001%-0.999999", None),
+                run("-0.000001%4.000001", None),
+                run("59.999999%62.500001", None),
+                run("100.333332%100.666668", None),
+            ]
         );
     }
 
-    /// The end and the offset of each group of [`slice_groups`], for slices from `offsets`.
-    fn group_offsets(
-        ranges: &[(Option<Rational>, Rational)],
-        offsets: &[u64],
-    ) -> Vec<(Rational, u64)> {
-        let flv = crate::ffmpeg::export::flv_input::FlvInput::with_one_head(0, 1_000, offsets);
-        slice_groups(ranges, &flv.slices)
-            .into_iter()
-            .map(|(end, slice)| (end, slice.offset))
-            .collect()
+    #[test]
+    fn a_bound_of_a_request_is_a_whole_microsecond_for_each_time_base() {
+        let time = |num, den| Rational::new(num, den).unwrap();
+        for (start, end, interval) in [
+            (time(5, 1), time(6, 1), "4.999999%6.000001"),
+            (time(-7, 2), time(-1, 1), "-3.500001%-0.999999"),
+            // No whole microseconds: 1/3 s and 2/3 s, on both sides of zero.
+            (time(1, 3), time(2, 3), "0.333332%0.666668"),
+            (time(-2, 3), time(-1, 3), "-0.666668%-0.333332"),
+            // Exactly between two microseconds. The half rounds away from zero.
+            (time(5, 2_000_000), time(5, 2_000_000), "0.000002%0.000004"),
+            (
+                time(-5, 2_000_000),
+                time(-5, 2_000_000),
+                "-0.000004%-0.000002",
+            ),
+            (
+                time(1, 2_000_000),
+                time(-1, 2_000_000),
+                "-0.000001%0.000001",
+            ),
+            // A time base of 1/1000000007, 9228 s behind the start. The sum of this end and 1 µs
+            // has a numerator above `i64::MAX`.
+            (
+                time(5, 1),
+                time(9_228_033_397_930, 1_000_000_007),
+                "4.999999%9228.033334",
+            ),
+        ] {
+            let range = (Some(start), end);
+            assert_eq!(read_interval_argument(range).as_deref(), Some(interval));
+            // The bounds of the counted ranges are the same.
+            let (start, end) = interval.split_once('%').unwrap();
+            let bounds = (Some(seconds(start)), seconds(end));
+            assert_eq!(requested_range(range), Some(bounds));
+        }
+        // More microseconds than an `i64` holds.
+        assert_eq!(requested_range((None, time(i64::MAX, 1))), None);
+        assert_eq!(requested_range((Some(time(i64::MIN, 1)), time(1, 1))), None);
     }
 
     #[test]
-    fn a_range_without_a_start_is_the_first_interval_and_the_first_slice() {
+    fn a_range_without_a_start_is_the_first_run() {
         let none = |end| (None, seconds(end));
         let some = |start, end| (Some(seconds(start)), seconds(end));
         // It joins what starts at or before its end, whatever the start: also in front of zero.
@@ -5199,43 +5771,38 @@ mod tests {
             some("-4", "-2"),
         ];
         assert_eq!(
-            read_intervals_argument(&ranges).as_deref(),
-            Some("%9.000001,19.999999%30.000001")
-        );
-        assert_eq!(
-            group_offsets(&ranges, &[900, 70, 40, 13, 50]),
-            vec![(seconds("9"), 13), (seconds("30"), 900)]
+            runs_of(&ranges, &[900, 70, 40, 13, 50]),
+            vec![
+                run("%9.000001", Some(13)),
+                run("19.999999%30.000001", Some(900))
+            ]
         );
         let apart = [some("7.1", "9"), none("7")];
         assert_eq!(
-            read_intervals_argument(&apart).as_deref(),
-            Some("%7.000001,7.099999%9.000001")
-        );
-        assert_eq!(
-            group_offsets(&apart, &[70, 13]),
-            vec![(seconds("7"), 13), (seconds("9"), 70)]
+            runs_of(&apart, &[70, 13]),
+            vec![
+                run("%7.000001", Some(13)),
+                run("7.099999%9.000001", Some(70))
+            ]
         );
     }
 
     #[test]
-    fn two_pieces_with_the_margin_between_them_give_one_read_and_with_more_they_give_two() {
-        // The ranges of the pieces from 20 s to 30 s and from 35 s, and then from 35.1 s, to 40 s:
-        // each starts 5 s in front of its piece (`commands::export::read_audio_gaps`).
-        for (second, reads) in [("30", 1), ("30.1", 2)] {
+    fn two_ranges_that_touch_give_one_run_and_with_a_time_between_them_they_give_two() {
+        for (second, runs) in [("30", 1), ("30.1", 2)] {
             let ranges = [
                 (Some(seconds("15")), seconds("30")),
                 (Some(seconds(second)), seconds("40")),
             ];
-            let intervals = read_intervals_argument(&ranges).unwrap();
-            assert_eq!(intervals.split(',').count(), reads, "{intervals}");
-            assert_eq!(group_offsets(&ranges, &[100, 200]).len(), reads);
+            assert_eq!(runs_of(&ranges, &[]).len(), runs);
+            assert_eq!(runs_of(&ranges, &[100, 200]).len(), runs);
         }
     }
 
     /// The length of the command of a read of the audio gaps, as the export measures a command
     /// line.
-    fn gap_read_length(intervals: &str, input: &str) -> usize {
-        let arguments: Vec<String> = audio_gap_arguments("99", intervals, OsStr::new(input))
+    fn gap_read_length(interval: &str, input: &str) -> usize {
+        let arguments: Vec<String> = audio_gap_arguments("99", interval, OsStr::new(input))
             .iter()
             .map(|argument| argument.to_string_lossy().into_owned())
             .collect();
@@ -5253,66 +5820,42 @@ mod tests {
     }
 
     #[test]
-    fn the_gap_read_of_the_most_pieces_fits_the_windows_budget() {
+    fn a_run_of_the_gap_read_fits_the_windows_budget() {
         use crate::ffmpeg::export::arguments::WINDOWS_COMMAND_LINE_BUDGET;
-        use crate::ffmpeg::export::flv_input::{head_name, FlvInput};
-        use crate::ffmpeg::export::MAX_EXPORT_PIECES;
+        use crate::ffmpeg::export::flv_input::head_name;
+        use crate::ffmpeg::export::inputs::MAX_EXPORT_INPUTS;
 
-        // ADR 055: the intervals of `-read_intervals` grow with the pieces of one source. The
-        // widest that the code writes: every piece touches no other, so each one is an interval of
-        // its own, and each bound has thirteen integer digits, a sign and six decimals. A bound
-        // with more integer digits does not survive the move of 1 microsecond in an `i64`
-        // rational, so the code does not write it.
-        let count = i64::try_from(MAX_EXPORT_PIECES).unwrap();
-        let ranges: Vec<(Option<Rational>, Rational)> = (0..count)
-            .map(|index| {
-                let start = -9_200_000_000_000_000_000 + index * 10_000_000_000_000 + 1;
-                (
-                    Rational::new(start, 1_000_000),
-                    Rational::new(start + 1_000_000_000, 1_000_000).unwrap(),
-                )
-            })
-            .collect();
-        let intervals = read_intervals_argument(&ranges).unwrap();
-        assert_eq!(intervals.split(',').count(), MAX_EXPORT_PIECES);
-        assert!(intervals
-            .split(['%', ','])
+        // The widest bounds that the code writes have thirteen integer digits, a sign and six
+        // decimals. A bound with more integer digits does not survive the move of 1 microsecond in
+        // an `i64` rational, so the code does not write it.
+        let range_at = |start: Rational| {
+            let end = start.add(Rational::new(1, 1).unwrap()).unwrap();
+            read_interval_argument((Some(start), end))
+        };
+        let thirteen_digits = Rational::new(-9_200_000_000_000_000_001, 1_000_000).unwrap();
+        let interval = range_at(thirteen_digits).unwrap();
+        assert!(interval
+            .split('%')
             .all(|bound| bound.len() == "-9200000000000.000000".len()));
-        let fourteen_digits = Rational::new(-20_000_000_000_001, 2).unwrap();
         assert_eq!(
-            read_intervals_argument(&[(
-                Some(fourteen_digits),
-                fourteen_digits.add(Rational::new(1, 1).unwrap()).unwrap()
-            )]),
+            range_at(Rational::new(-20_000_000_000_001, 2).unwrap()),
             None
         );
-        // No bound is longer than an `i64` of seconds with six decimals, which is 27 characters,
-        // so the budget is also measured at that width, whatever the rational.
+        // No bound is longer than an `i64` of seconds with six decimals, which is 27 characters, so
+        // this measures at that width, whatever the rational.
         let widest_bound = format!("-{}.000000", i64::MAX);
-        let bound = |_| format!("{widest_bound}%{widest_bound}");
-        let upper: Vec<String> = (0..MAX_EXPORT_PIECES).map(bound).collect();
-        let upper = upper.join(",");
-        assert!(intervals.len() < upper.len());
-
+        let widest = format!("{widest_bound}%{widest_bound}");
+        assert!(interval.len() < widest.len());
         let source = longest_windows_path(".mkv");
-        let written = gap_read_length(&intervals, &source);
-        let length = gap_read_length(&upper, &source);
+        let length = gap_read_length(&widest, &source);
         // `cargo test -- --nocapture` prints the lengths.
-        println!(
-            "gap read at {MAX_EXPORT_PIECES} pieces: {written} bytes as written, {length} bytes \
-             at the bound of an i64"
-        );
-        assert!(
-            length <= WINDOWS_COMMAND_LINE_BUDGET,
-            "the gap read at {MAX_EXPORT_PIECES} pieces needs {length} bytes"
-        );
+        println!("gap read: {length} bytes");
+        assert!(length <= WINDOWS_COMMAND_LINE_BUDGET, "{length} bytes");
 
-        // The read of an FLV source runs one command for each group of pieces, with one interval
-        // and the slice of the group: the widest head in a work directory of 259 characters, the
-        // widest offsets and the widest source.
-        // Each piece can have a head of its own, whose number is then below the limit of pieces
-        // (ADR 098).
-        let number = MAX_EXPORT_PIECES - 1;
+        // A run on an FLV source opens a slice: the widest head in a work directory of 259
+        // characters, the widest offsets and the widest source. Each input can have a head of its
+        // own, whose number is then below the limit of inputs (ADR 098).
+        let number = MAX_EXPORT_INPUTS - 1;
         let head = longest_windows_path(&format!("\\{}", head_name(number)));
         let flv = FlvInput::with_one_head(number, u64::MAX, &[u64::MAX - 1]);
         // The full path of the head stands in the place of its name, as in `preparation_url`.
@@ -5327,9 +5870,9 @@ mod tests {
     }
 
     #[test]
-    fn the_slices_of_an_flv_gap_read_join_the_ranges_that_overlap_or_touch() {
-        // In concat order, as the segments are. Each group reads from the earliest slice of its
-        // ranges to its end.
+    fn a_run_on_an_flv_opens_the_earliest_slice_of_its_ranges() {
+        // The ranges and the slices have the order of the inputs. The ranges that overlap or touch
+        // give one run, which reads from the earliest of their slices.
         let ranges = [
             (Some(seconds("60")), seconds("62.5")),
             (Some(seconds("0")), seconds("2")),
@@ -5341,19 +5884,24 @@ mod tests {
             head_name: head.to_owned(),
             other_audio_config: false,
         };
-        // Each group has the head of its earliest slice, wherever that slice is in the list, and
-        // whatever the names of the heads are (ADR 098).
-        let slices = [
+        // Each run has the head of its slice, wherever that slice is in the list, and whatever the
+        // names of the heads are (ADR 098).
+        let mut flv = FlvInput::with_one_head(0, 10_000, &[]);
+        flv.slices = vec![
             slice(9_000, "h2.flv"),
             slice(500, "h1.flv"),
             slice(100, "h3.flv"),
             slice(800, "h1.flv"),
         ];
+        let at = |start, end| (Some(seconds(start)), seconds(end));
         assert_eq!(
-            slice_groups(&ranges, &slices),
-            vec![(seconds("4"), &slices[2]), (seconds("62.5"), &slices[0])]
+            joined_slices(&ranges, Some(&flv)),
+            vec![
+                (at("0", "4").0, at("0", "4").1, Some(&flv.slices[2])),
+                (at("60", "62.5").0, at("60", "62.5").1, Some(&flv.slices[0])),
+            ]
         );
-        assert_eq!(slice_groups(&[], &[]), vec![]);
+        assert_eq!(joined_slices(&[], Some(&flv)), vec![]);
     }
 
     #[test]
@@ -5415,12 +5963,12 @@ mod tests {
 
     #[test]
     fn a_frames_probe_run_reports_the_failures_of_every_probe() {
-        let run_of = |end, csv: &[u8]| ProbeRun {
+        let run_of = |end, csv: &str| ProbeRun {
             end,
-            stdout: Some(read_frame_lines(csv, 1000, seconds("0.1"), |_| {})),
+            stdout: Some(run_of_lines(&frame_lines(csv), 1000)),
             stderr: b"a warning".to_vec(),
         };
-        let run = |end| run_of(end, b"1,1000\n3,1000\n");
+        let run = |end| run_of(end, "1,1000\n3,1000\n");
         let exited = |code| {
             ProbeEnd::Exited(ProbeExit {
                 code: Some(code),
@@ -5429,14 +5977,14 @@ mod tests {
         };
         assert_eq!(
             finish_frames_run(run(exited(0)), PROBE_TIMEOUT)
-                .unwrap()
-                .into_frames()
+                .map(|run| without_formats(answer_of(run).unwrap()))
                 .unwrap(),
             AudioFrames {
                 gaps: vec![gap(None, "1"), gap(Some("2"), "3")],
                 fine_gaps: vec![gap(None, "1"), gap(Some("2"), "3")],
                 end: Some(seconds("4")),
                 longest_frame: Some(seconds("1")),
+                formats: vec![],
             }
         );
         assert!(matches!(
@@ -5452,16 +6000,16 @@ mod tests {
         ));
         // A process that failed reports that, also when its last line cannot be read.
         assert!(matches!(
-            finish_frames_run(run_of(exited(1), b"1,10"), PROBE_TIMEOUT),
+            finish_frames_run(run_of(exited(1), "1,10"), PROBE_TIMEOUT),
             Err(ProbeError::ProcessFailed { code: Some(1), .. })
         ));
         assert!(matches!(
-            finish_frames_run(run_of(exited(1), b"no frame"), PROBE_TIMEOUT),
+            finish_frames_run(run_of(exited(1), "no frame"), PROBE_TIMEOUT),
             Err(ProbeError::ProcessFailed { code: Some(1), .. })
         ));
         for end in [exited(0), ProbeEnd::Refused] {
             assert!(matches!(
-                finish_frames_run(run_of(end, b"no frame"), PROBE_TIMEOUT),
+                finish_frames_run(run_of(end, "no frame"), PROBE_TIMEOUT),
                 Err(ProbeError::Parse { stderr, .. }) if stderr == b"a warning"
             ));
         }
@@ -5486,6 +6034,7 @@ mod tests {
         cancel: &AtomicBool,
     ) -> (Result<AudioFrames, ProbeError>, Duration) {
         let (directory, program) = fake_ffprobe(script);
+        let range = (Some(seconds("0")), seconds("20000"));
         let started = Instant::now();
         let answer = probe_audio_gaps(
             &program,
@@ -5493,11 +6042,12 @@ mod tests {
             &AudioGapRead {
                 stream_index: 1,
                 sample_rate: 1000,
-                ranges: &[(Some(seconds("0")), seconds("10"))],
+                ranges: &[range],
+                counted: &[range],
                 min_gap: seconds("0.1"),
                 flv: None,
                 timeout,
-                check: &SourceCheck::alone(&[(Some(seconds("0")), seconds("10"))]),
+                check: &SourceCheck::alone(&[range]),
             },
             cancel,
         );
@@ -5511,8 +6061,8 @@ mod tests {
         // line has no line end.
         let script = "#!/bin/sh\nexec awk 'BEGIN { \
                       pad = sprintf(\"%3980s\", \"\"); gsub(/ /, \",\", pad); \
-                      for (i = 0; i < 5000; i++) printf \"%d,1000%s\\n\", 2 * i, pad; \
-                      printf \"10000,1000\" }'\n";
+                      for (i = 0; i < 5000; i++) printf \"%d,0,fltp,1000,2,stereo%s\\n\", 2 * i, pad; \
+                      printf \"10000,0,fltp,1000,2,stereo\" }'\n";
         let (answer, _) = gaps_from_script(script, PROBE_TIMEOUT, &AtomicBool::new(false));
         let frames = answer.unwrap();
         const { assert!(5000 * 3980 > STDOUT_CAPTURE_LIMIT) };
@@ -5529,7 +6079,7 @@ mod tests {
         // A process that writes more than a pipe holds and then waits, as an ffprobe on a share
         // that stops answering does.
         let script = "#!/bin/sh\ni=0\nwhile [ $i -lt 20000 ]; do\n  \
-                      echo \"$i.000000,1000\"\n  i=$((i + 1))\ndone\nexec /bin/sleep 20\n";
+                      echo \"$i.000000,0,fltp,1000,2,stereo\"\n  i=$((i + 1))\ndone\nexec /bin/sleep 20\n";
         let limit = Duration::from_millis(1500);
         let (answer, took) = gaps_from_script(script, limit, &AtomicBool::new(false));
         assert!(
@@ -5571,6 +6121,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_run_that_fails_ends_the_runs_that_work() {
+        // The run for the first range goes on for 60 s. The others fail after half a second: with
+        // their exit code, and with a line that is no frame.
+        let answer_after = |failure: &str| {
+            let started = Instant::now();
+            let answer = gaps_from_slices(
+                &format!(
+                    "case $interval in\n\
+                     %10.*) exec /bin/sleep 60 ;;\n\
+                     *) /bin/sleep 0.5; {failure} ;;\nesac\n"
+                ),
+                Duration::from_secs(3600),
+            );
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(20), "{took:?}");
+            answer
+        };
+        let exit = answer_after("exit 3");
+        assert!(
+            matches!(exit, Err(ProbeError::ProcessFailed { code: Some(3), .. })),
+            "{exit:?}"
+        );
+        let line = answer_after("echo no frame; exec /bin/sleep 60");
+        assert!(matches!(line, Err(ProbeError::Parse { .. })), "{line:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_reader_of_stdout_that_panics_ends_a_child_that_goes_on() {
         let (_directory, program) = fake_ffprobe("#!/bin/sh\nexec /bin/sleep 20\n");
         let started = Instant::now();
@@ -5579,8 +6157,8 @@ mod tests {
             &[],
             Duration::from_secs(3600),
             PROBE_POLL_INTERVAL,
-            None,
-            |_, _| -> Result<FrameStretches, ProbeParseError> {
+            &[],
+            |_, _| -> Result<RangeFrames, ProbeParseError> {
                 panic!("the panic of the test of the reader")
             },
         )
@@ -5611,8 +6189,6 @@ mod tests {
         cancel: &AtomicBool,
         watch: impl FnOnce(&SourceCheck) -> T,
     ) -> (Result<AudioFrames, ProbeError>, T) {
-        use crate::ffmpeg::export::flv_input::FlvInput;
-
         let (directory, program) = fake_ffprobe(&format!(
             "#!/bin/sh\nwhile [ \"$1\" != -read_intervals ]; do shift; done\ninterval=$2\n{script}"
         ));
@@ -5632,6 +6208,7 @@ mod tests {
                         stream_index: 1,
                         sample_rate: 1000,
                         ranges: &ranges,
+                        counted: &ranges,
                         min_gap: seconds("0.1"),
                         flv: Some((&flv, &directory.path)),
                         timeout,
@@ -5648,12 +6225,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn each_read_of_the_gaps_opens_its_slice_with_the_head_of_that_slice() {
-        use crate::ffmpeg::export::flv_input::FlvInput;
-
         let (directory, program) =
-            fake_ffprobe("#!/bin/sh\necho \"$*\" >> \"$0.runs\"\necho 1,1000\n");
+            fake_ffprobe("#!/bin/sh\necho \"$*\" >> \"$0.runs\"\necho 1,0,fltp,1000,2,stereo\n");
         // The second and the third range overlap, and the earliest slice of the two is the one of
-        // the second range. No group takes the head of the slice at byte 200 (ADR 098).
+        // the second range. No run takes the head of the slice at byte 200 (ADR 098).
         let ranges = [
             (Some(seconds("40")), seconds("50")),
             (Some(seconds("0")), seconds("10")),
@@ -5670,6 +6245,7 @@ mod tests {
                 stream_index: 1,
                 sample_rate: 1000,
                 ranges: &ranges,
+                counted: &ranges,
                 min_gap: seconds("0.1"),
                 flv: Some((&flv, &directory.path)),
                 timeout: Duration::from_secs(20),
@@ -5698,7 +6274,9 @@ mod tests {
     fn the_lines_of_the_frames_tell_how_far_the_read_came() {
         let ends = |csv: &str| {
             let mut ends = Vec::new();
-            read_frame_lines(csv.as_bytes(), 1000, seconds("0.1"), |end| ends.push(end)).unwrap();
+            let lines = frame_lines(csv);
+            let fold = fold_at(1000).unwrap();
+            read_frame_lines(lines.as_bytes(), fold, |end| ends.push(end)).unwrap();
             ends
         };
         let times = |texts: &[&str]| texts.iter().map(|text| seconds(text)).collect::<Vec<_>>();
@@ -5715,8 +6293,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_read_of_the_gaps_stores_how_far_it_came_while_it_runs() {
-        let (directory, program) =
-            fake_ffprobe("#!/bin/sh\necho 0,1000\necho 3,1000\necho 1,1000\nexec /bin/sleep 20\n");
+        let (directory, program) = fake_ffprobe(
+            "#!/bin/sh\nprintf '%s,0,fltp,1000,2,stereo\\n' 0 3 1\nexec /bin/sleep 20\n",
+        );
         let ranges = [(Some(seconds("0")), seconds("10"))];
         let check = SourceCheck::alone(&ranges);
         let cancel = AtomicBool::new(false);
@@ -5729,6 +6308,7 @@ mod tests {
                         stream_index: 1,
                         sample_rate: 1000,
                         ranges: &ranges,
+                        counted: &ranges,
                         min_gap: seconds("0.1"),
                         flv: None,
                         timeout: PROBE_TIMEOUT,
@@ -5759,9 +6339,9 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let (answer, progress) = gaps_and_check_from_slices(
             "case $interval in\n\
-             %10.*) printf '0,1000\\n1,1000\\n' ;;\n\
-             %30.*) printf '9,1000\\n19,2000\\n21,2000\\n'; exec /bin/sleep 20 ;;\n\
-             *) printf '20,1000\\n45,1000\\n'; exec /bin/sleep 20 ;;\nesac\n",
+             %10.*) printf '0,0,fltp,1000,2,stereo\\n1,0,fltp,1000,2,stereo\\n' ;;\n\
+             %30.*) printf '9,0,fltp,1000,2,stereo\\n19,0,fltp,2000,2,stereo\\n21,0,fltp,2000,2,stereo\\n'; exec /bin/sleep 20 ;;\n\
+             *) printf '20,0,fltp,1000,2,stereo\\n45,0,fltp,1000,2,stereo\\n'; exec /bin/sleep 20 ;;\nesac\n",
             PROBE_TIMEOUT,
             &cancel,
             |check| {
@@ -5794,6 +6374,7 @@ mod tests {
                     stream_index: 1,
                     sample_rate: 1000,
                     ranges: &ranges,
+                    counted: &ranges,
                     min_gap: seconds("0.1"),
                     flv: None,
                     timeout,
@@ -5805,14 +6386,17 @@ mod tests {
         };
         // The read of the source did not end here, so the value stays below the total.
         let done = Some((9_999_999, 10_000_000));
-        let failed = check_after("#!/bin/sh\necho 1,1000\nexit 1\n", PROBE_TIMEOUT);
+        let failed = check_after(
+            "#!/bin/sh\necho 1,0,fltp,1000,2,stereo\nexit 1\n",
+            PROBE_TIMEOUT,
+        );
         assert!(
             matches!(failed.0, Err(ProbeError::ProcessFailed { .. })),
             "{failed:?}"
         );
         assert_eq!(failed.1, done);
         let late = check_after(
-            "#!/bin/sh\necho 1,1000\nexec /bin/sleep 20\n",
+            "#!/bin/sh\necho 1,0,fltp,1000,2,stereo\nexec /bin/sleep 20\n",
             Duration::from_millis(300),
         );
         assert!(
@@ -5824,14 +6408,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn each_run_for_a_slice_folds_its_own_answer_and_the_runs_share_one_deadline() {
+    fn each_run_for_a_slice_folds_its_own_answer() {
         // The run for the second slice ends last. It starts with a frame that has no timestamp, and
         // it reads one frame of the slice in front again.
         let frames = gaps_from_slices(
             "case $interval in\n\
-             %10.*) printf '0,1000\\n1,1000\\n9,1000' ;;\n\
-             %30.*) sleep 0.3; printf 'N/A,500\\n9.5,1000\\n20,2000\\n' ;;\n\
-             *) printf '20,1000\\n45,1000\\n' ;;\nesac\n",
+             %10.*) printf '0,0,fltp,1000,2,stereo\\n1,0,fltp,1000,2,stereo\\n9,0,fltp,1000,2,stereo' ;;\n\
+             %30.*) sleep 0.3; printf 'N/A,0,fltp,500,2,stereo\\n9.5,0,fltp,1000,2,stereo\\n20,0,fltp,2000,2,stereo\\n' ;;\n\
+             *) printf '20,0,fltp,1000,2,stereo\\n45,0,fltp,1000,2,stereo\\n' ;;\nesac\n",
             PROBE_TIMEOUT,
         )
         .unwrap();
@@ -5846,15 +6430,48 @@ mod tests {
         );
         assert_eq!(frames.end, Some(seconds("46")));
         assert_eq!(frames.longest_frame, Some(seconds("2")));
+    }
 
-        let limit = Duration::from_millis(700);
-        let started = Instant::now();
-        let answer = gaps_from_slices("exec /bin/sleep 20\n", limit);
+    #[cfg(unix)]
+    #[test]
+    fn the_runs_of_a_read_share_one_deadline() {
+        // Each run ends inside the limit. But one range more than there are workers waits for a run
+        // to end, and then too little time is left.
+        let (directory, program) =
+            fake_ffprobe("#!/bin/sh\necho 1,0,fltp,1000,2,stereo\nexec /bin/sleep 0.6\n");
+        let ranges: Vec<(Option<Rational>, Rational)> = (0..=RANGE_READ_WORKERS as i64)
+            .map(|at| {
+                (
+                    Rational::new(20 * at, 1),
+                    Rational::new(20 * at + 10, 1).unwrap(),
+                )
+            })
+            .collect();
+        let read_within = |limit: Duration| {
+            let read = AudioGapRead {
+                stream_index: 1,
+                sample_rate: 1000,
+                ranges: &ranges,
+                counted: &ranges,
+                min_gap: seconds("0.1"),
+                flv: None,
+                timeout: limit,
+                check: &SourceCheck::alone(&ranges),
+            };
+            let source = directory.path.join("source.mp4");
+            probe_audio_gaps(&program, &source, &read, &AtomicBool::new(false))
+        };
+        let limit = Duration::from_secs(1);
+        let answer = read_within(limit);
         assert!(
             matches!(answer, Err(ProbeError::TimedOut { timeout, .. }) if timeout == limit),
             "{answer:?}"
         );
-        assert!(started.elapsed() < Duration::from_secs(8));
+        // With enough time, all of them give an answer.
+        assert_eq!(
+            read_within(PROBE_TIMEOUT).unwrap().formats.len(),
+            ranges.len()
+        );
     }
 
     #[test]
@@ -6764,6 +7381,102 @@ mod tests {
     }
 
     #[test]
+    fn the_gaps_of_a_real_source_do_not_depend_on_the_ranges_of_the_read() {
+        let Some((ffmpeg, ffprobe)) = real_tools() else {
+            return;
+        };
+        // The audio has no samples from 3 s to 4 s, from 30 s to 32 s, and behind 58 s.
+        let dir = crate::flv::test_support::TestDirectory::new();
+        let sound = "sine=440:r=48000:d=58,\
+                     aselect='not(between(t,3,4)+between(t,30,32))'";
+        let sound = ["-f", "lavfi", "-i", sound];
+        let pictures = ["-f", "lavfi", "-i", "testsrc2=s=64x48:r=5:d=60"];
+        let both = [&sound[..], &pictures, &["-map", "0", "-map", "1"]].concat();
+        // The Matroska file with pictures has no index for its audio.
+        for (name, input, codec) in [
+            ("sound.mkv", &sound[..], "aac"),
+            ("pictures.mkv", &both, "aac"),
+            ("sound.ts", &sound, "mp2"),
+        ] {
+            let path = dir.path.join(name);
+            run_real_ffmpeg(&ffmpeg, &[input, &["-c:a", codec]].concat(), &path);
+            // The timeline of the MPEG-TS starts later.
+            let start = probe_media_start(&ffprobe, &path);
+            let at = |text: &str| start.add(seconds(text)).unwrap();
+            let counted = [
+                (None, at("5")),
+                (Some(at("29.5")), at("33")),
+                (Some(at("50")), at("70")),
+            ];
+            // The ranges of the export go 12 s farther. The last two then overlap.
+            let read = [
+                (None, at("17")),
+                (Some(at("17.5")), at("45")),
+                (Some(at("38")), at("82")),
+            ];
+            // With the range from the start of the file, and without it.
+            for (first, runs) in [(0, (3, 2)), (1, (2, 1))] {
+                let (counted, read) = (&counted[first..], &read[first..]);
+                let answer = |ranges: &[(Option<Rational>, Rational)]| {
+                    let read = AudioGapRead {
+                        stream_index: 0,
+                        sample_rate: 48_000,
+                        ranges,
+                        counted,
+                        min_gap: seconds("0.1"),
+                        flv: None,
+                        timeout: PROBE_TIMEOUT,
+                        check: &SourceCheck::alone(ranges),
+                    };
+                    probe_audio_gaps(&ffprobe, &path, &read, &AtomicBool::new(false)).unwrap()
+                };
+                let (near, far) = (answer(counted), answer(read));
+                assert_eq!((near.formats.len(), far.formats.len()), runs, "{name}");
+                // One range for all, as the export reads a Matroska file.
+                let together = answer(&[(read[0].0, at("82"))]);
+                assert_eq!(together.formats.len(), 1, "{name}");
+
+                // One run that reads all ranges, as before ADR 098.
+                let intervals: Vec<String> = counted
+                    .iter()
+                    .map(|&range| read_interval_argument(range).unwrap())
+                    .collect();
+                let output = crate::procutil::command_without_console(&ffprobe)
+                    .args(audio_gap_arguments(
+                        "0",
+                        &intervals.join(","),
+                        path.as_os_str(),
+                    ))
+                    .output()
+                    .unwrap();
+                assert!(output.status.success());
+                let ranges = CountedRanges::new(counted).unwrap();
+                let fold = FrameFold::new(48_000, seconds("0.1"), ranges).unwrap();
+                let run = read_frame_lines(&output.stdout[..], fold, |_| {}).unwrap();
+                let one_run = without_formats(answer_of(run).unwrap());
+
+                // The audio in front of the first In point, a hole, and the time between the
+                // ranges.
+                assert!(one_run.gaps.len() >= 3, "{name}: {:?}", one_run.gaps);
+                for (kind, answer) in [("near", near), ("far", far), ("together", together)] {
+                    assert_eq!(without_formats(answer), one_run, "{name} {kind} {first}");
+                }
+            }
+        }
+    }
+
+    /// The start of the container of `path`, which holds no video.
+    fn probe_media_start(ffprobe: &Path, path: &Path) -> Rational {
+        let output = crate::procutil::command_without_console(ffprobe)
+            .args(["-v", "error", "-show_entries", "format=start_time"])
+            .args(["-of", "csv=p=0"])
+            .arg(path)
+            .output()
+            .unwrap();
+        seconds(std::str::from_utf8(&output.stdout).unwrap().trim())
+    }
+
+    #[test]
     fn the_import_probe_seeks_to_the_tail_of_a_real_transport_stream_with_an_offset() {
         let Some((ffmpeg, ffprobe)) = real_tools() else {
             return;
@@ -6856,7 +7569,7 @@ mod tests {
         // The first eight jobs wait for each other, so they can only finish when eight run at
         // the same time. The bound below then shows that no more than eight ever do.
         let first_eight = Barrier::new(8);
-        let answers = run_in_order(&jobs, 8, &AtomicBool::new(false), |job| {
+        let answers = run_in_order(&jobs, 8, &AtomicBool::new(false), |job, _| {
             let now = working.fetch_add(1, Ordering::SeqCst) + 1;
             most.fetch_max(now, Ordering::SeqCst);
             if *job < 8 {
@@ -6875,7 +7588,7 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         let jobs: Vec<usize> = (0..200).collect();
         let started = AtomicUsize::new(0);
-        let answers = run_in_order(&jobs, 1, &AtomicBool::new(false), |job| {
+        let answers = run_in_order(&jobs, 1, &AtomicBool::new(false), |job, _| {
             started.fetch_add(1, Ordering::SeqCst);
             if *job == 3 {
                 Err("failed")
@@ -6888,16 +7601,42 @@ mod tests {
         assert!(answers[4..].iter().all(Option::is_none));
 
         let canceled = AtomicBool::new(true);
-        let answers = run_in_order(&jobs, 8, &canceled, |job| Ok::<usize, ()>(*job));
+        let answers = run_in_order(&jobs, 8, &canceled, |job, _| Ok::<usize, ()>(*job));
         assert!(answers.iter().all(Option::is_none));
 
         let none: Vec<usize> = Vec::new();
         assert!(
-            run_in_order(&none, 8, &AtomicBool::new(false), |job| Ok::<usize, ()>(
+            run_in_order(&none, 8, &AtomicBool::new(false), |job, _| Ok::<usize, ()>(
                 *job
             ))
             .is_empty()
         );
+    }
+
+    #[test]
+    fn a_run_that_works_sees_that_another_one_failed_or_panicked() {
+        use std::sync::Barrier;
+        for panics in [false, true] {
+            let both_work = Barrier::new(2);
+            let seen = AtomicBool::new(false);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_in_order(&[0, 1], 2, &AtomicBool::new(false), |job, failed| {
+                    both_work.wait();
+                    if *job == 1 {
+                        assert!(!panics, "the panic of the test of the runs");
+                        return Err("failed");
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while !failed.load(Ordering::SeqCst) && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    seen.store(failed.load(Ordering::SeqCst), Ordering::SeqCst);
+                    Ok(())
+                })
+            }));
+            assert_eq!(outcome.is_err(), panics);
+            assert!(seen.load(Ordering::SeqCst), "{panics}");
+        }
     }
 
     #[test]
@@ -6906,7 +7645,7 @@ mod tests {
         let jobs: Vec<usize> = (0..200).collect();
         let started = AtomicUsize::new(0);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_in_order(&jobs, 1, &AtomicBool::new(false), |job| {
+            run_in_order(&jobs, 1, &AtomicBool::new(false), |job, _| {
                 started.fetch_add(1, Ordering::SeqCst);
                 assert!(*job != 2, "the operating system refused a thread");
                 Ok::<usize, ()>(*job)
@@ -6917,24 +7656,16 @@ mod tests {
     }
 
     #[test]
-    fn the_answers_of_the_slices_join_in_order_and_the_first_failure_wins() {
-        let join = |answers| join_slice_answers(answers, seconds("0.1"));
-        let ok = |csv: &str| {
-            Some(Ok(read_frame_lines(
-                csv.as_bytes(),
-                1000,
-                seconds("0.1"),
-                |_| {},
-            )
-            .unwrap()))
-        };
+    fn the_answers_of_the_runs_join_in_order_and_the_first_failure_wins() {
+        let join = |answers| join_range_answers(answers, seconds("0.1"));
+        let ok = |csv: &str| Some(Ok(run_of_lines(&frame_lines(csv), 1000).unwrap()));
         let failed = || {
             Some(Err(ProbeError::ProcessFailed {
                 code: Some(1),
                 stderr: Vec::new(),
             }))
         };
-        let frames = |answers| join(answers).unwrap().into_frames().unwrap();
+        let frames = |answers| without_formats(join(answers).unwrap());
         // The runs overlap, one holds nothing, and their order does not change the answer.
         let expected = frames_of("1,1000\n1.5,1000\n5,2000\n", 1000);
         assert_eq!(
@@ -6957,10 +7688,28 @@ mod tests {
             frames(vec![ok("N/A,5000\n"), ok("1,1000\n"), ok("N/A,5000\n")]),
             frames_of("1,1000\n", 1000)
         );
-        // A run skipped before the failure does not hide it.
+        // The list of each run stays a list of its own, in the order of the runs.
+        let formats = |csv: &str| run_of_lines(&frame_lines(csv), 1000).unwrap().formats;
+        assert_eq!(
+            join(vec![ok("1,1000\n2,1000\n"), ok(""), ok("3,1000\n")])
+                .unwrap()
+                .formats,
+            vec![
+                formats("1,1000\n2,1000\n"),
+                RangeFormats::default(),
+                formats("3,1000\n"),
+            ]
+        );
+        // A run that stopped in front of the failure does not hide it: it never started, or it
+        // worked when the other one failed.
+        let ended = || Some(Err(ProbeError::Canceled));
         assert!(matches!(
-            join(vec![ok("1,2"), None, failed(), None]),
+            join(vec![ok("1,2"), None, ended(), failed(), None]),
             Err(ProbeError::ProcessFailed { .. })
+        ));
+        assert!(matches!(
+            join(vec![ok("1,2"), ended()]),
+            Err(ProbeError::Canceled)
         ));
         assert!(matches!(
             join(vec![failed(), ok("1,2")]),

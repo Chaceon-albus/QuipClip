@@ -1,6 +1,7 @@
 //! ffmpeg lifecycle support.
 
 pub mod audio_check;
+pub mod audio_formats;
 pub mod capabilities;
 pub mod export;
 pub mod install;

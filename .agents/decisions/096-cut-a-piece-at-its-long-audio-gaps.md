@@ -209,9 +209,10 @@ the silence in the layout of the audio, so FFmpeg converts no mono silence.
   that point (measurement 12). The bound on the memory did not need that audio. But a cut moves timestamps, so
   the plan must know where the audio is.
   (Changed on 2026-12-23, ADR 098: the read has one range for each input. It starts 12 s in front of the seek of
-  the input, but an FLV slice needs no such time. It ends 12 s behind the last Out point of its pieces. The gaps
-  still come only from the frames in the ranges of this record. Each joined range has a run of ffprobe of its
-  own, for each container.)
+  the input, but an FLV slice needs no such time. It ends 12 s behind the last Out point of its pieces. In a
+  Matroska file, and in an FLV without slices, all inputs together have one range. The gaps still come only from
+  the frames in the ranges of this record. Each joined range has a run of ffprobe of its own, for each
+  container.)
 - Each range gets this start first. Then the ranges of a source that overlap or touch join, as before. So two
   pieces with at most 5 s between them give one range. For an FLV source that the export reads in slices, the
   read opens one slice for each joined range. It takes the earliest slice of the pieces in that range (ADR

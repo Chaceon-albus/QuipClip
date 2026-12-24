@@ -217,6 +217,21 @@ output is **right** when it has the planned length and each tone is less than 3 
     before. The measurement read 80 ranges of an MP4 of 8.4 GB, of an MPEG-TS of 950 MB and of an MKV of 920 MB.
     One run for all ranges took 0.2 s to 4.5 s. One run for each range, with 8 at the same time, took 1.0 s to
     4.3 s.
+
+    The system had these files in its memory, so the times do not show how much the runs read. An FLV has no
+    index for its audio, and a Matroska file with pictures usually has none either. So a seek in the audio reads
+    such a file from its start. The next measurement had 8 ranges of 30 s:
+    - One run for each range read 29.4 GB of an FLV of 8.4 GB, and 2.9 GB of an MKV of 0.7 GB.
+    - One run from the start of the first range to the end of the last one read 6.9 GB and 0.7 GB.
+
+    In other files of 0.7 GB, a run for 1 s of the audio read 1 MB to 17 MB, also near the end. They were MP4
+    with and without fragments, MOV, MPEG-TS, MPEG-PS, AVI, WMV and NUT. The 17 MB came from the MP4 with
+    fragments and without an index. There, each run reads the head of each fragment first. An input of the
+    export does the same. For a piece of 7 s, the input of the pictures read 22 MB to 23 MB of these files, and
+    the input of the audio read 16 MB to 17 MB. The run of ffprobe for this piece read 17 MB to 18 MB. So it
+    adds a little less than a half.
+
+    The decode of 10 minutes of audio took 0.1 s to 1.0 s in 7 codecs, and 2.5 s in TrueHD.
 16. **The level of a mix.** An output can have fewer channels than the source, and FFmpeg then mixes them. When
     the result of the mix has a sample format of whole numbers, FFmpeg makes it quieter, so that the sum cannot
     clip. With `fltp`, it does not. A chain of today mixes to `fltp` when the output has the rate of the source.
@@ -337,8 +352,13 @@ The list also says two things about its frames together:
 The list compares the frames with each other, and not with the probe. So a stream whose channels or layout the
 probe does not know shows no change for that reason. A read that holds only one format shows no change either,
 also when it is not the format of the probe. This difference alone needs no graph in front (measurements 2 and
-12). The list has the limit of the gaps (ADR 096). The read fails when it finds more than 1,000,000 stretches,
-or more than 1,000,000 changes at a frame.
+12).
+
+The list must fit into memory, so it has the limit of the gaps (ADR 096). The read fails when the list holds
+more than 1,000,000 stretches, places of a change at a frame, or places of a layout. Several changes in one step
+can have one place. The read also fails when more than 1,000,000 steps wait for a block, because their times do
+not go on. The same limit holds for the frames in front of the first timestamp. There, frames that follow each
+other with one count of samples count once.
 
 The other results of the read stay as they are: the gaps, the end and the longest frame (ADR 096, ADR 048).
 They use each timestamp that ffprobe reports. They count only the frames that reach into a range of ADR 096.
@@ -367,13 +387,17 @@ The read must see each change near a piece that can reach the graph. So each inp
   most 2.8 s. But a calculated time can end the range earlier (measurement 6). Behind a change to a rate that is
   12 times higher, such a time can be 8.4 s behind the start of its step.
 - Pieces that share an input (ADR 055) are in one range. So the range also covers the audio between them.
+- In a Matroska file, all inputs together get one range. It goes from the earliest start to the latest end of
+  their ranges. An FLV whose inputs open no slices gets one range in the same way. The read then goes through
+  the file once, and it also decodes the audio between the inputs (measurement 15).
 
 The ranges of a source that overlap or touch join, as before. The rules of the list speak of these joined
 ranges. A joined range of an FLV takes the earliest slice of its inputs, with the head of that slice.
 
 ffprobe reads each joined range in a run of its own. Before, only the slices of an FLV had such runs, and one
 run read all ranges of another source (measurement 15). As for the slices, up to 8 runs work at the same time,
-and all runs for one source share its limit.
+and all runs for one source share its limit. When one run fails, QuipClip also ends the other runs of the
+source.
 
 Since ADR 097, the preparation finds the FLV inputs of all sources before it reads the audio of the first one.
 The ranges now come from the inputs of the export, and from the result of the checks of their slices. So the
@@ -740,6 +764,11 @@ another QuipClip process removes its work directory.
   too. No such file with a change of the rate was measured.
 - The read decodes up to 24 s more audio for each input. An input that several pieces share is read from its
   start to its last Out point, as the export reads it. Before, the read left out the parts between the pieces.
+- In a Matroska file, and in an FLV without slices, the read also decodes all audio between the inputs. For 3 h
+  of audio, that is about 2 s to 19 s more, and 45 s for TrueHD. A change of the format there gives the source
+  the graphs in front too.
+- In an MP4 with fragments and without an index, each range costs one more read of all heads of the fragments.
+  On a slow share, the read of many ranges takes longer than before (measurement 15).
 - The pictures of an FLV piece behind a change of the picture size stay damaged, as before. Such a source keeps
   the input seek, so its audio behind a change can be wrong too. This is also so for the other sources that
   keep it. Their path holds `|`, their timestamps decrease, or their streams have another order.
