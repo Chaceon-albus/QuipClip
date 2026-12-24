@@ -16,6 +16,7 @@ import {
   type RecognitionCue,
   type RecognitionEnd,
   type RecognitionEndErrorCode,
+  type RecognitionPreparing,
   type RecognitionProgress,
   type RecognitionStarted,
   type RecognitionStartErrorCode,
@@ -28,6 +29,7 @@ const END_ERROR_CODES: ReadonlySet<string> = new Set<string>(
   RECOGNITION_END_ERROR_CODES,
 );
 
+// The messages `preparing` and `progress` have the same keys.
 const PROGRESS_KEYS = ["doneSeconds", "totalSeconds", "type"];
 const END_KEYS = [
   "code",
@@ -42,6 +44,7 @@ const CUE_KEYS = ["endMs", "startMs", "text"];
 
 /** One channel message, sorted by its kind. */
 export type RecognitionMessage =
+  | { readonly kind: "preparing"; readonly preparing: RecognitionPreparing }
   | { readonly kind: "progress"; readonly progress: RecognitionProgress }
   | { readonly kind: "end"; readonly end: RecognitionEnd }
   | { readonly kind: "invalid" };
@@ -71,6 +74,27 @@ function stringOrNull(value: unknown): string | null | undefined {
     return null;
   }
   return typeof value === "string" ? value : undefined;
+}
+
+/**
+ * A message of the preparation, or null when the message does not have its shape: two finite
+ * numbers, with a total above 0 and the seconds done from 0 to the total.
+ */
+export function parseRecognitionPreparing(
+  message: unknown,
+): RecognitionPreparing | null {
+  if (
+    !isRecord(message) ||
+    !hasKeys(message, PROGRESS_KEYS) ||
+    message.type !== "preparing" ||
+    !isSeconds(message.doneSeconds) ||
+    !isSeconds(message.totalSeconds) ||
+    message.totalSeconds === 0 ||
+    message.doneSeconds > message.totalSeconds
+  ) {
+    return null;
+  }
+  return { doneSeconds: message.doneSeconds, totalSeconds: message.totalSeconds };
 }
 
 /**
@@ -186,6 +210,10 @@ export function parseRecognitionMessage(
   message: unknown,
   pieces: number,
 ): RecognitionMessage {
+  const preparing = parseRecognitionPreparing(message);
+  if (preparing !== null) {
+    return { kind: "preparing", preparing };
+  }
   const progress = parseRecognitionProgress(message);
   if (progress !== null) {
     return { kind: "progress", progress };

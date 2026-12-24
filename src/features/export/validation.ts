@@ -115,6 +115,13 @@ export function isExportProgressEvent(value: unknown): value is ExportProgressEv
   switch (e.event) {
     case "preparing":
       return true;
+    case "preparationProgress":
+      return (
+        isDurationUs(e.readUs) &&
+        isDurationUs(e.totalUs) &&
+        e.totalUs > 0 &&
+        e.readUs <= e.totalUs
+      );
     case "started":
       return (
         typeof e.outputPath === "string" &&

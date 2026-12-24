@@ -52,7 +52,12 @@ describe("the Adjust switch of the Gain row (ADR 061)", () => {
       }),
     ).toBe("0.0");
     expect(
-      filledFieldText({ status: "measuring", generation: 1, progress: null }),
+      filledFieldText({
+        status: "measuring",
+        generation: 1,
+        preparing: null,
+        progress: null,
+      }),
     ).toBeNull();
   });
 
@@ -105,7 +110,7 @@ describe("the Adjust switch of the Gain row (ADR 061)", () => {
   it("shows the progress while it measures, and no After gain line", () => {
     expect(
       presentLoudnessLines(
-        { status: "measuring", generation: 1, progress: null },
+        { status: "measuring", generation: 1, preparing: null, progress: null },
         0,
         "en",
       ),
@@ -115,7 +120,12 @@ describe("the Adjust switch of the Gain row (ADR 061)", () => {
     });
     expect(
       presentLoudnessLines(
-        { status: "measuring", generation: 1, progress: { readUs: 1, totalUs: 3 } },
+        {
+          status: "measuring",
+          generation: 1,
+          preparing: { readUs: 9, totalUs: 9 },
+          progress: { readUs: 1, totalUs: 3 },
+        },
         0,
         "en",
       )?.measured,
@@ -123,6 +133,59 @@ describe("the Adjust switch of the Gain row (ADR 061)", () => {
       kind: "measuring",
       text: { key: "export.setup.measuringPercent", values: { percent: "33%" } },
     });
+  });
+
+  it("shows the check of the audio while it reads, before the measurement (ADR 097)", () => {
+    const present = (
+      readUs: number,
+      progress: { readUs: number; totalUs: number } | null = null,
+      locale = "en",
+    ) =>
+      presentLoudnessLines(
+        {
+          status: "measuring",
+          generation: 1,
+          preparing: { readUs, totalUs: 1000 },
+          progress,
+        },
+        0,
+        locale,
+      );
+    for (const [readUs, percent] of [
+      [0, "0%"],
+      [425, "42%"],
+      [999, "99%"],
+    ] as const) {
+      expect(present(readUs)).toEqual({
+        measured: {
+          kind: "measuring",
+          text: { key: "export.setup.checkingAudio", values: { percent } },
+        },
+        after: null,
+      });
+    }
+    // The number format of the language writes the percent. French puts a space in it.
+    const french = new Intl.NumberFormat("fr", { style: "percent" }).format(0.42);
+    expect(french).not.toBe("42%");
+    expect(present(425, null, "fr")?.measured).toMatchObject({
+      text: { values: { percent: french } },
+    });
+    // When the check ended, and from the first progress of the measurement on.
+    expect(present(1000)?.measured).toEqual({
+      kind: "measuring",
+      text: { key: "export.setup.measuring" },
+    });
+    expect(present(425, { readUs: 0, totalUs: 3 })?.measured).toEqual({
+      kind: "measuring",
+      text: { key: "export.setup.measuringPercent", values: { percent: "0%" } },
+    });
+    expect(present(425, { readUs: 0, totalUs: 0 })?.measured).toEqual({
+      kind: "measuring",
+      text: { key: "export.setup.measuring" },
+    });
+    for (const catalog of [en, zhCN]) {
+      expect(catalog.export.setup.checkingAudio).toContain("{{percent}}");
+    }
   });
 
   it("shows both lines after a completion, with the tone of the true peak", () => {

@@ -63,6 +63,10 @@ export interface TaskbarProgressOptions {
  * the phase of the run and not the error state. A `failed` with no tracked run shows the
  * error state.
  *
+ * A run that prepares shows the Indeterminate state, also while its check of the audio reports a
+ * percent (ADR 097). The bar has no text, so a bar that fills once for the check and once for the
+ * encode would look like an export that starts again.
+ *
  * A run that ended while the batch goes on (`batchContinues`) shows the Indeterminate state
  * until the next run reports its progress. The bar shows no finish and no error between two
  * runs, so a failed run in the middle of a batch does not leave the error state on.

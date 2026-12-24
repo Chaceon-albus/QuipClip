@@ -15,13 +15,13 @@ import {
 } from "./exportProgressPresenter";
 
 /**
- * The fields of the store that change on each progress event. Only the run panel subscribes
- * to them, so a progress event renders the panel and not the whole dialog. `encodeStarted`
- * changes with the first of those events.
+ * The fields of the store that change on each progress event, of the preparation and of the encode.
+ * Only the run panel subscribes to them, so a progress event renders the panel and not the whole
+ * dialog. `encodeStarted` changes with the first event of the encode.
  */
 export type ExportProgressFields = Pick<
   ExportState,
-  "frame" | "expectedFrames" | "fps" | "speed" | "encodeStarted"
+  "audioCheck" | "frame" | "expectedFrames" | "fps" | "speed" | "encodeStarted"
 >;
 
 /**
@@ -32,6 +32,7 @@ export function selectExportProgressFields(
   state: ExportProgressFields,
 ): ExportProgressFields {
   return {
+    audioCheck: state.audioCheck,
     frame: state.frame,
     expectedFrames: state.expectedFrames,
     fps: state.fps,
@@ -86,6 +87,7 @@ export function msUntilNextElapsedSecond(startedAt: number, now: number): number
 
 export type ExportPhaseLabelKey =
   | "export.status.preparing"
+  | "export.status.checkingAudio"
   | "export.status.running"
   | "export.status.publishing"
   | "export.status.canceling";
@@ -95,6 +97,8 @@ export function phaseLabelKey(phase: ExportProgressPhase): ExportPhaseLabelKey {
   switch (phase) {
     case "preparing":
       return "export.status.preparing";
+    case "checkingAudio":
+      return "export.status.checkingAudio";
     case "running":
       return "export.status.running";
     case "publishing":
@@ -102,6 +106,37 @@ export function phaseLabelKey(phase: ExportProgressPhase): ExportPhaseLabelKey {
     case "canceling":
       return "export.status.canceling";
   }
+}
+
+/** The value text of the bar of a live run: one catalog key, and the percent of its placeholder. */
+export type ExportBarText =
+  | {
+      readonly key:
+        "export.status.checkingAudioPercent" | "export.status.runningPercent";
+      readonly percentFraction: number;
+    }
+  | { readonly key: ExportPhaseLabelKey; readonly percentFraction: null };
+
+/**
+ * Presents the value text of the bar: the phase, and the percent of the check of the audio or of
+ * the encode when it is known. A Stop on its way and the publication give the phase alone.
+ */
+export function presentExportBarText(view: ExportProgressView): ExportBarText {
+  if (view.percentFraction !== null) {
+    if (view.phase === "checkingAudio") {
+      return {
+        key: "export.status.checkingAudioPercent",
+        percentFraction: view.percentFraction,
+      };
+    }
+    if (view.phase === "running") {
+      return {
+        key: "export.status.runningPercent",
+        percentFraction: view.percentFraction,
+      };
+    }
+  }
+  return { key: phaseLabelKey(view.phase), percentFraction: null };
 }
 
 /**
@@ -141,9 +176,9 @@ export interface ExportReadoutView {
  *
  * A running encode with a percent shows no phase word, because the percent says that it runs.
  * Its left slot holds the remaining time when there is an estimate, and else stays empty. Every
- * other phase puts its word in that slot: "Preparing export…", "Finishing…", "Stopping…", and
- * "Exporting…" when the total is unknown. The phase word and the remaining time therefore never
- * show together.
+ * other phase puts its word in that slot: "Preparing export…", "Checking the audio…",
+ * "Finishing…", "Stopping…", and "Exporting…" when the total is unknown. The phase word and the
+ * remaining time therefore never show together.
  */
 export function presentExportReadout(view: ExportProgressView): ExportReadoutView {
   let status: ExportReadoutStatus | null = null;

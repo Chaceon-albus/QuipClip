@@ -35,7 +35,8 @@
  * its start, from its channel or from its timer, acts only while the phase is `running` or
  * `canceling` with that number. A call of any other job does nothing to the phase. So:
  *
- * - Progress: the phase `running` keeps it.
+ * - The progress of the check of the audio (ADR 097), and the progress of the recognition: the
+ *   phase `running` keeps the last one of each.
  * - The end `finished`: the page builds the result, and stores it unless one of the events that
  *   remove all results came after the start (`keep` with the count of the removals at the start).
  *   The result has the key of the request, also when the audio track of the source changed after
@@ -87,6 +88,7 @@ import type {
 import {
   RecognitionError,
   type RecognitionErrorCode,
+  type RecognitionPreparing,
   type RecognitionProgress,
   type RecognitionScope,
 } from "@/features/speech/recognition/types";
@@ -156,6 +158,8 @@ export type RecognizeSpeechPhase =
       readonly kind: "running";
       /** The key of the audio that the job reads, and so of the result that its end stores. */
       readonly audioKey: string;
+      /** The last progress of the check of the audio, or null before the first (ADR 097). */
+      readonly preparing: RecognitionPreparing | null;
       /** The last progress of the job, or null before the first. */
       readonly progress: RecognitionProgress | null;
     })
@@ -368,12 +372,19 @@ export function createRecognizeSpeechDialog(
         language,
         duration,
         audioKey: video.audioKey,
+        preparing: null,
         progress: null,
         before: phase,
       },
       jobs: job,
     });
     const handle = dependencies.start(scope, engine, language, {
+      onPreparing: (preparing) => {
+        const now = phaseOfJob(job);
+        if (now?.kind === "running") {
+          store.setState({ phase: { ...now, preparing } });
+        }
+      },
       onProgress: (progress) => {
         const now = phaseOfJob(job);
         if (now?.kind === "running") {

@@ -371,13 +371,14 @@ describe("Export Types & Wire Constants", () => {
       expect(publishing.runId).toBe("run-1");
     });
 
-    it("enumerates exactly the 6 valid event tag strings", () => {
+    it("enumerates exactly the 7 valid event tag strings", () => {
       // Vitest does not typecheck, so a runtime assertion over a literal the test wrote
       // proves nothing about the type. A Record typed over the union tags pins the set
       // at compile time: adding a variant fails on a missing key, removing one fails on
       // an excess key.
       const ALL_EVENT_TAGS: Record<ExportProgressEvent["event"], true> = {
         preparing: true,
+        preparationProgress: true,
         started: true,
         progress: true,
         publishing: true,
@@ -386,13 +387,14 @@ describe("Export Types & Wire Constants", () => {
       };
       expect(Object.keys(ALL_EVENT_TAGS)).toEqual([
         "preparing",
+        "preparationProgress",
         "started",
         "progress",
         "publishing",
         "finished",
         "failed",
       ]);
-      expect(Object.keys(ALL_EVENT_TAGS).length).toBe(6);
+      expect(Object.keys(ALL_EVENT_TAGS).length).toBe(7);
     });
   });
 
@@ -431,6 +433,7 @@ describe("Export Types & Wire Constants", () => {
         runId: null,
         outputPath: null,
         segmentCount: 0,
+        audioCheck: null,
         frame: null,
         expectedFrames: null,
         fps: null,

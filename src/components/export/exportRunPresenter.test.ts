@@ -17,6 +17,7 @@ import {
   exportElapsedMs,
   msUntilNextElapsedSecond,
   phaseLabelKey,
+  presentExportBarText,
   presentExportReadout,
   presentExportRunBar,
   readoutDetailKey,
@@ -40,6 +41,7 @@ function createInput(
 ): ExportProgressInput {
   return {
     status: "running",
+    audioCheck: null,
     frame: 250,
     expectedFrames: 1000,
     fps: { n: 25, d: 1 },
@@ -66,11 +68,12 @@ function barInput(overrides: Partial<ExportRunBarInput> = {}): ExportRunBarInput
 describe("selectExportProgressFields", () => {
   it("picks the fields that change with the progress events", () => {
     const state = {
-      ...createInput(),
+      ...createInput({ audioCheck: { readUs: 1, totalUs: 3 } }),
       runId: "run-1",
       outputPath: "/out.mp4",
     };
     expect(selectExportProgressFields(state)).toEqual({
+      audioCheck: { readUs: 1, totalUs: 3 },
       frame: 250,
       expectedFrames: 1000,
       fps: { n: 25, d: 1 },
@@ -130,10 +133,131 @@ describe("msUntilNextElapsedSecond", () => {
 
 describe("phaseLabelKey", () => {
   it("names a key that both catalogs hold for each phase", () => {
-    for (const phase of ["preparing", "running", "publishing", "canceling"] as const) {
+    for (const phase of [
+      "preparing",
+      "checkingAudio",
+      "running",
+      "publishing",
+      "canceling",
+    ] as const) {
       const key = phaseLabelKey(phase);
       expect(typeof resolveCatalogKey(en, key)).toBe("string");
       expect(typeof resolveCatalogKey(zhCN, key)).toBe("string");
+    }
+  });
+});
+
+describe("the run panel during the check of the audio (ADR 097)", () => {
+  function checking(
+    readUs: number,
+    overrides: Partial<ExportProgressInput> = {},
+  ): ExportProgressInput {
+    return createInput({
+      status: "preparing",
+      audioCheck: { readUs, totalUs: 1000 },
+      frame: null,
+      expectedFrames: null,
+      fps: null,
+      speed: null,
+      encodeStarted: false,
+      ...overrides,
+    });
+  }
+
+  function presentPanel(input: ExportProgressInput) {
+    const view = presentExportProgress(input);
+    if (view === null) {
+      throw new Error("the input must be a live run");
+    }
+    return {
+      readout: presentExportReadout(view),
+      bar: presentExportRunBar(input),
+      barText: presentExportBarText(view),
+    };
+  }
+
+  it("names the check beside its percent over a determinate bar, and nothing else", () => {
+    for (const [readUs, value, percentFraction] of [
+      [0, 0, 0],
+      [425, 42, 0.42],
+      [999, 99, 0.99],
+    ] as const) {
+      expect(presentPanel(checking(readUs))).toEqual({
+        readout: {
+          status: { kind: "phase", key: "export.status.checkingAudio" },
+          percent: percentFraction,
+          frames: null,
+          speed: null,
+        },
+        bar: { value, tone: "default", flowing: true, decorative: false },
+        barText: { key: "export.status.checkingAudioPercent", percentFraction },
+      });
+    }
+  });
+
+  it("shows the preparation as before when the check ended", () => {
+    const ended = presentPanel(checking(1000));
+    expect(ended).toEqual(presentPanel(checking(0, { audioCheck: null })));
+    expect(ended).toMatchObject({
+      readout: {
+        status: { kind: "phase", key: "export.status.preparing" },
+        percent: null,
+      },
+      bar: { value: null },
+      barText: { key: "export.status.preparing", percentFraction: null },
+    });
+  });
+
+  it("puts Stopping in place of the text, and keeps the percent and the bar", () => {
+    expect(presentPanel(checking(425, { cancelRequested: true }))).toEqual({
+      readout: {
+        status: { kind: "phase", key: "export.status.canceling" },
+        percent: 0.42,
+        frames: null,
+        speed: null,
+      },
+      bar: { value: 42, tone: "default", flowing: false, decorative: false },
+      barText: { key: "export.status.canceling", percentFraction: null },
+    });
+  });
+
+  it("shows the check after a stop that failed", () => {
+    expect(presentPanel(checking(425, { status: "failed", tracking: true }))).toEqual(
+      presentPanel(checking(425)),
+    );
+  });
+
+  it("gives no fill to the result of a run that ended while it prepared", () => {
+    expect(presentExportRunBar(checking(425, { status: "canceled" }))).toBeNull();
+    expect(presentExportRunBar(checking(425, { status: "failed" }))).toBeNull();
+  });
+});
+
+describe("presentExportBarText", () => {
+  it("names the phase, and the percent of the encode when it is known", () => {
+    expect(presentExportBarText(viewOf())).toEqual({
+      key: "export.status.runningPercent",
+      percentFraction: 0.25,
+    });
+    expect(presentExportBarText(viewOf({ expectedFrames: null }))).toEqual({
+      key: "export.status.running",
+      percentFraction: null,
+    });
+    expect(presentExportBarText(viewOf({ status: "publishing" }))).toEqual({
+      key: "export.status.publishing",
+      percentFraction: null,
+    });
+    expect(presentExportBarText(viewOf({ cancelRequested: true }))).toEqual({
+      key: "export.status.canceling",
+      percentFraction: null,
+    });
+  });
+
+  it("has the percent in both catalogs", () => {
+    for (const catalog of [en, zhCN]) {
+      expect(catalog.export.status.runningPercent).toContain("{{percent}}");
+      expect(catalog.export.status.checkingAudioPercent).toContain("{{percent}}");
+      expect(catalog.export.status.checkingAudio).not.toContain("{{");
     }
   });
 });

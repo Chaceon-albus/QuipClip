@@ -58,6 +58,15 @@ describe("the measurement of the setup step (ADR 061)", () => {
     expect(store.getState().measurement).toEqual({
       status: "measuring",
       generation: 1,
+      preparing: null,
+      progress: null,
+    });
+    // The check of the audio comes before the first progress (ADR 097).
+    client.jobs[0].handlers.onPreparing({ readUs: 2, totalUs: 8 });
+    expect(store.getState().measurement).toEqual({
+      status: "measuring",
+      generation: 1,
+      preparing: { readUs: 2, totalUs: 8 },
       progress: null,
     });
     client.jobs[0].handlers.onProgress({ readUs: 5, totalUs: 10 });
@@ -133,10 +142,12 @@ describe("the measurement of the setup step (ADR 061)", () => {
     store.getState().measure(scope(10));
     store.getState().measure(scope(11));
     store.getState().measure(scope(10));
-    // The canceled job still sends a progress message before its end.
+    // The canceled job still sends progress messages before its end.
+    client.jobs[0].handlers.onPreparing({ readUs: 5, totalUs: 10 });
     client.jobs[0].handlers.onProgress({ readUs: 5, totalUs: 10 });
     expect(store.getState().measurement).toMatchObject({
       status: "measuring",
+      preparing: null,
       progress: null,
     });
     client.jobs[0].handlers.onEnd({ status: "canceled" });

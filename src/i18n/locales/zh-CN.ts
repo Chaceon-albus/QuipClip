@@ -434,6 +434,7 @@ export const zhCN: TranslationCatalog = {
     settings: "设置",
     export: {
       preparing: "正在准备导出…",
+      checkingAudio: "正在检查音频 {{percent}}",
       running: "正在导出 {{percent}}",
       runningUnknown: "正在导出…",
       runningWithRemaining: "正在导出 {{percent}} · 剩余 {{time}}",
@@ -1034,6 +1035,7 @@ export const zhCN: TranslationCatalog = {
       measuredLabel: "测量值",
       afterGainLabel: "调整后",
       loudnessValues: "I {{loudness}} LUFS · TP {{peak}} dBTP",
+      checkingAudio: "正在检查音频（{{percent}}）。测量结束后才能导出。",
       measuring: "正在测量音频。测量结束后才能导出。",
       measuringPercent: "正在测量音频（{{percent}}）。测量结束后才能导出。",
       measureFailed: "无法测量音频。{{reason}}",
@@ -1047,6 +1049,8 @@ export const zhCN: TranslationCatalog = {
     },
     status: {
       preparing: "正在准备导出…",
+      checkingAudio: "正在检查音频…",
+      checkingAudioPercent: "正在检查音频 {{percent}}",
       running: "正在导出…",
       runningPercent: "正在导出 {{percent}}",
       remaining: "剩余约 {{time}}",
@@ -1396,6 +1400,7 @@ export const zhCN: TranslationCatalog = {
     replaceNote_other: "此视频已有 {{count}} 条字幕。识别完成后会替换这些字幕。",
     replaceChangesNote: "现有字幕有未导出的修改。",
     recognize: "识别",
+    checkingAudio: "正在检查音频（{{percent}}）…",
     starting: "正在启动语音识别…",
     progress: "已识别 {{done}} / {{total}}",
     progressLabel: "识别进度",

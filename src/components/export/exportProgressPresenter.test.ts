@@ -1,12 +1,18 @@
 import { describe, expect, it } from "vitest";
+import { resolveProgressBarModel } from "@/components/common/progressBarModel";
 import type { ExportProgressInput } from "./exportProgressPresenter";
-import { formatRemaining, presentExportProgress } from "./exportProgressPresenter";
+import {
+  formatRemaining,
+  presentAudioCheck,
+  presentExportProgress,
+} from "./exportProgressPresenter";
 
 function createInput(
   overrides: Partial<ExportProgressInput> = {},
 ): ExportProgressInput {
   return {
     status: "running",
+    audioCheck: null,
     frame: 100,
     expectedFrames: 1000,
     fps: { n: 30, d: 1 },
@@ -514,6 +520,109 @@ describe("presentExportProgress for a failure that the store still tracks", () =
     expect(
       presentExportProgress(createInput({ status: "failed", tracking: false })),
     ).toBeNull();
+  });
+});
+
+describe("the check of the audio (ADR 097)", () => {
+  const PREPARING = {
+    status: "preparing",
+    frame: null,
+    expectedFrames: null,
+    fps: null,
+    speed: null,
+    encodeStarted: false,
+  } as const;
+
+  function present(
+    readUs: number,
+    overrides: Partial<ExportProgressInput> = {},
+    totalUs = 1000,
+  ) {
+    return presentExportProgress(
+      createInput({ ...PREPARING, audioCheck: { readUs, totalUs }, ...overrides }),
+    );
+  }
+
+  it("gives the percent, rounded down, and a determinate bar while the check reads", () => {
+    for (const [readUs, barValue, percentFraction] of [
+      [0, 0, 0],
+      [425, 42, 0.42],
+      [999, 99, 0.99],
+    ] as const) {
+      expect(present(readUs)).toEqual({
+        phase: "checkingAudio",
+        basePhase: "preparing",
+        barValue,
+        percentFraction,
+        remainingSeconds: null,
+        speed: null,
+        frame: null,
+        expectedFrames: null,
+      });
+    }
+  });
+
+  it("shows the preparation as before with no check, and when the check ended", () => {
+    const plain = {
+      phase: "preparing",
+      basePhase: "preparing",
+      barValue: null,
+      percentFraction: null,
+    };
+    expect(presentExportProgress(createInput(PREPARING))).toMatchObject(plain);
+    expect(present(1000)).toMatchObject(plain);
+    expect(present(1000)).toEqual(presentExportProgress(createInput(PREPARING)));
+  });
+
+  it("keeps the percent and the bar while a stop is outstanding", () => {
+    expect(present(425, { cancelRequested: true })).toMatchObject({
+      phase: "canceling",
+      basePhase: "preparing",
+      barValue: 42,
+      percentFraction: 0.42,
+    });
+    expect(present(1000, { cancelRequested: true })).toMatchObject({
+      phase: "canceling",
+      barValue: null,
+      percentFraction: null,
+    });
+  });
+
+  it("shows for a failed stop that came before the encode", () => {
+    expect(present(425, { status: "failed", tracking: true })).toEqual(present(425));
+    expect(present(425, { status: "failed", tracking: false })).toBeNull();
+  });
+
+  it("does not show once the encode started", () => {
+    for (const overrides of [
+      { status: "running", encodeStarted: true },
+      { status: "publishing", encodeStarted: true },
+      { status: "failed", tracking: true, encodeStarted: true },
+    ] as const) {
+      expect(present(425, overrides)).toEqual(
+        presentExportProgress(createInput({ ...PREPARING, ...overrides })),
+      );
+      expect(present(425, overrides)?.phase).not.toBe("checkingAudio");
+    }
+  });
+
+  it("gives the same whole percent to the label, to the bar and to its accessible value", () => {
+    const tenHoursUs = 36_000_000_000;
+    for (const [doneUs, totalUs, percent] of [
+      [9_280_000, 32_000_000, 29],
+      [999, 1000, 99],
+      [tenHoursUs - 1, tenHoursUs, 99],
+      [1, tenHoursUs, 0],
+    ] as const) {
+      const view = presentAudioCheck(doneUs, totalUs);
+      expect(view).toEqual({ barValue: percent, percentFraction: percent / 100 });
+      expect(resolveProgressBarModel(view?.barValue)).toEqual({
+        mode: "determinate",
+        fillPercent: percent,
+        ariaValueNow: percent,
+      });
+    }
+    expect(presentAudioCheck(tenHoursUs, tenHoursUs)).toBeNull();
   });
 });
 

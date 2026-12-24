@@ -143,6 +143,12 @@ export function createExportStore(
           // event changes nothing for the run that the store tracks.
           break;
         }
+        case "preparationProgress": {
+          // Only the value of the check changes. A Stop request that failed keeps its `failed`
+          // status and its error, because the run still prepares (ADR 097).
+          set({ audioCheck: { readUs: event.readUs, totalUs: event.totalUs } });
+          break;
+        }
         case "started": {
           // `started` moves the run into `running`, a phase of its own. A Stop request that
           // failed in an earlier phase no longer describes the run, so its error clears.
@@ -152,6 +158,7 @@ export function createExportStore(
             outputPath: event.outputPath,
             segmentCount: event.segmentCount,
             expectedFrames: event.expectedFrames ?? null,
+            audioCheck: null,
             error: null,
           });
           break;
@@ -160,6 +167,7 @@ export function createExportStore(
           set((state) => ({
             status: state.status === "preparing" ? "running" : state.status,
             encodeStarted: true,
+            audioCheck: null,
             frame: event.frame,
             expectedFrames:
               event.expectedFrames !== undefined
@@ -184,6 +192,7 @@ export function createExportStore(
             status: "finished",
             outputPath: event.outputPath,
             frame: event.frames,
+            audioCheck: null,
             error: null,
           });
           break;
@@ -199,6 +208,7 @@ export function createExportStore(
           });
           setTrackedRun(null, {
             status: event.code === "canceled" ? "canceled" : "failed",
+            audioCheck: null,
             error: normalizedError,
           });
           break;
@@ -323,6 +333,7 @@ export function createExportStore(
       runId: initialState?.runId ?? null,
       outputPath: initialState?.outputPath ?? null,
       segmentCount: initialState?.segmentCount ?? 0,
+      audioCheck: initialState?.audioCheck ?? null,
       frame: initialState?.frame ?? null,
       expectedFrames: initialState?.expectedFrames ?? null,
       fps: initialState?.fps ?? null,
@@ -348,6 +359,7 @@ export function createExportStore(
           runId: null,
           outputPath: null,
           segmentCount: 0,
+          audioCheck: null,
           frame: null,
           expectedFrames: null,
           fps: null,
@@ -384,6 +396,7 @@ export function createExportStore(
           runId,
           outputPath: facts.outputPath,
           segmentCount: facts.segmentCount,
+          audioCheck: null,
           frame: null,
           expectedFrames: null,
           fps: null,
@@ -414,6 +427,7 @@ export function createExportStore(
           runId: run.runId,
           outputPath: run.outputPath,
           segmentCount: run.segmentCount,
+          audioCheck: null,
           frame: run.frame,
           expectedFrames: run.expectedFrames,
           fps: null,
@@ -483,6 +497,7 @@ export function createExportStore(
           runId: null,
           outputPath: request.outputPath,
           segmentCount: request.segmentCount,
+          audioCheck: null,
           frame: null,
           expectedFrames: null,
           fps: null,

@@ -295,7 +295,7 @@ function RecognizeSpeechBody({
       : null;
   const progress =
     shownPhase.kind === "running"
-      ? presentRecognitionProgress(shownPhase.progress)
+      ? presentRecognitionProgress(shownPhase, interfaceLanguage)
       : null;
   const canRecognize = job === null && admission.kind === "ready";
   const blockReason = admission.kind === "blocked" ? admission.reason : null;

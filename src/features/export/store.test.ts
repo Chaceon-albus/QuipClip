@@ -1560,6 +1560,149 @@ describe("Media Export Store", () => {
     });
   });
 
+  describe("the check of the audio (ADR 097)", () => {
+    const CHECK: ExportProgressEvent = {
+      event: "preparationProgress",
+      runId: "run-c",
+      readUs: 40,
+      totalUs: 100,
+    };
+    const STARTED: ExportProgressEvent = {
+      event: "started",
+      runId: "run-c",
+      outputPath: "/media/output.mp4",
+      segmentCount: 1,
+      totalDurationUs: 5_000_000,
+    };
+
+    /** A store whose run prepares, and whose check of the audio sent `CHECK`. */
+    async function startWithCheck(cancelExport?: () => Promise<boolean>) {
+      let emit!: (event: ExportProgressEvent) => void;
+      const store = createExportStore({
+        subscribeExportProgress: (handler) => {
+          emit = handler;
+          return Promise.resolve(() => {});
+        },
+        startExport: () => Promise.resolve(createValidStartResult({ runId: "run-c" })),
+        cancelExport,
+      });
+      await store.getState().startExport(createValidRequest());
+      emit({ event: "preparing", runId: "run-c" });
+      expect(store.getState().audioCheck).toBeNull();
+      emit(CHECK);
+      expect(store.getState().audioCheck).toEqual({ readUs: 40, totalUs: 100 });
+      return {
+        store,
+        emit: (event: ExportProgressEvent) => {
+          emit(event);
+        },
+      };
+    }
+
+    it("changes only the value of the check, for the run that the store tracks", async () => {
+      const { store, emit } = await startWithCheck();
+      const before = store.getState();
+      emit({ ...CHECK, readUs: 100 });
+      expect(store.getState()).toEqual({
+        ...before,
+        audioCheck: { readUs: 100, totalUs: 100 },
+      });
+      expect(store.getState().status).toBe("preparing");
+      expect(store.getState().encodeStarted).toBe(false);
+
+      const after = store.getState();
+      emit({ ...CHECK, runId: "run-other", readUs: 7 });
+      expect(store.getState()).toBe(after);
+    });
+
+    it("goes from the start of the encode on", async () => {
+      const { store, emit } = await startWithCheck();
+      emit(STARTED);
+      expect(store.getState()).toMatchObject({ status: "running", audioCheck: null });
+    });
+
+    it("goes with a progress event of the encode that arrives with no started event", async () => {
+      const { store, emit } = await startWithCheck();
+      emit({ event: "progress", runId: "run-c", frame: 1 });
+      expect(store.getState()).toMatchObject({ status: "running", audioCheck: null });
+    });
+
+    it("goes at each end of the run", async () => {
+      const ends: ExportProgressEvent[] = [
+        { event: "failed", runId: "run-c", code: "canceled" },
+        { event: "failed", runId: "run-c", code: "sourceRevisionMismatch" },
+        { event: "finished", runId: "run-c", outputPath: "/o.mp4", frames: 1 },
+      ];
+      for (const end of ends) {
+        const { store, emit } = await startWithCheck();
+        emit(end);
+        expect(store.getState()).toMatchObject({ tracking: false, audioCheck: null });
+        // An event of the run after its end changes nothing.
+        emit(CHECK);
+        expect(store.getState().audioCheck).toBeNull();
+      }
+    });
+
+    it("goes with a reset, a new start, an adopted run and a restored run", async () => {
+      const facts = { outputPath: "/media/next.mp4", segmentCount: 1 };
+      const reset = await startWithCheck();
+      reset.store.getState().reset();
+      expect(reset.store.getState().audioCheck).toBeNull();
+
+      const started = await startWithCheck();
+      const starting = started.store.getState().startExport(createValidRequest());
+      expect(started.store.getState().audioCheck).toBeNull();
+      await starting;
+      expect(started.store.getState().audioCheck).toBeNull();
+
+      const adopted = await startWithCheck();
+      adopted.store.getState().adoptRun("run-2", facts);
+      expect(adopted.store.getState().audioCheck).toBeNull();
+
+      const restored = await startWithCheck();
+      restored.store.getState().restoreRun({
+        ...facts,
+        runId: "run-2",
+        status: "preparing",
+        frame: null,
+        expectedFrames: null,
+      });
+      expect(restored.store.getState()).toMatchObject({
+        status: "preparing",
+        runId: "run-2",
+        audioCheck: null,
+      });
+      // The next event of the restored run gives the value again.
+      restored.emit({ ...CHECK, runId: "run-2" });
+      expect(restored.store.getState().audioCheck).toEqual({
+        readUs: 40,
+        totalUs: 100,
+      });
+    });
+
+    it("moves on after a Stop that failed, and keeps the status and the error", async () => {
+      const { store, emit } = await startWithCheck(() =>
+        Promise.reject(new Error("IPC failed")),
+      );
+      await expect(store.getState().cancelExport()).resolves.toBe(false);
+      const failed = store.getState();
+      expect(failed).toMatchObject({
+        status: "failed",
+        tracking: true,
+        audioCheck: { readUs: 40, totalUs: 100 },
+      });
+      expect(failed.error).not.toBeNull();
+
+      emit({ ...CHECK, readUs: 60 });
+
+      expect(store.getState()).toEqual({
+        ...failed,
+        audioCheck: { readUs: 60, totalUs: 100 },
+      });
+      expect(store.getState().error).toBe(failed.error);
+    });
+  });
+
   describe("a Stop by run id that the IPC layer rejects", () => {
     function createStoreWithFailingStop() {
       let emit!: (event: ExportProgressEvent) => void;

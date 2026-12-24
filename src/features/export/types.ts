@@ -332,6 +332,27 @@ export type ExportPreparingEvent = {
 };
 
 /**
+ * How much of the audio the check of the audio read: the read of the audio gaps, while the backend
+ * prepares a run (ADR 097).
+ */
+export type ExportAudioCheck = {
+  /** The duration of the audio that the check read, in microseconds, from 0 to `totalUs`. */
+  readUs: number;
+  /** The duration of the audio that the check reads, in microseconds, above 0. */
+  totalUs: number;
+};
+
+/**
+ * Event emitted while the backend prepares a run and the check of the audio takes long (ADR 097).
+ * It comes only between `preparing` and `started` or the end of the run. `readUs` is equal to
+ * `totalUs` only when the check ended.
+ */
+export type ExportPreparationProgressEvent = {
+  event: "preparationProgress";
+  runId: string;
+} & ExportAudioCheck;
+
+/**
  * Event emitted when media export execution starts.
  */
 export type ExportStartedEvent = {
@@ -420,6 +441,7 @@ export type ExportFailedEvent = {
  */
 export type ExportProgressEvent = (
   | ExportPreparingEvent
+  | ExportPreparationProgressEvent
   | ExportStartedEvent
   | ExportProgressUpdateEvent
   | ExportPublishingEvent
@@ -521,6 +543,13 @@ export type ExportState = {
   outputPath: string | null;
   /** Number of segments included in the active export request. */
   segmentCount: number;
+  /**
+   * The last progress of the check of the audio of the run that prepares (ADR 097), or null. It
+   * is null before the first `preparationProgress` event of the run, from the start of the encode
+   * on, and after the end. The snapshot of the backend does not hold it, so it is also null after a
+   * page reload until the next event.
+   */
+  audioCheck: ExportAudioCheck | null;
   /**
    * Latest reported frame count from ffmpeg progress.
    */

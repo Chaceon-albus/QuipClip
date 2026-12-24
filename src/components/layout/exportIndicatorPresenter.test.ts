@@ -29,6 +29,7 @@ function createInput(
 ): ExportIndicatorInput {
   return {
     status: "running",
+    audioCheck: null,
     frame: 50,
     expectedFrames: 100,
     fps: { n: 25, d: 1 },
@@ -520,6 +521,25 @@ describe("formatIndicatorLine", () => {
     expect(line.slotText).toEqual({ percent: "5%", time: "" });
   });
 
+  it("formats the percent of the check of the audio into its slot (ADR 097)", async () => {
+    for (const [language, label] of [
+      ["en", "Checking the audio 42%"],
+      ["zh-CN", "正在检查音频 42%"],
+    ] as const) {
+      const line = formatIndicatorLine(
+        { key: "statusBar.export.checkingAudio", percentFraction: 0.42 },
+        await translatorFor(language),
+        formatPercent,
+      );
+      expect(line.label).toBe(label);
+      expect(line.parts).toEqual([
+        { kind: "text", text: label.replace("42%", "") },
+        { kind: "slot", slot: "percent" },
+      ]);
+      expect(line.slotText).toEqual({ percent: "42%", time: "" });
+    }
+  });
+
   it("gives a line with no values as one text part", async () => {
     const translate = await translatorFor("en");
     for (const [key, text] of [
@@ -671,6 +691,76 @@ describe("a failed status that the store still tracks", () => {
   it("uses a stop failure line that exists in both catalogs", () => {
     for (const catalog of [en, zhCN]) {
       expect(catalog.statusBar.export.stopFailed.trim().length).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe("the check of the audio (ADR 097)", () => {
+  function present(readUs: number, overrides: Partial<ExportIndicatorInput> = {}) {
+    const view = presentExportIndicator(
+      createInput({
+        status: "preparing",
+        audioCheck: { readUs, totalUs: 1000 },
+        frame: null,
+        expectedFrames: null,
+        fps: null,
+        speed: null,
+        encodeStarted: false,
+        ...overrides,
+      }),
+    );
+    if (view?.kind !== "active") {
+      throw new Error("the input must be a live run");
+    }
+    return view;
+  }
+
+  it("shows the percent, rounded down, and a determinate bar while the check reads", () => {
+    for (const [readUs, barValue, percentFraction] of [
+      [0, 0, 0],
+      [425, 42, 0.42],
+      [999, 99, 0.99],
+    ] as const) {
+      const view = present(readUs);
+      expect(view.line).toEqual({
+        key: "statusBar.export.checkingAudio",
+        percentFraction,
+      });
+      expect(view.progress.barValue).toBe(barValue);
+      expect(announcementKeyOf(view)).toBeNull();
+    }
+  });
+
+  it("shows the preparation as before when the check ended", () => {
+    const view = present(1000);
+    expect(view).toEqual(present(0, { audioCheck: null }));
+    expect(view.line).toEqual({ key: "statusBar.export.preparing" });
+    expect(view.progress.barValue).toBeNull();
+  });
+
+  it("shows Stopping with no percent and an indeterminate bar after a stop", () => {
+    for (const overrides of [
+      { cancelRequested: true },
+      { cancelRequested: true, status: "failed", tracking: true },
+    ] as const) {
+      const view = present(425, overrides);
+      expect(view).toEqual(present(0, { ...overrides, audioCheck: null }));
+      expect(view.line).toEqual({ key: "statusBar.export.canceling" });
+      expect(view.progress).toMatchObject({ barValue: null, percentFraction: null });
+    }
+  });
+
+  it("names the preparation when the view of the check has no percent", () => {
+    expect(
+      presentIndicatorLine({ ...present(425).progress, percentFraction: null }),
+    ).toEqual({ key: "statusBar.export.preparing" });
+  });
+
+  it("keeps the line of a stop that failed while the check moves on", () => {
+    for (const readUs of [0, 425, 999, 1000]) {
+      expect(present(readUs, { status: "failed", tracking: true }).line).toEqual({
+        key: "statusBar.export.stopFailed",
+      });
     }
   });
 });

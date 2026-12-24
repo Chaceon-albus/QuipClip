@@ -27,21 +27,21 @@ use super::audio_job::{
 };
 use super::export::{
     discover_for_export, prepare_on_helper, validate_request_preset, ExportCommandError,
-    ExportPieceWire, ExportSourceWire, PlanScope, PreparationLimits,
+    ExportPieceWire, ExportSourceWire, PlanScope, PreparationLimits, PreparationStageCell,
 };
 use crate::app_cache::work::WorkDirectory;
 use crate::ffmpeg::export::graph_file::probe_graph_file_option;
 use crate::ffmpeg::export::{ExportAudioMode, ExportErrorCode, ExportStreams};
 use crate::ffmpeg::loudness::job::{
-    self, EndCode, EndMessage, LoudnessSink, Progress, RunOutcome, RunRequest,
+    self, EndCode, EndMessage, LoudnessSink, Preparing, Progress, RunOutcome, RunRequest,
 };
 use crate::ffmpeg::loudness::meter::Loudness;
 use crate::ffmpeg::loudness::registry::LoudnessJobs;
 use crate::ffmpeg::preview::PreviewWindows;
 use crate::ffmpeg::waveform::registry::{JobHandle, Refusal};
 use crate::ffmpeg::{
-    self, AudioFrames, AudioGapRead, FfmpegPaths, FirstAudioPacket, LocateError, MediaProbe,
-    ProbeError,
+    self, AudioCheckProgress, AudioFrames, AudioGapRead, FfmpegPaths, FirstAudioPacket,
+    LocateError, MediaProbe, ProbeError,
 };
 use crate::settings::Preset;
 use crate::time::Rational;
@@ -54,8 +54,6 @@ use tauri::{AppHandle, State};
 
 // The tests of this module name these items through `super::*`. The steps that used them moved
 // to `audio_job`.
-#[cfg(test)]
-use super::export::PreparationStageCell;
 #[cfg(test)]
 use crate::ffmpeg::export::graph_file::AUDIO_GRAPH_FILE;
 #[cfg(test)]
@@ -146,6 +144,11 @@ fn refused(refusal: Refusal) -> LoudnessStartError {
 struct ChannelSink(Channel<InvokeResponseBody>);
 
 impl LoudnessSink for ChannelSink {
+    fn preparing(&self, preparing: &Preparing) -> bool {
+        serde_json::to_string(preparing)
+            .is_ok_and(|json| self.0.send(InvokeResponseBody::Json(json)).is_ok())
+    }
+
     fn progress(&self, progress: &Progress) -> bool {
         serde_json::to_string(progress)
             .is_ok_and(|json| self.0.send(InvokeResponseBody::Json(json)).is_ok())
@@ -277,8 +280,7 @@ fn check_request(request: &StartLoudnessRequest) -> Result<(), LoudnessStartErro
 /// Prepare and run one measurement, and give its end message.
 fn run_measurement(handle: &JobHandle, job: MeasurementJob, sink: &dyn LoudnessSink) -> EndMessage {
     let limits = PreparationLimits::PRODUCTION.for_sources(job.request.sources.len());
-    let cancel = handle.cancel_flag();
-    let prepared = prepare_on_helper("loudness-prepare", &cancel, limits, move |stop, stage| {
+    let prepared = prepare_and_report(handle, sink, limits, move |stop, stage| {
         let app_data = job
             .places
             .app_data
@@ -303,6 +305,31 @@ fn run_measurement(handle: &JobHandle, job: MeasurementJob, sink: &dyn LoudnessS
         )
     });
     finish_measurement(handle, prepared, sink, job::run)
+}
+
+/// Run `prepare` on the helper thread of preparation ([`prepare_on_helper`]), and send the progress
+/// of its check of the audio to `sink` (ADR 097). A page that is gone cancels the job, as for a
+/// progress message of the run.
+fn prepare_and_report<T: Send + 'static>(
+    handle: &JobHandle,
+    sink: &dyn LoudnessSink,
+    limits: PreparationLimits,
+    prepare: impl FnOnce(&AtomicBool, &PreparationStageCell) -> Result<T, ExportCommandError>
+        + Send
+        + 'static,
+) -> Result<T, ExportCommandError> {
+    let report = |progress: AudioCheckProgress| {
+        if !sink.preparing(&Preparing::from(progress)) {
+            handle.signal();
+        }
+    };
+    prepare_on_helper(
+        "loudness-prepare",
+        &handle.cancel_flag(),
+        limits,
+        report,
+        prepare,
+    )
 }
 
 /// What a measurement runs after its preparation.
@@ -405,10 +432,11 @@ mod tests {
     use super::*;
     use crate::app_cache::work::EXPORT_WORK_DIRECTORY;
     use crate::commands::export::tests::{
-        first_packet_unread, flv_probe_with_two_audio_streams, no_audio_gaps, real_tools,
-        revision_of, sample_preset, sample_probe, sample_probe_with_a_missed_audio_start,
-        sample_probe_with_two_audio_streams, sample_rate_not_read, second_stream_override,
-        slash_graph_file, write_two_audio_streams, TestDirectory,
+        check_in_two_steps, check_until_stopped, each_report, first_packet_unread,
+        flv_probe_with_two_audio_streams, no_audio_gaps, real_tools, revision_of, sample_preset,
+        sample_probe, sample_probe_with_a_missed_audio_start, sample_probe_with_two_audio_streams,
+        sample_rate_not_read, second_stream_override, slash_graph_file, write_two_audio_streams,
+        TestDirectory,
     };
     use crate::commands::export::AudioStreamWire;
     use crate::ffmpeg::loudness::job::{EndStatus, RunCode};
@@ -746,11 +774,17 @@ mod tests {
     /// A sink that keeps what it gets.
     #[derive(Default)]
     struct Recorder {
+        preparing: Mutex<Vec<Preparing>>,
         progress: Mutex<Vec<Progress>>,
         end: Mutex<Option<EndMessage>>,
     }
 
     impl LoudnessSink for Recorder {
+        fn preparing(&self, preparing: &Preparing) -> bool {
+            self.preparing.lock().unwrap().push(*preparing);
+            true
+        }
+
         fn progress(&self, progress: &Progress) -> bool {
             self.progress.lock().unwrap().push(*progress);
             true
@@ -1048,6 +1082,10 @@ mod tests {
     }
 
     impl LoudnessSink for Ends {
+        fn preparing(&self, _: &Preparing) -> bool {
+            true
+        }
+
         fn progress(&self, _: &Progress) -> bool {
             true
         }
@@ -1160,6 +1198,54 @@ mod tests {
         assert_eq!(end, EndMessage::canceled());
     }
 
+    #[test]
+    fn a_measurement_sends_the_check_of_the_audio_before_its_progress() {
+        let jobs = LoudnessJobs::default();
+        let handle = jobs.begin(1).unwrap();
+        let sink = Recorder::default();
+        let prepared = prepare_and_report(&handle, &sink, each_report(), check_in_two_steps);
+        assert!(prepared.is_ok(), "{prepared:?}");
+        let preparing = |read_us| Preparing {
+            read_us,
+            total_us: 10_000_000,
+        };
+        assert_eq!(
+            *sink.preparing.lock().unwrap(),
+            [preparing(0), preparing(4_000_000), preparing(10_000_000)]
+        );
+        assert!(sink.progress.lock().unwrap().is_empty());
+        assert!(!handle.is_canceled());
+    }
+
+    #[test]
+    fn a_page_that_is_gone_during_the_check_of_the_audio_cancels_the_measurement() {
+        /// The sink of a page that is gone.
+        #[derive(Default)]
+        struct Gone(std::sync::atomic::AtomicUsize);
+
+        impl LoudnessSink for Gone {
+            fn preparing(&self, _: &Preparing) -> bool {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                false
+            }
+
+            fn progress(&self, _: &Progress) -> bool {
+                unreachable!("the preparation sends no progress of the run")
+            }
+
+            fn end(&self, _: &EndMessage) {}
+        }
+
+        let jobs = LoudnessJobs::default();
+        let handle = jobs.begin(1).unwrap();
+        let sink = Gone::default();
+        let error =
+            prepare_and_report(&handle, &sink, each_report(), check_until_stopped).unwrap_err();
+        assert_eq!(error.code, ExportErrorCode::Canceled);
+        assert!(handle.is_canceled());
+        assert_eq!(sink.0.load(Ordering::SeqCst), 1);
+    }
+
     /// A sink that cancels its job at the first progress message, as a page does that turns the
     /// switch off while FFmpeg writes.
     struct CancelAtProgress {
@@ -1168,6 +1254,10 @@ mod tests {
     }
 
     impl LoudnessSink for CancelAtProgress {
+        fn preparing(&self, _: &Preparing) -> bool {
+            true
+        }
+
         fn progress(&self, _: &Progress) -> bool {
             self.messages.fetch_add(1, Ordering::SeqCst);
             self.handle.signal();

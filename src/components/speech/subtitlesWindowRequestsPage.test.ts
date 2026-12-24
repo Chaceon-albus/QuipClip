@@ -153,6 +153,7 @@ describe("an import into the stores of the page", () => {
       language: "en",
       duration: "00:00:10",
       audioKey: testResult(A).audioKey,
+      preparing: null,
       progress: null,
       before: { kind: "open" },
     };

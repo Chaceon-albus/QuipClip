@@ -15,6 +15,7 @@ use super::wav::{self, WavError};
 use crate::ffmpeg::export::verify::AUDIO_DURATION_SHORT_TOLERANCE_MS;
 use crate::ffmpeg::export::ExportErrorCode;
 use crate::ffmpeg::waveform::registry::JobHandle;
+use crate::ffmpeg::AudioCheckProgress;
 use crate::procutil::{self, command_without_console, Child};
 use crate::time::Rational;
 use serde::Serialize;
@@ -83,8 +84,30 @@ pub struct Progress {
     pub total_us: u64,
 }
 
+/// A message of the preparation: how much of the audio the check of the audio read (ADR 097). It
+/// comes only before the first [`Progress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename = "preparing", rename_all = "camelCase")]
+pub struct Preparing {
+    /// The duration of the audio that the check read, in microseconds, from 0 to `total_us`.
+    pub read_us: u64,
+    /// The duration of the audio that the check reads, in microseconds, above 0.
+    pub total_us: u64,
+}
+
+impl From<AudioCheckProgress> for Preparing {
+    fn from(progress: AudioCheckProgress) -> Self {
+        Self {
+            read_us: progress.read_us,
+            total_us: progress.total_us,
+        }
+    }
+}
+
 /// The page side of a measurement: a Tauri channel in the application, a recorder in the tests.
 pub trait LoudnessSink: Send + Sync {
+    /// Send a message of the preparation. Return false when the page is gone.
+    fn preparing(&self, preparing: &Preparing) -> bool;
     /// Send a progress message. Return false when the page is gone.
     fn progress(&self, progress: &Progress) -> bool;
     /// Send the end message.
@@ -1029,6 +1052,10 @@ mod tests {
 
     #[cfg(unix)]
     impl LoudnessSink for Quiet {
+        fn preparing(&self, _: &Preparing) -> bool {
+            true
+        }
+
         fn progress(&self, _: &Progress) -> bool {
             true
         }
@@ -1101,6 +1128,10 @@ mod tests {
         // progress message. The guard kills the process, which then ends, and releases it.
         struct Panics;
         impl LoudnessSink for Panics {
+            fn preparing(&self, _: &Preparing) -> bool {
+                true
+            }
+
             fn progress(&self, _: &Progress) -> bool {
                 panic!("the page broke");
             }
@@ -1204,6 +1235,14 @@ mod tests {
             })
             .unwrap(),
             serde_json::json!({ "type": "progress", "readUs": 5, "totalUs": 9 })
+        );
+        assert_eq!(
+            serde_json::to_value(Preparing::from(AudioCheckProgress {
+                read_us: 5,
+                total_us: 9,
+            }))
+            .unwrap(),
+            serde_json::json!({ "type": "preparing", "readUs": 5, "totalUs": 9 })
         );
     }
 }

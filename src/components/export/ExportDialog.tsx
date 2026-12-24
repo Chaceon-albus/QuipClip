@@ -175,6 +175,7 @@ function flowTargetOf(composes: boolean): Partial<ExportFlowTarget> {
 
 /** The progress fields of the run panel for a failure of the compose state, which has no run. */
 const NO_PROGRESS: ExportProgressFields = {
+  audioCheck: null,
   frame: null,
   expectedFrames: null,
   fps: null,

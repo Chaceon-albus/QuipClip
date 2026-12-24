@@ -40,15 +40,15 @@ use super::audio_job::{
 };
 use super::export::{
     discover_for_export, prepare_on_helper, validate_request_preset, ExportCommandError,
-    ExportPieceWire, ExportSourceWire, PlanScope, PreparationLimits,
+    ExportPieceWire, ExportSourceWire, PlanScope, PreparationLimits, PreparationStageCell,
 };
 use crate::ffmpeg::export::graph_file::probe_graph_file_option;
 use crate::ffmpeg::export::{ExportAudioMode, ExportErrorCode, ExportPlan, ExportStreams};
 use crate::ffmpeg::preview::PreviewWindows;
 use crate::ffmpeg::waveform::registry::{JobHandle, Refusal};
 use crate::ffmpeg::{
-    self, AudioFrames, AudioGapRead, FfmpegPaths, FirstAudioPacket, LocateError, MediaProbe,
-    ProbeError,
+    self, AudioCheckProgress, AudioFrames, AudioGapRead, FfmpegPaths, FirstAudioPacket,
+    LocateError, MediaProbe, ProbeError,
 };
 use crate::procutil::command_without_console;
 use crate::settings::Preset;
@@ -62,7 +62,8 @@ use crate::speech::recognition::engine::{
 };
 use crate::speech::recognition::job::process::{reap_each, Hooks, Unreaped};
 use crate::speech::recognition::job::{
-    self, EndCode, EndMessage, Progress, RecognitionSink, RunCode, RunOutcome, RunRequest,
+    self, EndCode, EndMessage, Preparing, Progress, RecognitionSink, RunCode, RunOutcome,
+    RunRequest,
 };
 use crate::speech::recognition::registry::RecognitionJobs;
 use crate::speech::recognition::starts::{ExportTiming, PieceStarts, TimingError};
@@ -210,6 +211,11 @@ fn check_target(supported: bool) -> Result<(), RecognitionError> {
 struct ChannelSink(Channel<InvokeResponseBody>);
 
 impl RecognitionSink for ChannelSink {
+    fn preparing(&self, preparing: &Preparing) -> bool {
+        serde_json::to_string(preparing)
+            .is_ok_and(|json| self.0.send(InvokeResponseBody::Json(json)).is_ok())
+    }
+
     fn progress(&self, progress: &Progress) -> bool {
         serde_json::to_string(progress)
             .is_ok_and(|json| self.0.send(InvokeResponseBody::Json(json)).is_ok())
@@ -457,37 +463,31 @@ fn run_recognition(
     sink: &dyn RecognitionSink,
 ) -> EndMessage {
     let limits = PreparationLimits::PRODUCTION.for_sources(job.request.sources.len());
-    let cancel = handle.cancel_flag();
     let pieces = job.request.pieces.len();
     let worker = job.worker;
     let request = job.request;
     let places = job.places;
     let preview_windows = job.preview_windows;
-    let prepared = prepare_on_helper(
-        "speech-recognition-prepare",
-        &cancel,
-        limits,
-        move |stop, stage| {
-            let app_data = places.app_data.clone().map_err(ExportCommandError::new)?;
-            let cache = places.cache.clone().map_err(ExportCommandError::new)?;
-            prepare_recognition_with(
-                AudioPreparation {
-                    scope: request.plan_scope(),
-                    app_data_directory: &app_data,
-                    cache_directory: &cache,
-                    cancel: stop,
-                    preview_windows: &preview_windows,
-                    stage,
-                    graph_file: &probe_graph_file_option,
-                },
-                discover_for_export,
-                ffmpeg::probe_media_until_canceled,
-                ffmpeg::probe_first_audio_packet,
-                ffmpeg::probe_audio_sample_rate_at,
-                ffmpeg::probe_audio_gaps,
-            )
-        },
-    );
+    let prepared = prepare_and_report(handle, sink, limits, move |stop, stage| {
+        let app_data = places.app_data.clone().map_err(ExportCommandError::new)?;
+        let cache = places.cache.clone().map_err(ExportCommandError::new)?;
+        prepare_recognition_with(
+            AudioPreparation {
+                scope: request.plan_scope(),
+                app_data_directory: &app_data,
+                cache_directory: &cache,
+                cancel: stop,
+                preview_windows: &preview_windows,
+                stage,
+                graph_file: &probe_graph_file_option,
+            },
+            discover_for_export,
+            ffmpeg::probe_media_until_canceled,
+            ffmpeg::probe_first_audio_packet,
+            ffmpeg::probe_audio_sample_rate_at,
+            ffmpeg::probe_audio_gaps,
+        )
+    });
     finish_recognition(
         handle,
         prepared,
@@ -496,6 +496,31 @@ fn run_recognition(
         held,
         sink,
         job::run,
+    )
+}
+
+/// Run `prepare` on the helper thread of preparation ([`prepare_on_helper`]), and send the progress
+/// of its check of the audio to `sink` (ADR 097). A page that is gone cancels the job, as for a
+/// progress message of the run.
+fn prepare_and_report<T: Send + 'static>(
+    handle: &JobHandle,
+    sink: &dyn RecognitionSink,
+    limits: PreparationLimits,
+    prepare: impl FnOnce(&AtomicBool, &PreparationStageCell) -> Result<T, ExportCommandError>
+        + Send
+        + 'static,
+) -> Result<T, ExportCommandError> {
+    let report = |progress: AudioCheckProgress| {
+        if !sink.preparing(&Preparing::from(progress)) {
+            handle.signal();
+        }
+    };
+    prepare_on_helper(
+        "speech-recognition-prepare",
+        &handle.cancel_flag(),
+        limits,
+        report,
+        prepare,
     )
 }
 

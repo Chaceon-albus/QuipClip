@@ -68,6 +68,7 @@ function setup() {
   }) as unknown as InvokeFn;
   const channel: RecognitionChannel = { onmessage: () => undefined };
   const handlers = {
+    onPreparing: vi.fn<RecognitionHandlers["onPreparing"]>(),
     onProgress: vi.fn<RecognitionHandlers["onProgress"]>(),
     onEnd: vi.fn<RecognitionHandlers["onEnd"]>(),
   };
@@ -107,7 +108,13 @@ describe("the recognition client (ADR 085)", () => {
     const { started, channel, handlers, job } = setup();
     started.resolve({ jobId: 3 });
     await expect(job.started).resolves.toEqual({ jobId: 3 });
+    channel.onmessage({ type: "preparing", doneSeconds: 3, totalSeconds: 4 });
+    expect(handlers.onPreparing.mock.calls).toEqual([
+      [{ doneSeconds: 3, totalSeconds: 4 }],
+    ]);
+    expect(handlers.onProgress).not.toHaveBeenCalled();
     channel.onmessage({ type: "progress", doneSeconds: 1, totalSeconds: 2 });
+    expect(handlers.onPreparing).toHaveBeenCalledTimes(1);
     channel.onmessage(FINISHED);
     channel.onmessage(FINISHED);
     expect(handlers.onProgress).toHaveBeenCalledWith({
@@ -221,6 +228,8 @@ describe("the recognition client (ADR 085)", () => {
       { cmd: BACKEND_COMMANDS.CANCEL_SPEECH_RECOGNITION, args: { jobId: 5 } },
     ]);
     // The messages that come late: no progress, and one end as `invalidResponse`.
+    channel.onmessage({ type: "preparing", doneSeconds: 1, totalSeconds: 2 });
+    expect(handlers.onPreparing).not.toHaveBeenCalled();
     channel.onmessage({ type: "progress", doneSeconds: 1, totalSeconds: 2 });
     expect(handlers.onProgress).not.toHaveBeenCalled();
     expect(handlers.onEnd).not.toHaveBeenCalled();

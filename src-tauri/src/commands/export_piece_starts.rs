@@ -294,6 +294,8 @@ where
         "piece-starts-prepare",
         &never_canceled,
         limits,
+        // This preparation does not read the audio gaps, so it has no progress (ADR 097).
+        |_| {},
         move |stop, stage| {
             let app_data = app_data.map_err(ExportCommandError::new)?;
             prepare_timing_with(

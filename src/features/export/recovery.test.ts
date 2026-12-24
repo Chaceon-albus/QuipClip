@@ -299,6 +299,38 @@ describe("recoverExportQueue", () => {
     expect(fixture.snapshot).toHaveBeenCalledTimes(1);
   });
 
+  it("replays a held check of the audio to the run that prepares (ADR 097)", async () => {
+    const fixture = createFixture();
+    const { recovery } = await startRecovery(fixture);
+    const check = {
+      event: "preparationProgress",
+      runId: "run-3",
+      totalUs: 100,
+    } as const;
+    fixture.emit({ ...check, seq: 13, readUs: 40 });
+    fixture.emit({ seq: 12, event: "preparing", runId: "run-3" });
+    fixture.emit({
+      seq: 11,
+      event: "finished",
+      runId: "run-2",
+      outputPath: "/out/run-2.mp4",
+      frames: 300,
+    });
+    fixture.snapshots[0]?.resolve(batchSnapshot());
+    await expect(recovery).resolves.toBe("restored");
+    expect(fixture.exportStore.getState()).toMatchObject({
+      status: "preparing",
+      runId: "run-3",
+      audioCheck: { readUs: 40, totalUs: 100 },
+    });
+
+    fixture.emit({ ...check, seq: 14, readUs: 60 });
+    expect(fixture.exportStore.getState().audioCheck).toEqual({
+      readUs: 60,
+      totalUs: 100,
+    });
+  });
+
   it("drops a held event at or below the snapshot", async () => {
     const fixture = createFixture();
     const { recovery } = await startRecovery(fixture);

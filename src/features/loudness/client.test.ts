@@ -43,6 +43,7 @@ function setup() {
   }) as unknown as InvokeFn;
   const channel: LoudnessChannel = { onmessage: () => undefined };
   const handlers = {
+    onPreparing: vi.fn<LoudnessHandlers["onPreparing"]>(),
     onProgress: vi.fn<LoudnessHandlers["onProgress"]>(),
     onEnd: vi.fn<LoudnessHandlers["onEnd"]>(),
   };
@@ -89,7 +90,11 @@ describe("the loudness client (ADR 061)", () => {
     const { started, channel, handlers, job } = setup();
     started.resolve({ jobId: 3 });
     await expect(job.started).resolves.toEqual({ jobId: 3 });
+    channel.onmessage({ type: "preparing", readUs: 3, totalUs: 4 });
+    expect(handlers.onPreparing.mock.calls).toEqual([[{ readUs: 3, totalUs: 4 }]]);
+    expect(handlers.onProgress).not.toHaveBeenCalled();
     channel.onmessage({ type: "progress", readUs: 1, totalUs: 2 });
+    expect(handlers.onPreparing).toHaveBeenCalledTimes(1);
     const end = {
       type: "end",
       status: "complete",
@@ -130,6 +135,8 @@ describe("the loudness client (ADR 061)", () => {
     started.resolve({ jobId: 9 });
     await job.started;
     expect(cancels()).toHaveLength(1);
+    channel.onmessage({ type: "preparing", readUs: 1, totalUs: 2 });
+    expect(handlers.onPreparing).not.toHaveBeenCalled();
     channel.onmessage({ type: "progress", readUs: 1, totalUs: 2 });
     expect(handlers.onProgress).not.toHaveBeenCalled();
     channel.onmessage({

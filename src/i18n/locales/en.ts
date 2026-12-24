@@ -732,6 +732,9 @@ export const en = {
     settings: "Settings",
     export: {
       preparing: "Preparing export…",
+      // The part of the preparation that reads the audio of the export to find its gaps (ADR 097).
+      // {{percent}} is a percent in the number format of the language, such as "40%".
+      checkingAudio: "Checking the audio {{percent}}",
       running: "Exporting {{percent}}",
       runningUnknown: "Exporting…",
       runningWithRemaining: "Exporting {{percent}} · {{time}} left",
@@ -1506,6 +1509,10 @@ export const en = {
       // The values of a line. {{loudness}} is the integrated loudness and {{peak}} the true
       // peak, each with one decimal place and its sign, or "—" when there is no value.
       loudnessValues: "I {{loudness}} LUFS · TP {{peak}} dBTP",
+      // While QuipClip reads the audio of the export to find its gaps, before it measures (ADR
+      // 097). {{percent}} is the part of the audio that it read, as in `measuringPercent`.
+      checkingAudio:
+        "Checking the audio ({{percent}}). You can export when the measurement ends.",
       measuring: "Measuring the audio. You can export when the measurement ends.",
       // {{percent}} is the part of the audio that QuipClip measured, as a percent in the
       // number format of the language, such as "40%".
@@ -1531,6 +1538,10 @@ export const en = {
     },
     status: {
       preparing: "Preparing export…",
+      // The part of the preparation that reads the audio of the export to find its gaps (ADR 097).
+      // The dialog shows the percent beside the first text. The second text is for a screen reader.
+      checkingAudio: "Checking the audio…",
+      checkingAudioPercent: "Checking the audio {{percent}}",
       running: "Exporting…",
       runningPercent: "Exporting {{percent}}",
       remaining: "About {{time}} left",
@@ -2054,7 +2065,12 @@ export const en = {
     // exported file has.
     replaceChangesNote: "The current subtitles have changes that you did not export.",
     recognize: "Recognize",
-    // Under the progress bar before the first progress message.
+    // Under the progress bar while QuipClip reads the audio of the video to find its gaps, before
+    // the recognition starts (ADR 097). {{percent}} is a percent in the number format of the
+    // language, such as "40%".
+    checkingAudio: "Checking the audio ({{percent}})…",
+    // Under the progress bar before the first progress message of the recognition, while
+    // `checkingAudio` does not show.
     starting: "Starting the recognition…",
     // Under the progress bar. {{done}} and {{total}} are durations of the audio, such as "1:05"
     // and "12:30".

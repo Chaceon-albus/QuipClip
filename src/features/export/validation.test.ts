@@ -152,6 +152,46 @@ describe("Export Validation & Normalization", () => {
     });
   });
 
+  describe("the progress of the check of the audio (ADR 097)", () => {
+    const event = {
+      seq: 3,
+      event: "preparationProgress",
+      runId: "run-1",
+      readUs: 40,
+      totalUs: 100,
+    };
+
+    it("accepts a done part from 0 to the total", () => {
+      expect(validateExportProgressEvent(event)).toEqual(event);
+      for (const readUs of [0, 99, 100]) {
+        expect(isExportProgressEvent({ ...event, readUs })).toBe(true);
+      }
+      expect(
+        isExportProgressEvent({
+          ...event,
+          readUs: Number.MAX_SAFE_INTEGER,
+          totalUs: Number.MAX_SAFE_INTEGER,
+        }),
+      ).toBe(true);
+    });
+
+    it("refuses a total of zero, a done part above the total, and an event with no run", () => {
+      expect(isExportProgressEvent({ ...event, readUs: 0, totalUs: 0 })).toBe(false);
+      expect(isExportProgressEvent({ ...event, readUs: 101 })).toBe(false);
+      expect(isExportProgressEvent({ ...event, runId: undefined })).toBe(false);
+    });
+
+    it("refuses a value that is not a whole number of microseconds", () => {
+      const unsafe = Number.MAX_SAFE_INTEGER + 1;
+      for (const bad of [-1, 1.5, Number.NaN, Infinity, "40", null, undefined]) {
+        expect(isExportProgressEvent({ ...event, readUs: bad })).toBe(false);
+        expect(isExportProgressEvent({ ...event, totalUs: bad })).toBe(false);
+      }
+      expect(isExportProgressEvent({ ...event, totalUs: unsafe })).toBe(false);
+      expect(isExportProgressEvent({ ...event, totalUs: 100.5 })).toBe(false);
+    });
+  });
+
   describe("the sequence number of an event", () => {
     it("accepts an event with a non-negative safe integer seq, and one without seq", () => {
       expect(

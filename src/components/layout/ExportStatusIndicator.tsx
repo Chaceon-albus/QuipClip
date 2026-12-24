@@ -72,8 +72,9 @@ const ENTRY_CLASS =
  * colon 0.45ch, and the percent sign 1.21ch. The digits, the colon and the percent sign are
  * Latin in both catalogs, so Geist draws them in `zh-CN` too.
  *
- * - The percent stops at 99 while the status is `running` (ADR 025), so "99%" is the widest
- *   value. `Intl.NumberFormat` gives "99%" in `en` and in `zh-CN`. It is 3.02ch.
+ * - The percent stops at 99 while the status is `running` (ADR 025) and during the check of the
+ *   audio (ADR 097), so "99%" is the widest value. `Intl.NumberFormat` gives "99%" in `en` and
+ *   in `zh-CN`. It is 3.02ch.
  * - The time estimate is "m:ss" below one hour (`formatRemaining`), so "59:59" is the widest
  *   value below one hour. It is 4.07ch. An estimate of one hour or more is wider and widens
  *   the slot. The line then moves once, when the estimate falls below one hour.
@@ -161,6 +162,7 @@ export function ExportStatusIndicator() {
   const exportData = useExportStore(
     useShallow((state) => ({
       status: state.status,
+      audioCheck: state.audioCheck,
       frame: state.frame,
       expectedFrames: state.expectedFrames,
       fps: state.fps,

@@ -324,9 +324,14 @@ where
         work,
         pending,
         arguments,
-    } = prepare_on_helper("frame-prepare", cancel, limits, move |stop, stage| {
-        Ok(prepare_frame(&owned, discover, probe, stop, stage))
-    })
+    } = prepare_on_helper(
+        "frame-prepare",
+        cancel,
+        limits,
+        // This preparation does not read the audio gaps, so it has no progress (ADR 097).
+        |_| {},
+        move |stop, stage| Ok(prepare_frame(&owned, discover, probe, stop, stage)),
+    )
     .map_err(supervisor_error)??;
 
     let (outcome, timed_out) = run_within_limit(

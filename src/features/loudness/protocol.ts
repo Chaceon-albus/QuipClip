@@ -13,6 +13,7 @@ import {
   LoudnessError,
   type LoudnessEnd,
   type LoudnessEndErrorCode,
+  type LoudnessPreparing,
   type LoudnessProgress,
   type LoudnessStarted,
   type LoudnessStartErrorCode,
@@ -26,11 +27,13 @@ const END_ERROR_CODES: ReadonlySet<string> = new Set<string>(
   ),
 );
 
+// The messages `preparing` and `progress` have the same keys.
 const PROGRESS_KEYS = ["readUs", "totalUs", "type"];
 const END_KEYS = ["code", "detail", "integratedLufs", "status", "truePeakDbtp", "type"];
 
 /** One channel message, sorted by its kind. */
 export type LoudnessMessage =
+  | { readonly kind: "preparing"; readonly preparing: LoudnessPreparing }
   | { readonly kind: "progress"; readonly progress: LoudnessProgress }
   | { readonly kind: "end"; readonly end: LoudnessEnd }
   | { readonly kind: "invalid" };
@@ -63,6 +66,25 @@ function stringOrNull(value: unknown): string | null | undefined {
     return null;
   }
   return typeof value === "string" ? value : undefined;
+}
+
+/**
+ * A message of the preparation, or null when the message does not have its shape: a total above 0,
+ * and a read part that is not more than the total.
+ */
+export function parseLoudnessPreparing(message: unknown): LoudnessPreparing | null {
+  if (
+    !isRecord(message) ||
+    !hasKeys(message, PROGRESS_KEYS) ||
+    message.type !== "preparing" ||
+    !isCount(message.readUs) ||
+    !isCount(message.totalUs) ||
+    message.totalUs === 0 ||
+    message.readUs > message.totalUs
+  ) {
+    return null;
+  }
+  return { readUs: message.readUs, totalUs: message.totalUs };
 }
 
 /** A progress message, or null when the message does not have its shape. */
@@ -121,6 +143,10 @@ export function parseLoudnessEnd(message: unknown): LoudnessEnd | null {
 
 /** Sorts one channel message. A message of no known shape is `invalid`. */
 export function parseLoudnessMessage(message: unknown): LoudnessMessage {
+  const preparing = parseLoudnessPreparing(message);
+  if (preparing !== null) {
+    return { kind: "preparing", preparing };
+  }
   const progress = parseLoudnessProgress(message);
   if (progress !== null) {
     return { kind: "progress", progress };

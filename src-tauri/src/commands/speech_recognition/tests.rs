@@ -1,9 +1,9 @@
 use super::*;
 use crate::commands::export::tests::{
-    first_packet_unread, no_audio_gaps, sample_preset, sample_probe_with_a_missed_audio_start,
-    sample_rate_not_read, slash_graph_file, TestDirectory,
+    check_in_two_steps, check_until_stopped, each_report, first_packet_unread, no_audio_gaps,
+    sample_preset, sample_probe_with_a_missed_audio_start, sample_rate_not_read, slash_graph_file,
+    TestDirectory,
 };
-use crate::commands::export::PreparationStageCell;
 use crate::ffmpeg::export::graph_file::AUDIO_GRAPH_FILE;
 use crate::ffmpeg::ExecutableOrigin;
 use crate::speech::apple::probe::{LocaleState, ProbeReport};
@@ -326,6 +326,10 @@ struct Recorder {
 }
 
 impl RecognitionSink for Recorder {
+    fn preparing(&self, _: &Preparing) -> bool {
+        true
+    }
+
     fn progress(&self, progress: &Progress) -> bool {
         self.progress.lock().unwrap().push(*progress);
         true
@@ -508,10 +512,71 @@ fn held() -> Held {
     }
 }
 
+/// A sink that keeps each message of the preparation, and tells whether the page is there.
+struct Preparations {
+    messages: Mutex<Vec<Preparing>>,
+    page: bool,
+}
+
+impl Preparations {
+    fn with_page(page: bool) -> Self {
+        Self {
+            messages: Mutex::default(),
+            page,
+        }
+    }
+}
+
+impl RecognitionSink for Preparations {
+    fn preparing(&self, preparing: &Preparing) -> bool {
+        self.messages.lock().unwrap().push(*preparing);
+        self.page
+    }
+
+    fn progress(&self, _: &Progress) -> bool {
+        unreachable!("the preparation sends no progress of the run")
+    }
+
+    fn end(&self, _: &EndMessage) {}
+}
+
+#[test]
+fn a_recognition_sends_the_check_of_the_audio_in_seconds() {
+    let jobs = RecognitionJobs::default();
+    let handle = jobs.begin(1).unwrap();
+    let sink = Preparations::with_page(true);
+    let prepared = prepare_and_report(&handle, &sink, each_report(), check_in_two_steps);
+    assert!(prepared.is_ok(), "{prepared:?}");
+    let preparing = |done_seconds| Preparing {
+        done_seconds,
+        total_seconds: 10.0,
+    };
+    assert_eq!(
+        *sink.messages.lock().unwrap(),
+        [preparing(0.0), preparing(4.0), preparing(10.0)]
+    );
+    assert!(!handle.is_canceled());
+}
+
+#[test]
+fn a_page_that_is_gone_during_the_check_of_the_audio_cancels_the_recognition() {
+    let jobs = RecognitionJobs::default();
+    let handle = jobs.begin(1).unwrap();
+    let sink = Preparations::with_page(false);
+    let error = prepare_and_report(&handle, &sink, each_report(), check_until_stopped).unwrap_err();
+    assert_eq!(error.code, ExportErrorCode::Canceled);
+    assert!(handle.is_canceled());
+    assert_eq!(sink.messages.lock().unwrap().len(), 1);
+}
+
 /// A sink that drops what it gets.
 struct Quiet;
 
 impl RecognitionSink for Quiet {
+    fn preparing(&self, _: &Preparing) -> bool {
+        true
+    }
+
     fn progress(&self, _: &Progress) -> bool {
         true
     }

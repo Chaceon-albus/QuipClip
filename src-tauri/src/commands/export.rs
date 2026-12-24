@@ -93,8 +93,9 @@ use crate::ffmpeg::export::{
 };
 use crate::ffmpeg::preview::PreviewWindows;
 use crate::ffmpeg::{
-    self, AudioFrames, AudioGapRead, AudioProbe, FfmpegPaths, FirstAudioPacket, LocateError,
-    MediaProbe, OutputAudioProbe, ProbeError,
+    self, AudioCheck, AudioCheckProgress, AudioFrames, AudioGapRead, AudioProbe, CheckedRanges,
+    FfmpegPaths, FirstAudioPacket, LocateError, MediaProbe, OutputAudioProbe, ProbeError,
+    SourceCheck,
 };
 use crate::flv::cache::Revision;
 use crate::flv::growth::{self, Verdict};
@@ -103,7 +104,7 @@ use crate::time::{pts_seconds, Pts, Rational};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 
@@ -581,7 +582,7 @@ impl ExportCommandError {
 /// to the run it started.
 ///
 /// Both serde attributes below are required together, exactly as in
-/// `commands::capabilities`. `rename_all` renames the six variants into the `event` tag
+/// `commands::capabilities`. `rename_all` renames the variants into the `event` tag
 /// value. `rename_all_fields` renames each variant's *fields*, and dropping it would ship
 /// `run_id` verbatim: the frontend's strict `validateExportProgressEvent` would then reject
 /// every event, and the interface would sit on "exporting" forever with no completion and no
@@ -598,6 +599,16 @@ pub enum ExportEvent {
     /// queue, or whose thread the system refused, sends only `failed`.
     Preparing {
         run_id: String,
+    },
+    /// How much of the audio the reads of the audio gaps read, while the export thread prepares the
+    /// run (ADR 097). It comes only between [`Self::Preparing`] and [`Self::Started`] or the end of
+    /// the run, and only when these reads take long ([`CHECK_REPORT_DELAY`]).
+    PreparationProgress {
+        run_id: String,
+        /// From 0 to `total_us`.
+        read_us: u64,
+        /// Above 0, and the same in each event of a run.
+        total_us: u64,
     },
     Started {
         run_id: String,
@@ -868,9 +879,12 @@ pub(super) struct PreparedPlan {
 ///    re-probe, and the two reads of [`correct_audio_probe`].
 /// 3. The assignment of the inputs ([`assign_inputs`]), which needs the time base of each source
 ///    from its re-probe.
-/// 4. A second pass over the sources: the FLV input of each source, then the read of
-///    [`read_audio_gaps`], which reads an FLV source through the slice of that input.
-/// 5. The plan, and the FLV input of each source attached to it.
+/// 4. A second pass over the sources: the FLV input of each source ([`flv_input_for`]).
+/// 5. The ranges that the read of the audio gaps of each source reads ([`gap_ranges`]), which give
+///    `stage` the total of the check of the audio (ADR 097).
+/// 6. A third pass over the sources: the read of [`read_audio_gaps`], which reads an FLV source
+///    through the slices of its FLV input.
+/// 7. The plan, and the FLV input of each source attached to it.
 ///
 /// [`prepare_export_with`] runs this function with the destination of its request. A request with
 /// no destination ([`PlanPreparation::destination`]) gets a plan that skipped the checks of the
@@ -898,8 +912,8 @@ pub(super) struct PreparedPlan {
 /// which step runs ([`PreparationStage`]). A measurement has a slot of its own (ADR 061), and its
 /// caller must bound these steps in the same way.
 ///
-/// The start of each piece needs only the plan, so [`prepare_timing_with`] gives it with the same
-/// steps less the second pass.
+/// The start of each piece needs only the plan. So [`prepare_timing_with`] gives it with three of the
+/// functions that run here: [`resolve_and_discover`], [`probe_sources`] and [`plan_request`].
 pub(super) fn prepare_plan_with<Discover, Probe, FirstPacket, RateAt, Gaps>(
     preparation: PlanPreparation<'_>,
     discover: Discover,
@@ -946,12 +960,12 @@ where
     })?;
 
     // The bounded steps run once for each source, in the order of its first piece (ADR 053), in
-    // two passes. The first pass checks the revision, re-probes, and corrects the audio of each
+    // three passes. The first pass checks the revision, re-probes, and corrects the audio of each
     // source. The inputs of the export come next: they need the time base of each source from its
     // re-probe, and the second pass needs them. That pass locates the FLV input of each source,
-    // whose slice check decodes only the slices that start an input, and reads the gaps of its
-    // audio (ADR 055). `run_export_job_with` multiplies the time limit of preparation by the
-    // number of sources (ADR 050).
+    // whose slice check decodes only the slices that start an input. The third pass reads the gaps
+    // of the audio of each source (ADR 055). `run_export_job` multiplies the time limit of
+    // preparation by the number of sources (ADR 050).
     let probed = probe_sources(
         scope,
         &resolved,
@@ -973,12 +987,15 @@ where
         .collect();
     let inputs = assign_inputs(&resolved.pieces, &time_bases).map_err(ExportCommandError::new)?;
 
-    let mut frames: Vec<AudioFrames> = Vec::with_capacity(resolved.sources.len());
+    let pieces: Vec<Vec<SegmentBoundary>> = (0..resolved.sources.len())
+        .map(|index| resolved.pieces_of(index))
+        .collect();
+
+    // The second pass.
     let mut flv_inputs: Vec<Option<FlvInput>> = Vec::with_capacity(resolved.sources.len());
     for (index, (source, source_probe)) in probed.paths.iter().zip(&probed.probes).enumerate() {
-        let pieces = resolved.pieces_of(index);
-        // After the reads of the first pass or of the source before, which can each spend tens of
-        // seconds.
+        // After the reads of the first pass or the FLV input of the source before, which can each
+        // spend tens of seconds.
         if canceled() {
             return Err(ExportCommandError::new(ExportErrorCode::Canceled));
         }
@@ -988,12 +1005,12 @@ where
         // index of the source in the order of its first piece, which is its index in the plan.
         // Each FLV source has its own head, so each one gets this input (ADR 055).
         stage.enter_for(PreparationStage::FlvInput, Some(index));
-        let flv_input = flv_input_for(
+        flv_inputs.push(flv_input_for(
             &executables.ffprobe,
             source,
             source_probe,
             SourcePieces {
-                pieces: &pieces,
+                pieces: &pieces[index],
                 inputs: &input_ordinals(&inputs, &resolved.pieces, index),
             },
             scope.streams,
@@ -1009,24 +1026,49 @@ where
             },
             preview_windows,
             cancel,
-        )?;
-        stage.enter(PreparationStage::AudioReads);
-        let audio_frames = read_audio_gaps(
-            GapReadRequest {
-                ffprobe: &executables.ffprobe,
-                source,
-                probe: source_probe,
-                pieces: &pieces,
-                streams: scope.streams,
-                flv: flv_input.as_ref().map(|flv| (flv, work.path())),
-                cancel,
-                stage,
-            },
-            file_size,
-            &mut audio_gaps,
-        )?;
-        frames.push(audio_frames);
-        flv_inputs.push(flv_input);
+        )?);
+    }
+
+    // ADR 097: the ranges of all sources, before the first read. The total of the check of the
+    // audio comes from the ranges that the reads get, and it does not change after this.
+    let gap_ranges: Vec<Option<GapRanges>> = probed
+        .probes
+        .iter()
+        .zip(&pieces)
+        .map(|(probe, pieces)| gap_ranges(probe, pieces, scope.streams))
+        .collect();
+    let check = AudioCheck::new(
+        gap_ranges
+            .iter()
+            .map(|ranges| ranges.as_ref().map(GapRanges::checked)),
+    );
+    stage.start_check(Arc::clone(&check));
+
+    // The third pass. The search for the slices of an FLV source reports no progress, so none runs
+    // between two of these reads (ADR 097).
+    let mut frames: Vec<AudioFrames> = Vec::with_capacity(resolved.sources.len());
+    for (index, (source, ranges)) in probed.paths.iter().zip(&gap_ranges).enumerate() {
+        // After the FLV input of the last source or the read of the source before.
+        if canceled() {
+            return Err(ExportCommandError::new(ExportErrorCode::Canceled));
+        }
+        stage.enter_for(PreparationStage::AudioReads, Some(index));
+        frames.push(match ranges {
+            Some(ranges) => read_audio_gaps(
+                GapReadRequest {
+                    ffprobe: &executables.ffprobe,
+                    source,
+                    ranges,
+                    flv: flv_inputs[index].as_ref().map(|flv| (flv, work.path())),
+                    cancel,
+                    stage,
+                    check: &check.source(index),
+                },
+                file_size,
+                &mut audio_gaps,
+            )?,
+            None => AudioFrames::default(),
+        });
     }
     // After the reads of the audio, which can each spend tens of seconds. A cancel that arrives as
     // the last one ends must not reach the plan, which can refuse what these reads found with a
@@ -1041,8 +1083,8 @@ where
     // reserves successfully and fails only at the rename, after the whole encode.
     let mut plan = plan_request(scope, destination, &resolved, &plan_sources, stage)?;
     for (index, flv_input) in flv_inputs.into_iter().enumerate() {
-        let pieces = resolved.pieces_of(index).len();
-        plan.sources[index].flv_input = flv_input.filter(|flv| flv.segment_offsets.len() == pieces);
+        plan.sources[index].flv_input =
+            flv_input.filter(|flv| flv.segment_offsets.len() == pieces[index].len());
     }
     let audio_channels = plan
         .audio
@@ -1242,13 +1284,14 @@ pub(super) struct TimingPreparation<'a> {
 /// Prepare the plan of a request for the timing of its pieces alone (ADR 091): their ticks, their
 /// frame counts, and the output rates.
 ///
-/// The steps are those of [`prepare_plan_with`] with no destination, less its second pass: the FLV
-/// input of each source (ADR 046) and the read of the audio gaps ([`read_audio_gaps`]). Neither
-/// changes the timing. The FLV input goes into a plan that is complete, and [`build_plan`] reads
-/// the gaps only for the cuts of the audio and their limit (its check 15) and for the decision on a
-/// copy of the audio. Without the second pass, nothing needs a work directory, so this creates
-/// none, and it writes no file. The second pass is also the slow part of preparation: the read of
-/// the gaps decodes the audio of every piece.
+/// This runs three functions of [`prepare_plan_with`], with no destination:
+/// [`resolve_and_discover`], [`probe_sources`] and [`plan_request`]. It leaves out the assignment of
+/// the inputs (ADR 055), the FLV input of each source (ADR 046), and the ranges and the read of the
+/// audio gaps ([`read_audio_gaps`]). None of them changes the timing. The inputs and the FLV inputs
+/// are for the commands, and [`build_plan`] reads the gaps only for the cuts of the audio and their
+/// limit (its check 15) and for the decision on a copy of the audio. Without these steps, nothing
+/// needs a work directory, so this creates none, and it writes no file. The read of the gaps is also
+/// the slow part of preparation: it decodes the audio of every piece.
 ///
 /// So this gives the plan that [`prepare_plan_with`] gives for the same scope, with two
 /// differences:
@@ -1586,15 +1629,38 @@ where
 struct GapReadRequest<'a> {
     ffprobe: &'a Path,
     source: &'a Path,
-    probe: &'a MediaProbe,
-    /// The pieces of the source, in the units of its probe.
-    pieces: &'a [SegmentBoundary],
-    streams: ExportStreams,
+    /// The stream and the ranges of the read.
+    ranges: &'a GapRanges,
     /// The FLV input of the source and the work directory that holds its head.
     flv: Option<(&'a FlvInput, &'a Path)>,
     cancel: &'a AtomicBool,
     /// The cell that gives the read its time and that the watchdog reads it from.
     stage: &'a PreparationStageCell,
+    /// Where the read stores how far it came (ADR 097).
+    check: &'a SourceCheck,
+}
+
+/// What the read of the audio gaps of one source reads ([`gap_ranges`]).
+#[derive(Debug, PartialEq, Eq)]
+struct GapRanges {
+    /// The absolute index of the audio stream.
+    stream_index: u32,
+    sample_rate: u32,
+    /// One range for each piece of the source, in the order of the pieces, in seconds on the
+    /// timeline of the container, as [`AudioGapRead::ranges`] takes them.
+    ranges: Vec<(Option<Rational>, Rational)>,
+    /// The start of the container, as the plan reads it.
+    container_start: Rational,
+}
+
+impl GapRanges {
+    /// The ranges as the check of the audio counts them (ADR 097).
+    fn checked(&self) -> CheckedRanges<'_> {
+        CheckedRanges {
+            ranges: &self.ranges,
+            container_start: self.container_start,
+        }
+    }
 }
 
 /// The size of `path` in bytes, or `None` when the file system does not give it.
@@ -1602,28 +1668,73 @@ fn file_size(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|metadata| metadata.len())
 }
 
-/// Read the gaps inside the audio stream of one source of an export inside its pieces, for the
-/// cuts of the plan and its bound on the long gaps that get no cut (ADR 014 measurement 28, ADR
-/// 096).
+/// The ranges of one source of an export that [`read_audio_gaps`] reads, or `None` when the export
+/// reads no gaps of that source. `pieces` are the pieces of the source, in the units of `probe`.
 ///
 /// The read runs when the export writes audio from a stream that holds packets and has a sample
-/// rate. Otherwise no chain reads the stream, or the plan refuses the audio, and the answer is
-/// empty. The answer is empty as well when the plan refuses the segments: none, more than
-/// [`MAX_EXPORT_PIECES`], a boundary that is not a time, or an In point that is not before its
-/// Out point. The ranges of the read are in seconds on the timeline of the container, which is the
-/// timeline of `-copyts`. Each is a segment and the [`SEEK_MARGIN_SECONDS`] in front of it, where
-/// the input seek of the export starts too. The Matroska demuxer leaves out the audio frame that
-/// holds the seek point, and a decoder can drop its first frame after a seek. With the margin, that
-/// frame lies in front of the segment (ADR 096). The export gives an input no seek when the margin
-/// reaches the start of the container ([`input_seek_seconds`]), and the range then has no start.
-/// A seek there can give a frame that the export does not decode, such as the priming frame of AAC
-/// in Matroska.
+/// rate. Otherwise no chain reads the stream, or the plan refuses the audio. There is no read as well
+/// when the plan refuses the segments: none, more than [`MAX_EXPORT_PIECES`], a boundary that is not
+/// a time, or an In point that is not before its Out point.
+///
+/// The ranges are in seconds on the timeline of the container, which is the timeline of `-copyts`.
+/// Each is a segment and the [`SEEK_MARGIN_SECONDS`] in front of it, where the input seek of the
+/// export starts too. The Matroska demuxer leaves out the audio frame that holds the seek point, and
+/// a decoder can drop its first frame after a seek. With the margin, that frame lies in front of the
+/// segment (ADR 096). The export gives an input no seek when the margin reaches the start of the
+/// container ([`input_seek_seconds`]), and the range then has no start. A seek there can give a
+/// frame that the export does not decode, such as the priming frame of AAC in Matroska.
+fn gap_ranges(
+    probe: &MediaProbe,
+    pieces: &[SegmentBoundary],
+    streams: ExportStreams,
+) -> Option<GapRanges> {
+    let audio = probe
+        .audio
+        .as_ref()
+        .filter(|audio| streams.writes_audio() && !audio.holds_no_packets)?;
+    let sample_rate = audio.sample_rate?;
+    if pieces.is_empty() || pieces.len() > MAX_EXPORT_PIECES {
+        return None;
+    }
+    // As the plan reads a container without a start time.
+    let container_start = probe
+        .format_start_time
+        .unwrap_or_else(|| Rational::new(0, 1).expect("0/1 always reduces to a valid Rational"));
+    let ranges = pieces
+        .iter()
+        .map(|segment| {
+            let start = pts_seconds(segment.in_pts, probe.video_time_base)?;
+            let end = pts_seconds(segment.out_pts, probe.video_time_base)?;
+            if start >= end {
+                return None;
+            }
+            let start = match input_seek_seconds(start, container_start)? {
+                Some(seek) => Some(seek.add(container_start)?),
+                None => None,
+            };
+            Some((start, end))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(GapRanges {
+        stream_index: audio.index,
+        sample_rate,
+        ranges,
+        container_start,
+    })
+}
+
+/// Read the gaps inside the audio stream of one source of an export inside its pieces, for the
+/// cuts of the plan and its bound on the long gaps that get no cut (ADR 014 measurement 28, ADR
+/// 096). [`gap_ranges`] gives the ranges of the read.
 ///
 /// The read decodes the audio of its ranges, which can be the whole file, so its time grows with
 /// the size of the file ([`GapReadClock::limit`], ADR 096). The size is that of the slices when the
 /// read opens the slices of an FLV input, because they stop there also when the file grows (ADR
 /// 058), and `size_of` gives it for each other source. While the read runs, the clock of
 /// [`GapReadRequest::stage`] runs, so the limit of preparation does not count that time.
+///
+/// While the read runs, it stores in [`GapReadRequest::check`] how far it came. When it ended, also
+/// with a failure, the check counts all of its ranges as read (ADR 097).
 ///
 /// A failure of the read does not fail the export. A read that cannot start, exits unsuccessfully,
 /// writes an answer that does not parse, or times out gives no gaps, and the reason goes to the
@@ -1647,58 +1758,25 @@ where
     let GapReadRequest {
         ffprobe,
         source,
-        probe,
-        pieces,
-        streams,
+        ranges,
         flv,
         cancel,
         stage,
+        check,
     } = request;
-    let Some((audio, sample_rate)) = probe
-        .audio
-        .as_ref()
-        .filter(|audio| streams.writes_audio() && !audio.holds_no_packets)
-        .and_then(|audio| Some((audio, audio.sample_rate?)))
-    else {
-        return Ok(AudioFrames::default());
-    };
-    if pieces.is_empty() || pieces.len() > MAX_EXPORT_PIECES {
-        return Ok(AudioFrames::default());
-    }
-    // As the plan reads a container without a start time.
-    let container_start = probe
-        .format_start_time
-        .unwrap_or_else(|| Rational::new(0, 1).expect("0/1 always reduces to a valid Rational"));
-    let ranges: Option<Vec<(Option<Rational>, Rational)>> = pieces
-        .iter()
-        .map(|segment| {
-            let start = pts_seconds(segment.in_pts, probe.video_time_base)?;
-            let end = pts_seconds(segment.out_pts, probe.video_time_base)?;
-            if start >= end {
-                return None;
-            }
-            let start = match input_seek_seconds(start, container_start)? {
-                Some(seek) => Some(seek.add(container_start)?),
-                None => None,
-            };
-            Some((start, end))
-        })
-        .collect();
-    let Some(ranges) = ranges else {
-        return Ok(AudioFrames::default());
-    };
     let canceled = || cancel.load(std::sync::atomic::Ordering::SeqCst);
     if canceled() {
         return Err(ExportCommandError::new(ExportErrorCode::Canceled));
     }
     let mut read = AudioGapRead {
-        stream_index: audio.index,
-        sample_rate,
-        ranges: &ranges,
+        stream_index: ranges.stream_index,
+        sample_rate: ranges.sample_rate,
+        ranges: &ranges.ranges,
         min_gap: Rational::new(AUDIO_FILL_MIN_GAP_MILLISECONDS, 1000)
             .expect("AUDIO_FILL_MIN_GAP_MILLISECONDS/1000 always reduces to a valid Rational"),
         flv,
         timeout: ffmpeg::PROBE_TIMEOUT,
+        check,
     };
     let size = match read.slices() {
         Some((flv, _)) => Some(flv.source_size),
@@ -1712,6 +1790,7 @@ where
         read.timeout = running.limit;
         audio_gaps(ffprobe, source, &read, cancel)
     };
+    check.end();
     match answer {
         Ok(frames) => Ok(frames),
         Err(ProbeError::Canceled) => Err(ExportCommandError::new(ExportErrorCode::Canceled)),
@@ -2321,8 +2400,18 @@ pub(crate) const PREPARATION_CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// preparation that ends.
 pub(crate) const PREPARATION_POLL: Duration = Duration::from_millis(50);
 
-/// The time limits of the watchdog of [`run_export_job_with`]. Production uses
-/// [`PreparationLimits::PRODUCTION`]. The tests use limits of milliseconds.
+/// The time that the reads of the audio gaps of a preparation take together before the export thread
+/// sends the first report of the check of the audio. So a short preparation sends none (ADR 097).
+const CHECK_REPORT_DELAY: Duration = Duration::from_secs(1);
+
+/// The least time between two reports of the check of the audio, as for the progress of the
+/// measurement of loudness (ADR 061). So at most 4 reports go out each second, with one exception:
+/// the last report of a preparation that succeeds does not wait, and it can go out at once after
+/// another one (ADR 097).
+const CHECK_REPORT_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The time limits of the watchdog of [`run_export_job_with`], and the times of its reports.
+/// Production uses [`PreparationLimits::PRODUCTION`]. The tests use times of milliseconds.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PreparationLimits {
     /// See [`PREPARATION_TIMEOUT`].
@@ -2331,6 +2420,10 @@ pub(super) struct PreparationLimits {
     grace: Duration,
     /// See [`PREPARATION_POLL`].
     poll: Duration,
+    /// See [`CHECK_REPORT_DELAY`].
+    report_delay: Duration,
+    /// See [`CHECK_REPORT_INTERVAL`].
+    report_interval: Duration,
 }
 
 impl PreparationLimits {
@@ -2338,6 +2431,8 @@ impl PreparationLimits {
         timeout: PREPARATION_TIMEOUT,
         grace: PREPARATION_CANCEL_GRACE,
         poll: PREPARATION_POLL,
+        report_delay: CHECK_REPORT_DELAY,
+        report_interval: CHECK_REPORT_INTERVAL,
     };
 
     /// Limits of a test of another command that runs [`prepare_on_helper`], such as Export Frame
@@ -2348,6 +2443,7 @@ impl PreparationLimits {
             timeout,
             grace,
             poll,
+            ..Self::PRODUCTION
         }
     }
 
@@ -2375,8 +2471,9 @@ pub(super) enum PreparationStage {
     RevisionCheck = 1,
     /// The re-probe of the source, with the correction of an FLV file that follows it.
     ReProbe = 2,
-    /// The reads of the audio: the first packet and the sample rate before the FLV input
-    /// ([`correct_audio_probe`]), and the audio gaps after it ([`read_audio_gaps`]).
+    /// The reads of the audio: the first packet and the sample rate before the FLV input of any
+    /// source ([`correct_audio_probe`]), and the audio gaps after the FLV input of every source
+    /// ([`read_audio_gaps`]).
     AudioReads = 3,
     /// The FLV input: the locate of the slices, the write of the head, and the check of the
     /// slices ([`flv_input_for`]).
@@ -2509,10 +2606,14 @@ impl Drop for RunningGapRead<'_> {
 ///
 /// The clock lives behind a lock, so the export thread sees the start of a read together with its
 /// limit, and it counts a read that ends in that moment once.
+///
+/// The check of the audio is there from the moment in which the ranges of all sources are known. The
+/// reads store how far they came in it, and the export thread sends that (ADR 097).
 #[derive(Debug, Default)]
 pub(super) struct PreparationStageCell {
     stage: AtomicUsize,
     gap_reads: Mutex<GapReadClock>,
+    check: OnceLock<Arc<AudioCheck>>,
 }
 
 /// The bits of [`PreparationStageCell`] that hold the stage.
@@ -2589,6 +2690,19 @@ impl PreparationStageCell {
         self.gap_reads().time(Instant::now())
     }
 
+    /// Record the check of the audio of this preparation, before the first read of the audio gaps.
+    /// A preparation has one check, so a second call changes nothing.
+    fn start_check(&self, check: Arc<AudioCheck>) {
+        let set = self.check.set(check);
+        debug_assert!(set.is_ok(), "a preparation has one check of the audio");
+    }
+
+    /// How much of the audio the reads of the audio gaps read, or `None` before the ranges are known
+    /// and for a preparation that reads no audio for its gaps.
+    fn check_progress(&self) -> Option<AudioCheckProgress> {
+        self.check.get()?.progress()
+    }
+
     /// The stage that runs now. A cell that no step set yet reads as [`PreparationStage::Discovery`].
     #[cfg(test)]
     fn current(&self) -> PreparationStage {
@@ -2624,6 +2738,7 @@ fn run_export_job(app: &tauri::AppHandle, slot: ExportSlot, job: ExportJob) {
     run_export_job_with(
         slot,
         PreparationLimits::PRODUCTION.for_sources(job.request.sources.len()),
+        |progress| emit_event(app, preparation_event(&run_id, progress)),
         move |cancel, stage| {
             // This runs on the helper thread, which owns the job. `cancel` is the stop flag of
             // the helper, which the watchdog sets on a cancel of the run and at the deadline. The
@@ -2689,23 +2804,28 @@ fn run_export_job(app: &tauri::AppHandle, slot: ExportSlot, job: ExportJob) {
 /// - The cancel flag is read once more after preparation passed its own checks. A cancel there
 ///   drops the prepared export, whose guards delete the temporary file and remove the work
 ///   directory, and then reports `canceled`.
+/// - `report` gets the progress of the check of the audio while preparation runs, on this thread
+///   ([`CheckReporter`], ADR 097). It gets nothing after a cancel, a failure or the timeout, and
+///   nothing after `run` or `fail` is called.
 /// - Every report comes before the slot is released, because the slot is dropped when this
 ///   function returns. A free slot therefore means that the guards of the run have finished,
 ///   which the wait at an application quit relies on (ADR 017). An abandoned helper is the
 ///   exception: its late answer drops on its own thread, after the release.
-fn run_export_job_with<Prepare, Run, Fail>(
+fn run_export_job_with<Report, Prepare, Run, Fail>(
     slot: ExportSlot,
     limits: PreparationLimits,
+    report: Report,
     prepare: Prepare,
     run: Run,
     fail: Fail,
 ) where
+    Report: FnMut(AudioCheckProgress),
     Prepare: FnOnce(&AtomicBool, &PreparationStageCell) -> PreparationAnswer + Send + 'static,
     Run: FnOnce(ExportSlot, PreparedExport),
     Fail: FnOnce(ExportCommandError),
 {
     let cancel = slot.cancel_flag();
-    match prepare_on_helper("export-prepare", &cancel, limits, prepare) {
+    match prepare_on_helper("export-prepare", &cancel, limits, report, prepare) {
         Ok(prepared) => run(slot, prepared),
         Err(error) => fail(error),
     }
@@ -2718,14 +2838,19 @@ fn run_export_job_with<Prepare, Run, Fail>(
 /// before the call starts no helper, a cancel or the timeout ends the wait after the grace, an
 /// abandoned helper drops its late answer on its own thread, and a cancel that comes after an
 /// answer drops that answer. Every failure is the error that the caller reports.
-pub(super) fn prepare_on_helper<T, Prepare>(
+///
+/// `report` gets the progress of the check of the audio on this thread, while `prepare` runs
+/// ([`CheckReporter`], ADR 097). A preparation that reads no audio gaps never calls it.
+pub(super) fn prepare_on_helper<T, Report, Prepare>(
     name: &str,
     cancel: &AtomicBool,
     limits: PreparationLimits,
+    report: Report,
     prepare: Prepare,
 ) -> Result<T, ExportCommandError>
 where
     T: Send + 'static,
+    Report: FnMut(AudioCheckProgress),
     Prepare: FnOnce(&AtomicBool, &PreparationStageCell) -> Result<T, ExportCommandError>
         + Send
         + 'static,
@@ -2762,7 +2887,8 @@ where
             error.to_string(),
         ));
     }
-    let answer = watch_preparation(&receiver, cancel, &stop, &stage, limits);
+    let reporter = CheckReporter::new(limits, report);
+    let answer = watch_preparation(&receiver, cancel, &stop, &stage, limits, reporter);
     // Before the report, so the send of an abandoned helper fails from now on.
     drop(receiver);
     let prepared = answer?;
@@ -2773,14 +2899,78 @@ where
     Ok(prepared)
 }
 
-/// Wait for the answer of the helper thread of preparation, within `limits`. See
-/// [`run_export_job_with`] for the rules.
-fn watch_preparation<T>(
+/// Sends the progress of the check of the audio from the thread that watches the preparation (ADR
+/// 097). The threads that read the audio only store it, so a slow page never holds a read.
+///
+/// - The first report goes when the reads of the audio gaps took
+///   [`PreparationLimits::report_delay`] together, also when their value is 0.
+/// - After it, a report goes when the value changed, and at least
+///   [`PreparationLimits::report_interval`] after the last one.
+/// - When the preparation succeeds after a first report, the last report has the total. It goes at
+///   once and only when no report had the total before.
+///
+/// `report` does not hold the watch. `AppHandle::emit` and a Tauri channel only put the message in
+/// the queue of the main thread, and they do not wait for the page ([`ExportJournal`], "The lock").
+/// The watching thread looks for a Stop in front of each report. A report that is on its way when the
+/// Stop comes can still arrive.
+struct CheckReporter<Report> {
+    limits: PreparationLimits,
+    report: Report,
+    /// The last report, and the time after it was sent.
+    last: Option<(AudioCheckProgress, Instant)>,
+}
+
+impl<Report: FnMut(AudioCheckProgress)> CheckReporter<Report> {
+    fn new(limits: PreparationLimits, report: Report) -> Self {
+        Self {
+            limits,
+            report,
+            last: None,
+        }
+    }
+
+    /// Send the progress in `stage` when a report is due.
+    fn poll(&mut self, stage: &PreparationStageCell) {
+        let Some(progress) = stage.check_progress() else {
+            return;
+        };
+        let due = match &self.last {
+            None => stage.gap_read_time() >= self.limits.report_delay,
+            Some((sent, at)) => *sent != progress && at.elapsed() >= self.limits.report_interval,
+        };
+        if due {
+            self.send(progress);
+        }
+    }
+
+    /// Send the last report of a preparation that succeeded.
+    fn succeeded(&mut self) {
+        if let Some((sent, _)) = self.last {
+            if sent.read_us < sent.total_us {
+                self.send(AudioCheckProgress {
+                    read_us: sent.total_us,
+                    ..sent
+                });
+            }
+        }
+    }
+
+    fn send(&mut self, progress: AudioCheckProgress) {
+        (self.report)(progress);
+        self.last = Some((progress, Instant::now()));
+    }
+}
+
+/// Wait for the answer of the helper thread of preparation, within `limits`, and send the progress
+/// of the check of the audio through `reporter` meanwhile. See [`run_export_job_with`] for the
+/// rules.
+fn watch_preparation<T, Report: FnMut(AudioCheckProgress)>(
     receiver: &std::sync::mpsc::Receiver<Result<T, ExportCommandError>>,
     cancel: &AtomicBool,
     stop: &AtomicBool,
     stage: &PreparationStageCell,
     limits: PreparationLimits,
+    mut reporter: CheckReporter<Report>,
 ) -> Result<T, ExportCommandError> {
     use std::sync::mpsc::RecvTimeoutError;
 
@@ -2792,7 +2982,13 @@ fn watch_preparation<T>(
             Ok(Err(_)) if cancel.load(Ordering::SeqCst) => {
                 return Err(ExportCommandError::new(ExportErrorCode::Canceled))
             }
-            Ok(answer) => return answer,
+            Ok(answer) => {
+                // No report after a cancel, also when it comes in the poll of the answer.
+                if answer.is_ok() && !cancel.load(Ordering::SeqCst) {
+                    reporter.succeeded();
+                }
+                return answer;
+            }
             // The helper always sends before it ends, so this means that it ended without an
             // answer. It is reported, as a panic is.
             Err(RecvTimeoutError::Disconnected) => {
@@ -2819,6 +3015,8 @@ fn watch_preparation<T>(
                 running,
             ));
         }
+        // After the cancel and the limit, so neither gets a report behind it.
+        reporter.poll(stage);
     }
 }
 
@@ -3330,6 +3528,16 @@ fn map_reprobe_error(error: ProbeError) -> ExportCommandError {
     }
 }
 
+/// The event that reports `progress`, the progress of the check of the audio, for the run `run_id`
+/// (ADR 097).
+fn preparation_event(run_id: &str, progress: AudioCheckProgress) -> ExportEvent {
+    ExportEvent::PreparationProgress {
+        run_id: run_id.to_owned(),
+        read_us: progress.read_us,
+        total_us: progress.total_us,
+    }
+}
+
 fn emit_failed(app: &tauri::AppHandle, run_id: &str, error: ExportCommandError) {
     emit_event(app, failed_event(run_id, error));
 }
@@ -3801,6 +4009,7 @@ pub(crate) mod tests {
                     min_gap: Rational::new(1, 100).unwrap(),
                     flv,
                     timeout: ffmpeg::PROBE_TIMEOUT,
+                    check: &SourceCheck::alone(&ranges.map(|(start, end)| (Some(start), end))),
                 },
                 &AtomicBool::new(false),
             )
@@ -6737,20 +6946,27 @@ pub(crate) mod tests {
             &AtomicBool,
         ) -> Result<AudioFrames, ProbeError>,
     ) -> Result<AudioFrames, ExportCommandError> {
+        let ranges = gap_ranges(
+            &sample_probe_with_audio(),
+            &[SegmentBoundary {
+                source: 0,
+                in_pts: Pts::new(0),
+                out_pts: Pts::new(90_000),
+            }],
+            ExportStreams::VideoAndAudio,
+        )
+        .unwrap();
+        let check = AudioCheck::new([Some(ranges.checked())]);
+        stage.start_check(Arc::clone(&check));
         read_audio_gaps(
             GapReadRequest {
                 ffprobe: Path::new("ffprobe"),
                 source,
-                probe: &sample_probe_with_audio(),
-                pieces: &[SegmentBoundary {
-                    source: 0,
-                    in_pts: Pts::new(0),
-                    out_pts: Pts::new(90_000),
-                }],
-                streams: ExportStreams::VideoAndAudio,
+                ranges: &ranges,
                 flv,
                 cancel,
                 stage,
+                check: &check.source(0),
             },
             size_of,
             audio_gaps,
@@ -6811,26 +7027,9 @@ pub(crate) mod tests {
                     out_pts: Pts::new(end * 9_000),
                 })
                 .collect();
-            let ranges = RefCell::new(Vec::new());
-            read_audio_gaps(
-                GapReadRequest {
-                    ffprobe: Path::new("ffprobe"),
-                    source: Path::new("source.mp4"),
-                    probe: &probe,
-                    pieces: &pieces,
-                    streams: ExportStreams::VideoAndAudio,
-                    flv: None,
-                    cancel: &AtomicBool::new(false),
-                    stage: &PreparationStageCell::default(),
-                },
-                |_| None,
-                |_, _, read, _| {
-                    *ranges.borrow_mut() = read.ranges.to_vec();
-                    Ok(AudioFrames::default())
-                },
-            )
-            .unwrap();
-            ranges.into_inner()
+            gap_ranges(&probe, &pieces, ExportStreams::VideoAndAudio)
+                .unwrap()
+                .ranges
         };
         let tenths = |tenths| Rational::new(tenths, 10).unwrap();
         let ten = Some(tenths(100));
@@ -7717,6 +7916,7 @@ pub(crate) mod tests {
         timeout: Duration::from_secs(600),
         grace: Duration::from_secs(30),
         poll: Duration::from_secs(10),
+        ..PreparationLimits::PRODUCTION
     };
 
     /// Wait until `path` is gone, for at most five seconds, and tell whether it went.
@@ -7741,6 +7941,7 @@ pub(crate) mod tests {
         run_export_job_with(
             slot,
             NO_LIMIT_REACHED,
+            |_| {},
             |_, _| Err(ExportCommandError::new(ExportErrorCode::SourceNotFound)),
             |_, _| ran.set(true),
             |error| {
@@ -7783,6 +7984,425 @@ pub(crate) mod tests {
         );
     }
 
+    // -- the progress of the check of the audio (ADR 097) ----------------------------------------
+
+    /// Limits that send each new value of the check of the audio at the next poll.
+    pub(in crate::commands) fn each_report() -> PreparationLimits {
+        PreparationLimits {
+            timeout: Duration::from_secs(60),
+            grace: Duration::from_secs(30),
+            poll: Duration::from_millis(1),
+            report_delay: Duration::ZERO,
+            report_interval: Duration::ZERO,
+        }
+    }
+
+    /// Start the check of one source with one range of 10 s.
+    fn check_of_ten_seconds(stage: &PreparationStageCell) -> SourceCheck {
+        let check = AudioCheck::new([Some(CheckedRanges {
+            ranges: &[(None, Rational::new(10, 1).unwrap())],
+            container_start: Rational::new(0, 1).unwrap(),
+        })]);
+        stage.start_check(Arc::clone(&check));
+        check.source(0)
+    }
+
+    /// Long enough for some polls of [`each_report`], also on a loaded machine.
+    const SOME_POLLS: Duration = Duration::from_millis(200);
+
+    /// A preparation whose check reads 4 s of 10 s, and then ends. With [`each_report`], its reports
+    /// are 0 s, 4 s and 10 s.
+    pub(in crate::commands) fn check_in_two_steps(
+        _: &AtomicBool,
+        stage: &PreparationStageCell,
+    ) -> Result<(), ExportCommandError> {
+        let check = check_of_ten_seconds(stage);
+        std::thread::sleep(SOME_POLLS);
+        check.read_to(4);
+        std::thread::sleep(SOME_POLLS);
+        check.end();
+        Ok(())
+    }
+
+    /// A preparation whose check starts and goes on when the stop flag comes.
+    pub(in crate::commands) fn check_until_stopped(
+        stop: &AtomicBool,
+        stage: &PreparationStageCell,
+    ) -> Result<(), ExportCommandError> {
+        let check = check_of_ten_seconds(stage);
+        let stopped = hang(stop);
+        check.read_to(4);
+        std::thread::sleep(Duration::from_millis(20));
+        check.end();
+        stopped
+    }
+
+    /// Run `prepare` on a helper with `limits`, and give its answer and the read part of each report
+    /// in microseconds, with its time. Each report has the total of [`check_of_ten_seconds`].
+    fn reports_of(
+        limits: PreparationLimits,
+        cancel: &AtomicBool,
+        prepare: impl FnOnce(&AtomicBool, &PreparationStageCell) -> Result<(), ExportCommandError>
+            + Send
+            + 'static,
+    ) -> (Result<(), ExportCommandError>, Vec<(u64, Instant)>) {
+        let mut reports = Vec::new();
+        let answer = prepare_on_helper(
+            "check-test",
+            cancel,
+            limits,
+            |progress| {
+                assert_eq!(progress.total_us, 10_000_000);
+                reports.push((progress.read_us, Instant::now()));
+            },
+            prepare,
+        );
+        (answer, reports)
+    }
+
+    fn values(reports: &[(u64, Instant)]) -> Vec<u64> {
+        reports.iter().map(|&(read, _)| read).collect()
+    }
+
+    #[test]
+    fn the_reports_of_the_check_start_after_one_second_and_come_four_times_a_second() {
+        let limits = PreparationLimits::PRODUCTION.for_sources(3);
+        assert_eq!(limits.report_delay, Duration::from_secs(1));
+        assert_eq!(limits.report_interval, Duration::from_millis(250));
+        assert_eq!(limits.poll, Duration::from_millis(50));
+    }
+
+    #[test]
+    fn a_check_reports_each_new_value_once_and_ends_at_the_total() {
+        let (answer, reports) =
+            reports_of(each_report(), &AtomicBool::new(false), check_in_two_steps);
+        assert!(answer.is_ok(), "{answer:?}");
+        assert_eq!(values(&reports), [0, 4_000_000, 10_000_000]);
+    }
+
+    #[test]
+    fn a_check_whose_total_was_reported_reports_it_once() {
+        let (answer, reports) = reports_of(each_report(), &AtomicBool::new(false), |_, stage| {
+            let check = check_of_ten_seconds(stage);
+            check.end();
+            // The preparation goes on behind the reads.
+            std::thread::sleep(SOME_POLLS);
+            Ok(())
+        });
+        assert!(answer.is_ok(), "{answer:?}");
+        assert_eq!(values(&reports).last(), Some(&10_000_000));
+        assert_eq!(
+            values(&reports)
+                .iter()
+                .filter(|&&read| read == 10_000_000)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_check_reports_nothing_before_its_reads_took_the_delay_together() {
+        // The read takes 200 ms, far below the delay.
+        let limits = PreparationLimits {
+            report_delay: Duration::from_secs(5),
+            ..each_report()
+        };
+        let prepare = |_: &AtomicBool, stage: &PreparationStageCell| {
+            let check = check_of_ten_seconds(stage);
+            {
+                let _read = stage.start_gap_read(Duration::from_secs(60));
+                check.read_to(4);
+                std::thread::sleep(SOME_POLLS);
+            }
+            check.end();
+            Ok(())
+        };
+        let (answer, reports) = reports_of(limits, &AtomicBool::new(false), prepare);
+        assert!(answer.is_ok(), "{answer:?}");
+        assert_eq!(values(&reports), [] as [u64; 0]);
+    }
+
+    #[test]
+    fn the_first_report_counts_the_time_of_the_reads_and_not_of_the_steps_between_them() {
+        // Each read is shorter than the delay, and the two together are longer. A read counts for at
+        // most its limit, so a loaded machine cannot make one longer than the delay.
+        let read_limit = Duration::from_millis(200);
+        let limits = PreparationLimits {
+            report_delay: Duration::from_millis(300),
+            ..each_report()
+        };
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let helper_reports = Arc::clone(&reports);
+        let answer = prepare_on_helper(
+            "check-test",
+            &AtomicBool::new(false),
+            limits,
+            |progress| reports.lock().unwrap().push(progress.read_us),
+            move |_, stage| {
+                let check = check_of_ten_seconds(stage);
+                check.read_to(1);
+                {
+                    let _read = stage.start_gap_read(read_limit);
+                    std::thread::sleep(read_limit);
+                }
+                // A step between two reads, longer than the delay.
+                std::thread::sleep(Duration::from_millis(350));
+                check.read_to(4);
+                let _read = stage.start_gap_read(read_limit);
+                // The second read goes on until the first report, also on a loaded machine.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while helper_reports.lock().unwrap().is_empty() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            },
+        );
+        assert!(answer.is_ok(), "{answer:?}");
+        assert_eq!(*reports.lock().unwrap(), [4_000_000, 10_000_000]);
+    }
+
+    #[test]
+    fn two_reports_of_a_check_have_the_interval_between_them_and_the_last_one_does_not_wait() {
+        let limits = PreparationLimits {
+            report_interval: Duration::from_millis(60),
+            ..each_report()
+        };
+        let (answer, reports) = reports_of(limits, &AtomicBool::new(false), |_, stage| {
+            let check = check_of_ten_seconds(stage);
+            for second in 0..9 {
+                check.read_to(second);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Ok(())
+        });
+        assert!(answer.is_ok(), "{answer:?}");
+        let read = values(&reports);
+        assert!(read.len() >= 3, "{read:?}");
+        assert!(read.windows(2).all(|pair| pair[0] < pair[1]), "{read:?}");
+        assert_eq!(read.last(), Some(&10_000_000));
+        for pair in reports[..reports.len() - 1].windows(2) {
+            let between = pair[1].1.duration_since(pair[0].1);
+            assert!(between >= limits.report_interval, "{between:?}");
+        }
+
+        // The interval of ten minutes keeps each value behind the first one back, but not the last.
+        let limits = PreparationLimits {
+            report_interval: Duration::from_secs(600),
+            ..each_report()
+        };
+        let (answer, reports) = reports_of(limits, &AtomicBool::new(false), check_in_two_steps);
+        assert!(answer.is_ok(), "{answer:?}");
+        assert_eq!(values(&reports), [0, 10_000_000]);
+    }
+
+    #[test]
+    fn a_check_with_nothing_to_read_reports_nothing() {
+        for with_check in [false, true] {
+            let answer = prepare_on_helper(
+                "check-test",
+                &AtomicBool::new(false),
+                each_report(),
+                |progress| panic!("no report expected: {progress:?}"),
+                move |_, stage| {
+                    if with_check {
+                        stage.start_check(AudioCheck::new([None, None]));
+                    }
+                    let _read = stage.start_gap_read(Duration::from_secs(60));
+                    std::thread::sleep(Duration::from_millis(50));
+                    Ok(())
+                },
+            );
+            assert!(answer.is_ok(), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_stop_a_failure_and_the_timeout_of_the_preparation_end_the_reports() {
+        // The check goes on in the grace, and it even ends there.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let helper_cancel = Arc::clone(&cancel);
+        let (answer, reports) = reports_of(each_report(), &cancel, move |stop, stage| {
+            let check = check_of_ten_seconds(stage);
+            std::thread::sleep(SOME_POLLS);
+            helper_cancel.store(true, Ordering::SeqCst);
+            let _ = hang(stop);
+            check.read_to(4);
+            std::thread::sleep(Duration::from_millis(20));
+            check.end();
+            std::thread::sleep(Duration::from_millis(20));
+            Ok(())
+        });
+        assert_eq!(answer.unwrap_err().code, ExportErrorCode::Canceled);
+        assert_eq!(values(&reports), [0]);
+
+        let limits = PreparationLimits {
+            timeout: SOME_POLLS,
+            ..each_report()
+        };
+        let (answer, reports) = reports_of(limits, &AtomicBool::new(false), |stop, stage| {
+            let check = check_of_ten_seconds(stage);
+            let _ = hang(stop);
+            check.end();
+            Ok(())
+        });
+        assert_timed_out(answer);
+        assert_eq!(values(&reports), [0]);
+
+        let limits = PreparationLimits {
+            report_interval: Duration::from_secs(600),
+            ..each_report()
+        };
+        let (answer, reports) = reports_of(limits, &AtomicBool::new(false), |_, stage| {
+            let check = check_of_ten_seconds(stage);
+            std::thread::sleep(SOME_POLLS);
+            check.end();
+            Err(ExportCommandError::new(ExportErrorCode::NoSegments))
+        });
+        assert_eq!(answer.unwrap_err().code, ExportErrorCode::NoSegments);
+        assert_eq!(values(&reports), [0]);
+    }
+
+    #[test]
+    fn a_stop_that_comes_in_the_poll_of_the_answer_gets_no_last_report() {
+        let reports_with = |canceled: bool| {
+            let stage = PreparationStageCell::default();
+            check_of_ten_seconds(&stage);
+            let reports = RefCell::new(Vec::new());
+            let mut reporter = CheckReporter::new(each_report(), |progress: AudioCheckProgress| {
+                reports.borrow_mut().push(progress.read_us);
+            });
+            reporter.poll(&stage);
+            // The answer is there before the first poll of the watchdog, and so is the Stop.
+            let (sender, receiver) = std::sync::mpsc::channel();
+            sender.send(Ok(())).unwrap();
+            let answer = watch_preparation(
+                &receiver,
+                &AtomicBool::new(canceled),
+                &AtomicBool::new(false),
+                &stage,
+                NO_LIMIT_REACHED,
+                reporter,
+            );
+            assert!(answer.is_ok(), "{answer:?}");
+            reports.into_inner()
+        };
+        assert_eq!(reports_with(false), [0, 10_000_000]);
+        assert_eq!(reports_with(true), [0]);
+    }
+
+    #[test]
+    fn a_new_value_is_not_reported_in_the_poll_that_finds_the_stop_or_the_limit() {
+        let reports_with = |canceled: bool, timeout: Duration| {
+            let stage = PreparationStageCell::default();
+            let check = check_of_ten_seconds(&stage);
+            let reports = RefCell::new(Vec::new());
+            let limits = PreparationLimits {
+                timeout,
+                grace: Duration::from_millis(1),
+                ..each_report()
+            };
+            let mut reporter = CheckReporter::new(limits, |progress: AudioCheckProgress| {
+                reports.borrow_mut().push(progress.read_us);
+            });
+            reporter.poll(&stage);
+            check.read_to(4);
+            // The helper gives no answer.
+            let (_sender, receiver) = std::sync::mpsc::channel::<Result<(), ExportCommandError>>();
+            let answer = watch_preparation(
+                &receiver,
+                &AtomicBool::new(canceled),
+                &AtomicBool::new(false),
+                &stage,
+                limits,
+                reporter,
+            );
+            (answer.unwrap_err().code, reports.into_inner())
+        };
+        assert_eq!(
+            reports_with(true, Duration::from_secs(60)),
+            (ExportErrorCode::Canceled, vec![0])
+        );
+        assert_eq!(
+            reports_with(false, Duration::ZERO),
+            (ExportErrorCode::PreparationTimedOut, vec![0])
+        );
+    }
+
+    #[test]
+    fn the_events_of_a_check_lie_between_the_preparation_and_the_start_with_numbers_in_order() {
+        use crate::commands::export_journal::{ExportJournal, RunFacts};
+
+        let directory = TestDirectory::new();
+        let destination = directory.path.join("out.m4a");
+        let registry = Arc::new(ExportRegistry::default());
+        let slot = registry.begin("1-0").unwrap();
+        let journal = ExportJournal::default();
+        journal.record_submission(
+            "1-0",
+            RunFacts {
+                output_path: "/out.m4a".to_owned(),
+                preset_name: "AAC".to_owned(),
+                segment_count: 1,
+                streams: ExportStreams::AudioOnly,
+            },
+        );
+        let sent = RefCell::new(Vec::new());
+        let emit = |event: ExportEvent| {
+            journal.emit(event, |seq, event| {
+                let value = serde_json::to_value(event).unwrap();
+                assert_eq!(value["runId"], "1-0");
+                sent.borrow_mut().push((
+                    seq,
+                    value["event"].as_str().unwrap().to_owned(),
+                    value["readUs"].as_u64(),
+                    value["totalUs"].as_u64(),
+                ));
+            });
+        };
+
+        emit(ExportEvent::Preparing {
+            run_id: "1-0".to_owned(),
+        });
+        run_export_job_with(
+            slot,
+            each_report(),
+            |progress| emit(preparation_event("1-0", progress)),
+            move |stop, stage| {
+                check_in_two_steps(stop, stage)?;
+                Ok(prepared_audio_run(&destination).0)
+            },
+            |_, prepared| {
+                emit(ExportEvent::Started {
+                    run_id: "1-0".to_owned(),
+                    output_path: "/out.m4a".to_owned(),
+                    segment_count: prepared.segment_count,
+                    total_duration_us: 1_000_000,
+                    expected_frames: None,
+                });
+            },
+            |error| panic!("{error:?}"),
+        );
+
+        let check = |seq, read| {
+            (
+                seq,
+                "preparationProgress".to_owned(),
+                Some(read),
+                Some(10_000_000),
+            )
+        };
+        assert_eq!(
+            sent.into_inner(),
+            [
+                (1, "preparing".to_owned(), None, None),
+                check(2, 0),
+                check(3, 4_000_000),
+                check(4, 10_000_000),
+                (5, "started".to_owned(), None, None),
+            ]
+        );
+    }
+
     #[test]
     fn a_panic_in_preparation_is_reported_as_command_execution_failed() {
         let registry = Arc::new(ExportRegistry::default());
@@ -7792,6 +8412,7 @@ pub(crate) mod tests {
         run_export_job_with(
             slot,
             NO_LIMIT_REACHED,
+            |_| {},
             |_, _| panic!("preparation panicked"),
             |_, _| unreachable!(),
             |error| {
@@ -7820,6 +8441,7 @@ pub(crate) mod tests {
         run_export_job_with(
             slot,
             NO_LIMIT_REACHED,
+            |_| {},
             move |_, _| {
                 let (prepared, path) = prepared_audio_run(&destination);
                 *helper_reserved.lock().unwrap() = Some(path);
@@ -7852,6 +8474,7 @@ pub(crate) mod tests {
         run_export_job_with(
             slot,
             NO_LIMIT_REACHED,
+            |_| {},
             move |_, _| Ok(prepared_audio_run(&destination).0),
             |slot, prepared| {
                 // The answer ends the wait at once. A wait for the poll of ten seconds would show.
@@ -7890,7 +8513,9 @@ pub(crate) mod tests {
                 timeout: Duration::from_secs(60),
                 grace,
                 poll: Duration::from_millis(5),
+                ..PreparationLimits::PRODUCTION
             },
+            |_| {},
             move |stop, _| {
                 let (prepared, path) = prepared_audio_run(&destination);
                 reserved_sender.send(path).unwrap();
@@ -7939,7 +8564,9 @@ pub(crate) mod tests {
                 timeout: Duration::from_secs(1),
                 grace: Duration::from_millis(50),
                 poll: Duration::from_millis(5),
+                ..PreparationLimits::PRODUCTION
             },
+            |_| {},
             move |_, stage| {
                 stage.enter(PreparationStage::ReProbe);
                 // Stands for a call that a share holds.
@@ -7985,7 +8612,9 @@ pub(crate) mod tests {
                 timeout: Duration::from_secs(1),
                 grace: Duration::from_secs(10),
                 poll: Duration::from_millis(5),
+                ..PreparationLimits::PRODUCTION
             },
+            |_| {},
             prepare,
         );
         (answer, started.elapsed())
@@ -8056,7 +8685,9 @@ pub(crate) mod tests {
                 timeout: Duration::from_secs(600),
                 grace: Duration::from_secs(30),
                 poll: Duration::from_millis(5),
+                ..PreparationLimits::PRODUCTION
             },
+            |_| {},
             move |stop, _| {
                 helper_registry.cancel("1-0");
                 // Stands for a step that stops on the flag, takes a moment, and reports its own
@@ -8097,7 +8728,9 @@ pub(crate) mod tests {
                 timeout: Duration::from_secs(600),
                 grace: Duration::from_secs(30),
                 poll: Duration::from_millis(5),
+                ..PreparationLimits::PRODUCTION
             },
+            |_| {},
             move |stop, _| {
                 helper_registry.cancel("1-0");
                 while !stop.load(Ordering::SeqCst) {
@@ -8126,6 +8759,7 @@ pub(crate) mod tests {
         run_export_job_with(
             slot,
             NO_LIMIT_REACHED,
+            |_| {},
             move |_, _| {
                 helper_prepared.store(true, Ordering::SeqCst);
                 Err(ExportCommandError::new(ExportErrorCode::FfmpegPairMissing))
@@ -8155,6 +8789,7 @@ pub(crate) mod tests {
             slot,
             // The poll is long, so the answer comes before the watchdog reads the cancel flag.
             NO_LIMIT_REACHED,
+            |_| {},
             move |_, _| {
                 helper_registry.cancel("1-0");
                 Err(ExportCommandError::new(
@@ -8181,7 +8816,9 @@ pub(crate) mod tests {
                 timeout: Duration::from_millis(100),
                 grace: Duration::from_secs(30),
                 poll: Duration::from_millis(5),
+                ..PreparationLimits::PRODUCTION
             },
+            |_| {},
             move |stop, _| {
                 while !stop.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(1));
@@ -8213,7 +8850,9 @@ pub(crate) mod tests {
                 timeout: Duration::from_secs(600),
                 grace: Duration::from_secs(30),
                 poll: Duration::from_millis(5),
+                ..PreparationLimits::PRODUCTION
             },
+            |_| {},
             move |stop, _| {
                 let (prepared, path) = prepared_audio_run(&destination);
                 reserved_sender.send(path).unwrap();
@@ -11433,8 +12072,9 @@ pub(crate) mod tests {
     fn preparation_reads_every_source_before_the_flv_input_and_the_gaps_of_any() {
         // ADR 055: the inputs need the time base of every source, and the FLV step of each source
         // needs the inputs. So the revision check, the re-probe and the correction of the audio run
-        // for every source first, and the FLV input and the read of the gaps then run for each
-        // source, in the order of its first piece, with the stage of that source.
+        // for every source first. Then the FLV input runs for every source, and then the read of the
+        // gaps. Each pass has the order of the first piece of each source, and the stage names the
+        // source.
         let directory = TestDirectory::new();
         let first = directory.path.join("first.mp4");
         let second = directory.path.join("second.mov");
@@ -11503,6 +12143,246 @@ pub(crate) mod tests {
         assert_eq!(stage.current(), PreparationStage::Arguments);
     }
 
+    /// The probe of [`write_recording`].
+    fn recording_probe() -> MediaProbe {
+        MediaProbe {
+            format_names: vec!["flv".to_owned()],
+            video_time_base: Rational::new(1, 1000).unwrap(),
+            ..sample_probe_with_audio()
+        }
+    }
+
+    /// Write an FLV of 20 s with a keyframe each 2 s, which the reader of ADR 046 can locate and no
+    /// decoder reads, as `name` in `directory`.
+    fn write_recording(directory: &TestDirectory, name: &str) -> PathBuf {
+        let path = directory.path.join(name);
+        let recording = crate::flv::test_support::recording(&Default::default());
+        fs::write(&path, recording.bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn the_flv_inputs_of_all_sources_come_before_the_first_read_of_the_gaps() {
+        // ADR 097: a search for the slices of an FLV source reports no progress, so it does not run
+        // between two reads. Each piece starts at 0 s, so each slice is the first one of its file,
+        // which the slice check does not open.
+        let directory = TestDirectory::new();
+        let first = write_recording(&directory, "first.flv");
+        let second = write_recording(&directory, "second.flv");
+        let request = request_of(
+            &[("first", &first), ("second", &second)],
+            &[
+                ("second", 0, 2_000),
+                ("first", 0, 3_000),
+                ("second", 0, 4_000),
+            ],
+        );
+        let stage = PreparationStageCell::default();
+        let seen = RefCell::new(Vec::new());
+
+        let prepared = prepare_export_with(
+            PrepareRequest {
+                request: &request,
+                app_data_directory: &directory.path,
+                cache_directory: &directory.path.join("cache"),
+                cancel: &AtomicBool::new(false),
+                preview_windows: &PreviewWindows::default(),
+                stage: &stage,
+                graph_file: &slash_graph_file,
+            },
+            |_| {
+                Ok(FfmpegPaths {
+                    ffmpeg: directory.path.join("ffmpeg"),
+                    ffprobe: directory.path.join("ffprobe"),
+                    origin: ExecutableOrigin::Path,
+                })
+            },
+            |_, _, _| Ok(recording_probe()),
+            first_packet_unread,
+            sample_rate_not_read,
+            |_, source, read, _| {
+                let (input, work) = read.flv.expect("the source has its FLV input");
+                let progress = stage.check_progress().expect("the ranges are known");
+                seen.borrow_mut().push((
+                    source.to_path_buf(),
+                    input.head_name.clone(),
+                    ["h0.flv", "h1.flv"].map(|head| work.join(head).is_file()),
+                    (progress.read_us, progress.total_us),
+                    stage.read(),
+                ));
+                Ok(AudioFrames::default())
+            },
+        )
+        .unwrap();
+
+        let audio_reads = PreparationStage::AudioReads;
+        assert_eq!(
+            seen.into_inner(),
+            [
+                (
+                    second,
+                    "h0.flv".to_owned(),
+                    [true, true],
+                    (0, 7_000_000),
+                    (audio_reads, Some(0)),
+                ),
+                (
+                    first,
+                    "h1.flv".to_owned(),
+                    [true, true],
+                    (4_000_000, 7_000_000),
+                    (audio_reads, Some(1)),
+                ),
+            ]
+        );
+        let slices = |source: usize| {
+            let input = prepared.plan.sources[source].flv_input.as_ref();
+            input.map(|input| (input.head_name.as_str(), input.segment_offsets.len()))
+        };
+        assert_eq!(slices(0), Some(("h0.flv", 2)));
+        assert_eq!(slices(1), Some(("h1.flv", 1)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_in_the_flv_input_of_any_source_starts_no_read_of_the_gaps() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // The pieces of the source `slow` and of each source behind it start a later slice, so the
+        // slice check runs ffprobe for them. This ffprobe says that it runs, and then it does not
+        // end. So the check of the source `slow` must be the first one.
+        for slow in [0, 1] {
+            let directory = TestDirectory::new();
+            let first = write_recording(&directory, "first.flv");
+            let second = write_recording(&directory, "second.flv");
+            let ffprobe = directory.path.join("ffprobe");
+            let runs = directory.path.join("ffprobe.runs");
+            let script = "#!/bin/sh\n: > \"$0.runs\"\nexec /bin/sleep 60\n";
+            fs::write(&ffprobe, script).unwrap();
+            fs::set_permissions(&ffprobe, fs::Permissions::from_mode(0o755)).unwrap();
+            let start = |source: usize| if source >= slow { 12_000 } else { 0 };
+            let request = request_of(
+                &[("first", &first), ("second", &second)],
+                &[("first", start(0), 14_000), ("second", start(1), 14_000)],
+            );
+            let stage = PreparationStageCell::default();
+            let cancel = AtomicBool::new(false);
+            let reads = RefCell::new(Vec::new());
+
+            let (answer, stopped_in) = std::thread::scope(|scope| {
+                let stopper = scope.spawn(|| {
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while !runs.exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let stopped_in = stage.read();
+                    cancel.store(true, Ordering::SeqCst);
+                    stopped_in
+                });
+                let answer = prepare_export_with(
+                    PrepareRequest {
+                        request: &request,
+                        app_data_directory: &directory.path,
+                        cache_directory: &directory.path.join("cache"),
+                        cancel: &cancel,
+                        preview_windows: &PreviewWindows::default(),
+                        stage: &stage,
+                        graph_file: &slash_graph_file,
+                    },
+                    |_| {
+                        Ok(FfmpegPaths {
+                            ffmpeg: directory.path.join("ffmpeg"),
+                            ffprobe: ffprobe.clone(),
+                            origin: ExecutableOrigin::Path,
+                        })
+                    },
+                    |_, _, _| Ok(recording_probe()),
+                    first_packet_unread,
+                    sample_rate_not_read,
+                    |_, source, _, _| {
+                        reads.borrow_mut().push(source.to_path_buf());
+                        Ok(AudioFrames::default())
+                    },
+                );
+                (answer, stopper.join().unwrap())
+            });
+
+            assert_eq!(answer.unwrap_err().code, ExportErrorCode::Canceled);
+            assert_eq!(stopped_in, (PreparationStage::FlvInput, Some(slow)));
+            assert_eq!(reads.into_inner(), [] as [PathBuf; 0]);
+            // The ranges come behind the FLV inputs, so the check has no total yet.
+            assert_eq!(stage.check_progress(), None);
+        }
+    }
+
+    #[test]
+    fn a_stop_ends_the_preparation_before_the_next_source_of_each_pass() {
+        // The Stop comes while one step runs, and that step still gives its answer. The stage shows
+        // that no later step started.
+        let audio_reads = PreparationStage::AudioReads;
+        for (stop_in, reads, stage_at_the_end) in [
+            // The last step of the first pass, in front of the second pass.
+            ("packet second", 0, (audio_reads, Some(1))),
+            // Between two reads of the third pass, and behind the last one.
+            ("gaps first", 1, (audio_reads, Some(0))),
+            ("gaps second", 2, (audio_reads, Some(1))),
+        ] {
+            let directory = TestDirectory::new();
+            let first = directory.path.join("first.mp4");
+            let second = directory.path.join("second.mp4");
+            fs::write(&first, b"first").unwrap();
+            fs::write(&second, b"second").unwrap();
+            let request = request_of(
+                &[("first", &first), ("second", &second)],
+                &[("first", 0, 90_000), ("second", 0, 90_000)],
+            );
+            let stage = PreparationStageCell::default();
+            let cancel = AtomicBool::new(false);
+            let gap_reads = Cell::new(0);
+            let step = |name: &str, source: &Path| {
+                let source = source.file_stem().unwrap().to_string_lossy();
+                if format!("{name} {source}") == stop_in {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            };
+
+            let error = prepare_export_with(
+                PrepareRequest {
+                    request: &request,
+                    app_data_directory: &directory.path,
+                    cache_directory: &directory.path.join("cache"),
+                    cancel: &cancel,
+                    preview_windows: &PreviewWindows::default(),
+                    stage: &stage,
+                    graph_file: &slash_graph_file,
+                },
+                |_| {
+                    Ok(FfmpegPaths {
+                        ffmpeg: directory.path.join("ffmpeg"),
+                        ffprobe: directory.path.join("ffprobe"),
+                        origin: ExecutableOrigin::Path,
+                    })
+                },
+                |_, _, _| Ok(sample_probe_with_audio()),
+                |ffprobe, source, index, cancel| {
+                    step("packet", source);
+                    first_packet_unread(ffprobe, source, index, cancel)
+                },
+                sample_rate_not_read,
+                |_, source, _, _| {
+                    gap_reads.set(gap_reads.get() + 1);
+                    step("gaps", source);
+                    Ok(AudioFrames::default())
+                },
+            )
+            .unwrap_err();
+
+            assert_eq!(error.code, ExportErrorCode::Canceled, "{stop_in}");
+            assert_eq!(gap_reads.get(), reads, "{stop_in}");
+            assert_eq!(stage.read(), stage_at_the_end, "{stop_in}");
+        }
+    }
+
     #[test]
     fn the_sources_of_a_preparation_share_the_time_of_the_reads_of_the_gaps() {
         let directory = TestDirectory::new();
@@ -11547,6 +12427,162 @@ pub(crate) mod tests {
         .unwrap();
 
         assert_eq!(limits.into_inner(), vec![31, 30]);
+    }
+
+    #[test]
+    fn the_check_of_the_audio_counts_the_sources_that_the_preparation_reads() {
+        let directory = TestDirectory::new();
+        let names = ["first", "silent", "failed", "slow"];
+        let paths = names.map(|name| directory.path.join(format!("{name}.mp4")));
+        for path in &paths {
+            fs::write(path, b"media").unwrap();
+        }
+        let sources: Vec<(&str, &Path)> = names
+            .into_iter()
+            .zip(paths.iter().map(PathBuf::as_path))
+            .collect();
+        // Each piece has 5 s in front of it, and the first range of each source has no start. The
+        // two ranges of the first source join from 0 s to 8 s, and the range from 25 s stays alone.
+        let second = 90_000;
+        let request = request_of(
+            &sources,
+            &[
+                ("first", 0, 2 * second),
+                ("silent", 0, 3 * second),
+                ("first", 6 * second, 8 * second),
+                ("first", 30 * second, 31 * second),
+                ("failed", 0, 4 * second),
+                ("slow", second, 2 * second),
+            ],
+        );
+        let stage = PreparationStageCell::default();
+        let seen = RefCell::new(Vec::new());
+        let note = |step: String| {
+            let progress = stage.check_progress();
+            seen.borrow_mut().push((
+                step,
+                progress.map(|progress| (progress.read_us, progress.total_us)),
+            ));
+        };
+        let name_of = |path: &Path| path.file_stem().unwrap().to_string_lossy().into_owned();
+        prepare_export_with(
+            PrepareRequest {
+                request: &request,
+                app_data_directory: &directory.path,
+                cache_directory: &directory.path.join("cache"),
+                cancel: &AtomicBool::new(false),
+                preview_windows: &PreviewWindows::default(),
+                stage: &stage,
+                graph_file: &slash_graph_file,
+            },
+            |_| {
+                Ok(FfmpegPaths {
+                    ffmpeg: directory.path.join("ffmpeg"),
+                    ffprobe: directory.path.join("ffprobe"),
+                    origin: ExecutableOrigin::Path,
+                })
+            },
+            |_, source, _| {
+                note(format!("probe {}", name_of(source)));
+                Ok(MediaProbe {
+                    audio: (name_of(source) != "silent")
+                        .then(|| sample_probe_with_a_missed_audio_start().audio)
+                        .flatten(),
+                    ..sample_probe_with_a_missed_audio_start()
+                })
+            },
+            first_packet_unread,
+            sample_rate_not_read,
+            |_, source, read, _| {
+                let name = name_of(source);
+                note(format!("read {name}"));
+                read.check.read_to(1);
+                note(format!("1 s of {name}"));
+                match name.as_str() {
+                    "failed" => Err(ProbeError::ProcessFailed {
+                        code: Some(1),
+                        stderr: Vec::new(),
+                    }),
+                    "slow" => Err(ProbeError::TimedOut {
+                        timeout: read.timeout,
+                        stderr: Vec::new(),
+                    }),
+                    _ => Ok(AudioFrames::default()),
+                }
+            },
+        )
+        .unwrap();
+        note("end".to_owned());
+
+        // 8 s and 6 s of the first source, 4 s of the one that fails, and 2 s of the slow one.
+        let total = 20_000_000;
+        let step = |step: &str, read| (step.to_owned(), Some((read, total)));
+        assert_eq!(
+            seen.into_inner(),
+            [
+                ("probe first".to_owned(), None),
+                ("probe silent".to_owned(), None),
+                ("probe failed".to_owned(), None),
+                ("probe slow".to_owned(), None),
+                step("read first", 0),
+                step("1 s of first", 1_000_000),
+                step("read failed", 14_000_000),
+                step("1 s of failed", 15_000_000),
+                step("read slow", 18_000_000),
+                step("1 s of slow", 19_000_000),
+                step("end", total),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_preparation_that_reads_no_audio_has_no_check() {
+        let no_audio = |streams, probe: MediaProbe, pieces: &[(i64, i64)]| {
+            let pieces: Vec<SegmentBoundary> = pieces
+                .iter()
+                .map(|&(start, end)| SegmentBoundary {
+                    source: 0,
+                    in_pts: Pts::new(start),
+                    out_pts: Pts::new(end),
+                })
+                .collect();
+            gap_ranges(&probe, &pieces, streams).is_none()
+        };
+        let both = ExportStreams::VideoAndAudio;
+        let piece = [(0, 90_000)];
+        assert!(!no_audio(both, sample_probe_with_audio(), &piece));
+        assert!(no_audio(
+            ExportStreams::VideoOnly,
+            sample_probe_with_audio(),
+            &piece
+        ));
+        assert!(no_audio(both, sample_probe(), &piece));
+        assert!(no_audio(
+            both,
+            sample_probe_with_an_empty_audio_track_marked(),
+            &piece
+        ));
+        let mut probe = sample_probe_with_audio();
+        probe.audio.as_mut().unwrap().sample_rate = None;
+        assert!(no_audio(both, probe, &piece));
+        assert!(no_audio(both, sample_probe_with_audio(), &[]));
+        assert!(no_audio(
+            both,
+            sample_probe_with_audio(),
+            &[(0, 90_000), (5, 5)]
+        ));
+        assert!(no_audio(
+            both,
+            sample_probe_with_audio(),
+            &vec![(0, 90_000); MAX_EXPORT_PIECES + 1]
+        ));
+    }
+
+    /// [`sample_probe_with_audio`] with a stream that the preparation found to hold no packets.
+    fn sample_probe_with_an_empty_audio_track_marked() -> MediaProbe {
+        let mut probe = sample_probe_with_audio();
+        probe.audio.as_mut().unwrap().holds_no_packets = true;
+        probe
     }
 
     #[test]

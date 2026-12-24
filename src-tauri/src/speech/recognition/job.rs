@@ -84,6 +84,7 @@ use super::starts::{audio_length, PieceStarts};
 use super::SAMPLE_RATE;
 use crate::ffmpeg::export::ExportErrorCode;
 use crate::ffmpeg::waveform::registry::JobHandle;
+use crate::ffmpeg::AudioCheckProgress;
 use serde::Serialize;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::{Command, Stdio};
@@ -141,8 +142,32 @@ pub struct Progress {
     pub total_seconds: f64,
 }
 
+/// A message of the preparation: how much of the audio the check of the audio read (ADR 097). It
+/// comes only before the first [`Progress`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(tag = "type", rename = "preparing", rename_all = "camelCase")]
+pub struct Preparing {
+    /// The seconds of the audio that the check read, from 0 to `total_seconds`.
+    pub done_seconds: f64,
+    /// The seconds of the audio that the check reads, above 0.
+    pub total_seconds: f64,
+}
+
+impl From<AudioCheckProgress> for Preparing {
+    fn from(progress: AudioCheckProgress) -> Self {
+        // Both are whole microseconds below 2^53, so an equal pair stays equal.
+        let seconds = |microseconds: u64| microseconds as f64 / 1_000_000.0;
+        Self {
+            done_seconds: seconds(progress.read_us),
+            total_seconds: seconds(progress.total_us),
+        }
+    }
+}
+
 /// The page side of a recognition: a Tauri channel in the application, a recorder in the tests.
 pub trait RecognitionSink: Send + Sync {
+    /// Send a message of the preparation. Return false when the page is gone.
+    fn preparing(&self, preparing: &Preparing) -> bool;
     /// Send a progress message. Return false when the page is gone.
     fn progress(&self, progress: &Progress) -> bool;
     /// Send the end message.
@@ -1777,6 +1802,14 @@ mod tests {
             })
             .unwrap(),
             serde_json::json!({ "type": "progress", "doneSeconds": 1.5, "totalSeconds": 3.0 })
+        );
+        assert_eq!(
+            serde_json::to_value(Preparing::from(AudioCheckProgress {
+                read_us: 1_500_000,
+                total_us: 3_000_000,
+            }))
+            .unwrap(),
+            serde_json::json!({ "type": "preparing", "doneSeconds": 1.5, "totalSeconds": 3.0 })
         );
     }
 }

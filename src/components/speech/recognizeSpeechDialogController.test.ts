@@ -275,6 +275,7 @@ describe("Recognize", () => {
       language: "ja",
       duration: "00:00:10.000",
       audioKey: VIDEO_A.audioKey,
+      preparing: null,
       progress: null,
       before: { kind: "open" },
     });
@@ -333,6 +334,46 @@ describe("Recognize", () => {
       kind: "running",
       progress: { doneSeconds: 2, totalSeconds: 4 },
     });
+  });
+});
+
+describe("the check of the audio of a job (ADR 097)", () => {
+  const CHECK = { doneSeconds: 1, totalSeconds: 8 };
+
+  it("keeps the last value of its job, beside the progress of the recognition", () => {
+    const h = harness();
+    h.dialog.open(TARGET);
+    h.dialog.recognize();
+    h.job(0).handlers.onPreparing(CHECK);
+    expect(h.phase()).toMatchObject({
+      kind: "running",
+      preparing: CHECK,
+      progress: null,
+    });
+    h.job(0).handlers.onPreparing({ doneSeconds: 8, totalSeconds: 8 });
+    h.job(0).handlers.onProgress({ doneSeconds: 2, totalSeconds: 4 });
+    expect(h.phase()).toMatchObject({
+      kind: "running",
+      preparing: { doneSeconds: 8, totalSeconds: 8 },
+      progress: { doneSeconds: 2, totalSeconds: 4 },
+    });
+  });
+
+  it("changes nothing after Cancel, after the end, and for another job", () => {
+    const h = harness();
+    h.dialog.open(TARGET);
+    h.dialog.recognize();
+    h.dialog.cancel();
+    const canceling = h.phase();
+    expect(canceling.kind).toBe("canceling");
+    h.job(0).handlers.onPreparing(CHECK);
+    expect(h.phase()).toBe(canceling);
+    h.job(0).handlers.onEnd({ status: "canceled" });
+    h.job(0).handlers.onPreparing(CHECK);
+    expect(h.phase()).toEqual({ kind: "open" });
+    h.dialog.recognize();
+    h.job(0).handlers.onPreparing(CHECK);
+    expect(h.phase()).toMatchObject({ kind: "running", job: 2, preparing: null });
   });
 });
 

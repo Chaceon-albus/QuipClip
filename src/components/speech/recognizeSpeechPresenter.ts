@@ -11,7 +11,10 @@
  * The module has no React, DOM or store dependency.
  */
 
-import { formatRemaining } from "@/components/export/exportProgressPresenter";
+import {
+  formatRemaining,
+  presentAudioCheck,
+} from "@/components/export/exportProgressPresenter";
 import {
   effectiveAudioStreamOf,
   type AudioStreamOverride,
@@ -19,6 +22,7 @@ import {
 import type { MediaProbe } from "@/features/media/types";
 import type {
   RecognitionErrorCode,
+  RecognitionPreparing,
   RecognitionProgress,
 } from "@/features/speech/recognition/types";
 import type { SpeechEngine, SpeechLanguage } from "@/features/speech/types";
@@ -176,20 +180,55 @@ export const RECOGNITION_REPLACE_CHANGES_NOTE_KEY =
 
 /** What the dialog shows for the progress of a job that runs. */
 export interface RecognitionProgressView {
-  /** 0 to 100, or null before the first progress and while the total is not known. */
+  /** 0 to 100, or null while the job reports no progress and while the total is not known. */
   readonly percent: number | null;
   /** The catalog key of the line under the bar, and its values. */
   readonly key: string;
   readonly values: Readonly<Record<string, string>>;
 }
 
+/** `seconds` of a message of Rust, which are whole microseconds there, in microseconds. */
+function microsecondsOf(seconds: number): number {
+  return Math.round(seconds * 1_000_000);
+}
+
 /**
- * The view of `progress`. The seconds done are clamped to 0 and to the total, so the bar and the
- * line never pass the end. Before the first progress, the bar has no value.
+ * The view of a job that runs, from the last progress of its check of the audio and of its
+ * recognition. The seconds done are clamped to 0 and to the total, so the bar and the line never
+ * pass the end.
+ *
+ * Before the first progress of the recognition, the view shows the check of the audio while it
+ * reads (ADR 097). The bar has the whole percent of the line, which the number format of `locale`
+ * writes. Without a check, and when the check ended, the bar has no value.
  */
 export function presentRecognitionProgress(
-  progress: RecognitionProgress | null,
+  {
+    preparing,
+    progress,
+  }: {
+    readonly preparing: RecognitionPreparing | null;
+    readonly progress: RecognitionProgress | null;
+  },
+  locale: string,
 ): RecognitionProgressView {
+  const check =
+    progress === null && preparing !== null
+      ? presentAudioCheck(
+          microsecondsOf(preparing.doneSeconds),
+          microsecondsOf(preparing.totalSeconds),
+        )
+      : null;
+  if (check !== null) {
+    const percent = new Intl.NumberFormat(locale, {
+      style: "percent",
+      maximumFractionDigits: 0,
+    }).format(check.percentFraction);
+    return {
+      percent: check.barValue,
+      key: "speechRecognition.checkingAudio",
+      values: { percent },
+    };
+  }
   if (
     progress === null ||
     !Number.isFinite(progress.totalSeconds) ||

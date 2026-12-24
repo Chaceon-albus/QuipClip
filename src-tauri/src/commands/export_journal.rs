@@ -391,6 +391,7 @@ fn snapshot_run(run: JournalRun, now: Instant) -> ExportQueueSnapshotRun {
 fn apply(state: &mut JournalState, seq: u64, event: &ExportEvent) -> Vec<JournalRun> {
     let run_id = match event {
         ExportEvent::Preparing { run_id }
+        | ExportEvent::PreparationProgress { run_id, .. }
         | ExportEvent::Started { run_id, .. }
         | ExportEvent::Progress { run_id, .. }
         | ExportEvent::Publishing { run_id }
@@ -417,6 +418,9 @@ fn apply(state: &mut JournalState, seq: u64, event: &ExportEvent) -> Vec<Journal
             run.prepared_at = Some(Instant::now());
             false
         }
+        // The snapshot has no field for the check of the audio (ADR 097). A page that loaded again
+        // shows the preparation without it until the next event.
+        ExportEvent::PreparationProgress { .. } => return Vec::new(),
         ExportEvent::Started {
             expected_frames, ..
         } => {
@@ -543,6 +547,14 @@ mod tests {
             run_id: run_id.to_owned(),
             output_path: "/out.mp4".to_owned(),
             frames: 10,
+        }
+    }
+
+    fn preparation_progress(run_id: &str, read_us: u64) -> ExportEvent {
+        ExportEvent::PreparationProgress {
+            run_id: run_id.to_owned(),
+            read_us,
+            total_us: 10_000_000,
         }
     }
 
@@ -981,6 +993,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_check_of_the_audio_gets_a_number_and_changes_nothing_in_its_run() {
+        let journal = ExportJournal::default();
+        journal.record_submission("run-1", facts("/a.mp4"));
+        journal.record_submission("run-2", facts("/b.mp4"));
+        assert_eq!(emit(&journal, preparing("run-1")), 1);
+        let before = journal.snapshot();
+        assert_eq!(emit(&journal, preparation_progress("run-1", 0)), 2);
+        assert_eq!(emit(&journal, preparation_progress("run-1", 4_000_000)), 3);
+        let after = journal.snapshot();
+        assert_eq!(after.seq, 3);
+        assert_eq!(after.runs, before.runs);
+
+        // The page gets no new field for it (ADR 097).
+        let wire = |snapshot| {
+            let answer = queue_snapshot(snapshot, &["run-2".to_owned()], Instant::now());
+            let mut run = serde_json::to_value(&answer.runs[0]).unwrap();
+            assert!(run.as_object_mut().unwrap().remove("elapsedMs").is_some());
+            run
+        };
+        assert_eq!(wire(after), wire(before));
+        assert_eq!(
+            wire(journal.snapshot()),
+            serde_json::json!({
+                "runId": "run-1",
+                "outputPath": "/a.mp4",
+                "presetName": "H.264",
+                "segmentCount": 2,
+                "streams": "videoAndAudio",
+                "phase": "preparing",
+            })
+        );
+    }
+
     fn sequenced(event: &ExportEvent) -> serde_json::Value {
         serde_json::to_value(SequencedEvent { seq: 7, event }).unwrap()
     }
@@ -990,6 +1036,16 @@ mod tests {
         assert_eq!(
             sequenced(&preparing("run-1")),
             serde_json::json!({ "seq": 7, "event": "preparing", "runId": "run-1" })
+        );
+        assert_eq!(
+            sequenced(&preparation_progress("run-1", 4_000_000)),
+            serde_json::json!({
+                "seq": 7,
+                "event": "preparationProgress",
+                "runId": "run-1",
+                "readUs": 4_000_000,
+                "totalUs": 10_000_000,
+            })
         );
         assert_eq!(
             sequenced(&ExportEvent::Started {

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   parseLoudnessEnd,
   parseLoudnessMessage,
+  parseLoudnessPreparing,
   parseLoudnessProgress,
   parseLoudnessStarted,
   toLoudnessError,
@@ -33,6 +34,39 @@ describe("loudness protocol (ADR 061)", () => {
     ]) {
       expect(parseLoudnessProgress(bad)).toBeNull();
     }
+  });
+
+  it("reads a message of the check of the audio, and refuses another shape (ADR 097)", () => {
+    const message = { type: "preparing", readUs: 5, totalUs: 9 };
+    expect(parseLoudnessMessage(message)).toEqual({
+      kind: "preparing",
+      preparing: { readUs: 5, totalUs: 9 },
+    });
+    expect(parseLoudnessPreparing({ ...message, readUs: 0 })?.readUs).toBe(0);
+    expect(parseLoudnessPreparing({ ...message, readUs: 9 })?.readUs).toBe(9);
+    for (const bad of [
+      { ...message, readUs: -1 },
+      { ...message, readUs: 1.5 },
+      { ...message, readUs: "5" },
+      { ...message, readUs: Number.NaN },
+      { ...message, readUs: 10 },
+      { ...message, readUs: 0, totalUs: 0 },
+      { ...message, totalUs: 9.5 },
+      { ...message, totalUs: Number.POSITIVE_INFINITY },
+      { ...message, totalUs: Number.MAX_SAFE_INTEGER + 1 },
+      { ...message, totalUs: null },
+      { ...message, extra: 1 },
+      { type: "preparing", totalUs: 9 },
+      { type: "preparing", doneSeconds: 5, totalSeconds: 9 },
+      { ...message, type: "Preparing" },
+    ]) {
+      expect(parseLoudnessPreparing(bad)).toBeNull();
+      expect(parseLoudnessMessage(bad)).toEqual({ kind: "invalid" });
+    }
+    expect(parseLoudnessPreparing({ ...message, type: "progress" })).toBeNull();
+    expect(parseLoudnessMessage({ ...message, type: "progress" }).kind).toBe(
+      "progress",
+    );
   });
 
   it("reads a complete end with its values, which can be null", () => {

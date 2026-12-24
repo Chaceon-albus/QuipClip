@@ -21,6 +21,7 @@ import { startLoudnessMeasurement, type LoudnessJob } from "./client";
 import {
   LoudnessError,
   type LoudnessErrorCode,
+  type LoudnessPreparing,
   type LoudnessProgress,
   type LoudnessScope,
   type LoudnessValues,
@@ -32,6 +33,9 @@ export type LoudnessMeasurement =
   | {
       readonly status: "measuring";
       readonly generation: number;
+      /** The last progress of the check of the audio, or null before the first one (ADR 097). */
+      readonly preparing: LoudnessPreparing | null;
+      /** The last progress of the measurement, or null while Rust prepares it. */
       readonly progress: LoudnessProgress | null;
     }
   | {
@@ -171,6 +175,12 @@ export function createLoudnessStore(
         }
       };
       const job = start(request.scope, {
+        onPreparing: (preparing) => {
+          const { measurement } = get();
+          if (answers(entry) && measurement.status === "measuring") {
+            set({ measurement: { ...measurement, preparing } });
+          }
+        },
         onProgress: (progress) => {
           const { measurement } = get();
           if (answers(entry) && measurement.status === "measuring") {
@@ -290,7 +300,14 @@ export function createLoudnessStore(
           pending = request;
           cancelRunning();
         }
-        set({ measurement: { status: "measuring", generation, progress: null } });
+        set({
+          measurement: {
+            status: "measuring",
+            generation,
+            preparing: null,
+            progress: null,
+          },
+        });
         // A subscriber can have asked for another request, or stopped, in the meantime.
         if (
           launchNow &&

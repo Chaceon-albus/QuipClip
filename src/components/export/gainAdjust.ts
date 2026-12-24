@@ -144,6 +144,7 @@ export function presentGainAdjust(
       measurement: {
         status: "measuring",
         generation: measurement.generation,
+        preparing: null,
         progress: null,
       },
       pending: true,

@@ -16,6 +16,7 @@ import {
   type ExportState,
 } from "@/features/export";
 import { splitFilePath } from "@/lib/fileName";
+import { isCancelOutstanding } from "../export/exportCancelState";
 import {
   formatRemaining,
   presentExportProgress,
@@ -116,7 +117,10 @@ export type ExportIndicatorLine =
         | "statusBar.export.canceling"
         | "statusBar.export.stopFailed";
     }
-  | { key: "statusBar.export.running"; percentFraction: number }
+  | {
+      key: "statusBar.export.checkingAudio" | "statusBar.export.running";
+      percentFraction: number;
+    }
   | {
       key: "statusBar.export.runningWithRemaining";
       percentFraction: number;
@@ -182,6 +186,13 @@ export function presentIndicatorLine(
   switch (progress.phase) {
     case "preparing":
       return { key: "statusBar.export.preparing" };
+    case "checkingAudio":
+      return progress.percentFraction === null
+        ? { key: "statusBar.export.preparing" }
+        : {
+            key: "statusBar.export.checkingAudio",
+            percentFraction: progress.percentFraction,
+          };
     case "publishing":
       return { key: "statusBar.export.publishing" };
     case "canceling":
@@ -251,6 +262,9 @@ function batchResultOf(ends: readonly ExportResultKind[]): {
  * progress and not a result. A result would offer the dismissal and be announced as a
  * failure that has not happened. The active item also gives the number of waiting runs.
  *
+ * A run that prepares shows the percent and the bar of its check of the audio (ADR 097). After a
+ * Stop, the item shows no check: "Stopping…" with an indeterminate bar.
+ *
  * Between two runs of a batch (`batch.continues`), the run of the export store ended and the
  * next run did not take the slot yet. The item shows the preparation, and not the result of
  * the run that ended. So the result of a run in the middle of a batch is not shown, flashed,
@@ -272,7 +286,9 @@ export function presentExportIndicator(
   const batch = input.batch ?? SINGLE_RUN_BATCH;
 
   if (isExportRunLive(input)) {
-    const progress = presentExportProgress(input);
+    const progress = presentExportProgress(
+      isCancelOutstanding(input) ? { ...input, audioCheck: null } : input,
+    );
     if (!progress) {
       return null;
     }
@@ -506,6 +522,7 @@ export function formatIndicatorLine(
         slotText,
       };
     }
+    case "statusBar.export.checkingAudio":
     case "statusBar.export.running": {
       const percent = formatPercent(line.percentFraction);
       return {

@@ -16,6 +16,7 @@ import {
   RECOGNITION_PREPARATION_ERROR_CODES,
   RECOGNITION_RUN_ERROR_CODES,
   RECOGNITION_START_ERROR_CODES,
+  type RecognitionProgress,
 } from "@/features/speech/recognition/types";
 import { SPEECH_ENGINES, SPEECH_LANGUAGES } from "@/features/speech/types";
 import { isMacOSUserAgent, isSpeechPlatformUserAgent } from "@/lib/platform";
@@ -369,38 +370,78 @@ describe("the item of the menu of a clip (ADR 091)", () => {
 });
 
 describe("presentRecognitionProgress", () => {
+  function presentProgress(progress: RecognitionProgress | null) {
+    return presentRecognitionProgress({ preparing: null, progress }, "en");
+  }
+
   it("has no value before the first progress and while the total is not known", () => {
     const starting = { percent: null, key: "speechRecognition.starting", values: {} };
-    expect(presentRecognitionProgress(null)).toEqual(starting);
-    expect(presentRecognitionProgress({ doneSeconds: 1, totalSeconds: 0 })).toEqual(
+    expect(presentProgress(null)).toEqual(starting);
+    expect(presentProgress({ doneSeconds: 1, totalSeconds: 0 })).toEqual(starting);
+    expect(presentProgress({ doneSeconds: 1, totalSeconds: Number.NaN })).toEqual(
       starting,
     );
-    expect(
-      presentRecognitionProgress({ doneSeconds: 1, totalSeconds: Number.NaN }),
-    ).toEqual(starting);
   });
 
   it("gives the seconds done of the seconds total, clamped to 0 and to the total", () => {
-    expect(presentRecognitionProgress({ doneSeconds: 65, totalSeconds: 130 })).toEqual({
+    expect(presentProgress({ doneSeconds: 65, totalSeconds: 130 })).toEqual({
       percent: 50,
       key: "speechRecognition.progress",
       values: { done: "1:05", total: "2:10" },
     });
-    expect(
-      presentRecognitionProgress({ doneSeconds: 200, totalSeconds: 130 }),
-    ).toMatchObject({
+    expect(presentProgress({ doneSeconds: 200, totalSeconds: 130 })).toMatchObject({
       percent: 100,
       values: { done: "2:10", total: "2:10" },
     });
-    expect(
-      presentRecognitionProgress({ doneSeconds: -3, totalSeconds: 130 }),
-    ).toMatchObject({
+    expect(presentProgress({ doneSeconds: -3, totalSeconds: 130 })).toMatchObject({
       percent: 0,
       values: { done: "0:00" },
     });
     expect(
-      presentRecognitionProgress({ doneSeconds: Number.NaN, totalSeconds: 3700 }),
+      presentProgress({ doneSeconds: Number.NaN, totalSeconds: 3700 }),
     ).toMatchObject({ percent: 0, values: { done: "0:00", total: "1:01:40" } });
+  });
+
+  it("shows the check of the audio while it reads, before the recognition (ADR 097)", () => {
+    const present = (
+      doneSeconds: number,
+      progress: RecognitionProgress | null = null,
+      locale = "en",
+      totalSeconds = 100,
+    ) =>
+      presentRecognitionProgress(
+        { preparing: { doneSeconds, totalSeconds }, progress },
+        locale,
+      );
+    // The bar has the whole percent of the line.
+    for (const [doneSeconds, totalSeconds, percent] of [
+      [0, 100, 0],
+      [42.5, 100, 42],
+      [99.9, 100, 99],
+      [35_999.999999, 36_000, 99],
+      // In seconds, the quotient is 28.999999999999996.
+      [9.28, 32, 29],
+      // The product 0.12818 * 1_000_000 is 128179.99999999999, so it must round.
+      [0.12818, 0.1508, 85],
+    ] as const) {
+      expect(present(doneSeconds, null, "en", totalSeconds)).toEqual({
+        percent,
+        key: "speechRecognition.checkingAudio",
+        values: { percent: `${percent}%` },
+      });
+    }
+    // The number format of the language writes the percent. French puts a space in it.
+    const french = new Intl.NumberFormat("fr", { style: "percent" }).format(0.42);
+    expect(french).not.toBe("42%");
+    expect(present(42.5, null, "fr").values).toEqual({ percent: french });
+    // When the check ended, the dialog waits for the engine as before.
+    expect(present(100)).toEqual(presentProgress(null));
+    // The first progress of the recognition replaces the check.
+    const progress = { doneSeconds: 0, totalSeconds: 130 };
+    expect(present(42.5, progress)).toEqual(presentProgress(progress));
+    for (const catalog of [en, zhCN]) {
+      expect(catalog.speechRecognition.checkingAudio).toContain("{{percent}}");
+    }
   });
 });
 

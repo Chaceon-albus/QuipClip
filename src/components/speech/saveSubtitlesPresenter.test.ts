@@ -52,6 +52,7 @@ const OTHER_PHASES: readonly RecognizeSpeechPhase[] = [
     duration: "00:00:10",
     audioKey: VIDEO_A.result.audioKey,
     before: { kind: "open" },
+    preparing: null,
     progress: null,
   },
   {

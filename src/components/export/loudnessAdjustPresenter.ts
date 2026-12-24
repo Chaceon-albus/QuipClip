@@ -24,6 +24,7 @@ import {
   presentPresetIssue,
   type MessageView,
 } from "@/components/settings/presetPresenter";
+import { presentAudioCheck } from "./exportProgressPresenter";
 import { formatGainDecibels } from "./exportSetupPresenter";
 
 /** The text that a value the meter did not give shows, such as the loudness of silence. */
@@ -149,6 +150,37 @@ function percentText(fraction: number, locale: string): string {
   }).format(fraction);
 }
 
+/**
+ * The Measured line while `measurement` runs: the percent of the check of the audio while Rust
+ * prepares (ADR 097), and then the percent of the measurement. With no percent, the line says only
+ * that QuipClip measures.
+ */
+function measuringText(
+  { preparing, progress }: Extract<LoudnessMeasurement, { status: "measuring" }>,
+  locale: string,
+): LineText {
+  if (progress !== null && progress.totalUs > 0) {
+    const percent = Math.min(
+      100,
+      Math.floor((progress.readUs * 100) / progress.totalUs),
+    );
+    return {
+      key: "export.setup.measuringPercent",
+      values: { percent: percentText(percent / 100, locale) },
+    };
+  }
+  const check =
+    progress === null && preparing !== null
+      ? presentAudioCheck(preparing.readUs, preparing.totalUs)
+      : null;
+  return check === null
+    ? { key: "export.setup.measuring" }
+    : {
+        key: "export.setup.checkingAudio",
+        values: { percent: percentText(check.percentFraction, locale) },
+      };
+}
+
 function valueText(tenths: number | null, locale: string): string {
   return tenths === null ? NO_VALUE : formatGainDecibels(tenths, locale);
 }
@@ -165,26 +197,11 @@ export function presentLoudnessLines(
   switch (measurement.status) {
     case "idle":
       return null;
-    case "measuring": {
-      const progress = measurement.progress;
-      const percent =
-        progress === null || progress.totalUs === 0
-          ? null
-          : Math.min(100, Math.floor((progress.readUs * 100) / progress.totalUs));
+    case "measuring":
       return {
-        measured: {
-          kind: "measuring",
-          text:
-            percent === null
-              ? { key: "export.setup.measuring" }
-              : {
-                  key: "export.setup.measuringPercent",
-                  values: { percent: percentText(percent / 100, locale) },
-                },
-        },
+        measured: { kind: "measuring", text: measuringText(measurement, locale) },
         after: null,
       };
-    }
     case "failed": {
       const reasonKey = loudnessErrorKey(measurement.code);
       return {

@@ -19,6 +19,7 @@ import { buildRecognitionRequest } from "./request";
 import {
   RecognitionError,
   type RecognitionEnd,
+  type RecognitionPreparing,
   type RecognitionProgress,
   type RecognitionScope,
   type RecognitionStarted,
@@ -30,6 +31,8 @@ import {
  * `cancel`, so a caller can attach the job before its first call.
  */
 export interface RecognitionHandlers {
+  /** The progress of the check of the audio, before the first `onProgress` (ADR 097). */
+  readonly onPreparing: (preparing: RecognitionPreparing) => void;
   readonly onProgress: (progress: RecognitionProgress) => void;
   /**
    * The last call. A message of the wrong shape ends the job as failed with `invalidResponse`,
@@ -197,6 +200,11 @@ export function startSpeechRecognition(
     }
     const message = parseRecognitionMessage(raw, pieces);
     switch (message.kind) {
+      case "preparing":
+        if (!invalid) {
+          handlers.onPreparing(message.preparing);
+        }
+        return;
       case "progress":
         if (!invalid) {
           handlers.onProgress(message.progress);

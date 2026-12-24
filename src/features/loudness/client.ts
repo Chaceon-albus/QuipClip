@@ -16,6 +16,7 @@ import {
 import {
   LoudnessError,
   type LoudnessEnd,
+  type LoudnessPreparing,
   type LoudnessProgress,
   type LoudnessScope,
   type LoudnessStarted,
@@ -27,6 +28,8 @@ import {
  * job before its first call.
  */
 export interface LoudnessHandlers {
+  /** The progress of the check of the audio, before the first `onProgress` (ADR 097). */
+  readonly onPreparing: (preparing: LoudnessPreparing) => void;
   readonly onProgress: (progress: LoudnessProgress) => void;
   /**
    * The last call. A message of the wrong shape ends the job as failed with `invalidResponse`,
@@ -147,6 +150,11 @@ export function startLoudnessMeasurement(
     }
     const message = parseLoudnessMessage(raw);
     switch (message.kind) {
+      case "preparing":
+        if (!invalid) {
+          handlers.onPreparing(message.preparing);
+        }
+        return;
       case "progress":
         if (!invalid) {
           handlers.onProgress(message.progress);

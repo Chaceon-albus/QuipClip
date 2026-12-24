@@ -6,9 +6,9 @@ use super::process::{reap_each, start_named_thread, Hooks, Unreaped, REAP_THREAD
 use super::pump::tests::header;
 use super::tests::starts_of;
 use super::{
-    run, EndCode, EndMessage, Progress, RecognitionSink, RunCode, RunOutcome, RunRequest,
-    EXIT_WAIT, FFMPEG_ERR_THREAD, LINES_THREAD, PROGRESS_INTERVAL, PUMP_THREAD, READER_WAIT,
-    WORKER_ERR_THREAD,
+    run, EndCode, EndMessage, Preparing, Progress, RecognitionSink, RunCode, RunOutcome,
+    RunRequest, EXIT_WAIT, FFMPEG_ERR_THREAD, LINES_THREAD, PROGRESS_INTERVAL, PUMP_THREAD,
+    READER_WAIT, WORKER_ERR_THREAD,
 };
 use crate::ffmpeg::export::ExportErrorCode;
 use crate::ffmpeg::waveform::registry::{JobHandle, WaveformJobs};
@@ -142,6 +142,10 @@ fn samples(frame: &[f32], frames: usize) -> Vec<u8> {
 struct Quiet;
 
 impl RecognitionSink for Quiet {
+    fn preparing(&self, _: &Preparing) -> bool {
+        true
+    }
+
     fn progress(&self, _: &Progress) -> bool {
         true
     }
@@ -156,6 +160,10 @@ struct Recorder {
 }
 
 impl RecognitionSink for Recorder {
+    fn preparing(&self, _: &Preparing) -> bool {
+        true
+    }
+
     fn progress(&self, progress: &Progress) -> bool {
         self.progress
             .lock()
@@ -896,6 +904,10 @@ fn the_exit_cancels_the_run_and_does_not_wait() {
 fn a_page_that_is_gone_cancels_the_run() {
     struct Gone;
     impl RecognitionSink for Gone {
+        fn preparing(&self, _: &Preparing) -> bool {
+            true
+        }
+
         fn progress(&self, _: &Progress) -> bool {
             false
         }
@@ -941,6 +953,10 @@ fn progress_comes_at_most_4_times_each_second_and_stays_in_the_audio() {
 fn a_panic_after_the_start_kills_both_processes_and_releases_them() {
     struct Panics;
     impl RecognitionSink for Panics {
+        fn preparing(&self, _: &Preparing) -> bool {
+            true
+        }
+
         fn progress(&self, _: &Progress) -> bool {
             panic!("the page broke");
         }
@@ -1217,6 +1233,10 @@ struct Slow {
 }
 
 impl RecognitionSink for Slow {
+    fn preparing(&self, _: &Preparing) -> bool {
+        true
+    }
+
     fn progress(&self, _: &Progress) -> bool {
         let start = Instant::now();
         thread::sleep(self.delay);

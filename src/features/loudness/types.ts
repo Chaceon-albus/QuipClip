@@ -99,6 +99,18 @@ export class LoudnessError extends Error {
   }
 }
 
+/**
+ * A message of the preparation: how much of the audio the check of the audio read (ADR 097). Rust
+ * sends it only when the check takes long, before the first progress message, and at most 4 each
+ * second and a last one.
+ */
+export interface LoudnessPreparing {
+  /** The duration of the audio that the check read, in microseconds, from 0 to `totalUs`. */
+  readonly readUs: number;
+  /** The duration of the audio that the check reads, in microseconds, above 0. */
+  readonly totalUs: number;
+}
+
 /** A progress message. Rust sends at most 4 each second. */
 export interface LoudnessProgress {
   /** The duration of the audio that the meter read, in microseconds. */

@@ -27,6 +27,7 @@ function createInput(
 ): TaskbarProgressInput {
   return {
     status: "running",
+    audioCheck: null,
     frame: 50,
     expectedFrames: 100,
     fps: { n: 25, d: 1 },
@@ -100,6 +101,30 @@ describe("resolveTaskbarProgress", () => {
         status: ProgressBarStatus.Indeterminate,
         progress: 0,
       });
+    },
+  );
+
+  it.each([
+    ["preparing", { status: "preparing" }],
+    [
+      "preparing with an outstanding cancel",
+      { status: "preparing", cancelRequested: true },
+    ],
+    ["a stop that failed", { status: "failed", tracking: true }],
+  ] as [string, Partial<TaskbarProgressInput>][])(
+    "shows no percent of the check of the audio for %s (ADR 097)",
+    (_name, overrides) => {
+      for (const readUs of [0, 425, 999, 1000]) {
+        const input = createInput({
+          audioCheck: { readUs, totalUs: 1000 },
+          frame: null,
+          encodeStarted: false,
+          ...overrides,
+        });
+        expect(resolveTaskbarProgress(input, KEEP)).toEqual({
+          status: ProgressBarStatus.Indeterminate,
+        });
+      }
     },
   );
 

@@ -424,6 +424,49 @@ describe("export queue store", () => {
       ]);
     });
 
+    it("hands the check of the audio to the export store, before and after the answer (ADR 097)", async () => {
+      const { queue, exportStore, emit, fixture } = createFixture();
+      await queue.getState().submit(createRequest("/out/a.mp4"));
+      const check = (runId: string, readUs: number): ExportProgressEvent => ({
+        event: "preparationProgress",
+        runId,
+        readUs,
+        totalUs: 100,
+      });
+      fixture.answer = () => {
+        finishRun(emit, "run-1", "/out/a.mp4");
+        emit({ event: "preparing", runId: "run-2" });
+        emit(check("run-2", 40));
+        return Promise.resolve({ runId: "run-2", queued: false });
+      };
+      await queue.getState().submit(createRequest("/out/b.mp4"));
+      expect(exportStore.getState()).toMatchObject({
+        status: "preparing",
+        runId: "run-2",
+        audioCheck: { readUs: 40, totalUs: 100 },
+      });
+
+      emit(check("run-2", 60));
+      expect(exportStore.getState().audioCheck).toEqual({ readUs: 60, totalUs: 100 });
+
+      // The next run of the queue starts with no value.
+      fixture.answer = () => Promise.resolve({ runId: "run-3", queued: true });
+      await queue.getState().submit(createRequest("/out/c.mp4"));
+      finishRun(emit, "run-2", "/out/b.mp4");
+      emit({ event: "preparing", runId: "run-3" });
+      expect(exportStore.getState()).toMatchObject({
+        status: "preparing",
+        runId: "run-3",
+        audioCheck: null,
+      });
+      emit(check("run-3", 10));
+      expect(exportStore.getState().audioCheck).toEqual({ readUs: 10, totalUs: 100 });
+      expect(queue.getState().ended.map((end) => end.runId)).toEqual([
+        "run-1",
+        "run-2",
+      ]);
+    });
+
     it("archives a run that is still live as failed with an unknown cause", async () => {
       const { queue, exportStore, emit } = createFixture();
       await queue.getState().submit(createRequest("/out/a.mp4"));

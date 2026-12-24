@@ -28,7 +28,7 @@ import {
 import {
   exportElapsedMs,
   msUntilNextElapsedSecond,
-  phaseLabelKey,
+  presentExportBarText,
   presentExportReadout,
   presentExportRunBar,
   readoutDetailKey,
@@ -148,12 +148,11 @@ export function ExportRunPanel({
   // because its bar is decorative.
   let barText: string | undefined;
   if (view) {
+    const text = presentExportBarText(view);
     barText =
-      view.phase === "running" && view.percentFraction !== null
-        ? t("export.status.runningPercent", {
-            percent: percentFormatter.format(view.percentFraction),
-          })
-        : t(phaseLabelKey(view.phase));
+      text.percentFraction !== null
+        ? t(text.key, { percent: percentFormatter.format(text.percentFraction) })
+        : t(text.key);
   }
 
   // `min-w-0` lets this grid item shrink below the width of a long line, so a file name
