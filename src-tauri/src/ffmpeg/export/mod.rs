@@ -554,12 +554,12 @@ pub struct PlannedSource {
     /// source has no audio stream. In a plan with [`ExportPlan::audio`], a piece of a source
     /// without one gets the silence of its length at the output rate (`graph::audio_silence_chain`).
     pub audio: Option<SourceAudio>,
-    /// The FLV input of ADR 046, which opens each input of this source as the head of the source
-    /// and a slice of it from a keyframe in place of an input seek, or `None` for the input seek
-    /// of ADR 014. [`plan::build_plan`] leaves it `None`. `commands::export` sets it for each FLV
-    /// source, with one offset for each piece of this source. FFmpeg runs in the work directory of
-    /// the export, which holds the head of each such source as `h<k>.flv`, and the command names
-    /// each head by its file name (ADR 055).
+    /// The FLV input of ADR 046, which opens each input of this source as a slice of it from a
+    /// keyframe, with the head of that slice, in place of an input seek, or `None` for the input
+    /// seek of ADR 014. [`plan::build_plan`] leaves it `None`. `commands::export` sets it for an
+    /// FLV source whose slices passed their check, with one slice for each piece of this source.
+    /// FFmpeg runs in the work directory of the export, which holds the heads, and the command
+    /// names each head by its file name (ADR 055, ADR 098).
     pub flv_input: Option<flv_input::FlvInput>,
 }
 
@@ -848,10 +848,11 @@ export_error_codes! {
     /// single export slot, so it is bounded rather than waited on.
     FfprobeTimedOut => "ffprobeTimedOut",
     /// Produced by `commands::export::run_export_job_with`: preparation, without the reads of the
-    /// audio gaps, did not end within `commands::export::PREPARATION_TIMEOUT` for each source. A
-    /// step of preparation that waits in the file system, such as the discovery of ffmpeg on a
-    /// share that stopped answering, cannot be interrupted, so the export thread stops waiting for
-    /// it and releases the slot. The detail names the stage of preparation that was running.
+    /// audio gaps and the scans of the FLV sources, did not end within
+    /// `commands::export::PREPARATION_TIMEOUT` for each source. A step of preparation that waits in
+    /// the file system, such as the discovery of ffmpeg on a share that stopped answering, cannot
+    /// be interrupted, so the export thread stops waiting for it and releases the slot. The detail
+    /// names the stage of preparation that was running.
     PreparationTimedOut => "preparationTimedOut",
     /// Produced by [`plan::build_plan`] and `commands::export::resolve_request`: the request
     /// carried zero pieces.
@@ -1000,9 +1001,9 @@ export_error_codes! {
     /// - By the run that waits in the queue, when a cancel takes it out of the queue (ADR 049).
     ///
     /// Preparation already holds the export slot and can last up to `PREPARATION_TIMEOUT` for
-    /// each source without the reads of the audio gaps, which can take hours (ADR 050, ADR 096).
-    /// So a cancel there ends the run rather than letting it work through every remaining step and
-    /// then start `ffmpeg`.
+    /// each source without the reads of the audio gaps and the scans of the FLV sources, which can
+    /// take hours (ADR 050, ADR 096, ADR 098). So a cancel there ends the run rather than letting
+    /// it work through every remaining step and then start `ffmpeg`.
     Canceled => "canceled",
     /// Produced by `commands::export::run_export_job_with` when preparation panicked or its
     /// helper thread could not be started, and by `commands::export::run_export_worker` when the

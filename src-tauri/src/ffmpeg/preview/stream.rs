@@ -1717,7 +1717,12 @@ mod tests {
         let (outcome, _) = whole_window(&source);
         assert!(outcome.reached_end);
         let last = recording.keyframes.last().unwrap();
-        assert_eq!(source.rescan_configs(last.offset, None).unwrap(), (0, 0));
+        let nothing = crate::flv::ConfigScan {
+            found: 0,
+            bytes_read: 0,
+            unread: None,
+        };
+        assert_eq!(source.rescan_configs(last.offset, None).unwrap(), nothing);
 
         // A window that read on past a new configuration recorded it and the tags up to the next
         // keyframe, so the scan in front of that keyframe reads nothing either.
@@ -1726,7 +1731,7 @@ mod tests {
         let source = write_file(&other, &bytes);
         let (outcome, _) = whole_window(&source);
         let next = outcome.next.unwrap();
-        assert_eq!(source.rescan_configs(next.offset, None).unwrap(), (0, 0));
+        assert_eq!(source.rescan_configs(next.offset, None).unwrap(), nothing);
         assert_eq!(source.configs_at(next.offset)[0].offset, config);
     }
 

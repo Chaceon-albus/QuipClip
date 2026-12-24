@@ -179,7 +179,8 @@ impl KeyframeTable {
     }
 
     /// True when the table knows two different configurations of one kind, as a recorder writes
-    /// after a reconnect. The export then keeps `-ss` (ADR 046).
+    /// after a reconnect.
+    #[cfg(test)]
     pub fn has_config_change(&self) -> bool {
         let mut first: BTreeMap<TagKind, &[u8]> = BTreeMap::new();
         self.configs.values().any(|config| {

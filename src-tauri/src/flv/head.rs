@@ -19,9 +19,9 @@ use std::collections::BTreeMap;
 
 /// The farthest that the walk reads before it gives up on a configuration that has not come. A
 /// configuration follows the first frames within a few tags in every file that the tests made.
-const HEAD_WALK_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) const HEAD_WALK_BYTES: u64 = 4 * 1024 * 1024;
 /// The most tags that the walk reads.
-const HEAD_WALK_TAGS: usize = 4096;
+pub(super) const HEAD_WALK_TAGS: usize = 4096;
 /// The largest header that the reader accepts. The specification gives 9 bytes; a larger value
 /// in a damaged file must not decide an allocation.
 const MAX_DATA_OFFSET: u32 = 1024;
@@ -137,22 +137,24 @@ impl FlvHead {
         self.file_header.first_tag_offset()
     }
 
+    /// The kinds that have a configuration in `configs`, in the order in which a head holds them:
+    /// the order of the file, and behind it each kind that the walk of the file head did not see.
+    fn configured_kinds(&self, configs: &BTreeMap<TagKind, &ConfigTag>) -> Vec<TagKind> {
+        let seen = self.stream_order.iter().copied();
+        let others = configs.keys().copied();
+        seen.filter(|kind| configs.contains_key(kind))
+            .chain(others.filter(|kind| !self.stream_order.contains(kind)))
+            .collect()
+    }
+
     /// The head bytes of a window: the file header, `PreviousTagSize0`, and one configuration
-    /// tag of each kind, in the stream order of the file. `configs` maps each kind to the
+    /// tag of each kind ([`Self::configured_kinds`]). `configs` maps each kind to the
     /// configuration in force at the start of the window (see `KeyframeTable::configs_at`).
     pub fn bytes_with(&self, configs: &BTreeMap<TagKind, &ConfigTag>) -> Vec<u8> {
         let mut bytes = self.header_bytes.clone();
         bytes.extend_from_slice(&[0, 0, 0, 0]);
-        let mut kinds: Vec<TagKind> = self.stream_order.clone();
-        for kind in configs.keys() {
-            if !kinds.contains(kind) {
-                kinds.push(*kind);
-            }
-        }
-        for kind in kinds {
-            if let Some(config) = configs.get(&kind) {
-                bytes.extend_from_slice(&config.bytes);
-            }
+        for kind in self.configured_kinds(configs) {
+            bytes.extend_from_slice(&configs[&kind].bytes);
         }
         bytes
     }
@@ -171,12 +173,7 @@ impl FlvHead {
     /// with these head configurations: the kinds of the head first, then video, which the
     /// window starts with, then audio.
     pub fn window_stream_order(&self, configs: &BTreeMap<TagKind, &ConfigTag>) -> Vec<TagKind> {
-        let mut order: Vec<TagKind> = self
-            .stream_order
-            .iter()
-            .copied()
-            .filter(|kind| configs.contains_key(kind))
-            .collect();
+        let mut order = self.configured_kinds(configs);
         for kind in [TagKind::Video, TagKind::Audio] {
             if !order.contains(&kind) && self.stream_order.contains(&kind) {
                 order.push(kind);

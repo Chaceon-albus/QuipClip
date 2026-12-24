@@ -49,7 +49,7 @@
 //! plan's [`Rational`], truncated at ffmpeg's own microsecond resolution; the private
 //! `render_seek` has the rounding rule and its one-sided guarantee.
 
-use super::flv_input::FlvInput;
+use super::flv_input::{FlvInput, InputSlice};
 use super::frame::{frame_graph, FrameInput, FramePlan};
 use super::graph::{build_filter_graph, build_video_graph, input_layout, GraphInput};
 use super::graph_file::GraphFile;
@@ -514,8 +514,8 @@ const FRAME_PROCESS_FLAGS: [&str; 6] = [
 /// decodes the frame of `plan` and writes it to `output` as one PNG picture.
 ///
 /// The input is the input of an export: `-copyts`, then the file with the input seek of ADR 014,
-/// or with no seek when there is none, or the FLV input of ADR 046 with no seek ([`push_input`],
-/// [`push_flv_input`]). The graph is [`frame_graph`], and the output part is
+/// or with no seek when there is none ([`push_input`]), or the FLV input of ADR 046 with no seek.
+/// The graph is [`frame_graph`], and the output part is
 /// `-map [v] -frames:v 1 -c:v png -f image2 -update 1 <output>`. `-f image2` is necessary: the
 /// temporary name does not end in `.png`, so FFmpeg cannot infer a muxer from it, as for an
 /// export. `-update 1` writes the one picture to that name, with no number in it.
@@ -532,9 +532,7 @@ pub fn build_frame_arguments(plan: &FramePlan, output: &Path) -> Vec<String> {
         FrameInput::File { seek_seconds } => {
             push_input(&mut arguments, *seek_seconds, &plan.source)
         }
-        FrameInput::Flv { input, offset } => {
-            push_flv_input(&mut arguments, input, *offset, &plan.source);
-        }
+        FrameInput::Flv { url } => push_pair(&mut arguments, "-i", url),
     }
     push_pair(&mut arguments, "-filter_complex", &frame_graph(plan));
     push_pair(&mut arguments, "-map", "[v]");
@@ -714,8 +712,8 @@ fn push_inputs(
     for input in &layout.inputs {
         let pieces = &inputs.inputs()[input.assigned].pieces;
         let path = &plan.sources[input.source].path;
-        match flv_offset(plan, input, pieces) {
-            Some((flv, offset)) => push_flv_input(arguments, flv, offset, path),
+        match flv_slice(plan, input, pieces) {
+            Some((flv, slice)) => push_flv_input(arguments, flv, slice, path),
             // The seek of the earliest piece of the input, which is its first piece in an
             // assignment of `assign_inputs`. This must be `input_seek_seconds`, not the seek of the
             // first piece of the plan: concat order need not match source order, so seeking to a
@@ -726,40 +724,38 @@ fn push_inputs(
     layout.inputs.len()
 }
 
-/// The FLV input of the source of `input` and the offset of its slice: the earliest slice of
-/// `pieces`, the pieces of the input in the assignment, which is the slice of its first piece in
-/// an assignment of `assign_inputs`. `None` when the source has no FLV input, or no offset for a
+/// The FLV input of the source of `input` and the slice that the input opens: the earliest slice
+/// of `pieces`, the pieces of the input in the assignment, which is the slice of its first piece in
+/// an assignment of `assign_inputs`. `None` when the source has no FLV input, or no slice for a
 /// piece, which `commands::export` never makes.
 ///
-/// [`FlvInput::segment_offsets`] holds one offset for each piece of its source, in concat order,
-/// so the offset of a piece is at the number of pieces of the same source in front of it.
-/// `commands::export` checks exactly these slices before the export (ADR 046, ADR 055).
-fn flv_offset<'a>(
+/// [`FlvInput::slices`] holds one slice for each piece of its source, in concat order, so the slice
+/// of a piece is at the number of pieces of the same source in front of it. `commands::export`
+/// checks these slices with their heads before the export (ADR 046, ADR 055).
+fn flv_slice<'a>(
     plan: &'a ExportPlan,
     input: &GraphInput,
     pieces: &[usize],
-) -> Option<(&'a FlvInput, u64)> {
+) -> Option<(&'a FlvInput, &'a InputSlice)> {
     let flv = plan.sources[input.source].flv_input.as_ref()?;
-    let offsets: Option<Vec<u64>> = pieces
+    let ordinals: Vec<usize> = pieces
         .iter()
         .map(|piece| {
-            let ordinal = plan.segments[..*piece]
+            plan.segments[..*piece]
                 .iter()
                 .filter(|segment| segment.source == input.source)
-                .count();
-            flv.segment_offsets.get(ordinal).copied()
+                .count()
         })
         .collect();
-    let offset = offsets?.into_iter().min()?;
-    Some((flv, offset))
+    Some((flv, flv.slice_of(&ordinals)?))
 }
 
-/// Append one FLV input of ADR 046: the head and the slice of the source from `offset`, joined
-/// with the concat protocol, and no seek. FFmpeg runs in the work directory of the export, which
-/// holds the head, so the command names the head by its file name (ADR 055).
-fn push_flv_input(arguments: &mut Vec<String>, flv: &FlvInput, offset: u64, source: &Path) {
+/// Append one FLV input of ADR 046: the head of `slice` and the slice of the source, joined with
+/// the concat protocol, and no seek. FFmpeg runs in the work directory of the export, which holds
+/// the heads, so the command names the head by its file name (ADR 055).
+fn push_flv_input(arguments: &mut Vec<String>, flv: &FlvInput, slice: &InputSlice, source: &Path) {
     arguments.push("-i".to_owned());
-    arguments.push(flv.url(&flv.head_name, offset, source));
+    arguments.push(flv.url(slice, source));
 }
 
 /// Append the encoder arguments of each part a command writes: the video ones when `video` is
@@ -987,7 +983,6 @@ fn render_time(seconds: Rational) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ffmpeg::export::flv_input::head_name;
     use crate::ffmpeg::export::graph_file::{
         GraphFileOption, AUDIO_GRAPH_FILE, ENCODER_GRAPH_FILE,
     };
@@ -1639,12 +1634,8 @@ mod tests {
     fn flv_plan() -> ExportPlan {
         let mut plan = fixture_plan(3);
         plan.sources[0].path = PathBuf::from("/media/live.flv");
-        plan.sources[0].flv_input = Some(FlvInput {
-            head_name: head_name(0),
-            source_size: 212_700_000,
-            segment_offsets: vec![9_000_000, 4_000_000, 30_000_000],
-            first_frame_offset: 13,
-        });
+        let offsets = [9_000_000, 4_000_000, 30_000_000];
+        plan.sources[0].flv_input = Some(FlvInput::with_one_head(0, 212_700_000, &offsets));
         plan
     }
 
@@ -3575,16 +3566,13 @@ mod tests {
     }
 
     /// The FLV input of a source of `count` pieces whose numbers have the digits of `size`: a
-    /// slice for each piece, each from an offset just below `size`. The head has the name of a
-    /// source with a two-digit index, wider than the index of any source that an export can hold.
+    /// slice for each piece, each from an offset just below `size`. The head has the highest number
+    /// that an export can give: each piece can have a head of its own (ADR 098), so the numbers
+    /// stay below the limit of pieces.
     fn widest_flv_input(count: usize, size: u64) -> FlvInput {
         let count = u64::try_from(count).expect("the count fits in a u64");
-        FlvInput {
-            head_name: head_name(99),
-            source_size: size,
-            segment_offsets: (0..count).map(|index| size - 1 - index).collect(),
-            first_frame_offset: 13,
-        }
+        let offsets: Vec<u64> = (0..count).map(|index| size - 1 - index).collect();
+        FlvInput::with_one_head(MAX_EXPORT_PIECES - 1, size, &offsets)
     }
 
     /// `plan` with the FLV input of [`widest_flv_input`] on its first source.
@@ -4291,12 +4279,7 @@ mod tests {
     fn the_copy_process_opens_the_flv_slice_of_the_encoder() {
         let mut plan = copy_plan(Container::Mp4);
         plan.sources[0].path = PathBuf::from("/media/live.flv");
-        plan.sources[0].flv_input = Some(FlvInput {
-            head_name: head_name(0),
-            source_size: 212_700_000,
-            segment_offsets: vec![9_000_000],
-            first_frame_offset: 13,
-        });
+        plan.sources[0].flv_input = Some(FlvInput::with_one_head(0, 212_700_000, &[9_000_000]));
         let slice = "concat:h0.flv|subfile,,start,9000000,end,212700000,,:/media/live.flv";
         assert_eq!(copy_process(&plan)[5..8], ["-copyts", "-i", slice]);
         assert_eq!(
@@ -4511,12 +4494,7 @@ mod tests {
         let mut second = source_at("/media/second.flv", 0, 1, 44_100);
         second.audio = None;
         if flv {
-            second.flv_input = Some(FlvInput {
-                head_name: head_name(1),
-                source_size: 212_700_000,
-                segment_offsets: vec![4_000_000],
-                first_frame_offset: 13,
-            });
+            second.flv_input = Some(FlvInput::with_one_head(1, 212_700_000, &[4_000_000]));
         }
         plan.sources.push(second);
         plan.segments[1].source = 1;
@@ -4674,27 +4652,15 @@ mod tests {
 
     #[test]
     fn a_frame_of_an_flv_opens_the_head_and_the_slice_with_no_seek() {
-        let input = FlvInput {
-            head_name: head_name(0),
-            source_size: 50_000,
-            segment_offsets: vec![12_288],
-            first_frame_offset: 13,
-        };
+        let url = "concat:h0.flv|subfile,,start,12288,end,50000,,:/media/live.flv";
         let plan = frame_plan(
             "/media/live.flv",
             FrameInput::Flv {
-                input,
-                offset: 12_288,
+                url: url.to_owned(),
             },
         );
         let mut expected: Vec<String> = FRAME_FLAGS.iter().map(|flag| (*flag).to_owned()).collect();
-        expected.extend(
-            [
-                "-i",
-                "concat:h0.flv|subfile,,start,12288,end,50000,,:/media/live.flv",
-            ]
-            .map(str::to_owned),
-        );
+        expected.extend(["-i", url].map(str::to_owned));
         expected.extend(frame_output("/out/.cover.png.tmp-1-0"));
         assert_eq!(
             build_frame_arguments(&plan, Path::new("/out/.cover.png.tmp-1-0")),

@@ -25,8 +25,8 @@
 //! holds cannot be interrupted. The watch bounds them: a cancel ends the run within
 //! [`PREPARATION_CANCEL_GRACE`], and a preparation that lasts longer than
 //! [`PREPARATION_TIMEOUT`] for each source ends as `preparationTimedOut`. That bound does not count
-//! a read of the audio gaps, up to the limit of the read ([`GapReadClock`], ADR 096). In both cases
-//! the run releases the slot, and the runs in the queue go on.
+//! a read of the audio gaps or a scan of an FLV source, up to the limit of each ([`LongReadClock`],
+//! ADR 096, ADR 098). In both cases the run releases the slot, and the runs in the queue go on.
 //!
 //! # The five obligations no type enforces
 //!
@@ -74,7 +74,7 @@
 use crate::app_cache;
 use crate::app_cache::work::{remove_stale_work_directories, WorkDirectory, EXPORT_WORK_DIRECTORY};
 use crate::ffmpeg::export::flv_input::{
-    locate_flv_input, FlvInput, FlvInputFallback, FlvInputRequest,
+    locate_flv_input, FlvInput, FlvInputFallback, FlvInputRequest, InputSlice, LocatedFlvInput,
 };
 use crate::ffmpeg::export::graph_file::{
     probe_graph_file_option, GraphFile, GraphFileOption, GraphFileProbeError, AUDIO_GRAPH_FILE,
@@ -102,6 +102,7 @@ use crate::flv::growth::{self, Verdict};
 use crate::settings::{self, Preset};
 use crate::time::{pts_seconds, Pts, Rational};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -698,8 +699,9 @@ struct PreparedExport {
 /// The command answers with the run id at once, and the run prepares on its thread
 /// ([`run_export_job`]). The frontend can therefore name the run in a cancel from the moment it
 /// waits, through preparation, which can last minutes, to its end. Preparation is bounded by
-/// [`PREPARATION_TIMEOUT`] and the limits of the reads of the audio gaps, and a cancel ends it
-/// within [`PREPARATION_CANCEL_GRACE`], also while a step waits in the file system.
+/// [`PREPARATION_TIMEOUT`] and the limits of the reads of the audio gaps and of the scans of the
+/// FLV sources ([`LongReadClock`]), and a cancel ends it within [`PREPARATION_CANCEL_GRACE`], also
+/// while a step waits in the file system.
 #[tauri::command]
 pub async fn start_export(
     app: tauri::AppHandle,
@@ -946,7 +948,7 @@ where
     let (resolved, executables) =
         resolve_and_discover(scope, app_data_directory, cancel, stage, discover)?;
 
-    // ADR 055: the work directory, before the first source, whose FLV head it receives. The
+    // ADR 055: the work directory, before the first source, whose FLV heads it receives. The
     // sweep first removes what earlier exports left. The guard removes the directory when it
     // drops, so a `?` below, a panic, and an abandoned preparation all remove it.
     stage.enter(PreparationStage::WorkDirectory);
@@ -993,19 +995,22 @@ where
 
     // The second pass.
     let mut flv_inputs: Vec<Option<FlvInput>> = Vec::with_capacity(resolved.sources.len());
+    // ADR 098: the earliest slice of each source has the index of the source as the number of its
+    // head. The other heads of the export take the numbers behind those.
+    let mut next_head = resolved.sources.len();
     for (index, (source, source_probe)) in probed.paths.iter().zip(&probed.probes).enumerate() {
         // After the reads of the first pass or the FLV input of the source before, which can each
         // spend tens of seconds.
         if canceled() {
             return Err(ExportCommandError::new(ExportErrorCode::Canceled));
         }
-        // ADR 046: an FLV source opens each input as its head and a slice from a keyframe, so
-        // the reads of the export, the read of the audio gaps included, do not read it from its
-        // start. The head goes into the work directory as `h<index>.flv`, where `index` is the
-        // index of the source in the order of its first piece, which is its index in the plan.
-        // Each FLV source has its own head, so each one gets this input (ADR 055).
+        // ADR 046: an FLV source opens each input as a head and a slice from a keyframe, so the
+        // reads of the export, the read of the audio gaps included, do not read it from its start.
+        // The heads go into the work directory. The one of the earliest slice is `h<index>.flv`,
+        // where `index` is the index of the source in the order of its first piece, which is its
+        // index in the plan (ADR 055).
         stage.enter_for(PreparationStage::FlvInput, Some(index));
-        flv_inputs.push(flv_input_for(
+        let flv_input = flv_input_for(
             &executables.ffprobe,
             source,
             source_probe,
@@ -1018,15 +1023,20 @@ where
                 cache_directory,
                 work_directory: &work,
                 source_index: index,
+                next_head,
                 expected: resolved.sources[index]
                     .expected_revision
                     .map(|revision| (revision.size, revision.mtime)),
                 // A video export takes a changed file as it is now, as before (ADR 058).
                 strict_revision: false,
+                scan_clock: Some(stage),
             },
             preview_windows,
             cancel,
-        )?);
+        )?
+        .filter(|flv| flv.slices.len() == pieces[index].len());
+        next_head += flv_input.as_ref().map_or(0, FlvInput::further_heads);
+        flv_inputs.push(flv_input);
     }
 
     // ADR 097: the ranges of all sources, before the first read. The total of the check of the
@@ -1077,14 +1087,13 @@ where
         return Err(ExportCommandError::new(ExportErrorCode::Canceled));
     }
 
-    let plan_sources = probed.plan_sources(&frames);
+    let plan_sources = probed.plan_sources(&frames, &flv_inputs);
 
     // Obligation 1: planning runs before the reservation. A destination that is a directory
     // reserves successfully and fails only at the rename, after the whole encode.
     let mut plan = plan_request(scope, destination, &resolved, &plan_sources, stage)?;
     for (index, flv_input) in flv_inputs.into_iter().enumerate() {
-        plan.sources[index].flv_input =
-            flv_input.filter(|flv| flv.segment_offsets.len() == pieces[index].len());
+        plan.sources[index].flv_input = flv_input;
     }
     let audio_channels = plan
         .audio
@@ -1149,16 +1158,26 @@ struct ProbedSources {
 
 impl ProbedSources {
     /// The sources of the plan, each with its audio frames of `frames`, which has one entry for
-    /// each source in the same order.
-    fn plan_sources<'a>(&'a self, frames: &'a [AudioFrames]) -> Vec<PlanSource<'a>> {
+    /// each source in the same order. `flv_inputs` is in that order too. It can be empty for a
+    /// caller that found no FLV input, which then copies no audio either.
+    fn plan_sources<'a>(
+        &'a self,
+        frames: &'a [AudioFrames],
+        flv_inputs: &[Option<FlvInput>],
+    ) -> Vec<PlanSource<'a>> {
         self.paths
             .iter()
             .zip(&self.probes)
             .zip(frames)
-            .map(|((path, probe), audio_frames)| PlanSource {
+            .enumerate()
+            .map(|(index, ((path, probe), audio_frames))| PlanSource {
                 path,
                 probe,
                 audio_frames,
+                other_audio_config: matches!(
+                    flv_inputs.get(index),
+                    Some(Some(flv)) if flv.other_audio_config()
+                ),
             })
             .collect()
     }
@@ -1341,7 +1360,8 @@ where
         return Err(ExportCommandError::new(ExportErrorCode::Canceled));
     }
     let frames = vec![AudioFrames::default(); probed.paths.len()];
-    plan_request(scope, None, &resolved, &probed.plan_sources(&frames), stage)
+    let sources = probed.plan_sources(&frames, &[]);
+    plan_request(scope, None, &resolved, &sources, stage)
 }
 
 /// Do every fallible step an export needs before ffmpeg starts, in ADR 016's order.
@@ -1631,7 +1651,7 @@ struct GapReadRequest<'a> {
     source: &'a Path,
     /// The stream and the ranges of the read.
     ranges: &'a GapRanges,
-    /// The FLV input of the source and the work directory that holds its head.
+    /// The FLV input of the source and the work directory that holds its heads.
     flv: Option<(&'a FlvInput, &'a Path)>,
     cancel: &'a AtomicBool,
     /// The cell that gives the read its time and that the watchdog reads it from.
@@ -1728,8 +1748,8 @@ fn gap_ranges(
 /// 096). [`gap_ranges`] gives the ranges of the read.
 ///
 /// The read decodes the audio of its ranges, which can be the whole file, so its time grows with
-/// the size of the file ([`GapReadClock::limit`], ADR 096). The size is that of the slices when the
-/// read opens the slices of an FLV input, because they stop there also when the file grows (ADR
+/// the size of the file ([`LongReadClock::limit`], ADR 096). The size is that of the slices when
+/// the read opens the slices of an FLV input, because they stop there also when the file grows (ADR
 /// 058), and `size_of` gives it for each other source. While the read runs, the clock of
 /// [`GapReadRequest::stage`] runs, so the limit of preparation does not count that time.
 ///
@@ -1786,7 +1806,7 @@ where
         return Err(ExportCommandError::new(ExportErrorCode::Canceled));
     }
     let answer = {
-        let running = stage.start_gap_read(stage.gap_read_limit(size));
+        let running = stage.start_gap_read(stage.long_read_limit(size));
         read.timeout = running.limit;
         audio_gaps(ffprobe, source, &read, cancel)
     };
@@ -1806,18 +1826,34 @@ where
 
 /// The FLV input of `source` in an export (ADR 046), or `None` when the source keeps the input
 /// seek of ADR 014. `pieces` holds the pieces of that source and its inputs. The seek position of
-/// each piece is its In point less [`SEEK_MARGIN_SECONDS`], as the input seek would use it.
+/// each piece is its In point less [`SEEK_MARGIN_SECONDS`], as the input seek would use it. In a
+/// job that reads no audio, each piece takes the position of the earliest piece of its input
+/// instead ([`share_input_positions`]).
 ///
 /// The locate reads the file, which on a share that stopped answering can hold a read, so a
 /// watcher copies the cancel flag of the run into the flag of the reader, which stops between two
-/// reads. A cancel ends the run as canceled. Every other reason to keep the input seek is not an
-/// error: the export runs as before, and the reason goes to the log.
+/// reads ([`watch_flv_read`]). A cancel ends the run as canceled. Every other reason to keep the
+/// input seek is not an error: the export runs with it, and the reason goes to the log.
 ///
-/// A slice that starts after a change of the decoder configuration that the reader has not seen
-/// would decode with the configuration of the head. So ffprobe decodes the first frame of each
-/// slice that starts an input first ([`check_slices`]), and a slice that does not decode as the
-/// probe keeps the input seek for the whole export. A slice that starts no input is never opened:
-/// its piece reads the `split` of an input that starts earlier (ADR 055).
+/// Each slice has the head with the configurations that the reader knows at its start. The reader
+/// does not know a change that no read passed. So these steps follow (ADR 098):
+///
+/// 1. ffprobe decodes the start of each slice that starts an input ([`check_slices`] with
+///    [`SliceChecks::first`]). When all of them pass, the input is ready.
+/// 2. When a slice fails, the reader scans the tag headers in front of all slices, also of those
+///    that start no input, and the heads are written again ([`scan_flv_heads`]). Without
+///    [`FlvPlace::scan_clock`], or without time for the second check, the source keeps the input
+///    seek instead. It also keeps it when the check gave no answer or the scan did not end.
+/// 3. ffprobe looks at the slices of the inputs that the first check did not accept, and at those
+///    whose head changed ([`SliceChecks::second`]). When one of them fails, the source keeps the
+///    input seek.
+///
+/// In a job that reads the audio, a piece can have a slice that starts no input, when the export
+/// has more pieces than it can have inputs. No command of the export opens that slice: its piece
+/// reads the `split` of an input that starts earlier (ADR 055). So the checks do not look at it.
+/// The read of the audio gaps can open it ([`read_audio_gaps`]). So the scan reads the tag headers
+/// in front of it too. When no slice of an input fails, no scan runs. The head of such a slice then
+/// holds the configurations that the reader knows, and no check looked at them.
 pub(super) fn flv_input_for(
     ffprobe: &Path,
     source: &Path,
@@ -1828,6 +1864,59 @@ pub(super) fn flv_input_for(
     preview_windows: &PreviewWindows,
     cancel: &AtomicBool,
 ) -> Result<Option<FlvInput>, ExportCommandError> {
+    let scan = place.scan_clock.map(|stage| {
+        move |located: &mut LocatedFlvInput,
+              request: &FlvInputRequest<'_>,
+              starts: &BTreeSet<u64>| {
+            let limit = flv_scan_limit(stage, located);
+            scan_flv_heads(located, request, starts, stage, limit, cancel)
+        }
+    });
+    flv_input_with(
+        SliceChecks {
+            ffprobe,
+            work_directory: place.work_directory.path(),
+            source,
+            probe,
+            // The same condition as the read of the audio gaps: an export that writes no audio, or
+            // an audio stream with no packets, needs no check of the audio.
+            audio: probe
+                .audio
+                .as_ref()
+                .filter(|audio| streams.writes_audio() && !audio.holds_no_packets)
+                .map(|audio| audio.index),
+            cancel,
+            left: ffmpeg::PROBE_TIMEOUT,
+        },
+        pieces,
+        place,
+        preview_windows,
+        scan,
+    )
+}
+
+/// [`flv_input_for`] with its checks and its scan supplied, so a test can give the checks a short
+/// limit and take the place of the scan.
+fn flv_input_with<Scan>(
+    mut checks: SliceChecks<'_>,
+    pieces: SourcePieces<'_>,
+    place: FlvPlace<'_>,
+    preview_windows: &PreviewWindows,
+    scan: Option<Scan>,
+) -> Result<Option<FlvInput>, ExportCommandError>
+where
+    Scan: FnOnce(
+        &mut LocatedFlvInput,
+        &FlvInputRequest<'_>,
+        &BTreeSet<u64>,
+    ) -> Result<BTreeSet<u64>, FlvInputFallback>,
+{
+    let SliceChecks {
+        source,
+        probe,
+        cancel,
+        ..
+    } = checks;
     let SourcePieces {
         pieces,
         inputs: input_pieces,
@@ -1846,97 +1935,201 @@ pub(super) fn flv_input_for(
         .iter()
         .map(|segment| pts_seconds(segment.in_pts, probe.video_time_base)?.sub(margin))
         .collect();
-    let Some(positions) = positions else {
+    let Some(mut positions) = positions else {
         return Ok(None);
     };
-    // A cancel that came first stops the first read, before the watcher looks.
-    let reader_cancel = Arc::new(AtomicBool::new(cancel.load(Ordering::SeqCst)));
-    let done = AtomicBool::new(false);
-    let located = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            while !done.load(Ordering::SeqCst) {
-                if cancel.load(Ordering::SeqCst) {
-                    reader_cancel.store(true, Ordering::SeqCst);
-                    return;
-                }
-                std::thread::sleep(FLV_CANCEL_POLL);
-            }
-        });
-        // The watcher stops also when the locate panics.
-        let _done = SetOnDrop(&done);
+    // Only the read of the audio gaps opens a slice that starts no input, and a job that reads no
+    // audio does not run it.
+    if checks.audio.is_none() {
+        share_input_positions(&mut positions, input_pieces);
+    }
+    let canceled = || ExportCommandError::new(ExportErrorCode::Canceled);
+    let keeps_the_input_seek = |reason: &str| {
+        eprintln!("export: the FLV source keeps the input seek: {reason}");
+        Ok(None)
+    };
+    let request = FlvInputRequest {
+        source,
+        probe,
+        seek_positions: &positions,
+        cache_root: place.cache_directory,
+        work_directory: place.work_directory,
+        source_index: place.source_index,
+        next_head: place.next_head,
+        windows: preview_windows,
+        // Each read gets the flag of its own watcher.
+        cancel: None,
+        expected: place.expected,
+        strict_revision: place.strict_revision,
+    };
+    let (located, _) = watch_flv_read(cancel, None, |stop| {
         locate_flv_input(&FlvInputRequest {
-            source,
-            probe,
-            seek_positions: &positions,
-            cache_root: place.cache_directory,
-            work_directory: place.work_directory,
-            source_index: place.source_index,
-            windows: preview_windows,
-            cancel: Some(reader_cancel.clone()),
-            expected: place.expected,
-            strict_revision: place.strict_revision,
+            cancel: Some(Arc::clone(stop)),
+            ..request.clone()
         })
     });
-    let input = match located {
+    let mut located = match located {
         // A locate that the table answers reads nothing, so it does not see a cancel.
-        Ok(_) if cancel.load(Ordering::SeqCst) => {
-            return Err(ExportCommandError::new(ExportErrorCode::Canceled))
-        }
-        Ok(input) => input,
-        Err(FlvInputFallback::Canceled) => {
-            return Err(ExportCommandError::new(ExportErrorCode::Canceled))
-        }
+        Ok(_) if cancel.load(Ordering::SeqCst) => return Err(canceled()),
+        Ok(located) => located,
+        Err(FlvInputFallback::Canceled) => return Err(canceled()),
         // Only a strict request gets this answer (`FlvPlace::strict_revision`).
         Err(FlvInputFallback::RevisionChanged) => {
             return Err(ExportCommandError::new(
                 ExportErrorCode::SourceRevisionMismatch,
             ))
         }
-        Err(reason) => {
-            eprintln!("export: the FLV source keeps the input seek: {reason:?}");
-            return Ok(None);
+        Err(reason) => return keeps_the_input_seek(&format!("{reason:?}")),
+    };
+    // The slice of each input, as the argument builder opens it, in the order of the offsets.
+    let slices_of_inputs = |input: &FlvInput| -> Option<BTreeSet<InputSlice>> {
+        let slices = input_pieces.iter();
+        slices
+            .map(|pieces| input.slice_of(pieces).cloned())
+            .collect()
+    };
+    let no_slice = "an input has no slice";
+    let Some(slices) = slices_of_inputs(&located.input) else {
+        return keeps_the_input_seek(no_slice);
+    };
+    let (refused, scan) = match check_slices(&located.input, &slices, |input, slice| {
+        checks.first(input, slice)
+    }) {
+        Ok(()) => return Ok(Some(located.input)),
+        Err(SliceCheck::Canceled) => return Err(canceled()),
+        Err(SliceCheck::NoAnswer(reason)) => return keeps_the_input_seek(&reason),
+        Err(SliceCheck::Refused { offset, reason }) => {
+            // Without time for the second check, a scan is of no use.
+            let Some(scan) = scan.filter(|_| !checks.left.is_zero()) else {
+                return keeps_the_input_seek(&reason);
+            };
+            eprintln!("export: the reader scans the FLV source for its configurations: {reason}");
+            (offset, scan)
         }
     };
-    // The same condition as the read of the audio gaps: an export that writes no audio, or an
-    // audio stream with no packets, needs no check of the audio.
-    let check_audio = streams.writes_audio()
-        && probe
-            .audio
-            .as_ref()
-            .is_some_and(|audio| !audio.holds_no_packets);
-    // The slice of each input: the earliest slice of its pieces, as the argument builder opens it.
-    let starts: Option<Vec<u64>> = input_pieces
-        .iter()
-        .map(|ordinals| {
-            ordinals
-                .iter()
-                .map(|ordinal| input.segment_offsets.get(*ordinal).copied())
-                .collect::<Option<Vec<u64>>>()?
-                .into_iter()
-                .min()
-        })
-        .collect();
-    let Some(starts) = starts else {
-        eprintln!("export: the FLV source keeps the input seek: an input has no slice");
-        return Ok(None);
+    // Also the slices that start no input, because the read of the audio gaps can open them.
+    let every_slice = located.input.slices.iter();
+    let starts = every_slice.map(|slice| slice.offset).collect();
+    let changed = match scan(&mut located, &request, &starts) {
+        Ok(changed) => changed,
+        Err(FlvInputFallback::Canceled) => return Err(canceled()),
+        Err(reason) => return keeps_the_input_seek(&format!("{reason:?}")),
     };
-    match check_slices(
-        ffprobe,
-        &input,
-        &starts,
-        place.work_directory.path(),
-        source,
-        probe,
-        check_audio,
-        cancel,
-    ) {
-        Ok(()) => Ok(Some(input)),
-        Err(SliceCheck::Canceled) => Err(ExportCommandError::new(ExportErrorCode::Canceled)),
-        Err(SliceCheck::Refused(reason)) => {
-            eprintln!("export: the FLV source keeps the input seek: {reason}");
-            Ok(None)
+    let Some(mut again) = slices_of_inputs(&located.input) else {
+        return keeps_the_input_seek(no_slice);
+    };
+    // The first check looked at the slices in the order of their offsets, up to the refused one.
+    again.retain(|slice| slice.offset >= refused || changed.contains(&slice.offset));
+    match check_slices(&located.input, &again, |input, slice| {
+        checks.second(input, slice)
+    }) {
+        Ok(()) => Ok(Some(located.input)),
+        Err(SliceCheck::Canceled) => Err(canceled()),
+        Err(SliceCheck::NoAnswer(reason) | SliceCheck::Refused { reason, .. }) => {
+            keeps_the_input_seek(&reason)
         }
     }
+}
+
+/// Give each piece the seek position of the earliest piece of its input, so the reader locates and
+/// reads one slice for each input. `positions` holds the position of each piece, and `inputs` holds
+/// the pieces of each input ([`SourcePieces::inputs`]). The slice that an input opens stays the
+/// same ([`FlvInput::slice_of`]).
+fn share_input_positions(positions: &mut [Rational], inputs: &[Vec<usize>]) {
+    for pieces in inputs {
+        let of_input = pieces.iter().filter_map(|&piece| positions.get(piece));
+        let Some(earliest) = of_input.min().copied() else {
+            continue;
+        };
+        for &piece in pieces {
+            if let Some(position) = positions.get_mut(piece) {
+                *position = earliest;
+            }
+        }
+    }
+}
+
+/// The limit of the scan of `located`: the one of a read of the audio gaps of a file with the size
+/// of the revision ([`LongReadClock::limit`], ADR 098). The scan reads no byte behind that size.
+fn flv_scan_limit(stage: &PreparationStageCell, located: &LocatedFlvInput) -> Duration {
+    stage.long_read_limit(Some(located.revision_size()))
+}
+
+/// Scan the tag headers in front of the slices that start at `starts`, and write the heads of
+/// `located` again from the configurations that the reader then knows (ADR 098). `starts` holds the
+/// start of each slice of `located`, so the reader then knows the configurations in front of each
+/// of them. The answer holds the offsets of the slices whose head changed.
+///
+/// The scan can read the whole file, so it has `limit`, which is that of [`flv_scan_limit`] in an
+/// export. The clock of `stage` runs until the heads are written, so the limit of preparation does
+/// not count this time. A scan that finishes just behind `limit` is taken, because its heads are
+/// complete: the limit is there to end a scan that does not finish.
+///
+/// # Errors
+///
+/// [`FlvInputFallback::Canceled`] when a Stop ended the scan, and
+/// [`FlvInputFallback::ScanTimedOut`] when the limit did. Each other failure is the one of the
+/// reader.
+fn scan_flv_heads(
+    located: &mut LocatedFlvInput,
+    request: &FlvInputRequest<'_>,
+    starts: &BTreeSet<u64>,
+    stage: &PreparationStageCell,
+    limit: Duration,
+    cancel: &AtomicBool,
+) -> Result<BTreeSet<u64>, FlvInputFallback> {
+    let running = stage.start_flv_scan(limit);
+    let (answer, late) = watch_flv_read(cancel, Some(running.limit), |stop| {
+        located.scan(starts, stop)?;
+        located.make_heads_again(&FlvInputRequest {
+            cancel: Some(Arc::clone(stop)),
+            ..request.clone()
+        })
+    });
+    match answer {
+        // The reader has one flag for the Stop and for the limit.
+        Err(FlvInputFallback::Canceled) if late => Err(FlvInputFallback::ScanTimedOut(limit)),
+        answer => answer,
+    }
+}
+
+/// Run `read`, which reads an FLV source, with a flag that stops it at its next block read. A
+/// watcher sets the flag when `cancel` is set, or when `read` runs for longer than `limit`. The
+/// answer is the one of `read`, and whether the limit was the first of the two.
+fn watch_flv_read<T>(
+    cancel: &AtomicBool,
+    limit: Option<Duration>,
+    read: impl FnOnce(&Arc<AtomicBool>) -> T,
+) -> (T, bool) {
+    let started = Instant::now();
+    let late = AtomicBool::new(false);
+    // True when the read must stop.
+    let look = || {
+        if cancel.load(Ordering::SeqCst) {
+            return true;
+        }
+        let over = limit.is_some_and(|limit| started.elapsed() >= limit);
+        late.fetch_or(over, Ordering::SeqCst);
+        over
+    };
+    // A cancel that came first stops the first read, before the watcher looks.
+    let stop = Arc::new(AtomicBool::new(look()));
+    let done = AtomicBool::new(false);
+    let answer = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::SeqCst) {
+                if look() {
+                    stop.store(true, Ordering::SeqCst);
+                    return;
+                }
+                std::thread::sleep(FLV_CANCEL_POLL);
+            }
+        });
+        // The watcher stops also when the read panics.
+        let _done = SetOnDrop(&done);
+        read(&stop)
+    });
+    (answer, late.load(Ordering::SeqCst))
 }
 
 /// The pieces of one source of an export, in export order, and the inputs that read them: for each
@@ -1949,7 +2142,7 @@ pub(super) struct SourcePieces<'a> {
 
 /// For each input of the source `source` in `inputs`, the positions of its pieces among the pieces
 /// of that source in export order: the positions in [`ResolvedRequest::pieces_of`] and in
-/// [`FlvInput::segment_offsets`].
+/// [`FlvInput::slices`].
 fn input_ordinals(
     inputs: &InputAssignment,
     pieces: &[SegmentBoundary],
@@ -1970,16 +2163,18 @@ fn input_ordinals(
 }
 
 /// Where the FLV input of a source keeps its files: the reader keeps its keyframe table in the
-/// application cache directory (ADR 046, ADR 057), and the export writes the head into its work
+/// application cache directory (ADR 046, ADR 057), and the export writes the heads into its work
 /// directory (ADR 055).
 #[derive(Clone, Copy)]
 pub(super) struct FlvPlace<'a> {
     /// The application cache directory, which holds the cache of the FLV reader.
     pub(super) cache_directory: &'a Path,
-    /// The work directory of the export, which receives the head.
+    /// The work directory of the export, which receives the heads.
     pub(super) work_directory: &'a WorkDirectory,
-    /// The index of the source in the plan, which names its head.
+    /// The index of the source in the plan, which names the head of its earliest slice.
     pub(super) source_index: usize,
+    /// The number of the first head of the source behind that one ([`FlvInputRequest::next_head`]).
+    pub(super) next_head: usize,
     /// The size and the modification time of the revision that the pieces were marked against,
     /// when the request names one (ADR 058).
     pub(super) expected: Option<(u64, i64)>,
@@ -1987,6 +2182,10 @@ pub(super) struct FlvPlace<'a> {
     /// [`Self::expected`] at the locate, instead of taking the file as it is now. The Export Frame
     /// command sets it (ADR 069). A video export does not.
     pub(super) strict_revision: bool,
+    /// The clock of the preparation, which times the scan of the source when a slice does not pass
+    /// its check, or `None` for a caller that scans no file. The Export Frame command never reads
+    /// that much of a file (ADR 069).
+    pub(super) scan_clock: Option<&'a PreparationStageCell>,
 }
 
 /// Sets its flag when it drops, also during the unwind of a panic.
@@ -1998,19 +2197,27 @@ impl Drop for SetOnDrop<'_> {
     }
 }
 
-/// Why [`check_slices`] refused the slices.
+/// Why [`check_slices`] did not accept each slice.
+#[derive(Debug)]
 enum SliceCheck {
     Canceled,
-    Refused(String),
+    /// ffprobe gave no answer on a slice: it did not start, or the time of the checks is over. That
+    /// says nothing about the slice.
+    NoAnswer(String),
+    /// The slice at `offset` does not decode as it must. The slices in front of it passed.
+    Refused {
+        offset: u64,
+        reason: String,
+    },
 }
 
-/// The packets of all streams that [`check_slices`] decodes from the start of each slice when it
-/// checks the audio: enough for the first video frame and for about 15 to 40 audio frames of a
+/// The packets of all streams that [`SliceChecks::first`] decodes from the start of each slice when
+/// it checks the audio: enough for the first video frame and for about 15 to 40 audio frames of a
 /// recording.
 const CHECKED_PACKETS: u32 = 64;
 
-/// The video packets that [`check_slices`] decodes from the start of each slice when it does not
-/// check the audio.
+/// The video packets that [`SliceChecks`] decodes from the start of each slice when it does not
+/// decode the audio.
 const CHECKED_VIDEO_PACKETS: u32 = 8;
 
 /// The fewest steps between two audio frames that [`audio_matches`] needs to compare.
@@ -2021,7 +2228,7 @@ const CHECKED_AUDIO_STEPS: usize = 4;
 const AUDIO_GAP_FACTOR: f64 = 1.5;
 
 /// The difference that [`audio_matches`] accepts between the time that the compared steps span
-/// and the time of their samples at the rate of the probe: this share of that time, and at least
+/// and the time of their samples at the rate of the slice: this share of that time, and at least
 /// [`AUDIO_TIMING_TOLERANCE_SECONDS`]. FLV timestamps are whole milliseconds, and some encoders
 /// give the audio a few milliseconds of jitter. A change from 44100 Hz to 48000 Hz moves the
 /// timestamps by 8 %.
@@ -2030,108 +2237,186 @@ const AUDIO_TIMING_TOLERANCE_SHARE: f64 = 0.02;
 /// See [`AUDIO_TIMING_TOLERANCE_SHARE`].
 const AUDIO_TIMING_TOLERANCE_SECONDS: f64 = 0.003;
 
-/// Decode the start of each slice of `input` from the offsets `starts`, the slices that start an
-/// input of the export (ADR 055), once, within one [`ffmpeg::PROBE_TIMEOUT`] for all of them,
-/// with one ffprobe run for each slice. The first video frame must decode with no error
-/// at the size of the probe. When `check_audio` is set, the audio frames must also match the
-/// probe ([`audio_matches`]): a raw AAC frame does not carry its rate, so the audio of a slice
-/// after a change of the rate that no read has seen decodes with no error at the rate of the
-/// head.
+/// Look at each of `slices` of `input` with `look`, one of the two checks of [`SliceChecks`], in
+/// the order of their offsets, up to the first one that fails.
 ///
-/// This is a heuristic. A frame can decode at the right size with no error and still use a
-/// wrong parameter of the head, and a harmless error line refuses the slices. A refusal keeps the
-/// input seek, which reads more and is correct. The slice from the first frame of the file needs
-/// no check: the head holds the configurations of the start of the file, and the first frame of
-/// a recording that starts in the middle of a GOP does not decode on its own.
+/// The slice from the first frame of the file needs no check: its head holds the configurations of
+/// the start of the file, and the first frame of a recording that starts in the middle of a GOP
+/// does not decode on its own.
+///
+/// A check is a heuristic. A frame can decode at the right size with no error and still use a wrong
+/// parameter of the head. A slice that fails costs a scan of the file, or the slices. The input
+/// seek that then opens the source reads more, and it decodes a part behind a change with the
+/// configurations of the file start, as an FFmpeg without slices does.
+fn check_slices(
+    input: &FlvInput,
+    slices: &BTreeSet<InputSlice>,
+    mut look: impl FnMut(&FlvInput, &InputSlice) -> Result<(), SliceCheck>,
+) -> Result<(), SliceCheck> {
+    slices
+        .iter()
+        .filter(|slice| slice.offset != input.first_frame_offset)
+        .try_for_each(|slice| look(input, slice))
+}
+
+/// The two checks of the slices of one FLV source, which share one limit (ADR 046, ADR 098).
 ///
 /// ffprobe keeps the working directory of this process, so the inputs name the head by its full
-/// path in `work_directory`, the work directory of the export.
-fn check_slices(
-    ffprobe: &Path,
-    input: &FlvInput,
-    starts: &[u64],
-    work_directory: &Path,
-    source: &Path,
-    probe: &MediaProbe,
-    check_audio: bool,
-    cancel: &AtomicBool,
-) -> Result<(), SliceCheck> {
-    let head = input.head_path(work_directory);
-    let head = head.to_string_lossy();
-    if head.contains('|') {
-        return Err(SliceCheck::Refused(
-            "the path of the head holds the concat separator".to_owned(),
-        ));
+/// path in [`Self::work_directory`].
+struct SliceChecks<'a> {
+    ffprobe: &'a Path,
+    /// The work directory of the export, which holds the heads.
+    work_directory: &'a Path,
+    source: &'a Path,
+    probe: &'a MediaProbe,
+    /// The index of the audio stream when the job reads the audio of the source.
+    audio: Option<u32>,
+    cancel: &'a AtomicBool,
+    /// The time that is left for the runs of ffprobe of both checks. Only those runs take from it,
+    /// so the time of a scan between the checks does not count.
+    left: Duration,
+}
+
+impl SliceChecks<'_> {
+    /// Decode the start of `slice` with one run of ffprobe. The first video frame must decode with
+    /// no error at the size of the probe. When the job reads the audio, the audio frames must also
+    /// fit the sample rate that ffprobe reports for the slice ([`audio_matches`]): a raw AAC frame
+    /// does not carry its rate, so audio behind a change of the rate that no read has seen decodes
+    /// with no error at the rate of the head.
+    fn first(&mut self, input: &FlvInput, slice: &InputSlice) -> Result<(), SliceCheck> {
+        let packets = match self.audio {
+            Some(_) => CHECKED_PACKETS,
+            None => CHECKED_VIDEO_PACKETS,
+        };
+        let start = self.decode(input, slice, self.audio, packets)?;
+        let picture = start.clean && self.picture_matches(&start);
+        let sound = self.audio.is_none() || audio_matches(&start.audio, start.audio_rate);
+        if picture && sound {
+            return Ok(());
+        }
+        Err(SliceCheck::Refused {
+            offset: slice.offset,
+            reason: format!(
+                "the slice at byte {} does not decode as it must (picture {picture}, audio \
+                 {sound}): {start:?}",
+                slice.offset
+            ),
+        })
     }
-    let audio = probe.audio.as_ref().filter(|_| check_audio);
-    let mut offsets = starts.to_vec();
-    offsets.sort_unstable();
-    offsets.dedup();
-    offsets.retain(|offset| *offset != input.first_frame_offset);
-    let deadline = std::time::Instant::now() + ffmpeg::PROBE_TIMEOUT;
-    for offset in offsets {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(SliceCheck::Refused(
+
+    /// Look at `slice` with a head from a complete scan. That head holds the configurations in
+    /// force at the slice, so this check asks only what a command needs from it: the first video
+    /// frame must decode at the size of the probe, and when the job reads the audio, the slice must
+    /// have an audio stream at the index of the probe. An irregular time of the audio, or an error
+    /// that ffprobe reports, no longer refuses the slice. Such an error can come from a damaged
+    /// audio packet, also in the run that asks for the video alone.
+    fn second(&mut self, input: &FlvInput, slice: &InputSlice) -> Result<(), SliceCheck> {
+        let offset = slice.offset;
+        let start = self.decode(input, slice, None, CHECKED_VIDEO_PACKETS)?;
+        if !self.picture_matches(&start) {
+            return Err(SliceCheck::Refused {
+                offset,
+                reason: format!(
+                    "the first picture of the slice at byte {offset} does not decode at the size of \
+                     the probe with the head of the scan: {start:?}"
+                ),
+            });
+        }
+        let Some(index) = self.audio else {
+            return Ok(());
+        };
+        let has_stream = self.run(input, slice, |checks, url, left| {
+            ffmpeg::probe_has_audio_stream(checks.ffprobe, url, index, left, checks.cancel)
+        })?;
+        if has_stream {
+            return Ok(());
+        }
+        Err(SliceCheck::Refused {
+            offset,
+            reason: format!("the slice at byte {offset} has no audio stream {index}"),
+        })
+    }
+
+    /// True when the first video frame decoded at the picture size of the probe.
+    fn picture_matches(&self, start: &ffmpeg::SliceStart) -> bool {
+        start.picture == Some((self.probe.width, self.probe.height))
+    }
+
+    fn decode(
+        &mut self,
+        input: &FlvInput,
+        slice: &InputSlice,
+        audio: Option<u32>,
+        packets: u32,
+    ) -> Result<ffmpeg::SliceStart, SliceCheck> {
+        self.run(input, slice, |checks, url, left| {
+            ffmpeg::probe_slice_start(
+                checks.ffprobe,
+                url,
+                checks.probe.video_stream_index,
+                audio,
+                packets,
+                left,
+                checks.cancel,
+            )
+        })
+    }
+
+    /// Run `probe` on `slice`, within the time that is left, and take the time of the run from it.
+    fn run<T>(
+        &mut self,
+        input: &FlvInput,
+        slice: &InputSlice,
+        probe: impl FnOnce(&Self, &std::ffi::OsStr, Duration) -> Result<T, ProbeError>,
+    ) -> Result<T, SliceCheck> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(SliceCheck::Canceled);
+        }
+        let url = input.preparation_url(slice, self.work_directory, self.source);
+        if self.left.is_zero() {
+            return Err(SliceCheck::NoAnswer(
                 "the check of the slices timed out".to_owned(),
             ));
         }
-        let url = input.url(&head, offset, source);
-        let start = match ffmpeg::probe_slice_start(
-            ffprobe,
-            std::ffi::OsStr::new(&url),
-            probe.video_stream_index,
-            audio.map(|audio| audio.index),
-            if audio.is_some() {
-                CHECKED_PACKETS
-            } else {
-                CHECKED_VIDEO_PACKETS
-            },
-            remaining,
-            cancel,
-        ) {
-            Ok(start) => start,
-            Err(ProbeError::Canceled) => return Err(SliceCheck::Canceled),
-            Err(error) => {
-                return Err(SliceCheck::Refused(format!(
-                    "the slice at byte {offset} was not read: {error:?}"
-                )))
-            }
-        };
-        let picture = start.clean && start.picture == Some((probe.width, probe.height));
-        let sound = audio.is_none_or(|audio| audio_matches(&start.audio, audio));
-        if !picture || !sound {
-            return Err(SliceCheck::Refused(format!(
-                "the slice at byte {offset} does not decode as the probe (picture {picture}, \
-                 audio {sound}): {start:?}"
-            )));
+        let started = Instant::now();
+        let answer = probe(self, std::ffi::OsStr::new(&url), self.left);
+        self.left = self.left.saturating_sub(started.elapsed());
+        // A run that ended by itself can give an answer after a Stop.
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(SliceCheck::Canceled);
         }
+        answer.map_err(|error| {
+            let offset = slice.offset;
+            let reason = format!("the slice at byte {offset} was not read: {error:?}");
+            match error {
+                ProbeError::Canceled => SliceCheck::Canceled,
+                ProbeError::TimedOut { .. } | ProbeError::Spawn { .. } => {
+                    SliceCheck::NoAnswer(reason)
+                }
+                ProbeError::ProcessFailed { .. } | ProbeError::Parse { .. } => {
+                    SliceCheck::Refused { offset, reason }
+                }
+            }
+        })
     }
-    Ok(())
 }
 
-/// True when the audio frames at the start of a slice decode as the probe found the audio: each
-/// with a time and the channels of the probe, and with steps between them that their samples
-/// fill at the rate of the probe. The rule skips the steps of gaps ([`AUDIO_GAP_FACTOR`]), and it
-/// needs [`CHECKED_AUDIO_STEPS`] others.
-fn audio_matches(frames: &[ffmpeg::DecodedAudioFrame], audio: &ffmpeg::AudioProbe) -> bool {
+/// True when the audio frames at the start of a slice fit `rate`, the sample rate that ffprobe
+/// reports for the slice: each has a time, and their samples at that rate fill the steps between
+/// them. The rule skips the steps of gaps ([`AUDIO_GAP_FACTOR`]), and it needs
+/// [`CHECKED_AUDIO_STEPS`] others. Without a rate, it compares no steps.
+fn audio_matches(frames: &[ffmpeg::DecodedAudioFrame], rate: Option<u32>) -> bool {
     let mut times = Vec::with_capacity(frames.len());
     for frame in frames {
         let Some(pts) = frame.pts else {
             return false;
         };
-        if audio
-            .channels
-            .is_some_and(|channels| frame.channels.is_some_and(|found| found != channels))
-        {
-            return false;
-        }
         times.push(pts.num() as f64 / pts.den() as f64);
     }
     if times.len() < 2 {
         return false;
     }
-    let Some(rate) = audio.sample_rate.filter(|rate| *rate > 0) else {
+    let Some(rate) = rate else {
         return true;
     };
     let mut spanned = 0.0;
@@ -2154,7 +2439,8 @@ fn audio_matches(frames: &[ffmpeg::DecodedAudioFrame], audio: &ffmpeg::AudioProb
     steps >= CHECKED_AUDIO_STEPS && (spanned - expected).abs() <= tolerance
 }
 
-/// How often the watcher of [`flv_input_for`] reads the cancel flag of the run.
+/// How often the watcher of [`watch_flv_read`] looks at the cancel flag of the run and at the limit
+/// of the read.
 const FLV_CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Refuse a source file whose revision differs from the one the request expects.
@@ -2366,22 +2652,25 @@ fn spawn_export_job(
     }
 }
 
-/// How long preparation, without the reads of the audio gaps, can last for each source before the
-/// export thread stops waiting for it.
+/// How long preparation, without the reads of the audio gaps and the scans of the FLV sources, can
+/// last for each source before the export thread stops waiting for it.
 ///
 /// Preparation runs its bounded steps once for each source of the pieces, so the limit of a run
 /// is this value multiplied by the number of its sources ([`PreparationLimits::for_sources`], ADR
 /// 050, ADR 053).
 ///
 /// Preparation runs up to three reads of FFprobe that each have
-/// [`crate::ffmpeg::probe::PROBE_TIMEOUT`] (the re-probe and the two reads of the audio, ADR 016),
-/// and the FLV input adds reads of its own. Once for each export, the option probe of ADR 055 runs
-/// `ffmpeg` up to twice for at most [`crate::ffmpeg::export::graph_file::PROBE_TIMEOUT`] each. Six
-/// times that bound covers all of them with a margin. The read of the audio gaps has a limit of its
-/// own, and its time does not count here up to that limit ([`GapReadClock`], ADR 096). The bound is
-/// for the steps that have none: a stat, a canonicalization or a read in the file system that waits
-/// on a share that stopped answering. Such a call cannot be interrupted, so at this deadline the
-/// export thread abandons the helper thread and reports `preparationTimedOut`.
+/// [`crate::ffmpeg::probe::PROBE_TIMEOUT`] (the re-probe and the two reads of the audio, ADR 016).
+/// The checks of the slices of an FLV source share that bound once more ([`SliceChecks`]), and the
+/// walks behind the starts of its slices have [`crate::flv::SLICE_WALKS_TIME`] together (ADR 098).
+/// Once for each export, the option probe of ADR 055 runs `ffmpeg` up to twice for at most
+/// [`crate::ffmpeg::export::graph_file::PROBE_TIMEOUT`] each. Six times the bound of a read of
+/// FFprobe covers all of them with a margin. The read of the audio gaps and the scan of an FLV
+/// source each have a limit of their own, and their time does not count here up to that limit
+/// ([`LongReadClock`], ADR 096, ADR 098). The bound is for the steps that have none: a stat, a
+/// canonicalization or a read in the file system that waits on a share that stopped answering. Such
+/// a call cannot be interrupted, so at this deadline the export thread abandons the helper thread
+/// and reports `preparationTimedOut`.
 pub(crate) const PREPARATION_TIMEOUT: Duration =
     Duration::from_secs(6 * crate::ffmpeg::probe::PROBE_TIMEOUT.as_secs());
 
@@ -2449,7 +2738,8 @@ impl PreparationLimits {
 
     /// These limits for a preparation of `sources` sources: the timeout multiplied by their
     /// number, at least one. Preparation runs its bounded steps once for each source (ADR 050,
-    /// ADR 053), so one limit covers the whole preparation without the reads of the audio gaps.
+    /// ADR 053), so one limit covers the whole preparation without the reads that
+    /// [`LongReadClock`] times.
     pub(super) fn for_sources(self, sources: usize) -> Self {
         let factor = u32::try_from(sources.max(1)).unwrap_or(u32::MAX);
         Self {
@@ -2475,8 +2765,8 @@ pub(super) enum PreparationStage {
     /// source ([`correct_audio_probe`]), and the audio gaps after the FLV input of every source
     /// ([`read_audio_gaps`]).
     AudioReads = 3,
-    /// The FLV input: the locate of the slices, the write of the head, and the check of the
-    /// slices ([`flv_input_for`]).
+    /// The FLV input: the locate of the slices, the write of the heads, the checks of the slices,
+    /// and the scan between the checks ([`flv_input_for`]).
     FlvInput = 4,
     /// The plan and its preflight checks of the paths ([`build_plan`]).
     Plan = 5,
@@ -2525,51 +2815,72 @@ impl PreparationStage {
     }
 }
 
-/// The bytes of a file for which a read of the audio gaps has one second more than
+/// The bytes of a file for which a long read ([`LongRead`]) has one second more than
 /// [`crate::ffmpeg::probe::PROBE_TIMEOUT`].
 ///
 /// A network of 100 Mbit/s carries about 12 MB in a second, so the read has the time to carry the
 /// file once (ADR 096).
-const GAP_READ_BYTES_PER_SECOND: u64 = 10_000_000;
+const LONG_READ_BYTES_PER_SECOND: u64 = 10_000_000;
 
-/// The most time above [`crate::ffmpeg::probe::PROBE_TIMEOUT`] that all reads of the audio gaps of
-/// one preparation can take together.
+/// The most time above [`crate::ffmpeg::probe::PROBE_TIMEOUT`] that all long reads of one
+/// preparation ([`LongRead`]) can take together.
 ///
-/// With it, a preparation of the most sources ends after at most 17 hours. Another QuipClip process
-/// removes a work directory after 24 hours ([`remove_stale_work_directories`]).
-const GAP_READ_EXTRA_TIME: Duration = Duration::from_secs(12 * 60 * 60);
+/// With it, a preparation of the most sources ends after less than 18 hours: each source adds
+/// [`PREPARATION_TIMEOUT`], the first 30 s of its read of the audio gaps, and the first 30 s of its
+/// scan (ADR 098). Another QuipClip process removes a work directory after 24 hours
+/// ([`remove_stale_work_directories`]).
+const LONG_READ_EXTRA_TIME: Duration = Duration::from_secs(12 * 60 * 60);
 
-/// The time of the reads of the audio gaps of one preparation ([`read_audio_gaps`]): what each read
-/// can take, and what the reads took, which the limit of preparation does not count (ADR 096).
+/// A read of preparation that can read a whole file, so its limit grows with the size of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LongRead {
+    /// A read of the audio gaps ([`read_audio_gaps`], ADR 096).
+    AudioGaps,
+    /// A scan of an FLV source for its configurations ([`scan_flv_heads`], ADR 098).
+    FlvScan,
+}
+
+/// The time of the long reads of one preparation ([`LongRead`]): what each read can take, and what
+/// the reads took, which the limit of preparation does not count (ADR 096, ADR 098).
 ///
 /// A read counts for at most its own limit. A call that blocks past that limit runs into the limit
 /// of preparation, as a call of each other step does.
 #[derive(Debug, Default)]
-struct GapReadClock {
-    /// The time of the reads that ended.
-    ended: Duration,
-    /// What the reads that ended took of [`GAP_READ_EXTRA_TIME`].
+struct LongReadClock {
+    /// The time of the reads of the audio gaps that ended.
+    gap_reads: Duration,
+    /// The time of the scans that ended.
+    scans: Duration,
+    /// What the reads and the scans that ended took of [`LONG_READ_EXTRA_TIME`].
     extra: Duration,
-    /// The start and the limit of the read that runs.
-    running: Option<(Instant, Duration)>,
+    /// The kind, the start and the limit of the read that runs.
+    running: Option<(LongRead, Instant, Duration)>,
 }
 
-impl GapReadClock {
-    /// The limit of the next read, of a file with `size` bytes. A read of a file whose size is not
-    /// known has no more than [`crate::ffmpeg::probe::PROBE_TIMEOUT`].
+impl LongReadClock {
+    /// The limit of the next long read, of a file with `size` bytes. A read of a file whose size is
+    /// not known has no more than [`crate::ffmpeg::probe::PROBE_TIMEOUT`].
     fn limit(&self, size: Option<u64>) -> Duration {
-        let seconds = size.unwrap_or(0).div_ceil(GAP_READ_BYTES_PER_SECOND);
-        let left = GAP_READ_EXTRA_TIME.saturating_sub(self.extra);
+        let seconds = size.unwrap_or(0).div_ceil(LONG_READ_BYTES_PER_SECOND);
+        let left = LONG_READ_EXTRA_TIME.saturating_sub(self.extra);
         ffmpeg::PROBE_TIMEOUT + Duration::from_secs(seconds).min(left)
     }
 
-    /// The time of all reads up to `now`.
+    /// The time of all long reads up to `now`.
     fn time(&self, now: Instant) -> Duration {
-        self.ended + self.running_time(now)
+        self.gap_reads + self.scans + self.running_time(now)
+    }
+
+    /// The time of the reads of the audio gaps alone up to `now`.
+    fn gap_read_time(&self, now: Instant) -> Duration {
+        match self.running {
+            Some((LongRead::AudioGaps, ..)) => self.gap_reads + self.running_time(now),
+            _ => self.gap_reads,
+        }
     }
 
     fn running_time(&self, now: Instant) -> Duration {
-        self.running.map_or(Duration::ZERO, |(start, limit)| {
+        self.running.map_or(Duration::ZERO, |(_, start, limit)| {
             now.saturating_duration_since(start).min(limit)
         })
     }
@@ -2577,26 +2888,30 @@ impl GapReadClock {
     /// The read that runs ends at `now`.
     fn end(&mut self, now: Instant) {
         let time = self.running_time(now);
-        self.running = None;
-        self.ended += time;
+        match self.running.take() {
+            Some((LongRead::AudioGaps, ..)) => self.gap_reads += time,
+            Some((LongRead::FlvScan, ..)) => self.scans += time,
+            None => {}
+        }
         self.extra += time.saturating_sub(ffmpeg::PROBE_TIMEOUT);
     }
 }
 
-/// A read of the audio gaps that runs, from [`PreparationStageCell::start_gap_read`] to its drop.
-struct RunningGapRead<'a> {
+/// A long read that runs, from [`PreparationStageCell::start_gap_read`] or
+/// [`PreparationStageCell::start_flv_scan`] to its drop.
+struct RunningLongRead<'a> {
     stage: &'a PreparationStageCell,
     limit: Duration,
 }
 
-impl Drop for RunningGapRead<'_> {
+impl Drop for RunningLongRead<'_> {
     fn drop(&mut self) {
-        self.stage.gap_reads().end(Instant::now());
+        self.stage.long_reads().end(Instant::now());
     }
 }
 
-/// The stage of preparation that runs now, the source it runs for, and the clock of the reads of
-/// the audio gaps, shared by the helper thread that sets them and the export thread that reads
+/// The stage of preparation that runs now, the source it runs for, and the clock of the long reads
+/// ([`LongRead`]), shared by the helper thread that sets them and the export thread that reads
 /// them.
 ///
 /// The stage and the source live in one atomic word, so a read never pairs the stage of one source
@@ -2612,7 +2927,7 @@ impl Drop for RunningGapRead<'_> {
 #[derive(Debug, Default)]
 pub(super) struct PreparationStageCell {
     stage: AtomicUsize,
-    gap_reads: Mutex<GapReadClock>,
+    long_reads: Mutex<LongReadClock>,
     check: OnceLock<Arc<AudioCheck>>,
 }
 
@@ -2667,27 +2982,41 @@ impl PreparationStageCell {
         }
     }
 
-    fn gap_reads(&self) -> MutexGuard<'_, GapReadClock> {
-        self.gap_reads
+    fn long_reads(&self) -> MutexGuard<'_, LongReadClock> {
+        self.long_reads
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The limit of the next read of the audio gaps, of a file with `size` bytes.
-    fn gap_read_limit(&self, size: Option<u64>) -> Duration {
-        self.gap_reads().limit(size)
+    /// The limit of the next long read, of a file with `size` bytes.
+    fn long_read_limit(&self, size: Option<u64>) -> Duration {
+        self.long_reads().limit(size)
     }
 
     /// Record that a read of the audio gaps with `limit` starts now. It ends when the answer drops.
-    fn start_gap_read(&self, limit: Duration) -> RunningGapRead<'_> {
-        self.gap_reads().running = Some((Instant::now(), limit));
-        RunningGapRead { stage: self, limit }
+    fn start_gap_read(&self, limit: Duration) -> RunningLongRead<'_> {
+        self.start_long_read(LongRead::AudioGaps, limit)
     }
 
-    /// The time that the reads of the audio gaps took up to now, which the limit of preparation
-    /// does not count.
+    /// Record that a scan of an FLV source with `limit` starts now. It ends when the answer drops.
+    fn start_flv_scan(&self, limit: Duration) -> RunningLongRead<'_> {
+        self.start_long_read(LongRead::FlvScan, limit)
+    }
+
+    fn start_long_read(&self, read: LongRead, limit: Duration) -> RunningLongRead<'_> {
+        self.long_reads().running = Some((read, Instant::now(), limit));
+        RunningLongRead { stage: self, limit }
+    }
+
+    /// The time that the reads of the audio gaps took up to now, without the scans. The first
+    /// report of the check of the audio waits for it (ADR 097).
     fn gap_read_time(&self) -> Duration {
-        self.gap_reads().time(Instant::now())
+        self.long_reads().gap_read_time(Instant::now())
+    }
+
+    /// The time that all long reads took up to now, which the limit of preparation does not count.
+    fn long_read_time(&self) -> Duration {
+        self.long_reads().time(Instant::now())
     }
 
     /// Record the check of the audio of this preparation, before the first read of the audio gaps.
@@ -2794,7 +3123,8 @@ fn run_export_job(app: &tauri::AppHandle, slot: ExportSlot, job: ExportJob) {
 /// - At the timeout, the run sets the stop flag of the helper, waits the grace in the same way,
 ///   and reports `preparationTimedOut` with the name of the stage that was running. A cancel
 ///   that came during that grace wins, and the run reports `canceled`. The timeout does not count
-///   the time of the reads of the audio gaps, which have limits of their own ([`GapReadClock`]).
+///   the time of the reads of the audio gaps and of the scans of the FLV sources, which have limits
+///   of their own ([`LongReadClock`]).
 /// - A helper that does not answer in the grace is abandoned. When its blocked call returns, it
 ///   reads its stop flag at the next step, and its send fails because this thread dropped the
 ///   receiver. Its answer then drops on the helper thread, and the guards of a late prepared
@@ -3002,7 +3332,7 @@ fn watch_preparation<T, Report: FnMut(AudioCheckProgress)>(
             stop_preparation(receiver, stop, limits.grace);
             return Err(ExportCommandError::new(ExportErrorCode::Canceled));
         }
-        let counted = started.elapsed().saturating_sub(stage.gap_read_time());
+        let counted = started.elapsed().saturating_sub(stage.long_read_time());
         if counted >= limits.timeout {
             // Read before the stop, which can move the helper to its next step.
             let running = stage.detail();
@@ -3590,6 +3920,8 @@ pub(crate) mod tests {
         AudioCut, OutputTiming, PlannedSegment, PlannedVideo, MAX_EXPORT_INPUTS,
     };
     use crate::ffmpeg::ExecutableOrigin;
+    #[cfg(unix)]
+    use crate::flv::test_support::{changed_recording, Config, Place, MONO_44K, STEREO_48K};
     use crate::settings::{
         AudioChannels, AudioSampleRateSetting, Container, FrameRateSetting, Quality, QualityKind,
         ResolutionSetting,
@@ -3852,18 +4184,50 @@ pub(crate) mod tests {
         };
         let work_directory = directory.path.join(name);
         fs::create_dir_all(&work_directory).unwrap();
+        let size = fs::metadata(source).unwrap().len();
         let input = FlvInput {
-            head_name: crate::ffmpeg::export::flv_input::head_name(0),
-            source_size: fs::metadata(source).unwrap().len(),
-            segment_offsets: vec![offset, offset],
             first_frame_offset: reader.head().first_frame_offset,
+            ..FlvInput::with_one_head(0, size, &[offset, offset])
         };
         fs::write(
-            input.head_path(&work_directory),
+            input.slices[0].head_path(&work_directory),
             head.head_bytes_at(head_offset),
         )
         .unwrap();
         (input, work_directory)
+    }
+
+    /// The checks of the slices of `source`, whose heads are in `work`. They read the audio stream
+    /// 1 when `reads_audio`.
+    fn slice_checks<'a>(
+        ffprobe: &'a Path,
+        work: &'a Path,
+        source: &'a Path,
+        probe: &'a MediaProbe,
+        reads_audio: bool,
+        cancel: &'a AtomicBool,
+    ) -> SliceChecks<'a> {
+        SliceChecks {
+            ffprobe,
+            work_directory: work,
+            source,
+            probe,
+            audio: reads_audio.then_some(1),
+            cancel,
+            left: ffmpeg::PROBE_TIMEOUT,
+        }
+    }
+
+    /// The first check of each slice of `input`.
+    fn first_check(mut checks: SliceChecks<'_>, input: &FlvInput) -> Result<(), SliceCheck> {
+        let slices = input.slices.iter().cloned().collect();
+        check_slices(input, &slices, |input, slice| checks.first(input, slice))
+    }
+
+    /// The second check of each slice of `input`.
+    fn second_check(mut checks: SliceChecks<'_>, input: &FlvInput) -> Result<(), SliceCheck> {
+        let slices = input.slices.iter().cloned().collect();
+        check_slices(input, &slices, |input, slice| checks.second(input, slice))
     }
 
     #[test]
@@ -3881,49 +4245,30 @@ pub(crate) mod tests {
         let cancel = AtomicBool::new(false);
 
         let (own, own_work) = real_input(&directory, "own", &small, &small);
-        assert!(check_slices(
-            &ffprobe,
-            &own,
-            &own.segment_offsets,
-            &own_work,
-            &small,
-            &probe,
-            true,
-            &cancel
-        )
-        .is_ok());
+        let checks_in = |work| slice_checks(&ffprobe, work, &small, &probe, true, &cancel);
+        assert!(first_check(checks_in(&own_work), &own).is_ok());
+        assert!(second_check(checks_in(&own_work), &own).is_ok());
 
         // The head of another recording holds the decoder configuration of another picture
         // size, as the head of a file holds before a reconnect that no read has seen.
         let (foreign, foreign_work) = real_input(&directory, "foreign", &small, &wide);
-        assert!(matches!(
-            check_slices(
-                &ffprobe,
-                &foreign,
-                &foreign.segment_offsets,
-                &foreign_work,
-                &small,
-                &probe,
-                true,
-                &cancel
-            ),
-            Err(SliceCheck::Refused(_))
-        ));
+        for refused in [
+            first_check(checks_in(&foreign_work), &foreign),
+            second_check(checks_in(&foreign_work), &foreign),
+        ] {
+            let Err(SliceCheck::Refused { offset, .. }) = refused else {
+                panic!("the slice with the head of another picture was not refused");
+            };
+            assert_eq!(offset, foreign.slices[0].offset);
+        }
 
         cancel.store(true, Ordering::SeqCst);
-        assert!(matches!(
-            check_slices(
-                &ffprobe,
-                &own,
-                &own.segment_offsets,
-                &own_work,
-                &small,
-                &probe,
-                true,
-                &cancel
-            ),
-            Err(SliceCheck::Canceled)
-        ));
+        for canceled in [
+            first_check(checks_in(&own_work), &own),
+            second_check(checks_in(&own_work), &own),
+        ] {
+            assert!(matches!(canceled, Err(SliceCheck::Canceled)));
+        }
     }
 
     #[test]
@@ -3933,56 +4278,108 @@ pub(crate) mod tests {
         };
         // The same picture, so the video decodes cleanly with either head. A raw AAC frame does
         // not carry its rate, so the audio decodes with no error at the rate of the head. A file
-        // that starts at 44100 Hz has that rate in its probe and in the head of its start. After
-        // a change to 48000 Hz that no read has seen, the tags of a slice advance by 1024
-        // samples at 48000 Hz.
+        // that starts at 44100 Hz has that rate in the head of its start. After a change to 48000
+        // Hz that no read has seen, the tags of a slice advance by 1024 samples at 48000 Hz.
         let directory = TestDirectory::new();
         let low = directory.path.join("low.flv");
         let high = directory.path.join("high.flv");
         write_real_flv(&ffmpeg, &low, "160x90", 44_100);
         write_real_flv(&ffmpeg, &high, "160x90", 48_000);
         let cancel = AtomicBool::new(false);
-        let high_probe = ffmpeg::probe_media(&ffprobe, &high).unwrap();
+        // The probe reads the start of the file, so it has the rate of that start. A slice behind
+        // the change passes with its own head all the same: the check takes the rate of the slice,
+        // and it does not look at the count of the channels (ADR 098).
+        let mut probe = ffmpeg::probe_media(&ffprobe, &low).unwrap();
+        let audio = probe.audio.as_mut().unwrap();
+        assert_eq!((audio.sample_rate, audio.channels), (Some(44_100), Some(1)));
+        audio.channels = Some(2);
+        let checks_in =
+            |work, reads_audio| slice_checks(&ffprobe, work, &high, &probe, reads_audio, &cancel);
         let (own, own_work) = real_input(&directory, "own", &high, &high);
-        assert!(check_slices(
-            &ffprobe,
-            &own,
-            &own.segment_offsets,
-            &own_work,
-            &high,
-            &high_probe,
-            true,
-            &cancel
-        )
-        .is_ok());
-        let low_probe = ffmpeg::probe_media(&ffprobe, &low).unwrap();
+        let passed = first_check(checks_in(&own_work, true), &own);
+        assert!(passed.is_ok(), "{passed:?}");
         let (foreign, foreign_work) = real_input(&directory, "foreign", &high, &low);
-        let Err(SliceCheck::Refused(reason)) = check_slices(
-            &ffprobe,
-            &foreign,
-            &foreign.segment_offsets,
-            &foreign_work,
-            &high,
-            &low_probe,
-            true,
-            &cancel,
-        ) else {
+        let Err(SliceCheck::Refused { reason, .. }) =
+            first_check(checks_in(&foreign_work, true), &foreign)
+        else {
             panic!("the slice with the head of another rate was not refused");
         };
         // The picture decodes cleanly, so the timing of the audio refused the slice.
         assert!(reason.contains("picture true, audio false"), "{reason}");
         // An export without audio does not check it.
-        assert!(check_slices(
-            &ffprobe,
-            &foreign,
-            &foreign.segment_offsets,
-            &foreign_work,
-            &high,
-            &low_probe,
-            false,
-            &cancel
-        )
-        .is_ok());
+        assert!(first_check(checks_in(&foreign_work, false), &foreign).is_ok());
+        // Behind a complete scan, the times of the audio do not count.
+        assert!(second_check(checks_in(&foreign_work, true), &foreign).is_ok());
+    }
+
+    #[test]
+    fn a_damaged_audio_packet_does_not_refuse_the_second_check() {
+        use crate::flv::tag::TagKind;
+        let Some((ffmpeg, ffprobe)) = real_tools() else {
+            return;
+        };
+        let directory = TestDirectory::new();
+        let source = directory.path.join("damaged.flv");
+        write_real_flv(&ffmpeg, &source, "160x90", 48_000);
+        let probe = ffmpeg::probe_media(&ffprobe, &source).unwrap();
+        // Damage the first audio frame of the slice from 2 s, and keep its tag and its two bytes in
+        // front of the packet.
+        let reader = crate::flv::FlvSource::open(&source, None).unwrap();
+        let keyframe = reader.locate(2_000, None).unwrap().0.keyframe;
+        let mut tag = reader.tag_at(keyframe.offset).unwrap().unwrap();
+        while tag.header.kind != TagKind::Audio {
+            tag = reader.tag_at(tag.end()).unwrap().unwrap();
+        }
+        let mut bytes = fs::read(&source).unwrap();
+        bytes[tag.offset as usize + 13..tag.end() as usize - 4].fill(0xFF);
+        fs::write(&source, bytes).unwrap();
+
+        let (input, work) = real_input(&directory, "own", &source, &source);
+        let cancel = AtomicBool::new(false);
+        for reads_audio in [true, false] {
+            let checks = || slice_checks(&ffprobe, &work, &source, &probe, reads_audio, &cancel);
+            // ffprobe decodes the audio to find the streams, so it reports the packet in each run.
+            let first = first_check(checks(), &input);
+            assert!(
+                matches!(first, Err(SliceCheck::Refused { .. })),
+                "{first:?}"
+            );
+            let second = second_check(checks(), &input);
+            assert!(second.is_ok(), "{second:?}");
+        }
+    }
+
+    #[test]
+    fn the_second_check_refuses_a_slice_without_an_audio_stream_only_when_the_job_reads_audio() {
+        let Some((ffmpeg, ffprobe)) = real_tools() else {
+            return;
+        };
+        let directory = TestDirectory::new();
+        let source = directory.path.join("source.flv");
+        let silent = directory.path.join("silent.flv");
+        write_real_flv(&ffmpeg, &source, "160x90", 48_000);
+        let status = crate::procutil::command_without_console(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&source)
+            .args(["-an", "-c", "copy"])
+            .arg(&silent)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // The probe of the file found the audio stream 1, and this part of the file has no audio.
+        let probe = ffmpeg::probe_media(&ffprobe, &source).unwrap();
+        assert_eq!(probe.audio.as_ref().map(|audio| audio.index), Some(1));
+        let cancel = AtomicBool::new(false);
+        let (input, work) = real_input(&directory, "silent", &silent, &silent);
+        let checks =
+            |reads_audio| slice_checks(&ffprobe, &work, &silent, &probe, reads_audio, &cancel);
+        let Err(SliceCheck::Refused { offset, reason }) = second_check(checks(true), &input) else {
+            panic!("the slice without an audio stream was not refused");
+        };
+        assert_eq!(offset, input.slices[0].offset);
+        assert!(reason.contains("has no audio stream 1"), "{reason}");
+        let passed = second_check(checks(false), &input);
+        assert!(passed.is_ok(), "{passed:?}");
     }
 
     #[test]
@@ -4102,8 +4499,10 @@ pub(crate) mod tests {
                     cache_directory: &cache_root,
                     work_directory: &work,
                     source_index: 2,
+                    next_head: 3,
                     expected: None,
                     strict_revision: false,
+                    scan_clock: None,
                 },
                 &windows,
                 cancel,
@@ -4112,12 +4511,8 @@ pub(crate) mod tests {
         // Both seek positions lie before the first keyframe, so both slices start at the first
         // frame of the file, which needs no check.
         let input = run(&probe, &AtomicBool::new(false)).unwrap().unwrap();
-        assert_eq!(input.segment_offsets.len(), 2);
-        assert!(input
-            .segment_offsets
-            .iter()
-            .all(|offset| *offset == input.first_frame_offset));
-        assert_eq!(input.head_name, "h2.flv");
+        assert_eq!(input.offsets(), [input.first_frame_offset; 2]);
+        assert_eq!(input.head_names(), ["h2.flv"; 2]);
         assert!(work.file_path("h2.flv").is_file());
 
         let mut not_flv = probe.clone();
@@ -4140,55 +4535,726 @@ pub(crate) mod tests {
         // and the head holds the configurations of the start of the file. The check runs no
         // process for that slice, so even a missing ffprobe passes.
         let directory = TestDirectory::new();
-        let input = FlvInput {
-            head_name: crate::ffmpeg::export::flv_input::head_name(0),
-            source_size: 1_000,
-            segment_offsets: vec![13, 13],
-            first_frame_offset: 13,
-        };
         let probe = sample_probe_with_audio();
-        assert!(check_slices(
-            &directory.path.join("no-ffprobe"),
-            &input,
-            &input.segment_offsets,
-            &directory.path,
-            Path::new("/media/live.flv"),
-            &probe,
-            true,
-            &AtomicBool::new(false),
-        )
-        .is_ok());
-        let later = FlvInput {
-            segment_offsets: vec![13, 500],
-            ..input
+        let ffprobe = directory.path.join("no-ffprobe");
+        let source = Path::new("/media/live.flv");
+        let cancel = AtomicBool::new(false);
+        let checks = || slice_checks(&ffprobe, &directory.path, source, &probe, true, &cancel);
+        let input = FlvInput::with_one_head(0, 1_000, &[13, 13]);
+        assert!(first_check(checks(), &input).is_ok());
+        assert!(second_check(checks(), &input).is_ok());
+        // An ffprobe that does not start says nothing about a slice.
+        let later = FlvInput::with_one_head(0, 1_000, &[13, 500]);
+        for checked in [
+            first_check(checks(), &later),
+            second_check(checks(), &later),
+        ] {
+            assert!(matches!(checked, Err(SliceCheck::NoAnswer(_))));
+        }
+    }
+
+    /// An FLV source of an export with one source.
+    #[cfg(unix)]
+    struct FlvRun {
+        directory: TestDirectory,
+        source: PathBuf,
+        cache: PathBuf,
+        work: WorkDirectory,
+        windows: PreviewWindows,
+        probe: MediaProbe,
+        cancel: AtomicBool,
+    }
+
+    #[cfg(unix)]
+    impl FlvRun {
+        fn new(bytes: &[u8]) -> Self {
+            let directory = TestDirectory::new();
+            let source = directory.path.join("live.flv");
+            fs::write(&source, bytes).unwrap();
+            let cache = directory.path.join("cache");
+            let parent = app_cache::work_directory(&cache);
+            Self {
+                work: WorkDirectory::create(&parent, EXPORT_WORK_DIRECTORY).unwrap(),
+                directory,
+                source,
+                cache,
+                windows: PreviewWindows::default(),
+                probe: recording_probe(),
+                cancel: AtomicBool::new(false),
+            }
+        }
+
+        fn place<'a>(&'a self, scan_clock: Option<&'a PreparationStageCell>) -> FlvPlace<'a> {
+            FlvPlace {
+                cache_directory: &self.cache,
+                work_directory: &self.work,
+                source_index: 0,
+                next_head: 1,
+                expected: None,
+                strict_revision: false,
+                scan_clock,
+            }
+        }
+
+        fn checks<'a>(&'a self, ffprobe: &'a Path, reads_audio: bool) -> SliceChecks<'a> {
+            let work = self.work.path();
+            slice_checks(
+                ffprobe,
+                work,
+                &self.source,
+                &self.probe,
+                reads_audio,
+                &self.cancel,
+            )
+        }
+
+        /// The audio configuration in the head `name`, whose last tag it is.
+        fn audio_of(&self, name: &str) -> [u8; 2] {
+            let head = fs::read(self.work.file_path(name)).unwrap();
+            let config = &head[head.len() - 6..head.len() - 4];
+            [config[0], config[1]]
+        }
+    }
+
+    /// Pieces of one FLV source, each of one second from one of `starts`, in seconds. The slice of
+    /// a piece starts at the keyframe in front of its start less 5 s.
+    #[cfg(unix)]
+    fn flv_pieces(starts: &[i64]) -> Vec<SegmentBoundary> {
+        let piece = |start: &i64| SegmentBoundary {
+            source: 0,
+            in_pts: Pts::new(start * 1_000),
+            out_pts: Pts::new((start + 1) * 1_000),
         };
-        assert!(matches!(
-            check_slices(
-                &directory.path.join("no-ffprobe"),
-                &later,
-                &later.segment_offsets,
-                &directory.path,
-                Path::new("/media/live.flv"),
-                &probe,
-                true,
-                &AtomicBool::new(false),
+        starts.iter().map(piece).collect()
+    }
+
+    /// An ffprobe for the checks of the slices of a recording with [`recording_probe`]. It records
+    /// the arguments of each run. Each slice passes both checks, but a run whose number `answers`
+    /// names executes its shell commands instead.
+    #[cfg(unix)]
+    struct FakeProbe {
+        path: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl FakeProbe {
+        /// The answer of a slice that does not decode.
+        const NO_PICTURE: &'static str = "echo 0,video; echo 1,audio,48000";
+
+        fn new(directory: &Path, answers: &[(usize, &str)]) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let path = directory.join("ffprobe");
+            let own: String = answers
+                .iter()
+                .map(|(run, commands)| format!("{run}) {commands}; exit;;\n"))
+                .collect();
+            let audio: String = [
+                "2.008", "2.029", "2.051", "2.072", "2.093", "2.115", "2.136", "2.157",
+            ]
+            .iter()
+            .map(|time| format!("echo audio,1,{time},1024; "))
+            .collect();
+            let script = format!(
+                "#!/bin/sh\n\
+                 echo \"$*\" >> \"$0.runs\"\n\
+                 case $(($(wc -l < \"$0.runs\"))) in\n{own}esac\n\
+                 case \"$*\" in\n\
+                 *nb_samples*) echo video,0,2.000,1920,1080; {audio}echo 0,video; echo 1,audio,48000;;\n\
+                 *) echo 0,video; echo 1,audio;;\n\
+                 esac\n"
+            );
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            Self { path }
+        }
+
+        /// What each run asked: `both` streams of the first check, the `picture` alone, or the
+        /// `streams`, with the start of the slice and the name of its head.
+        fn runs(&self) -> Vec<(&'static str, u64, String)> {
+            let runs = fs::read_to_string(self.path.with_file_name("ffprobe.runs"));
+            let of_line = |line: &str| {
+                let kind = if line.contains("-select_streams") {
+                    "picture"
+                } else if line.contains("nb_samples") {
+                    "both"
+                } else {
+                    "streams"
+                };
+                let (head, slice) = line.split_once("|subfile,,start,").unwrap();
+                let head = head.rsplit('/').next().unwrap().to_owned();
+                (
+                    kind,
+                    slice.split(',').next().unwrap().parse().unwrap(),
+                    head,
+                )
+            };
+            runs.unwrap_or_default().lines().map(of_line).collect()
+        }
+
+        /// The question and the start of each run.
+        fn questions(&self) -> Vec<(&'static str, u64)> {
+            let runs = self.runs().into_iter();
+            runs.map(|(kind, start, _)| (kind, start)).collect()
+        }
+    }
+
+    /// A scan that a test expects never to run.
+    #[cfg(unix)]
+    fn no_scan(
+        _: &mut LocatedFlvInput,
+        _: &FlvInputRequest<'_>,
+        _: &BTreeSet<u64>,
+    ) -> Result<BTreeSet<u64>, FlvInputFallback> {
+        unreachable!("this export starts no scan")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn behind_a_scan_only_the_slices_without_a_pass_and_with_a_new_head_are_checked_again() {
+        let (bytes, keys) = changed_recording(100, &[]);
+        // The slices start at the keyframes 0, 2, 4, 6 and 7. The first one is the start of the
+        // file, and the last one starts no input. In a job without audio, the last piece has the
+        // slice of its input instead.
+        let pieces = flv_pieces(&[6, 9, 13, 17, 19]);
+        let inputs = [vec![0], vec![1], vec![2], vec![3, 4]];
+        for (changed, again) in [
+            (vec![], vec![4, 6]),
+            // The first check accepted the slice at the keyframe 2, and then its head changed.
+            (vec![0, 2, 7], vec![2, 4, 6]),
+        ] {
+            for reads_audio in [true, false] {
+                let last = if reads_audio { 7 } else { 6 };
+                let run = FlvRun::new(&bytes);
+                // The second run refuses the slice at the keyframe 4, so the first check ends
+                // there.
+                let ffprobe = FakeProbe::new(&run.directory.path, &[(2, FakeProbe::NO_PICTURE)]);
+                let input = flv_input_with(
+                    run.checks(&ffprobe.path, reads_audio),
+                    SourcePieces {
+                        pieces: &pieces,
+                        inputs: &inputs,
+                    },
+                    run.place(None),
+                    &run.windows,
+                    Some(
+                        |_: &mut LocatedFlvInput,
+                         _: &FlvInputRequest<'_>,
+                         starts: &BTreeSet<u64>| {
+                            // Also the slice that starts no input.
+                            let expected = [0, 2, 4, 6, last].map(|key| keys[key]);
+                            assert_eq!(*starts, BTreeSet::from(expected));
+                            Ok(changed.iter().map(|key| keys[*key]).collect())
+                        },
+                    ),
+                )
+                .unwrap()
+                .expect("the slices pass the second check");
+                assert_eq!(input.offsets(), [0, 2, 4, 6, last].map(|key| keys[key]));
+                let first = if reads_audio { "both" } else { "picture" };
+                let mut expected = vec![(first, keys[2]), (first, keys[4])];
+                for key in &again {
+                    expected.push(("picture", keys[*key]));
+                    if reads_audio {
+                        expected.push(("streams", keys[*key]));
+                    }
+                }
+                assert_eq!(ffprobe.questions(), expected);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_job_without_audio_has_one_slice_for_each_input() {
+        // The audio changes at 10 s, so slices on the two sides of the change have two heads.
+        let change = (5, Place::InFrontOfKey, Config::Audio(MONO_44K));
+        let (bytes, keys) = changed_recording(100, &[change]);
+        // The slices of the pieces alone start at the keyframes 6, 2, 4 and 7. The earliest piece
+        // is not the first one.
+        let pieces = flv_pieces(&[17, 9, 13, 19]);
+        let own = ([6, 2, 4, 7], ["h1.flv", "h0.flv", "h0.flv", "h1.flv"]);
+        let one = vec![vec![0, 1, 2, 3]];
+        let two = vec![vec![0, 3], vec![1, 2]];
+        for (inputs, reads_audio, (gops, heads), checked) in [
+            (&one, false, ([2; 4], ["h0.flv"; 4]), vec![2]),
+            (&one, true, own, vec![2]),
+            (
+                &two,
+                false,
+                ([6, 2, 2, 6], ["h1.flv", "h0.flv", "h0.flv", "h1.flv"]),
+                vec![2, 6],
             ),
-            Err(SliceCheck::Refused(_))
-        ));
-        // ADR 055: only the slices that start an input are decoded. When the piece of the slice at
-        // byte 500 reads the `split` of the input that starts at the first frame, the check runs
-        // no process.
-        assert!(check_slices(
-            &directory.path.join("no-ffprobe"),
-            &later,
-            &[13],
-            &directory.path,
-            Path::new("/media/live.flv"),
-            &probe,
-            true,
-            &AtomicBool::new(false),
+            (&two, true, own, vec![2, 6]),
+        ] {
+            let run = FlvRun::new(&bytes);
+            let ffprobe = FakeProbe::new(&run.directory.path, &[]);
+            let input = flv_input_with(
+                run.checks(&ffprobe.path, reads_audio),
+                SourcePieces {
+                    pieces: &pieces,
+                    inputs,
+                },
+                run.place(None),
+                &run.windows,
+                Some(no_scan),
+            );
+            let input = input.unwrap().expect("each slice passes the first check");
+            assert_eq!(input.offsets(), gops.map(|gop| keys[gop]));
+            assert_eq!(input.head_names(), heads);
+            // Each input opens the slice of its earliest piece in both jobs.
+            let kind = if reads_audio { "both" } else { "picture" };
+            let checked: Vec<_> = checked.iter().map(|&gop| (kind, keys[gop])).collect();
+            assert_eq!(ffprobe.questions(), checked);
+        }
+    }
+
+    /// The answer for the two slices of the pieces from `starts` ([`flv_pieces`]) of an export that
+    /// reads the audio, with the answers of [`FakeProbe`] and with `scan`.
+    #[cfg(unix)]
+    fn input_of_two_slices(
+        run: &FlvRun,
+        ffprobe: &FakeProbe,
+        starts: [i64; 2],
+        left: Duration,
+        scan: impl FnOnce(
+            &mut LocatedFlvInput,
+            &FlvInputRequest<'_>,
+            &BTreeSet<u64>,
+        ) -> Result<BTreeSet<u64>, FlvInputFallback>,
+    ) -> Result<Option<FlvInput>, ExportCommandError> {
+        flv_input_with(
+            SliceChecks {
+                left,
+                ..run.checks(&ffprobe.path, true)
+            },
+            SourcePieces {
+                pieces: &flv_pieces(&starts),
+                inputs: &[vec![0], vec![1]],
+            },
+            run.place(None),
+            &run.windows,
+            Some(scan),
         )
-        .is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slice_that_the_second_check_refuses_keeps_the_input_seek() {
+        let (bytes, keys) = changed_recording(100, &[]);
+        let limit = ffmpeg::PROBE_TIMEOUT;
+        for (third, fourth, asked) in [
+            (FakeProbe::NO_PICTURE, ":", 3),
+            ("exit 1", ":", 3),
+            // The picture is good, and the slice has no audio stream.
+            ("echo video,0,2.0,1920,1080", "echo 0,video", 4),
+        ] {
+            let run = FlvRun::new(&bytes);
+            // The first check fails on the second slice, by its times of the audio alone.
+            let answers = [(2, BAD_AUDIO), (3, third), (4, fourth)];
+            let ffprobe = FakeProbe::new(&run.directory.path, &answers);
+            let input =
+                input_of_two_slices(
+                    &run,
+                    &ffprobe,
+                    [9, 13],
+                    limit,
+                    |_, _, _| Ok(BTreeSet::new()),
+                );
+            assert_eq!(input, Ok(None));
+            let mut questions = vec![
+                ("both", keys[2]),
+                ("both", keys[4]),
+                ("picture", keys[4]),
+                ("streams", keys[4]),
+            ];
+            questions.truncate(asked);
+            assert_eq!(ffprobe.questions(), questions);
+        }
+    }
+
+    /// The answer of a slice whose audio does not fit the rate of its head.
+    #[cfg(unix)]
+    const BAD_AUDIO: &str = "echo video,0,2.0,1920,1080; \
+                             echo audio,1,2.0,1024; echo audio,1,2.023,1024; \
+                             echo audio,1,2.046,1024; echo audio,1,2.07,1024; \
+                             echo audio,1,2.093,1024; echo audio,1,2.116,1024; \
+                             echo 1,audio,48000";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scan_that_gives_no_answer_keeps_the_input_seek_and_a_stop_in_it_ends_the_run() {
+        let (bytes, _) = changed_recording(100, &[]);
+        for reason in [
+            FlvInputFallback::ScanIncomplete(500),
+            FlvInputFallback::ScanTimedOut(Duration::from_secs(31)),
+            FlvInputFallback::Unreadable("the share is gone".to_owned()),
+            FlvInputFallback::StreamOrder,
+            FlvInputFallback::Canceled,
+        ] {
+            let run = FlvRun::new(&bytes);
+            // A process that fails says that the slice cannot be read, so the scan follows.
+            let ffprobe = FakeProbe::new(&run.directory.path, &[(1, "exit 1")]);
+            let canceled = reason == FlvInputFallback::Canceled;
+            let limit = ffmpeg::PROBE_TIMEOUT;
+            let answer = input_of_two_slices(&run, &ffprobe, [9, 13], limit, |_, _, _| Err(reason));
+            match answer {
+                Err(error) => assert!(canceled && error.code == ExportErrorCode::Canceled),
+                Ok(input) => assert!(!canceled && input.is_none()),
+            }
+            // No second check follows.
+            assert_eq!(ffprobe.runs().len(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_first_check_without_an_answer_starts_no_scan() {
+        let (bytes, _) = changed_recording(100, &[]);
+        // The time of the checks is over.
+        let run = FlvRun::new(&bytes);
+        let ffprobe = FakeProbe::new(&run.directory.path, &[(1, "exec /bin/sleep 60")]);
+        let limit = Duration::from_millis(200);
+        let answer = input_of_two_slices(&run, &ffprobe, [9, 13], limit, no_scan);
+        assert_eq!(answer, Ok(None));
+        // ffprobe does not start.
+        let run = FlvRun::new(&bytes);
+        let missing = FakeProbe {
+            path: run.directory.path.join("no-ffprobe"),
+        };
+        let answer = input_of_two_slices(&run, &missing, [9, 13], ffmpeg::PROBE_TIMEOUT, no_scan);
+        assert_eq!(answer, Ok(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_without_time_for_the_second_check_starts_no_scan() {
+        let (bytes, _) = changed_recording(100, &[]);
+        let run = FlvRun::new(&bytes);
+        // The process ends at once and refuses the slice. Its child holds the pipe open until the
+        // time of the checks is over, so the answer comes too late.
+        let late = format!("/bin/sleep 3 & {}", FakeProbe::NO_PICTURE);
+        let ffprobe = FakeProbe::new(&run.directory.path, &[(1, &*late)]);
+        let limit = Duration::from_secs(2);
+        let answer = input_of_two_slices(&run, &ffprobe, [9, 13], limit, no_scan);
+        assert_eq!(answer, Ok(None));
+        assert_eq!(ffprobe.runs().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_in_a_run_of_ffprobe_that_still_answers_ends_the_run() {
+        let (bytes, _) = changed_recording(100, &[]);
+        let run = FlvRun::new(&bytes);
+        // The process ends at once and refuses the slice. Its child holds the pipe open until the
+        // Stop came, and it also ends when no Stop comes.
+        let child = "(/bin/sleep 0.5; : > \"$0.waits\"; round=0; \
+                     until [ -e \"$0.stopped\" ] || [ $round -ge 1000 ]; \
+                     do round=$((round + 1)); /bin/sleep 0.02; done) &";
+        let late = format!("{child} {}", FakeProbe::NO_PICTURE);
+        let ffprobe = FakeProbe::new(&run.directory.path, &[(1, &*late)]);
+        let waits = ffprobe.path.with_file_name("ffprobe.waits");
+        let stopped = ffprobe.path.with_file_name("ffprobe.stopped");
+        let answer = std::thread::scope(|scope| {
+            let cancel = &run.cancel;
+            scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !waits.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                cancel.store(true, Ordering::SeqCst);
+                fs::write(stopped, "").unwrap();
+            });
+            input_of_two_slices(&run, &ffprobe, [9, 13], ffmpeg::PROBE_TIMEOUT, no_scan)
+        });
+        assert_eq!(answer.unwrap_err().code, ExportErrorCode::Canceled);
+        assert_eq!(ffprobe.runs().len(), 1);
+    }
+
+    #[test]
+    fn a_stop_in_front_of_a_run_of_ffprobe_starts_none() {
+        let probe = sample_probe_with_audio();
+        let cancel = AtomicBool::new(true);
+        let tool = Path::new("/tools/ffprobe");
+        let source = Path::new("/media/live.flv");
+        let mut checks = slice_checks(tool, Path::new("/work"), source, &probe, true, &cancel);
+        let input = FlvInput::with_one_head(0, 1_000, &[500]);
+        let answer = checks.run(&input, &input.slices[0], |_, _, _| -> Result<(), _> {
+            unreachable!("no run starts after a Stop")
+        });
+        assert!(matches!(answer, Err(SliceCheck::Canceled)), "{answer:?}");
+    }
+
+    // Windows file names cannot contain '|'.
+    #[cfg(unix)]
+    #[test]
+    fn a_work_directory_with_the_concat_separator_keeps_the_input_seek() {
+        // Both slices start at the first frame of the file, so no check opens them. The read of the
+        // audio gaps opens them, and it names the head by its full path.
+        let (bytes, _) = changed_recording(100, &[]);
+        for (name, slices) in [("cache", true), ("a|b", false)] {
+            let run = FlvRun::new(&bytes);
+            let cache = run.directory.path.join(name);
+            let parent = app_cache::work_directory(&cache);
+            let run = FlvRun {
+                work: WorkDirectory::create(&parent, EXPORT_WORK_DIRECTORY).unwrap(),
+                cache,
+                ..run
+            };
+            let missing = FakeProbe {
+                path: run.directory.path.join("no-ffprobe"),
+            };
+            let limit = ffmpeg::PROBE_TIMEOUT;
+            let input = input_of_two_slices(&run, &missing, [1, 3], limit, no_scan).unwrap();
+            assert_eq!(input.is_some(), slices, "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_two_checks_share_one_limit_that_does_not_count_the_scan() {
+        let (bytes, _) = changed_recording(100, &[]);
+        let limit = Duration::from_secs(2);
+        // The scan lasts longer than the limit of the checks.
+        let run = FlvRun::new(&bytes);
+        let ffprobe = FakeProbe::new(&run.directory.path, &[(1, FakeProbe::NO_PICTURE)]);
+        let input = input_of_two_slices(&run, &ffprobe, [9, 13], limit, |_, _, _| {
+            std::thread::sleep(limit + Duration::from_millis(100));
+            Ok(BTreeSet::new())
+        });
+        assert!(input.unwrap().is_some());
+        // Each of the two runs ends within the limit, and the two together do not.
+        let run = FlvRun::new(&bytes);
+        let slow = "/bin/sleep 1.2; echo video,0,2.0,1920,1080";
+        let ffprobe = FakeProbe::new(&run.directory.path, &[(1, slow), (2, slow)]);
+        let scanned = Cell::new(false);
+        let input = input_of_two_slices(&run, &ffprobe, [9, 13], limit, |_, _, _| {
+            scanned.set(true);
+            Ok(BTreeSet::new())
+        });
+        assert_eq!(input, Ok(None));
+        assert!(scanned.get());
+        assert_eq!(ffprobe.runs().len(), 2);
+    }
+
+    /// A recording whose audio changes at 6 s. The locate of a slice at 14 s does not pass that
+    /// change.
+    #[cfg(unix)]
+    fn recording_with_an_unknown_change() -> (Vec<u8>, Vec<u64>) {
+        changed_recording(3_000, &[(3, Place::InFrontOfKey, Config::Audio(MONO_44K))])
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_slice_gets_the_head_of_a_scan_and_a_command_without_a_scan_fails_on_it() {
+        let (bytes, keys) = recording_with_an_unknown_change();
+        let pieces = flv_pieces(&[8, 19]);
+        let input_with =
+            |run: &FlvRun, ffprobe: &FakeProbe, clock: Option<&PreparationStageCell>| {
+                flv_input_for(
+                    &ffprobe.path,
+                    &run.source,
+                    &run.probe,
+                    SourcePieces {
+                        pieces: &pieces,
+                        inputs: &[vec![0], vec![1]],
+                    },
+                    ExportStreams::VideoAndAudio,
+                    run.place(clock),
+                    &run.windows,
+                    &run.cancel,
+                )
+                .unwrap()
+            };
+        // The third run is the second check of the slice from 14 s.
+        let refused = [(2, BAD_AUDIO)];
+        let run = FlvRun::new(&bytes);
+        let ffprobe = FakeProbe::new(&run.directory.path, &refused);
+        let stage = PreparationStageCell::default();
+        let input = input_with(&run, &ffprobe, Some(&stage)).expect("the scan finds the change");
+        assert_eq!(input.offsets(), [keys[1], keys[7]]);
+        assert_eq!(input.head_names(), ["h0.flv", "h1.flv"]);
+        assert_eq!(run.audio_of("h0.flv"), STEREO_48K);
+        assert_eq!(run.audio_of("h1.flv"), MONO_44K);
+        let named = |kind, key: usize, head: &str| (kind, keys[key], head.to_owned());
+        assert_eq!(
+            ffprobe.runs(),
+            [
+                named("both", 1, "h0.flv"),
+                named("both", 7, "h0.flv"),
+                named("picture", 7, "h1.flv"),
+                named("streams", 7, "h1.flv"),
+            ]
+        );
+        // The time of the scan is not the time of a read of the gaps.
+        assert!(stage.long_reads().scans > Duration::ZERO);
+        assert!(stage.long_reads().running.is_none());
+        assert_eq!(stage.gap_read_time(), Duration::ZERO);
+        assert_eq!(stage.long_read_time(), stage.long_reads().scans);
+
+        // The next export knows the change from the sidecar, and each slice passes the first check.
+        let ffprobe = FakeProbe::new(&run.directory.path.join("cache"), &[]);
+        let stage = PreparationStageCell::default();
+        let next = FlvRun {
+            work: WorkDirectory::create(
+                &app_cache::work_directory(&run.cache),
+                EXPORT_WORK_DIRECTORY,
+            )
+            .unwrap(),
+            windows: PreviewWindows::default(),
+            ..run
+        };
+        assert_eq!(input_with(&next, &ffprobe, Some(&stage)), Some(input));
+        assert_eq!(ffprobe.runs().len(), 2);
+        assert_eq!(stage.long_read_time(), Duration::ZERO);
+
+        // Without a clock, no scan follows, and the reader does not learn of the change.
+        let run = FlvRun::new(&bytes);
+        let ffprobe = FakeProbe::new(&run.directory.path, &refused);
+        assert_eq!(input_with(&run, &ffprobe, None), None);
+        assert_eq!(ffprobe.runs().len(), 2);
+        assert_eq!(run.audio_of("h0.flv"), STEREO_48K);
+        assert!(!run.work.file_path("h1.flv").exists());
+
+        // A damaged tag that the scan meets: the configurations behind it are not known.
+        let mut damaged = bytes.clone();
+        let audio = keys[5] as usize + 11 + 3_000 + 4;
+        assert_eq!(damaged[audio], 8);
+        damaged[audio..audio + 11].fill(0xEE);
+        let run = FlvRun::new(&damaged);
+        let ffprobe = FakeProbe::new(&run.directory.path, &refused);
+        let stage = PreparationStageCell::default();
+        assert_eq!(input_with(&run, &ffprobe, Some(&stage)), None);
+        assert_eq!(ffprobe.runs().len(), 2);
+        assert!(stage.long_read_time() > Duration::ZERO);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scan_gives_the_slice_that_starts_no_input_the_configurations_in_front_of_it() {
+        // The two pieces share the input at the keyframe 1. The audio changes at the keyframe 3,
+        // and no read in front of the scan passes that change. The read of the audio gaps opens
+        // the slice at the keyframe 7 (ADR 096).
+        let (bytes, keys) = recording_with_an_unknown_change();
+        let run = FlvRun::new(&bytes);
+        // The scan starts because the first check refuses the slice of the input.
+        let ffprobe = FakeProbe::new(&run.directory.path, &[(1, BAD_AUDIO)]);
+        let stage = PreparationStageCell::default();
+        let input = flv_input_for(
+            &ffprobe.path,
+            &run.source,
+            &run.probe,
+            SourcePieces {
+                pieces: &flv_pieces(&[8, 19]),
+                inputs: &[vec![0, 1]],
+            },
+            ExportStreams::VideoAndAudio,
+            run.place(Some(&stage)),
+            &run.windows,
+            &run.cancel,
+        )
+        .unwrap()
+        .expect("the slice of the input passes the second check");
+        assert_eq!(input.offsets(), [keys[1], keys[7]]);
+        assert_eq!(input.head_names(), ["h0.flv", "h1.flv"]);
+        assert_eq!(run.audio_of("h0.flv"), STEREO_48K);
+        assert_eq!(run.audio_of("h1.flv"), MONO_44K);
+        // The checks look at the slice of the input only.
+        assert_eq!(
+            ffprobe.questions(),
+            [
+                ("both", keys[1]),
+                ("picture", keys[1]),
+                ("streams", keys[1])
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scan_that_reaches_its_limit_differs_from_a_scan_that_a_stop_ended() {
+        let (bytes, _) = recording_with_an_unknown_change();
+        for (limit, stopped, expected) in [
+            (
+                Duration::ZERO,
+                false,
+                Err(FlvInputFallback::ScanTimedOut(Duration::ZERO)),
+            ),
+            // A Stop wins over the limit.
+            (Duration::ZERO, true, Err(FlvInputFallback::Canceled)),
+            (
+                Duration::from_secs(60),
+                true,
+                Err(FlvInputFallback::Canceled),
+            ),
+            (Duration::from_secs(60), false, Ok(1)),
+        ] {
+            let run = FlvRun::new(&bytes);
+            let ffprobe = FakeProbe::new(&run.directory.path, &[(1, FakeProbe::NO_PICTURE)]);
+            let stage = PreparationStageCell::default();
+            let answer = Cell::new(None);
+            let input = input_of_two_slices(
+                &run,
+                &ffprobe,
+                [8, 19],
+                ffmpeg::PROBE_TIMEOUT,
+                |located, request, starts| {
+                    // The recording has less than 10 MB, which add one second.
+                    let in_an_export = ffmpeg::PROBE_TIMEOUT + Duration::from_secs(1);
+                    assert_eq!(flv_scan_limit(&stage, located), in_an_export);
+                    run.cancel.store(stopped, Ordering::SeqCst);
+                    let changed =
+                        scan_flv_heads(located, request, starts, &stage, limit, &run.cancel);
+                    answer.set(Some(changed.clone().map(|changed| changed.len())));
+                    changed
+                },
+            );
+            assert_eq!(answer.take(), Some(expected.clone()));
+            match expected {
+                Ok(_) => assert!(input.unwrap().is_some()),
+                Err(FlvInputFallback::Canceled) => {
+                    assert_eq!(input.unwrap_err().code, ExportErrorCode::Canceled)
+                }
+                Err(_) => assert_eq!(input, Ok(None)),
+            }
+            // The clock stops with the scan, and it counts no more than the limit.
+            assert!(stage.long_reads().running.is_none());
+            assert!(stage.long_read_time() <= limit);
+        }
+    }
+
+    #[test]
+    fn the_watcher_of_a_read_tells_its_limit_from_a_stop() {
+        // Stands for a read of an FLV source, which looks at the flag before each block.
+        let read = |stop: &Arc<AtomicBool>| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            stop.load(Ordering::SeqCst)
+        };
+        let go = AtomicBool::new(false);
+        let short = Some(Duration::from_millis(30));
+        assert_eq!(watch_flv_read(&go, short, read), (true, true));
+        let long = Some(Duration::from_secs(60));
+        for limit in [None, long] {
+            let cancel = AtomicBool::new(false);
+            let answer = watch_flv_read(&cancel, limit, |stop| {
+                cancel.store(true, Ordering::SeqCst);
+                read(stop)
+            });
+            assert_eq!(answer, (true, false));
+            // A read that ends on its own sees no flag.
+            let answer = watch_flv_read(&go, limit, |stop| stop.load(Ordering::SeqCst));
+            assert_eq!(answer, (false, false));
+        }
+        // The flag is set before the first read, and a Stop wins over the limit.
+        let look = |stop: &Arc<AtomicBool>| stop.load(Ordering::SeqCst);
+        let zero = Some(Duration::ZERO);
+        assert_eq!(watch_flv_read(&go, zero, look), (true, true));
+        assert_eq!(
+            watch_flv_read(&AtomicBool::new(true), zero, look),
+            (true, false)
+        );
     }
 
     #[test]
@@ -4230,16 +5296,13 @@ pub(crate) mod tests {
 
     #[test]
     fn the_audio_of_a_slice_matches_when_its_samples_fill_its_timestamps() {
-        let audio = sample_probe_with_audio()
-            .audio
-            .expect("the fixture probe has audio");
-        let frames = |times: &[&str], channels: u32| -> Vec<ffmpeg::DecodedAudioFrame> {
+        let rate = Some(48_000);
+        let frames = |times: &[&str]| -> Vec<ffmpeg::DecodedAudioFrame> {
             times
                 .iter()
                 .map(|time| ffmpeg::DecodedAudioFrame {
                     pts: Rational::from_decimal_str(time),
                     nb_samples: 1024,
-                    channels: Some(channels),
                 })
                 .collect()
         };
@@ -4247,28 +5310,30 @@ pub(crate) mod tests {
         let at_48k = [
             "2.008", "2.029", "2.051", "2.072", "2.093", "2.115", "2.136", "2.157",
         ];
-        assert!(audio_matches(&frames(&at_48k, 2), &audio));
-        assert!(!audio_matches(&frames(&at_48k, 1), &audio));
-        assert!(!audio_matches(&frames(&at_48k[..1], 2), &audio));
-        assert!(!audio_matches(&frames(&at_48k[..4], 2), &audio));
+        assert!(audio_matches(&frames(&at_48k), rate));
+        assert!(!audio_matches(&frames(&at_48k[..1]), rate));
+        assert!(!audio_matches(&frames(&at_48k[..4]), rate));
         // A gap of 100 ms, which the export fills, and 2 ms of jitter still match.
         let with_gap = [
             "2.008", "2.029", "2.051", "2.072", "2.193", "2.214", "2.238", "2.257",
         ];
-        assert!(audio_matches(&frames(&with_gap, 2), &audio));
+        assert!(audio_matches(&frames(&with_gap), rate));
         // The timestamps of 44100 Hz audio, decoded with the rate of a 48000 Hz head.
         let at_44k = [
             "2.008", "2.031", "2.054", "2.078", "2.101", "2.124", "2.147", "2.171",
         ];
-        assert!(!audio_matches(&frames(&at_44k, 2), &audio));
+        assert!(!audio_matches(&frames(&at_44k), rate));
+        // The same timestamps with their own rate, and with no rate to compare them with.
+        assert!(audio_matches(&frames(&at_44k), Some(44_100)));
+        assert!(audio_matches(&frames(&at_44k), None));
         // Timestamps that go back, and a frame with no time.
         let back = [
             "2.008", "2.029", "2.051", "2.040", "2.093", "2.115", "2.136", "2.157",
         ];
-        assert!(!audio_matches(&frames(&back, 2), &audio));
-        let mut untimed = frames(&at_48k, 2);
+        assert!(!audio_matches(&frames(&back), rate));
+        let mut untimed = frames(&at_48k);
         untimed[3].pts = None;
-        assert!(!audio_matches(&untimed, &audio));
+        assert!(!audio_matches(&untimed, rate));
     }
 
     #[test]
@@ -6999,12 +8064,7 @@ pub(crate) mod tests {
         assert_eq!(limit_of(None, |_| None), 30);
         assert_eq!(file_size(&directory.path.join("missing")), None);
         // The slices of an FLV source stop at the size of the input, whatever the size of the file.
-        let flv = |offsets: usize| FlvInput {
-            head_name: "h0.flv".to_owned(),
-            source_size: 1_000_000_000,
-            segment_offsets: vec![13; offsets],
-            first_frame_offset: 13,
-        };
+        let flv = |slices: usize| FlvInput::with_one_head(0, 1_000_000_000, &vec![13; slices]);
         assert_eq!(
             limit_of(Some((&flv(1), &directory.path)), |_| unreachable!()),
             130
@@ -7112,7 +8172,7 @@ pub(crate) mod tests {
             &stage,
             |_| Some(1),
             |_, _, _, _| {
-                assert!(stage.gap_reads().running.is_some());
+                assert!(stage.long_reads().running.is_some());
                 std::thread::sleep(Duration::from_millis(20));
                 Err(ProbeError::Spawn {
                     source: std::io::ErrorKind::NotFound.into(),
@@ -7128,7 +8188,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_limit_of_a_read_of_the_gaps_grows_by_one_second_for_each_started_10_mb() {
-        let clock = GapReadClock::default();
+        let clock = LongReadClock::default();
         let seconds = |size| clock.limit(size).as_secs();
         assert_eq!(seconds(None), 30);
         assert_eq!(seconds(Some(0)), 30);
@@ -7144,10 +8204,10 @@ pub(crate) mod tests {
     fn the_reads_of_the_gaps_of_one_preparation_share_12_hours_above_their_first_30_s() {
         let hour = Duration::from_secs(3600);
         let mut now = Instant::now();
-        let mut clock = GapReadClock::default();
+        let mut clock = LongReadClock::default();
         let mut read = |size: u64, time: Duration| {
             let limit = clock.limit(Some(size));
-            clock.running = Some((now, limit));
+            clock.running = Some((LongRead::AudioGaps, now, limit));
             now += time;
             clock.end(now);
             (limit, clock.time(now))
@@ -7169,14 +8229,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_scan_shares_the_12_hours_with_the_reads_of_the_gaps_and_has_a_time_of_its_own() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let seconds = Duration::from_secs;
+        let mut clock = LongReadClock {
+            running: Some((LongRead::FlvScan, at(0), seconds(200))),
+            ..LongReadClock::default()
+        };
+        assert_eq!(clock.time(at(50)), seconds(50));
+        assert_eq!(clock.gap_read_time(at(50)), Duration::ZERO);
+        // A blocked call of the scan counts up to the limit.
+        assert_eq!(clock.time(at(900)), seconds(200));
+        clock.end(at(130));
+        assert_eq!(clock.time(at(900)), seconds(130));
+        assert_eq!(clock.gap_read_time(at(900)), Duration::ZERO);
+        // The scan took 100 s above its first 30 s.
+        let twelve_hours = 12 * 60 * 60;
+        assert_eq!(
+            clock.limit(Some(u64::MAX)),
+            seconds(30 + twelve_hours - 100)
+        );
+        clock.running = Some((LongRead::AudioGaps, at(1_000), seconds(200)));
+        assert_eq!(clock.time(at(1_010)), seconds(140));
+        assert_eq!(clock.gap_read_time(at(1_010)), seconds(10));
+        clock.end(at(1_040));
+        assert_eq!(clock.time(at(1_040)), seconds(170));
+        assert_eq!(clock.gap_read_time(at(1_040)), seconds(40));
+        assert_eq!(
+            clock.limit(Some(u64::MAX)),
+            seconds(30 + twelve_hours - 110)
+        );
+    }
+
+    #[test]
     fn a_large_source_that_reads_fast_leaves_the_12_hours_to_the_next_one() {
         // 432 GB ask for all of the 12 hours.
         let size = Some(432_000_000_000);
         let now = Instant::now();
-        let mut clock = GapReadClock::default();
+        let mut clock = LongReadClock::default();
         let limit = clock.limit(size);
         assert_eq!(limit.as_secs(), 43_200 + 30);
-        clock.running = Some((now, limit));
+        clock.running = Some((LongRead::AudioGaps, now, limit));
         clock.end(now + Duration::from_secs(60));
         assert_eq!(clock.limit(size).as_secs(), 43_170 + 30);
     }
@@ -7186,9 +8280,9 @@ pub(crate) mod tests {
         let start = Instant::now();
         let at = |milliseconds| start + Duration::from_millis(milliseconds);
         let ms = Duration::from_millis;
-        let mut clock = GapReadClock::default();
+        let mut clock = LongReadClock::default();
         assert_eq!(clock.time(at(5)), Duration::ZERO);
-        clock.running = Some((at(100), ms(50)));
+        clock.running = Some((LongRead::AudioGaps, at(100), ms(50)));
         // A look from in front of the start counts nothing.
         assert_eq!(clock.time(at(90)), Duration::ZERO);
         assert_eq!(clock.time(at(130)), ms(30));
@@ -7196,7 +8290,7 @@ pub(crate) mod tests {
         clock.end(at(140));
         assert_eq!(clock.time(at(140)), ms(40));
         assert_eq!(clock.time(at(900)), ms(40));
-        clock.running = Some((at(1000), ms(50)));
+        clock.running = Some((LongRead::AudioGaps, at(1000), ms(50)));
         assert_eq!(clock.time(at(1010)), ms(50));
     }
 
@@ -8162,6 +9256,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_first_report_does_not_count_the_time_of_a_scan() {
+        let limits = PreparationLimits {
+            report_delay: Duration::from_millis(300),
+            ..each_report()
+        };
+        let prepare = |_: &AtomicBool, stage: &PreparationStageCell| {
+            let check = check_of_ten_seconds(stage);
+            {
+                let _scan = stage.start_flv_scan(Duration::from_secs(60));
+                check.read_to(4);
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            check.end();
+            Ok(())
+        };
+        let (answer, reports) = reports_of(limits, &AtomicBool::new(false), prepare);
+        assert!(answer.is_ok(), "{answer:?}");
+        assert_eq!(values(&reports), [] as [u64; 0]);
+    }
+
+    #[test]
     fn two_reports_of_a_check_have_the_interval_between_them_and_the_last_one_does_not_wait() {
         let limits = PreparationLimits {
             report_interval: Duration::from_millis(60),
@@ -8649,6 +9764,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_limit_of_preparation_does_not_count_a_scan_of_an_flv_source() {
+        let (answer, took) = watch(|_, stage| {
+            for _ in 0..2 {
+                let _scan = stage.start_flv_scan(Duration::from_secs(60));
+                std::thread::sleep(Duration::from_millis(700));
+            }
+            Ok(())
+        });
+        assert!(answer.is_ok(), "{answer:?}");
+        assert!(took >= Duration::from_millis(1400));
+        // A scan that blocks past its own limit runs into the limit of preparation.
+        let (answer, took) = watch(|stop, stage| {
+            let _scan = stage.start_flv_scan(Duration::from_millis(500));
+            hang(stop)
+        });
+        assert_timed_out(answer);
+        assert!(took >= Duration::from_millis(1500), "{took:?}");
+        assert!(took < Duration::from_secs(20), "{took:?}");
+    }
+
+    #[test]
     fn a_step_behind_a_read_of_the_gaps_that_ended_early_gets_no_time_of_the_read() {
         let (answer, took) = watch(|stop, stage| {
             drop(stage.start_gap_read(Duration::from_secs(60)));
@@ -8994,6 +10130,17 @@ pub(crate) mod tests {
     fn the_preparation_timeout_is_six_times_the_probe_timeout() {
         assert_eq!(PREPARATION_TIMEOUT, crate::ffmpeg::probe::PROBE_TIMEOUT * 6);
     }
+
+    #[test]
+    fn the_bounded_steps_of_a_source_leave_time_in_the_limit_of_the_preparation() {
+        // The re-probe, the two reads of the audio, and the checks of the slices.
+        let probes = crate::ffmpeg::probe::PROBE_TIMEOUT * 4;
+        let option_probe = crate::ffmpeg::export::graph_file::PROBE_TIMEOUT * 2;
+        let steps = probes + option_probe + crate::flv::SLICE_WALKS_TIME;
+        assert_eq!(steps, Duration::from_secs(150));
+        assert_eq!(PREPARATION_TIMEOUT - steps, Duration::from_secs(30));
+    }
+
     /// An audio-only run, ready for [`run_export_with`], and the reserved path it writes.
     fn prepared_audio_run(destination: &Path) -> (PreparedExport, PathBuf) {
         let pending = PendingOutput::reserve(destination).unwrap();
@@ -11067,6 +12214,23 @@ pub(crate) mod tests {
         streams: ExportStreams,
         output: &Path,
     ) -> (Option<u64>, u64) {
+        let stage = PreparationStageCell::default();
+        real_export_timed(
+            tools, directory, sources, pieces, preset, streams, output, &stage,
+        )
+    }
+
+    /// [`real_export_of_pieces`] with the stage cell supplied, whose clock times the long reads.
+    fn real_export_timed(
+        tools: &(PathBuf, PathBuf),
+        directory: &TestDirectory,
+        sources: &[&Path],
+        pieces: &[(usize, i64, i64)],
+        preset: Preset,
+        streams: ExportStreams,
+        output: &Path,
+        stage: &PreparationStageCell,
+    ) -> (Option<u64>, u64) {
         let (ffmpeg, ffprobe) = tools;
         let at = |source: usize, millis: i64| {
             let probe = ffmpeg::probe_media(ffprobe, sources[source]).unwrap();
@@ -11111,7 +12275,7 @@ pub(crate) mod tests {
                 cache_directory: &directory.path.join("cache"),
                 cancel: &AtomicBool::new(false),
                 preview_windows: &PreviewWindows::default(),
-                stage: &PreparationStageCell::default(),
+                stage,
                 graph_file: &probe_graph_file_option,
             },
             |_| {
@@ -11142,6 +12306,209 @@ pub(crate) mod tests {
         )
         .unwrap();
         (expected, frames)
+    }
+
+    /// One part of [`write_changed_flv`].
+    struct FlvPart {
+        /// The time of the part in the joined file, in seconds.
+        from: u32,
+        to: u32,
+        /// The frequency of the tone. A beep comes with it at the start of each second.
+        tone: u32,
+        rate: u32,
+        channels: u32,
+        /// The options of libx264 that give the decoder configuration.
+        video: &'static [&'static str],
+    }
+
+    /// The first part of the files of [`write_changed_flv`]: 440 Hz at 48000 Hz stereo.
+    const FIRST_PART: FlvPart = FlvPart {
+        from: 0,
+        to: 10,
+        tone: 440,
+        rate: 48_000,
+        channels: 2,
+        video: &["-preset", "ultrafast", "-profile:v", "baseline"],
+    };
+
+    /// The luma of the upper half of frame `frame` of a file of [`write_changed_flv`].
+    fn ramp_luma(frame: u32) -> u32 {
+        40 + 10 * (frame % 15)
+    }
+
+    /// Write `parts` as one FLV, as a recorder leaves it that connects again: each part has its own
+    /// configurations, and its tags follow those of the part in front of it. The picture has 160x90
+    /// pixels at 30 fps, with a keyframe each second. Its upper half has the luma of [`ramp_luma`],
+    /// and its lower half is noise, so a part has some megabytes.
+    fn write_changed_flv(ffmpeg: &Path, path: &Path, parts: &[FlvPart]) {
+        let mut joined = b"FLV\x01\x05\0\0\0\x09\0\0\0\0".to_vec();
+        for (index, part) in parts.iter().enumerate() {
+            let own = path.with_extension(format!("{index}.flv"));
+            let seconds = (part.to - part.from).to_string();
+            let picture = format!(
+                "color=gray:s=160x90:r=30,format=yuv420p,\
+                 geq=lum='if(lt(Y,46),40+10*mod(N+{},15),255*random(1))':cb=128:cr=128",
+                part.from * 30
+            );
+            let tone = format!(
+                "sine=frequency={}:beep_factor=4:sample_rate={}",
+                part.tone, part.rate
+            );
+            let status = crate::procutil::command_without_console(ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-y"])
+                .args(["-f", "lavfi", "-i", &picture, "-f", "lavfi", "-i", &tone])
+                .args(["-t", &seconds, "-c:v", "libx264", "-g", "30", "-bf", "0"])
+                .args(["-crf", "20"])
+                .args(part.video)
+                .args(["-c:a", "aac", "-ac", &part.channels.to_string()])
+                .args(["-output_ts_offset", &part.from.to_string(), "-f", "flv"])
+                .arg(&own)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let bytes = fs::read(&own).unwrap();
+            let mut at = 13;
+            while at + 11 <= bytes.len() {
+                let size = u32::from_be_bytes([0, bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+                let end = at + 11 + size as usize + 4;
+                // The script tag describes one part, so only the first one stays.
+                if bytes[at] != 18 || index == 0 {
+                    joined.extend_from_slice(&bytes[at..end]);
+                }
+                at = end;
+            }
+        }
+        fs::write(path, joined).unwrap();
+    }
+
+    /// The mean luma of the upper half of each frame of `output`, without the rows at its border.
+    fn upper_lumas(ffmpeg: &Path, output: &Path) -> Vec<u32> {
+        let answer = crate::procutil::command_without_console(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(output)
+            .args(["-map", "0:v", "-vf", "crop=160:32:0:0,extractplanes=y"])
+            .args(["-f", "rawvideo", "-"])
+            .output()
+            .unwrap();
+        assert!(answer.status.success());
+        let (frames, _) = answer.stdout.as_chunks::<{ 160 * 32 }>();
+        frames
+            .iter()
+            .map(|frame| {
+                let sum: u32 = frame.iter().map(|luma| u32::from(*luma)).sum();
+                (sum + 160 * 16) / (160 * 32)
+            })
+            .collect()
+    }
+
+    /// The samples of the first channel of `output` at 48000 Hz.
+    fn first_channel(ffmpeg: &Path, output: &Path) -> Vec<i16> {
+        let answer = crate::procutil::command_without_console(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(output)
+            .args(["-map", "0:a", "-af", "pan=mono|c0=c0", "-ar", "48000"])
+            .args(["-f", "s16le", "-"])
+            .output()
+            .unwrap();
+        assert!(answer.status.success());
+        let (samples, _) = answer.stdout.as_chunks::<2>();
+        samples
+            .iter()
+            .map(|sample| i16::from_le_bytes(*sample))
+            .collect()
+    }
+
+    /// The frequency of the tone in `samples` at 48000 Hz, by its crossings of zero.
+    fn frequency(samples: &[i16]) -> f64 {
+        let crossings: Vec<usize> = (1..samples.len())
+            .filter(|&at| samples[at - 1] < 0 && samples[at] >= 0)
+            .collect();
+        let (first, last) = (crossings[0], crossings[crossings.len() - 1]);
+        48_000.0 * (crossings.len() - 1) as f64 / (last - first) as f64
+    }
+
+    #[test]
+    fn a_real_export_behind_a_change_of_a_configuration_has_the_right_pictures_and_sound() {
+        let Some(tools) = real_tools() else {
+            return;
+        };
+        // The second part changes the audio to 44100 Hz mono, or the video to another profile of
+        // H.264 with another entropy coding.
+        for (name, second) in [
+            (
+                "audio",
+                FlvPart {
+                    from: 10,
+                    to: 26,
+                    tone: 880,
+                    rate: 44_100,
+                    channels: 1,
+                    ..FIRST_PART
+                },
+            ),
+            (
+                "video",
+                FlvPart {
+                    from: 10,
+                    to: 26,
+                    tone: 880,
+                    video: &["-preset", "veryfast", "-profile:v", "high"],
+                    ..FIRST_PART
+                },
+            ),
+        ] {
+            let directory = TestDirectory::new();
+            let source = directory.path.join(format!("{name}.flv"));
+            write_changed_flv(&tools.0, &source, &[FIRST_PART, second]);
+            // The first export does not know the change, and its slice fails the first check. The
+            // second export finds the change in the sidecar.
+            for (known, output) in [(false, "first.mp4"), (true, "second.mp4")] {
+                let output = directory.path.join(output);
+                let stage = PreparationStageCell::default();
+                // The slices start at 3 s and at 18 s, far from the change on its two sides.
+                let (expected, frames) = real_export_timed(
+                    &tools,
+                    &directory,
+                    &[source.as_path()],
+                    &[(0, 8_000, 9_000), (0, 23_000, 25_000)],
+                    sample_preset("active"),
+                    ExportStreams::VideoAndAudio,
+                    &output,
+                    &stage,
+                );
+                assert_eq!((expected, frames), (Some(90), 90), "{name} {known}");
+                let scanned = stage.long_reads().scans > Duration::ZERO;
+                assert_eq!(scanned, !known, "{name}");
+                let lumas = upper_lumas(&tools.0, &output);
+                let wanted = (240..270).chain(690..750).map(ramp_luma);
+                assert_eq!(lumas.len(), 90);
+                for (index, (luma, wanted)) in lumas.into_iter().zip(wanted).enumerate() {
+                    assert!(
+                        luma.abs_diff(wanted) <= 4,
+                        "{name} {known} {index}: {luma} {wanted}"
+                    );
+                }
+                let samples = first_channel(&tools.0, &output);
+                let seconds = samples.len() as f64 / 48_000.0;
+                assert!((seconds - 3.0).abs() < 0.05, "{name} {known}: {seconds} s");
+                for (second, wanted) in [(0, 440.0), (1, 880.0), (2, 880.0)] {
+                    // The tone alone, between two beeps.
+                    let tone = &samples[second * 48_000 + 9_600..][..28_800];
+                    let found = frequency(tone);
+                    assert!(
+                        (found - wanted).abs() < 4.0,
+                        "{name} {known} {second}: {found} Hz"
+                    );
+                }
+                // The beep of the second 24 comes one second behind the second In point.
+                let loud = |samples: &[i16]| samples.iter().map(|one| one.unsigned_abs()).max();
+                let tone = f64::from(loud(&samples[57_600..86_400]).unwrap());
+                let beep = (72_000..120_000)
+                    .find(|&at| f64::from(samples[at].unsigned_abs()) > 1.4 * tone)
+                    .expect("the beep is louder than the tone");
+                assert!(beep.abs_diff(96_000) < 480, "{name} {known}: {beep}");
+            }
+        }
     }
 
     /// What ffprobe reads of the streams of a finished export.
@@ -11362,7 +12729,7 @@ pub(crate) mod tests {
                 .flv_input
                 .as_ref()
                 .unwrap_or_else(|| panic!("source {index} keeps its FLV input"));
-            assert_eq!(input.head_name, name);
+            assert!(input.head_names().iter().all(|head| *head == name));
             assert!(prepared.work.file_path(name).is_file(), "{name}");
             for command in [Some(&prepared.arguments), prepared.audio_arguments.as_ref()] {
                 let command = command.expect("an export with video and audio has two processes");
@@ -12205,7 +13572,7 @@ pub(crate) mod tests {
                 let progress = stage.check_progress().expect("the ranges are known");
                 seen.borrow_mut().push((
                     source.to_path_buf(),
-                    input.head_name.clone(),
+                    input.slices[0].head_name.clone(),
                     ["h0.flv", "h1.flv"].map(|head| work.join(head).is_file()),
                     (progress.read_us, progress.total_us),
                     stage.read(),
@@ -12237,10 +13604,247 @@ pub(crate) mod tests {
         );
         let slices = |source: usize| {
             let input = prepared.plan.sources[source].flv_input.as_ref();
-            input.map(|input| (input.head_name.as_str(), input.segment_offsets.len()))
+            input.map(FlvInput::head_names)
         };
-        assert_eq!(slices(0), Some(("h0.flv", 2)));
-        assert_eq!(slices(1), Some(("h1.flv", 1)));
+        assert_eq!(slices(0), Some(vec!["h0.flv"; 2]));
+        assert_eq!(slices(1), Some(vec!["h1.flv"]));
+    }
+
+    /// Prepare `request`, whose FLV sources are recordings with [`recording_probe`], with `ffprobe`
+    /// for the checks of the slices and with the audio frames of `frames`.
+    #[cfg(unix)]
+    fn prepare_recordings(
+        directory: &TestDirectory,
+        request: &ExportRequestWire,
+        ffprobe: &Path,
+        probe: &MediaProbe,
+        frames: &AudioFrames,
+    ) -> PreparedExport {
+        prepare_export_with(
+            PrepareRequest {
+                request,
+                app_data_directory: &directory.path,
+                cache_directory: &directory.path.join("cache"),
+                cancel: &AtomicBool::new(false),
+                preview_windows: &PreviewWindows::default(),
+                stage: &PreparationStageCell::default(),
+                graph_file: &slash_graph_file,
+            },
+            |_| {
+                Ok(FfmpegPaths {
+                    ffmpeg: directory.path.join("ffmpeg"),
+                    ffprobe: ffprobe.to_path_buf(),
+                    origin: ExecutableOrigin::Path,
+                })
+            },
+            |_, source, _| {
+                Ok(match source.extension().and_then(|kind| kind.to_str()) {
+                    Some("flv") => probe.clone(),
+                    _ => sample_probe_with_audio(),
+                })
+            },
+            first_packet_unread,
+            sample_rate_not_read,
+            |_, _, _, _| Ok(frames.clone()),
+        )
+        .unwrap()
+    }
+
+    /// The inputs of a command that open a slice.
+    #[cfg(unix)]
+    fn slices_of(arguments: &[String]) -> Vec<&str> {
+        let arguments = arguments.iter().map(String::as_str);
+        arguments
+            .filter(|argument| argument.starts_with("concat:"))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_heads_of_all_sources_have_their_own_names_in_each_command() {
+        // Two FLV sources with a known change at 10 s, and a source that is not an FLV between
+        // them.
+        let (bytes, keys) =
+            changed_recording(100, &[(5, Place::InFrontOfKey, Config::Audio(MONO_44K))]);
+        for first_refused in [false, true] {
+            let directory = TestDirectory::new();
+            let [a, b, c] = ["a.flv", "b.mp4", "c.flv"].map(|name| directory.path.join(name));
+            fs::write(&a, &bytes).unwrap();
+            fs::write(&b, b"media").unwrap();
+            fs::write(&c, &bytes).unwrap();
+            // The slices start at the keyframes 1 and 6. The later one comes first for `c`.
+            let request = request_of(
+                &[("a", &a), ("b", &b), ("c", &c)],
+                &[
+                    ("a", 8_000, 9_000),
+                    ("b", 0, 90_000),
+                    ("c", 17_000, 18_000),
+                    ("a", 17_000, 18_000),
+                    ("c", 8_000, 9_000),
+                ],
+            );
+            // Both checks of the first slice of `a` fail when `first_refused`.
+            let refused = [(1, FakeProbe::NO_PICTURE), (2, FakeProbe::NO_PICTURE)];
+            let answers = if first_refused { &refused[..] } else { &[] };
+            let ffprobe = FakeProbe::new(&directory.path, answers);
+            let prepared = prepare_recordings(
+                &directory,
+                &request,
+                &ffprobe.path,
+                &recording_probe(),
+                &AudioFrames::default(),
+            );
+            let slice = |head: &str, key: usize, source: &Path| {
+                format!(
+                    "concat:{head}|subfile,,start,{},end,{},,:{}",
+                    keys[key],
+                    bytes.len(),
+                    source.display()
+                )
+            };
+            // The numbers behind the three indices go to the further heads in the order of the
+            // sources. A source that keeps the input seek takes none.
+            let expected = if first_refused {
+                vec![slice("h3.flv", 6, &c), slice("h2.flv", 1, &c)]
+            } else {
+                vec![
+                    slice("h0.flv", 1, &a),
+                    slice("h4.flv", 6, &c),
+                    slice("h3.flv", 6, &a),
+                    slice("h2.flv", 1, &c),
+                ]
+            };
+            assert_eq!(slices_of(&prepared.arguments), expected);
+            let audio = prepared.audio_arguments.as_deref().unwrap();
+            assert_eq!(slices_of(audio), expected);
+            for (name, audio) in [("h2.flv", STEREO_48K), ("h3.flv", MONO_44K)] {
+                let head = fs::read(prepared.work.file_path(name)).unwrap();
+                assert_eq!(head[head.len() - 6..head.len() - 4], audio, "{name}");
+            }
+        }
+    }
+
+    /// Prepare the copy of the audio of the second from `start` of an FLV with the bytes `bytes`
+    /// and the probe `probe`, whose audio covers that second.
+    #[cfg(unix)]
+    fn prepare_copy_of_recording(
+        directory: &TestDirectory,
+        bytes: &[u8],
+        probe: &MediaProbe,
+        streams: ExportStreams,
+        start: i64,
+    ) -> PreparedExport {
+        let source = directory.path.join("live.flv");
+        fs::write(&source, bytes).unwrap();
+        let request = ExportRequestWire {
+            audio_mode: ExportAudioMode::Copy,
+            streams,
+            ..request_of(
+                &[("live", &source)],
+                &[("live", start * 1_000, (start + 1) * 1_000)],
+            )
+        };
+        let front = vec![ffmpeg::AudioGap {
+            from: None,
+            to: Rational::new(start * 100 - 1, 100).unwrap(),
+        }];
+        let frames = AudioFrames {
+            gaps: front.clone(),
+            fine_gaps: front,
+            end: Rational::new(start * 100 + 101, 100),
+            longest_frame: Rational::new(1024, 48_000),
+        };
+        let ffprobe = FakeProbe::new(&directory.path, &[]);
+        prepare_recordings(directory, &request, &ffprobe.path, probe, &frames)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_refuses_a_head_with_another_audio_configuration_than_the_first_one() {
+        use crate::ffmpeg::export::copy::CopyRefusal::OtherAudioConfig;
+        // Three parts of 48000 Hz, 44100 Hz and 48000 Hz, which change at 6 s and at 12 s. The
+        // slice of a piece starts up to 7 s in front of it.
+        let parts = [
+            (3, Place::InFrontOfKey, Config::Audio(MONO_44K)),
+            (6, Place::InFrontOfKey, Config::Audio(STEREO_48K)),
+        ];
+        // A change of the picture alone, and the audio configuration of the start once more.
+        let picture = [
+            (3, Place::InFrontOfKey, Config::Video(1)),
+            (3, Place::InFrontOfKey, Config::Audio(STEREO_48K)),
+        ];
+        // MP3 has no configuration.
+        let without_config = |bytes: Vec<u8>| {
+            let mut bytes = bytes;
+            // The header, the tag of the video configuration, and then the tag of the audio.
+            let audio = 13 + 11 + 9 + 4;
+            assert_eq!(bytes[audio..audio + 4], [8, 0, 0, 4]);
+            bytes.drain(audio..audio + 11 + 4 + 4);
+            bytes
+        };
+        let mut mp3 = recording_probe();
+        mp3.audio.as_mut().unwrap().codec = Some("mp3".to_owned());
+        // A server can write the first audio configuration behind the first video frame, or later.
+        let late_audio = |gop: u32, change: &[(u32, Place, Config)]| {
+            let first = (gop, Place::BehindKey, Config::Audio(STEREO_48K));
+            without_config(changed_recording(100, &[&[first], change].concat()).0)
+        };
+        for (bytes, probe, start, refusal) in [
+            // The piece lies in the third part, and its slice starts in the second one.
+            (
+                changed_recording(100, &parts).0,
+                recording_probe(),
+                14,
+                Some(OtherAudioConfig),
+            ),
+            // The slice of the same part starts in the third part.
+            (
+                changed_recording(100, &parts).0,
+                recording_probe(),
+                18,
+                None,
+            ),
+            (
+                changed_recording(100, &picture).0,
+                recording_probe(),
+                14,
+                None,
+            ),
+            (without_config(changed_recording(100, &[]).0), mp3, 14, None),
+            // The slice lies behind that first configuration, or it is the start of the file.
+            (late_audio(0, &[]), recording_probe(), 14, None),
+            (late_audio(0, &[]), recording_probe(), 1, None),
+            // The slice starts at 2 s, and the first configuration comes behind the keyframe at 4
+            // s.
+            (late_audio(2, &[]), recording_probe(), 8, None),
+            // Another configuration behind the first one, at 6 s.
+            (
+                late_audio(0, &parts[..1]),
+                recording_probe(),
+                14,
+                Some(OtherAudioConfig),
+            ),
+        ] {
+            for streams in [ExportStreams::VideoAndAudio, ExportStreams::AudioOnly] {
+                let directory = TestDirectory::new();
+                let prepared =
+                    prepare_copy_of_recording(&directory, &bytes, &probe, streams, start);
+                assert_eq!(
+                    prepared.plan.audio_copy_refusal, refusal,
+                    "{start} {streams:?}"
+                );
+                assert_eq!(prepared.plan.copied_audio.is_some(), refusal.is_none());
+                // The copy opens the slice of the piece with the head of that slice.
+                let input = prepared.plan.sources[0].flv_input.as_ref().unwrap();
+                let url = input.url(&input.slices[0], &directory.path.join("live.flv"));
+                assert!(url.starts_with("concat:h0.flv|subfile,,start,"), "{url}");
+                let audio = prepared.audio_arguments.as_deref();
+                assert_eq!(
+                    slices_of(audio.unwrap_or(&prepared.arguments)),
+                    [url.as_str()]
+                );
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -12420,7 +14024,7 @@ pub(crate) mod tests {
             |_, _, read, _| {
                 limits.borrow_mut().push(read.timeout.as_secs());
                 // Stands for a read of 12 hours.
-                stage.gap_reads().extra = GAP_READ_EXTRA_TIME;
+                stage.long_reads().extra = LONG_READ_EXTRA_TIME;
                 Ok(AudioFrames::default())
             },
         )

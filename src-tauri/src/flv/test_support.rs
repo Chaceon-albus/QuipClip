@@ -332,3 +332,59 @@ pub fn restart_recording() -> (Vec<u8>, Vec<(u32, u64, i64)>) {
     }
     (builder.finish(), keys)
 }
+
+/// AAC configurations: 48000 Hz stereo, as [`FlvBuilder::aac_config`] writes it, and 44100 Hz mono.
+pub const STEREO_48K: [u8; 2] = [0x11, 0x90];
+pub const MONO_44K: [u8; 2] = [0x12, 0x08];
+
+/// A configuration tag of [`changed_recording`].
+#[derive(Clone, Copy)]
+pub enum Config {
+    Audio([u8; 2]),
+    Video(u8),
+}
+
+/// Where [`changed_recording`] writes a configuration.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Place {
+    InFrontOfKey,
+    BehindKey,
+}
+
+/// A recording of 20 s with a keyframe each 2 s, and the offset of each keyframe. It starts with
+/// the video configuration 0 and 48000 Hz stereo, and each of `changes` writes a configuration at
+/// the keyframe with that number. With small frames, the walk of a locate starts at the start of
+/// the file and ends behind its target, so it knows each change in front of the target. With frames
+/// of 3000 bytes, it reads little more than the GOP that it looks for.
+pub fn changed_recording(
+    frame_len: usize,
+    changes: &[(u32, Place, Config)],
+) -> (Vec<u8>, Vec<u64>) {
+    let mut builder = FlvBuilder::new(true, true);
+    builder.avc_config(0, 0);
+    builder.aac_config(0);
+    let mut keys = Vec::new();
+    for frame in 0..600u32 {
+        let time = frame * 1000 / 30;
+        let (gop, key) = (frame / 60, frame % 60 == 0);
+        let write = |builder: &mut FlvBuilder, place: Place| {
+            let here = changes
+                .iter()
+                .filter(|(at, to, _)| key && *at == gop && *to == place);
+            for (_, _, config) in here {
+                match config {
+                    Config::Audio([a, b]) => builder.tag(8, time, &[0xAF, 0, *a, *b]),
+                    Config::Video(marker) => builder.avc_config(time, *marker),
+                };
+            }
+        };
+        write(&mut builder, Place::InFrontOfKey);
+        let offset = builder.video(time, key, 0, frame_len);
+        if key {
+            keys.push(offset);
+        }
+        write(&mut builder, Place::BehindKey);
+        builder.audio(time, 80);
+    }
+    (builder.finish(), keys)
+}

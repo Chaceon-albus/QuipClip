@@ -208,40 +208,44 @@ pub fn configs_between(
     from: u64,
     until: u64,
 ) -> io::Result<Vec<ConfigTag>> {
-    walk_configs(source, from, until).map(|(configs, _)| configs)
-}
-
-/// [`configs_between`], and the offset where the walk stopped: `until`, or the start of the first
-/// tag that it did not read, as a tag that is damaged or that does not end at or before `until`.
-/// The walk read every tag in front of that offset.
-pub fn walk_configs(
-    source: &mut dyn ByteSource,
-    from: u64,
-    until: u64,
-) -> io::Result<(Vec<ConfigTag>, u64)> {
     let mut configs = Vec::new();
     let mut position = from;
+    walk_configs(source, &mut position, until, &mut configs)?;
+    Ok(configs)
+}
+
+/// [`configs_between`] from the proven boundary `position`, which adds what it finds to `configs`.
+/// The walk leaves `position` at the offset where it stopped: `until`, or the start of the first
+/// tag that it did not read, as a tag that is damaged or that does not end at or before `until`. It
+/// read every tag in front of that offset. That holds also after an error, so the caller can keep
+/// what the walk found up to there.
+pub fn walk_configs(
+    source: &mut dyn ByteSource,
+    position: &mut u64,
+    until: u64,
+    configs: &mut Vec<ConfigTag>,
+) -> io::Result<()> {
     let smallest = (TAG_HEADER_LEN + PREVIOUS_TAG_SIZE_LEN) as u64;
-    while position + smallest <= until {
+    while *position + smallest <= until {
         // A tag that ends past `until` lies partly outside the block that the caller read, and
         // its validation would read another block. The walk stops in front of it.
         let mut header = [0u8; TAG_HEADER_LEN];
-        if source.read_at(position, &mut header)? < TAG_HEADER_LEN {
+        if source.read_at(*position, &mut header)? < TAG_HEADER_LEN {
             break;
         }
         match parse_tag_header(&header) {
-            Some(header) if position + header.total_len() <= until => {}
+            Some(header) if *position + header.total_len() <= until => {}
             _ => break,
         }
-        let Some(tag) = read_tag(source, position)? else {
+        let Some(tag) = read_tag(source, *position)? else {
             break;
         };
         if tag.role == TagRole::Config {
             configs.push(read_config(source, &tag)?);
         }
-        position = tag.end();
+        *position = tag.end();
     }
-    Ok((configs, position))
+    Ok(())
 }
 
 /// Reads whole tags from a stream that starts at a tag boundary.

@@ -336,6 +336,15 @@ impl AudioCodec {
     }
 }
 
+/// True when the configuration of the codec that ffprobe calls `name` is a tag of its own in an
+/// FLV, which FFmpeg and [`classify`] know. The other codecs, as MP3 and VP6, have none.
+pub fn has_config_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "h264" | "hevc" | "vvc" | "av1" | "vp9" | "aac" | "ac3" | "eac3" | "opus" | "flac"
+    )
+}
+
 /// The codec of the data of an audio tag and the length of its codec header, or `None` when the
 /// data is too short to name a codec.
 pub fn audio_codec(data: &[u8]) -> Option<(AudioCodec, usize)> {
@@ -395,6 +404,18 @@ mod tests {
         assert!(parse_tag_header(&[7, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]).is_none());
         assert!(parse_tag_header(&[18, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]).is_some());
         assert!(parse_tag_header(&[8, 0, 0, 1, 0, 0, 0, 0, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn names_the_codecs_with_a_configuration_tag() {
+        for name in [
+            "h264", "hevc", "vvc", "av1", "vp9", "aac", "ac3", "eac3", "opus", "flac",
+        ] {
+            assert!(has_config_tag(name), "{name}");
+        }
+        for name in ["mp3", "vp6f", "flv1", "pcm_s16le", "speex", ""] {
+            assert!(!has_config_tag(name), "{name}");
+        }
     }
 
     #[test]

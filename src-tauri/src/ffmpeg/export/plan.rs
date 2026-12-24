@@ -56,6 +56,11 @@ pub struct PlanSource<'a> {
     /// plan cuts long ones. It bounds the sum of the longest one that it leaves in each piece (check
     /// 15). The decision on a copy of the audio reads the other fields (step 13a).
     pub audio_frames: &'a AudioFrames,
+    /// True when the export opens a piece of this source as an FLV slice whose head holds another
+    /// audio configuration than the first one in the file
+    /// (`flv_input::InputSlice::other_audio_config`). Such a piece does not copy its audio (step
+    /// 13a). False for a source without an FLV input.
+    pub other_audio_config: bool,
 }
 
 /// The plain data [`build_plan`] needs to plan one export.
@@ -393,6 +398,7 @@ pub fn build_plan(
             container: preset.container,
             segments,
             frames: first_source.audio_frames,
+            other_audio_config: first_source.other_audio_config,
         })),
     };
     let audio_copy_refusal = copy
@@ -1641,6 +1647,7 @@ mod tests {
                 path: Path::new(SOURCE),
                 probe,
                 audio_frames: frames,
+                other_audio_config: false,
             }],
             destination: Some(Path::new(DESTINATION)),
             segments,
@@ -1735,6 +1742,7 @@ mod tests {
                     path: Path::new(source),
                     probe: &sample_probe(),
                     audio_frames: &AudioFrames::default(),
+                    other_audio_config: false,
                 }],
                 destination: Some(Path::new(DESTINATION)),
                 segments: &[boundary(0, 1)],
@@ -1795,6 +1803,7 @@ mod tests {
                     path: Path::new(SOURCE),
                     probe: &sample_probe(),
                     audio_frames: &AudioFrames::default(),
+                    other_audio_config: false,
                 }],
                 destination: Some(Path::new(destination)),
                 segments: &[boundary(0, 1)],
@@ -1875,6 +1884,7 @@ mod tests {
                 path: Path::new(SOURCE),
                 probe: &sample_probe(),
                 audio_frames: &AudioFrames::default(),
+                other_audio_config: false,
             }],
             destination: Some(Path::new(SOURCE)),
             segments: &[boundary(0, 1)],
@@ -1993,6 +2003,7 @@ mod tests {
                 path: Path::new(SOURCE),
                 probe,
                 audio_frames: &AudioFrames::default(),
+                other_audio_config: false,
             }],
             destination: None,
             segments: &[boundary(0, 90_000)],
@@ -3900,6 +3911,7 @@ mod tests {
                     path: Path::new(SOURCE),
                     probe: &probe,
                     audio_frames: &frames,
+                    other_audio_config: false,
                 }],
                 destination: Some(Path::new(DESTINATION)),
                 segments: &segments,
@@ -4251,6 +4263,29 @@ mod tests {
             assert_eq!(plan.segments[0].audio_cuts, []);
             assert_eq!(plan.total_duration, decimal("5"));
         }
+    }
+
+    #[test]
+    fn a_slice_with_another_audio_configuration_is_the_last_reason_against_a_copy() {
+        use crate::ffmpeg::export::copy::{decide, CopyQuestion};
+        let probe = copy_probe();
+        let segments = [copy_segment()];
+        let answer = |frames: &AudioFrames, other_audio_config: bool| {
+            decide(&CopyQuestion {
+                streams: ExportStreams::VideoAndAudio,
+                container: Container::Mp4,
+                segments: &segments,
+                probe: &probe,
+                frames,
+                other_audio_config,
+            })
+            .map(|copied| copied.stream_index)
+        };
+        assert_eq!(answer(&covered(), false), Ok(1));
+        assert_eq!(answer(&covered(), true), Err(CopyRefusal::OtherAudioConfig));
+        // A reason that the audio itself gives comes first.
+        let early = read("9.99", &[], "14");
+        assert_eq!(answer(&early, true), Err(CopyRefusal::EarlyEnd));
     }
 
     #[test]
@@ -4790,6 +4825,7 @@ mod tests {
                 path: Path::new(path),
                 probe,
                 audio_frames,
+                other_audio_config: false,
             })
             .collect();
         build_plan(
@@ -5425,6 +5461,7 @@ mod tests {
                     path: Path::new(path),
                     probe,
                     audio_frames: &frames,
+                    other_audio_config: false,
                 })
                 .collect();
             output_channel_count(&sources, plan.audio.as_ref().unwrap())
@@ -5638,11 +5675,13 @@ mod tests {
                 path: Path::new(SOURCES[0]),
                 probe: &probe,
                 audio_frames: &frames,
+                other_audio_config: false,
             },
             PlanSource {
                 path: Path::new(SOURCES[1]),
                 probe: &probe,
                 audio_frames: &frames,
+                other_audio_config: false,
             },
         ];
         let plan = build_plan(
@@ -5691,6 +5730,7 @@ mod tests {
                 path: Path::new(path),
                 probe,
                 audio_frames: &frames,
+                other_audio_config: false,
             })
             .collect();
         let preset = sample_preset();
@@ -5794,6 +5834,7 @@ mod tests {
                 path: Path::new(SOURCES[0]),
                 probe: &probe,
                 audio_frames: &frames,
+                other_audio_config: false,
             })
             .collect();
         build_plan(

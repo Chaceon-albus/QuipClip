@@ -50,9 +50,9 @@ pub enum FrameInput {
     /// The file itself, under `-copyts`, with the input seek of ADR 014, or with no seek when
     /// that value is not above zero.
     File { seek_seconds: Option<Rational> },
-    /// The FLV input of ADR 046: the head in the work directory and the slice of the source from
-    /// `offset`, with no seek.
-    Flv { input: FlvInput, offset: u64 },
+    /// The FLV input of ADR 046: the head in the work directory and the slice of the source, joined
+    /// in `url` ([`FlvInput::url`]), and no seek.
+    Flv { url: String },
 }
 
 /// The plan of one Export Frame command: what the FFmpeg process reads, and the size of the
@@ -101,11 +101,10 @@ pub fn plan_frame(
     let (width, height) = display_size(probe).ok_or(FramePlanError::NoPictureSize)?;
     let input = match flv {
         Some(input) => {
-            let offset = *input
-                .segment_offsets
-                .first()
-                .ok_or(FramePlanError::NoSlice)?;
-            FrameInput::Flv { input, offset }
+            let slice = input.slices.first().ok_or(FramePlanError::NoSlice)?;
+            FrameInput::Flv {
+                url: input.url(slice, source),
+            }
         }
         None => {
             let seconds =
@@ -590,36 +589,21 @@ mod tests {
 
     #[test]
     fn an_flv_source_opens_the_slice_of_its_one_piece() {
-        let input = FlvInput {
-            head_name: "h0.flv".to_owned(),
-            source_size: 9_000,
-            segment_offsets: vec![4_096],
-            first_frame_offset: 13,
-        };
+        let input = FlvInput::with_one_head(0, 9_000, &[4_096]);
         let plan = plan_frame(
             Path::new("/m/a.flv"),
             &probe(),
             Pts::new(900_000),
-            Some(input.clone()),
+            Some(input),
         )
         .unwrap();
-        assert_eq!(
-            plan.input,
-            FrameInput::Flv {
-                input,
-                offset: 4_096
-            }
-        );
+        let url = "concat:h0.flv|subfile,,start,4096,end,9000,,:/m/a.flv".to_owned();
+        assert_eq!(plan.input, FrameInput::Flv { url });
     }
 
     #[test]
     fn an_flv_input_without_a_slice_is_refused() {
-        let input = FlvInput {
-            head_name: "h0.flv".to_owned(),
-            source_size: 9_000,
-            segment_offsets: Vec::new(),
-            first_frame_offset: 13,
-        };
+        let input = FlvInput::with_one_head(0, 9_000, &[]);
         assert_eq!(
             plan_frame(Path::new("/m/a.flv"), &probe(), Pts::new(0), Some(input)),
             Err(FramePlanError::NoSlice)

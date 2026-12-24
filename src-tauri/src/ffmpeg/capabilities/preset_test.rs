@@ -990,6 +990,7 @@ mod tests {
                     path: &source,
                     probe: &probe,
                     audio_frames: &crate::ffmpeg::AudioFrames::default(),
+                    other_audio_config: false,
                 }],
                 destination: Some(&destination),
                 segments: &segments,

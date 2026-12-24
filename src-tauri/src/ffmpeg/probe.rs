@@ -3,6 +3,7 @@
 
 use crate::ffmpeg::audio_check::{RunCheck, SourceCheck};
 use crate::ffmpeg::capabilities::smoke::{kill_and_reap, read_capped, start_drain};
+use crate::ffmpeg::export::flv_input::InputSlice;
 use crate::procutil::{self, command_without_console};
 use crate::time::{format_seconds, pts_seconds, FrameCount, Pts, Rational, TickCount};
 use serde::{Deserialize, Serialize};
@@ -1383,8 +1384,8 @@ pub struct AudioGapRead<'a> {
     /// join.
     pub min_gap: Rational,
     /// The FLV input of the export (ADR 046), whose slices the read opens in place of the seeks
-    /// of `-read_intervals`, with one offset for each range, and the work directory of the export
-    /// that holds its head (ADR 055), or `None`.
+    /// of `-read_intervals`, with one slice for each range, and the work directory of the export
+    /// that holds their heads (ADR 055), or `None`.
     pub flv: Option<(&'a crate::ffmpeg::export::flv_input::FlvInput, &'a Path)>,
     /// The deadline of the read. The runs for the slices of an FLV input share it. A read decodes
     /// up to a whole file, so the caller gives it time for the size of the file (ADR 096).
@@ -1395,11 +1396,11 @@ pub struct AudioGapRead<'a> {
 }
 
 impl<'a> AudioGapRead<'a> {
-    /// [`Self::flv`], when the read opens its slices: the input has one offset for each range.
+    /// [`Self::flv`], when the read opens its slices: the input has one slice for each range.
     #[must_use]
     pub fn slices(&self) -> Option<(&'a crate::ffmpeg::export::flv_input::FlvInput, &'a Path)> {
         self.flv
-            .filter(|(flv, _)| flv.segment_offsets.len() == self.ranges.len())
+            .filter(|(flv, _)| flv.slices.len() == self.ranges.len())
     }
 }
 
@@ -1547,13 +1548,13 @@ fn audio_gap_arguments<'a>(
 
 /// [`probe_audio_gaps`] for an FLV source (ADR 046). FFmpeg cannot seek in an FLV without a
 /// keyframe index, so each interval of `-read_intervals` would read the file from its start. The
-/// read therefore opens one slice for each group of ranges that overlap or touch: the head and
-/// the source from the keyframe of the earliest range of the group, which the export opens too.
-/// It reads the slice from its start to the end of the group, `-read_intervals %<end>`. The tags
-/// keep their timestamps, so the frames that each run found join in order of time. A frame without
-/// a timestamp gets its place from the frames of its own run. All the runs share one
-/// [`AudioGapRead::timeout`]. The head is named by its full path in `work_directory`, the work
-/// directory of the export, so the read keeps the working directory of this process.
+/// read therefore opens one slice for each group of ranges that overlap or touch: the source from
+/// the keyframe of the earliest range of the group, with the head of that slice (ADR 098). It reads
+/// the slice from its start to the end of the group, `-read_intervals %<end>`. The tags keep their
+/// timestamps, so the frames that each run found join in order of time. A frame without a timestamp
+/// gets its place from the frames of its own run. All the runs share one [`AudioGapRead::timeout`].
+/// Each head is named by its full path in `work_directory`, the work directory of the export, so
+/// the read keeps the working directory of this process.
 ///
 /// An export can join up to [`crate::ffmpeg::export::MAX_EXPORT_PIECES`] pieces, so one source can
 /// give 256 groups. One process for each group, one after another, could then spend the
@@ -1569,25 +1570,20 @@ fn probe_audio_gaps_in_slices(
     work_directory: &Path,
     cancel: &AtomicBool,
 ) -> Result<AudioFrames, ProbeError> {
-    let parse_error = |message: &'static str| unreadable_frames(invalid_frames(message));
-    let head = flv.head_path(work_directory);
-    let head = head.to_string_lossy();
-    if head.contains('|') {
-        return Err(parse_error(
-            "the path of the head holds the concat separator",
-        ));
-    }
     let microsecond = Rational::new(1, 1_000_000).expect("1/1000000 is a valid Rational");
     // The number, the interval and the input of each group, in the order of the groups.
-    let runs = slice_groups(read.ranges, &flv.segment_offsets)
+    let runs = slice_groups(read.ranges, &flv.slices)
         .into_iter()
         .enumerate()
-        .map(|(group, (end, offset))| {
+        .map(|(group, (end, slice))| {
             let end = end
                 .add(microsecond)
                 .and_then(|end| format_seconds(end, 6))
-                .ok_or_else(|| parse_error("a range cannot be written in microseconds"))?;
-            Ok((group, format!("%{end}"), flv.url(&head, offset, media_path)))
+                .ok_or_else(|| {
+                    unreadable_frames(invalid_frames("a range cannot be written in microseconds"))
+                })?;
+            let input = flv.preparation_url(slice, work_directory, media_path);
+            Ok((group, format!("%{end}"), input))
         })
         .collect::<Result<Vec<SliceRun>, ProbeError>>()?;
     let deadline = Instant::now() + read.timeout;
@@ -1725,10 +1721,9 @@ pub struct DecodedAudioFrame {
     /// The presentation time in seconds, or `None` when the frame has none.
     pub pts: Option<Rational>,
     pub nb_samples: u32,
-    pub channels: Option<u32>,
 }
 
-/// The frames that [`probe_slice_start`] decoded from the start of an input.
+/// What [`probe_slice_start`] found at the start of an input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SliceStart {
     /// The width and the height of the first frame of the video stream, or `None` when the read
@@ -1736,21 +1731,27 @@ pub struct SliceStart {
     pub picture: Option<(u32, u32)>,
     /// The frames of the audio stream, in order.
     pub audio: Vec<DecodedAudioFrame>,
-    /// True when the decoder reported no error. A frame decoded with the decoder configuration of
-    /// another part of the file makes the decoder report errors.
+    /// The sample rate that ffprobe reports for the audio stream of this input, or `None` when it
+    /// reports none.
+    pub audio_rate: Option<u32>,
+    /// True when ffprobe reported no error, also none of the audio. A frame decoded with the
+    /// decoder configuration of another part of the file can make the decoder report errors, but it
+    /// can also decode without one, as AAC with another sample rate does. So this value alone does
+    /// not prove that the head has the right configurations.
     pub clean: bool,
 }
 
 /// Run the resolved ffprobe executable to decode the first `packets` packets of `input` within
 /// `timeout`, and stop it when `cancel` is set. The answer holds the first frame of the stream
-/// `video_stream` and the frames of the stream `audio_stream`. With an audio stream the count is
-/// of the packets of all streams. Without one, the run reads the video stream alone, so an error
-/// of the audio decoder does not count.
+/// `video_stream`, and the frames and the sample rate of the stream `audio_stream`. With an audio
+/// stream the count is of the packets of all streams. Without one, the count and the frames are of
+/// the video stream alone. But ffprobe also decodes audio when it looks for the streams of the
+/// input, so a damaged audio packet can still make [`SliceStart::clean`] false.
 ///
 /// The export checks each FLV slice with it before it uses the slices (ADR 046): a slice that
 /// starts after a change of the decoder configuration that no read has seen decodes with the
-/// configuration of the head. `input` is the input as FFmpeg reads it, such as a `concat:`
-/// input. One run reads both streams, so a check costs one process for each slice.
+/// configurations of the head, which are older. `input` is the input as FFmpeg reads it, such as a
+/// `concat:` input. One run reads both streams, so this check costs one process for each slice.
 pub fn probe_slice_start(
     ffprobe_path: &Path,
     input: &OsStr,
@@ -1768,7 +1769,10 @@ pub fn probe_slice_start(
     }
     arguments.extend([
         OsStr::new("-show_entries"),
-        OsStr::new("frame=media_type,stream_index,pts_time,nb_samples,channels,width,height"),
+        OsStr::new(
+            "frame=media_type,stream_index,pts_time,nb_samples,width,height\
+             :stream=index,codec_type,sample_rate",
+        ),
         OsStr::new("-read_intervals"),
         OsStr::new(&interval),
         OsStr::new("-of"),
@@ -1792,7 +1796,8 @@ pub fn probe_slice_start(
 
 /// Read the answer of [`probe_slice_start`]. FFprobe writes the fields of a frame in its own
 /// order: the media type, the stream, the time, and then the width and the height of a video
-/// frame, or the samples and the channels of an audio frame.
+/// frame, or the samples of an audio frame. Behind the frames, it writes a line for each stream:
+/// the index, the media type, and the sample rate of an audio stream.
 fn parse_slice_start(
     csv: &[u8],
     video_stream: u32,
@@ -1802,9 +1807,17 @@ fn parse_slice_start(
     let text = std::str::from_utf8(csv).map_err(|_| invalid_frames("the answer is not UTF-8"))?;
     let mut picture = None;
     let mut audio = Vec::new();
+    let mut audio_rate = None;
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         let fields: Vec<&str> = line.split(',').map(str::trim).collect();
         let field = |index: usize| fields.get(index).copied().unwrap_or("");
+        // Only the line of a stream starts with a number.
+        if let Ok(stream) = field(0).parse::<u32>() {
+            if Some(stream) == audio_stream {
+                audio_rate = field(2).parse::<u32>().ok().filter(|rate| *rate > 0);
+            }
+            continue;
+        }
         let Ok(stream) = field(1).parse::<u32>() else {
             return Err(invalid_frames("a frame has no stream index"));
         };
@@ -1826,11 +1839,7 @@ fn parse_slice_start(
                 let nb_samples = field(3)
                     .parse::<u32>()
                     .map_err(|_| invalid_frames("an nb_samples is not a count"))?;
-                audio.push(DecodedAudioFrame {
-                    pts,
-                    nb_samples,
-                    channels: field(4).parse::<u32>().ok(),
-                });
+                audio.push(DecodedAudioFrame { pts, nb_samples });
             }
             _ => {}
         }
@@ -1838,18 +1847,64 @@ fn parse_slice_start(
     Ok(SliceStart {
         picture,
         audio,
+        audio_rate,
         clean,
     })
 }
 
-/// The groups of `ranges` that overlap or touch, in order of time, each as its end and the
-/// smallest offset of its ranges: the slice that holds all of them. The groups are those of
-/// [`joined_ranges`].
-fn slice_groups(ranges: &[(Option<Rational>, Rational)], offsets: &[u64]) -> Vec<(Rational, u64)> {
-    let ranges = ranges.iter().zip(offsets);
-    join_ranges(ranges.map(|(&(start, end), &offset)| (start, end, offset)))
+/// Run the resolved ffprobe executable to ask whether the stream `audio_stream` of `input` is an
+/// audio stream, within `timeout`, and stop it when `cancel` is set.
+///
+/// An FLV names no streams at its start. FFmpeg makes the audio stream from the configuration of
+/// the audio or from the first audio tag that it reads. So a slice behind the end of an MP3 stream,
+/// which has no configuration, has no audio stream, and a filter graph that names it fails (ADR
+/// 098). ffprobe opens the input as FFmpeg does. It can decode frames when it looks for the
+/// streams, so a damaged packet can give an error line here. That line does not count: the answer
+/// needs only a run that ends well and that names the audio stream.
+pub fn probe_has_audio_stream(
+    ffprobe_path: &Path,
+    input: &OsStr,
+    audio_stream: u32,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<bool, ProbeError> {
+    let arguments = [
+        OsStr::new("-v"),
+        OsStr::new("error"),
+        OsStr::new("-show_entries"),
+        OsStr::new("stream=index,codec_type"),
+        OsStr::new("-of"),
+        OsStr::new("csv=p=0"),
+        OsStr::new("-i"),
+        input,
+    ];
+    let run = run_probe_process(
+        ffprobe_path,
+        &arguments,
+        timeout,
+        PROBE_POLL_INTERVAL,
+        Some(cancel),
+    )
+    .map_err(|source| ProbeError::Spawn { source })?;
+    let wanted = format!("{audio_stream},audio");
+    finish_probe_run_with(run, timeout, |csv| {
+        let text = std::str::from_utf8(csv);
+        let text = text.map_err(|_| invalid_frames("the answer is not UTF-8"))?;
+        Ok(text.lines().any(|line| line.trim() == wanted))
+    })
+}
+
+/// The groups of `ranges` that overlap or touch, in order of time, each as its end and the earliest
+/// slice of its ranges, which holds all of them. `slices` has one slice for each range. The groups
+/// are those of [`joined_ranges`].
+fn slice_groups<'a>(
+    ranges: &[(Option<Rational>, Rational)],
+    slices: &'a [InputSlice],
+) -> Vec<(Rational, &'a InputSlice)> {
+    let ranges = ranges.iter().zip(slices);
+    join_ranges(ranges.map(|(&(start, end), slice)| (start, end, slice)))
         .into_iter()
-        .map(|(_, end, offset)| (end, offset))
+        .map(|(_, end, slice)| (end, slice))
         .collect()
 }
 
@@ -5119,6 +5174,18 @@ mod tests {
         );
     }
 
+    /// The end and the offset of each group of [`slice_groups`], for slices from `offsets`.
+    fn group_offsets(
+        ranges: &[(Option<Rational>, Rational)],
+        offsets: &[u64],
+    ) -> Vec<(Rational, u64)> {
+        let flv = crate::ffmpeg::export::flv_input::FlvInput::with_one_head(0, 1_000, offsets);
+        slice_groups(ranges, &flv.slices)
+            .into_iter()
+            .map(|(end, slice)| (end, slice.offset))
+            .collect()
+    }
+
     #[test]
     fn a_range_without_a_start_is_the_first_interval_and_the_first_slice() {
         let none = |end| (None, seconds(end));
@@ -5136,7 +5203,7 @@ mod tests {
             Some("%9.000001,19.999999%30.000001")
         );
         assert_eq!(
-            slice_groups(&ranges, &[900, 70, 40, 13, 50]),
+            group_offsets(&ranges, &[900, 70, 40, 13, 50]),
             vec![(seconds("9"), 13), (seconds("30"), 900)]
         );
         let apart = [some("7.1", "9"), none("7")];
@@ -5145,7 +5212,7 @@ mod tests {
             Some("%7.000001,7.099999%9.000001")
         );
         assert_eq!(
-            slice_groups(&apart, &[70, 13]),
+            group_offsets(&apart, &[70, 13]),
             vec![(seconds("7"), 13), (seconds("9"), 70)]
         );
     }
@@ -5161,7 +5228,7 @@ mod tests {
             ];
             let intervals = read_intervals_argument(&ranges).unwrap();
             assert_eq!(intervals.split(',').count(), reads, "{intervals}");
-            assert_eq!(slice_groups(&ranges, &[100, 200]).len(), reads);
+            assert_eq!(group_offsets(&ranges, &[100, 200]).len(), reads);
         }
     }
 
@@ -5243,14 +5310,17 @@ mod tests {
         // The read of an FLV source runs one command for each group of pieces, with one interval
         // and the slice of the group: the widest head in a work directory of 259 characters, the
         // widest offsets and the widest source.
-        let flv = FlvInput {
-            head_name: head_name(99),
-            source_size: u64::MAX,
-            segment_offsets: vec![u64::MAX - 1],
-            first_frame_offset: 13,
+        // Each piece can have a head of its own, whose number is then below the limit of pieces
+        // (ADR 098).
+        let number = MAX_EXPORT_PIECES - 1;
+        let head = longest_windows_path(&format!("\\{}", head_name(number)));
+        let flv = FlvInput::with_one_head(number, u64::MAX, &[u64::MAX - 1]);
+        // The full path of the head stands in the place of its name, as in `preparation_url`.
+        let slice = InputSlice {
+            head_name: head,
+            ..flv.slices[0].clone()
         };
-        let head = longest_windows_path(&format!("\\{}", head_name(99)));
-        let url = flv.url(&head, u64::MAX - 1, Path::new(&source));
+        let url = flv.url(&slice, Path::new(&source));
         let length = gap_read_length(&format!("%{widest_bound}"), &url);
         println!("FLV gap read: {length} bytes");
         assert!(length <= WINDOWS_COMMAND_LINE_BUDGET, "{length} bytes");
@@ -5266,22 +5336,38 @@ mod tests {
             (Some(seconds("1")), seconds("3")),
             (Some(seconds("3")), seconds("4")),
         ];
+        let slice = |offset: u64, head: &str| InputSlice {
+            offset,
+            head_name: head.to_owned(),
+            other_audio_config: false,
+        };
+        // Each group has the head of its earliest slice, wherever that slice is in the list, and
+        // whatever the names of the heads are (ADR 098).
+        let slices = [
+            slice(9_000, "h2.flv"),
+            slice(500, "h1.flv"),
+            slice(100, "h3.flv"),
+            slice(800, "h1.flv"),
+        ];
         assert_eq!(
-            slice_groups(&ranges, &[9_000, 500, 100, 800]),
-            vec![(seconds("4"), 100), (seconds("62.5"), 9_000)]
+            slice_groups(&ranges, &slices),
+            vec![(seconds("4"), &slices[2]), (seconds("62.5"), &slices[0])]
         );
         assert_eq!(slice_groups(&[], &[]), vec![]);
     }
 
     #[test]
     fn the_start_of_a_slice_answers_its_picture_and_its_audio_frames() {
-        let csv = b"audio,1,2.008000,1024,2\n\
-                    audio,1,N/A,1024,2\n\
+        let csv = b"audio,1,2.008000,1024\n\
+                    audio,1,N/A,1024\n\
                     video,0,2.067000,1280,720\n\
                     video,0,2.100000,640,360\n\
-                    audio,1,2.051000,1024,\n\
-                    audio,2,2.051000,1024,2\n\
-                    data,3,2.0,,\n";
+                    audio,1,2.051000,1024\n\
+                    audio,2,2.051000,1024\n\
+                    data,3,2.0,,\n\
+                    0,video\n\
+                    1,audio,44100\n\
+                    2,audio,48000\n";
         let start = parse_slice_start(csv, 0, Some(1), true).unwrap();
         assert!(start.clean);
         // The first frame of the video stream counts.
@@ -5292,34 +5378,39 @@ mod tests {
                 DecodedAudioFrame {
                     pts: Some(seconds("2.008")),
                     nb_samples: 1024,
-                    channels: Some(2),
                 },
                 DecodedAudioFrame {
                     pts: None,
                     nb_samples: 1024,
-                    channels: Some(2),
                 },
                 DecodedAudioFrame {
                     pts: Some(seconds("2.051")),
                     nb_samples: 1024,
-                    channels: None,
                 },
             ]
         );
+        // The rate of the audio stream of the question, not of another one.
+        assert_eq!(start.audio_rate, Some(44_100));
+        for unknown in [&b"1,audio,0\n"[..], b"1,audio,N/A\n", b"0,video\n"] {
+            let start = parse_slice_start(unknown, 0, Some(1), true).unwrap();
+            assert_eq!(start.audio_rate, None);
+        }
         let video_only = parse_slice_start(csv, 0, None, false).unwrap();
         assert!(video_only.audio.is_empty());
+        assert_eq!(video_only.audio_rate, None);
         assert!(!video_only.clean);
         assert_eq!(
             parse_slice_start(b"", 0, Some(1), true).unwrap(),
             SliceStart {
                 picture: None,
                 audio: vec![],
+                audio_rate: None,
                 clean: true,
             }
         );
         assert!(parse_slice_start(b"video,0,2.0,N/A,N/A\n", 0, None, true).is_err());
-        assert!(parse_slice_start(b"audio,1,2.0,many,1\n", 0, Some(1), true).is_err());
-        assert!(parse_slice_start(b"audio,x,2.0,1024,1\n", 0, Some(1), true).is_err());
+        assert!(parse_slice_start(b"audio,1,2.0,many\n", 0, Some(1), true).is_err());
+        assert!(parse_slice_start(b"audio,x,2.0,1024\n", 0, Some(1), true).is_err());
     }
 
     #[test]
@@ -5525,12 +5616,7 @@ mod tests {
         let (directory, program) = fake_ffprobe(&format!(
             "#!/bin/sh\nwhile [ \"$1\" != -read_intervals ]; do shift; done\ninterval=$2\n{script}"
         ));
-        let flv = FlvInput {
-            head_name: "h0.flv".to_owned(),
-            source_size: 9000,
-            segment_offsets: vec![100, 200, 300],
-            first_frame_offset: 13,
-        };
+        let flv = FlvInput::with_one_head(0, 9000, &[100, 200, 300]);
         let ranges = [
             (Some(seconds("0")), seconds("10")),
             (Some(seconds("20")), seconds("30")),
@@ -5557,6 +5643,55 @@ mod tests {
             let watched = watch(&check);
             (read.join().unwrap(), watched)
         })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn each_read_of_the_gaps_opens_its_slice_with_the_head_of_that_slice() {
+        use crate::ffmpeg::export::flv_input::FlvInput;
+
+        let (directory, program) =
+            fake_ffprobe("#!/bin/sh\necho \"$*\" >> \"$0.runs\"\necho 1,1000\n");
+        // The second and the third range overlap, and the earliest slice of the two is the one of
+        // the second range. No group takes the head of the slice at byte 200 (ADR 098).
+        let ranges = [
+            (Some(seconds("40")), seconds("50")),
+            (Some(seconds("0")), seconds("10")),
+            (Some(seconds("8")), seconds("12")),
+        ];
+        let mut flv = FlvInput::with_one_head(0, 9000, &[300, 100, 200]);
+        flv.slices[0].head_name = "h4.flv".to_owned();
+        flv.slices[2].head_name = "h3.flv".to_owned();
+        let source = directory.path.join("source.flv");
+        probe_audio_gaps(
+            &program,
+            &source,
+            &AudioGapRead {
+                stream_index: 1,
+                sample_rate: 1000,
+                ranges: &ranges,
+                min_gap: seconds("0.1"),
+                flv: Some((&flv, &directory.path)),
+                timeout: Duration::from_secs(20),
+                check: &SourceCheck::alone(&ranges),
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let mut name = program.into_os_string();
+        name.push(".runs");
+        let runs = std::fs::read_to_string(name).unwrap();
+        assert_eq!(runs.lines().count(), 2, "{runs}");
+        // The two runs work at the same time.
+        for (end, head, offset) in [("%12.000001", "h0.flv", 100), ("%50.000001", "h4.flv", 300)] {
+            let input = format!(
+                "concat:{}|subfile,,start,{offset},end,9000,,:{}",
+                directory.path.join(head).display(),
+                source.display()
+            );
+            let run = runs.lines().find(|run| run.contains(end)).unwrap();
+            assert!(run.ends_with(&input), "{run}");
+        }
     }
 
     #[test]

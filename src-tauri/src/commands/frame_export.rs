@@ -17,8 +17,9 @@
 //!    `.png`, it fails the destination check of an export, it is a source of the session by path
 //!    or by the identity of its file, the source is gone, or its revision changed.
 //! 2. The discovery of ffmpeg, and the probe of the source.
-//! 3. The FLV input, for an FLV. When the export would fall back to the input seek, this command
-//!    fails instead, so it never reads the whole file.
+//! 3. The FLV input, for an FLV. When the export would scan the file for its configurations (ADR
+//!    098) or fall back to the input seek, this command fails instead, so it never reads the whole
+//!    file.
 //! 4. The reservation of the temporary file beside the destination, and the one FFmpeg process,
 //!    killed after [`FRAME_FFMPEG_LIMIT`].
 //! 5. The check of the file: not empty, and one PNG picture of the planned size (ffprobe).
@@ -510,9 +511,12 @@ where
                     cache_directory: &owned.cache_directory,
                     work_directory: work,
                     source_index: 0,
+                    next_head: 1,
                     expected: Some((request.source_revision.size, request.source_revision.mtime)),
                     // The image must come from the recorded revision (ADR 069).
                     strict_revision: true,
+                    // The command does not read the whole file, so it runs no scan (ADR 098).
+                    scan_clock: None,
                 },
                 &owned.preview_windows,
                 stop,
@@ -606,8 +610,9 @@ fn check_request(
 }
 
 /// The FLV input of the frame: the input of an export of one piece that starts at the PTS of the
-/// request (`commands::export::flv_input_for`). A source for which an export would keep the input
-/// seek fails here with `flvInputUnavailable`, so the command never reads the whole file
+/// request (`commands::export::flv_input_for`), but without a scan of the file behind a check that
+/// fails (ADR 098). A source without that input, for which an export scans the file or keeps the
+/// input seek, fails here with `flvInputUnavailable`. So the command never reads the whole file
 /// (ADR 069). The log of `flv_input_for` names the reason.
 fn locate_frame_flv_input(
     request: &FrameExportRequestWire,
@@ -1639,6 +1644,100 @@ mod tests {
             session_source_paths: vec![text],
             output_path: directory.join(name).to_string_lossy().into_owned(),
         }
+    }
+
+    /// The command on the frame at 19 s of a recording whose video changes at 6 s, with an ffprobe
+    /// whose first run refuses the slice when `refused`. Also the arguments of its process with the
+    /// head that it names, and the runs of that ffprobe.
+    #[cfg(unix)]
+    fn run_on_changed_recording(
+        frame_len: usize,
+        refused: bool,
+    ) -> (
+        Result<String, FrameExportError>,
+        Option<(String, Vec<u8>)>,
+        usize,
+    ) {
+        use crate::flv::test_support::{changed_recording, Config, Place};
+        use std::os::unix::fs::PermissionsExt;
+        let directory = TestDirectory::new();
+        let source = directory.path.join("live.flv");
+        let change = [(3, Place::InFrontOfKey, Config::Video(1))];
+        fs::write(&source, changed_recording(frame_len, &change).0).unwrap();
+        let ffprobe = directory.path.join("ffprobe");
+        // Each run but a refused first one finds a good picture.
+        let script = format!(
+            "#!/bin/sh\necho run >> \"$0.runs\"\n\
+             if {refused} && [ $(($(wc -l < \"$0.runs\"))) = 1 ]; then exit; fi\n\
+             echo video,0,2.0,64,48\n"
+        );
+        fs::write(&ffprobe, script).unwrap();
+        fs::set_permissions(&ffprobe, fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = FfmpegPaths {
+            ffmpeg: directory.path.join("ffmpeg"),
+            ffprobe: ffprobe.clone(),
+            origin: ExecutableOrigin::Path,
+        };
+        let mut started = None;
+        let written = export_frame_with(
+            FramePreparation {
+                request: &request_for(&source, &directory.path, 19_000, "flv.png"),
+                app_data_directory: &directory.path,
+                cache_directory: &directory.path.join("cache"),
+                cancel: &AtomicBool::new(false),
+                preview_windows: &Arc::new(PreviewWindows::default()),
+                limits: LIMITS,
+                ffmpeg_limit: FRAME_FFMPEG_LIMIT,
+            },
+            move |_: &Path| Ok(tools),
+            |_: &Path, _: &Path, _: &AtomicBool| {
+                Ok(MediaProbe {
+                    format_names: vec!["flv".to_owned()],
+                    video_time_base: Rational::new(1, 1000).unwrap(),
+                    ..mp4_probe()
+                })
+            },
+            |process| {
+                let input = process
+                    .arguments
+                    .iter()
+                    .find(|argument| argument.starts_with("concat:"))
+                    .unwrap();
+                let head = input.strip_prefix("concat:").unwrap().split('|').next();
+                let head = process.working_directory.unwrap().join(head.unwrap());
+                started = Some((input.clone(), fs::read(head).unwrap()));
+                Ok(exited(false))
+            },
+        );
+        let runs = fs::read_to_string(directory.path.join("ffprobe.runs")).unwrap();
+        (written, started, runs.lines().count())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_frame_of_an_flv_takes_the_head_at_its_slice_and_runs_no_scan() {
+        // The reader knows the change, and the head holds the video configuration behind it.
+        let (_, started, runs) = run_on_changed_recording(100, false);
+        let (input, head) = started.expect("ffmpeg starts");
+        assert!(
+            input.starts_with("concat:h0.flv|subfile,,start,"),
+            "{input}"
+        );
+        // The header of the file, and then the header and the data of the video configuration.
+        assert_eq!(
+            head[13 + 11..13 + 11 + 9],
+            [0x17, 0, 0, 0, 0, 1, 0x64, 0, 1]
+        );
+        assert_eq!(runs, 1);
+        // The reader does not know the change. A scan would find it, and the second run of ffprobe
+        // would then accept the slice.
+        let (written, started, runs) = run_on_changed_recording(3_000, true);
+        assert_eq!(
+            written.unwrap_err().code,
+            FrameExportErrorCode::FlvInputUnavailable
+        );
+        assert!(started.is_none());
+        assert_eq!(runs, 1);
     }
 
     /// With a real ffmpeg: an FLV goes through the production path of ADR 046 with a cold

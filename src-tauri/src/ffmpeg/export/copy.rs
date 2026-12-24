@@ -129,6 +129,9 @@ pub enum CopyRefusal {
     Gap,
     /// The audio ends before the Out point.
     EarlyEnd,
+    /// The FLV slice of the segment has a head with another audio configuration than the first one
+    /// in the file ([`CopyQuestion::other_audio_config`]).
+    OtherAudioConfig,
 }
 
 /// What [`decide`] reads.
@@ -146,15 +149,20 @@ pub struct CopyQuestion<'a> {
     /// The read starts at least [`super::SEEK_MARGIN_SECONDS`] in front of each In point, or at the
     /// start of the file. Empty when the read found no frame, or failed.
     pub frames: &'a AudioFrames,
+    /// True when the export opens the segment as an FLV slice whose head holds another audio
+    /// configuration than the first one in the file
+    /// ([`super::plan::PlanSource::other_audio_config`]).
+    pub other_audio_config: bool,
 }
 
 /// The [`CopiedAudio`] of a plan whose request asks for a copy of the audio, or the reason the
 /// plan encodes the audio instead.
 ///
-/// The checks run in the order of [`CopyRefusal`], and the first failure wins. The last five read
-/// the frames that the export read in front of the segment and inside it ([`AudioFrames`]); the
-/// probe of the stream is not enough, because it can report audio that covers a segment that holds
-/// none. One packet is the longest frame of the read, capped at [`COPY_MAX_EDGE_MILLISECONDS`]:
+/// The checks run in the order of [`CopyRefusal`], and the first failure wins. The five in front of
+/// the last one read the frames that the export read in front of the segment and inside it
+/// ([`AudioFrames`]); the probe of the stream is not enough, because it can report audio that
+/// covers a segment that holds none. One packet is the longest frame of the read, capped at
+/// [`COPY_MAX_EDGE_MILLISECONDS`]:
 ///
 /// - A read that found no frame, or failed, gives no copy.
 /// - A segment shorter than [`SHORT_SEGMENT_PACKETS`] of the longest frame, not capped, gives no
@@ -173,6 +181,16 @@ pub struct CopyQuestion<'a> {
 /// - The end of the last frame may lie up to one packet before the Out point. The read stops at the
 ///   first packet at or after the Out point, so an earlier end is an early end. Audio that ends in
 ///   front of the In point is one too.
+///
+/// The last check compares the audio configuration in the head of an FLV slice with the first one
+/// in the file. A copied stream declares the format of the head of its slice, and its packets keep
+/// the format that they have. The slice starts some seconds in front of the segment, so a change of
+/// the configuration can lie between them, and the output would then declare a wrong format (ADR
+/// 098). So a head with another configuration than the first one of the file that the reader knows
+/// gives no copy. A head without an audio configuration refuses nothing: the reader knows none in
+/// front of its slice, as for MP3 or for a slice in front of the first one. The first one is not
+/// always the format that the probe reports: when two come in front of the first audio frame, the
+/// probe has the second.
 ///
 /// # Errors
 ///
@@ -258,6 +276,12 @@ pub fn decide(question: &CopyQuestion<'_>) -> Result<CopiedAudio, CopyRefusal> {
     }
     if end.sub(last).ok_or(CopyRefusal::Boundary)? > packet {
         return Err(CopyRefusal::EarlyEnd);
+    }
+    // The packets of the segment can have another format than the head of its slice declares, and
+    // nothing here can tell. So a head with another audio configuration than the first one of the
+    // file that the reader knows gives no copy.
+    if question.other_audio_config {
+        return Err(CopyRefusal::OtherAudioConfig);
     }
 
     Ok(CopiedAudio {
