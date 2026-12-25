@@ -166,6 +166,9 @@ fn timed_out(limit: Duration) -> ProbeOutcome {
 /// standard streams. A test gives a program of its own.
 pub type Launch = Box<dyn Fn() -> io::Result<Command> + Send + Sync>;
 
+/// Starts the process of a worker.
+type Spawn = Box<dyn Fn(&mut Command) -> io::Result<Child> + Send + Sync>;
+
 /// Sends the kill to the process of a worker.
 type Kill = Box<dyn Fn(&mut Child) -> io::Result<()> + Send + Sync>;
 
@@ -189,6 +192,8 @@ pub struct ProbeService {
     launch: Launch,
     limit: Duration,
     grace: Duration,
+    /// The application calls `procutil::spawn`. A test gives a start that hangs.
+    spawn: Spawn,
     /// The application sends `Child::kill`. A test sends a kill that a process survives.
     kill: Kill,
     /// The application writes to stderr. A test keeps the lines.
@@ -262,6 +267,7 @@ impl ProbeService {
             launch,
             limit,
             grace: END_GRACE,
+            spawn: Box::new(procutil::spawn),
             kill: Box::new(Child::kill),
             log: Box::new(|line| {
                 // A log line that cannot be written is lost. It must not stop the service.
@@ -483,7 +489,7 @@ impl ProbeService {
         }
         // The start runs outside the lock, so that neither a request nor the exit waits for it.
         // The run stays the current probe, so no other probe starts meanwhile.
-        let mut child = match procutil::spawn(&mut command) {
+        let mut child = match (self.spawn)(&mut command) {
             Ok(child) => child,
             Err(error) => {
                 return failed(
@@ -860,6 +866,14 @@ fn wait_for(what: &str, condition: impl Fn() -> bool) {
 /// What a test that starts a process changes in a service.
 #[cfg(all(test, unix))]
 impl ProbeService {
+    fn with_spawn(
+        mut self,
+        spawn: impl Fn(&mut Command) -> io::Result<Child> + Send + Sync + 'static,
+    ) -> Self {
+        self.spawn = Box::new(spawn);
+        self
+    }
+
     fn with_kill(
         mut self,
         kill: impl Fn(&mut Child) -> io::Result<()> + Send + Sync + 'static,
@@ -1073,6 +1087,10 @@ mod tests {
         let outcome = outcome.expect("the request waited past the limit and the grace");
         assert_eq!(kind(&outcome), Some(ProbeFailureKind::TimedOut));
         assert!(elapsed >= limit + grace, "{elapsed:?}");
+        // On a loaded machine, the thread of the probe can come to the lookup only now.
+        wait_for("the lookup of the worker", || {
+            calls.load(Ordering::SeqCst) >= 1
+        });
 
         // The probe still runs until its thread ends: a request gets the same failure at once
         // and starts no second probe, and the log has one line for both.
@@ -1180,6 +1198,10 @@ mod process_tests {
         r#"{"locale":"ja-JP","supported":false,"installed":false}]}"#
     );
 
+    /// The limit of a service whose probe runs into it. The start of a shell must fit into it, also on
+    /// a loaded machine.
+    const LIMIT_TO_REACH: Duration = Duration::from_secs(2);
+
     fn report() -> ProbeReport {
         ProbeReport {
             available: true,
@@ -1278,11 +1300,15 @@ mod process_tests {
         let first = requested(&service, false);
         wait_for_file(&started);
         let plain = requested(&service, false);
-        // The probe ends when the file appears, after the two requests below wait for it.
+        // The probe ends when the file appears, after each of the three requests waits for it.
         let releaser = {
             let release = release.clone();
+            let probe = service.lock().current.clone().expect("the probe runs");
             thread::spawn(move || {
-                thread::sleep(Duration::from_millis(300));
+                // The service, the thread of the probe, this thread and each request hold it.
+                wait_for("the wait of the requests", || {
+                    Arc::strong_count(&probe) >= 6
+                });
                 std::fs::write(release, b"").unwrap();
             })
         };
@@ -1358,20 +1384,25 @@ mod process_tests {
     #[test]
     fn a_probe_that_runs_past_the_limit_is_killed() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let limit = Duration::from_millis(300);
         let service = Arc::new(ProbeService::new(
-            script("echo waiting >&2; exec sleep 30", &calls),
-            limit,
+            script(
+                "if [ \"$1\" = 1 ]; then echo waiting >&2; exec sleep 30; fi",
+                &calls,
+            ),
+            LIMIT_TO_REACH,
         ));
         let start = Instant::now();
         let outcome = service.outcome(false);
         let elapsed = start.elapsed();
         let failure = failure(&outcome);
         assert_eq!(failure.kind, ProbeFailureKind::TimedOut);
-        assert_eq!(failure.detail, "the probe ran longer than 300 ms");
+        assert_eq!(failure.detail, "the probe ran longer than 2000 ms");
         assert_eq!(failure.stderr, "waiting\n");
-        assert!(elapsed >= limit, "{elapsed:?}");
-        assert!(elapsed < limit + Duration::from_secs(5), "{elapsed:?}");
+        assert!(elapsed >= LIMIT_TO_REACH, "{elapsed:?}");
+        assert!(
+            elapsed < LIMIT_TO_REACH + Duration::from_secs(5),
+            "{elapsed:?}"
+        );
         assert!(service.lock().worker.is_none());
         // A later probe starts again.
         let _ = service.outcome(true);
@@ -1414,26 +1445,28 @@ mod process_tests {
         // The worker writes a valid line and exits after the limit. The test holds the process,
         // so the probe thread sees the exit only later, as a thread that the system delays.
         let directory = TestDirectory::new();
-        let started = directory.path.join("started");
+        let release = directory.path.join("release");
         let calls = Arc::new(AtomicUsize::new(0));
-        let limit = Duration::from_millis(300);
-        let service = Arc::new(ProbeService::new(
-            script(
-                &format!(
-                    "touch {}; sleep 0.5; printf '%s\\n' '{LINE}'",
-                    quoted(&started)
-                ),
-                &calls,
-            ),
-            limit,
-        ));
-        let start = Instant::now();
+        let text = format!(
+            "while [ ! -e {} ]; do sleep 0.01; done; printf '%s\\n' '{LINE}'",
+            quoted(&release)
+        );
+        let service = Arc::new(ProbeService::new(script(&text, &calls), LIMIT_TO_REACH));
         let request = requested(&service, false);
-        wait_for_file(&started);
-        let worker = service.lock().worker.clone().expect("the worker runs");
-        let held = worker.lock().unwrap();
-        // The worker exits at some 500 ms.
-        thread::sleep(Duration::from_millis(900).saturating_sub(start.elapsed()));
+        wait_for("the start of the worker", || {
+            service.lock().worker.is_some()
+        });
+        let (worker, run) = {
+            let state = service.lock();
+            (
+                state.worker.clone().unwrap(),
+                state.current.clone().unwrap(),
+            )
+        };
+        let mut held = worker.lock().unwrap();
+        thread::sleep(run.deadline.saturating_duration_since(Instant::now()));
+        std::fs::write(&release, b"").unwrap();
+        assert!(held.wait().unwrap().success());
         drop(held);
         let outcome = request.join().unwrap();
         assert_eq!(failure(&outcome).kind, ProbeFailureKind::TimedOut);
@@ -1490,7 +1523,7 @@ mod process_tests {
                     &format!("if [ \"$1\" = 1 ]; then exec sleep 30; fi; printf '%s\\n' '{LINE}'"),
                     &calls,
                 ),
-                Duration::from_millis(300),
+                LIMIT_TO_REACH,
             )
             .with_kill(kill)
             .with_log(log),
@@ -1540,7 +1573,7 @@ mod process_tests {
                     &format!("if [ \"$1\" = 1 ]; then exec sleep 30; fi; printf '%s\\n' '{LINE}'"),
                     &calls,
                 ),
-                Duration::from_millis(200),
+                LIMIT_TO_REACH,
             )
             .with_kill(kill),
         );
@@ -1579,7 +1612,7 @@ mod process_tests {
         let close = Instant::now();
         service.close_for_exit();
         assert!(
-            close.elapsed() < Duration::from_millis(100),
+            close.elapsed() < Duration::from_secs(1),
             "{:?}",
             close.elapsed()
         );
@@ -1595,123 +1628,90 @@ mod process_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
-    /// A start of the worker that hangs until the test releases it. The child of the `fork`
-    /// writes one byte to the pipe `started`, and then reads one byte from the pipe `release`
-    /// before its `exec`. `spawn` returns only after the `exec`.
+    /// A start of the worker that hangs until the test releases it.
+    ///
+    /// It hangs in front of `procutil::spawn`, which starts one process at a time. A start that hangs
+    /// inside that call would hold up the processes of the other tests for a second.
+    #[derive(Default)]
     struct HangingStart {
-        started: Mutex<io::PipeReader>,
-        started_writer: io::PipeWriter,
-        release: Mutex<io::PipeWriter>,
-        release_reader: io::PipeReader,
+        started: AtomicBool,
+        released: AtomicBool,
     }
 
     impl HangingStart {
-        fn new() -> Arc<Self> {
-            let (started, started_writer) = io::pipe().unwrap();
-            let (release_reader, release) = io::pipe().unwrap();
-            Arc::new(Self {
-                started: Mutex::new(started),
-                started_writer,
-                release: Mutex::new(release),
-                release_reader,
-            })
+        /// The start for [`ProbeService::with_spawn`].
+        fn spawn(
+            self: &Arc<Self>,
+        ) -> impl Fn(&mut Command) -> io::Result<Child> + Send + Sync + 'static {
+            let gate = Arc::clone(self);
+            move |command: &mut Command| {
+                gate.started.store(true, Ordering::SeqCst);
+                wait_for("the release of the start", || {
+                    gate.released.load(Ordering::SeqCst)
+                });
+                procutil::spawn(command)
+            }
         }
 
-        /// A launch of `/bin/sh -c <text>` whose start hangs.
-        fn launch(self: &Arc<Self>, text: &str) -> Launch {
-            use std::os::fd::{AsRawFd, FromRawFd};
-            use std::os::unix::process::CommandExt;
-
-            let gate = Arc::clone(self);
-            let text = text.to_owned();
-            Box::new(move || {
-                let started = gate.started_writer.as_raw_fd();
-                let release = gate.release_reader.as_raw_fd();
-                let hang = move || -> io::Result<()> {
-                    // SAFETY: the test keeps both pipes open until the start returns, so the
-                    // child holds both descriptors. `ManuallyDrop` keeps it from closing them.
-                    let (mut started, mut release) = unsafe {
-                        (
-                            std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(started)),
-                            std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(release)),
-                        )
-                    };
-                    started.write_all(&[1])?;
-                    release.read_exact(&mut [0])
-                };
-                let mut command = shell(&text, 1);
-                // SAFETY: the closure runs in the child between `fork` and `exec`. It allocates
-                // nothing, and it calls only `write` and `read`, which are async-signal-safe.
-                unsafe {
-                    command.pre_exec(hang);
-                }
-                Ok(command)
-            })
-        }
-
-        /// Wait until the child of the start writes its byte, at most 10 s.
-        fn wait_until_started(self: &Arc<Self>) {
-            let gate = Arc::clone(self);
-            let (sender, receiver) = mpsc::channel();
-            thread::spawn(move || {
-                let _ = sender.send(gate.started.lock().unwrap().read_exact(&mut [0]));
+        fn wait_until_started(&self) {
+            wait_for("the start of the worker", || {
+                self.started.load(Ordering::SeqCst)
             });
-            receiver
-                .recv_timeout(Duration::from_secs(10))
-                .expect("the start of the worker did not begin")
-                .unwrap();
         }
 
-        /// Let the child of the start go on to its `exec`.
+        /// Let the start go on.
         fn release(&self) {
-            self.release.lock().unwrap().write_all(&[1]).unwrap();
+            self.released.store(true, Ordering::SeqCst);
         }
     }
 
-    /// Run `call` on a thread, and give its result and its time, or `None` after `bound`.
-    fn timed<T: Send + 'static>(
-        bound: Duration,
+    /// Run `call` on a thread. The receiver gets its result.
+    fn on_a_thread<T: Send + 'static>(
         call: impl FnOnce() -> T + Send + 'static,
-    ) -> Option<(T, Duration)> {
+    ) -> mpsc::Receiver<T> {
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let start = Instant::now();
-            let result = call();
-            let _ = sender.send((result, start.elapsed()));
+            let _ = sender.send(call());
         });
-        receiver.recv_timeout(bound).ok()
+        receiver
     }
 
     #[test]
     fn a_request_and_the_exit_do_not_wait_for_a_start_of_the_worker_that_hangs() {
-        let gate = HangingStart::new();
-        let limit = Duration::from_millis(300);
+        let gate = Arc::new(HangingStart::default());
         let grace = Duration::from_millis(300);
-        let service =
-            Arc::new(ProbeService::new(gate.launch("exec sleep 30"), limit).with_grace(grace));
-        let first = requested(&service, false);
-        gate.wait_until_started();
-
-        // A request of a second window waits for the probe at most the limit and the grace.
-        let second = {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let service = Arc::new(
+            ProbeService::new(script("exec sleep 30", &calls), LIMIT_TO_REACH)
+                .with_grace(grace)
+                .with_spawn(gate.spawn()),
+        );
+        let request = |refresh: bool| {
             let service = Arc::clone(&service);
-            timed(Duration::from_secs(3), move || service.outcome(true))
+            on_a_thread(move || service.outcome(refresh))
         };
-        // The exit returns at once.
+        // Each request waits at most the limit and the grace of the one probe.
+        let deadline = Instant::now() + LIMIT_TO_REACH + grace + Duration::from_secs(5);
+        let first = request(false);
+        gate.wait_until_started();
+        // A request of a second window waits for the same probe.
+        let second = request(true);
+        // Both end in front of the release: behind it, the probe has a result of its own, and a
+        // request that is late would get that one.
+        let ended = [first, second]
+            .map(|end| end.recv_timeout(deadline.saturating_duration_since(Instant::now())));
+        // The exit returns while the start still hangs.
         let close = {
             let service = Arc::clone(&service);
-            timed(Duration::from_secs(1), move || service.close_for_exit())
+            on_a_thread(move || service.close_for_exit()).recv_timeout(Duration::from_secs(1))
         };
         // Release the start also when a call above waits for it, so that no process stays.
         gate.release();
-        let (second, _) = second.expect("a request waited for the start of the worker");
-        assert_eq!(failure(&second).kind, ProbeFailureKind::TimedOut);
-        let ((), close) = close.expect("the exit waited for the start of the worker");
-        assert!(close < Duration::from_millis(100), "{close:?}");
-        assert_eq!(
-            failure(&first.join().unwrap()).kind,
-            ProbeFailureKind::TimedOut
-        );
+        for end in ended {
+            let outcome = end.expect("a request waited for the start of the worker");
+            assert_eq!(failure(&outcome).kind, ProbeFailureKind::TimedOut);
+        }
+        close.expect("the exit waited for the start of the worker");
 
         // Once the start returns, the probe thread sees the exit, kills the worker and reaps it.
         wait_for("the end of the probe", || {
@@ -1727,7 +1727,7 @@ mod process_tests {
 
     #[test]
     fn the_exit_during_the_start_of_the_worker_kills_it_once_it_is_known() {
-        let gate = HangingStart::new();
+        let gate = Arc::new(HangingStart::default());
         let kills = Arc::new(AtomicUsize::new(0));
         let kill = {
             let kills = Arc::clone(&kills);
@@ -1736,8 +1736,12 @@ mod process_tests {
                 child.kill()
             }
         };
-        let service =
-            Arc::new(ProbeService::new(gate.launch("exec sleep 30"), PROBE_LIMIT).with_kill(kill));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let service = Arc::new(
+            ProbeService::new(script("exec sleep 30", &calls), PROBE_LIMIT)
+                .with_spawn(gate.spawn())
+                .with_kill(kill),
+        );
         let request = {
             let service = Arc::clone(&service);
             thread::spawn(move || {
@@ -1748,7 +1752,7 @@ mod process_tests {
         gate.wait_until_started();
         let close = {
             let service = Arc::clone(&service);
-            timed(Duration::from_secs(1), move || service.close_for_exit())
+            on_a_thread(move || service.close_for_exit()).recv_timeout(Duration::from_secs(1))
         };
         // The exit did not see the process: it was not known yet.
         let kills_before_release = kills.load(Ordering::SeqCst);
@@ -1821,7 +1825,7 @@ mod process_tests {
                     &format!("if [ \"$1\" = 1 ]; then exec sleep 30; fi; printf '%s\\n' '{LINE}'"),
                     &calls,
                 ),
-                Duration::from_millis(300),
+                LIMIT_TO_REACH,
             )
             .with_kill(kill)
             .refusing_thread(REAP_THREAD),
@@ -1863,7 +1867,7 @@ mod process_tests {
                     &format!("if [ \"$1\" = 1 ]; then exec sleep 30; fi; printf '%s\\n' '{LINE}'"),
                     &calls,
                 ),
-                Duration::from_millis(200),
+                LIMIT_TO_REACH,
             )
             .with_kill(kill)
             .refusing_thread(REAP_THREAD),

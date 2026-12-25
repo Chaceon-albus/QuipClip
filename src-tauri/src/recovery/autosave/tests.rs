@@ -737,8 +737,25 @@ fn a_second_process_is_not_the_owner_and_changes_nothing() {
     // No migration and no write: the offer is still an offer.
     assert_eq!(file_names(&directory), before);
 
-    // The first process ends, and the second becomes the owner with its next command.
+    // The first process ends.
     drop(first);
+    // In this test, its lock can outlive the drop for a moment: a process that another test starts has
+    // a copy of the open file until it runs its program. So wait until the lock is free. The unlock is
+    // explicit, because such a process can have a copy of this file too.
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(directory.recovery().join(OWNER_LOCK_FILE_NAME))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while let Err(error) = lock.try_lock() {
+        assert!(matches!(error, fs::TryLockError::WouldBlock), "{error}");
+        assert!(Instant::now() < deadline, "the first process kept its lock");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    lock.unlock().unwrap();
+
+    // The second process becomes the owner with its next command.
     let list = second.list_autosaves(&token);
     assert!(list.owner);
     assert!(list.complete);

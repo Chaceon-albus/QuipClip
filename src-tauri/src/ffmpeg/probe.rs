@@ -2562,21 +2562,12 @@ fn run_probe_process(
     })
 }
 
-/// Held while [`run_probe_process_with`] starts a process, on macOS.
-///
-/// The standard library makes a pipe there, and only then keeps later processes from getting it. So
-/// a process that starts between these two steps holds the pipe of the other one open, and the read
-/// of that pipe ends only when both processes ended. The runs of [`probe_audio_gaps`] start at the
-/// same time. Without this lock, the failure of one of them could wait for the end of another one.
-#[cfg(target_os = "macos")]
-static PROBE_START: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// Run `program` with `args`, killing it if it has not finished by `timeout` after the call, read
 /// its stdout with `read_stdout`, and capture its stderr.
 ///
 /// The time counts from the call. So the start of the process is in it, and so is the wait for
-/// `PROBE_START` on macOS. With a count from the end of the start, a run of [`probe_audio_gaps`]
-/// could go on after the deadline of its read. Nothing stops a start that hangs.
+/// other starts in [`procutil::spawn`]. With a count from the end of the start, a run of
+/// [`probe_audio_gaps`] could go on after the deadline of its read. Nothing stops a start that hangs.
 ///
 /// This is `capabilities::smoke::run_with_timeout` with a reader of stdout added. That runner
 /// discards stdout, and a probe's whole answer arrives on stdout, so it cannot be called
@@ -2612,19 +2603,13 @@ fn run_probe_process_with<T: Send + 'static>(
     read_stdout: impl FnOnce(ChildStdout, &AtomicBool) -> T + Send + 'static,
 ) -> io::Result<ProbeRun<Option<T>>> {
     let deadline = Instant::now() + timeout;
-    let mut child = {
-        #[cfg(target_os = "macos")]
-        let _start = PROBE_START
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        procutil::spawn(
-            command_without_console(program)
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped()),
-        )?
-    };
+    let mut child = procutil::spawn(
+        command_without_console(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
 
     let stdout = child
         .stdout

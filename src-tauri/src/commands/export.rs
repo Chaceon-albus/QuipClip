@@ -3005,6 +3005,9 @@ pub(super) struct PreparationStageCell {
     stage: AtomicUsize,
     long_reads: Mutex<LongReadClock>,
     check: OnceLock<Arc<AudioCheck>>,
+    /// How many calls of [`Self::check_progress`] read their value. A test waits for the next ones.
+    #[cfg(test)]
+    looks: AtomicUsize,
 }
 
 /// The bits of [`PreparationStageCell`] that hold the stage.
@@ -3105,7 +3108,11 @@ impl PreparationStageCell {
     /// How much of the audio the reads of the audio gaps read, or `None` before the ranges are known
     /// and for a preparation that reads no audio for its gaps.
     fn check_progress(&self) -> Option<AudioCheckProgress> {
-        self.check.get()?.progress()
+        let progress = self.check.get().and_then(|check| check.progress());
+        // Behind the read of the value, so a look that counts has its value.
+        #[cfg(test)]
+        self.looks.fetch_add(1, Ordering::SeqCst);
+        progress
     }
 
     /// The stage that runs now. A cell that no step set yet reads as [`PreparationStage::Discovery`].
@@ -9292,8 +9299,33 @@ pub(crate) mod tests {
         check.source(0)
     }
 
-    /// Long enough for some polls of [`each_report`], also on a loaded machine.
-    const SOME_POLLS: Duration = Duration::from_millis(200);
+    /// Wait until the watching thread read the value that the check in `stage` has at this call. A
+    /// value that the check gets later does not change the report of that look.
+    ///
+    /// This waits for two looks, because the first one can have read its value before this call.
+    fn wait_for_a_look(stage: &PreparationStageCell) {
+        let second = stage.looks.load(Ordering::SeqCst) + 2;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while stage.looks.load(Ordering::SeqCst) < second {
+            assert!(
+                Instant::now() < deadline,
+                "the watching thread did not look at the check of the audio for 10 s"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Wait until the watching thread sent `count` reports.
+    fn wait_for_reports<T>(reports: &Mutex<Vec<T>>, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while reports.lock().unwrap().len() < count {
+            assert!(
+                Instant::now() < deadline,
+                "the watching thread did not send {count} reports in 10 s"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     /// A preparation whose check reads 4 s of 10 s, and then ends. With [`each_report`], its reports
     /// are 0 s, 4 s and 10 s.
@@ -9302,9 +9334,9 @@ pub(crate) mod tests {
         stage: &PreparationStageCell,
     ) -> Result<(), ExportCommandError> {
         let check = check_of_ten_seconds(stage);
-        std::thread::sleep(SOME_POLLS);
+        wait_for_a_look(stage);
         check.read_to(4);
-        std::thread::sleep(SOME_POLLS);
+        wait_for_a_look(stage);
         check.end();
         Ok(())
     }
@@ -9370,8 +9402,10 @@ pub(crate) mod tests {
         let (answer, reports) = reports_of(each_report(), &AtomicBool::new(false), |_, stage| {
             let check = check_of_ten_seconds(stage);
             check.end();
-            // The preparation goes on behind the reads.
-            std::thread::sleep(SOME_POLLS);
+            // The preparation goes on behind the reads. The looks of the first wait find the total,
+            // and those of the second one find it again.
+            wait_for_a_look(stage);
+            wait_for_a_look(stage);
             Ok(())
         });
         assert!(answer.is_ok(), "{answer:?}");
@@ -9387,7 +9421,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_check_reports_nothing_before_its_reads_took_the_delay_together() {
-        // The read takes 200 ms, far below the delay.
+        // The read counts for at most its limit of 200 ms, far below the delay.
         let limits = PreparationLimits {
             report_delay: Duration::from_secs(5),
             ..each_report()
@@ -9395,9 +9429,9 @@ pub(crate) mod tests {
         let prepare = |_: &AtomicBool, stage: &PreparationStageCell| {
             let check = check_of_ten_seconds(stage);
             {
-                let _read = stage.start_gap_read(Duration::from_secs(60));
+                let _read = stage.start_gap_read(Duration::from_millis(200));
                 check.read_to(4);
-                std::thread::sleep(SOME_POLLS);
+                wait_for_a_look(stage);
             }
             check.end();
             Ok(())
@@ -9430,15 +9464,16 @@ pub(crate) mod tests {
                     let _read = stage.start_gap_read(read_limit);
                     std::thread::sleep(read_limit);
                 }
-                // A step between two reads, longer than the delay.
+                // A step between two reads, longer than the delay. A look at its end reports
+                // nothing.
                 std::thread::sleep(Duration::from_millis(350));
+                wait_for_a_look(stage);
                 check.read_to(4);
+                // No look that found the value of the first read goes on into the second read.
+                wait_for_a_look(stage);
                 let _read = stage.start_gap_read(read_limit);
                 // The second read goes on until the first report, also on a loaded machine.
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while helper_reports.lock().unwrap().is_empty() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                wait_for_reports(&helper_reports, 1);
                 Ok(())
             },
         );
@@ -9457,7 +9492,8 @@ pub(crate) mod tests {
             {
                 let _scan = stage.start_flv_scan(Duration::from_secs(60));
                 check.read_to(4);
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(Duration::from_millis(350));
+                wait_for_a_look(stage);
             }
             check.end();
             Ok(())
@@ -9473,21 +9509,31 @@ pub(crate) mod tests {
             report_interval: Duration::from_millis(60),
             ..each_report()
         };
-        let (answer, reports) = reports_of(limits, &AtomicBool::new(false), |_, stage| {
-            let check = check_of_ten_seconds(stage);
-            for second in 0..9 {
-                check.read_to(second);
-                std::thread::sleep(Duration::from_millis(30));
-            }
-            Ok(())
-        });
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let helper_reports = Arc::clone(&reports);
+        let answer = prepare_on_helper(
+            "check-test",
+            &AtomicBool::new(false),
+            limits,
+            |progress| {
+                let report = (progress.read_us, Instant::now());
+                reports.lock().unwrap().push(report);
+            },
+            move |_, stage| {
+                let check = check_of_ten_seconds(stage);
+                wait_for_reports(&helper_reports, 1);
+                check.read_to(4);
+                wait_for_reports(&helper_reports, 2);
+                check.read_to(8);
+                wait_for_reports(&helper_reports, 3);
+                Ok(())
+            },
+        );
         assert!(answer.is_ok(), "{answer:?}");
-        let read = values(&reports);
-        assert!(read.len() >= 3, "{read:?}");
-        assert!(read.windows(2).all(|pair| pair[0] < pair[1]), "{read:?}");
-        assert_eq!(read.last(), Some(&10_000_000));
-        for pair in reports[..reports.len() - 1].windows(2) {
-            let between = pair[1].1.duration_since(pair[0].1);
+        let reports = reports.lock().unwrap();
+        assert_eq!(values(&reports), [0, 4_000_000, 8_000_000, 10_000_000]);
+        for pair in reports[..3].windows(2) {
+            let between = pair[1].1 - pair[0].1;
             assert!(between >= limits.report_interval, "{between:?}");
         }
 
@@ -9514,7 +9560,7 @@ pub(crate) mod tests {
                         stage.start_check(AudioCheck::new([None, None]));
                     }
                     let _read = stage.start_gap_read(Duration::from_secs(60));
-                    std::thread::sleep(Duration::from_millis(50));
+                    wait_for_a_look(stage);
                     Ok(())
                 },
             );
@@ -9523,13 +9569,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_stop_a_failure_and_the_timeout_of_the_preparation_end_the_reports() {
+    fn a_stop_and_a_failure_of_the_preparation_end_the_reports() {
         // The check goes on in the grace, and it even ends there.
         let cancel = Arc::new(AtomicBool::new(false));
         let helper_cancel = Arc::clone(&cancel);
         let (answer, reports) = reports_of(each_report(), &cancel, move |stop, stage| {
             let check = check_of_ten_seconds(stage);
-            std::thread::sleep(SOME_POLLS);
+            wait_for_a_look(stage);
             helper_cancel.store(true, Ordering::SeqCst);
             let _ = hang(stop);
             check.read_to(4);
@@ -9542,25 +9588,12 @@ pub(crate) mod tests {
         assert_eq!(values(&reports), [0]);
 
         let limits = PreparationLimits {
-            timeout: SOME_POLLS,
-            ..each_report()
-        };
-        let (answer, reports) = reports_of(limits, &AtomicBool::new(false), |stop, stage| {
-            let check = check_of_ten_seconds(stage);
-            let _ = hang(stop);
-            check.end();
-            Ok(())
-        });
-        assert_timed_out(answer);
-        assert_eq!(values(&reports), [0]);
-
-        let limits = PreparationLimits {
             report_interval: Duration::from_secs(600),
             ..each_report()
         };
         let (answer, reports) = reports_of(limits, &AtomicBool::new(false), |_, stage| {
             let check = check_of_ten_seconds(stage);
-            std::thread::sleep(SOME_POLLS);
+            wait_for_a_look(stage);
             check.end();
             Err(ExportCommandError::new(ExportErrorCode::NoSegments))
         });
@@ -9597,14 +9630,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_new_value_is_not_reported_in_the_poll_that_finds_the_stop_or_the_limit() {
+    fn the_poll_that_finds_the_stop_or_the_limit_is_the_end_of_the_reports() {
         let reports_with = |canceled: bool, timeout: Duration| {
             let stage = PreparationStageCell::default();
             let check = check_of_ten_seconds(&stage);
             let reports = RefCell::new(Vec::new());
             let limits = PreparationLimits {
                 timeout,
-                grace: Duration::from_millis(1),
                 ..each_report()
             };
             let mut reporter = CheckReporter::new(limits, |progress: AudioCheckProgress| {
@@ -9612,16 +9644,23 @@ pub(crate) mod tests {
             });
             reporter.poll(&stage);
             check.read_to(4);
-            // The helper gives no answer.
-            let (_sender, receiver) = std::sync::mpsc::channel::<Result<(), ExportCommandError>>();
-            let answer = watch_preparation(
-                &receiver,
-                &AtomicBool::new(canceled),
-                &AtomicBool::new(false),
-                &stage,
-                limits,
-                reporter,
-            );
+            let stop = AtomicBool::new(false);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let answer = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    // The deadline ends the test also when the watch panics or sets no stop flag.
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    // The helper ends the check in the grace, and it even succeeds there.
+                    check.end();
+                    sender.send(Ok(())).unwrap();
+                    assert!(stop.load(Ordering::SeqCst), "no stop flag for 10 s");
+                });
+                let canceled = AtomicBool::new(canceled);
+                watch_preparation(&receiver, &canceled, &stop, &stage, limits, reporter)
+            });
             (answer.unwrap_err().code, reports.into_inner())
         };
         assert_eq!(

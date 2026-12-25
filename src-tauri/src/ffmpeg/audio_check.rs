@@ -63,10 +63,8 @@ impl CheckedSource {
         saturating_sum(self.ranges.iter().map(|range| range.length_us))
     }
 
+    /// The part that the runs read, for a source whose read did not end.
     fn read_us(&self) -> u64 {
-        if self.has_ended() {
-            return self.total_us();
-        }
         saturating_sum(
             self.ranges
                 .iter()
@@ -137,15 +135,27 @@ impl AudioCheck {
     /// It is equal to the total only when the read of each source ended. The last frame of a read
     /// can end behind its last range, and ffprobe can then still read the file up to the next packet
     /// of the audio. The value stays 1 microsecond below the total for that time.
+    ///
+    /// A read can end while this looks at the sources. So this asks each source once whether its
+    /// read ended, and uses that answer for its part and for the total. With a second question, the
+    /// end of the last read could give 1 microsecond below the total, although each read ended.
     pub fn progress(&self) -> Option<AudioCheckProgress> {
         let total_us = self.total_us.min(JAVASCRIPT_MAX_SAFE_INTEGER);
         let below_total = total_us.checked_sub(1)?;
-        let read_us = if self.sources.iter().all(CheckedSource::has_ended) {
-            total_us
-        } else {
-            saturating_sum(self.sources.iter().map(CheckedSource::read_us)).min(below_total)
-        };
-        Some(AudioCheckProgress { read_us, total_us })
+        let mut each_ended = true;
+        let read_us = saturating_sum(self.sources.iter().map(|source| {
+            if source.has_ended() {
+                source.total_us()
+            } else {
+                each_ended = false;
+                source.read_us()
+            }
+        }));
+        let most = if each_ended { total_us } else { below_total };
+        Some(AudioCheckProgress {
+            read_us: read_us.min(most),
+            total_us,
+        })
     }
 
     /// The part of the source `index`, in the order of [`Self::new`].
@@ -258,6 +268,9 @@ impl SourceCheck {
     }
 
     /// [`AudioCheck::progress`] as the read part and the total, or `None` without a total.
+    ///
+    /// Only tests that start a shell script use it, so Windows has none.
+    #[cfg(unix)]
     pub(crate) fn progress(&self) -> Option<(u64, u64)> {
         self.check
             .progress()
@@ -567,6 +580,38 @@ mod tests {
         assert_eq!(value(&check), (8 * 999_490_000, 8_000_000_000));
         check.source(0).end();
         assert_eq!(value(&check), (8_000_000_000, 8_000_000_000));
+    }
+
+    #[test]
+    fn a_look_during_the_end_of_the_last_read_gives_the_value_before_it_or_the_total() {
+        // One look at this many sources takes long enough for an end in the middle of it.
+        const SOURCES: usize = 1000;
+        let read = [range("0", "1")];
+        for round in 0..300 {
+            let check = check_from("0", &[&read[..]; SOURCES]);
+            for source in 0..SOURCES - 1 {
+                check.source(source).end();
+            }
+            let looking = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let end = scope.spawn(|| {
+                    while !looking.load(Ordering::SeqCst) {
+                        std::hint::spin_loop();
+                    }
+                    // The end comes at another place of a look in each round.
+                    for _ in 0..round * 10 {
+                        std::hint::spin_loop();
+                    }
+                    check.source(SOURCES - 1).end();
+                });
+                looking.store(true, Ordering::SeqCst);
+                while !end.is_finished() {
+                    let (read, _) = value(&check);
+                    assert!([999_000_000, 1_000_000_000].contains(&read), "{read}");
+                }
+            });
+            assert_eq!(value(&check), (1_000_000_000, 1_000_000_000));
+        }
     }
 
     #[test]

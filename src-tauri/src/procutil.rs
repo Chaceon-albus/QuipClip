@@ -34,21 +34,25 @@
 //! one. On Windows, the `ffmpeg` that QuipClip finds can be a launcher: a small program that starts
 //! the real one and waits for it. A kill of the launcher alone can leave the real program behind,
 //! so [`spawn`] puts each child into a job object of its own, and [`Child`] ends the job (ADR 093).
-//! `clippy.toml` therefore disallows `std::process::Command::spawn` as well: a spawn that bypasses
-//! this module goes wrong only on Windows, and mostly with such a program. `Command::output` and
-//! `Command::status` stay allowed, but only the tests call them. They wait until the program ends by
-//! itself, so no caller can end it.
+//! `clippy.toml` therefore disallows `std::process::Command::spawn` as well. On Windows, a spawn that
+//! bypasses this module goes wrong mostly with such a program. On macOS, its process can get the
+//! pipe of another start (`StartLock`). `Command::output` and `Command::status` stay allowed, but
+//! only the tests call them. They wait until the program ends by itself, so no caller can end it.
 //!
 //! The job also ends the child when QuipClip exits. A new process is not in its job at once, and an
 //! exit at that moment would leave it behind for good. So the last step of the exit on Windows is
 //! `close_for_exit`, which waits for such a start and refuses every later one.
 //!
-//! This module decides the console window and what a kill reaches, and nothing else. The program,
-//! the arguments, the three standard streams, the timeout discipline and the moment of a kill all
-//! stay with the caller, which is what keeps each call site one token wide: `run_with_timeout`
-//! (`ffmpeg::capabilities::smoke`), `run_probe_process` (`ffmpeg::probe`) and `run_export_process`
-//! (`ffmpeg::export::process`, ADR 016) keep their stdio configuration, their drain threads, their
-//! poll-and-kill timeouts and their `ChildGuard` exactly as they were.
+//! On macOS and Linux, [`spawn`] starts one process at a time. It plans to wait one second at most for
+//! a start that hangs (`StartLock`).
+//!
+//! This module decides the console window, what a kill reaches and which start waits for another
+//! one, and nothing else. The program, the arguments, the three standard streams, the timeout
+//! discipline and the moment of a kill all stay with the caller, which is what keeps each call site
+//! one token wide: `run_with_timeout` (`ffmpeg::capabilities::smoke`), `run_probe_process`
+//! (`ffmpeg::probe`) and `run_export_process` (`ffmpeg::export::process`, ADR 016) keep their stdio
+//! configuration, their drain threads, their poll-and-kill timeouts and their `ChildGuard` exactly
+//! as they were.
 
 #[cfg(windows)]
 mod job;
@@ -61,6 +65,10 @@ pub use starts::close_for_exit;
 use std::ffi::OsStr;
 use std::io;
 use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
+#[cfg(not(windows))]
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+#[cfg(not(windows))]
+use std::time::{Duration, Instant};
 
 /// A [`Command`] for `program` that starts no console window on Windows.
 ///
@@ -195,14 +203,119 @@ pub fn spawn(command: &mut Command) -> io::Result<Child> {
     })
 }
 
+/// Lets one process start at a time, on macOS and Linux.
+///
+/// On macOS, the standard library makes a pipe with `pipe`, and only then sets close-on-exec on one
+/// end and then on the other. A process that another thread starts in between gets a copy of one end
+/// or of both. The reader of a pipe sees the end only when each copy of its write end is closed. So a
+/// short probe could wait for the end of an export that started beside it. The runs of
+/// `ffmpeg::probe_audio_gaps` start at the same time, and the failure of one of them could wait for
+/// the end of another one.
+///
+/// A start is under way until the new process runs its program. A start waits while another one is
+/// under way that began less than [`START_LIMIT`] ago. It plans to wait for that time at most, and a
+/// loaded system can add a delay. So a start that hangs, for example of a program on a share that
+/// does not answer, holds up only the starts that come in its first second.
+///
+/// The process of a start that hangs there gets no pipe of a later one. A new process gets its copies
+/// of the open files first, and only then the system reads the program. But a start that stopped
+/// waiting can run at the same time as another one. The process of one can then get a pipe of the
+/// other.
+///
+/// Linux makes a pipe with close-on-exec in one step (`pipe2`), so it does not need this. It takes
+/// part because the two platforms share [`spawn`].
+///
+/// This covers only the starts through [`spawn`]. A process that another library starts in QuipClip
+/// can still get such a pipe. So can one that a test starts with `Command::output` or
+/// `Command::status`.
+#[cfg(not(windows))]
+struct StartLock {
+    limit: Duration,
+    /// When each start that is under way began, in the order of these times.
+    under_way: Mutex<Vec<Instant>>,
+    /// Notified at the end of each start.
+    over: Condvar,
+}
+
+/// A start that is under way. It is over when this drops, also on a panic.
+#[cfg(not(windows))]
+struct Start<'a> {
+    lock: &'a StartLock,
+    began: Instant,
+}
+
+/// How long a start holds up the later ones, and the longest wait that a start plans.
+///
+/// Most starts take some milliseconds, so one that takes a second probably hangs. A limit that is too
+/// short for a slow computer costs little: two processes then start at the same time.
+#[cfg(not(windows))]
+const START_LIMIT: Duration = Duration::from_secs(1);
+
+#[cfg(not(windows))]
+static START: StartLock = StartLock::new(START_LIMIT);
+
+#[cfg(not(windows))]
+impl StartLock {
+    const fn new(limit: Duration) -> Self {
+        Self {
+            limit,
+            under_way: Mutex::new(Vec::new()),
+            over: Condvar::new(),
+        }
+    }
+
+    fn under_way(&self) -> MutexGuard<'_, Vec<Instant>> {
+        self.under_way
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wait for the starts that are under way, within the limit, and begin the next one.
+    fn begin(&self) -> Start<'_> {
+        let came = Instant::now();
+        let mut under_way = self.under_way();
+        // The last one began last, so it holds up this one for the longest time.
+        while let Some(&last) = under_way.last() {
+            let left = self.limit.saturating_sub(last.min(came).elapsed());
+            if left.is_zero() {
+                break;
+            }
+            under_way = self
+                .over
+                .wait_timeout(under_way, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        let began = Instant::now();
+        under_way.push(began);
+        Start { lock: self, began }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for Start<'_> {
+    fn drop(&mut self) {
+        let mut under_way = self.lock.under_way();
+        // Two starts can have the same time. Then it does not matter which of the two goes.
+        if let Some(own) = under_way.iter().position(|began| *began == self.began) {
+            under_way.remove(own);
+        }
+        // It is enough to wake one start that waits. It begins, and its own end wakes the next one.
+        // Or it finds another one under way, and the end of that one wakes the next one.
+        self.lock.over.notify_one();
+    }
+}
+
 /// Start `command`, which [`command_without_console`] made, as a [`Child`].
 ///
 /// Call this in place of `std::process::Command::spawn` for every spawn in this crate, tests
-/// included (ADR 093). On this platform it is that call.
+/// included (ADR 093). On this platform it is that call, for one process at a time (`StartLock`).
 #[cfg(not(windows))]
 #[allow(clippy::disallowed_methods)]
 pub fn spawn(command: &mut Command) -> io::Result<Child> {
+    let start = START.begin();
     let mut process = command.spawn()?;
+    drop(start);
     Ok(Child {
         stdin: process.stdin.take(),
         stdout: process.stdout.take(),
@@ -402,5 +515,163 @@ mod tests {
             EXPECTED_LINE,
             "the child's stdout must reach the parent through the pipe it was given"
         );
+    }
+
+    /// A limit that no test waits for.
+    #[cfg(unix)]
+    const LONG: Duration = Duration::from_secs(60);
+
+    /// The most time for a start that does not wait for [`LONG`].
+    #[cfg(unix)]
+    const SOON: Duration = Duration::from_secs(20);
+
+    /// Begin a start on a thread of `scope`. The receiver gets the start when it begins.
+    #[cfg(unix)]
+    fn next_start<'scope, 'lock: 'scope>(
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        lock: &'lock StartLock,
+    ) -> std::sync::mpsc::Receiver<Start<'lock>> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let _ = sender.send(lock.begin());
+        });
+        receiver
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_start_waits_until_no_other_one_is_under_way() {
+        let lock = StartLock::new(LONG);
+        std::thread::scope(|scope| {
+            let first = lock.begin();
+            // This one stopped waiting, so it runs beside the first one.
+            let began = Instant::now();
+            lock.under_way().push(began);
+            let beside = Start { lock: &lock, began };
+
+            let next = next_start(scope, &lock);
+            drop(beside);
+            assert_eq!(*lock.under_way(), [first.began]);
+            let early = next.recv_timeout(Duration::from_millis(50));
+            assert!(early.is_err(), "it did not wait for the first one");
+            drop(first);
+            assert!(next.recv_timeout(SOON).is_ok(), "it waits for good");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_start_that_hangs_holds_up_none_behind_its_limit_and_frees_no_other_start() {
+        let lock = StartLock::new(LONG);
+        std::thread::scope(|scope| {
+            // This start hangs for as long as the limit already.
+            let began = Instant::now() - LONG;
+            lock.under_way().push(began);
+            let hangs = Start { lock: &lock, began };
+
+            let next = next_start(scope, &lock).recv_timeout(SOON);
+            let next = next.expect("the limit counts from the begin of the start that hangs");
+            let last = next_start(scope, &lock);
+            let early = last.recv_timeout(Duration::from_millis(50));
+            assert!(early.is_err(), "it did not wait for the one in front of it");
+            drop(next);
+            let last = last.recv_timeout(SOON);
+            let last = last.expect("the start that hangs holds up a later one");
+
+            // It ends at last, and the other one is under way still.
+            drop(hangs);
+            assert_eq!(*lock.under_way(), [last.began]);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn several_starts_that_hang_hold_up_a_later_one_for_one_limit_in_all() {
+        const STARTS: u32 = 10;
+
+        let lock = StartLock::new(Duration::from_millis(500));
+        std::thread::scope(|scope| {
+            let hangs = lock.begin();
+            let next: Vec<_> = (0..STARTS).map(|_| next_start(scope, &lock)).collect();
+            // Each of these starts hangs too: none is over before the last one began.
+            let next: Vec<_> = next
+                .iter()
+                .map(|start| start.recv_timeout(SOON).expect("a start waits for good"))
+                .collect();
+            for start in &next {
+                let waited = start.began - hangs.began;
+                assert!(waited >= lock.limit, "{waited:?}");
+                // One limit for each of them would be 5 s.
+                assert!(waited < lock.limit * STARTS / 2, "{waited:?}");
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_start_that_panics_is_over() {
+        let lock = StartLock::new(LONG);
+        let start = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _start = lock.begin();
+            panic!("a test panic during a start");
+        }));
+        assert!(start.is_err());
+        assert!(lock.under_way().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_does_not_hold_the_pipe_of_another_one_that_starts_at_the_same_time() {
+        // A round finds a start without the lock only by chance, so there are many.
+        const ROUNDS: usize = 100;
+        const PAIRS: usize = 6;
+
+        for _ in 0..ROUNDS {
+            // The threads of a round start their processes at this time. None of them waits for
+            // another one, so a thread that the system refuses cannot stop the test for good.
+            let together = Instant::now() + Duration::from_millis(1);
+            let start = |program: &str, argument: &str| {
+                let mut command = command_without_console(program);
+                command
+                    .arg(argument)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                while Instant::now() < together {
+                    std::hint::spin_loop();
+                }
+                spawn(&mut command).expect("the process must start")
+            };
+            // The scope ends when the pipe of each short process came to its end.
+            let mut long: Vec<Child> = std::thread::scope(|scope| {
+                for _ in 0..PAIRS {
+                    scope.spawn(|| {
+                        let mut short = start("/bin/echo", EXPECTED_LINE);
+                        let mut text = String::new();
+                        let mut stdout = short.stdout.take().unwrap();
+                        stdout.read_to_string(&mut text).unwrap();
+                        short.wait().unwrap();
+                        assert_eq!(text.trim_end(), EXPECTED_LINE);
+                    });
+                }
+                let starts: Vec<_> = (0..PAIRS)
+                    .map(|_| scope.spawn(|| start("/bin/sleep", "20")))
+                    .collect();
+                starts
+                    .into_iter()
+                    .map(|start| start.join().unwrap())
+                    .collect()
+            });
+            let ended = long
+                .iter_mut()
+                .filter_map(|child| child.try_wait().unwrap())
+                .count();
+            for child in &mut long {
+                child.kill().unwrap();
+                child.wait().unwrap();
+            }
+            // The reader of a pipe that a long process holds too waits until that process ends.
+            assert_eq!(ended, 0, "a reader waited for the end of a long process");
+        }
     }
 }

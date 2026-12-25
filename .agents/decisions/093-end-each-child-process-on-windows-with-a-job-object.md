@@ -91,6 +91,17 @@ application, so a review must find it.
 
 On macOS and Linux, `procutil::spawn` is `Command::spawn`, and a kill ends one process, as before.
 
+(Added on 2026-12-24.) On macOS and Linux, `procutil::spawn` starts one process at a time. On macOS,
+the standard library makes a pipe, and only then keeps later processes from getting it. So a process
+that starts between these two steps can get a copy of the pipe of another one. The reader of a pipe
+sees its end only when each copy of the write end is closed. So a short probe could wait for the end
+of an export that started beside it.
+
+A start can hang, for example when the program is on a network share that does not answer. So a
+start that began more than 1 s ago holds up no other one, and each start waits for 1 s at most. On a
+loaded computer, the system can add a delay. A start that stopped waiting can run at the same time as
+another one. The process of one can then get a pipe of the other.
+
 ### The exit during a start
 
 Between its creation and its assignment, a new process is not in its job. If QuipClip exits in that
