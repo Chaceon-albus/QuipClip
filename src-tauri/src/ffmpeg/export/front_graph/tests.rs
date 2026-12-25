@@ -117,6 +117,7 @@ fn plan_sources(sources: &[(MediaProbe, AudioFrames)]) -> Vec<PlanSource<'_>> {
             probe,
             audio_frames,
             other_audio_config: false,
+            pictures: &[],
         })
         .collect()
 }

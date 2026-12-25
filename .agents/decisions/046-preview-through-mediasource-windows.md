@@ -6,7 +6,7 @@
 - Amends: ADR 002, ADR 003, ADR 014, ADR 017, ADR 019, ADR 022, ADR 026, ADR 028, ADR 039,
   ADR 043
 - Amended by: ADR 048, ADR 055, ADR 056, ADR 057, ADR 058, ADR 062, ADR 064, ADR 070, ADR 079,
-  ADR 096, ADR 098
+  ADR 096, ADR 098, ADR 101
 
 ## Context
 
@@ -884,7 +884,8 @@ the first 8 video packets when the check leaves out the audio. All these runs sh
 `PROBE_TIMEOUT` of 30 s. The check looks for a config change that no read has seen,
 because a slice after such a change decodes with the configuration of the head:
 
-- The first video frame must decode with no error at the picture size of the probe.
+- The first video frame must decode with no error at the picture size of the probe. (Changed on
+  2026-12-25, ADR 101: after the scan of ADR 098, the picture of an export can have each size.)
 - When the export writes audio and the audio stream has packets, the audio frames must decode
   with no error, with the channels of the probe. A raw AAC frame does not carry its sample
   rate, so the audio of a slice after a change of the rate decodes with no error at the rate of

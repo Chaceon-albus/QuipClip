@@ -1,6 +1,7 @@
 //! Synthetic FLV files and a temporary directory for the tests of this module.
 
 use super::table::KeyframeEntry;
+use super::tag::NamedColors;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -163,6 +164,76 @@ pub fn nal_chain(length_size: usize, sizes: &[usize]) -> Vec<u8> {
     for &size in sizes {
         out.extend_from_slice(&(size as u32).to_be_bytes()[4 - length_size..]);
         out.extend(std::iter::repeat_n(0x41, size));
+    }
+    out
+}
+
+/// A whole sequence parameter set of H.264 with the number `number`, for pictures of `columns` blocks
+/// of 16 pixels, which names the colors `names`.
+pub fn avc_sequence_set(number: u32, columns: u32, names: NamedColors) -> Vec<u8> {
+    let mut bits = String::new();
+    let coded = |value: u32| {
+        let digits = format!("{:b}", value + 1);
+        "0".repeat(digits.len() - 1) + &digits
+    };
+    // The number, the numbers of the frames, their order, one reference frame, and the size.
+    for value in [number, 0, 2, 1] {
+        bits += &coded(value);
+    }
+    bits += "0";
+    bits += &coded(columns - 1);
+    bits += &coded(5);
+    // Only frames, no crop, and then the colors behind the shape of a pixel and the overscan.
+    bits += "110100";
+    if names.range {
+        bits += "11010";
+        if names.description {
+            bits += "1000010010001000000001001";
+        } else {
+            bits += "0";
+        }
+    } else {
+        bits += "0";
+    }
+    // Nothing follows but the end.
+    bits += "0000001";
+    let mut unit = vec![0x67, 0x42, 0xC0, 0x1F];
+    for byte in bits.as_bytes().chunks(8) {
+        let byte = byte.iter().fold(0, |byte, bit| (byte << 1) | (bit - b'0')) << (8 - byte.len());
+        // No decoder may see two zeros and then a small byte.
+        if byte <= 3 && unit.ends_with(&[0, 0]) {
+            unit.push(3);
+        }
+        unit.push(byte);
+    }
+    unit
+}
+
+/// A sequence parameter set of H.264 that no decoder reads. `marker` makes two sets differ.
+pub fn avc_set(marker: u8) -> Vec<u8> {
+    vec![0x67, 0x64, 0, 0x1F, marker, 0xAC]
+}
+
+/// The data of an AVC configuration tag that holds the parameter sets `sets`, with NAL unit lengths
+/// of `length_size` bytes.
+pub fn avc_config_of(length_size: u8, sets: &[&[u8]]) -> Vec<u8> {
+    let mut data = vec![0x17, 0, 0, 0, 0, 1, 0x64, 0, 0x1F, 0xFC | (length_size - 1)];
+    data.push(0xE0 | sets.len() as u8);
+    for set in sets {
+        data.extend_from_slice(&(set.len() as u16).to_be_bytes());
+        data.extend_from_slice(set);
+    }
+    // One picture parameter set.
+    data.extend_from_slice(&[1, 0, 2, 0x68, 0xEE]);
+    data
+}
+
+/// `units`, each after its length of `length_size` bytes.
+pub fn sized_units(length_size: usize, units: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for unit in units {
+        out.extend_from_slice(&(unit.len() as u32).to_be_bytes()[4 - length_size..]);
+        out.extend_from_slice(unit);
     }
     out
 }

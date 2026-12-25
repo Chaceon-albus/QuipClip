@@ -51,7 +51,8 @@
 //! One filter group is conditional for a reason that is not about the command line at all: the
 //! fit step of ADR 053, `scale`, `setsar=1` and `pad`, is emitted only for a source whose frames
 //! do not already have the size and the SAR of the output, on a canvas that the plan computed
-//! for a preset size or for sources of different pictures. Forcing square pixels on the
+//! for a preset size or for sources of different pictures, and for each source whose pictures
+//! change their format (ADR 101). Forcing square pixels on the
 //! source-resolution path would squash an anamorphic source against what the preview showed. The
 //! comment beside that branch has the measurement.
 //!
@@ -77,12 +78,13 @@
 use super::front_graph::{front_graph_name, front_shift};
 use super::inputs::InputAssignment;
 use super::{
-    AudioCut, ExportPlan, OutputTiming, PlannedAudio, PlannedSegment, PlannedVideo, SourceAudio,
-    VideoFit,
+    AudioCut, ExportPlan, OutputTiming, PictureFit, PlannedAudio, PlannedSegment, PlannedVideo,
+    SourceAudio, SourceFit, VideoFit,
 };
 use crate::project::Resolution;
 #[cfg(doc)]
 use crate::settings::AudioChannels;
+use crate::time::Rational;
 
 /// Render the first chain of a graph with video: `format`, from the joined video at `[vc]` to the
 /// graph's `[v]` output label, at `pixel_format`, which is [`PlannedVideo::pixel_format`].
@@ -815,7 +817,8 @@ fn moved_to_zero(tick: i64) -> String {
 /// frames behind it, so the count could be right. But `concat` calculates the length of a segment
 /// from its number of frames and its last time, and that is right only for a segment that starts at
 /// 0. The next segment then started one frame late in two measured exports, and nothing reported it
-/// (ADR 100 measurement 6).
+/// (ADR 100 measurement 6). For a source in which the plan finds a change of the size or of the sample
+/// aspect ratio, ffmpeg keeps the graph (ADR 101).
 ///
 /// `prev_selected_n` is not a number until a frame passes, and `gte` then gives 0.
 const FROM_FRAME_ZERO: &str = "select='eq(pts,0)+gte(prev_selected_n,0)'";
@@ -896,8 +899,9 @@ fn video_chain(
     // fit step, a source keeps its own SAR, and the export looks like the preview.
     //
     // The step comes before `fps`, so it does not scale the frames that `fps` repeats.
-    let fit = match (source.fit, video.canvas) {
-        (Some(fit), Some(canvas)) => fit_step(fit, canvas),
+    let fit = match (&source.fit, video.canvas) {
+        (Some(SourceFit::Whole(fit)), Some(canvas)) => fit_step(*fit, canvas),
+        (Some(SourceFit::EachPicture(fit)), Some(canvas)) => each_picture_fit_step(fit, canvas),
         _ => String::new(),
     };
     let in_pts = segment.in_pts.value();
@@ -943,6 +947,53 @@ fn fit_step(fit: VideoFit, canvas: Resolution) -> String {
     } = fit;
     let Resolution { w, h } = canvas;
     format!(",scale={width}:{height}:flags={SCALER_FLAGS},setsar=1,pad={w}:{h}:{x}:{y}")
+}
+
+/// Render the fit step of a source whose pictures change (ADR 101), with its leading comma. It is
+/// the step of [`fit_step`] with expressions in the place of the numbers, and with `eval=frame`, so
+/// each picture gets the numbers for its own size.
+///
+/// The expressions are the rule of `plan::fit_on_canvas`. For a picture of `iw`x`ih` with the sample
+/// aspect ratio `n`/`d` on a canvas `W`x`H`, the picture is wider than the canvas when `iw*n*H` is
+/// more than `ih*d*W`. Its width is then `W`, and its height is `ih*d*W/(iw*n)`, rounded to the
+/// nearest even number. FFmpeg calculates in double precision. The products are whole numbers, and
+/// the one division gives an exact answer whenever that is a whole number. So the rounding of a tie
+/// is the one of the plan.
+///
+/// `n` and `d` are numbers of the plan. A value of `scale` for them would be wrong behind a change:
+/// FFmpeg 6.1 and 7.1 keep the one of the first picture (ADR 101 measurement 7).
+fn each_picture_fit_step(fit: &PictureFit, canvas: Resolution) -> String {
+    let Resolution { w, h } = canvas;
+    let n = number_by_size(fit, Rational::num);
+    let d = number_by_size(fit, Rational::den);
+    let (across, down) = (format!("iw*{n}"), format!("ih*{d}"));
+    let wider = format!("gt({across}*{h},{down}*{w})");
+    let width = format!("max(2,2*floor({across}*{h}/({down})/2+0.5))");
+    let height = format!("max(2,2*floor({down}*{w}/({across})/2+0.5))");
+    format!(
+        ",scale=w='if({wider},{w},{width})':h='if({wider},{height},{h})':flags={SCALER_FLAGS}\
+         :eval=frame,setsar=1\
+         ,pad={w}:{h}:'2*floor(({w}-iw)/4)':'2*floor(({h}-ih)/4)':eval=frame"
+    )
+}
+
+/// The numerator or the denominator (`side`) of the sample aspect ratio of a picture, as a factor of
+/// an expression: a number, or a sum that depends on the size of the picture when some sizes have
+/// another one.
+fn number_by_size(fit: &PictureFit, side: impl Fn(Rational) -> i64) -> String {
+    let usual = side(fit.sample_aspect_ratio);
+    let mut sum = usual.to_string();
+    for &(width, height, sar) in &fit.others {
+        let more = side(sar) - usual;
+        if more != 0 {
+            sum.push_str(&format!("{more:+}*eq(iw,{width})*eq(ih,{height})"));
+        }
+    }
+    if sum.contains('*') {
+        format!("({sum})")
+    } else {
+        sum
+    }
 }
 
 /// Render the `aresample` that writes silence where a segment's audio has no samples: in front
@@ -1557,12 +1608,12 @@ mod tests {
     fn fit_to(plan: &mut ExportPlan, w: u32, h: u32) {
         video_mut(plan).canvas = Some(Resolution { w, h });
         for source in &mut plan.sources {
-            source.fit = Some(VideoFit {
+            source.fit = Some(SourceFit::Whole(VideoFit {
                 width: w,
                 height: h,
                 x: 0,
                 y: 0,
-            });
+            }));
         }
     }
 
@@ -2651,6 +2702,7 @@ mod tests {
                     probe: &probe,
                     audio_frames: &crate::ffmpeg::AudioFrames::default(),
                     other_audio_config: false,
+                    pictures: &[],
                 }],
                 destination: Some(destination),
                 segments: &segments,
@@ -2883,6 +2935,49 @@ mod tests {
             graph.contains("scale=1920:1080:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1,"),
             "{graph}"
         );
+    }
+
+    #[test]
+    fn a_source_whose_pictures_change_gets_expressions_for_each_picture() {
+        // ADR 101. The aspect ratio is a number when all sizes have the same one.
+        let mut plan = fixture_plan(1);
+        fit_to(&mut plan, 1920, 1080);
+        let one = Rational::new(1, 1).unwrap();
+        plan.sources[0].fit = Some(SourceFit::EachPicture(PictureFit {
+            sample_aspect_ratio: one,
+            others: Vec::new(),
+        }));
+        let graph = build_filter_graph(&plan, Inputs::PerPiece);
+        assert_eq!(
+            graph,
+            concat!(
+                "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
+                "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[0:1]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+                "scale=w='if(gt(iw*1*1080,ih*1*1920),1920,",
+                "max(2,2*floor(iw*1*1080/(ih*1)/2+0.5)))'",
+                ":h='if(gt(iw*1*1080,ih*1*1920),",
+                "max(2,2*floor(ih*1*1920/(iw*1)/2+0.5)),1080)'",
+                ":flags=lanczos+accurate_rnd+full_chroma_int:eval=frame,setsar=1,",
+                "pad=1920:1080:'2*floor((1920-iw)/4)':'2*floor((1080-ih)/4)':eval=frame,",
+                "format=yuv420p,fps=25/1[f0];",
+                "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
+                "aresample=44100:first_pts=0,apad=whole_len=10584,asetpts=N,",
+                "aformat=f=fltp:r=48000:cl=stereo[a0]",
+            )
+        );
+        // Another aspect ratio of some sizes makes each side a sum that depends on the size. A term
+        // that adds nothing is not there.
+        plan.sources[0].fit = Some(SourceFit::EachPicture(PictureFit {
+            sample_aspect_ratio: Rational::new(4, 3).unwrap(),
+            others: vec![(1920, 1080, one), (720, 576, Rational::new(16, 3).unwrap())],
+        }));
+        let graph = build_filter_graph(&plan, Inputs::PerPiece);
+        let across = "iw*(4-3*eq(iw,1920)*eq(ih,1080)+12*eq(iw,720)*eq(ih,576))";
+        let down = "ih*(3-2*eq(iw,1920)*eq(ih,1080))";
+        let wanted = format!("scale=w='if(gt({across}*1080,{down}*1920),1920,");
+        assert!(graph.contains(&wanted), "{graph}");
     }
 
     #[test]
@@ -3433,12 +3528,12 @@ mod tests {
                     path: PathBuf::from("/media/portrait.mov"),
                     video_stream_index: 1,
                     video_lead_ticks: 22_500,
-                    fit: Some(VideoFit {
+                    fit: Some(SourceFit::Whole(VideoFit {
                         width: 608,
                         height: 1080,
                         x: 656,
                         y: 0,
-                    }),
+                    })),
                     audio: None,
                     flv_input: None,
                 },

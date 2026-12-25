@@ -631,6 +631,38 @@ pub struct FrontGraph {
     pub count_known_without: bool,
 }
 
+/// The fit step of the pieces of one source: how its pictures come onto the canvas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceFit {
+    /// The pictures of the source have one size, so the plan holds the numbers (ADR 053).
+    Whole(VideoFit),
+    /// The picture format changes in the file, so the chain calculates the numbers from the size of
+    /// each picture. The input of the encoder then has an option that keeps the graph at a change
+    /// (ADR 101).
+    EachPicture(PictureFit),
+}
+
+/// What the fit step of a source whose pictures change needs from the plan (ADR 101): the sample
+/// aspect ratio (SAR) of its pictures. A chain cannot ask `scale` for it, because FFmpeg 6.1 and 7.1
+/// keep the one of the first picture there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PictureFit {
+    /// The SAR of each picture whose size is not in [`Self::others`].
+    pub sample_aspect_ratio: Rational,
+    /// The coded width and height of the pictures with another SAR, with that SAR.
+    pub others: Vec<(u32, u32, Rational)>,
+}
+
+impl PictureFit {
+    /// The SAR that the chain takes for a picture of the coded size `size`.
+    #[must_use]
+    pub fn sample_aspect_ratio_of(&self, size: (u32, u32)) -> Rational {
+        let mut others = self.others.iter();
+        let other = others.find(|&&(width, height, _)| (width, height) == size);
+        other.map_or(self.sample_aspect_ratio, |&(_, _, sar)| sar)
+    }
+}
+
 /// The size and the place of one source's picture on the canvas (ADR 053): the fit step
 /// `scale=<width>:<height>:flags=...,setsar=1,pad=<W>:<H>:<x>:<y>` of each of its pieces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -660,7 +692,7 @@ pub struct PlannedSource {
     pub video_lead_ticks: i64,
     /// The fit step of the pieces of this source, or `None` when their frames already have the
     /// size and the SAR of the output. Always `None` in a plan without video.
-    pub fit: Option<VideoFit>,
+    pub fit: Option<SourceFit>,
     /// The audio stream of this source, or `None` when the plan writes no encoded audio or the
     /// source has no audio stream. In a plan with [`ExportPlan::audio`], a piece of a source
     /// without one gets the silence of its length at the output rate (`graph::audio_silence_chain`).

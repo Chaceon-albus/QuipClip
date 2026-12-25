@@ -40,7 +40,7 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// The same interval the smoke test uses. It bounds how long a finished `ffprobe` waits to
 /// be noticed, and a probe is short enough that the poll rate costs nothing next to it.
-const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+pub(super) const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// The largest number of stdout bytes one probe retains.
 ///
@@ -59,7 +59,7 @@ const STDOUT_CAPTURE_LIMIT: usize = 16 * 1024 * 1024;
 /// The line end counts too. A line holds the six short values of a [`FrameLine`], and some empty
 /// fields for the side data of the frame. A longer line is not an answer of ffprobe, and the read
 /// fails, so it does not collect a line that has no end.
-const FRAME_LINE_LIMIT: usize = 4096;
+pub(super) const FRAME_LINE_LIMIT: usize = 4096;
 
 /// The most stretches of frames that one run of [`probe_audio_gaps`] can give, and the most
 /// [`AudioFrames::fine_gaps`] that all runs of a read can give together. More of them fail the
@@ -506,10 +506,7 @@ impl fmt::Display for ProbeDataError {
                 write!(formatter, "video dimensions are invalid: {width}x{height}")
             }
             Self::InvalidFrames { detail } => {
-                write!(
-                    formatter,
-                    "the frames of the audio read are invalid: {detail}"
-                )
+                write!(formatter, "the frames of the read are invalid: {detail}")
             }
         }
     }
@@ -634,15 +631,15 @@ fn probe_media_and_flv_extent(
 /// How one `ffprobe` run ended, and everything it wrote. `stdout` is what the reader of the stream
 /// made of it: for most probes, the captured bytes.
 #[derive(Debug)]
-struct ProbeRun<T = Vec<u8>> {
-    end: ProbeEnd,
-    stdout: T,
-    stderr: Vec<u8>,
+pub(super) struct ProbeRun<T = Vec<u8>> {
+    pub(super) end: ProbeEnd,
+    pub(super) stdout: T,
+    pub(super) stderr: Vec<u8>,
 }
 
 /// How one `ffprobe` run ended.
 #[derive(Debug, Clone, Copy)]
-enum ProbeEnd {
+pub(super) enum ProbeEnd {
     /// The process ended on its own.
     Exited(ProbeExit),
     /// The process was still running at the deadline and was killed.
@@ -656,7 +653,7 @@ enum ProbeEnd {
 
 /// The exit status of an `ffprobe` that ended on its own.
 #[derive(Debug, Clone, Copy)]
-struct ProbeExit {
+pub(super) struct ProbeExit {
     code: Option<i32>,
     success: bool,
 }
@@ -1594,7 +1591,7 @@ struct RangeRun {
 /// ranges of two runs do not overlap, and a file in which each run would read from the start has
 /// one range ([`AudioGapRead::ranges`]). So each run reads the head of the file and about its own
 /// range.
-const RANGE_READ_WORKERS: usize = 8;
+pub(super) const RANGE_READ_WORKERS: usize = 8;
 
 /// Join the answers of the runs of [`probe_audio_gaps`] in the order of the ranges.
 ///
@@ -1736,7 +1733,7 @@ impl Drop for FailOnPanic<'_> {
 /// start answers `None`. A run that works already ends as `run` decides: a probe run reads
 /// `cancel` too. `run` also gets a flag that is set after an `Err` or a panic, and a probe run ends
 /// at once then. A panic of a run reaches the caller when every worker has stopped.
-fn run_in_order<J: Sync, T: Send, E: Send>(
+pub(super) fn run_in_order<J: Sync, T: Send, E: Send>(
     jobs: &[J],
     workers: usize,
     cancel: &AtomicBool,
@@ -1834,7 +1831,7 @@ pub fn probe_slice_start(
     arguments.extend([
         OsStr::new("-show_entries"),
         OsStr::new(
-            "frame=media_type,stream_index,pts_time,nb_samples,width,height\
+            "frame=media_type,stream_index,best_effort_timestamp_time,nb_samples,width,height\
              :stream=index,codec_type,sample_rate",
         ),
         OsStr::new("-read_intervals"),
@@ -1859,9 +1856,9 @@ pub fn probe_slice_start(
 }
 
 /// Read the answer of [`probe_slice_start`]. FFprobe writes the fields of a frame in its own
-/// order: the media type, the stream, the time, and then the width and the height of a video
-/// frame, or the samples of an audio frame. Behind the frames, it writes a line for each stream:
-/// the index, the media type, and the sample rate of an audio stream.
+/// order: the media type, the stream, the best time that it knows, and then the width and the height
+/// of a video frame, or the samples of an audio frame. Behind the frames, it writes a line for each
+/// stream: the index, the media type, and the sample rate of an audio stream.
 fn parse_slice_start(
     csv: &[u8],
     video_stream: u32,
@@ -1897,7 +1894,7 @@ fn parse_slice_start(
                     "N/A" => None,
                     text => Some(
                         Rational::from_decimal_str(text)
-                            .ok_or_else(|| invalid_frames("a pts_time is not a decimal"))?,
+                            .ok_or_else(|| invalid_frames("a time is not a decimal"))?,
                     ),
                 };
                 let nb_samples = field(3)
@@ -1986,7 +1983,7 @@ pub(super) fn joined_ranges(
 }
 
 /// [`joined_ranges`] with a mark for each range. A joined range has the smallest mark of its ranges.
-fn join_ranges<Mark: Ord>(
+pub(super) fn join_ranges<Mark: Ord>(
     ranges: impl Iterator<Item = (Option<Rational>, Rational, Mark)>,
 ) -> Vec<(Option<Rational>, Rational, Mark)> {
     let mut sorted: Vec<(Option<Rational>, Rational, Mark)> = ranges.collect();
@@ -2533,7 +2530,11 @@ fn finish_probe_run_with<T>(
 
 /// The stderr of a run that ended with an answer, or the failure that its end reports. A refused
 /// answer is one too: what the reader returned holds the reason.
-fn answered(end: ProbeEnd, stderr: Vec<u8>, timeout: Duration) -> Result<Vec<u8>, ProbeError> {
+pub(super) fn answered(
+    end: ProbeEnd,
+    stderr: Vec<u8>,
+    timeout: Duration,
+) -> Result<Vec<u8>, ProbeError> {
     match end {
         ProbeEnd::Exited(ProbeExit { success: true, .. }) | ProbeEnd::Refused => Ok(stderr),
         ProbeEnd::Exited(ProbeExit { code, .. }) => Err(ProbeError::ProcessFailed { code, stderr }),
@@ -2542,8 +2543,8 @@ fn answered(end: ProbeEnd, stderr: Vec<u8>, timeout: Duration) -> Result<Vec<u8>
     }
 }
 
-/// [`run_probe_process_with`] with a capture of stdout, which is how every probe but
-/// [`probe_audio_gaps`] reads its answer.
+/// [`run_probe_process_with`] with a capture of stdout, which is how every probe reads its answer but
+/// [`probe_audio_gaps`] and those of [`super::pictures`].
 fn run_probe_process(
     program: &Path,
     args: &[&OsStr],
@@ -2594,7 +2595,7 @@ fn run_probe_process(
 /// `read_stdout` runs on the drain thread of stdout and must read the pipe to its end, for the
 /// reason above. It gets a flag too. When it sets that flag, or panics, the run ends the child in
 /// the same way and reports [`ProbeEnd::Refused`]. The run has no `stdout` after a panic.
-fn run_probe_process_with<T: Send + 'static>(
+pub(super) fn run_probe_process_with<T: Send + 'static>(
     program: &Path,
     args: &[&OsStr],
     timeout: Duration,
@@ -3293,7 +3294,7 @@ fn optional_positive_rational(value: Option<&str>) -> Option<Rational> {
 /// Parse a `sample_aspect_ratio` as ffprobe writes it, `64:45`. ffprobe writes `0:1` and `N/A`
 /// for a stream that does not say, and both read as `None`, as any part that is not a positive
 /// integer does.
-fn parse_sample_aspect_ratio(value: Option<&str>) -> Option<Rational> {
+pub(super) fn parse_sample_aspect_ratio(value: Option<&str>) -> Option<Rational> {
     let (numerator, denominator) = value?.trim().split_once(':')?;
     let numerator: i64 = numerator.trim().parse().ok()?;
     let denominator: i64 = denominator.trim().parse().ok()?;

@@ -197,11 +197,107 @@ pub struct ConfigScan {
 /// the first frame of their kind ([`FlvSource::configs_behind`]).
 pub type ConfigsBehind = BTreeMap<u64, BTreeMap<TagKind, ConfigTag>>;
 
-/// A tag that a walk behind the start of a slice read ([`FlvSource::configs_behind`]).
+/// A tag that a walk behind the start of a slice read ([`FlvSource::configs_behind`],
+/// [`FlvSource::video_walk`]).
 struct WalkedTag {
     tag: scan::Tag,
     /// The whole tag, when it is a configuration.
     config: Option<ConfigTag>,
+}
+
+/// What a walk of the video tags of an export found ([`FlvSource::video_walk`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoWalk {
+    /// True when the tags prove that all pictures have the format of the first one of the file.
+    /// False does not say that a format changes.
+    pub steady: bool,
+    /// For each range, the presentation time in milliseconds of the keyframe that ended its walk, or
+    /// `None` when a damaged tag or the end of the file came first.
+    pub ends: Vec<Option<i64>>,
+}
+
+/// What the walks of one [`FlvSource::video_walk`] know together.
+struct WalkState {
+    /// The offset of the next tag.
+    position: u64,
+    /// [`VideoWalk::steady`] for the tags up to there.
+    steady: bool,
+    /// The video configuration in force there.
+    in_force: Option<ConfigTag>,
+}
+
+/// What a walk knows about the parameter sets that a decoder of a file has at a place in it
+/// ([`FlvSource::proven_heads`]).
+#[derive(Default)]
+struct DecoderSets {
+    /// The keys of all sets up to there. A decoder keeps the sets of an earlier configuration.
+    keys: BTreeSet<tag::SetKey>,
+    /// The form of the frames behind the last configuration.
+    form: Option<tag::UnitForm>,
+    /// The sets of the last configuration, while the decoder has these sets and no other ones.
+    config: Option<tag::KeyedSets>,
+    /// The colors that one of all sets up to there names. An H.264 decoder keeps them.
+    named: tag::NamedColors,
+}
+
+impl DecoderSets {
+    /// Take the configuration `data`, or give `None` for one that this reader does not know.
+    fn pass_config(&mut self, data: &[u8]) -> Option<()> {
+        let (form, sets) = tag::keyed_sets(data)?;
+        if self.form.is_some_and(|last| last.hevc != form.hevc) {
+            return None;
+        }
+        self.form = Some(form);
+        self.pass_sets(form, &sets)?;
+        self.config = self.are_all(&sets).then_some(sets);
+        Some(())
+    }
+
+    /// Take the sets `own` of a frame, or give `None` when this reader does not know one of them.
+    fn pass_frame(&mut self, form: tag::UnitForm, own: &tag::KeyedSets) -> Option<()> {
+        self.pass_sets(form, own)?;
+        let config = self.config.take();
+        self.config = config.filter(|config| own.iter().all(|set| config.contains(set)));
+        Some(())
+    }
+
+    /// True when a decoder that starts at the last frame, with the last configuration, gets the same
+    /// sets and the same colors. `own` holds the sets of that frame.
+    fn can_start(&self, form: tag::UnitForm, own: &tag::KeyedSets) -> bool {
+        let in_force = match &self.config {
+            Some(config) => config,
+            None if self.are_all(own) => own,
+            None => return false,
+        };
+        // Such a decoder does not have the colors that only an earlier set names.
+        sequence_sets(in_force).all(|set| {
+            form.named_colors(set).is_some_and(|names| {
+                (names.range || !self.named.range) && (names.description || !self.named.description)
+            })
+        })
+    }
+
+    fn pass_sets(&mut self, form: tag::UnitForm, sets: &tag::KeyedSets) -> Option<()> {
+        self.keys.extend(sets.iter().map(|(key, _)| *key));
+        for set in sequence_sets(sets) {
+            let names = form.named_colors(set)?;
+            self.named.range |= names.range;
+            self.named.description |= names.description;
+        }
+        Some(())
+    }
+
+    /// True when a decoder that takes `sets` has these sets and no other ones.
+    fn are_all(&self, sets: &tag::KeyedSets) -> bool {
+        tag::stand_alone(sets) && sets.len() == self.keys.len()
+    }
+}
+
+/// The sequence parameter sets among `sets`.
+fn sequence_sets(sets: &tag::KeyedSets) -> impl Iterator<Item = &[u8]> {
+    let sequence = |key: &tag::SetKey| key.0 == tag::UnitRole::ParameterSet;
+    let found = sets.iter().filter(move |(key, _)| sequence(key));
+    found.map(|(_, unit)| unit.as_slice())
 }
 
 /// The heads of the slices of one source ([`FlvSource::slice_heads`]).
@@ -652,6 +748,85 @@ impl FlvSource {
         SliceHeads::from_table(&self.head, &self.knowledge().table, behind)
     }
 
+    /// The heads of the slices of `behind` ([`Self::slice_heads`]) from a walk of all tags in front of
+    /// them, or `None` when the walk does not prove that they are right (ADR 101).
+    ///
+    /// The table can know one change and not the next one, and then its last configuration is a wrong
+    /// one. A decoder can use a wrong head with no error, and then it damages the pictures. This walk
+    /// starts at the start of the file and passes each configuration.
+    ///
+    /// A stream can also change its parameter sets in a frame, with no configuration tag. A decoder of
+    /// the whole file takes all sets up to a slice. A decoder that starts there takes only the last
+    /// configuration and the sets in the first frame. So one of these two must hold a set for each
+    /// number in the file up to there, and it must stand alone ([`tag::stand_alone`]):
+    ///
+    /// - The last configuration. Then each set in a frame behind it is also one of its sets.
+    /// - The first frame of the slice.
+    ///
+    /// Both decoders then have the same sets. An H.264 decoder also keeps the colors of an earlier set
+    /// ([`tag::UnitForm::named_colors`]). So each sequence set in this group must name the colors that
+    /// an earlier set names.
+    ///
+    /// A tag that this reader does not know can hold any set, so it ends the walk without a proof.
+    ///
+    /// A slice from the first frame of the file needs no proof. The walk writes nothing to the table,
+    /// so the next export finds its heads by the same rules as before.
+    ///
+    /// # Errors
+    ///
+    /// [`FlvError::Canceled`] and [`FlvError::Io`].
+    pub fn proven_heads(
+        &self,
+        behind: &ConfigsBehind,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Option<SliceHeads>, FlvError> {
+        let mut source = self.file(cancel)?;
+        let mut table = KeyframeTable::new();
+        for config in &self.head.configs {
+            table.record_config(config.clone());
+        }
+        let mut last: BTreeMap<TagKind, ConfigTag> = BTreeMap::new();
+        let mut decoder = DecoderSets::default();
+        let mut position = self.head.first_tag_offset();
+        let first_frame = self.head.first_frame_offset;
+        for &start in behind.keys().filter(|&&start| start != first_frame) {
+            let mut proven = false;
+            while position <= start {
+                let Some(tag) = scan::read_tag(&mut source, position)? else {
+                    return Ok(None);
+                };
+                let kind = tag.header.kind;
+                if tag.role == tag::TagRole::Config {
+                    let config = scan::read_config(&mut source, &tag)?;
+                    if kind == TagKind::Video && decoder.pass_config(config.data()).is_none() {
+                        return Ok(None);
+                    }
+                    // Some recorders repeat a configuration often.
+                    if last.get(&kind).map(ConfigTag::data) != Some(config.data()) {
+                        table.record_config(config.clone());
+                        last.insert(kind, config);
+                    }
+                } else if kind == TagKind::Video && tag.role.is_frame() {
+                    let Some(form) = decoder.form else {
+                        return Ok(None);
+                    };
+                    let Some(own) = scan::sets_of_frame(&mut source, &tag, form)? else {
+                        return Ok(None);
+                    };
+                    if decoder.pass_frame(form, &own).is_none() {
+                        return Ok(None);
+                    }
+                    proven = position == start && decoder.can_start(form, &own);
+                }
+                position = tag.end();
+            }
+            if !proven {
+                return Ok(None);
+            }
+        }
+        Ok(Some(SliceHeads::from_table(&self.head, &table, behind)))
+    }
+
     /// The head bytes of a window that starts at `offset`.
     pub fn head_bytes_at(&self, offset: u64) -> Vec<u8> {
         let configs = self.configs_at(offset);
@@ -760,6 +935,75 @@ impl FlvSource {
         })
     }
 
+    /// Walk the video tags that an export passes, and tell whether they prove that its pictures have
+    /// one format (ADR 101). `ranges` holds the offset at which each slice starts, and the
+    /// presentation time in milliseconds at which the walk of the slice can end.
+    ///
+    /// The walk of a slice reads the tag headers from its start on, up to the first keyframe at or
+    /// behind that time. So it also passes a gap that a reconnect left there. The end of the file ends
+    /// the walk too. A damaged tag ends it with no proof, because FFmpeg finds the tags behind the
+    /// damage and reads on. Slices that overlap share one walk, and the walk of a later one then
+    /// starts where the earlier one ended.
+    ///
+    /// The proof ([`VideoWalk::steady`]) needs both of these:
+    ///
+    /// - Each configuration holds one sequence parameter set, and it is the one that the
+    ///   configuration at the first keyframe of the file holds. The probe reports the pictures of
+    ///   that set.
+    /// - Each sequence parameter set in front of a picture is the same one too. The walk looks at
+    ///   each frame, because a set can come some frames before the keyframe that selects it.
+    ///
+    /// The configuration at the start of a slice is the one that the table knows there. The head of
+    /// the slice holds the same one, so the decoder of the export starts with it too.
+    ///
+    /// The walk writes nothing to the table. It reads only the parts of the file near the pieces, so
+    /// it can find a change and not the next one. The head of a later slice takes the last
+    /// configuration that the table knows, and that would then be a wrong one.
+    ///
+    /// # Errors
+    ///
+    /// [`FlvError::Canceled`] and [`FlvError::Io`].
+    pub fn video_walk(
+        &self,
+        ranges: &[(u64, i64)],
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<VideoWalk, FlvError> {
+        let mut source = self.file(cancel)?;
+        let start = self.head.first_keyframe.map_or(0, |tag| tag.offset);
+        let first = self.video_config_at(start);
+        let set = first
+            .as_ref()
+            .and_then(|config| tag::only_parameter_set(config.data()));
+        let mut ends = vec![None; ranges.len()];
+        let mut order: Vec<usize> = (0..ranges.len()).collect();
+        order.sort_by_key(|&index| ranges[index]);
+        let mut state = WalkState {
+            position: 0,
+            steady: set.is_some(),
+            in_force: None,
+        };
+        for index in order {
+            let (offset, goal) = ranges[index];
+            // The walk of an earlier slice can have passed the start of this one.
+            if offset >= state.position {
+                state.position = offset;
+                state.in_force = self.video_config_at(offset);
+            }
+            ends[index] = walk_video(&mut source, &mut state, goal, set)?;
+        }
+        Ok(VideoWalk {
+            steady: state.steady,
+            ends,
+        })
+    }
+
+    /// The video configuration in force at `offset`.
+    fn video_config_at(&self, offset: u64) -> Option<ConfigTag> {
+        self.configs_at(offset)
+            .into_iter()
+            .find(|config| config.kind == TagKind::Video)
+    }
+
     /// The parts that no walk read between the start of a scan ([`scan_start`]) and `offset`. Each
     /// starts and ends at a tag boundary: at the start of the scan, at `offset`, or at an end of a
     /// walked range.
@@ -796,10 +1040,56 @@ impl FlvSource {
     }
 }
 
+/// The one sequence parameter set of `config` when it describes the same pictures as `set`.
+fn same_set<'a>(
+    config: &'a Option<ConfigTag>,
+    set: Option<tag::ParameterSet<'_>>,
+) -> Option<tag::ParameterSet<'a>> {
+    let of_config = tag::only_parameter_set(config.as_ref()?.data())?;
+    of_config.same_pictures(&set?).then_some(of_config)
+}
+
+/// The walk of one slice of [`FlvSource::video_walk`] from the tag at the position of `state`, which
+/// it leaves at the end of the last tag that it read. It clears [`WalkState::steady`] when a frame
+/// has another parameter set than `set`, or one that this reader cannot compare. The answer is the
+/// time of the keyframe that ended the walk.
+fn walk_video(
+    source: &mut dyn ByteSource,
+    state: &mut WalkState,
+    goal: i64,
+    set: Option<tag::ParameterSet<'_>>,
+) -> Result<Option<i64>, FlvError> {
+    while let Some(tag) = scan::read_tag(source, state.position)? {
+        state.position = tag.end();
+        if tag.header.kind != TagKind::Video {
+            continue;
+        }
+        if tag.role == tag::TagRole::Config {
+            state.in_force = Some(scan::read_config(source, &tag)?);
+        } else if tag.role.is_frame() {
+            if state.steady {
+                state.steady = match same_set(&state.in_force, set) {
+                    // The configuration in force gives the size of the lengths in the frame.
+                    Some(now) => scan::repeats_set(source, &tag, &now)?,
+                    None => false,
+                };
+            }
+            if tag.is_keyframe() && tag.pts() >= goal {
+                return Ok(Some(tag.pts()));
+            }
+        }
+    }
+    state.steady = state.steady && scan::reaches_end(source, state.position)?;
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flv::test_support::{recording, FlvBuilder, RecordingOptions, TestDirectory};
+    use crate::flv::test_support::{
+        avc_config_of, avc_sequence_set, avc_set, recording, sized_units, FlvBuilder,
+        RecordingOptions, TestDirectory,
+    };
     use std::cell::Cell;
 
     fn write(dir: &TestDirectory, bytes: &[u8]) -> PathBuf {
@@ -1635,5 +1925,421 @@ mod tests {
         ));
         let short = write(&dir, b"FL");
         assert!(!has_signature(&short).unwrap());
+    }
+
+    /// A recording of 20 s with a keyframe each second, and the offset of each keyframe. `config`
+    /// gives the data of the configuration in front of the keyframe with that number, and `sets` the
+    /// parameter sets in it.
+    fn recording_of_sets(
+        config: impl Fn(u32) -> Option<Vec<u8>>,
+        sets: impl Fn(u32) -> Vec<Vec<u8>>,
+    ) -> (Vec<u8>, Vec<u64>) {
+        recording_with_units(config, sets, |_| Vec::new())
+    }
+
+    /// [`recording_of_sets`], where `early` gives the units in front of the last picture of each
+    /// second, which is no keyframe.
+    fn recording_with_units(
+        config: impl Fn(u32) -> Option<Vec<u8>>,
+        sets: impl Fn(u32) -> Vec<Vec<u8>>,
+        early: impl Fn(u32) -> Vec<Vec<u8>>,
+    ) -> (Vec<u8>, Vec<u64>) {
+        let mut builder = FlvBuilder::new(true, true);
+        let mut keys = Vec::new();
+        for second in 0..20 {
+            if let Some(data) = config(second) {
+                builder.tag(9, second * 1000, &data);
+            }
+            let sets = sets(second);
+            let mut units: Vec<&[u8]> = sets.iter().map(Vec::as_slice).collect();
+            units.push(&[0x65, 1, 2, 3, 4, 5]);
+            let units = sized_units(4, &units);
+            keys.push(builder.video_units(second * 1000, true, 0, &units));
+            builder.audio(second * 1000, 80);
+            for frame in 1..4 {
+                let early = if frame == 3 {
+                    early(second)
+                } else {
+                    Vec::new()
+                };
+                let mut units: Vec<&[u8]> = early.iter().map(Vec::as_slice).collect();
+                units.push(&[0x41, 7, 7]);
+                let units = sized_units(4, &units);
+                builder.video_units(second * 1000 + frame * 250, false, 0, &units);
+            }
+        }
+        (builder.finish(), keys)
+    }
+
+    /// The walk of `ranges`, each the number of a keyframe and a time in seconds. The table knows the
+    /// configurations in front of each range, as behind the check of its slice.
+    fn walk_of(bytes: &[u8], keys: &[u64], ranges: &[(usize, i64)]) -> VideoWalk {
+        let dir = TestDirectory::new();
+        let source = FlvSource::open(&write(&dir, bytes), None).unwrap();
+        let ranges: Vec<(u64, i64)> = ranges
+            .iter()
+            .map(|&(key, goal)| (keys[key], goal * 1000))
+            .collect();
+        for (offset, _) in &ranges {
+            source.rescan_configs(*offset, None).unwrap();
+        }
+        source.video_walk(&ranges, None).unwrap()
+    }
+
+    #[test]
+    fn a_walk_that_a_damaged_tag_ends_proves_nothing() {
+        let one = avc_config_of(4, &[&avc_set(1)]);
+        let first = |second: u32| (second == 0).then(|| one.clone());
+        let (whole, keys) = recording_of_sets(first, |_| Vec::new());
+        let walk = |bytes: &[u8], goal: i64| {
+            let dir = TestDirectory::new();
+            let source = FlvSource::open(&write(&dir, bytes), None).unwrap();
+            let walk = source.video_walk(&[(keys[0], goal * 1000)], None).unwrap();
+            (walk.steady, walk.ends[0])
+        };
+        assert_eq!(walk(&whole, 5), (true, Some(5_000)));
+        assert_eq!(walk(&whole, 30), (true, None));
+        // The recorder stopped inside the last tag.
+        assert_eq!(walk(&whole[..whole.len() - 7], 30), (true, None));
+        // No tag has the type 0.
+        let mut damaged = whole.clone();
+        damaged[usize::try_from(keys[10]).unwrap()] = 0;
+        assert_eq!(walk(&damaged, 5), (true, Some(5_000)));
+        assert_eq!(walk(&damaged, 15), (false, None));
+    }
+
+    #[test]
+    fn a_walk_tells_the_reader_nothing() {
+        // Each second has a configuration of its own.
+        let (bytes, keys) = recording_of_sets(
+            |second| Some(avc_config_of(4, &[&sequence_set(0, second + 1)])),
+            |_| Vec::new(),
+        );
+        let dir = TestDirectory::new();
+        let source = FlvSource::open(&write(&dir, &bytes), None).unwrap();
+        source.take_changed();
+        let before = source.configs_at(u64::MAX);
+        let walk = source.video_walk(&[(keys[0], 15_000)], None).unwrap();
+        assert!(!walk.steady);
+        let slices = ConfigsBehind::from([(keys[14], BTreeMap::new())]);
+        assert!(source.proven_heads(&slices, None).unwrap().is_some());
+        assert_eq!(source.configs_at(u64::MAX), before);
+        assert!(source.take_changed().is_none());
+        // A later scan skips no part that only these walks read.
+        let scan = source.scan_configs(&BTreeSet::from([keys[14]]), &[TagKind::Video], None);
+        assert_eq!(scan.unwrap().found, 14);
+    }
+
+    /// The data of the video configuration in the proven head of a slice from each keyframe of
+    /// `starts`, or `None` without a proof.
+    fn proven_configs(bytes: &[u8], starts: &[u64]) -> Option<Vec<Vec<u8>>> {
+        let dir = TestDirectory::new();
+        let source = FlvSource::open(&write(&dir, bytes), None).unwrap();
+        let behind = starts.iter().map(|&start| (start, BTreeMap::new()));
+        let heads = source.proven_heads(&behind.collect(), None).unwrap()?;
+        let config = |start: &u64| {
+            let head = &heads.by_offset[start];
+            head.configs[&TagKind::Video].data().to_vec()
+        };
+        Some(starts.iter().map(config).collect())
+    }
+
+    #[test]
+    fn a_proven_head_has_the_configuration_in_front_of_its_slice() {
+        let configs: Vec<Vec<u8>> = [1, 2]
+            .map(|columns| avc_config_of(4, &[&sequence_set(0, columns)]))
+            .into();
+        let (first, second) = (&configs[0], &configs[1]);
+        // A change, and a change back. The reader knows none of them.
+        let changes = |at: u32| match at {
+            0 | 10 => Some(first.clone()),
+            4 => Some(second.clone()),
+            _ => None,
+        };
+        // Each keyframe repeats the sets of its configuration.
+        let repeated = |at: u32| {
+            let set = sequence_set(0, if (4..10).contains(&at) { 2 } else { 1 });
+            vec![set, vec![0x68, 0xEE]]
+        };
+        for (bytes, keys) in [
+            recording_of_sets(changes, |_| Vec::new()),
+            recording_of_sets(changes, repeated),
+        ] {
+            let found = proven_configs(&bytes, &[keys[0], keys[3], keys[4], keys[6], keys[12]]);
+            let wanted = [first, first, second, second, first].map(Vec::clone);
+            assert_eq!(found, Some(wanted.to_vec()));
+            // No tag starts there.
+            assert_eq!(proven_configs(&bytes, &[keys[6] + 1]), None);
+            // A damaged tag hides what comes behind it.
+            let mut damaged = bytes.clone();
+            damaged[keys[5] as usize - 1] ^= 0xFF;
+            assert_eq!(proven_configs(&damaged, &[keys[6]]), None);
+            assert!(proven_configs(&damaged, &[keys[3]]).is_some());
+        }
+    }
+
+    #[test]
+    fn a_head_has_no_proof_behind_a_parameter_set_that_the_slice_does_not_get() {
+        // A sequence set and a picture set with the number 0 or 1, and with other data for each
+        // `marker`.
+        let set = |number: u32, marker: u32| sequence_set(number, marker);
+        let picture_set = |number: u8, marker: u8| {
+            let number = [0x80, 0x40][usize::from(number)];
+            vec![0x68, number | marker]
+        };
+        // The configuration holds the picture set `[0x68, 0xEE]`, with the number 0.
+        let config = avc_config_of(4, &[&set(0, 1)]);
+        let start = |at: u32| (at == 0).then(|| config.clone());
+        // The sets in the keyframe at 8 s, those in the one at 12 s, and whether slices from 8 s, 9 s
+        // and 12 s have a proof.
+        for (at_8, at_12, proven) in [
+            (vec![set(0, 1)], vec![], [true; 3]),
+            // Both kinds must come, because a picture set belongs to one sequence set.
+            (vec![set(0, 2)], vec![], [false; 3]),
+            (vec![picture_set(0, 2)], vec![], [false; 3]),
+            (
+                vec![set(0, 2), picture_set(0, 2)],
+                vec![set(0, 3), picture_set(0, 3)],
+                [true, false, true],
+            ),
+            (
+                vec![set(0, 2), picture_set(0, 2)],
+                vec![set(0, 2)],
+                [true, false, false],
+            ),
+            // The keyframe at 12 s has both kinds, with another number.
+            (
+                vec![picture_set(0, 2)],
+                vec![set(1, 2), picture_set(1, 2)],
+                [false; 3],
+            ),
+            (
+                vec![set(1, 2), picture_set(1, 2)],
+                vec![set(0, 2), set(1, 2), picture_set(0, 2), picture_set(1, 2)],
+                [false, false, true],
+            ),
+            // The picture set belongs to the sequence set in front of it.
+            (
+                vec![picture_set(0, 2), set(0, 2)],
+                vec![set(0, 2), picture_set(0, 2)],
+                [false, false, true],
+            ),
+            // The last set is that of the configuration, but the picture set belongs to another one.
+            (
+                vec![set(0, 2), vec![0x68, 0xEE], set(0, 1)],
+                vec![set(0, 1)],
+                [false; 3],
+            ),
+            // The change goes back.
+            (vec![set(0, 2)], vec![set(0, 1)], [false; 3]),
+        ] {
+            let sets = |at: u32| match at {
+                8 => at_8.clone(),
+                12 => at_12.clone(),
+                _ => Vec::new(),
+            };
+            let (bytes, keys) = recording_of_sets(start, sets);
+            let name = format!("{at_8:?} {at_12:?}");
+            assert!(proven_configs(&bytes, &[keys[7]]).is_some());
+            for (second, proven) in [8, 9, 12].into_iter().zip(proven) {
+                let found = proven_configs(&bytes, &[keys[second]]).is_some();
+                assert_eq!(found, proven, "{name} {second}");
+            }
+            let both = proven_configs(&bytes, &[keys[7], keys[9]]);
+            assert_eq!(both.is_some(), proven[1], "{name}");
+            // A later configuration is in force again, when it has each number.
+            let twice = |at: u32| at.is_multiple_of(10).then(|| config.clone());
+            let (bytes, keys) = recording_of_sets(twice, sets);
+            let same_numbers = !at_8.contains(&set(1, 2)) && !at_8.contains(&picture_set(1, 2));
+            let found = proven_configs(&bytes, &[keys[11]]).is_some();
+            assert_eq!(found, same_numbers, "{name}");
+        }
+        // A set in a frame that is no keyframe.
+        let early = |at: u32| if at == 8 { vec![set(0, 2)] } else { Vec::new() };
+        let (bytes, keys) = recording_with_units(start, |_| Vec::new(), early);
+        assert!(proven_configs(&bytes, &[keys[8]]).is_some());
+        assert_eq!(proven_configs(&bytes, &[keys[9]]), None);
+        // The sets of a later configuration have another number, and a decoder keeps the first ones.
+        let other = avc_config_of(4, &[&set(1, 1)]);
+        let both = avc_config_of(4, &[&set(0, 1), &set(1, 1)]);
+        for (second, proven) in [(&other, false), (&both, true)] {
+            let configs = |at: u32| match at {
+                0 => Some(config.clone()),
+                4 => Some(second.clone()),
+                _ => None,
+            };
+            let (bytes, keys) = recording_of_sets(configs, |_| Vec::new());
+            assert!(proven_configs(&bytes, &[keys[3]]).is_some());
+            assert_eq!(proven_configs(&bytes, &[keys[6]]).is_some(), proven);
+        }
+        // A configuration with two sets of one number.
+        let double = avc_config_of(4, &[&set(0, 1), &set(0, 2)]);
+        let configs = |at: u32| (at == 0).then(|| double.clone());
+        let (bytes, keys) = recording_of_sets(configs, |_| Vec::new());
+        assert_eq!(proven_configs(&bytes, &[keys[3]]), None);
+        // A picture set without its number, in front of another configuration.
+        let damaged = |at: u32| {
+            if at == 4 {
+                vec![vec![0x68]]
+            } else {
+                Vec::new()
+            }
+        };
+        let twice = |at: u32| at.is_multiple_of(10).then(|| config.clone());
+        let (bytes, keys) = recording_of_sets(twice, damaged);
+        assert!(proven_configs(&bytes, &[keys[3]]).is_some());
+        assert_eq!(proven_configs(&bytes, &[keys[12]]), None);
+        // Without a configuration that this reader knows, no set can be compared.
+        let (bytes, keys) = recording_of_sets(
+            |at| (at == 0).then(|| vec![0x17, 0, 0, 0, 0, 9]),
+            |_| Vec::new(),
+        );
+        assert_eq!(proven_configs(&bytes, &[keys[9]]), None);
+        assert!(proven_configs(&bytes, &[keys[0]]).is_some());
+    }
+
+    #[test]
+    fn a_walk_for_the_heads_ends_at_a_configuration_of_another_codec() {
+        let avc = avc_config_of(4, &[&sequence_set(0, 1)]);
+        // An HEVC record without a unit.
+        let mut hevc = vec![0x1C, 0, 0, 0, 0, 1];
+        hevc.extend([0; 20]);
+        hevc.extend([0xFF, 0]);
+        for (first, second) in [(&avc, &hevc), (&hevc, &avc)] {
+            let mut decoder = DecoderSets::default();
+            assert!(decoder.pass_config(first).is_some());
+            assert!(decoder.pass_config(first).is_some());
+            assert!(decoder.pass_config(second).is_none());
+        }
+    }
+
+    #[test]
+    fn a_head_has_no_proof_when_only_an_earlier_set_names_the_colors() {
+        let names = |range, description| tag::NamedColors { range, description };
+        let (none, range, all) = (names(false, false), names(true, false), names(true, true));
+        let config = |names| avc_config_of(4, &[&avc_sequence_set(0, 1, names)]);
+        for (first, second, proven) in [
+            (none, none, true),
+            (range, none, false),
+            (all, none, false),
+            (all, range, false),
+            (all, all, true),
+            // A later set can name more.
+            (none, all, true),
+            (range, all, true),
+        ] {
+            let configs = |at: u32| match at {
+                0 => Some(config(first)),
+                4 => Some(config(second)),
+                _ => None,
+            };
+            let (bytes, keys) = recording_of_sets(configs, |_| Vec::new());
+            let found = proven_configs(&bytes, &[keys[6]]).is_some();
+            assert_eq!(found, proven, "{first:?} {second:?}");
+            // The change is in a keyframe.
+            let start = |at: u32| (at == 0).then(|| config(first));
+            let sets = |at: u32| match at {
+                4.. => vec![avc_sequence_set(0, 1, second), vec![0x68, 0xEE]],
+                _ => Vec::new(),
+            };
+            let (bytes, keys) = recording_of_sets(start, sets);
+            let found = proven_configs(&bytes, &[keys[6]]).is_some();
+            assert_eq!(found, proven, "{first:?} {second:?}");
+        }
+        // One of two sets in force names nothing.
+        let both = avc_config_of(
+            4,
+            &[&avc_sequence_set(0, 1, all), &avc_sequence_set(1, 1, none)],
+        );
+        let (bytes, keys) = recording_of_sets(|at| (at == 0).then(|| both.clone()), |_| Vec::new());
+        assert_eq!(proven_configs(&bytes, &[keys[3]]), None);
+        // This reader cannot read the first set, which can name colors.
+        let damaged = avc_config_of(4, &[&avc_set(0x81)]);
+        let configs = |at: u32| match at {
+            0 => Some(damaged.clone()),
+            4 => Some(config(none)),
+            _ => None,
+        };
+        let (bytes, keys) = recording_of_sets(configs, |_| Vec::new());
+        assert_eq!(proven_configs(&bytes, &[keys[3]]), None);
+        assert_eq!(proven_configs(&bytes, &[keys[6]]), None);
+    }
+
+    /// A sequence set that names no colors.
+    fn sequence_set(number: u32, columns: u32) -> Vec<u8> {
+        avc_sequence_set(number, columns, tag::NamedColors::default())
+    }
+
+    #[test]
+    fn a_walk_proves_one_picture_format_only_for_one_and_the_same_parameter_set() {
+        let one = |marker: u8| avc_config_of(4, &[&avc_set(marker)]);
+        let first = |second: u32| (second == 0).then(|| one(1));
+        let none = |_| Vec::new();
+        let steady = |(bytes, keys): (Vec<u8>, Vec<u64>), ranges: &[(usize, i64)]| {
+            walk_of(&bytes, &keys, ranges).steady
+        };
+        let all = &[(0, 19)][..];
+        assert!(steady(recording_of_sets(first, none), all));
+        // An encoder can repeat the set in each keyframe, and a recorder the configuration.
+        assert!(steady(recording_of_sets(first, |_| vec![avc_set(1)]), all));
+        assert!(steady(recording_of_sets(|_| Some(one(1)), none), all));
+
+        // Another configuration at 10 s, and one that holds the same set beside another one.
+        for later in [one(2), avc_config_of(4, &[&avc_set(1), &avc_set(2)])] {
+            let changed = |second| match second {
+                0 => Some(one(1)),
+                10 => Some(later.clone()),
+                _ => None,
+            };
+            let recording = || recording_of_sets(changed, none);
+            assert!(!steady(recording(), all));
+            // The walk ends at the first keyframe at or behind its goal.
+            assert!(steady(recording(), &[(0, 9)]));
+            assert!(!steady(recording(), &[(0, 10)]));
+            // A slice behind the change differs from the start of the file.
+            assert!(!steady(recording(), &[(12, 15)]));
+            assert!(!steady(recording(), &[(0, 5), (12, 15)]));
+            assert!(steady(recording(), &[(0, 5), (2, 7)]));
+        }
+        // Another set inside a keyframe alone.
+        let sets = |second| vec![avc_set(if second < 10 { 1 } else { 2 })];
+        assert!(!steady(recording_of_sets(first, sets), all));
+        assert!(steady(recording_of_sets(first, sets), &[(0, 9)]));
+        // Another set in front of a picture that is no keyframe. A later keyframe can select it.
+        let early = |second| match second {
+            9 => vec![avc_set(2)],
+            _ => vec![avc_set(1)],
+        };
+        assert!(!steady(recording_with_units(first, none, early), all));
+        assert!(steady(recording_with_units(first, none, early), &[(0, 9)]));
+        // A first configuration with two sets proves nothing, and neither does one of a codec that
+        // this reader does not know.
+        let two =
+            |second: u32| (second == 0).then(|| avc_config_of(4, &[&avc_set(1), &avc_set(1)]));
+        assert!(!steady(recording_of_sets(two, none), all));
+        let unknown = |second: u32| (second == 0).then(|| vec![0x90, b'a', b'v', b'0', b'1', 0x81]);
+        assert!(!steady(recording_of_sets(unknown, none), all));
+    }
+
+    #[test]
+    fn a_walk_gives_the_keyframe_that_ended_it_for_each_range_in_the_order_of_the_ranges() {
+        let first = |second: u32| (second == 0).then(|| avc_config_of(4, &[&avc_set(1)]));
+        let (bytes, keys) = recording_of_sets(first, |_| Vec::new());
+        let walk = walk_of(
+            &bytes,
+            &keys,
+            &[(12, 15), (0, 3), (1, 5), (17, 30), (13, 14)],
+        );
+        // The last range starts inside the first one, so its walk starts where that one ended.
+        let ends = [Some(15_000), Some(3_000), Some(5_000), None, Some(16_000)];
+        assert_eq!(walk.ends, ends);
+        assert!(walk.steady);
+
+        // A cancel ends the walk.
+        let dir = TestDirectory::new();
+        let source = FlvSource::open(&write(&dir, &bytes), None).unwrap();
+        let flag = Arc::new(AtomicBool::new(true));
+        let walk = source.video_walk(&[(keys[0], 19_000)], Some(flag));
+        assert!(matches!(walk, Err(FlvError::Canceled)));
     }
 }

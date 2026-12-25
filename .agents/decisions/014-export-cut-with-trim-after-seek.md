@@ -4,7 +4,7 @@
 - Date: 2026-09-04
 - Deciders: capric98
 - Amended by: ADR 023, ADR 036, ADR 040, ADR 043, ADR 046, ADR 048, ADR 053, ADR 054, ADR 055,
-  ADR 068, ADR 096, ADR 098, ADR 099, ADR 100
+  ADR 068, ADR 096, ADR 098, ADR 099, ADR 100, ADR 101
 
 ## Context
 
@@ -648,6 +648,9 @@ change. ADR 046 lists the cases where an FLV input keeps `-ss`. The preview uses
 directory of `head.flv`, and the command names it by its file name. An FLV input is still longer
 than a seeked input, so fewer segments keep one input each before the renderer opens one input.
 ADR 046 gives the counts. The single input fits at the cap of 100 segments.
+
+(Changed on 2026-12-25.) When the pictures of a source change their size, each of its inputs in the
+encoder gets the option `-reinit_filter:<videoStreamIndex> 0` (ADR 101). FFmpeg then keeps the graph.
 
 ### The command
 

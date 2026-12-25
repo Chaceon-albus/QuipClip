@@ -4,6 +4,7 @@
 - Date: 2026-12-24
 - Deciders: capric98
 - Amends: ADR 014, ADR 016, ADR 043, ADR 053, ADR 069, ADR 096
+- Amended by: ADR 101
 
 ## Context
 
@@ -212,6 +213,16 @@ not in the file.
   point to a picture.
 - A piece across a change of the picture size or of the pixel format normally still fails. Short pieces beside such a
   change can still pass with moved sound (measurement 6). A fix must keep the main graph from seeing the change.
+  (Changed on 2026-12-25, ADR 101.) When QuipClip finds a change of the picture size or of the sample aspect ratio in
+  a source, FFmpeg keeps the graph for that source. The exports of measurement 6 ran again with both records, with
+  versions 4.4, 6.1, 7.1 and 9.1. Those with a change of the size had the planned count, and the sound of their later
+  pieces was at -16 ms to +4 ms, as with one size. Those with a change of the pixel format had the same results as
+  with this record alone. 176 more exports read files that stopped two times, and went on with another size each time.
+  Some pieces started or ended in a stop. With each version, all had the expected pictures, and the sound was at
+  -13.3 ms to +13.3 ms. With this record alone and version 9.1, 160 of them failed, and the other 16 showed damaged
+  pictures. The first two sentences stay true for each source in which QuipClip finds no such change. That includes a
+  source that changes only its pixel format, a source whose change of the size QuipClip does not find, and the sources
+  that ADR 101 does not read.
 - A lost picture inside a piece is not found: the picture in front of it stays on screen. This is as before. With the
   lead, this is now also true for the picture at the In point. Before, a piece of one picture failed then.
 - A piece shorter than half an output frame has audio but no picture when another piece has pictures.

@@ -57,7 +57,7 @@ use super::front_graph::{front_graph_name, DROP_CALCULATED_TIMES, FRONT_GRAPH_FL
 use super::graph::{build_filter_graph, build_video_graph, input_layout};
 use super::graph_file::GraphFile;
 use super::inputs::InputAssignment;
-use super::{CopiedAudio, ExportPlan, PlannedAudio, PlannedVideo};
+use super::{CopiedAudio, ExportPlan, PlannedAudio, PlannedVideo, SourceFit};
 use crate::settings::{Container, OptionStream, PresetOption, Quality, QualityKind};
 use crate::time::Rational;
 use std::path::Path;
@@ -162,26 +162,66 @@ pub const COMMAND_LINE_BUDGET: usize = UNIX_COMMAND_LINE_BUDGET;
 /// platform, with a detail that names both lengths.
 ///
 /// The inputs of a command come from [`super::inputs::assign_inputs`], and the tests of this
-/// module prove that the widest command of every assignment fits the Windows budget, so this never
-/// refuses a command of a plan that [`super::plan::build_plan`] made. It is the guard of ADR 055
-/// for what the tests cannot see: a command that does not start must fail with a cause, not with
-/// an error of the operating system. `commands::export` reports the refusal as
-/// `ffmpegSpawnFailed` with this detail.
+/// module prove that the widest command of every assignment fits the Windows budget, with paths of
+/// at most `MAX_PATH` characters. So this refuses a command with many inputs and longer paths. It
+/// also refuses one with about [`super::inputs::MAX_EXPORT_INPUTS`] inputs, most of them of FLV
+/// files above 10 TB whose picture size changes (ADR 101). It is the guard of ADR 055 for what the
+/// tests cannot see. A command that does not start must fail with a cause, not with an error of the
+/// operating system. `commands::export` reports the refusal as `ffmpegSpawnFailed` with this detail.
+///
+/// Windows counts the characters of a command line, and macOS counts its bytes ([`Unit`]).
 ///
 /// # Errors
 ///
 /// The detail, when the command is too long.
 pub fn check_command_line(arguments: &[String]) -> Result<(), String> {
-    check_command_line_within(arguments, COMMAND_LINE_BUDGET)
+    let unit = if cfg!(windows) {
+        Unit::Characters
+    } else {
+        Unit::Bytes
+    };
+    check_command_line_within(arguments, COMMAND_LINE_BUDGET, unit)
 }
 
-/// [`check_command_line`] against an explicit budget, so a test can ask the question with a
-/// small one.
-fn check_command_line_within(arguments: &[String], budget: usize) -> Result<(), String> {
-    let length = command_line_length(arguments);
+/// What a platform counts in a command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unit {
+    /// The UTF-16 code units of Windows. A path of `MAX_PATH` characters has that many of them in
+    /// each language, and up to three times as many bytes.
+    Characters,
+    /// The bytes of macOS.
+    Bytes,
+}
+
+impl Unit {
+    /// The length of `arguments` on a command line, with [`ARGUMENT_OVERHEAD_BYTES`] for each. The
+    /// characters of the overhead have one byte.
+    fn length(self, arguments: &[String]) -> usize {
+        match self {
+            Self::Characters => arguments
+                .iter()
+                .map(|argument| argument.encode_utf16().count() + ARGUMENT_OVERHEAD_BYTES)
+                .sum(),
+            Self::Bytes => command_line_length(arguments),
+        }
+    }
+}
+
+/// [`check_command_line`] against an explicit budget and unit, so a test can ask the question with a
+/// small budget, and for the other platform.
+fn check_command_line_within(
+    arguments: &[String],
+    budget: usize,
+    unit: Unit,
+) -> Result<(), String> {
+    let length = unit.length(arguments);
     if length > budget {
+        let unit = match unit {
+            Unit::Characters => "characters",
+            Unit::Bytes => "bytes",
+        };
         return Err(format!(
-            "the command line needs {length} bytes, over the budget of {budget}"
+            "the command line needs {length} {unit}, over the budget of {budget}"
         ));
     }
     Ok(())
@@ -203,10 +243,8 @@ pub fn encoder_graph(plan: &ExportPlan, inputs: &InputAssignment) -> String {
 
 /// The number of bytes an assembled argument vector occupies on a command line.
 ///
-/// Byte length, not character count, is the conservative measure of the two: Windows counts
-/// UTF-16 code units, and no character encodes to fewer UTF-8 bytes than it does UTF-16 units,
-/// so a non-ASCII path can only make this estimate larger than the real command line, never
-/// smaller.
+/// For a command in ASCII, this is also the number of characters that Windows counts ([`Unit`]). For
+/// another one, Windows counts fewer.
 pub(crate) fn command_line_length(arguments: &[String]) -> usize {
     arguments
         .iter()
@@ -318,7 +356,12 @@ pub fn build_arguments(
         "the copy of an export without video has no graph; build_copy_arguments writes it"
     );
 
-    let inputs = push_inputs(&mut arguments, plan, inputs, plan.video.is_some());
+    let reads = if plan.video.is_some() {
+        InputReads::Video
+    } else {
+        InputReads::Audio
+    };
+    let inputs = push_inputs(&mut arguments, plan, inputs, reads);
     // The audio of an export whose audio has its own process arrives as a WAV stream on stdin
     // (ADR 043), and copied packets arrive as a NUT stream (ADR 048). The pipe follows the inputs
     // of the source, so the graph's input numbers do not move. `-f` is necessary: a pipe has no
@@ -494,7 +537,7 @@ fn audio_pipe_arguments(
         .map(|flag| (*flag).to_owned())
         .collect();
     arguments.push("-copyts".to_owned());
-    push_inputs(&mut arguments, plan, inputs, false);
+    push_inputs(&mut arguments, plan, inputs, InputReads::Audio);
     push_pair(&mut arguments, graph.option.flag(), graph.name);
     push_pair(&mut arguments, "-map", "[a]");
     // No metadata of the source in the WAV header. FFmpeg writes the metadata of the first input,
@@ -652,7 +695,7 @@ pub fn build_copy_arguments(plan: &ExportPlan, output: CopyOutput<'_>) -> Option
         &mut arguments,
         plan,
         &InputAssignment::one_per_piece(&sources),
-        true,
+        InputReads::Copy,
     );
     push_pair(
         &mut arguments,
@@ -711,11 +754,27 @@ fn push_copy_codec(arguments: &mut Vec<String>, copied: &CopiedAudio) {
     }
 }
 
+/// What a command takes from its inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputReads {
+    /// The decoded video of every piece.
+    Video,
+    /// The packets of the audio of the one piece, without a decode (ADR 048).
+    Copy,
+    /// The decoded audio of the pieces whose chains read an audio stream.
+    Audio,
+}
+
+/// The option of an input that tells FFmpeg whether it builds the filter graph again when the
+/// pictures of a stream change their format. The value `0` keeps the graph. The option needs the
+/// stream in its name ([`push_inputs`]).
+const KEEP_GRAPH_FLAG: &str = "-reinit_filter";
+
 /// Append the inputs of `inputs` that the command reads, and return how many there are.
 ///
 /// The inputs are those of [`input_layout`], which the graph of the same command reads: with
-/// `every_piece`, every input; without it, only those of the pieces whose chains read an audio
-/// stream (ADR 053). Each input opens its source with the seek of its earliest piece, or with the
+/// [`InputReads::Audio`], only those of the pieces whose chains read an audio stream (ADR 053), and
+/// otherwise every input. Each input opens its source with the seek of its earliest piece, or with the
 /// FLV slice of that piece. Both come from the input of the assignment, not from the pieces the
 /// command reads, so every process that opens an input opens it the same way.
 ///
@@ -723,7 +782,12 @@ fn push_copy_codec(arguments: &mut Vec<String>, copied: &CopiedAudio) {
 /// audio of a source and one that reads its video each read from the keyframe in front of the
 /// seek, so the same seeks serve both.
 ///
-/// Without `every_piece`, the command filters the audio of its inputs. An input then has
+/// With [`InputReads::Video`], an input of a source whose pictures change has `-reinit_filter:<v> 0`
+/// in front of its `-i`, for the video stream `<v>` that the graph reads. FFmpeg then keeps the
+/// graph at a change, and the chain fits each picture by its own size (ADR 101). With a new graph,
+/// each chain would start again, and the output would lose pictures.
+///
+/// With [`InputReads::Audio`], the command filters the audio of its inputs. An input then has
 /// [`DROP_CALCULATED_TIMES`] in front of its `-i` when its source needs it, for the stream that the
 /// graph reads. Behind all inputs, the command names the graph in front of each input whose source
 /// has one (ADR 098).
@@ -731,14 +795,18 @@ fn push_inputs(
     arguments: &mut Vec<String>,
     plan: &ExportPlan,
     inputs: &InputAssignment,
-    every_piece: bool,
+    reads: InputReads,
 ) -> usize {
-    let layout = input_layout(plan, inputs, every_piece);
+    let layout = input_layout(plan, inputs, reads != InputReads::Audio);
     let mut fronts = Vec::new();
     for (number, input) in layout.inputs.iter().enumerate() {
         let pieces = &inputs.inputs()[input.assigned].pieces;
         let source = &plan.sources[input.source];
-        let stream = source.audio.as_ref().filter(|_| !every_piece);
+        if reads == InputReads::Video && matches!(source.fit, Some(SourceFit::EachPicture(_))) {
+            let flag = format!("{KEEP_GRAPH_FLAG}:{}", source.video_stream_index);
+            push_pair(arguments, &flag, "0");
+        }
+        let stream = source.audio.as_ref().filter(|_| reads == InputReads::Audio);
         let options = stream
             .filter(|stream| stream.drops_calculated_times)
             .map(|stream| {
@@ -1031,7 +1099,7 @@ fn path_argument(path: &Path) -> String {
 /// time base, and it is exactly the input that would otherwise spell the forbidden flag. The
 /// substitution is also the safe one: dropping the flag seeks to the container start instead of
 /// a point under a microsecond later, which costs a few decoded frames and no accuracy.
-fn render_seek(seek: Rational) -> Option<String> {
+pub(crate) fn render_seek(seek: Rational) -> Option<String> {
     let scale = 10_u128.pow(SEEK_DECIMALS);
     let numerator = i128::from(seek.num()).unsigned_abs();
     // `Rational` reduces with a positive denominator, so the sign lives entirely in the
@@ -1073,8 +1141,8 @@ mod tests {
     use crate::ffmpeg::export::inputs::{assign_inputs, check_runs, MAX_EXPORT_INPUTS};
     use crate::ffmpeg::export::plan::SegmentBoundary;
     use crate::ffmpeg::export::{
-        AudioCut, FrontGraph, OutputTiming, PlannedAudio, PlannedSegment, PlannedSource,
-        PlannedVideo, SourceAudio, VideoFit, MAX_EXPORT_PIECES,
+        AudioCut, FrontGraph, OutputTiming, PictureFit, PlannedAudio, PlannedSegment,
+        PlannedSource, PlannedVideo, SourceAudio, SourceFit, VideoFit, MAX_EXPORT_PIECES,
     };
     use crate::project::Resolution;
     use crate::settings::{
@@ -3336,12 +3404,12 @@ mod tests {
             })
             .collect();
         let mut source = source_at(WINDOWS_SOURCE, 1, 2, 48_000);
-        source.fit = Some(VideoFit {
+        source.fit = Some(SourceFit::Whole(VideoFit {
             width: 3840,
             height: 2160,
             x: 0,
             y: 0,
-        });
+        }));
         ExportPlan {
             sources: vec![source],
             video: Some(PlannedVideo {
@@ -3507,16 +3575,17 @@ mod tests {
     /// indices, an audio stream at [`MAX_AUDIO_SAMPLE_RATE`], a graph in front of each input (ADR
     /// 098), and a fit step whose numbers have the digits of [`MAX_RESOLUTION_DIMENSION`] on every
     /// side and offset. The command holds only the name of a graph in front, so what is in it does
-    /// not count here.
+    /// not count here. Pictures whose size changes add an option to each input
+    /// ([`with_changing_pictures`]).
     fn widest_source(suffix: &str) -> PlannedSource {
         let mut source = source_at(&longest_windows_path(suffix), 10, 11, MAX_AUDIO_SAMPLE_RATE);
         audio_of(&mut source).front = Some(front_of(WIDEST_CHANNEL_LAYOUT));
-        source.fit = Some(VideoFit {
+        source.fit = Some(SourceFit::Whole(VideoFit {
             width: MAX_RESOLUTION_DIMENSION,
             height: MAX_RESOLUTION_DIMENSION,
             x: MAX_RESOLUTION_DIMENSION,
             y: MAX_RESOLUTION_DIMENSION,
-        });
+        }));
         source
     }
 
@@ -3894,23 +3963,39 @@ mod tests {
         with_flv_inputs_everywhere(widest_plan_of_sources(count, count))
     }
 
+    /// `plan` with a source size that changes in every source (ADR 101).
+    fn with_changing_pictures(mut plan: ExportPlan) -> ExportPlan {
+        for source in &mut plan.sources {
+            source.fit = Some(SourceFit::EachPicture(PictureFit {
+                sample_aspect_ratio: Rational::new(1, 1).unwrap(),
+                others: Vec::new(),
+            }));
+        }
+        plan
+    }
+
     /// The longest command of the encoder and of the audio process of an export of `count` inputs,
-    /// over every kind of plan of [`widest_inputs_plan`]: with the audio in its own process, with
-    /// every piece generating silence ([`silenced`]), and without video ([`without_video`]).
+    /// over every kind of plan of [`widest_inputs_plan`].
     fn widest_lengths(count: usize) -> (usize, usize) {
+        lengths_of_one_input_per_piece(&widest_inputs_plan(count))
+    }
+
+    /// The longest command of the encoder and of the audio process of `plan` with one input for each
+    /// piece: with the audio in its own process, with every piece generating silence
+    /// ([`silenced`]), and without video ([`without_video`]).
+    fn lengths_of_one_input_per_piece(plan: &ExportPlan) -> (usize, usize) {
         let reservation = longest_windows_path(".mp4.tmp-13724-0");
-        let plan = widest_inputs_plan(count);
         let mut encoder = 0;
         let mut audio = 0;
         for plan in [
             plan.clone(),
             silenced(plan.clone()),
             without_video(plan.clone()),
-            without_video(silenced(plan)),
+            without_video(silenced(plan.clone())),
         ] {
             let sources: Vec<usize> = plan.segments.iter().map(|segment| segment.source).collect();
             let inputs = InputAssignment::one_per_piece(&sources);
-            assert_eq!(inputs.inputs().len(), count);
+            assert_eq!(inputs.inputs().len(), plan.segments.len());
             encoder = encoder.max(measured_length(&plan, &inputs, &reservation));
             if plan.separate_audio_process() {
                 audio = audio.max(measured_audio_length(&plan, &inputs));
@@ -3939,6 +4024,58 @@ mod tests {
         // process, and it also has the options of the preset. So it is the longest command.
         assert!(audio <= encoder);
         println!("{MAX_EXPORT_INPUTS} inputs: {encoder} bytes, and {audio} for the audio process");
+    }
+
+    #[test]
+    fn only_the_encoder_keeps_its_graph_and_only_for_a_source_whose_pictures_change() {
+        // ADR 101: the option stands in front of its input, with the index of the video stream.
+        let mut plan = widest_plan_of_sources(4, 3);
+        let steady = plan.clone();
+        plan.sources[1].video_stream_index = 7;
+        plan.sources[1].fit = with_changing_pictures(steady.clone()).sources[1].fit.take();
+        let inputs = InputAssignment::one_per_piece(&[0, 1, 2, 0]);
+        let output = Path::new("/out.mp4");
+        let options = |command: &[String]| {
+            command
+                .iter()
+                .enumerate()
+                .filter(|(_, argument)| argument.starts_with(KEEP_GRAPH_FLAG))
+                .map(|(at, argument)| {
+                    let inputs = command[..at].iter().filter(|text| *text == "-i").count();
+                    (inputs, argument.clone(), command[at + 1].clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        let encoder = |plan: &ExportPlan| {
+            super::build_arguments(plan, &inputs, MEASURED_ENCODER_GRAPH, output)
+        };
+        let audio = super::build_audio_arguments(&plan, &inputs, MEASURED_AUDIO_GRAPH);
+        assert_eq!(options(&audio), []);
+        assert_eq!(options(&encoder(&steady)), []);
+        let found = options(&encoder(&plan));
+        assert_eq!(found, [(1, "-reinit_filter:7".to_owned(), "0".to_owned())]);
+    }
+
+    #[test]
+    fn max_export_inputs_fit_the_windows_budget_when_the_pictures_of_each_source_change() {
+        // ADR 101: the option of such a source makes each input of the encoder longer. The widest
+        // numbers that an FLV input can write in theory have 20 digits, and with them the command
+        // is over the budget. With the numbers of a file below 10 TB, it fits.
+        const LARGEST_SIZE: u64 = 9_999_999_999_999;
+        let mut plan = with_changing_pictures(widest_inputs_plan(MAX_EXPORT_INPUTS));
+        let (encoder, _) = lengths_of_one_input_per_piece(&plan);
+        assert!(encoder > WINDOWS_COMMAND_LINE_BUDGET);
+        for source in &mut plan.sources {
+            source.flv_input = Some(widest_flv_input(1, LARGEST_SIZE));
+        }
+        let (encoder, _) = lengths_of_one_input_per_piece(&plan);
+        println!("{MAX_EXPORT_INPUTS} inputs with a change: {encoder} bytes");
+        assert!(encoder <= WINDOWS_COMMAND_LINE_BUDGET, "{encoder} bytes");
+        // An input with a seek has no such numbers.
+        let seeked =
+            with_changing_pictures(widest_plan_of_sources(MAX_EXPORT_INPUTS, MAX_EXPORT_INPUTS));
+        let (seeked, _) = lengths_of_one_input_per_piece(&seeked);
+        assert!(seeked < encoder);
     }
 
     #[test]
@@ -4195,16 +4332,36 @@ mod tests {
             Path::new(WINDOWS_OUTPUT),
         );
         let length = command_line_length(&command);
-        assert_eq!(check_command_line_within(&command, length), Ok(()));
-        assert_eq!(
-            check_command_line_within(&command, length - 1),
-            Err(format!(
-                "the command line needs {length} bytes, over the budget of {}",
-                length - 1
-            ))
-        );
+        for (unit, name) in [(Unit::Bytes, "bytes"), (Unit::Characters, "characters")] {
+            assert_eq!(check_command_line_within(&command, length, unit), Ok(()));
+            assert_eq!(
+                check_command_line_within(&command, length - 1, unit),
+                Err(format!(
+                    "the command line needs {length} {name}, over the budget of {}",
+                    length - 1
+                ))
+            );
+        }
         // The host's own budget accepts every command that fits the Windows one.
         assert_eq!(check_command_line(&command), Ok(()));
+    }
+
+    #[test]
+    fn windows_counts_the_characters_of_a_path_and_not_its_bytes() {
+        // A path of 124 characters and 360 bytes, for as many inputs as an export can have.
+        let mut plan = widest_plan_of_sources(MAX_EXPORT_INPUTS, 1);
+        for source in &mut plan.sources {
+            source.path = PathBuf::from(format!(r"C:\{}.ts", "录".repeat(118)));
+        }
+        let command = super::build_arguments(
+            &plan,
+            &production_inputs(&plan),
+            GRAPH,
+            Path::new(WINDOWS_OUTPUT),
+        );
+        let check = |unit| check_command_line_within(&command, WINDOWS_COMMAND_LINE_BUDGET, unit);
+        assert!(check(Unit::Bytes).is_err());
+        assert_eq!(check(Unit::Characters), Ok(()));
     }
 
     #[test]

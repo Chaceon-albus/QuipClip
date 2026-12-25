@@ -600,6 +600,7 @@ fn plan_of(
             probe,
             audio_frames,
             other_audio_config: false,
+            pictures: &[],
         })
         .collect();
     build_plan(
@@ -847,6 +848,7 @@ fn the_plan_gives_the_timing_of_each_piece() {
             probe,
             audio_frames: &frames,
             other_audio_config: false,
+            pictures: &[],
         })
         .collect();
     for (streams, error) in [

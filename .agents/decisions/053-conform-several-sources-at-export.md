@@ -4,7 +4,7 @@
 - Date: 2026-10-28
 - Deciders: capric98
 - Amends: ADR 004, ADR 014, ADR 023, ADR 024, ADR 043, ADR 048, ADR 049, ADR 050
-- Amended by: ADR 055, ADR 096, ADR 098, ADR 100
+- Amended by: ADR 055, ADR 096, ADR 098, ADR 100, ADR 101
 
 ## Context
 
@@ -127,6 +127,10 @@ The plan then picks the output size, called the canvas:
   clip of 1080x1920 before a landscape clip of 1920x1080 gives a portrait canvas. The setup step
   shows the canvas, and the user can choose a preset with a fixed size.
 
+(Changed on 2026-12-25, ADR 101.) The picture size of a source can change near its pieces. Such a
+source gives each size that its pieces hold, and the export then always has a canvas. The setup step
+knows only the size at the start of the file, so it can show another canvas.
+
 A canvas has even sides, because the 4:2:0 pixel formats need them and `pad` rounds an odd side
 down. The plan rounds an odd side of a canvas down by one pixel, and a side of 1 up to 2. That
 applies to a preset size too.
@@ -156,6 +160,9 @@ fps=<rate>
   fit step uses it for an upscale and for a downscale. The user refuses bicubic and every other
   scaler of low quality.
 - The padding is black, the default colour of `pad`.
+
+(Changed on 2026-12-25.) A source whose picture size changes gets the same step with expressions in
+place of the numbers. Each picture then gets the fit for its own size (ADR 101).
 
 (Changed on 2026-10-28.) Spline36 is not used. The `scale` filter (libswscale) has no spline36:
 its `spline` is a different two-tap kernel. Only `zscale` (zimg) has spline36. On ffmpeg 9.0.2,

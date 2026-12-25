@@ -122,6 +122,7 @@ document summarizes them and shows how the parts fit together.
 | [`098-keep-the-place-of-the-audio-when-its-format-changes.md`](../.agents/decisions/098-keep-the-place-of-the-audio-when-its-format-changes.md)                         | Audio that changes its format in the middle keeps its place in an export                   |
 | [`099-give-flac-a-block-size-when-it-reads-the-graph.md`](../.agents/decisions/099-give-flac-a-block-size-when-it-reads-the-graph.md)                                   | The command names the block size of `flac` and `wavpack` when they read the graph          |
 | [`100-give-each-piece-its-planned-pictures.md`](../.agents/decisions/100-give-each-piece-its-planned-pictures.md)                                                       | Each piece has its planned number of pictures, so the audio of later pieces stays in place |
+| [`101-export-a-source-whose-picture-size-changes.md`](../.agents/decisions/101-export-a-source-whose-picture-size-changes.md)                                           | A source can change its picture size, and an export fits each picture                      |
 
 ## Shape
 
@@ -395,9 +396,9 @@ prepares, and a failure of preparation is a `failed` event of the run. Preparati
 helper thread. The export thread waits for it at most 180 seconds times the number of sources, or
 about 2 seconds after a Stop (ADR 050). This time leaves out each read of the audio gaps, up to the
 limit of that read. That limit grows with the size of the file (ADR 096). This time also leaves out
-the scan of an FLV for its configurations, whose limit follows the same rule (ADR 098). After a run
-finishes, `reveal_export_output` shows the file that the run wrote in the file manager. It takes the
-run identifier, never a path (ADR 029).
+the scan of an FLV for its configurations (ADR 098) and the read of the pictures (ADR 101). Their limits
+follow the same rule. After a run finishes, `reveal_export_output` shows the file that the run wrote in
+the file manager. It takes the run identifier, never a path (ADR 029).
 
 ADR 053 extends the export to pieces of several sources (ADR 052). The request names the
 sources and the pieces, and preparation runs once for each source. With the preset value
@@ -468,6 +469,18 @@ reads a change after it wrote audio. When the plan expects this, the job fails w
 `audioFormatChangeUnsupported`. Each other job runs without these graphs and without the option. The
 read does not know the place of each change exactly, and the plan ignores a short part in another rate.
 So some jobs fail that would be right, and a few others give a wrong output (ADR 098).
+
+The picture size of a recording can change too, for example after a reconnect. So an export with video
+decodes the keyframes near its pieces with ffprobe, and it reads the size and the SAR of each one (ADR
+101). An FLV mostly needs no decode, because its tags prove that nothing changes. An MP4 or a Matroska
+file needs no decode when its header holds one parameter set and its packets hold none. When the size or
+the SAR of a source changes, each of its inputs in the encoder gets `-reinit_filter:<index> 0`, so FFmpeg
+keeps the graph. The fit step of the chains then has `eval=frame`, and expressions in place of numbers. So
+each picture gets the fit for its own size. With the preset value `source`, the canvas has the largest
+size in the pieces. The slices of an FLV then also need a proof of their heads, from a walk of all tags in
+front of them. When the read or the proof fails, the export runs as for a source without a change. A
+change of only the pixel format or the colors does not count, so an export across it can still fail. A
+source with a rotation and an FLV without slices have no such read.
 
 Each command that writes the output file has `-map_chapters -1` (ADR 068). Without it, FFmpeg
 copies the chapters of a source into the output. From the encoder command they keep their

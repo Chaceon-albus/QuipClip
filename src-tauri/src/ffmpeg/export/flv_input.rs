@@ -44,12 +44,13 @@
 //! out wrong.
 
 use crate::app_cache::work::WorkDirectory;
+use crate::ffmpeg::pictures::PictureRun;
 use crate::ffmpeg::preview::PreviewWindows;
 use crate::ffmpeg::probe::MediaProbe;
 use crate::flv::cache::{Revision, SourceCache};
 use crate::flv::growth::{self, Verdict};
 use crate::flv::tag::{has_config_tag, TagKind};
-use crate::flv::{ConfigsBehind, FlvError, FlvSource, SliceHead, SliceHeads};
+use crate::flv::{ConfigsBehind, FlvError, FlvSource, SliceHead, SliceHeads, VideoWalk};
 use crate::time::Rational;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -382,7 +383,8 @@ pub fn locate_flv_input(
         .map_err(unreadable)?;
     // The walks behind the starts can pass a configuration that the locates did not pass.
     save_table(&source, &cache);
-    let (heads, slices) = make_heads(request, &source, &behind, &slice_starts)?;
+    let heads = source.slice_heads(&behind);
+    let slices = write_slice_heads(request, &heads, &slice_starts)?;
     Ok(LocatedFlvInput {
         input: FlvInput {
             source_size: end,
@@ -394,6 +396,7 @@ pub fn locate_flv_input(
         behind,
         heads,
         needs_config: kinds_with_config_tag(request.probe),
+        pictures: Vec::new(),
     })
 }
 
@@ -406,10 +409,13 @@ pub struct LocatedFlvInput {
     /// The configurations that follow the start of each slice. The file keeps its revision, so
     /// [`Self::make_heads_again`] takes them from here, without a read.
     behind: ConfigsBehind,
-    /// The head of each slice, by the offset of the slice.
-    heads: BTreeMap<u64, SliceHead>,
+    /// The heads of the slices, as the work directory holds them.
+    heads: SliceHeads,
     /// The kinds that need a configuration in front of their frames ([`kinds_with_config_tag`]).
     needs_config: Vec<TagKind>,
+    /// The parts of the source near its pieces when its picture format changes there (ADR 101).
+    /// [`locate_flv_input`] leaves it empty.
+    pub pictures: Vec<PictureRun>,
 }
 
 impl LocatedFlvInput {
@@ -447,6 +453,28 @@ impl LocatedFlvInput {
         }
     }
 
+    /// Walk the video tags that the inputs of the source pass (ADR 101, [`FlvSource::video_walk`]).
+    /// `goals` holds, for each input in the order of the inputs, the presentation time in
+    /// milliseconds at which its walk can end.
+    ///
+    /// # Errors
+    ///
+    /// [`FlvInputFallback::Unreadable`], and [`FlvInputFallback::Canceled`] when `cancel` stopped
+    /// the read, within one block read.
+    pub fn video_walk(
+        &self,
+        goals: &[i64],
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<VideoWalk, FlvInputFallback> {
+        let slices = self.input.slices.iter();
+        let ranges: Vec<(u64, i64)> = slices
+            .zip(goals)
+            .map(|(slice, &goal)| (slice.offset, goal))
+            .collect();
+        let walk = self.source.video_walk(&ranges, Some(Arc::clone(cancel)));
+        walk.map_err(unreadable)
+    }
+
     /// Write the heads again from the configurations that the reader knows now, with names by the
     /// same rule from the same first number. This reads no byte of the source. The answer holds the
     /// offset of each slice whose head changed. `request` must be the request of
@@ -462,14 +490,53 @@ impl LocatedFlvInput {
         &mut self,
         request: &FlvInputRequest<'_>,
     ) -> Result<BTreeSet<u64>, FlvInputFallback> {
+        self.write_heads(request, self.source.slice_heads(&self.behind))
+    }
+
+    /// The heads of the slices from a walk of all tags in front of them (ADR 101,
+    /// [`FlvSource::proven_heads`]), or `None` when the walk does not prove them. This writes nothing.
+    /// A source whose video has no configuration tag needs no walk.
+    ///
+    /// # Errors
+    ///
+    /// [`FlvInputFallback::Unreadable`], and [`FlvInputFallback::Canceled`] when `cancel` stopped
+    /// the read, within one block read.
+    pub fn proven_heads(
+        &self,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Option<SliceHeads>, FlvInputFallback> {
+        if !self.needs_config.contains(&TagKind::Video) {
+            return Ok(Some(self.source.slice_heads(&self.behind)));
+        }
+        let heads = self
+            .source
+            .proven_heads(&self.behind, Some(Arc::clone(cancel)));
+        heads.map_err(unreadable)
+    }
+
+    /// The heads of the slices as the work directory holds them. [`Self::write_heads`] can write them
+    /// again later.
+    #[must_use]
+    pub fn heads(&self) -> &SliceHeads {
+        &self.heads
+    }
+
+    /// Write `heads`, which has a head for each slice, as [`Self::make_heads_again`] does and with its
+    /// errors.
+    pub fn write_heads(
+        &mut self,
+        request: &FlvInputRequest<'_>,
+        heads: SliceHeads,
+    ) -> Result<BTreeSet<u64>, FlvInputFallback> {
         let slices = self.input.slices.iter();
         let starts: Vec<(u64, Option<i64>)> =
             slices.map(|slice| (slice.offset, slice.start_ms)).collect();
-        let (heads, slices) = make_heads(request, &self.source, &self.behind, &starts)?;
+        let slices = write_slice_heads(request, &heads, &starts)?;
         let changed = heads
+            .by_offset
             .iter()
             .filter(|(offset, head)| {
-                let before = self.heads.get(offset);
+                let before = self.heads.by_offset.get(offset);
                 before.is_none_or(|before| !before.same_configs(head))
             })
             .map(|(offset, _)| *offset)
@@ -488,21 +555,18 @@ fn save_table(source: &FlvSource, cache: &SourceCache) {
     }
 }
 
-/// Write the head of each slice of `source` from the configurations that the reader knows and those
-/// in `behind`, which holds an entry for each offset in `starts`. `starts` holds the
+/// Write `heads`, which holds the head of each offset in `starts`. `starts` holds the
 /// [`InputSlice::offset`] and the [`InputSlice::start_ms`] of the slice of each input of the
-/// source, in the order of the inputs. The answer is the heads, and the slice of each input (ADR
-/// 098).
-fn make_heads(
+/// source, in the order of the inputs. The answer is the slice of each input (ADR 098).
+fn write_slice_heads(
     request: &FlvInputRequest<'_>,
-    source: &FlvSource,
-    behind: &ConfigsBehind,
+    heads: &SliceHeads,
     starts: &[(u64, Option<i64>)],
-) -> Result<(BTreeMap<u64, SliceHead>, Vec<InputSlice>), FlvInputFallback> {
+) -> Result<Vec<InputSlice>, FlvInputFallback> {
     let SliceHeads {
         by_offset: heads,
         first_audio,
-    } = source.slice_heads(behind);
+    } = heads;
     if !heads
         .values()
         .all(|head| stream_order_matches(&head.stream_order, request.probe))
@@ -514,7 +578,7 @@ fn make_heads(
     // The map gives the slices in the order of their offsets.
     let mut files: Vec<(String, &SliceHead)> = Vec::new();
     let mut slice_at: BTreeMap<u64, InputSlice> = BTreeMap::new();
-    for (&offset, head) in &heads {
+    for (&offset, head) in heads {
         let shared = files.iter().find(|(_, file)| file.same_configs(head));
         let head_name = match shared {
             Some((name, _)) => name.clone(),
@@ -556,8 +620,7 @@ fn make_heads(
             .map_err(|error| FlvInputFallback::HeadNotWritten(error.to_string()))?;
     }
     let slices = starts.iter().map(|(offset, _)| slice_at[offset].clone());
-    let slices = slices.collect();
-    Ok((heads, slices))
+    Ok(slices.collect())
 }
 
 /// The kinds whose stream in `probe` has a codec with a configuration tag ([`has_config_tag`]).

@@ -305,7 +305,7 @@ impl Sound {
 
     /// The start of each tone, in seconds: the first sample with 0.4 of the peak of the tone. An
     /// encoder can put noise in front of a tone.
-    fn tones(&self) -> Vec<f64> {
+    pub(super) fn tones(&self) -> Vec<f64> {
         self.tones_with_peaks().iter().map(|&(at, _)| at).collect()
     }
 
