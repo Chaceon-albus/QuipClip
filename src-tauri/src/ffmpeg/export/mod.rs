@@ -288,6 +288,17 @@ pub const MAX_AUDIO_CUTS: usize = 256;
 /// GOP; this constant only records the value the decision settled on.
 pub const SEEK_MARGIN_SECONDS: i64 = 5;
 
+/// How far in front of the In point the video chain of a piece starts to read, in milliseconds (ADR
+/// 100).
+///
+/// The first frame of a piece shows the last picture whose time rounds to frame 0 or lies in front of
+/// it. When the In point does not lie on a picture, that can be a picture in front of it. Sources of 4
+/// fps or more have a picture in this time. The fit step also scales the pictures of this time, so
+/// a longer time costs more: 12 pieces of 1 s at 3840x2160 and 60 fps took 3.8 s without it, 4.1 s
+/// with it, and 7.2 s with 5 s (ADR 100 measurement 5). It must be shorter than
+/// [`SEEK_MARGIN_SECONDS`], or an input would not hold the pictures.
+pub const VIDEO_LEAD_MILLISECONDS: i64 = 250;
+
 /// How far the read of the audio gaps goes beyond an input on each side, in seconds (ADR 098).
 ///
 /// Another rate of the audio shows only over some time, and a change just outside of the marked
@@ -384,11 +395,23 @@ pub struct PlannedSegment {
     /// [`ExportPlan::video`] is `None`.
     ///
     /// This is `round((outPts - inPts) * videoTimeBase * outputFrameRate)`, the term of one
-    /// segment in [`PlannedVideo::expected_frames`]. The graph of the audio process of an export
-    /// with video gives each segment a stand-in video of this many frames, so that `concat` there
-    /// pads the audio of the segment to the length of its video, as it does in the encoder (ADR
-    /// 043).
+    /// segment in [`PlannedVideo::expected_frames`]. When every segment rounds to 0, the first one
+    /// has 1 (ADR 100). The graph of the audio process of an export with video gives each segment a
+    /// stand-in video of this many frames, so that `concat` there pads the audio of the segment to
+    /// the length of its video, as it does in the encoder (ADR 043). The video chain is cut at this
+    /// count, so it never writes more (ADR 100).
     pub frames: Option<u64>,
+    /// Whether the video chain rounds the end of the video of this segment up to a full frame,
+    /// where it otherwise rounds to the nearest one (ADR 100).
+    ///
+    /// True for a segment of one frame. Also true for a segment of a source that counts in
+    /// milliseconds, such as an FLV or an MKV, when the segment has a frame less with a length of 1 ms
+    /// less. Such a file cannot hold the length of a picture at 60 fps. For the last picture, the
+    /// probe takes 17 ms (`probe::flv_video_end`), and ffmpeg can take 16 ms.
+    ///
+    /// False for each other segment, because the rounding up can hide that the read lost the last
+    /// picture of the source.
+    pub rounds_end_up: bool,
     /// The cuts in the long gaps of the segment's audio, in ascending order (ADR 096). Empty when
     /// the chain of the segment reads no stream, or when its fill makes all of its silence.
     ///
@@ -429,7 +452,9 @@ pub struct PlannedVideo {
     /// The encoder options of the video stream, verbatim from the preset, in the order the
     /// argument builder writes them: each one as `-<name>:v <value>`, after the quality flags.
     pub options: Vec<PresetOption>,
-    /// The expected final `frame` count, for ADR 014's progress and frame-count comparison.
+    /// The number of frames that the graph must give to the encoder, for ADR 014's progress and
+    /// frame-count comparison. ffmpeg can write one of them again, so the final `frame` can be larger
+    /// (ADR 100).
     ///
     /// This is `Some` under every [`OutputTiming`] this crate implements today. It is an
     /// `Option`, not a plain `u64`, because ADR 014's "Output timing" section records that a
@@ -630,6 +655,9 @@ pub struct PlannedSource {
     /// The absolute index of the video stream the filter graph must address, for the reason of
     /// [`SourceAudio::stream_index`].
     pub video_stream_index: u32,
+    /// [`VIDEO_LEAD_MILLISECONDS`] in ticks of the video time base of this source, rounded up: how
+    /// far in front of the In point the video chain of each piece starts to read (ADR 100).
+    pub video_lead_ticks: i64,
     /// The fit step of the pieces of this source, or `None` when their frames already have the
     /// size and the SAR of the output. Always `None` in a plan without video.
     pub fit: Option<VideoFit>,
@@ -815,8 +843,8 @@ impl ExportPlan {
         self.video.is_some() && self.copied_audio.is_some()
     }
 
-    /// The expected final `frame` count, for ADR 014's progress and frame-count comparison:
-    /// [`PlannedVideo::expected_frames`] of [`Self::video`].
+    /// The number of frames that the graph must give to the encoder, for ADR 014's progress and
+    /// frame-count comparison: [`PlannedVideo::expected_frames`] of [`Self::video`].
     ///
     /// `None` comes from two different cases, and they must not be read as one. The video part
     /// reports `None` when it cannot predict a count, as ADR 014's future variable-frame-rate
@@ -1095,8 +1123,9 @@ export_error_codes! {
     /// produced by [`graph_file::probe_graph_file_option`], when the option probe fails for a
     /// reason other than an unrecognized option, or does not exit in time (ADR 055).
     FfmpegProcessFailed => "ffmpegProcessFailed",
-    /// Produced by `commands::export::verified_frame_count`: the final `frame` count
-    /// differed from [`ExportPlan::expected_frames`] (ADR 014's frame-count comparison).
+    /// Produced by `commands::export::verified_frame_count`: the number of frames of the graph
+    /// differed from [`ExportPlan::expected_frames`] (ADR 014's frame-count comparison), or ffmpeg
+    /// dropped a frame (ADR 100).
     FrameCountMismatch => "frameCountMismatch",
     /// Produced by `commands::export::run_export_with`, for an export without video: the
     /// finished file holds one audio stream, but ffprobe reports a duration outside

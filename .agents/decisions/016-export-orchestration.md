@@ -4,7 +4,7 @@
 - Date: 2026-09-06
 - Deciders: capric98
 - Amended by: ADR 036, ADR 041, ADR 043, ADR 048, ADR 049, ADR 050, ADR 051, ADR 055, ADR 061,
-  ADR 096, ADR 098
+  ADR 096, ADR 098, ADR 100
 
 ## Context
 
@@ -155,6 +155,10 @@ ADR 014 requires the comparison. This decision records why the command cannot sk
 requires `-y`. Without it, `ffmpeg` refuses the existing file, prints an error, and **exits with
 status zero**. A command that trusted the exit status would rename an empty file over the video of
 the user. The frame count is the only signal that separates the two outcomes.
+
+(Changed on 2026-12-24.) The count of the frames that the graph gave to the encoder must be equal to the
+planned count. Before, a larger count passed. Then the sound of the later segments was in front of its video,
+and nothing reported it (ADR 100).
 
 (Changed on 2026-10-02.) An export without video writes no frames. For such a plan, the check of
 the output file of ADR 036 decides success: a progress block must exist, FFprobe must find one

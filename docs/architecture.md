@@ -121,6 +121,7 @@ document summarizes them and shows how the parts fit together.
 | [`097-show-the-check-of-the-audio-while-a-job-prepares.md`](../.agents/decisions/097-show-the-check-of-the-audio-while-a-job-prepares.md)                               | A job that prepares shows how far the check of its audio is                                |
 | [`098-keep-the-place-of-the-audio-when-its-format-changes.md`](../.agents/decisions/098-keep-the-place-of-the-audio-when-its-format-changes.md)                         | Audio that changes its format in the middle keeps its place in an export                   |
 | [`099-give-flac-a-block-size-when-it-reads-the-graph.md`](../.agents/decisions/099-give-flac-a-block-size-when-it-reads-the-graph.md)                                   | The command names the block size of `flac` and `wavpack` when they read the graph          |
+| [`100-give-each-piece-its-planned-pictures.md`](../.agents/decisions/100-give-each-piece-its-planned-pictures.md)                                                       | Each piece has its planned number of pictures, so the audio of later pieces stays in place |
 
 ## Shape
 
@@ -428,7 +429,10 @@ starts at an In point. Each piece then counts its longest long gap with no cut. 
 more than 60 s in total, the plan cuts the longest gap that is left. When 256 more cuts are not
 enough, it refuses the segments (`audioGapTooLong`). Each video chain names the pixel format of the
 preset in front of `fps`. So FFmpeg converts a picture before `fps` repeats it through a gap of the
-video (ADR 096). Every audio chain that reads the stream pads its audio with silence to the length of
+video (ADR 096). Behind `fps`, the chain cuts the piece at its planned number of frames. The audio
+process uses the same number for the stand-in of that video, so both processes place the next piece at
+the same time (ADR 100). The chains with these cuts stand directly behind the `concat` in the text of the
+graph, so FFmpeg also converts the color matrix of a picture before `fps`. Every audio chain that reads the stream pads its audio with silence to the length of
 the segment. In the audio process below, each chain also cuts its audio to that length. A segment that
 the audio of the source does not reach then gets silence (measurement 23). The chains end in `concat`,
 in project array order.
@@ -618,15 +622,17 @@ FFmpeg truncates them to microseconds.
 
 During an encode with video, the progress comes from the `frame` field of `-progress pipe:1`.
 `out_time_us` is wrong when the command sets `-copyts`. The renderer compares the final frame count
-against an exact expected count, and it reports a mismatch instead of writing an incorrect cut.
+against an exact expected count, and it reports a mismatch instead of writing an incorrect cut. It
+compares the frames that the graph gave to the encoder, without those that FFmpeg wrote again to fill
+the output. A larger count and a frame that FFmpeg dropped are a mismatch too (ADR 100).
 
 Version 1 writes constant-frame-rate output. Output frame-rate conversion, scaling, codec
 conversion, and audio resampling belong only to this render layer. They never change stored
 source edit points.
 
 The Export Frame action saves one frame of the source as a PNG file (ADR 069). Its key is
-`Cmd+Shift+S` or `Ctrl+Shift+S`. The frame is the first frame of the segment that a Mark In at
-that moment would start, at the display size of the source. The action is not a run of the
+`Cmd+Shift+S` or `Ctrl+Shift+S`. The frame is the picture that a Mark In at that moment would mark,
+at the display size of the source. The action is not a run of the
 export queue. A command of its own decodes the frame with one FFmpeg process. It renames the
 result onto the destination only when the result is one complete PNG picture of the planned
 size. An exit of the application cancels that command and waits for it within the budget of

@@ -405,9 +405,9 @@ export const en = {
       // tooltip. The second line is the level as a percentage, such as "75%". It sets the
       // level of the preview and the frame step sound, not of the export.
       volume: "Preview Volume",
-      // Saves the frame on screen as a PNG image (ADR 069). The image is the first frame of the
-      // segment that Mark In would start at the playhead. The item of the macOS File menu has the
-      // same name with "…" after it.
+      // Saves the frame on screen as a PNG image (ADR 069). The image is the frame that Mark In
+      // would mark at the playhead. The item of the macOS File menu has the same name with "…"
+      // after it.
       exportFrame: "Export Frame",
       // Opens the window that lists the subtitles (ADR 091), on macOS and Windows only.
       // The title of that window is `subtitlesWindow.title`.

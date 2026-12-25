@@ -1199,6 +1199,7 @@ mod tests {
             audio_out_tick: Some(audio_out_tick),
             // 25 frames per second at the time base of 1/12800: one frame is 512 ticks.
             frames: Some(u64::try_from((out_pts - in_pts) / 512).unwrap()),
+            rounds_end_up: false,
             audio_cuts: vec![],
         }
     }
@@ -1231,6 +1232,8 @@ mod tests {
         PlannedSource {
             path: PathBuf::from(path),
             video_stream_index: video_index,
+            // 0.25 s at the time base of 1/12800.
+            video_lead_ticks: 3_200,
             fit: None,
             audio: Some(SourceAudio {
                 stream_index: audio_index,
@@ -2716,6 +2719,7 @@ mod tests {
         );
         plan.sources[0].audio.as_mut().unwrap().sample_rate = 48_000;
         plan.segments[0] = segment(160_000, 190_030, 256_000, 304_048, Rational::new(1, 3));
+        plan.segments[0].frames = Some(30);
         video_mut(&mut plan).expected_frames = Some(30);
         plan.total_duration = Rational::new(1_001, 1_000).expect("1.001 is a valid duration");
 
@@ -2724,8 +2728,9 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
-                "[0:1]trim=start_pts=160000:end_pts=190030,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=30000/1001[v0];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=30[v0];",
+                "[0:1]trim=start_pts=156800:end_pts=190030,setpts=PTS-160000,",
+                "format=yuv420p,fps=30000/1001[f0];",
                 "[0:2]aformat=r=48000,atrim=start_pts=256000:end_pts=304048,",
                 "asetpts=PTS-256000,aresample=48000:first_pts=0,",
                 "apad=whole_len=48048,asetpts=N,aformat=f=fltp:r=48000:cl=stereo[a0]",
@@ -3325,6 +3330,7 @@ mod tests {
                     audio_out_tick: Some(in_tick + 4_804_800),
                     // 900900 ticks of 1/90000 s at 30000/1001 frames per second.
                     frames: Some(300),
+                    rounds_end_up: false,
                     audio_cuts: vec![],
                 }
             })
@@ -3589,6 +3595,7 @@ mod tests {
                     audio_out_tick: Some(WIDEST_AUDIO_TICK),
                     frames: Some(WIDEST_FRAME_COUNT),
                     // A cut is only in the graph, and the command names the file of the graph.
+                    rounds_end_up: false,
                     audio_cuts: vec![],
                 }
             })

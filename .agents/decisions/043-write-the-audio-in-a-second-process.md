@@ -4,7 +4,7 @@
 - Date: 2026-10-03
 - Deciders: capric98
 - Amends: ADR 014, ADR 016, ADR 017, ADR 018, ADR 036
-- Amended by: ADR 046, ADR 048, ADR 053, ADR 055, ADR 061, ADR 096, ADR 098
+- Amended by: ADR 046, ADR 048, ADR 053, ADR 055, ADR 061, ADR 096, ADR 098, ADR 100
 
 ## Context
 
@@ -230,6 +230,9 @@ first sample, in every export, because every chain that reads the stream ends in
   ADR 016 compares only the sum of the counts, and it reports only a smaller sum. If `fps` gives a
   segment more frames than the plan, the audio of each later segment starts earlier than its
   video, and nothing reports it. No measured case showed a difference.
+  (Corrected on 2026-12-24: there are such cases. A segment across a stop of the video could get one
+  frame more than the plan, and an Out point inside a stop gave many more. The video chain now ends
+  each segment at the count of the plan, and the check refuses a larger sum too, ADR 100.)
 - The cap of 100 segments stays. At the widest, the audio process limits the reach, to 107
   segments.
 - ADR 016: the process layer supervises two processes as one export.
