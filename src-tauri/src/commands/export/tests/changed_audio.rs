@@ -13,7 +13,7 @@ use crate::ffmpeg::capabilities::{
 };
 use std::sync::OnceLock;
 
-type Tools = (PathBuf, PathBuf);
+pub(super) type Tools = (PathBuf, PathBuf);
 
 /// The installed `ffmpeg` and `ffprobe`, or `None` when they are not there, and when this `ffmpeg`
 /// cannot run graphs in front of its inputs. A test that needs such graphs then does nothing.
@@ -32,7 +32,7 @@ pub(super) fn tools() -> Option<&'static Tools> {
 }
 
 /// Whether the installed `ffmpeg` has the encoder `name`.
-fn has_encoder(tools: &Tools, name: &str) -> bool {
+pub(super) fn has_encoder(tools: &Tools, name: &str) -> bool {
     let list = run(&tools.0, None, &["-hide_banner", "-encoders"]).stdout;
     let list = String::from_utf8_lossy(&list);
     let mut lines = list.lines();
@@ -40,7 +40,7 @@ fn has_encoder(tools: &Tools, name: &str) -> bool {
 }
 
 /// Run `program` in `directory`. It must exit with 0 in less than one minute.
-fn run(program: &Path, directory: Option<&Path>, arguments: &[&str]) -> CommandOutcome {
+pub(super) fn run(program: &Path, directory: Option<&Path>, arguments: &[&str]) -> CommandOutcome {
     let arguments: Vec<String> = arguments.iter().map(|&text| text.to_owned()).collect();
     let place = RunPlace {
         current_directory: directory,
@@ -63,7 +63,7 @@ fn run(program: &Path, directory: Option<&Path>, arguments: &[&str]) -> CommandO
     outcome
 }
 
-fn text(path: &Path) -> &str {
+pub(super) fn text(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
@@ -146,10 +146,10 @@ enum Packets {
     ManyTwice,
 }
 
-struct Source {
-    path: PathBuf,
+pub(super) struct Source {
+    pub(super) path: PathBuf,
     /// The facts that the import reads.
-    probe: MediaProbe,
+    pub(super) probe: MediaProbe,
     /// The time of the first packet of the file, in milliseconds.
     start: i64,
     /// The end of the audio of each part, in seconds from [`Self::start`] on.
@@ -242,7 +242,7 @@ fn write_source(
 }
 
 /// The source at `path`, with nothing known about its audio.
-fn source_at(tools: &Tools, path: PathBuf) -> Source {
+pub(super) fn source_at(tools: &Tools, path: PathBuf) -> Source {
     let probe = ffmpeg::probe_media(&tools.1, &path).unwrap();
     let start = seconds_of(probe.format_start_time) * 1_000.0;
     Source {
@@ -259,15 +259,15 @@ fn source_at(tools: &Tools, path: PathBuf) -> Source {
 
 /// The audio of a file.
 #[derive(PartialEq)]
-struct Sound {
+pub(super) struct Sound {
     /// The bytes of the samples as 32-bit floats, with those of all channels beside each other.
-    bytes: Vec<u8>,
+    pub(super) bytes: Vec<u8>,
     rate: u32,
-    channels: u32,
+    pub(super) channels: u32,
 }
 
 impl Sound {
-    fn of(tools: &Tools, path: &Path) -> Self {
+    pub(super) fn of(tools: &Tools, path: &Path) -> Self {
         let audio = ["-v", "error", "-select_streams", "a:0", "-show_entries"];
         let audio = [
             &audio[..],
@@ -336,7 +336,7 @@ impl Sound {
 // ---------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Job {
+pub(super) enum Job {
     Export,
     WithoutVideo,
     Loudness,
@@ -354,7 +354,7 @@ const JOBS: [Job; 4] = [
 type Piece = (usize, i64, i64);
 
 /// The preset of the jobs: FLAC, which keeps each sample, in Matroska.
-fn flac(rate: Option<u32>, channels: AudioChannels) -> Preset {
+pub(super) fn flac(rate: Option<u32>, channels: AudioChannels) -> Preset {
     use AudioSampleRateSetting::{Fixed, Source};
     let mut preset = sample_preset("active");
     preset.container = Container::Mkv;
@@ -369,22 +369,22 @@ fn stereo() -> Preset {
 }
 
 /// The jobs of one test, which has a directory of its own.
-struct Bench {
-    tools: &'static Tools,
-    directory: TestDirectory,
+pub(super) struct Bench {
+    pub(super) tools: &'static Tools,
+    pub(super) directory: TestDirectory,
     /// The audio stream that a job reads in place of the preferred one.
     stream: Option<u32>,
 }
 
 /// What a job wrote, and how many graphs in front its command had.
-struct Output {
-    path: PathBuf,
-    sound: Sound,
+pub(super) struct Output {
+    pub(super) path: PathBuf,
+    pub(super) sound: Sound,
     fronts: usize,
 }
 
 impl Bench {
-    fn new(tools: &'static Tools) -> Self {
+    pub(super) fn new(tools: &'static Tools) -> Self {
         Self {
             tools,
             directory: TestDirectory::new(),
@@ -406,7 +406,6 @@ impl Bench {
         preset: &Preset,
         graphs: bool,
     ) -> Result<Output, ExportErrorCode> {
-        let output = self.directory.path.join(format!("{}.mkv", next_run_id()));
         // A point of a piece, in the units of the pictures.
         let at = |source: usize, ms: i64| {
             let Source { probe, start, .. } = sources[source];
@@ -420,6 +419,19 @@ impl Bench {
             in_pts: at(source, start),
             out_pts: at(source, end),
         });
+        self.run_pieces(job, sources, pieces.collect(), preset, graphs)
+    }
+
+    /// [`Self::run`], with the pieces of the request.
+    pub(super) fn run_pieces(
+        &self,
+        job: Job,
+        sources: &[&Source],
+        pieces: Vec<ExportPieceWire>,
+        preset: &Preset,
+        graphs: bool,
+    ) -> Result<Output, ExportErrorCode> {
+        let output = self.directory.path.join(format!("{}.mkv", next_run_id()));
         let source = |(index, source): (usize, &&Source)| {
             let mut streams = source.probe.audio_streams.iter();
             let chosen = streams.find(|audio| Some(audio.index) == self.stream);
@@ -440,7 +452,7 @@ impl Bench {
             _ => ExportStreams::AudioOnly,
         };
         let request = ExportRequestWire {
-            pieces: pieces.collect(),
+            pieces,
             sources: sources.iter().enumerate().map(source).collect(),
             segment_count: 1,
             output_path: text(&output).to_owned(),

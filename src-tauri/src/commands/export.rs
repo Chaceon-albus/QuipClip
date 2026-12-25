@@ -4015,6 +4015,7 @@ pub(crate) mod tests {
     use std::fs;
 
     mod changed_audio;
+    mod first_audio_frame;
     mod front_graphs;
 
     fn sample_snapshot(frame: Option<u64>) -> ProgressSnapshot {

@@ -12,9 +12,10 @@
 //! argument builders of the export ([`push_encoder_arguments`], [`push_muxer_arguments`]) and
 //! the `aformat` that ends each audio chain of the export graph ([`audio_output_format`]), so the
 //! test writes the same encoder flags, the same output pixel and sample formats, and the same
-//! muxer as an export of the preset. The inputs are ADR 006's generated sources: 0.2 s of black
-//! video at 256x256 and 25 fps, and 0.2 s of silence at the rate and the layout the preset asks
-//! for.
+//! muxer as an export of the preset whose audio encoder reads the pipe of the audio process. An
+//! encoder that reads the graph can get one more option, the size of its blocks (ADR 099). The
+//! inputs are ADR 006's generated sources: 0.2 s of black video at 256x256 and 25 fps, and 0.2 s
+//! of silence at the rate and the layout the preset asks for.
 //!
 //! The test runs at `-loglevel level+warning`, one level more verbose than the export, because
 //! some faults only warn: ffmpeg converts to a pixel format of the encoder's own when the encoder
@@ -28,7 +29,7 @@
 
 use super::smoke::SMOKE_LOCK;
 use super::{run_with_timeout, CommandOutcome, CommandStatus, StdoutCapture};
-use crate::ffmpeg::export::arguments::{push_encoder_arguments, push_muxer_arguments};
+use crate::ffmpeg::export::arguments::{push_encoder_arguments, push_muxer_arguments, AudioOrigin};
 use crate::ffmpeg::export::graph::{audio_output_format, volume_filter};
 use crate::ffmpeg::export::{OutputTiming, PlannedAudio, PlannedVideo};
 use crate::settings::{AudioChannels, AudioSampleRateSetting, Preset};
@@ -176,7 +177,10 @@ pub fn build_test_arguments(preset: &Preset, output: &str) -> Vec<String> {
         arguments.push("-map".to_owned());
         arguments.push(label.to_owned());
     }
-    push_encoder_arguments(&mut arguments, Some(&video), Some(&audio));
+    // The command of an export with video whose encoder reads the pipe of the audio process. The
+    // generated audio has the rate of the preset, so its first frame has 1024 samples (ADR 099).
+    let origin = AudioOrigin::Pipe;
+    push_encoder_arguments(&mut arguments, Some(&video), Some(&audio), origin);
     push_muxer_arguments(&mut arguments, preset.container, true);
     arguments.push(output.to_owned());
     arguments

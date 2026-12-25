@@ -246,8 +246,8 @@ pub(crate) fn command_line_length(arguments: &[String]) -> usize {
 ///
 /// The order for the video stream is `-c:v <encoder> -pix_fmt <format>`, then the quality
 /// flags, then each encoder option of the preset as `-<name>:v <value>`. The audio stream
-/// follows the same pattern: `-c:a`, `-b:a` when the preset holds a bitrate, then each
-/// `-<name>:a <value>`.
+/// follows the same pattern: `-c:a`, `-frame_size:a` for `flac` and `wavpack` when they read the
+/// graph (ADR 099), `-b:a` when the preset holds a bitrate, then each `-<name>:a <value>`.
 ///
 /// A plan without video also changes the muxer. An audio-only export writes an audio file, an
 /// `.m4a` beside an MP4 or a MOV preset and an `.mka` beside an MKV preset. The frontend will
@@ -276,7 +276,7 @@ pub(crate) fn command_line_length(arguments: &[String]) -> usize {
 /// the copy process ends the stream, and the encoder reads `pipe:0` to its end. A plan without
 /// video that copies its audio has no graph, and [`build_copy_arguments`] writes its command.
 ///
-/// `-b:a <n>k` follows `-c:a` directly when the audio part also carries a
+/// `-b:a <n>k` follows the encoder when the audio part also carries a
 /// [`super::PlannedAudio::bitrate`] (ADR 023). [`Quality`] still describes the video stream
 /// only. With no bitrate the audio encoder runs at its own default, which is what every export
 /// did before ADR 023, so an older preset renders the same vector as before. This writes the
@@ -362,7 +362,17 @@ pub fn build_arguments(
 
     push_no_chapters(&mut arguments);
 
-    push_encoder_arguments(&mut arguments, plan.video.as_ref(), plan.audio.as_ref());
+    let origin = if plan.separate_audio_process() {
+        AudioOrigin::Pipe
+    } else {
+        AudioOrigin::Graph
+    };
+    push_encoder_arguments(
+        &mut arguments,
+        plan.video.as_ref(),
+        plan.audio.as_ref(),
+        origin,
+    );
     if let Some(copied) = plan.copied_audio.as_ref() {
         push_copy_codec(&mut arguments, copied);
     }
@@ -787,17 +797,53 @@ fn push_flv_input(arguments: &mut Vec<String>, flv: &FlvInput, slice: &InputSlic
     arguments.push(flv.url(slice, source));
 }
 
+/// Where the audio encoder of a command reads its audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AudioOrigin {
+    /// The filter graph of the same command. Its first frame can have almost any size: an In point
+    /// can cut it to one sample, and a resampler makes the frames at its start shorter.
+    Graph,
+    /// The WAV pipe of the audio process ([`ExportPlan::separate_audio_process`]). The WAV demuxer
+    /// divides the audio into frames of its own size. The encoders of [`BLOCK_SIZE_ENCODERS`]
+    /// accept this size. Only an export whose whole audio is shorter than one such frame can have
+    /// a first frame that is too short for them (ADR 099).
+    Pipe,
+}
+
+/// The audio encoders that get the size of their blocks from [`BLOCK_SAMPLES`] when they read the
+/// graph (ADR 099).
+///
+/// From version 9.0 on, FFmpeg gives an audio encoder the size of its first frame as its frame size.
+/// Most encoders replace that size with their own. These two use it for the whole stream, and they
+/// refuse a size outside of their limits: 16 to 65535 samples for `flac`, and 128 to 150000 for
+/// `wavpack`. An export whose first frame had such a size failed with `invalid block size`.
+const BLOCK_SIZE_ENCODERS: [&str; 2] = ["flac", "wavpack"];
+
+/// The samples in each block of [`BLOCK_SIZE_ENCODERS`], as the value of the encoder option
+/// `frame_size`. FFmpeg divides the audio into frames of this size, and only the last one can be
+/// shorter.
+///
+/// Both encoders accept it. Without the option, versions of FFmpeg before 9.0 select the same size
+/// for `flac` at 44100 Hz and 48000 Hz, at the default compression level. The streamable subset of
+/// FLAC permits it at each rate.
+const BLOCK_SAMPLES: &str = "4608";
+
 /// Append the encoder arguments of each part a command writes: the video ones when `video` is
 /// [`Some`], then the audio ones when `audio` is [`Some`], in the order [`build_arguments`]
 /// documents.
 ///
+/// `origin` says where the encoder reads its audio. An encoder of [`BLOCK_SIZE_ENCODERS`] that reads
+/// the graph also gets the size of its blocks (ADR 099).
+///
 /// [`build_arguments`] calls this for an export, and the test of a preset on this machine
 /// (`crate::ffmpeg::capabilities::preset_test`) calls it for its short encode, so the test
-/// writes exactly the encoder flags an export of the same preset writes.
+/// writes exactly the encoder flags an export of the same preset writes when its audio encoder
+/// reads the pipe.
 pub(crate) fn push_encoder_arguments(
     arguments: &mut Vec<String>,
     video: Option<&PlannedVideo>,
     audio: Option<&PlannedAudio>,
+    origin: AudioOrigin,
 ) {
     if let Some(video) = video {
         push_pair(arguments, "-c:v", &video.encoder);
@@ -812,6 +858,9 @@ pub(crate) fn push_encoder_arguments(
     }
     if let Some(audio) = audio {
         push_pair(arguments, "-c:a", &audio.encoder);
+        if origin == AudioOrigin::Graph && BLOCK_SIZE_ENCODERS.contains(&audio.encoder.as_str()) {
+            push_pair(arguments, "-frame_size:a", BLOCK_SAMPLES);
+        }
         // Kilobits per second on the wire, with the `k` suffix, as for `-b:v`: the bare number
         // would mean bits per second, which is a thousand times too small.
         if let Some(bitrate) = audio.bitrate {
@@ -892,7 +941,9 @@ fn push_quality(arguments: &mut Vec<String>, quality: Quality) {
 /// The flag carries the stream specifier (see [`crate::settings::PresetOption::flag`]), so a
 /// video option never reaches the audio encoder. Each option comes after the flags this module
 /// writes for its stream, so an option that `settings::validate_settings` let through cannot
-/// take the place of one of them. The value is one argument, verbatim: no shell reads it.
+/// take the place of one of them. A `frame_size` of the preset is the one exception: it comes behind
+/// the one of [`BLOCK_SAMPLES`], and FFmpeg uses the last value of an option. The value is one
+/// argument, verbatim: no shell reads it.
 fn push_options(arguments: &mut Vec<String>, options: &[PresetOption], stream: OptionStream) {
     for option in options {
         push_pair(arguments, &option.flag(stream), &option.value);
@@ -1015,6 +1066,7 @@ fn render_time(seconds: Rational) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ffmpeg::capabilities::{CodecKind, TESTED_ENCODERS};
     use crate::ffmpeg::export::graph_file::{
         GraphFileOption, AUDIO_GRAPH_FILE, ENCODER_GRAPH_FILE,
     };
@@ -1918,6 +1970,102 @@ mod tests {
                 "/export/.out.mp4.tmp-4242-0",
             ]
         );
+    }
+
+    /// The arguments of the audio encoder in `command`: from `-c:a` to the arguments of the muxer.
+    fn audio_encoder_arguments(command: &[String]) -> &[String] {
+        let start = command.iter().position(|text| text == "-c:a").unwrap();
+        let end = command[start..]
+            .iter()
+            .position(|text| text == "-movflags" || text == "-f")
+            .unwrap();
+        &command[start..start + end]
+    }
+
+    #[test]
+    fn a_block_size_stands_between_the_encoder_and_the_options_of_an_audio_only_plan() {
+        // ADR 099. The options of the preset come behind it, so a `frame_size` of the preset wins.
+        for encoder in ["flac", "wavpack"] {
+            for container in [Container::Mp4, Container::Mov, Container::Mkv] {
+                for shape in [Inputs::PerPiece, Inputs::PerSource] {
+                    let mut plan = audio_only_plan(2, container);
+                    let audio = audio_mut(&mut plan);
+                    audio.encoder = encoder.to_owned();
+                    let block = ["-c:a", encoder, "-frame_size:a", "4608"];
+                    assert_eq!(audio_encoder_arguments(&arguments(&plan, shape)), block);
+
+                    let audio = audio_mut(&mut plan);
+                    audio.bitrate = Some(320);
+                    audio.options = vec![
+                        option("bits_per_raw_sample", "24"),
+                        option("frame_size", "1152"),
+                    ];
+                    let options = [
+                        "-b:a",
+                        "320k",
+                        "-bits_per_raw_sample:a",
+                        "24",
+                        "-frame_size:a",
+                        "1152",
+                    ];
+                    assert_eq!(
+                        audio_encoder_arguments(&arguments(&plan, shape)),
+                        [&block[..], &options].concat()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_other_command_names_a_block_size() {
+        // The other encoders choose the size of their frames themselves, or take each size.
+        let tested = TESTED_ENCODERS
+            .iter()
+            .filter(|encoder| encoder.kind == CodecKind::Audio && encoder.name != "flac")
+            .map(|encoder| encoder.name);
+        for encoder in tested.chain(["pcm_s16le", "pcm_s24le", "ac3", "FLAC"]) {
+            let mut plan = audio_only_plan(1, Container::Mkv);
+            audio_mut(&mut plan).encoder = encoder.to_owned();
+            let emitted = arguments(&plan, Inputs::PerPiece);
+            assert_eq!(audio_encoder_arguments(&emitted), ["-c:a", encoder]);
+        }
+        // With video, the encoder reads the pipe of the audio process.
+        for encoder in ["flac", "wavpack"] {
+            let mut plan = fixture_plan(1);
+            audio_mut(&mut plan).encoder = encoder.to_owned();
+            assert!(plan.separate_audio_process());
+            let emitted = arguments(&plan, Inputs::PerPiece);
+            assert_eq!(audio_encoder_arguments(&emitted), ["-c:a", encoder]);
+        }
+    }
+
+    #[test]
+    fn a_plan_with_video_whose_audio_is_silence_names_a_block_size() {
+        // A stream without packets needs no audio process, so the encoder reads the graph.
+        for encoder in ["flac", "wavpack"] {
+            let mut plan = fixture_plan(1);
+            audio_mut(&mut plan).encoder = encoder.to_owned();
+            plan.sources[0].audio.as_mut().unwrap().silence_layout = Some("stereo".to_owned());
+            assert!(plan.video.is_some() && !plan.separate_audio_process());
+            let emitted = arguments(&plan, Inputs::PerPiece);
+            let block = ["-c:a", encoder, "-frame_size:a", "4608"];
+            assert_eq!(audio_encoder_arguments(&emitted), block);
+        }
+    }
+
+    #[test]
+    fn a_block_size_makes_no_command_longer_than_the_longest_encoder_name_does() {
+        // The tests of the widest command give each encoder a name of the maximum length.
+        let length = |encoder: &str| {
+            let mut plan = audio_only_plan(1, Container::Mkv);
+            audio_mut(&mut plan).encoder = encoder.to_owned();
+            command_line_length(&arguments(&plan, Inputs::PerPiece))
+        };
+        let longest = length(&"a".repeat(MAX_ENCODER_NAME_CHARS));
+        for encoder in BLOCK_SIZE_ENCODERS {
+            assert!(length(encoder) < longest, "{encoder}");
+        }
     }
 
     #[test]

@@ -120,6 +120,7 @@ document summarizes them and shows how the parts fit together.
 | [`096-cut-a-piece-at-its-long-audio-gaps.md`](../.agents/decisions/096-cut-a-piece-at-its-long-audio-gaps.md)                                                           | The plan cuts the audio of a piece at long gaps, so silence does not fill the memory       |
 | [`097-show-the-check-of-the-audio-while-a-job-prepares.md`](../.agents/decisions/097-show-the-check-of-the-audio-while-a-job-prepares.md)                               | A job that prepares shows how far the check of its audio is                                |
 | [`098-keep-the-place-of-the-audio-when-its-format-changes.md`](../.agents/decisions/098-keep-the-place-of-the-audio-when-its-format-changes.md)                         | Audio that changes its format in the middle keeps its place in an export                   |
+| [`099-give-flac-a-block-size-when-it-reads-the-graph.md`](../.agents/decisions/099-give-flac-a-block-size-when-it-reads-the-graph.md)                                   | The command names the block size of `flac` and `wavpack` when they read the graph          |
 
 ## Shape
 
@@ -510,6 +511,11 @@ report. For the channels, it normally omits the layout option. When the chains n
 option names the one that the plan picked (ADR 053, ADR 098). The leading `aformat`, or the graph in
 front of the input, still pins the source rate. When an encoder cannot accept the requested format,
 ffmpeg converts the samples in front of it.
+
+When `flac` or `wavpack` reads the audio from the graph, and not from the pipe of the audio process,
+the command also names the size of the audio blocks, with `-frame_size:a 4608` (ADR 099). Without this
+option, FFmpeg 9.0 and later take that size from the first audio frame. The In point can cut this
+frame to a few samples, and both encoders refuse a size outside of their limits.
 
 A preset with a gain (ADR 054) adds one `volume` chain behind `concat`, in the process that filters
 the audio: the audio process of ADR 043, or the one process of an export without video. `concat`
