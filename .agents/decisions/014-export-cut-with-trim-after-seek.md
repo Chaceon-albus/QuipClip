@@ -4,7 +4,7 @@
 - Date: 2026-09-04
 - Deciders: capric98
 - Amended by: ADR 023, ADR 036, ADR 040, ADR 043, ADR 046, ADR 048, ADR 053, ADR 054, ADR 055,
-  ADR 068, ADR 096, ADR 098
+  ADR 068, ADR 096, ADR 098, ADR 100
 
 ## Context
 
@@ -677,6 +677,9 @@ Each segment has this chain:
      aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[a<i>];
 ```
 
+(Changed on 2026-12-24.) The video chain also starts at the In point, and it ends at the planned number of
+frames. ADR 100 gives the chain. The chain above could give a segment more frames than the plan.
+
 (Changed on 2026-10-02.) The audio chain starts at the In point (measurement 20):
 
 ```
@@ -806,7 +809,7 @@ and leaves 123 bytes free, and 100 segments fit, ADR 040.) (Changed on 2026-12-2
 has the pixel format in front of `fps`, and `concat` follows the first chain, ADR 096.) (Added on
 2026-12-23: when the format of the audio of a source can change, each input of that source gets a
 small graph in front of this one. Its output takes the place of the audio link of the input, ADR
-098.)
+098.) (Changed on 2026-12-24: ADR 100 gives the video chain.)
 
 The chains end in `concat`, in project array order. `scale` and `setsar=1` appear only when
 the preset gives an explicit resolution, and the leading `aformat` pins the input link to the
@@ -911,6 +914,10 @@ The expected count is
 The renderer compares the final `frame` value with the expected count. A smaller value
 means that the seek removed frames that the output needed. The renderer then reports the
 error code `frameCountMismatch`. It must not write an incorrect cut without a report.
+
+(Changed on 2026-12-24.) The renderer compares `frame - dup_frames`, the number of frames that the graph
+gave to the encoder. It also refuses a larger value and each dropped frame. Each segment ends at its own
+count (ADR 100). When every segment rounds to 0 frames, the first one gets one frame.
 
 ### Output timing
 

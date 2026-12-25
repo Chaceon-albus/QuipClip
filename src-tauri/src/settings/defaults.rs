@@ -797,8 +797,9 @@ mod tests {
         format!(
             "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format={pixel_format}[v];\
              [v0][pa0]concat=n=1:v=1:a=1[vc][pa];\
-             [0:0]trim=start_pts=900000:end_pts=1080000,setpts=PTS-STARTPTS,\
-             format={pixel_format},fps=30/1[v0];\
+             [f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=60[v0];\
+             [0:0]trim=start_pts=877500:end_pts=1080000,setpts=PTS-900000,\
+             format={pixel_format},fps=30/1[f0];\
              anullsrc=r=48000:cl=mono,atrim=end_sample=96000,aformat=f=fltp:r=48000[pa0];\
              [pa]anullsink"
         )

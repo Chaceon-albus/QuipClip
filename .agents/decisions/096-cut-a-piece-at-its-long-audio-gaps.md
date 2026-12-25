@@ -5,7 +5,7 @@
 - Deciders: capric98
 - Amends: ADR 014, ADR 016, ADR 036, ADR 043, ADR 046, ADR 048, ADR 049, ADR 050, ADR 053, ADR 054, ADR 055,
   ADR 091
-- Amended by: ADR 097, ADR 098
+- Amended by: ADR 097, ADR 098, ADR 100
 
 ## Context
 
@@ -256,6 +256,9 @@ sws_flags=<flags>;[vc]format=<pix>[v];
      format=<pix>,fps=<rate>[v<i>];
 ...
 ```
+
+(Changed on 2026-12-24: ADR 100 changes the start of the chain, and it cuts the piece again behind `fps`. That
+cut is a chain of its own, directly behind the `concat`. The places of `format` and of the `concat` stay.)
 
 When a piece shares its input with other pieces, its label `[sv<i>]` takes the place of
 `[<input>:<videoStreamIndex>]`, as before.

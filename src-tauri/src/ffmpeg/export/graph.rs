@@ -17,10 +17,11 @@
 //!   carry the indices the probe chose, and this module emits them verbatim.
 //! - Every boundary is `start_pts`/`end_pts` in integer ticks, never `start`/`end`. FFmpeg
 //!   parses the `start` and `end` options into microseconds, and that truncation loses the
-//!   precision ADR 002 protects. The video ticks are the raw source PTS values, correct
-//!   under `-copyts` by ADR 014 measurements 1 and 3; the audio ticks are the plan's
-//!   precomputed `audio_in_tick`/`audio_out_tick`, so this module performs no timestamp
-//!   arithmetic of its own and cannot round anything.
+//!   precision ADR 002 protects. The video starts at the raw source PTS of the In point, correct
+//!   under `-copyts` by ADR 014 measurements 1 and 3, and ends at the planned count of output
+//!   frames, behind `fps` ([`video_chain`]). The audio ticks are the plan's precomputed
+//!   `audio_in_tick`/`audio_out_tick`. So this module only subtracts whole ticks, and it cannot
+//!   round anything.
 //! - Every audio chain **pins its input link to the source's own sample rate** with an
 //!   `aformat` in front of `atrim`. This one looks redundant beside the `aformat` that ends
 //!   the same chain, and it is not: see [`audio_input_pin`] for the measurement, and do not
@@ -102,12 +103,15 @@ use crate::settings::AudioChannels;
 /// - Each video chain names the pixel format in front of its `fps` ([`video_chain`]). That `format`
 ///   narrows both of its links, so it pins the pixel format there, whatever the order in which
 ///   ffmpeg merges the links.
-/// - The `concat` that writes `[vc]` is the second chain of the text, right behind this one and
-///   ahead of the splitters and of the chains whose labels it reads. A chain can read a label that
-///   a later chain writes. This place is for the matrix and the range, for which a video chain has
-///   no such filter. ffmpeg negotiates these two for each link since version 7.0, and it merges the
-///   links in the order the filters appear in the graph text. With the `concat` second, all pieces
-///   get one matrix and one range in front of `fps`. With the `concat` at the end of the text,
+/// - The `concat` that writes `[vc]` is the second chain of the text, right behind this one, and the
+///   chains that cut the segments behind their `fps` ([`video_cut_chains`]) come next. All of them
+///   stand ahead of the splitters and of the chains whose labels they read. A chain can read a label
+///   that a later chain writes. This place is for the matrix and the range, for which a video chain
+///   has no such filter. ffmpeg negotiates these two for each link since version 7.0, and it merges
+///   the links in the order the filters appear in the graph text. With this order, all pieces get
+///   one matrix and one range in front of `fps`. With the cuts at the end of the video chains, ffmpeg
+///   9.1 converted a source of another matrix behind `fps`, and a gap of 40 s took 580 MiB in place
+///   of 149 MiB (ADR 100). With the `concat` at the end of the text,
 ///   ffmpeg 9.1 converted a source of another matrix or range behind `fps`, also when each chain
 ///   named the pixel format. An ffmpeg before 7.0 does not negotiate the two, so it inserts no
 ///   converter for them.
@@ -119,7 +123,7 @@ use crate::settings::AudioChannels;
 /// `format` of each chain is there so that the pixel format does not depend on that order. ADR 096
 /// measurement 6 covers this text on ffmpeg 9.1: against the graph with neither rule, the pictures,
 /// their times and their colour tags were the same in 221 of 221 cases.
-/// `the_format_chain_and_the_concat_open_every_graph_with_video` pins the two positions.
+/// `the_format_chain_the_concat_and_the_cuts_open_every_graph_with_video` pins the positions.
 ///
 /// ffmpeg can still put one more conversion behind the graph, so behind `fps`: for an option of the
 /// preset that asks for another range, such as `-color_range:v pc`, or for an encoder that refuses
@@ -337,15 +341,17 @@ pub fn build_filter_graph(plan: &ExportPlan, inputs: &InputAssignment) -> String
     let concat = concat_chain(count, video.is_some(), audio_output);
     let mut chains: Vec<String> = Vec::new();
 
-    // The scaler flags go first, as the graph syntax requires. With video, the pixel format and the
-    // `concat` come next, ahead of the chains whose labels the `concat` reads. ffmpeg negotiates in
-    // text order, and this order puts the converter of a picture in front of `fps`; see
+    // The scaler flags go first, as the graph syntax requires. With video, the pixel format, the
+    // `concat` and the cuts of the segments come next, ahead of the chains whose labels they read.
+    // ffmpeg negotiates in text order, and this order puts the converter of a picture in front of
+    // `fps`; see
     // `video_output_format`. Without video there is no picture to convert, and the `concat` stands
     // behind the chains.
     let closing_concat = if let Some(video) = video {
         chains.push(scaler_flags_prefix());
         chains.push(video_output_format(&video.pixel_format));
         chains.push(concat);
+        chains.extend(video_cut_chains(plan));
         None
     } else {
         Some(concat)
@@ -421,12 +427,13 @@ pub fn build_video_graph(plan: &ExportPlan, inputs: &InputAssignment) -> String 
     let labels: String = (0..count)
         .map(|index| format!("[v{index}][pa{index}]"))
         .collect();
-    // The order of these three is a rule; see `video_output_format`.
+    // The order of these three, and of the cuts behind them, is a rule; see `video_output_format`.
     let mut chains = vec![
         scaler_flags_prefix(),
         video_output_format(&video.pixel_format),
         format!("{labels}concat=n={count}:v=1:a=1[vc][pa]"),
     ];
+    chains.extend(video_cut_chains(plan));
     let layout = input_layout(plan, inputs, true);
     chains.extend(video_splitters(plan, &layout));
     for (index, segment) in plan.segments.iter().enumerate() {
@@ -512,12 +519,16 @@ pub fn build_audio_graph(plan: &ExportPlan, inputs: &InputAssignment) -> String 
 /// Render the stand-in for the video of one segment in the graph of the audio process:
 /// `frames` frames of 2x2 pixels at the output frame rate, to the `[pv<index>]` label.
 ///
-/// The video chain of the encoder ends in `fps=<rate>`, so its frames carry the timestamps `0, 1,
-/// 2, ...` in the time base `1/rate`, and `color` with the same rate gives the same. `concat` takes
-/// the length of a segment's video from those timestamps, so the stand-in gives the audio of the
-/// segment the length that the real video gives it in the encoder. The frame count is the plan's
-/// rounding of the segment's length, the same term [`PlannedVideo::expected_frames`] sums and the
-/// frame count check compares. The frames are 2x2 because nothing reads their pixels.
+/// The video chain of the encoder has `fps=<rate>` and a cut at the same frame count
+/// ([`video_cut_chains`]), so its frames carry the timestamps `0, 1, 2, ...` in the time base
+/// `1/rate`, and `color` with the same rate gives the same. Only a rate with a
+/// numerator or a denominator above 1,001,000 can differ: ffmpeg 9.1 rounds `60000029/1000000` to 60
+/// for `color` and not for `fps`, which is 8.7 ms after five hours. `concat` takes the length of a segment's video from
+/// those timestamps, so the stand-in gives the audio of the segment the length that the real video
+/// gives it in the encoder. For a segment of one frame, both lengths are 0 (ADR 085), and its audio
+/// alone gives the start of the next segment. The frame count is the plan's rounding of the segment's
+/// length, the same term [`PlannedVideo::expected_frames`] sums and the frame count check compares.
+/// The frames are 2x2 because nothing reads their pixels.
 fn stand_in_video_chain(video: &PlannedVideo, index: usize, frames: u64) -> String {
     let rate = match video.timing {
         OutputTiming::ConstantFrameRate(rate) => format!("{}/{}", rate.num(), rate.den()),
@@ -782,10 +793,68 @@ fn audio_input_pin(stream: &SourceAudio) -> String {
     format!("aformat=r={},", stream.sample_rate)
 }
 
-/// Render one segment's video chain, from its input link to its `[v<index>]` output label.
+/// Render the expression of `setpts` or `asetpts` that moves `tick` to timestamp 0: `PTS-<tick>`, or
+/// `PTS+<magnitude>` for a negative tick, which ADR 002 permits.
+fn moved_to_zero(tick: i64) -> String {
+    if tick < 0 {
+        format!("PTS+{}", tick.unsigned_abs())
+    } else {
+        format!("PTS-{tick}")
+    }
+}
+
+/// The filter that starts the frames of a segment at output frame 0, or writes none of them.
+///
+/// It drops the frames in front of the In point, which have negative numbers. Then a frame passes
+/// when it is frame 0, or when a frame passed before it. So a segment whose first picture comes too
+/// late writes no frame at all, and `commands::export::verified_frame_count` reports it.
+///
+/// A `trim=start_pts=0` would let the later frames pass, and that is not safe. When the pictures of a
+/// source change their size or their pixel format, ffmpeg builds the graph again in the middle of a
+/// segment. The first graph has written the frames up to the change. The second one would write the
+/// frames behind it, so the count could be right. But `concat` calculates the length of a segment
+/// from its number of frames and its last time, and that is right only for a segment that starts at
+/// 0. The next segment then started one frame late in two measured exports, and nothing reported it
+/// (ADR 100 measurement 6).
+///
+/// `prev_selected_n` is not a number until a frame passes, and `gte` then gives 0.
+const FROM_FRAME_ZERO: &str = "select='eq(pts,0)+gte(prev_selected_n,0)'";
+
+/// Render one segment's video chain, from its input link to `[f<index>]`. The chain of
+/// [`video_cut_chains`] reads that label and writes the `[v<index>]` that `concat` reads:
+///
+/// ```text
+/// [f<index>]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=<frames>[v<index>];
+/// <input>trim=start_pts=<in - lead>:end_pts=<out>,setpts=PTS-<in>[,<fit>],format=<format>,
+/// fps=<rate>[f<index>]
+/// ```
 ///
 /// The `format` in front of `fps` names the pixel format of the output, so ffmpeg converts a
 /// picture before `fps` repeats it; see [`video_output_format`].
+///
+/// **The second chain cuts behind `fps`, on the numbers of the output frames.** The first `trim`
+/// drops the pictures at and behind the Out point. But it gives `fps` the time of the first of them
+/// as the end, and `fps` repeats the last picture up to there. An Out point between two pictures
+/// could therefore give one frame too many, and an Out point 1 s inside a stop of 30 s gave 870. The
+/// audio of each later segment then started in front of its video (ADR 100). [`FROM_FRAME_ZERO`] and
+/// the last `trim` keep the frames from 0 up to [`PlannedSegment::frames`], so a segment never has
+/// more frames than the plan. The audio process gives its stand-in the same count (ADR 043).
+///
+/// `fps` rounds the time of the end as the plan rounds the length. For a segment with
+/// [`PlannedSegment::rounds_end_up`], that can give one frame too few, so
+/// `fps=<rate>:eof_action=pass` rounds its end up. No other segment has this option, because it can
+/// hide a source that ended one frame too early.
+///
+/// **The chain subtracts the In point, not the time of its first picture**, as the audio chain does
+/// ([`audio_chain`]). An In point between two pictures otherwise moved the video of the segment, and
+/// could take a frame from its end. The first `trim` keeps the pictures of
+/// [`PlannedSource::video_lead_ticks`] in front of the In point. Frame 0 shows the last picture whose
+/// time rounds to frame 0 or lies in front of it. So it can show the picture that is on screen at the
+/// In point when no picture starts there.
+///
+/// The chain adds no frame. A segment whose pictures start too late or end too early for its frames
+/// has fewer frames than the plan, and the frame count check finds it. The check does not find each
+/// picture that a read lost: the picture in front of it then stays on screen.
 fn video_chain(
     plan: &ExportPlan,
     video: &PlannedVideo,
@@ -802,10 +871,20 @@ fn video_chain(
     // `concat` needs one frame rate and a variable-frame-rate source has none. The decision
     // also requires a later variable-frame-rate mode to be an addition, and this `match` is
     // where it lands: that mode omits the `fps` filter instead of choosing a different rate,
-    // so the choice cannot be a rate lookup on an unconditional filter. Every chain has the one
-    // rate of the plan, so `concat` always sees one rate (ADR 053).
+    // so the choice cannot be a rate lookup on an unconditional filter. It also needs another
+    // cut than `video_cut_chains`, because it has no frame count. Every chain has the one rate of
+    // the plan, so `concat` always sees one rate (ADR 053).
     let timing = match video.timing {
-        OutputTiming::ConstantFrameRate(rate) => format!(",fps={}/{}", rate.num(), rate.den()),
+        OutputTiming::ConstantFrameRate(rate) => format!(
+            ",fps={}/{}{}",
+            rate.num(),
+            rate.den(),
+            if segment.rounds_end_up {
+                ":eof_action=pass"
+            } else {
+                ""
+            }
+        ),
     };
     // The fit step of ADR 053, for a source whose frames do not already have the size and the SAR
     // of the canvas: a plan that keeps the size of the sources emits none of it.
@@ -821,13 +900,33 @@ fn video_chain(
         (Some(fit), Some(canvas)) => fit_step(fit, canvas),
         _ => String::new(),
     };
+    let in_pts = segment.in_pts.value();
     let head = format!(
-        "{input}trim=start_pts={}:end_pts={},setpts=PTS-STARTPTS",
-        segment.in_pts.value(),
-        segment.out_pts.value()
+        "{input}trim=start_pts={}:end_pts={},setpts={}",
+        in_pts.saturating_sub(source.video_lead_ticks),
+        segment.out_pts.value(),
+        moved_to_zero(in_pts)
     );
     let format = &video.pixel_format;
-    format!("{head}{fit},format={format}{timing}[v{index}]")
+    format!("{head}{fit},format={format}{timing}[f{index}]")
+}
+
+/// Render the chains that cut the video of each segment behind its `fps`, from `[f<index>]` to
+/// `[v<index>]`: [`FROM_FRAME_ZERO`], and then `trim` at [`PlannedSegment::frames`]. [`video_chain`]
+/// says why the segments need them.
+///
+/// They are chains of their own because of their place in the text, right behind the `concat`. At the
+/// end of the video chains, they let ffmpeg convert each repeated picture; see
+/// [`video_output_format`].
+fn video_cut_chains(plan: &ExportPlan) -> impl Iterator<Item = String> + '_ {
+    plan.segments.iter().enumerate().map(|(index, segment)| {
+        debug_assert!(
+            segment.frames.is_some(),
+            "a plan with video carries the frame count of every segment"
+        );
+        let frames = segment.frames.unwrap_or(0);
+        format!("[f{index}]{FROM_FRAME_ZERO},trim=end_frame={frames}[v{index}]")
+    })
 }
 
 /// Render the fit step of ADR 053, with its leading comma:
@@ -872,9 +971,8 @@ fn audio_gap_fill(stream: &SourceAudio) -> String {
     format!("aresample={}:first_pts=0", stream.sample_rate)
 }
 
-/// Render the `asetpts` that moves a segment's In point to timestamp 0: `PTS-<in tick>`, or
-/// `PTS+<magnitude>` for a negative tick, which ADR 002 permits (see
-/// [`PlannedSegment::audio_in_tick`]).
+/// Render the `asetpts` that moves a segment's In point to timestamp 0 ([`moved_to_zero`]). The tick
+/// can be negative (see [`PlannedSegment::audio_in_tick`]).
 ///
 /// A chain with cuts moves the audio behind each cut further; see [`cut_audio_chain`].
 ///
@@ -883,11 +981,7 @@ fn audio_gap_fill(stream: &SourceAudio) -> String {
 /// ffmpeg evaluates the expression in double precision, as it evaluated `PTS-STARTPTS`, and
 /// that is exact for every tick below 2^53: about 1500 years at 192000 Hz.
 fn audio_timestamp_reset(in_tick: i64) -> String {
-    if in_tick < 0 {
-        format!("asetpts=PTS+{}", in_tick.unsigned_abs())
-    } else {
-        format!("asetpts=PTS-{in_tick}")
-    }
+    format!("asetpts={}", moved_to_zero(in_tick))
 }
 
 /// Render the filters that pad a segment's audio with silence to its planned length:
@@ -1378,6 +1472,7 @@ mod tests {
             audio_out_tick: Some(audio_out_tick),
             // 25 frames per second at the time base of 1/12800: one frame is 512 ticks.
             frames: Some(u64::try_from((out_pts - in_pts) / 512).unwrap()),
+            rounds_end_up: false,
             audio_cuts: vec![],
         }
     }
@@ -1394,6 +1489,8 @@ mod tests {
             sources: vec![PlannedSource {
                 path: PathBuf::from("/media/source.mp4"),
                 video_stream_index: 1,
+                // 0.25 s at the time base of 1/12800.
+                video_lead_ticks: 3_200,
                 fit: None,
                 audio: Some(fixture_stream(2, 44_100)),
                 flv_input: None,
@@ -1484,8 +1581,9 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v0];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[0:1]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+                "format=yuv420p,fps=25/1[f0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,apad=whole_len=10584,asetpts=N,",
                 "aformat=f=fltp:r=48000:cl=stereo[a0]",
@@ -1501,12 +1599,14 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v0];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[f1]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=12[v1];",
+                "[0:1]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+                "format=yuv420p,fps=25/1[f0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v1];",
+                "[1:1]trim=start_pts=124800:end_pts=134144,setpts=PTS-128000,",
+                "format=yuv420p,fps=25/1[f1];",
                 "[1:2]aformat=r=44100,atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
                 "aformat=f=fltp:r=48000:cl=stereo[a1]",
@@ -1522,16 +1622,19 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][a0][v1][a1][v2][a2]concat=n=3:v=1:a=1[vc][a];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v0];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[f1]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=12[v1];",
+                "[f2]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=12[v2];",
+                "[0:1]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+                "format=yuv420p,fps=25/1[f0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v1];",
+                "[1:1]trim=start_pts=124800:end_pts=134144,setpts=PTS-128000,",
+                "format=yuv420p,fps=25/1[f1];",
                 "[1:2]aformat=r=44100,atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=48000:cl=stereo[a1];",
-                "[2:1]trim=start_pts=256000:end_pts=262144,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v2];",
+                "[2:1]trim=start_pts=252800:end_pts=262144,setpts=PTS-256000,",
+                "format=yuv420p,fps=25/1[f2];",
                 "[2:2]aformat=r=44100,atrim=start_pts=882000:end_pts=903168,asetpts=PTS-882000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
                 "aformat=f=fltp:r=48000:cl=stereo[a2]",
@@ -1550,11 +1653,13 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][pa0][v1][pa1]concat=n=2:v=1:a=1[vc][pa];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v0];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[f1]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=12[v1];",
+                "[0:1]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+                "format=yuv420p,fps=25/1[f0];",
                 "anullsrc=r=44100:cl=mono,atrim=end_sample=10584,aformat=f=fltp:r=48000[pa0];",
-                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v1];",
+                "[1:1]trim=start_pts=124800:end_pts=134144,setpts=PTS-128000,",
+                "format=yuv420p,fps=25/1[f1];",
                 "anullsrc=r=44100:cl=mono,atrim=end_sample=21168,aformat=f=fltp:r=48000[pa1];",
                 "[pa]anullsink",
             )
@@ -1564,12 +1669,14 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][pa0][v1][pa1]concat=n=2:v=1:a=1[vc][pa];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[f1]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=12[v1];",
                 "[0:1]split=2[sv0][sv1];",
-                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v0];",
+                "[sv0]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+                "format=yuv420p,fps=25/1[f0];",
                 "anullsrc=r=44100:cl=mono,atrim=end_sample=10584,aformat=f=fltp:r=48000[pa0];",
-                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v1];",
+                "[sv1]trim=start_pts=124800:end_pts=134144,setpts=PTS-128000,",
+                "format=yuv420p,fps=25/1[f1];",
                 "anullsrc=r=44100:cl=mono,atrim=end_sample=21168,aformat=f=fltp:r=48000[pa1];",
                 "[pa]anullsink",
             )
@@ -1943,12 +2050,14 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v0];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[f1]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=12[v1];",
+                "[0:1]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+                "format=yuv420p,fps=25/1[f0];",
                 "anullsrc=r=44100:cl=stereo,atrim=end_sample=10584,",
                 "aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v1];",
+                "[1:1]trim=start_pts=124800:end_pts=134144,setpts=PTS-128000,",
+                "format=yuv420p,fps=25/1[f1];",
                 "anullsrc=r=44100:cl=stereo,atrim=end_sample=21168,",
                 "aformat=f=fltp:r=48000:cl=stereo[a1]",
             )
@@ -1963,13 +2072,15 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[f1]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=12[v1];",
                 "[0:1]split=2[sv0][sv1];",
-                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v0];",
+                "[sv0]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+                "format=yuv420p,fps=25/1[f0];",
                 "anullsrc=r=44100:cl=5.1(side),atrim=end_sample=10584,",
                 "aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v1];",
+                "[sv1]trim=start_pts=124800:end_pts=134144,setpts=PTS-128000,",
+                "format=yuv420p,fps=25/1[f1];",
                 "anullsrc=r=44100:cl=5.1(side),atrim=end_sample=21168,",
                 "aformat=f=fltp:r=48000:cl=stereo[a1]",
             )
@@ -2024,14 +2135,16 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[f1]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=12[v1];",
                 "[0:1]split=2[sv0][sv1];",
                 "[0:2]aformat=r=44100,asplit=2[sa0][sa1];",
-                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v0];",
+                "[sv0]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+                "format=yuv420p,fps=25/1[f0];",
                 "[sa0]atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v1];",
+                "[sv1]trim=start_pts=124800:end_pts=134144,setpts=PTS-128000,",
+                "format=yuv420p,fps=25/1[f1];",
                 "[sa1]atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
                 "aformat=f=fltp:r=48000:cl=stereo[a1]",
@@ -2047,18 +2160,21 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][a0][v1][a1][v2][a2]concat=n=3:v=1:a=1[vc][a];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[f1]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=12[v1];",
+                "[f2]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=12[v2];",
                 "[0:1]split=3[sv0][sv1][sv2];",
                 "[0:2]aformat=r=44100,asplit=3[sa0][sa1][sa2];",
-                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v0];",
+                "[sv0]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+                "format=yuv420p,fps=25/1[f0];",
                 "[sa0]atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=48000:cl=stereo[a0];",
-                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v1];",
+                "[sv1]trim=start_pts=124800:end_pts=134144,setpts=PTS-128000,",
+                "format=yuv420p,fps=25/1[f1];",
                 "[sa1]atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=48000:cl=stereo[a1];",
-                "[sv2]trim=start_pts=256000:end_pts=262144,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v2];",
+                "[sv2]trim=start_pts=252800:end_pts=262144,setpts=PTS-256000,",
+                "format=yuv420p,fps=25/1[f2];",
                 "[sa2]atrim=start_pts=882000:end_pts=903168,asetpts=PTS-882000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
                 "aformat=f=fltp:r=48000:cl=stereo[a2]",
@@ -2073,9 +2189,9 @@ mod tests {
         // that sorted by `in_pts` would emit these three boundaries in a different order --
         // and would silently reorder the user's export.
         let graph = build_filter_graph(&fixture_plan(3), Inputs::PerPiece);
-        let first = graph.find("start_pts=148480").expect("segment 0");
-        let second = graph.find("start_pts=128000").expect("segment 1");
-        let third = graph.find("start_pts=256000").expect("segment 2");
+        let first = graph.find("setpts=PTS-148480,").expect("segment 0");
+        let second = graph.find("setpts=PTS-128000,").expect("segment 1");
+        let third = graph.find("setpts=PTS-256000,").expect("segment 2");
         assert!(first < second, "array order must survive: {graph}");
         assert!(second < third, "array order must survive: {graph}");
     }
@@ -2154,8 +2270,9 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v0];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[0:1]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+                "format=yuv420p,fps=25/1[f0];",
                 "[0:2]aformat=r=32000,atrim=start_pts=371200:end_pts=378880,asetpts=PTS-371200,",
                 "aresample=32000:first_pts=0,apad=whole_len=7680,asetpts=N,",
                 "aformat=f=fltp:r=48000:cl=stereo[a0]",
@@ -2200,12 +2317,14 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v0];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[f1]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=12[v1];",
+                "[0:1]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+                "format=yuv420p,fps=25/1[f0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=44100:cl=stereo[a0];",
-                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v1];",
+                "[1:1]trim=start_pts=124800:end_pts=134144,setpts=PTS-128000,",
+                "format=yuv420p,fps=25/1[f1];",
                 "[1:2]aformat=r=44100,atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
                 "aformat=f=fltp:r=44100:cl=stereo[a1]",
@@ -2216,14 +2335,16 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[f1]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=12[v1];",
                 "[0:1]split=2[sv0][sv1];",
                 "[0:2]aformat=r=44100,asplit=2[sa0][sa1];",
-                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v0];",
+                "[sv0]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+                "format=yuv420p,fps=25/1[f0];",
                 "[sa0]atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=44100:cl=stereo[a0];",
-                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v1];",
+                "[sv1]trim=start_pts=124800:end_pts=134144,setpts=PTS-128000,",
+                "format=yuv420p,fps=25/1[f1];",
                 "[sa1]atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
                 "aformat=f=fltp:r=44100:cl=stereo[a1]",
@@ -2243,12 +2364,14 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v0];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[f1]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=12[v1];",
+                "[0:1]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+                "format=yuv420p,fps=25/1[f0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=44100[a0];",
-                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v1];",
+                "[1:1]trim=start_pts=124800:end_pts=134144,setpts=PTS-128000,",
+                "format=yuv420p,fps=25/1[f1];",
                 "[1:2]aformat=r=44100,atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
                 "aformat=f=fltp:r=44100[a1]",
@@ -2259,14 +2382,16 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vc][a];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[f1]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=12[v1];",
                 "[0:1]split=2[sv0][sv1];",
                 "[0:2]aformat=r=44100,asplit=2[sa0][sa1];",
-                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v0];",
+                "[sv0]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+                "format=yuv420p,fps=25/1[f0];",
                 "[sa0]atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,aformat=f=fltp:r=44100[a0];",
-                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v1];",
+                "[sv1]trim=start_pts=124800:end_pts=134144,setpts=PTS-128000,",
+                "format=yuv420p,fps=25/1[f1];",
                 "[sa1]atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
                 "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
                 "aformat=f=fltp:r=44100[a1]",
@@ -2291,8 +2416,9 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v0];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[0:1]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+                "format=yuv420p,fps=25/1[f0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,apad=whole_len=10584,asetpts=N,",
                 "aformat=f=fltp:r=48000:cl=mono[a0]",
@@ -2346,10 +2472,12 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][v1]concat=n=2:v=1:a=0[vc];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v0];",
-                "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v1]",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[f1]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=12[v1];",
+                "[0:1]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+                "format=yuv420p,fps=25/1[f0];",
+                "[1:1]trim=start_pts=124800:end_pts=134144,setpts=PTS-128000,",
+                "format=yuv420p,fps=25/1[f1]",
             )
         );
     }
@@ -2368,11 +2496,13 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][v1]concat=n=2:v=1:a=0[vc];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[f1]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=12[v1];",
                 "[0:1]split=2[sv0][sv1];",
-                "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v0];",
-                "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v1]",
+                "[sv0]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+                "format=yuv420p,fps=25/1[f0];",
+                "[sv1]trim=start_pts=124800:end_pts=134144,setpts=PTS-128000,",
+                "format=yuv420p,fps=25/1[f1]",
             )
         );
         assert!(!graph.contains("asplit"));
@@ -2562,19 +2692,23 @@ mod tests {
         let input_per_segment = concat!(
             "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
             "[v0][v1]concat=n=2:v=1:a=0[vc];",
-            "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-            "format=yuv420p,fps=25/1[v0];",
-            "[1:1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
-            "format=yuv420p,fps=25/1[v1]",
+            "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+            "[f1]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=12[v1];",
+            "[0:1]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+            "format=yuv420p,fps=25/1[f0];",
+            "[1:1]trim=start_pts=124800:end_pts=134144,setpts=PTS-128000,",
+            "format=yuv420p,fps=25/1[f1]",
         );
         let single_input = concat!(
             "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
             "[v0][v1]concat=n=2:v=1:a=0[vc];",
+            "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+            "[f1]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=12[v1];",
             "[0:1]split=2[sv0][sv1];",
-            "[sv0]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-            "format=yuv420p,fps=25/1[v0];",
-            "[sv1]trim=start_pts=128000:end_pts=134144,setpts=PTS-STARTPTS,",
-            "format=yuv420p,fps=25/1[v1]",
+            "[sv0]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+            "format=yuv420p,fps=25/1[f0];",
+            "[sv1]trim=start_pts=124800:end_pts=134144,setpts=PTS-128000,",
+            "format=yuv420p,fps=25/1[f1]",
         );
         // A video-only export of a source with audio, of a source without it, and an export of
         // both parts from a source without audio all render the one silent graph.
@@ -2712,8 +2846,9 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v0];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[0:1]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+                "format=yuv420p,fps=25/1[f0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,apad=whole_len=10584,asetpts=N,",
                 "aformat=f=fltp:r=48000:cl=stereo[a0]",
@@ -2735,9 +2870,10 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[0:1]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
                 "scale=1920:1080:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1,",
-                "pad=1920:1080:0:0,format=yuv420p,fps=25/1[v0];",
+                "pad=1920:1080:0:0,format=yuv420p,fps=25/1[f0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,apad=whole_len=10584,asetpts=N,",
                 "aformat=f=fltp:r=48000:cl=stereo[a0]",
@@ -2760,8 +2896,9 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
-                "[0:1]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=30000/1001[v0];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[0:1]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+                "format=yuv420p,fps=30000/1001[f0];",
                 "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,apad=whole_len=10584,asetpts=N,",
                 "aformat=f=fltp:r=48000:cl=stereo[a0]",
@@ -2785,8 +2922,9 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][a0]concat=n=1:v=1:a=1[vc][a];",
-                "[0:2]trim=start_pts=148480:end_pts=151552,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=25/1[v0];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=6[v0];",
+                "[0:2]trim=start_pts=145280:end_pts=151552,setpts=PTS-148480,",
+                "format=yuv420p,fps=25/1[f0];",
                 "[0:5]aformat=r=44100,atrim=start_pts=511560:end_pts=522144,asetpts=PTS-511560,",
                 "aresample=44100:first_pts=0,apad=whole_len=10584,asetpts=N,",
                 "aformat=f=fltp:r=48000:cl=stereo[a0]",
@@ -2877,12 +3015,13 @@ mod tests {
     }
 
     #[test]
-    fn the_format_chain_and_the_concat_open_every_graph_with_video() {
+    fn the_format_chain_the_concat_and_the_cuts_open_every_graph_with_video() {
         // The order that `video_output_format` explains, swept rather than pinned. With the
-        // `concat` at the end of the text, ffmpeg 9.1 converted a source of another matrix or range
-        // behind `fps`, where each repeated picture becomes a picture of its own (ADR 096). ffmpeg
-        // negotiates these two since version 7.0. Like the guard above, this still fails if every
-        // pinned string is updated to match a regression.
+        // `concat` at the end of the text, or with each cut at the end of the chain of its segment,
+        // ffmpeg 9.1 converted a source of another matrix or range behind `fps`, where each repeated
+        // picture becomes a picture of its own (ADR 096, ADR 100). ffmpeg negotiates these two since
+        // version 7.0. Like the guard above, this still fails if every pinned string is updated to
+        // match a regression.
         for (plan, graph) in every_graph_with_video() {
             let chains: Vec<&str> = graph.split(';').collect();
             // The graph option of the scaler flags stands in front, as the graph syntax requires;
@@ -2898,6 +3037,19 @@ mod tests {
                 chains[2].contains(&format!("concat=n={count}:v=1:")),
                 "{graph}"
             );
+            for (index, segment) in plan.segments.iter().enumerate() {
+                let frames = segment.frames.unwrap();
+                assert_eq!(
+                    chains[3 + index],
+                    format!(
+                        "[f{index}]select='eq(pts,0)+gte(prev_selected_n,0)',\
+                         trim=end_frame={frames}[v{index}]"
+                    ),
+                    "{graph}"
+                );
+                // No other filter reads or writes the link behind `fps`.
+                assert_eq!(graph.matches(&format!("[f{index}]")).count(), 2, "{graph}");
+            }
             // `[vc]` joins exactly two filters: `concat` writes it, the format reads it.
             assert!(chains[2].contains("[vc]"), "{graph}");
             assert_eq!(graph.matches("[vc]").count(), 2, "{graph}");
@@ -2919,20 +3071,60 @@ mod tests {
                 .filter(|chain| chain.contains("]trim=start_pts="))
                 .collect();
             assert_eq!(chains.len(), plan.segments.len(), "{graph}");
-            for (index, chain) in chains.iter().enumerate() {
-                let filters: Vec<&str> = chain.split(',').collect();
-                let [.., in_front, format, fps] = filters.as_slice() else {
-                    panic!("a short chain: {chain}");
-                };
-                assert_eq!(*format, "format=yuv420p", "{chain}");
-                assert_eq!(*fps, format!("fps=25/1[v{index}]"), "{chain}");
-                let expected = if fitted {
-                    "pad=1280:720:0:0"
+            for (index, (chain, segment)) in chains.iter().zip(&plan.segments).enumerate() {
+                let in_front = if fitted {
+                    "pad=1280:720:0:0".to_owned()
                 } else {
-                    "setpts=PTS-STARTPTS"
+                    format!("setpts=PTS-{}", segment.in_pts.value())
                 };
-                assert_eq!(*in_front, expected, "{chain}");
+                let tail = format!(",{in_front},format=yuv420p,fps=25/1[f{index}]");
+                assert!(chain.ends_with(&tail), "{chain}");
                 assert_eq!(chain.matches("format=").count(), 1, "{chain}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_video_chain_moves_a_negative_in_point_to_zero() {
+        // ADR 002 permits a negative timestamp, and `setpts=PTS--1280` is not the text of a move.
+        let mut plan = fixture_plan(1);
+        plan.segments[0].in_pts = Pts::new(-1_280);
+        plan.segments[0].out_pts = Pts::new(1_792);
+        let graph = build_video_graph(&plan, Inputs::PerPiece);
+        assert!(
+            graph.contains("[0:1]trim=start_pts=-4480:end_pts=1792,setpts=PTS+1280,format="),
+            "{graph}"
+        );
+    }
+
+    #[test]
+    fn only_a_segment_that_needs_it_rounds_the_end_of_its_video_up() {
+        // The option hides a read that lost the last picture of a longer segment (ADR 100).
+        let mut plan = fixture_plan(2);
+        assert!(!build_video_graph(&plan, Inputs::PerPiece).contains("eof_action"));
+        plan.segments[0].frames = Some(1);
+        plan.segments[0].rounds_end_up = true;
+        plan.segments[1].frames = Some(0);
+        let graph = build_video_graph(&plan, Inputs::PerPiece);
+        assert_eq!(graph.matches("eof_action").count(), 1, "{graph}");
+        assert!(graph.contains(",fps=25/1:eof_action=pass[f0]"), "{graph}");
+    }
+
+    #[test]
+    fn a_segment_has_one_frame_count_in_the_encoder_and_in_the_audio_process() {
+        // The audio process pads the audio of a segment to a stand-in video, and the encoder cuts
+        // the real video. Another count there moves the audio of every later segment (ADR 100).
+        let mut plan = fixture_plan(3);
+        for (segment, frames) in plan.segments.iter_mut().zip([7, 1, 250]) {
+            segment.frames = Some(frames);
+        }
+        for shape in [Inputs::PerPiece, Inputs::PerSource] {
+            let video = build_video_graph(&plan, shape);
+            let audio = build_audio_graph(&plan, shape);
+            for (index, frames) in [7, 1, 250].into_iter().enumerate() {
+                let cut = format!(",trim=end_frame={frames}[");
+                assert!(video.contains(&format!("{cut}v{index}]")), "{video}");
+                assert!(audio.contains(&format!("{cut}pv{index}]")), "{audio}");
             }
         }
     }
@@ -2987,8 +3179,8 @@ mod tests {
         // first sample that `atrim` passes, and that sample lies after the In point when the
         // source audio starts late or has a gap there (measurement M7). The reset must name the
         // In tick, and the fill must follow it, in front of the closing `aformat`. The video
-        // chains keep `setpts=PTS-STARTPTS`: `trim` cuts at a frame that exists, so the first
-        // frame it passes is the In point.
+        // chains name the In point too: their `trim` also passes pictures in front of it, and no
+        // picture has to start there (ADR 100).
         for count in 1..=3 {
             for plan in [
                 fixture_plan(count),
@@ -3028,8 +3220,9 @@ mod tests {
                         .filter(|chain| chain.contains("]trim="))
                         .collect();
                     assert_eq!(video_chains.len(), count, "{graph}");
-                    for chain in video_chains {
-                        assert!(chain.contains(",setpts=PTS-STARTPTS,format="), "{chain}");
+                    for (chain, segment) in video_chains.iter().zip(&plan.segments) {
+                        let reset = format!(",setpts=PTS-{},format=", segment.in_pts.value());
+                        assert!(chain.contains(&reset), "{chain}");
                     }
                 }
             }
@@ -3222,6 +3415,7 @@ mod tests {
                 audio_in_tick: Some(ticks.0),
                 audio_out_tick: Some(ticks.1),
                 frames: Some(60),
+                rounds_end_up: false,
                 audio_cuts: vec![],
             }
         };
@@ -3230,6 +3424,7 @@ mod tests {
                 PlannedSource {
                     path: PathBuf::from("/media/landscape.mp4"),
                     video_stream_index: 0,
+                    video_lead_ticks: 22_500,
                     fit: None,
                     audio: Some(fixture_stream(1, 48_000)),
                     flv_input: None,
@@ -3237,6 +3432,7 @@ mod tests {
                 PlannedSource {
                     path: PathBuf::from("/media/portrait.mov"),
                     video_stream_index: 1,
+                    video_lead_ticks: 22_500,
                     fit: Some(VideoFit {
                         width: 608,
                         height: 1080,
@@ -3284,15 +3480,18 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][pa0][v1][pa1][v2][pa2]concat=n=3:v=1:a=1[vc][pa];",
-                "[0:0]trim=start_pts=900000:end_pts=990000,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=60/1[v0];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=60[v0];",
+                "[f1]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=60[v1];",
+                "[f2]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=60[v2];",
+                "[0:0]trim=start_pts=877500:end_pts=990000,setpts=PTS-900000,",
+                "format=yuv420p,fps=60/1[f0];",
                 "anullsrc=r=48000:cl=mono,atrim=end_sample=48000,aformat=f=fltp:r=44100[pa0];",
-                "[1:1]trim=start_pts=0:end_pts=90000,setpts=PTS-STARTPTS,",
+                "[1:1]trim=start_pts=-22500:end_pts=90000,setpts=PTS-0,",
                 "scale=608:1080:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1,",
-                "pad=1920:1080:656:0,format=yuv420p,fps=60/1[v1];",
+                "pad=1920:1080:656:0,format=yuv420p,fps=60/1[f1];",
                 "anullsrc=r=44100:cl=mono,atrim=end_sample=44100,aformat=f=fltp:r=44100[pa1];",
-                "[2:0]trim=start_pts=0:end_pts=90000,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=60/1[v2];",
+                "[2:0]trim=start_pts=-22500:end_pts=90000,setpts=PTS-0,",
+                "format=yuv420p,fps=60/1[f2];",
                 "anullsrc=r=48000:cl=mono,atrim=end_sample=48000,aformat=f=fltp:r=44100[pa2];",
                 "[pa]anullsink",
             )
@@ -3304,16 +3503,19 @@ mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][pa0][v1][pa1][v2][pa2]concat=n=3:v=1:a=1[vc][pa];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=60[v0];",
+                "[f1]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=60[v1];",
+                "[f2]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=60[v2];",
                 "[0:0]split=2[sv0][sv2];",
-                "[sv0]trim=start_pts=900000:end_pts=990000,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=60/1[v0];",
+                "[sv0]trim=start_pts=877500:end_pts=990000,setpts=PTS-900000,",
+                "format=yuv420p,fps=60/1[f0];",
                 "anullsrc=r=48000:cl=mono,atrim=end_sample=48000,aformat=f=fltp:r=44100[pa0];",
-                "[1:1]trim=start_pts=0:end_pts=90000,setpts=PTS-STARTPTS,",
+                "[1:1]trim=start_pts=-22500:end_pts=90000,setpts=PTS-0,",
                 "scale=608:1080:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1,",
-                "pad=1920:1080:656:0,format=yuv420p,fps=60/1[v1];",
+                "pad=1920:1080:656:0,format=yuv420p,fps=60/1[f1];",
                 "anullsrc=r=44100:cl=mono,atrim=end_sample=44100,aformat=f=fltp:r=44100[pa1];",
-                "[sv2]trim=start_pts=0:end_pts=90000,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=60/1[v2];",
+                "[sv2]trim=start_pts=-22500:end_pts=90000,setpts=PTS-0,",
+                "format=yuv420p,fps=60/1[f2];",
                 "anullsrc=r=48000:cl=mono,atrim=end_sample=48000,aformat=f=fltp:r=44100[pa2];",
                 "[pa]anullsink",
             )

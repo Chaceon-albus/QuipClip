@@ -4,7 +4,7 @@
 - Date: 2026-11-26
 - Deciders: capric98
 - Amends: ADR 017, ADR 026
-- Amended by: ADR 098
+- Amended by: ADR 098, ADR 100
 
 ## Context
 
@@ -25,9 +25,10 @@ the frame on screen.
 ### What the image is
 
 The Export Frame action saves one frame of the source as a PNG file. The frame is the first
-frame of the segment that a Mark In at that moment would start: the first frame, of the video
-stream that an export reads, whose PTS is not before the inferred PTS. The action promises
-that frame, and it promises nothing more exact than a mark does.
+frame, of the video stream that an export reads, whose PTS is not before the inferred PTS. A
+Mark In at that moment marks this frame. (Corrected on 2026-12-25: this text called it the first
+frame of the segment.) The action promises that frame, and it promises nothing more exact than a
+mark does.
 
 ### The action
 
@@ -99,6 +100,11 @@ One FFmpeg process decodes and writes one frame:
 -map [v] -frames:v 1 -c:v png -f image2 -update 1 <temporary file>
 ```
 
+(Added on 2026-12-24.) A segment that a Mark In at the PTS starts can have another first frame. Between two
+pictures, the command takes the next picture, but a segment starts with the picture that is on screen there
+(ADR 100). The PTS of the request is normally the time of a picture. An export to a slower frame rate can
+also start with the picture behind it.
+
 - The width and the height are the display size of the source: its picture size with the
   sample aspect ratio and the rotation applied, as the plan of an export computes it before it
   fits a picture into a canvas (ADR 053). FFmpeg rotates the picture by its default rule, as in
@@ -144,8 +150,8 @@ stays until the user closes it, or until the plan accepts the action again.
 
 ## Consequences
 
-- The image is the first frame of a segment that a Mark In at that moment would start, at the
-  full display size of the source. A preset has no effect on it.
+- The image is the frame that a Mark In at that moment would mark, at the full display size of
+  the source. A preset has no effect on it.
 - In the cases of ADR 003 in which a mark is not on the frame on screen, the image is not the
   frame on screen either. When no frame has a PTS that is not before the inferred PTS, the
   command fails.

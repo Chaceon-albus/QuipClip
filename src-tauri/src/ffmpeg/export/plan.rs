@@ -15,6 +15,7 @@ use super::{
     OutputTiming, PlannedAudio, PlannedSegment, PlannedSource, PlannedVideo, SourceAudio, VideoFit,
     AUDIO_CUT_MARGIN_MILLISECONDS, LONG_AUDIO_GAP_MILLISECONDS, MAX_AUDIO_CUTS, MAX_EXPORT_PIECES,
     MAX_HELD_AUDIO_SILENCE_SECONDS, MOVED_AUDIO_CUT_MARGIN_SECONDS, SEEK_MARGIN_SECONDS,
+    VIDEO_LEAD_MILLISECONDS,
 };
 use crate::ffmpeg::audio_formats::{
     has_change, has_misleading_times, has_open_end, has_unknown_rate, sample_formats,
@@ -285,7 +286,8 @@ pub enum PathFacts {
 /// tick boundary when [`ExportPlan::audio`] is `Some`. `total_duration` is the exact
 /// rational sum of every segment's duration, and [`PlannedVideo::expected_frames`] rounds
 /// each segment's frame count individually before summing -- never the reverse, since
-/// rounding the total instead can produce a different, and wrong, expected count.
+/// rounding the total instead can produce a different, and wrong, expected count. When every
+/// segment rounds to zero frames, the first one gets one frame (ADR 100).
 /// [`PlannedAudio::expected_duration`] is `total_duration`: the graph writes the audio of every
 /// segment at its whole length, whatever part of it the source audio stream reaches
 /// (`graph::audio_end_pad`).
@@ -533,19 +535,24 @@ pub fn build_plan(
             (None, _) => (None, None),
         };
 
-        let frames = match output_frame_rate {
+        let (frames, rounds_end_up) = match output_frame_rate {
             Some(rate) => {
-                let segment_frames_exact =
-                    duration.mul(rate).ok_or(ExportErrorCode::InvalidSegment)?;
-                let segment_frames = round_rational_to_i128(segment_frames_exact)
+                let segment_frames = rounded_frames(duration, rate)
                     .and_then(|value| u64::try_from(value).ok())
                     .ok_or(ExportErrorCode::InvalidSegment)?;
                 total_frames = total_frames
                     .checked_add(segment_frames)
                     .ok_or(ExportErrorCode::InvalidSegment)?;
-                Some(segment_frames)
+                // In milliseconds, ffmpeg can end the last picture one tick earlier (ADR 100).
+                let loses_one = Rational::new(1, 1_000) == Some(video_time_base)
+                    && duration
+                        .sub(video_time_base)
+                        .and_then(|shorter| rounded_frames(shorter, rate))
+                        .ok_or(ExportErrorCode::InvalidSegment)?
+                        < i128::from(segment_frames);
+                (Some(segment_frames), segment_frames == 1 || loses_one)
             }
-            None => None,
+            None => (None, false),
         };
 
         total_duration = total_duration
@@ -560,8 +567,19 @@ pub fn build_plan(
             audio_in_tick,
             audio_out_tick,
             frames,
+            rounds_end_up,
             audio_cuts: Vec::new(),
         });
+    }
+
+    // Each segment rounds on its own, so the segments of a very short export can all have no frame.
+    // An export with video holds at least one, or ffmpeg writes a file without a picture (ADR 100).
+    if output_frame_rate.is_some() && total_frames == 0 {
+        if let Some(first) = planned_segments.first_mut() {
+            first.frames = Some(1);
+            first.rounds_end_up = true;
+            total_frames = 1;
+        }
     }
 
     cut_long_gaps(&mut planned_segments, gaps)?;
@@ -581,13 +599,20 @@ pub fn build_plan(
         expected_duration: total_duration,
         ..audio
     });
+    let leads = sources
+        .iter()
+        .map(|source| video_lead_ticks(source.probe.video_time_base))
+        .collect::<Option<Vec<i64>>>()
+        .ok_or(ExportErrorCode::InvalidSegment)?;
     let planned_sources = sources
         .iter()
         .zip(source_audio)
         .zip(fits)
-        .map(|((source, audio), fit)| PlannedSource {
+        .zip(leads)
+        .map(|(((source, audio), fit), lead)| PlannedSource {
             path: source.path.to_path_buf(),
             video_stream_index: source.probe.video_stream_index,
+            video_lead_ticks: lead,
             fit,
             audio,
             flv_input: None,
@@ -1238,6 +1263,18 @@ pub fn input_seek_seconds(
     Some((raw_seek.num() > 0).then_some(raw_seek))
 }
 
+/// [`VIDEO_LEAD_MILLISECONDS`] in ticks of the video time base `time_base`, rounded up
+/// ([`PlannedSource::video_lead_ticks`]). `None` when the time base is not positive.
+fn video_lead_ticks(time_base: Rational) -> Option<i64> {
+    let numerator = u128::try_from(time_base.num()).ok()?;
+    let denominator = u128::try_from(time_base.den()).ok()?;
+    let lead = u128::try_from(VIDEO_LEAD_MILLISECONDS).ok()?;
+    if numerator == 0 {
+        return None;
+    }
+    i64::try_from((lead * denominator).div_ceil(1_000 * numerator)).ok()
+}
+
 /// The longest channel layout name [`silence_layout`] copies from the probe into the graph.
 const MAX_SILENCE_LAYOUT_NAME_BYTES: usize = 32;
 
@@ -1518,9 +1555,22 @@ fn round_rational_to_i128(value: Rational) -> Option<i128> {
         value.den() > 0,
         "Rational::reduce guarantees a positive denominator"
     );
-    let numerator = i128::from(value.num());
-    // `Rational` always stores a positive denominator, so this is always a positive i128.
-    let denominator = i128::from(value.den());
+    round_ratio_to_i128(i128::from(value.num()), i128::from(value.den()))
+}
+
+/// The number of frames of `length` seconds at `rate`, rounded as [`round_rational_to_i128`] rounds.
+///
+/// It does not reduce the product to a [`Rational`]. A custom rate can have so many digits that the
+/// product of a length of 9.999 s does not fit in one, although the product of 10 s does.
+fn rounded_frames(length: Rational, rate: Rational) -> Option<i128> {
+    round_ratio_to_i128(
+        i128::from(length.num()).checked_mul(i128::from(rate.num()))?,
+        i128::from(length.den()).checked_mul(i128::from(rate.den()))?,
+    )
+}
+
+/// `numerator / denominator` as [`round_rational_to_i128`] rounds it, for a positive `denominator`.
+fn round_ratio_to_i128(numerator: i128, denominator: i128) -> Option<i128> {
     let negative = numerator < 0;
     let magnitude = numerator.unsigned_abs();
     let denominator_magnitude = denominator.unsigned_abs();
@@ -2359,6 +2409,123 @@ pub(crate) mod tests {
         let segments = [boundary(0, 501), boundary(501, 1002), boundary(1002, 1503)];
         let plan = plan_with(&segments, &probe, &preset, valid_path_facts()).unwrap();
         assert_eq!(video(&plan).expected_frames, Some(3));
+    }
+
+    #[test]
+    fn a_plan_shorter_than_half_a_frame_has_one_frame_in_its_first_segment() {
+        // At 10 frames per second, 3000 ticks at 1/90000 are a third of a frame. A plan of no frame
+        // made ffmpeg write a file without a picture (ADR 100).
+        let source = video_probe(1920, 1080, None, 0, Some((30, 1)));
+        let mut preset = sample_preset();
+        preset.frame_rate = FrameRateSetting::Rate(Rational::new(10, 1).unwrap());
+        let frames = |pieces: &[SegmentBoundary]| {
+            let streams = ExportStreams::VideoOnly;
+            let sources = std::slice::from_ref(&source);
+            let plan = plan_sources(streams, sources, pieces, &preset).unwrap();
+            let frames: Vec<(Option<u64>, bool)> = plan
+                .segments
+                .iter()
+                .map(|one| (one.frames, one.rounds_end_up))
+                .collect();
+            (frames, plan.expected_frames())
+        };
+        let short = |start: i64| piece(0, start, start + 3_000);
+        assert_eq!(frames(&[short(0)]), (vec![(Some(1), true)], Some(1)));
+        assert_eq!(
+            frames(&[short(9_000), short(0)]),
+            (vec![(Some(1), true), (Some(0), false)], Some(1))
+        );
+        // A plan that has a frame anyway keeps the count of each segment.
+        assert_eq!(
+            frames(&[short(0), piece(0, 90_000, 180_000)]),
+            (vec![(Some(0), false), (Some(10), false)], Some(10))
+        );
+    }
+
+    #[test]
+    fn a_segment_in_milliseconds_rounds_its_end_up_when_one_tick_less_takes_a_frame() {
+        // 60 fps to 30 fps. The clip ends at 2000 ms, and ffmpeg can end its video at 1999 ms.
+        let mut source = video_probe(1920, 1080, None, 0, Some((60, 1)));
+        let mut preset = sample_preset();
+        preset.frame_rate = FrameRateSetting::Rate(Rational::new(30, 1).unwrap());
+        let mut ends = |per_second: i64| {
+            source.video_time_base = Rational::new(1, per_second).unwrap();
+            [1_983, 1_967, 1_950, 1_933, 1_917, 1_900, 1_883].map(|start| {
+                let sources = std::slice::from_ref(&source);
+                let ticks = per_second / 1_000;
+                let pieces = [piece(0, start * ticks, 2_000 * ticks)];
+                let plan =
+                    plan_sources(ExportStreams::VideoOnly, sources, &pieces, &preset).unwrap();
+                (plan.segments[0].frames, plan.segments[0].rounds_end_up)
+            })
+        };
+        let expected = [
+            // One frame needs only the first picture.
+            (Some(1), true),
+            (Some(1), true),
+            // 1.5 frames, and 1.47 for ffmpeg.
+            (Some(2), true),
+            (Some(2), false),
+            // 2.49 frames, which rounds down in both.
+            (Some(2), false),
+            (Some(3), false),
+            // 3.51 frames, and 3.48 for ffmpeg.
+            (Some(4), true),
+        ];
+        assert_eq!(ends(1_000), expected);
+        // A finer time base holds the length of a picture.
+        let rounded = ends(90_000).map(|(_, rounds_end_up)| rounds_end_up);
+        assert_eq!(rounded, [true, true, false, false, false, false, false]);
+    }
+
+    #[test]
+    fn a_rate_with_many_digits_has_a_frame_count_for_each_length() {
+        // 9.999 s at this rate is a fraction that a `Rational` cannot hold, and 10 s is not.
+        let mut source = video_probe(1920, 1080, None, 0, Some((30, 1)));
+        source.video_time_base = Rational::new(1, 1_000).unwrap();
+        let rate = Rational::new(2_997_002_997_002_997, 100_000_000_000_000).unwrap();
+        let shorter = Rational::new(9_999, 1_000).unwrap();
+        assert_eq!(shorter.mul(rate), None);
+        assert_eq!(rounded_frames(shorter, rate), Some(300));
+        let mut preset = sample_preset();
+        preset.frame_rate = FrameRateSetting::Rate(rate);
+        for end in [10_000, 9_999] {
+            let sources = std::slice::from_ref(&source);
+            let pieces = [piece(0, 0, end)];
+            let plan = plan_sources(ExportStreams::VideoOnly, sources, &pieces, &preset).unwrap();
+            assert_eq!(plan.segments[0].frames, Some(300), "{end}");
+            assert!(!plan.segments[0].rounds_end_up, "{end}");
+        }
+    }
+
+    #[test]
+    fn the_video_lead_is_a_quarter_of_a_second_in_the_ticks_of_each_source() {
+        let lead = |num, den| video_lead_ticks(Rational::new(num, den).unwrap());
+        assert_eq!(lead(1, 1_000), Some(250));
+        assert_eq!(lead(1, 12_800), Some(3_200));
+        assert_eq!(lead(1, 90_000), Some(22_500));
+        // It rounds up, so it never is less than a quarter of a second.
+        assert_eq!(lead(1, 30), Some(8));
+        assert_eq!(lead(1_001, 30_000), Some(8));
+        assert_eq!(lead(1, 1), Some(1));
+        assert_eq!(lead(0, 1), None);
+        assert_eq!(lead(-1, 1_000), None);
+
+        let mut other = video_probe(1920, 1080, None, 0, Some((30, 1)));
+        other.video_time_base = Rational::new(1, 1_000).unwrap();
+        let plan = plan_sources(
+            ExportStreams::VideoOnly,
+            &[video_probe(1920, 1080, None, 0, Some((30, 1))), other],
+            &[piece(0, 0, 90_000), piece(1, 0, 1_000)],
+            &sample_preset(),
+        )
+        .unwrap();
+        let leads: Vec<i64> = plan
+            .sources
+            .iter()
+            .map(|one| one.video_lead_ticks)
+            .collect();
+        assert_eq!(leads, vec![22_500, 250]);
     }
 
     // -- computation: seek, clamped and unclamped -----------------------------------------

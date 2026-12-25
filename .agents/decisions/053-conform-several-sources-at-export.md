@@ -4,7 +4,7 @@
 - Date: 2026-10-28
 - Deciders: capric98
 - Amends: ADR 004, ADR 014, ADR 023, ADR 024, ADR 043, ADR 048, ADR 049, ADR 050
-- Amended by: ADR 055, ADR 096, ADR 098
+- Amended by: ADR 055, ADR 096, ADR 098, ADR 100
 
 ## Context
 
@@ -168,7 +168,8 @@ the final `format`, or from 10 bits to 8 bits. Without that prefix those convert
 also in an export of one source (measured: `auto_scale_0 … flags:0x00000004`). With the prefix
 they use Lanczos with accurate rounding and full chroma interpolation. The prefix costs about 45
 bytes of the command-line budget for each graph. (Changed on 2026-12-23: `format=<pix>` now stands
-between the fit step and `fps` in each chain, so these converters run there, ADR 096.)
+between the fit step and `fps` in each chain, so these converters run there, ADR 096.) (Changed on
+2026-12-24: `setpts` subtracts the In point, and the chain cuts again behind `fps`, ADR 100.)
 
 An explicit preset size now uses the same fit step. Before this record it stretched the picture.
 This is a change for a single-source export too.
@@ -198,7 +199,8 @@ The expected frame count of ADR 014 rounds each piece, as the plan does today: t
 pieces, of the duration of the piece multiplied by the output rate, each rounded on its own. That
 product can end in exactly one half, for example an odd number of frames at 24 fps in a 60 fps
 output, with one source or with several. The export unit must test that case with real `ffmpeg`,
-because the end rounding of `fps` must then agree with the rounding of the count.
+because the end rounding of `fps` must then agree with the rounding of the count. (Changed on
+2026-12-24: the chain also cuts the piece at the count, so `fps` can no longer give too many, ADR 100.)
 
 Frame blending and a variable-frame-rate mode stay possible later. Each one is a new value of the
 timing enumeration of ADR 014. This record adds neither.

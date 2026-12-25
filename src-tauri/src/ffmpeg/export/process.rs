@@ -80,10 +80,11 @@
 //! user's video and reports a completed export.
 //!
 //! Nothing this module can observe distinguishes that from a healthy run: the child exited
-//! zero and said so on a stderr this module only captures. **The caller must compare
-//! [`ExportProcessOutcome::last_progress`]'s final `frame` count against
-//! [`super::ExportPlan::expected_frames`] and report
-//! [`super::ExportErrorCode::FrameCountMismatch`] when they differ** (ADR 014, "Progress").
+//! zero and said so on a stderr this module only captures. **The caller must compare the final
+//! [`super::progress::ProgressSnapshot::graph_frames`] of [`ExportProcessOutcome::last_progress`]
+//! against [`super::ExportPlan::expected_frames`] and report
+//! [`super::ExportErrorCode::FrameCountMismatch`] when they differ, or when ffmpeg dropped a
+//! frame** (ADR 014, "Progress", and ADR 100). `commands::export::verified_frame_count` does this.
 //! That comparison is the only thing standing between this failure and a destroyed source
 //! file, and it also catches the failure ADR 014 measurement 9 describes, where a seek that
 //! landed after its target silently dropped frames from the cut.
@@ -236,8 +237,8 @@ pub enum ExportProcessStatus {
     /// It means the process exited zero, and nothing more. `ffmpeg` exits zero when it
     /// refuses to overwrite an existing output, writing no frames at all; the module
     /// documentation gives the measurement. Before it commits the output the caller **must**
-    /// compare the final `frame` count in [`ExportProcessOutcome::last_progress`] with
-    /// [`super::ExportPlan::expected_frames`], exactly as ADR 014's "Progress" section
+    /// compare the frame count in [`ExportProcessOutcome::last_progress`] with
+    /// [`super::ExportPlan::expected_frames`], exactly as the module documentation
     /// requires, and it must re-read the cancel flag as
     /// [`super::registry::ExportRegistry::cancel`] documents.
     Exited {
@@ -346,7 +347,7 @@ impl ExportProcessOutcome {
 /// Two checks belong to the caller and cannot be moved in here, because this module sees
 /// neither the plan nor the output file:
 ///
-/// 1. Compare the final `frame` count against [`super::ExportPlan::expected_frames`]. A zero
+/// 1. Compare the final frame count against [`super::ExportPlan::expected_frames`]. A zero
 ///    exit status alone does not mean a video was written; the module documentation gives the
 ///    measured case where it means the opposite.
 /// 2. Read the cancel flag once more, after this returns and before publishing the output, as

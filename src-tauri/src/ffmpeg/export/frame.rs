@@ -2,10 +2,12 @@
 //! PNG file.
 //!
 //! The frame is the first frame, of the video stream that an export reads, whose PTS is not before
-//! the PTS of the request. That is the first frame of the segment that a Mark In at that PTS would
-//! start, because an export starts a segment with the same `trim` (ADR 014). The command reads the
-//! source as an export reads it: the FLV input of ADR 046 for an FLV, and otherwise the file under
-//! `-copyts` with the input seek of ADR 014.
+//! the PTS of the request. That PTS is normally the time of a picture. A segment that a Mark In there
+//! starts normally has this frame first. But `fps` gives a segment the last picture whose time rounds
+//! to its first output frame or lies in front of it (ADR 100). That can be a later picture, such as at
+//! a slower rate, and between two pictures it can be the one in front. The command reads the source as
+//! an export reads it: the FLV input of ADR 046 for an FLV, and otherwise the file under `-copyts` with
+//! the input seek of ADR 014.
 //!
 //! This module holds the plan of the one frame ([`plan_frame`]), its filter graph
 //! ([`frame_graph`]), the check of the file that FFmpeg wrote ([`verify_png`]), and the
@@ -131,8 +133,9 @@ pub fn plan_frame(
 /// the plan, at the display size, with square pixels, as 8-bit RGB with no alpha.
 ///
 /// `trim=start_pts` cuts on the PTS of the stream, as the chain of a segment of an export does
-/// (ADR 014), so the frame is the first frame of the segment that a Mark In at that PTS would
-/// start. FFmpeg rotates the picture by its default rule before the graph, as in an export.
+/// (ADR 014). The module documentation says when a segment that a Mark In at that PTS starts has
+/// another first frame. FFmpeg rotates the picture by its default rule before the graph, as in an
+/// export.
 #[must_use]
 pub fn frame_graph(plan: &FramePlan) -> String {
     format!(

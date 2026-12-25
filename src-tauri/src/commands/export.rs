@@ -3722,13 +3722,28 @@ where
 /// exits **zero** when it refuses to overwrite the reserved file, having written no frames at
 /// all, so the exit status alone cannot tell a finished export from an empty one.
 ///
+/// The count of the frames that the graph gave to the encoder must be equal
+/// ([`ProgressSnapshot::graph_frames`]). Fewer frames mean that the seek or the read lost pictures, or
+/// that a segment did not start at its frame 0. The graph cuts each segment at its planned count
+/// (ADR 100), so one graph never writes more frames, and an equal sum means that each segment has its
+/// own count.
+///
+/// The count of the frames that ffmpeg wrote is not enough. FFmpeg 6.1 and older write a frame again
+/// where the graph left a hole, so a file without the end of a segment could reach the planned count.
+/// They also write one again in a right export, when the audio of a segment is longer than its video.
+/// That count can therefore be higher than the plan.
+///
+/// A frame that ffmpeg dropped ([`ProgressSnapshot::drop_frames`]) is a planned picture that is not in
+/// the file, so each one refuses the export. It is not added to the count. FFmpeg 6.1 can count one
+/// frame too many there, and that hid a segment without a picture (ADR 100 measurement 8).
+///
 /// An absent snapshot is rejected on its own, before `expected_frames` is consulted at all.
 /// `process.rs` states the rule: `last_progress` of `None` after an `Exited` "is itself a
 /// finding, not an absence of information". Folding it into a count of zero and then comparing
-/// would leave the gate vacuous for two reachable plans -- an `expected_frames` of `Some(0)`,
-/// which a preset frame rate low enough to round a short mark below half an output frame
-/// produces, and the `None` of ADR 014's variable-frame-rate mode -- and each of those would
-/// publish an empty reservation over the file the user chose.
+/// would leave the gate vacuous for two plans -- an `expected_frames` of `Some(0)`, which
+/// `build_plan` prevents for a mark shorter than half an output frame (ADR 100), and the `None` of
+/// ADR 014's variable-frame-rate mode -- and each of those would publish an empty reservation over
+/// the file the user chose.
 ///
 /// A snapshot that exists but carries no `frame` key still counts as zero frames written, and
 /// is compared: it says the child was reporting, which the absent snapshot does not.
@@ -3759,7 +3774,9 @@ fn verified_frame_count(
         return Err(mismatch(detail));
     };
     let frames = snapshot.frame.unwrap_or(0);
-    if expected_frames.is_some_and(|expected| frames < expected) {
+    let from_graph = snapshot.graph_frames().unwrap_or(0);
+    let dropped = snapshot.drop_frames.unwrap_or(0);
+    if expected_frames.is_some_and(|expected| from_graph != expected || dropped > 0) {
         return Err(mismatch(detail));
     }
     Ok(frames)
@@ -4020,6 +4037,8 @@ pub(crate) mod tests {
     fn sample_snapshot(frame: Option<u64>) -> ProgressSnapshot {
         ProgressSnapshot {
             frame,
+            dup_frames: None,
+            drop_frames: None,
             fps: Rational::new(30, 1),
             speed: Rational::new(2, 1),
             total_size: Some(4096),
@@ -4151,6 +4170,7 @@ pub(crate) mod tests {
             sources: vec![crate::ffmpeg::export::PlannedSource {
                 path: PathBuf::from("/media/source.mp4"),
                 video_stream_index: 0,
+                video_lead_ticks: 22_500,
                 fit: None,
                 audio: None,
                 flv_input: None,
@@ -4176,6 +4196,7 @@ pub(crate) mod tests {
                 audio_in_tick: None,
                 audio_out_tick: None,
                 frames: Some(30),
+                rounds_end_up: false,
                 audio_cuts: vec![],
             }],
             container: Container::Mp4,
@@ -6150,6 +6171,8 @@ pub(crate) mod tests {
     fn a_zero_encoding_rate_is_dropped_rather_than_shipped_as_a_rejected_event() {
         let snapshot = ProgressSnapshot {
             frame: Some(0),
+            dup_frames: None,
+            drop_frames: None,
             fps: Rational::new(0, 1),
             speed: Rational::new(0, 1),
             total_size: None,
@@ -6170,29 +6193,50 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_short_final_frame_count_reports_a_mismatch_with_the_ffmpeg_diagnostic() {
-        let error = verified_frame_count(
-            Some(300),
-            Some(&sample_snapshot(Some(299))),
-            Some("File exists".to_owned()),
-        )
-        .unwrap_err();
+    fn another_final_frame_count_reports_a_mismatch_with_the_ffmpeg_diagnostic() {
+        // One frame too many puts the audio of each later segment in front of its video (ADR 100).
+        for frames in [0, 299, 301] {
+            let error = verified_frame_count(
+                Some(300),
+                Some(&sample_snapshot(Some(frames))),
+                Some("File exists".to_owned()),
+            )
+            .unwrap_err();
 
-        assert_eq!(error.code, ExportErrorCode::FrameCountMismatch);
-        assert_eq!(error.detail.as_deref(), Some("File exists"));
-        assert_eq!(error.exit_code, None);
+            assert_eq!(error.code, ExportErrorCode::FrameCountMismatch, "{frames}");
+            assert_eq!(error.detail.as_deref(), Some("File exists"));
+            assert_eq!(error.exit_code, None);
+        }
     }
 
     #[test]
-    fn an_equal_or_larger_final_frame_count_succeeds() {
+    fn the_planned_final_frame_count_succeeds() {
         assert_eq!(
             verified_frame_count(Some(300), Some(&sample_snapshot(Some(300))), None).unwrap(),
             300
         );
-        assert_eq!(
-            verified_frame_count(Some(300), Some(&sample_snapshot(Some(301))), None).unwrap(),
-            301
-        );
+    }
+
+    #[test]
+    fn a_frame_that_ffmpeg_wrote_again_does_not_count_for_the_plan() {
+        let check = |frame, dup, drop| {
+            let snapshot = ProgressSnapshot {
+                dup_frames: Some(dup),
+                drop_frames: Some(drop),
+                ..sample_snapshot(Some(frame))
+            };
+            verified_frame_count(Some(90), Some(&snapshot), None).map_err(|error| error.code)
+        };
+        // The graph gave 59 of 90 frames, and ffmpeg filled the hole (ADR 100 measurement 8).
+        assert_eq!(check(90, 31, 0), Err(ExportErrorCode::FrameCountMismatch));
+        // The graph gave all frames, and one more fills the time between two segments.
+        assert_eq!(check(91, 1, 0), Ok(91));
+        // A dropped frame is a picture that the file does not have, also when another frame took its
+        // place in the count.
+        assert_eq!(check(90, 1, 1), Err(ExportErrorCode::FrameCountMismatch));
+        assert_eq!(check(91, 1, 1), Err(ExportErrorCode::FrameCountMismatch));
+        assert_eq!(check(89, 0, 1), Err(ExportErrorCode::FrameCountMismatch));
+        assert_eq!(check(91, 0, 0), Err(ExportErrorCode::FrameCountMismatch));
     }
 
     #[test]
@@ -6574,8 +6618,9 @@ pub(crate) mod tests {
             concat!(
                 "sws_flags=lanczos+accurate_rnd+full_chroma_int;[vc]format=yuv420p[v];",
                 "[v0][pa0]concat=n=1:v=1:a=1[vc][pa];",
-                "[0:0]trim=start_pts=0:end_pts=90000,setpts=PTS-STARTPTS,",
-                "format=yuv420p,fps=30/1[v0];",
+                "[f0]select='eq(pts,0)+gte(prev_selected_n,0)',trim=end_frame=30[v0];",
+                "[0:0]trim=start_pts=-22500:end_pts=90000,setpts=PTS-0,",
+                "format=yuv420p,fps=30/1[f0];",
                 "anullsrc=r=48000:cl=mono,atrim=end_sample=48000,aformat=f=fltp:r=48000[pa0];",
                 "[pa]anullsink",
             )
@@ -10401,6 +10446,8 @@ pub(crate) mod tests {
     fn audio_snapshot() -> ProgressSnapshot {
         ProgressSnapshot {
             frame: None,
+            dup_frames: None,
+            drop_frames: None,
             fps: None,
             speed: Rational::new(40, 1),
             total_size: Some(16_384),
@@ -12473,11 +12520,15 @@ pub(crate) mod tests {
         let request = real_request(&tools.1, sources, pieces, preset, streams, output);
         let prepared = real_preparation(tools, directory, &request, stage);
         let expected = prepared.plan.expected_frames();
+        (expected, real_run(prepared).unwrap())
+    }
+
+    /// Run `prepared` with real ffmpeg, and return the frames it wrote. The run compares them with
+    /// the expected count, and fails with `frameCountMismatch` when they differ.
+    fn real_run(prepared: PreparedExport) -> Result<u64, ExportCommandError> {
         let registry = Arc::new(ExportRegistry::default());
         let slot = registry.begin("42-7").unwrap();
-        // The run compares the frames that ffmpeg wrote with the expected count, and fails with
-        // `frameCountMismatch` when they differ.
-        let frames = run_export_with(
+        run_export_with(
             &slot,
             prepared,
             "42-7",
@@ -12485,8 +12536,6 @@ pub(crate) mod tests {
             |request, on_progress| run_export_process(request, on_progress),
             ffmpeg::probe_output_audio,
         )
-        .unwrap();
-        (expected, frames)
     }
 
     /// The request of [`real_export_of_pieces`].
@@ -12743,7 +12792,10 @@ pub(crate) mod tests {
                 let scanned = stage.long_reads().scans > Duration::ZERO;
                 assert_eq!(scanned, !known, "{name}");
                 let lumas = upper_lumas(&tools.0, &output);
-                let wanted = (240..270).chain(690..750).map(ramp_luma);
+                // The AAC of the first part starts in front of 0, so FFmpeg writes all of that part
+                // 21 ms late. The first In point then lies between two pictures, and frame 0 is
+                // the one in front of it (ADR 100).
+                let wanted = (239..269).chain(690..750).map(ramp_luma);
                 assert_eq!(lumas.len(), 90);
                 for (index, (luma, wanted)) in lumas.into_iter().zip(wanted).enumerate() {
                     assert!(
@@ -12772,6 +12824,309 @@ pub(crate) mod tests {
                 assert!(beep.abs_diff(96_000) < 480, "{name} {known}: {beep}");
             }
         }
+    }
+
+    /// Write a file of 22 s at 30 fps whose pictures stop at 8 s and go on at 10.02 s, 0.6 of a
+    /// picture behind a frame of the output. The picture has the luma of [`ramp_luma`], and the audio
+    /// has no stop: 440 Hz with a beep at each full second.
+    fn write_broken_pictures(ffmpeg: &Path, path: &Path) {
+        write_fixture(
+            ffmpeg,
+            path,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=gray:s=160x90:r=30:d=20,format=yuv420p,\
+                 geq=lum='40+10*mod(N,15)':cb=128:cr=128,\
+                 settb=1/3000,setpts='PTS+gte(N,240)*6060'",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:beep_factor=4:sample_rate=48000:d=22",
+                "-enc_time_base:v",
+                "1:3000",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "30",
+                "-c:a",
+                "flac",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_real_export_across_a_stop_gives_each_piece_its_planned_pictures() {
+        // The Out point of the first piece lies between two pictures. Before ADR 100, the piece had
+        // 301 pictures, so the audio of the next piece started one picture in front of its video.
+        // The third piece ends inside the stop, and the last one starts there.
+        let Some(tools) = real_tools() else {
+            return;
+        };
+        let directory = TestDirectory::new();
+        let source = directory.path.join("broken.mkv");
+        write_broken_pictures(&tools.0, &source);
+        let output = directory.path.join("joined.mp4");
+        let (expected, frames) = real_export_of_pieces(
+            &tools,
+            &directory,
+            &[&source],
+            &[
+                (0, 5_000, 15_000),
+                (0, 1_000, 4_000),
+                (0, 7_000, 9_000),
+                (0, 8_100, 11_000),
+            ],
+            sample_preset("active"),
+            ExportStreams::VideoAndAudio,
+            &output,
+        );
+        assert_eq!((expected, frames), (Some(537), 537));
+        // Picture 240 comes at 10.02 s, which is nearest to frame 151 of the first piece and to
+        // frame 58 of the last one. The picture in front of the stop stays on screen up to there.
+        let held = |count: usize| std::iter::repeat_n(239, count);
+        let wanted: Vec<u32> = (150..240)
+            .chain(held(61))
+            .chain(240..389)
+            .chain(30..120)
+            .chain(210..240)
+            .chain(held(30))
+            .chain(held(58))
+            .chain(240..269)
+            .map(ramp_luma)
+            .collect();
+        let lumas = upper_lumas(&tools.0, &output);
+        assert_eq!(lumas.len(), wanted.len());
+        for (index, (luma, wanted)) in lumas.into_iter().zip(wanted).enumerate() {
+            assert!(luma.abs_diff(wanted) <= 4, "{index}: {luma} {wanted}");
+        }
+        // Each piece starts at a full second of the output, except the last one, and has a beep one
+        // second behind its In point.
+        let samples = first_channel(&tools.0, &output);
+        let loud = |samples: &[i16]| samples.iter().map(|one| one.unsigned_abs()).max();
+        let tone = f64::from(loud(&samples[14_400..38_400]).unwrap());
+        for second in [1, 11, 14] {
+            let around = second * 48_000 - 24_000..second * 48_000 + 24_000;
+            let beep = around
+                .clone()
+                .find(|&at| f64::from(samples[at].unsigned_abs()) > 1.4 * tone)
+                .expect("the beep is louder than the tone");
+            assert!(beep.abs_diff(second * 48_000) < 480, "{second}: {beep}");
+        }
+    }
+
+    #[test]
+    fn a_real_export_shorter_than_half_a_frame_has_the_picture_of_its_piece() {
+        // One picture of 30 fps is a third of a frame at 10 fps. The next picture is the nearest one
+        // to frame 0 too, but it is not in the piece (ADR 100).
+        let Some(tools) = real_tools() else {
+            return;
+        };
+        let directory = TestDirectory::new();
+        let source = directory.path.join("broken.mkv");
+        write_broken_pictures(&tools.0, &source);
+        let mut preset = sample_preset("active");
+        preset.frame_rate = FrameRateSetting::Rate(Rational::new(10, 1).unwrap());
+        let output = directory.path.join("one.mp4");
+        let (expected, frames) = real_export_of_pieces(
+            &tools,
+            &directory,
+            &[&source],
+            &[(0, 5_000, 5_033)],
+            preset,
+            ExportStreams::VideoAndAudio,
+            &output,
+        );
+        assert_eq!((expected, frames), (Some(1), 1));
+        let lumas = upper_lumas(&tools.0, &output);
+        assert_eq!(lumas.len(), 1);
+        assert!(lumas[0].abs_diff(ramp_luma(150)) <= 4, "{lumas:?}");
+    }
+
+    #[test]
+    fn a_real_export_to_a_slower_rate_passes_where_ffmpeg_fills_the_output() {
+        // The audio of each piece is 1.1 s long and its 26 frames are 1.083 s long, so one frame of
+        // the output has no picture of its own. FFmpeg 6.1 and older write the frame in front of it
+        // again, and count 79 frames (ADR 100 measurement 8).
+        let Some(tools) = real_tools() else {
+            return;
+        };
+        let directory = TestDirectory::new();
+        let source = directory.path.join("broken.mkv");
+        write_broken_pictures(&tools.0, &source);
+        let mut preset = sample_preset("active");
+        preset.frame_rate = FrameRateSetting::Rate(Rational::new(24, 1).unwrap());
+        let output = directory.path.join("slower.mp4");
+        let (expected, frames) = real_export_of_pieces(
+            &tools,
+            &directory,
+            &[&source],
+            &[(0, 0, 1_100), (0, 1_200, 2_300), (0, 2_400, 3_500)],
+            preset,
+            ExportStreams::VideoAndAudio,
+            &output,
+        );
+        assert_eq!(expected, Some(78));
+        assert!((78..=79).contains(&frames), "{frames}");
+    }
+
+    #[test]
+    fn a_real_export_to_the_end_of_a_clip_in_milliseconds_has_the_planned_pictures() {
+        // At 60 fps, the probe takes 17 ms for the last picture of an FLV, and ffmpeg takes 16 ms. So
+        // these ends lie on two sides of a half frame at 30 fps. FFmpeg 7.1 and older do the same for
+        // an MKV (ADR 100).
+        let Some(tools) = real_tools() else {
+            return;
+        };
+        let directory = TestDirectory::new();
+        for container in ["flv", "mkv"] {
+            let source = directory.path.join(format!("sixty.{container}"));
+            write_fixture(
+                &tools.0,
+                &source,
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=gray:s=160x90:r=60:d=2,format=yuv420p,\
+                     geq=lum='40+10*mod(N,15)':cb=128:cr=128",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-g",
+                    "60",
+                ],
+            );
+            // The numbers of the pictures. Picture 117 shows at 1950 ms, and picture 118 rounds to
+            // the second frame, as picture 119 does, so the second frame shows 119.
+            for (start, pictures) in [
+                (1_983, vec![119]),
+                (1_950, vec![117, 119]),
+                (1_883, vec![113, 115, 117, 119]),
+            ] {
+                let mut preset = sample_preset("active");
+                preset.frame_rate = FrameRateSetting::Rate(Rational::new(30, 1).unwrap());
+                let output = directory.path.join(format!("{container}-{start}.mp4"));
+                let (expected, frames) = real_export_of_pieces(
+                    &tools,
+                    &directory,
+                    &[&source],
+                    &[(0, start, 2_000)],
+                    preset,
+                    ExportStreams::VideoOnly,
+                    &output,
+                );
+                let planned = pictures.len() as u64;
+                assert_eq!(
+                    (expected, frames),
+                    (Some(planned), planned),
+                    "{container} {start}"
+                );
+                let wanted: Vec<u32> = pictures.into_iter().map(ramp_luma).collect();
+                let seen = upper_lumas(&tools.0, &output);
+                let near = |(seen, wanted): (&u32, &u32)| seen.abs_diff(*wanted) <= 4;
+                assert!(
+                    seen.len() == wanted.len() && seen.iter().zip(&wanted).all(near),
+                    "{container} {start}: {seen:?} {wanted:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_real_export_of_a_file_that_ends_in_its_last_picture_fails() {
+        // ffmpeg ends with success after such a file. The export must not show the picture in front
+        // of the lost one in its place, also when the lost picture is less than one output frame.
+        let Some(tools) = real_tools() else {
+            return;
+        };
+        let directory = TestDirectory::new();
+        let source = directory.path.join("cut.mkv");
+        write_fixture(
+            &tools.0,
+            &source,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x90:rate=30",
+                "-t",
+                "2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "30",
+            ],
+        );
+        let positions = crate::procutil::command_without_console(&tools.1)
+            .args(["-v", "error", "-select_streams", "v:0"])
+            .args(["-show_entries", "packet=pos", "-of", "csv=p=0"])
+            .arg(&source)
+            .output()
+            .unwrap();
+        let last: u64 = String::from_utf8(positions.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.trim_end_matches(',').parse().ok())
+            .max()
+            .expect("the packets have positions");
+        let file = fs::OpenOptions::new().write(true).open(&source).unwrap();
+        file.set_len(last + 20).unwrap();
+        drop(file);
+
+        let mut preset = sample_preset("active");
+        preset.frame_rate = FrameRateSetting::Rate(Rational::new(25, 1).unwrap());
+        let output = directory.path.join("never.mp4");
+        let request = real_request(
+            &tools.1,
+            &[&source],
+            &[(0, 0, 2_000)],
+            preset,
+            ExportStreams::VideoOnly,
+            &output,
+        );
+        let stage = PreparationStageCell::default();
+        let error = real_run(real_preparation(&tools, &directory, &request, &stage)).unwrap_err();
+        assert_eq!(error.code, ExportErrorCode::FrameCountMismatch, "{error:?}");
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn a_real_export_across_a_change_of_the_pixel_format_does_not_pass_with_moved_pictures() {
+        // ffmpeg builds the graph again at the change, in the middle of the first piece. When the
+        // new graph writes the rest of that piece, the count is right and the next piece starts one
+        // frame late (ADR 100 measurement 6). The export must fail instead.
+        let Some(tools) = real_tools() else {
+            return;
+        };
+        let directory = TestDirectory::new();
+        let source = directory.path.join("format.flv");
+        let second = FlvPart {
+            from: 10,
+            to: 20,
+            video: &["-preset", "ultrafast", "-pix_fmt", "yuv422p"],
+            ..FIRST_PART
+        };
+        write_changed_flv(&tools.0, &source, &[FIRST_PART, second]);
+        let output = directory.path.join("never.mp4");
+        let request = real_request(
+            &tools.1,
+            &[&source],
+            &[(0, 6_000, 14_000), (0, 2_000, 4_000)],
+            sample_preset("active"),
+            ExportStreams::VideoAndAudio,
+            &output,
+        );
+        let stage = PreparationStageCell::default();
+        let error = real_run(real_preparation(&tools, &directory, &request, &stage)).unwrap_err();
+        assert_eq!(error.code, ExportErrorCode::FrameCountMismatch, "{error:?}");
+        assert!(!output.exists());
     }
 
     /// The preset of an export that keeps the rate and the layout of its sources.
@@ -13501,6 +13856,51 @@ pub(crate) mod tests {
         assert!(audio_start_seconds(&ffprobe, &m4a) > 0.0);
     }
 
+    /// Prepare the export of `request` and run its command at the debug log level. Return the log.
+    fn debug_log_of_export(
+        ffmpeg_path: &Path,
+        ffprobe: &Path,
+        directory: &TestDirectory,
+        request: &ExportRequestWire,
+    ) -> String {
+        let prepared = prepare_export_with(
+            PrepareRequest {
+                request,
+                app_data_directory: &directory.path.join("app"),
+                cache_directory: &directory.path.join("cache"),
+                cancel: &AtomicBool::new(false),
+                preview_windows: &PreviewWindows::default(),
+                stage: &PreparationStageCell::default(),
+                // The real option probe of ADR 055, on the real `ffmpeg`.
+                graph_file: &probe_graph_file_option,
+                front_graph: &probe_front_graphs,
+            },
+            |_| {
+                Ok(FfmpegPaths {
+                    ffmpeg: ffmpeg_path.to_path_buf(),
+                    ffprobe: ffprobe.to_path_buf(),
+                    origin: ExecutableOrigin::Path,
+                })
+            },
+            ffmpeg::probe_media_until_canceled,
+            ffmpeg::probe_first_audio_packet,
+            ffmpeg::probe_audio_sample_rate_at,
+            ffmpeg::probe_audio_gaps,
+        )
+        .unwrap();
+        let mut arguments = prepared.arguments.clone();
+        let level = arguments.iter().position(|a| a == "-loglevel").unwrap() + 1;
+        arguments[level] = "debug".to_owned();
+        // The command names its graph file by its name alone, so it runs in the work directory.
+        let answer = crate::procutil::command_without_console(ffmpeg_path)
+            .args(&arguments)
+            .current_dir(prepared.work.path())
+            .output()
+            .unwrap();
+        assert!(answer.status.success());
+        String::from_utf8_lossy(&answer.stderr).into_owned()
+    }
+
     #[test]
     fn a_real_export_converts_a_4_2_2_source_with_the_lanczos_scaler() {
         // The `format` of the graph converts 4:2:2 to 4:2:0 with a scaler that ffmpeg inserts by
@@ -13554,42 +13954,7 @@ pub(crate) mod tests {
             new_batch: false,
             adjusted_audio_gain_tenths_db: None,
         };
-        let prepared = prepare_export_with(
-            PrepareRequest {
-                request: &request,
-                app_data_directory: &directory.path.join("app"),
-                cache_directory: &directory.path.join("cache"),
-                cancel: &AtomicBool::new(false),
-                preview_windows: &PreviewWindows::default(),
-                stage: &PreparationStageCell::default(),
-                // The real option probe of ADR 055, on the real `ffmpeg`.
-                graph_file: &probe_graph_file_option,
-                front_graph: &probe_front_graphs,
-            },
-            |_| {
-                Ok(FfmpegPaths {
-                    ffmpeg: ffmpeg_path.clone(),
-                    ffprobe: ffprobe.clone(),
-                    origin: ExecutableOrigin::Path,
-                })
-            },
-            ffmpeg::probe_media_until_canceled,
-            ffmpeg::probe_first_audio_packet,
-            ffmpeg::probe_audio_sample_rate_at,
-            ffmpeg::probe_audio_gaps,
-        )
-        .unwrap();
-        let mut arguments = prepared.arguments.clone();
-        let level = arguments.iter().position(|a| a == "-loglevel").unwrap() + 1;
-        arguments[level] = "debug".to_owned();
-        // The command names its graph file by its name alone, so it runs in the work directory.
-        let answer = crate::procutil::command_without_console(&ffmpeg_path)
-            .args(&arguments)
-            .current_dir(prepared.work.path())
-            .output()
-            .unwrap();
-        assert!(answer.status.success());
-        let log = String::from_utf8_lossy(&answer.stderr);
+        let log = debug_log_of_export(&ffmpeg_path, &ffprobe, &directory, &request);
         let scalers: Vec<&str> = log
             .lines()
             .filter(|line| line.contains("auto_scale") && line.contains("flags:"))
@@ -13605,6 +13970,61 @@ pub(crate) mod tests {
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn a_real_export_converts_the_matrix_of_a_source_in_front_of_fps() {
+        // The two sources have one pixel format and two matrices, so ffmpeg 7.0 and later convert the
+        // pictures of one of them. A converter behind `fps` converts each repeated picture, and all of
+        // them wait in the graph: 580 MiB in place of 149 MiB for a gap of 40 s (ADR 100).
+        let Some((ffmpeg_path, ffprobe)) = real_tools() else {
+            return;
+        };
+        let directory = TestDirectory::new();
+        let paths = ["bt709", "smpte170m"].map(|matrix| {
+            let path = directory.path.join(format!("{matrix}.mp4"));
+            write_fixture(
+                &ffmpeg_path,
+                &path,
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=320x240:rate=25:duration=1,format=yuv420p",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-colorspace",
+                    matrix,
+                    "-color_range",
+                    "tv",
+                    "-video_track_timescale",
+                    "90000",
+                ],
+            );
+            path
+        });
+        let mut request = request_of(
+            &[("first", &paths[0]), ("second", &paths[1])],
+            &[("first", 0, 45_000), ("second", 0, 45_000)],
+        );
+        request.streams = ExportStreams::VideoOnly;
+        let log = debug_log_of_export(&ffmpeg_path, &ffprobe, &directory, &request);
+        let inserted: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("auto-inserting filter 'auto_scale"))
+            .collect();
+        for line in &inserted {
+            // `format` and `fps` follow `setpts` in the chain of a segment.
+            assert!(
+                line.contains("between the filter 'Parsed_setpts_")
+                    || line.contains("and the filter 'Parsed_fps_"),
+                "{line}"
+            );
+        }
+        // An older ffmpeg inserts no converter here. A newer one must not log it in other words.
+        assert!(!inserted.is_empty() || !log.contains("auto_scale"));
     }
 
     // -- several sources: the request and the preparation (ADR 053) --------------------------

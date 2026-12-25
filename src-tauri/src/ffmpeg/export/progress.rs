@@ -48,7 +48,8 @@ use crate::time::Rational;
 /// `-copyts`, and ADR 014 requires `-copyts` on every input. One real run reported
 /// `out_time_us=0` at frame 979, and it reported 20.84 s at the end of a 60-second output.
 /// The `frame` field was correct in that same run, so ADR 014's "Progress" section reads
-/// progress from `frame` and compares the final value with `ExportPlan::expected_frames`.
+/// progress from `frame`. The check of the finished export compares
+/// [`ProgressSnapshot::graph_frames`] with `ExportPlan::expected_frames` (ADR 100).
 /// Those three keys are therefore parsed by nothing and stored nowhere. Do not add them
 /// back: a progress bar driven by `out_time_us` would drop to zero in the middle of an
 /// export and then stop short of the true duration, and a completion check driven by it
@@ -58,7 +59,7 @@ use crate::time::Rational;
 ///
 /// Leaving `Default` off does not make a misleading value unconstructible. Every field here
 /// is public and the type is not `#[non_exhaustive]`, so a caller can still write the same
-/// placeholder longhand. What it does is force every construction site to name all five
+/// placeholder longhand. What it does is force every construction site to name all its
 /// fields, and that is what keeps the compile-break guard in
 /// `ignores_out_time_us_and_out_time_ms_because_copyts_makes_them_wrong` working: a field
 /// added to this struct cannot slip into a test unnoticed, because the exhaustive literals
@@ -74,7 +75,7 @@ use crate::time::Rational;
 /// `Option<ProgressSnapshot>` and starts at `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProgressSnapshot {
-    /// The number of frames written so far. This is the one field ADR 014 trusts.
+    /// The number of frames written so far. The progress bar reads this field (ADR 014).
     ///
     /// An export without video never fills it: ffmpeg writes no `frame` key at all into a block
     /// of a command that maps no video stream (measurement M5, recorded in `verify`). Every
@@ -83,6 +84,12 @@ pub struct ProgressSnapshot {
     /// keys cannot stand in for the count, for the reason below, so the success check of that
     /// export reads the finished file instead (`super::verify`).
     pub frame: Option<u64>,
+    /// The frames that ffmpeg wrote again to fill the time in front of a later frame, and that are in
+    /// [`Self::frame`]. See [`Self::graph_frames`].
+    pub dup_frames: Option<u64>,
+    /// The frames of the graph that ffmpeg did not write, because another one has their time. A right
+    /// export has none (ADR 100 measurement 8).
+    pub drop_frames: Option<u64>,
     /// The instantaneous encoding rate in frames per second, exact.
     pub fps: Option<Rational>,
     /// The encoding rate as a multiple of real time, exact. ffmpeg writes it with a trailing
@@ -97,6 +104,21 @@ pub struct ProgressSnapshot {
     pub done: bool,
 }
 
+impl ProgressSnapshot {
+    /// The number of frames that the filter graph gave to the encoder and that ffmpeg wrote, or
+    /// `None` when ffmpeg reported no `frame`.
+    ///
+    /// Behind the graph, ffmpeg can write a frame again, so that each output frame has its own time.
+    /// [`Self::frame`] counts it each time. FFmpeg 6.1 and older do this for MP4 at a constant frame
+    /// rate, also where the graph left a hole (ADR 100 measurement 8). This number does not count the
+    /// frames of [`Self::drop_frames`].
+    #[must_use]
+    pub fn graph_frames(&self) -> Option<u64> {
+        let repeated = self.dup_frames.unwrap_or(0);
+        Some(self.frame?.saturating_sub(repeated))
+    }
+}
+
 /// The keys collected since the last `progress=` line.
 ///
 /// This is deliberately not a [`ProgressSnapshot`]. A block that is still being collected is
@@ -107,6 +129,8 @@ pub struct ProgressSnapshot {
 #[derive(Debug, Clone, Default)]
 struct PendingBlock {
     frame: Option<u64>,
+    dup_frames: Option<u64>,
+    drop_frames: Option<u64>,
     fps: Option<Rational>,
     speed: Option<Rational>,
     total_size: Option<u64>,
@@ -118,6 +142,8 @@ impl PendingBlock {
     fn into_snapshot(self, done: bool) -> ProgressSnapshot {
         ProgressSnapshot {
             frame: self.frame,
+            dup_frames: self.dup_frames,
+            drop_frames: self.drop_frames,
             fps: self.fps,
             speed: self.speed,
             total_size: self.total_size,
@@ -175,6 +201,8 @@ impl ProgressReader {
         let (key, value) = split_field(line)?;
         match key {
             "frame" => self.pending.frame = parse_u64(value),
+            "dup_frames" => self.pending.dup_frames = parse_u64(value),
+            "drop_frames" => self.pending.drop_frames = parse_u64(value),
             "total_size" => self.pending.total_size = parse_u64(value),
             "fps" => self.pending.fps = Rational::from_decimal_str(value),
             "speed" => self.pending.speed = parse_speed(value),
@@ -188,7 +216,7 @@ impl ProgressReader {
                 return Some(std::mem::take(&mut self.pending).into_snapshot(value == "end"));
             }
             // Every other key, which includes `out_time_us`, `out_time_ms`, `out_time`,
-            // `bitrate`, `dup_frames`, `drop_frames`, and the per-stream `stream_0_0_q`.
+            // `bitrate`, and the per-stream `stream_0_0_q`.
             // The `ProgressSnapshot` documentation says why the three output-time keys are
             // on this list on purpose and must stay on it.
             _ => {}
@@ -303,6 +331,22 @@ progress=end
     }
 
     #[test]
+    fn the_frames_of_the_graph_leave_out_what_ffmpeg_repeated() {
+        assert_eq!(snapshots(CAPTURED_END_BLOCK)[0].graph_frames(), Some(25));
+        // The last block of an FFmpeg 6.1 whose graph gave 59 frames and left a hole of 31.
+        let filled = snapshots("frame=90\ndup_frames=31\ndrop_frames=0\nprogress=end\n")[0];
+        assert_eq!((filled.dup_frames, filled.drop_frames), (Some(31), Some(0)));
+        assert_eq!(filled.graph_frames(), Some(59));
+        let both = snapshots("frame=90\ndup_frames=2\ndrop_frames=5\nprogress=end\n")[0];
+        assert_eq!((both.graph_frames(), both.drop_frames), (Some(88), Some(5)));
+        // The two keys can be absent. Without a count, nothing is known.
+        let bare = snapshots("frame=90\nprogress=end\n")[0];
+        assert_eq!(bare.graph_frames(), Some(90));
+        let none = snapshots("dup_frames=2\nprogress=end\n")[0];
+        assert_eq!(none.graph_frames(), None);
+    }
+
+    #[test]
     fn reports_a_continue_block_as_not_done() {
         let snapshots = snapshots("frame=10\nprogress=continue\n");
         assert_eq!(snapshots.len(), 1);
@@ -365,6 +409,8 @@ progress=end
             reported_zeros,
             vec![ProgressSnapshot {
                 frame: Some(0),
+                dup_frames: None,
+                drop_frames: None,
                 fps: Some(rational(0, 1)),
                 speed: Some(rational(0, 1)),
                 total_size: Some(0),
@@ -391,6 +437,8 @@ progress=end
             padded,
             vec![ProgressSnapshot {
                 frame: Some(123),
+                dup_frames: None,
+                drop_frames: None,
                 fps: Some(rational(24, 1)),
                 speed: Some(rational(1, 2)),
                 total_size: Some(4096),
@@ -424,6 +472,8 @@ progress=end
             snapshots(stream),
             vec![ProgressSnapshot {
                 frame: Some(3),
+                dup_frames: None,
+                drop_frames: None,
                 fps: None,
                 speed: None,
                 total_size: None,
@@ -460,6 +510,8 @@ progress=end
             snapshots(end_of_run),
             vec![ProgressSnapshot {
                 frame: None,
+                dup_frames: None,
+                drop_frames: None,
                 fps: None,
                 speed: None,
                 total_size: None,
