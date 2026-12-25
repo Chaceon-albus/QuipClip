@@ -212,7 +212,11 @@ minutes. You can export a segment across the gap, and you can recognize the spee
 The export keeps the length of the gap. Where the audio is missing, it has silence. Where the video
 is missing, it shows the last picture before the gap. Before QuipClip exports audio or recognizes
 speech, it reads the audio to find the gaps. For a long recording on a slow disk, this can take some
-minutes.
+minutes. During a long read, QuipClip shows its progress as a percentage.
+
+The audio format can also change during a recording. For example, stereo can change to 5.1, or the
+sample rate can change. The export and the speech recognition keep such audio in sync. For this,
+QuipClip needs FFmpeg 7.1 or later.
 
 QuipClip can recognize the speech of a video and make subtitles. The engine **Fun-ASR-Nano**
 does this on your computer. It needs a model of less than 900 MB. Click **Download Model…** on the
@@ -380,7 +384,7 @@ open another project, QuipClip deletes the autosave after the other project open
 stops, the work and its autosave stay. When two copies of QuipClip run at the same time, only
 one of them keeps autosaves, usually the copy that started first, until it quits.
 
-One export joins at most 256 parts and uses at most 85 source files. A segment that crosses
+One export joins at most 256 parts and uses at most 83 source files. A segment that crosses
 the end of a video on the timeline gives one part for each video.
 
 Settings holds the `ffmpeg` path, the language, the theme, the timecode format, the number of

@@ -392,41 +392,77 @@ ffmpeg 9.0.1. ADR 016 adds the orchestration. The renderer is written, and `star
 prepares, and a failure of preparation is a `failed` event of the run. Preparation runs on a
 helper thread. The export thread waits for it at most 180 seconds times the number of sources, or
 about 2 seconds after a Stop (ADR 050). This time leaves out each read of the audio gaps, up to the
-limit of that read. That limit grows with the size of the file (ADR 096). After a run finishes,
-`reveal_export_output` shows the file that the run wrote in the file manager. It takes the
+limit of that read. That limit grows with the size of the file (ADR 096). This time also leaves out
+the scan of an FLV for its configurations, whose limit follows the same rule (ADR 098). After a run
+finishes, `reveal_export_output` shows the file that the run wrote in the file manager. It takes the
 run identifier, never a path (ADR 029).
 
 ADR 053 extends the export to pieces of several sources (ADR 052). The request names the
 sources and the pieces, and preparation runs once for each source. With the preset value
 `source`, the plan picks one canvas, the display size with the largest area, and fits each
 other piece into it with Lanczos and black bars. It also picks the highest frame rate, the
-highest sample rate and the layout with the most channels. A piece without audio gets silence.
-Each export runs in its own work directory, and `ffmpeg` reads the filter graph from a file
-there (ADR 055). An export joins at most 256 pieces and at most 85 sources, one input for each
-source. Pieces too far out of source order fail before the save dialog.
+highest sample rate and the layout with the most channels. An export without video in `libmp3lame`
+can take stereo in place of that layout, because this encoder takes no more channels (ADR 098). A
+piece without audio gets silence. Each export runs in its own work directory, and `ffmpeg` reads each
+filter graph from a file there (ADR 055). An export joins at most 256 pieces and at most 83 sources.
+The plan gives each source at least one input. Pieces too far out of source order fail before the save
+dialog.
 
 One export writes one output. One `-copyts`, placed once before the first input,
 keeps the raw source PTS visible to the filter graph on every input. The renderer seeks each
 input to `inPts * videoTimeBase - formatStartTime - SEEK_MARGIN_SECONDS`, clamps that value
 at zero, and omits `-ss` when the result is zero. Each segment chain cuts with `trim` and
-`atrim` on those raw PTS values. Each audio chain pins its input link to the source sample
-rate with an `aformat` before `atrim`. When the pieces of a run share one input, that pin is
-emitted once, in front of `asplit`, because the chains share one input link. Each chain then resets the
+`atrim` on those raw PTS values. When an input has no graph in front (below), an `aformat` before
+`atrim` pins its link to the source sample rate. The pieces of a run share one input link, so the
+renderer writes this `aformat` once for them, in front of `asplit`. Each chain then resets the
 timestamps to its In point, fills a late start or a gap of the audio with silence, and
 normalizes the streams (ADR 014 measurement 20). The fill holds its silence in memory (measurement
 21). So the plan **cuts** a long gap. In front of the fill, the chain takes the middle of the gap out
 of the timeline. Behind the fill, it splits the audio at that point. `apad` then puts the silence
 back and streams it (ADR 096). Before the plan, an export that reads source audio decodes the audio
 of the segments with ffprobe to find the gaps inside the stream (measurement 28). The plan looks only
-at **long gaps**: 1.25 s or more inside a piece, in front of audio of that piece. It cuts each long
-gap that starts at an In point. Each piece then counts its longest long gap with no cut. While these
-counts are more than 60 s in total, the plan cuts the longest gap that is left. When 256 more cuts are
-not enough, it refuses the segments (`audioGapTooLong`). Each video chain names the pixel format of
-the preset in front of `fps`. So FFmpeg converts a picture before `fps` repeats it through a gap of
-the video (ADR 096). Every audio chain that reads the stream pads
-its audio with silence to the length of the segment. In the audio process below, each chain also
-cuts its audio to that length. A segment that the audio of the source does not reach then gets
-silence (measurement 23). The chains end in `concat`, in project array order.
+at **long gaps**: 1.25 s or more inside a piece, in front of audio of that piece. In a source with the
+option of ADR 098 (below), a gap of exactly 1.25 s does not count. The plan cuts each long gap that
+starts at an In point. Each piece then counts its longest long gap with no cut. While these counts are
+more than 60 s in total, the plan cuts the longest gap that is left. When 256 more cuts are not
+enough, it refuses the segments (`audioGapTooLong`). Each video chain names the pixel format of the
+preset in front of `fps`. So FFmpeg converts a picture before `fps` repeats it through a gap of the
+video (ADR 096). Every audio chain that reads the stream pads its audio with silence to the length of
+the segment. In the audio process below, each chain also cuts its audio to that length. A segment that
+the audio of the source does not reach then gets silence (measurement 23). The chains end in `concat`,
+in project array order.
+
+The audio of a recording can change its sample rate, its channels or its sample format. FFmpeg then
+builds the filter graph again, and each filter starts at zero. When FFmpeg wrote audio before that, the
+audio behind the change can come too late. So the read of the gaps also looks for such a change
+(ADR 098). When it finds one, the process that filters the audio gets a small graph for each input of
+that source. It is the file `n<n>` in the work directory. This graph converts the audio to one format
+in front of the main graph, so the main graph never sees the change. It also pins the sample rate, in
+place of the leading `aformat` of the chains. When the plan can name one layout, the graph also mixes
+the channels to it. Each part of the audio then has the same level as in an export of that part alone
+with the same rate and layout. When an encoder takes fewer channels, FFmpeg mixes again for it, and the
+level can still change.
+
+Three other kinds of sources get these graphs too:
+
+- The read finds less than 1 s of audio with a known rate behind the last Out point of an input. The
+  audio can go on behind the read, in another format.
+- A part of the audio beside a gap, or beside a jump back of the timestamps, is too short to show its
+  sample rate.
+- The audio is in AC-3, E-AC-3 or DTS. Their frames can hold data for a downmix. A newer FFmpeg also
+  builds the graph again when only these data change.
+
+A source whose read failed gets no such graph. A copy of the audio has none either.
+
+One audio packet of an MPEG-TS can hold several frames with one timestamp. FFmpeg calculates the times
+of the others with the rate at the start of the stream. Behind a change of the rate, these times are
+wrong. An option of the input then removes them (ADR 098).
+
+One graph in front of another needs FFmpeg 7.1 or later. An older FFmpeg gives a wrong output when it
+reads a change after it wrote audio. When the plan expects this, the job fails with
+`audioFormatChangeUnsupported`. Each other job runs without these graphs and without the option. The
+read does not know the place of each change exactly, and the plan ignores a short part in another rate.
+So some jobs fail that would be right, and a few others give a wrong output (ADR 098).
 
 Each command that writes the output file has `-map_chapters -1` (ADR 068). Without it, FFmpeg
 copies the chapters of a source into the output. From the encoder command they keep their
@@ -434,40 +470,46 @@ source times, and an MP4 or MOV file then has a wrong duration in its movie head
 
 An export with video and with audio from the stream runs two `ffmpeg` processes (ADR 043). The
 audio process cuts the audio of each segment and writes it as WAV to its stdout. The encoder cuts
-the video, reads that WAV stream as `pipe:0`, and maps it past its graph. Each graph has a stand-in
+the video, reads that WAV stream as `pipe:0`, and maps it past its graph. Each main graph has a stand-in
 for the half of the other process, so that `concat` places each segment as one process would. The
 graph of the encoder has no audio input, so FFmpeg never keeps decoded video while it waits for
 audio that comes late, never, or after a gap. An export without video, an export without audio, and
 an export whose audio stream holds no packets stay one process.
 
-An export of one segment can copy the packets of the source audio in place of the audio chain
-(ADR 048). The setup step shows a Copy audio switch where the import probe allows a copy. The plan
+An export of one segment in one clip can copy the packets of the source audio in place of the audio
+chain (ADR 048). The setup step shows a Copy audio switch where the import probe allows a copy. The plan
 copies only when the read of the frames shows audio that covers the segment, and the segment lasts
-three audio frames or more. Otherwise it encodes the audio, and the export does not fail. With video, a second `ffmpeg` cuts the packets with an
-output `-ss` and `-to` under `-copyts` and writes them as NUT to the encoder. Without video, one
-`ffmpeg` writes the file and has no graph. Each end of the copied audio lies within one packet of
-its point, or 2 ms more at the In point. The audio keeps its place against the video.
+three audio frames or more. The format of the audio must not change in the segment, or so near to it
+that the change can lie inside. The read must also show no other sample rate, no other count of
+channels and no other layout than the probe (ADR 098). Otherwise the plan encodes the audio. A refused
+copy alone does not fail the export. With video, a second `ffmpeg` cuts the packets with an output
+`-ss` and `-to` under `-copyts` and writes them as NUT to the encoder. Without video, one `ffmpeg`
+writes the file and has no graph. Each end of the copied audio lies within one packet of its point, or
+2 ms more at the In point. The audio keeps its place against the video.
 
 The export probes the source again before it plans. The probe analyzes about the first 5 s of the
 file, so it misses a later audio start in MKV, MPEG-TS and MPEG-PS. An export that writes audio
 therefore also reads the first packet of the audio stream, and corrects the start with it. When that
 read fails, the start of the probe stays, and the export continues (ADR 014 measurement 24). The plan
-uses this start only when the read of the gaps fails or finds no frame (ADR 096). In MPEG-TS and
-MPEG-PS, the probe also reports no sample rate for such audio. The export then reads the rate again
-from the position of that packet (measurement 25).
+uses this start for the first gap only when the read of the gaps fails or counts no frame for them
+(ADR 096). With the length of the stream, this start also tells where the audio can end (ADR 098). In
+MPEG-TS and MPEG-PS, the probe also reports no sample rate for such audio. The export then reads the
+rate again from the position of that packet (measurement 25).
 When that read lists no packet and reports no error, and the container records no audio, the
 stream holds no packets. An export with video then generates the silence of each segment with
 `anullsrc` and reads no input for the audio. The plan refuses an audio-only export with
 `sourceHasNoAudio` (measurement 26).
 
-The plan chooses the inputs from the pieces (ADR 055). Up to 85 pieces get one input each.
-More pieces form runs in source order: each run opens one input, seeks once, and divides that
-input with `split` or `asplit`. One assignment serves both processes.
+The plan chooses the inputs from the pieces (ADR 055). Up to 83 pieces get one input each.
+More pieces form runs in source order, and the plan gives each run one input and at most one seek. When
+several pieces read one input, `split` or `asplit` divides it. One assignment serves both processes.
 
 The final `aformat` of each audio chain takes its sample rate and its channel layout from the
-preset (ADR 023). The value `source` selects the rate of the source stream, or omits the
-layout option. The leading `aformat` still pins the input link at the source rate. When an
-encoder cannot accept the requested format, ffmpeg converts the samples in front of it.
+preset (ADR 023). For the sample rate, the value `source` selects the highest rate that the probes
+report. For the channels, it normally omits the layout option. When the chains need one layout, the
+option names the one that the plan picked (ADR 053, ADR 098). The leading `aformat`, or the graph in
+front of the input, still pins the source rate. When an encoder cannot accept the requested format,
+ffmpeg converts the samples in front of it.
 
 A preset with a gain (ADR 054) adds one `volume` chain behind `concat`, in the process that filters
 the audio: the audio process of ADR 043, or the one process of an export without video. `concat`
@@ -475,10 +517,11 @@ writes `[ac]`, and `[ac]volume=-1.0dB[a]` writes the label that the command maps
 ADR 043 and a plan of silence get no gain, and a copy of the audio applies none.
 
 The setup step can replace that gain for one export (ADR 061). The Adjust switch at the end of the
-Gain row measures the audio that the export writes, with a gain of 0. A Rust meter of BS.1770-4
-reads the WAV output of the audio process and gives the integrated loudness and the true peak. The
-step then fills the field with the gain that brings the true peak to -1 dBTP or lower. That gain
-only cuts. The request carries it in `adjustedAudioGainTenthsDb`. An export with that field
+Gain row measures the audio that the export writes, with a gain of 0. When FFmpeg mixes the channels
+for the encoder, the measurement reads the audio before that mix. A Rust meter of BS.1770-4 reads the
+WAV output of the audio process and gives the integrated loudness and the true peak. The step then
+fills the field with the gain that brings the true peak to -1 dBTP or lower. That gain only cuts. The
+request carries it in `adjustedAudioGainTenthsDb`. An export with that field
 encodes its audio, so the Copy audio switch is locked while Adjust is on. A preset can turn the
 Adjust switch on by default (ADR 080). The switch takes that default for another preset, for a
 changed default of the same preset, and for the first preset after the media changes. A turn by
@@ -528,18 +571,36 @@ A dismissal of the export dialog during an active run hides the dialog. It does 
 the run (ADR 025). Only the Stop Export button cancels, and a run of 30 seconds or more
 needs a second click to confirm. While the dialog is hidden, the status bar
 shows the progress of the run, and then its result until the user dismisses it. The Dock on
-macOS and the task bar on Windows also show the progress. The main window sets
-`backgroundThrottling` to `throttle`, so on macOS 14 and later the web view keeps the Dock
-progress running while the window is minimized (ADR 049). The percent and the time estimate
-come from the frame count and the `fps` value of `-progress`, and one presenter computes them
-for every display. The dialog smooths the frame count between two `-progress` blocks, and one
-clock changes its remaining time and its elapsed time together. One `ProgressBar` component in
-`src/components/common/` draws every bar.
+macOS and the task bar on Windows also show the progress. While the run prepares, these two stay
+indeterminate. The main window sets `backgroundThrottling` to `throttle` (ADR 049). So on macOS 14 and
+later, the web view keeps the Dock progress running while the window is minimized. During an encode
+with video, the percent and the time estimate come from the frame count and the `fps` value of
+`-progress`. An encode without video shows neither of them. One presenter computes them for every
+display. The dialog smooths the frame count between two `-progress` blocks, and one clock changes its
+remaining time and its elapsed time together. The dialog and the status bar draw their bars with the
+`ProgressBar` component in `src/components/common/`.
 
-An FLV input does not use `-ss` (ADR 046). It opens a `concat` of the head of the source and a
-`subfile` slice that starts at the keyframe at or before the seek. The head is the file
-`h<k>.flv` in the work directory of the export (ADR 055). The export then reads only the parts of
-the file around its segments.
+The read of the audio gaps can take minutes. After 1 second of these reads, the export sends
+`preparationProgress` events, with 250 ms or more between two of them. Only the last event of a
+preparation that succeeds can come earlier. After the first event, the dialog shows the percent of the
+check until the check ends. While the dialog is hidden, the status bar normally shows it (ADR 097). The
+percent is the part of the time ranges that the check passed. The loudness measurement and the
+recognition send the progress of the check through their channels.
+
+An FLV input normally does not use `-ss` (ADR 046). It opens a `concat` of a head and a `subfile`
+slice. The slice normally starts at the keyframe at or before the seek. For a seek at or before the
+first keyframe, it starts at the first frame of the file. FFmpeg does not read the part of the file in
+front of the slice. The head holds the last configurations of the audio and the video that the reader
+knows for the first frames of the slice. So FFmpeg can decode a segment behind a change of a
+configuration (ADR 098). The heads are the files `h<k>.flv` in the work directory of the export
+(ADR 055). Slices of one source with the same configurations share one file.
+
+ffprobe checks the start of each slice, except a slice that starts at the first frame of the file. When
+the check refuses a slice and there is time for a second check, the reader scans the tag headers in
+front of the slices. It looks for a configuration that it does not know, and this scan can read most of
+the file. After a complete scan, QuipClip writes the heads again. The second check looks at the refused
+slice, at the later ones, and at the earlier ones whose heads changed. When the slices do not pass in
+this way, the source keeps the input seek.
 
 The seek supplies the speed. The trim supplies the exactness. An input seek alone is not
 frame-exact: on MPEG-TS a seek lands only on key frames, and it can land after the target.
@@ -549,9 +610,9 @@ Boundaries stay integer ticks. `trim` takes `start_pts` and `end_pts`, which mat
 half-open interval of ADR 002 exactly. The `start` and `end` options are not used, because
 FFmpeg truncates them to microseconds.
 
-Progress reads the `frame` field of `-progress pipe:1`. `out_time_us` is wrong when the
-command sets `-copyts`. The renderer compares the final frame count against an exact
-expected count, and it reports a mismatch instead of writing an incorrect cut.
+During an encode with video, the progress comes from the `frame` field of `-progress pipe:1`.
+`out_time_us` is wrong when the command sets `-copyts`. The renderer compares the final frame count
+against an exact expected count, and it reports a mismatch instead of writing an incorrect cut.
 
 Version 1 writes constant-frame-rate output. Output frame-rate conversion, scaling, codec
 conversion, and audio resampling belong only to this render layer. They never change stored
@@ -1003,7 +1064,7 @@ more, just before the re-probe, and refuses a file whose size or whole-second mo
 time differs with `sourceRevisionMismatch`. This catches a file that was replaced while the
 export waited in a queue. It does not catch a replacement of the same size inside the same
 second, a copy that keeps the modification time, or a change after that read. After "Export
-anyway", the request carries no revision, and the backend checks nothing (ADR 024).
+Anyway", the request carries no revision, and the backend checks nothing (ADR 024).
 
 An FLV that a recorder still writes holds the revision of its import while its first `size`
 bytes do not change (ADR 058). The import keeps a fingerprint of the last bytes in front of that
