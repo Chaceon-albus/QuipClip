@@ -14,6 +14,8 @@
 //! - With video, the audio process of ADR 043, with its graph and its command.
 //! - Without video, the graph of the one process, with `[a]` mapped to the WAV output of the audio
 //!   process ([`build_measurement_arguments_at`](crate::ffmpeg::export::build_measurement_arguments_at)).
+//!   The graph of an export to `libmp3lame` can name another layout
+//!   ([`build_measurement_arguments`](crate::ffmpeg::export::build_measurement_arguments)).
 //! - With video and no piece that reads an audio stream, no process. The encoder generates
 //!   silence, which has no gain (ADR 054), and the measurement ends complete with no values.
 //!
@@ -30,6 +32,7 @@ use super::export::{
     ExportPieceWire, ExportSourceWire, PlanScope, PreparationLimits, PreparationStageCell,
 };
 use crate::app_cache::work::WorkDirectory;
+use crate::ffmpeg::export::front_graph::probe_front_graphs;
 use crate::ffmpeg::export::graph_file::probe_graph_file_option;
 use crate::ffmpeg::export::{ExportAudioMode, ExportErrorCode, ExportStreams};
 use crate::ffmpeg::loudness::job::{
@@ -296,6 +299,7 @@ fn run_measurement(handle: &JobHandle, job: MeasurementJob, sink: &dyn LoudnessS
                 preview_windows: &job.preview_windows,
                 stage,
                 graph_file: &probe_graph_file_option,
+                front_graph: &probe_front_graphs,
             },
             discover_for_export,
             ffmpeg::probe_media_until_canceled,
@@ -349,10 +353,12 @@ struct PreparedMeasurement {
 /// Do every step that a measurement needs before its process starts ([`prepare_audio_with`]):
 /// the steps of an export with no destination, then the option probe of ADR 055, the graph file,
 /// and the command, which `check_command_line` checks as the export checks its commands. The
-/// measurement reads the output of the graph of the export, at the rate and in the layout of the
-/// plan, so its command adds no `-ar`. It does not read the conversion that FFmpeg can add in
-/// front of an encoder that does not take that rate or layout: ADR 061 notes that a source at
-/// 44100 Hz reaches `libopus` at 48000 Hz.
+/// measurement reads the output of the graph at the rate and in the layout of its own plan, so its
+/// command adds no `-ar`. The export has the same graph, with the one exception that
+/// [`build_measurement_arguments`](crate::ffmpeg::export::build_measurement_arguments) names. The
+/// measurement does not read the conversion that FFmpeg can add in front of an encoder that does
+/// not take that rate or layout: ADR 061 notes that a source at 44100 Hz reaches `libopus` at
+/// 48000 Hz.
 fn prepare_measurement_with<Discover, Probe, FirstPacket, RateAt, Gaps>(
     preparation: MeasurementPreparation<'_>,
     discover: Discover,
@@ -432,10 +438,10 @@ mod tests {
     use crate::app_cache::work::EXPORT_WORK_DIRECTORY;
     use crate::commands::export::tests::{
         check_in_two_steps, check_until_stopped, each_report, first_packet_unread,
-        flv_probe_with_two_audio_streams, no_audio_gaps, real_tools, revision_of, sample_preset,
-        sample_probe, sample_probe_with_a_missed_audio_start, sample_probe_with_two_audio_streams,
-        sample_rate_not_read, second_stream_override, slash_graph_file, write_two_audio_streams,
-        TestDirectory,
+        flv_probe_with_two_audio_streams, no_audio_gaps, no_front_graphs, real_tools, revision_of,
+        sample_preset, sample_probe, sample_probe_with_a_missed_audio_start,
+        sample_probe_with_two_audio_streams, sample_rate_not_read, second_stream_override,
+        slash_graph_file, write_two_audio_streams, TestDirectory,
     };
     use crate::commands::export::AudioStreamWire;
     use crate::ffmpeg::loudness::job::{EndStatus, RunCode};
@@ -484,6 +490,7 @@ mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -931,6 +938,7 @@ mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &probe_graph_file_option,
+                front_graph: &probe_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -1025,6 +1033,7 @@ mod tests {
                     preview_windows: &PreviewWindows::default(),
                     stage: &PreparationStageCell::default(),
                     graph_file: &probe_graph_file_option,
+                    front_graph: &probe_front_graphs,
                 },
                 |_| {
                     Ok(FfmpegPaths {

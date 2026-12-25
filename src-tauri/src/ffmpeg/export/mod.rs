@@ -36,6 +36,10 @@
 //! `ffmpeg` which of the two it reads, and keeps each successful answer for the life of the
 //! process.
 //!
+//! [`front_graph`] holds the small graph in front of an audio input whose format can change, the
+//! option of the input against calculated times, and the probe that asks `ffmpeg` whether it can
+//! run them (ADR 098).
+//!
 //! [`arguments`] builds the ffmpeg argument vector from a plan, the name of its graph file, and
 //! the reserved output path, in the order ADR 014's "The command" section gives, with the inputs
 //! of the same [`inputs::InputAssignment`] as the graph. This module also holds the command-line
@@ -83,6 +87,7 @@ pub mod arguments;
 pub mod copy;
 pub mod flv_input;
 pub mod frame;
+pub mod front_graph;
 pub mod fsinspect;
 pub mod graph;
 pub mod graph_file;
@@ -99,6 +104,7 @@ pub use arguments::{
     build_frame_arguments, build_measurement_arguments, build_measurement_arguments_at,
     check_command_line, encoder_graph, CopyOutput,
 };
+pub use front_graph::{front_graphs, probe_front_graphs};
 pub use fsinspect::inspect_path;
 pub use graph::{build_audio_graph, build_filter_graph, build_video_graph};
 pub use inputs::{assign_inputs, InputAssignment, MAX_EXPORT_INPUTS};
@@ -219,8 +225,8 @@ pub const MAX_EXPORT_PIECES: usize = 256;
 /// [`MAX_AUDIO_CUTS`] times. It refuses more with [`ExportErrorCode::AudioGapTooLong`].
 ///
 /// This does not bound all of the silence in memory. A gap that is not long counts nothing, and
-/// neither does the silence that a cut leaves of its gap, 0.5 s
-/// ([`AUDIO_CUT_MARGIN_MILLISECONDS`]).
+/// neither does the silence that a cut leaves of its gap: 0.5 s
+/// ([`AUDIO_CUT_MARGIN_MILLISECONDS`]), or 1.25 s ([`MOVED_AUDIO_CUT_MARGIN_SECONDS`]).
 ///
 /// The silence behind the last frame of a segment counts nothing, and neither does a segment that
 /// ends before the first frame. The end pad of the chain (`graph::audio_end_pad`) writes that
@@ -246,7 +252,8 @@ pub const AUDIO_FILL_MIN_GAP_MILLISECONDS: i64 = 100;
 pub const LONG_AUDIO_GAP_MILLISECONDS: i64 = 1250;
 
 /// The silence, in milliseconds, that a cut leaves of its gap on each side, for the fill of the
-/// chain to make ([`AudioCut`]).
+/// chain to make ([`AudioCut`]). In front of the cut, some sources have
+/// [`MOVED_AUDIO_CUT_MARGIN_SECONDS`] in its place.
 ///
 /// The chain splits the audio in the middle of that silence, behind the fill. The fill can run up
 /// to 0.1 s away from the timestamps of the audio, because it closes no shorter gap
@@ -254,6 +261,13 @@ pub const LONG_AUDIO_GAP_MILLISECONDS: i64 = 1250;
 /// the edge of the gap that the read of the gaps did not see. So the split does not lie in the
 /// audio.
 pub const AUDIO_CUT_MARGIN_MILLISECONDS: i64 = 250;
+
+/// The silence, in seconds, that a cut leaves of its gap in front of it when the inputs of the
+/// source drop the calculated times ([`SourceAudio::drops_calculated_times`]).
+///
+/// The gaps come from the calculated times. When the inputs drop these times, the audio in front of
+/// a gap can end later than the gaps say, by less than 0.7 s (ADR 098 measurement 14).
+pub const MOVED_AUDIO_CUT_MARGIN_SECONDS: i64 = 1;
 
 /// The most cuts that one export gets to bring the sum of its longest gaps down to
 /// [`MAX_HELD_AUDIO_SILENCE_SECONDS`].
@@ -273,6 +287,14 @@ pub const MAX_AUDIO_CUTS: usize = 256;
 /// real capture from a content delivery network to confirm this margin against a longer
 /// GOP; this constant only records the value the decision settled on.
 pub const SEEK_MARGIN_SECONDS: i64 = 5;
+
+/// How far the read of the audio gaps goes beyond an input on each side, in seconds (ADR 098).
+///
+/// Another rate of the audio shows only over some time, and a change just outside of the marked
+/// parts can move the audio inside of them. An input seek can also land on a keyframe far in front
+/// of its point. So an input reads audio from this time in front of that point on, for the rule
+/// that refuses a job ([`front_graph::format_changes_in_inputs`]).
+pub const FORMAT_MARGIN_SECONDS: i64 = 12;
 
 /// How the export renderer times its output frames.
 ///
@@ -294,8 +316,9 @@ pub enum OutputTiming {
 ///
 /// Both ticks are in the unit and on the timeline of [`PlannedSegment::audio_in_tick`]. The gap
 /// goes on for about [`AUDIO_CUT_MARGIN_MILLISECONDS`] on each side of the cut, so the fill makes a
-/// silence of about 0.5 s for it. Behind the fill, the chain puts the length of the cut back as
-/// silence that streams (`graph::audio_chain`).
+/// silence of about 0.5 s for it. It goes on for [`MOVED_AUDIO_CUT_MARGIN_SECONDS`] in front of the
+/// cut when the source drops the calculated times. Behind the fill, the chain puts the length of
+/// the cut back as silence that streams (`graph::audio_chain`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioCut {
     /// The first tick that the cut takes out.
@@ -437,7 +460,8 @@ pub struct PlannedAudio {
     /// sources; see [`Self::output_layout`] for the name the chains end in.
     pub output_channels: AudioChannels,
     /// The channel layout that the closing `aformat` of every chain names, or `None` for a chain
-    /// that names no layout and keeps the layout of its stream.
+    /// that names no layout. Such a chain keeps the layout that it reads. That is the one of its
+    /// stream, or the one that the graph in front converts to ([`FrontGraph::layout`]).
     ///
     /// The preset's `stereo` and `mono` name themselves. [`AudioChannels::Source`] names no
     /// layout when every source with an audio stream has the same layout, as before ADR 053. The
@@ -447,6 +471,11 @@ pub struct PlannedAudio {
     /// tie, so `concat` does not choose one; a layout without a plain name gives the default layout
     /// of its channel count (`plan::silence_layout`). It names this layout too when a silence would
     /// meet a stream whose layout has another name.
+    ///
+    /// An export without video with `libmp3lame` is an exception (ADR 098, `plan::NARROW_ENCODER`).
+    /// There, [`AudioChannels::Source`] names `stereo` when a marked part holds another layout than
+    /// the probe reports and the chains would end in more than two channels. That does not depend
+    /// on [`SourceAudio::front`] and [`SourceAudio::drops_calculated_times`].
     pub output_layout: Option<String>,
     /// The count of channels of the audio that each chain ends in, or `None` when the sources do
     /// not give it. A recognition of speech checks the WAV of its audio process against it (ADR
@@ -461,7 +490,12 @@ pub struct PlannedAudio {
     ///   read of the frames found another layout in front of the last Out point of a source (ADR
     ///   098). It is `None` too when the read found no audio there and the head of an FLV slice has
     ///   another audio configuration than the first one of the file. The probe reports the start of
-    ///   the file.
+    ///   the file. A source whose graph in front names a layout ([`FrontGraph::layout`]) does not
+    ///   make it `None`.
+    ///
+    /// An export without video with `libmp3lame` is an exception (`plan::NARROW_ENCODER`). There, a
+    /// graph in front can convert to `stereo`, and this is still the count of the sources. A
+    /// recognition does not use this encoder.
     pub channel_count: Option<u32>,
     /// The channel layout of the silence of a piece whose source has no audio stream: the layout
     /// of [`Self::output_layout`], or, when that is `None`, the one layout the sources share. Its
@@ -531,6 +565,14 @@ pub struct SourceAudio {
     /// and otherwise the layout that the probe reports for the stream, so the output track has the
     /// layout it would have if the stream held audio.
     pub silence_layout: Option<String>,
+    /// The graph in front of each input of this source, or `None` when the chains read the stream
+    /// (ADR 098). [`plan::build_plan`] sets it when the format of the audio changes near the
+    /// pieces, or can change there without a sign.
+    pub front: Option<FrontGraph>,
+    /// True when each input of this source must drop the times that FFmpeg calculated
+    /// ([`front_graph::DROP_CALCULATED_TIMES`], ADR 098). Then the calculated times are wrong,
+    /// because the audio has another rate than the probe reports.
+    pub drops_calculated_times: bool,
 }
 
 impl SourceAudio {
@@ -539,6 +581,29 @@ impl SourceAudio {
     pub fn reads_stream(&self) -> bool {
         self.silence_layout.is_none()
     }
+}
+
+/// What the graph in front of an input converts the audio to (ADR 098). [`front_graph`] renders it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontGraph {
+    /// The sample formats that its first filter lets through, at least one. With two or more, the
+    /// graph converts to one format behind that filter.
+    ///
+    /// FFmpeg mixes to a sample format of whole numbers at another level than to `fltp`. A chain
+    /// that ends at the rate of the source mixes to `fltp`, and any other chain mixes to the format
+    /// of the source. The graph in front must do the same. So this is `fltp` for the first kind,
+    /// and the formats of the frames for the second one. It is `fltp` too when the read found none.
+    pub sample_formats: Vec<String>,
+    /// The layout that it converts to, or `None` when it names none.
+    ///
+    /// It is the layout that each chain names at its end ([`PlannedAudio::output_layout`]).
+    /// Otherwise it is the one of the source in the plan, when that has a plain name. FFmpeg cannot
+    /// convert each layout to a layout without one. An encoder that takes fewer channels has a rule
+    /// of its own (`plan::NARROW_ENCODER`).
+    pub layout: Option<String>,
+    /// Whether [`PlannedAudio::channel_count`] is known for this source also without this graph.
+    /// [`ExportPlan::leave_out_front_graphs`] reads it.
+    pub count_known_without: bool,
 }
 
 /// The size and the place of one source's picture on the canvas (ADR 053): the fit step
@@ -764,6 +829,46 @@ impl ExportPlan {
     #[must_use]
     pub fn expected_frames(&self) -> Option<u64> {
         self.video.as_ref().and_then(|video| video.expected_frames)
+    }
+
+    /// True when an input of this plan needs a graph in front of it, or the option that drops the
+    /// calculated times (ADR 098). Only FFmpeg 7.1 and later can run such a command.
+    #[must_use]
+    pub fn needs_front_graphs(&self) -> bool {
+        let mut streams = self
+            .sources
+            .iter()
+            .filter_map(|source| source.audio.as_ref());
+        streams.any(|stream| stream.front.is_some() || stream.drops_calculated_times)
+    }
+
+    /// Take the graphs in front and the option that drops the calculated times out of the plan, for
+    /// an FFmpeg that cannot run them (ADR 098). The layouts and the cuts stay.
+    ///
+    /// The cuts of a source with that option start later behind the audio than those of another
+    /// source ([`MOVED_AUDIO_CUT_MARGIN_SECONDS`]). They are right without the option too. The
+    /// place of a cut only decides which filter makes a part of the silence, so the samples are the
+    /// same (ADR 098 measurement 14).
+    ///
+    /// Without its graph, a chain that names no layout keeps the layout of the first frame that it
+    /// reads. So the count of the channels can become unknown.
+    pub fn leave_out_front_graphs(&mut self) {
+        let mut count_known = true;
+        for stream in self
+            .sources
+            .iter_mut()
+            .filter_map(|source| source.audio.as_mut())
+        {
+            stream.drops_calculated_times = false;
+            if let Some(front) = stream.front.take() {
+                count_known &= front.count_known_without;
+            }
+        }
+        if let Some(audio) = self.audio.as_mut() {
+            if audio.output_layout.is_none() && !count_known {
+                audio.channel_count = None;
+            }
+        }
     }
 
     /// The seek of an input that `pieces` read, all of one source: the seek of the piece with the
@@ -1037,6 +1142,11 @@ export_error_codes! {
     /// filter graph from a file with neither `-/filter_complex` nor `-filter_complex_script`
     /// (ADR 055). The detail carries the stderr tail of the second run.
     GraphFileUnsupported => "graphFileUnsupported",
+    /// Produced by `commands::export::settle_front_graphs`: the format of the audio changes where
+    /// the job reads it, and the installed `ffmpeg` cannot run the graphs in front of its inputs
+    /// (ADR 098). FFmpeg 7.1 and later can. The detail is what `ffmpeg` wrote about the small
+    /// command that asked it.
+    AudioFormatChangeUnsupported => "audioFormatChangeUnsupported",
     /// Produced by `commands::export::resolve_request` and [`plan::build_plan`]: the pieces need
     /// more runs in source order than [`inputs::MAX_EXPORT_INPUTS`] ([`inputs::check_runs`],
     /// ADR 055). A run is the pieces of one source that one input can feed through `split` without
@@ -1082,6 +1192,7 @@ mod tests {
             vec![
                 "appDataUnavailable",
                 "audioDurationMismatch",
+                "audioFormatChangeUnsupported",
                 "audioGapTooLong",
                 "audioStreamChanged",
                 "canceled",

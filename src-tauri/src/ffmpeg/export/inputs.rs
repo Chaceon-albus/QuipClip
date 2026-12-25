@@ -45,21 +45,22 @@ use std::cmp::Reverse;
 ///
 /// This is the largest count of inputs at which the widest command still fits the Windows
 /// command-line budget (`arguments::WINDOWS_COMMAND_LINE_BUDGET`): every input an FLV input of
-/// ADR 046 with the widest numbers that the
-/// code can write, every path of 259 characters, and every setting at its widest. The tests
+/// ADR 046 with the widest numbers that the code can write and with a graph in front (ADR 098),
+/// every path of 259 characters, and every setting at its widest. The tests
 /// `max_export_inputs_fit_the_windows_budget_at_the_widest_settings` and
 /// `one_more_input_does_not_fit_the_windows_budget` in `arguments.rs` measure it and hold it
-/// maximal: a change that makes a command longer or shorter fails one of the two. The audio process
-/// of ADR 043 opens a subset of the inputs of the encoder with shorter fixed arguments, so the
-/// encoder sets the limit, and the first test also holds the audio process within it.
+/// maximal: a change that makes a command longer or shorter fails one of the two. The one process
+/// of an export without video sets the limit: it names the graphs in front, and it also has the
+/// options of the preset. The audio process of ADR 043 names these graphs without the options, and
+/// the encoder of an export with video names none of them. The first test holds them too.
 ///
-/// The pipe of the encoder is not counted: it is not an input of a source, and the measure
+/// The pipe of that encoder is not counted: it is not an input of a source, and the measure
 /// includes it.
 ///
 /// It is also the limit of sources of an export, because each source needs one input.
 /// `MAX_EXPORT_INPUTS` in `src/features/export/sequenceRequest.ts` mirrors this value, and
 /// `src/features/export/types.test.ts` reads it from this file.
-pub const MAX_EXPORT_INPUTS: usize = 85;
+pub const MAX_EXPORT_INPUTS: usize = 83;
 
 /// The shortest gap inside a run, in seconds, at which [`cut_runs`] divides the run (ADR 055).
 ///

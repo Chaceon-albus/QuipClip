@@ -111,9 +111,9 @@ pub struct ExportPieceStarts {
 ///
 /// The codes after `NoAudio` are codes of the preparation of an export, with the meaning that
 /// [`ExportErrorCode`] gives them, in the order of `PREPARATION_END_CODES` of a recognition. That
-/// list has five more codes, which need a step that this command leaves out: `audioGapTooLong`,
-/// `workDirectoryUnavailable`, `graphFileUnsupported`, `ffmpegSpawnFailed` and
-/// `ffmpegProcessFailed`.
+/// list has six more codes, which need a step that this command leaves out: `audioGapTooLong`,
+/// `workDirectoryUnavailable`, `graphFileUnsupported`, `audioFormatChangeUnsupported`,
+/// `ffmpegSpawnFailed` and `ffmpegProcessFailed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PieceStartsErrorCode {

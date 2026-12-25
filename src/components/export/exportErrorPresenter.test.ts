@@ -95,12 +95,12 @@ describe("presentExportError", () => {
 
   it("names the limit of sources for tooManySources when the frontend sets one", () => {
     const view = presentExportError(
-      new ExportError({ code: "tooManySources", sourceLimit: 85 }),
+      new ExportError({ code: "tooManySources", sourceLimit: 83 }),
     );
 
     expect(view).toStrictEqual({
       key: "exportError.tooManySourcesLimit",
-      values: { limit: 85 },
+      values: { limit: 83 },
     });
     for (const catalog of [en, zhCN]) {
       expect(resolveCatalogKey(catalog, view!.key)).toEqual(
@@ -117,12 +117,12 @@ describe("presentExportError", () => {
 
   it("names the limit of runs for piecesOutOfOrder when the frontend sets one", () => {
     const view = presentExportError(
-      new ExportError({ code: "piecesOutOfOrder", inputLimit: 85 }),
+      new ExportError({ code: "piecesOutOfOrder", inputLimit: 83 }),
     );
 
     expect(view).toStrictEqual({
       key: "exportError.piecesOutOfOrderLimit",
-      values: { limit: 85 },
+      values: { limit: 83 },
     });
     for (const catalog of [en, zhCN]) {
       expect(resolveCatalogKey(catalog, view!.key)).toEqual(
@@ -439,6 +439,7 @@ const EXPECTED_RECOVERY: Record<ExportErrorCode, ExportErrorRecovery> = {
   workDirectoryUnavailable: null,
   // An older FFmpeg must be replaced, in the FFmpeg section.
   graphFileUnsupported: OPEN_FFMPEG,
+  audioFormatChangeUnsupported: OPEN_FFMPEG,
   dialogFailed: BACK,
   outputAlreadyQueued: BACK,
   sourceRevisionChanged: null,
@@ -477,6 +478,7 @@ describe("presentExportErrorRecovery", () => {
       "ffmpegSpawnFailed",
       "encoderUnavailable",
       "graphFileUnsupported",
+      "audioFormatChangeUnsupported",
     ] as const) {
       expect(presentExportErrorRecovery(new ExportError({ code }))).toStrictEqual(
         OPEN_FFMPEG,

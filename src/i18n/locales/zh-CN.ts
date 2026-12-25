@@ -1172,6 +1172,8 @@ export const zhCN: TranslationCatalog = {
     workDirectoryUnavailable: "无法在应用程序缓存目录中创建导出的工作目录。",
     graphFileUnsupported:
       "此 FFmpeg 版本无法从文件读取滤镜图。请安装其他 FFmpeg 版本。",
+    audioFormatChangeUnsupported:
+      "标记的片段内或附近的音频格式有变化。导出这样的音频需要 FFmpeg 7.1 或更高版本。请在“设置”中更新 FFmpeg，或只导出视频。",
     piecesOutOfOrder: "片段与其在源中的顺序相差太大。",
     piecesOutOfOrderLimit:
       "片段与其在源中的顺序相差太大。一次导出最多读取 {{limit}} 组按源内顺序排列的部分。请让片段更接近源内的顺序，或分成两次或更多次导出。",
@@ -1556,7 +1558,7 @@ export const zhCN: TranslationCatalog = {
     invalidSegment: "无法计算已标记的片段在导出视频中的时间。",
     commandExecutionFailed: "无法完成计算导出视频时间的命令。",
     piecesOutOfOrder:
-      "已标记的片段重复使用视频同一部分的次数过多，或其顺序与视频中的顺序相差太大。一次导出最多读取 85 组按源内顺序排列的部分。请移除或缩短一些片段。",
+      "已标记的片段重复使用视频同一部分的次数过多，或其顺序与视频中的顺序相差太大。一次导出最多读取 83 组按源内顺序排列的部分。请移除或缩短一些片段。",
     tooManySources: "已标记的片段使用的源文件过多。",
     invalidResponse: "计算导出视频时间的命令返回了无法识别的结果。",
   },
@@ -1578,12 +1580,14 @@ export const zhCN: TranslationCatalog = {
     tooManySegments: "语音识别请求将视频划分为超过 256 个部分。",
     invalidSegment: "QuipClip 无法为语音识别准备此视频的音频。",
     audioGapTooLong: "此视频的音频中有过多较长的中断。因此 QuipClip 无法识别此视频。",
+    audioFormatChangeUnsupported:
+      "此视频的音频格式有变化。识别这样的音频需要 FFmpeg 7.1 或更高版本。请在“设置”中更新 FFmpeg。",
     ffmpegProcessFailed: "FFmpeg 在准备识别期间失败。",
     commandExecutionFailed: "QuipClip 无法运行语音识别。",
     workDirectoryUnavailable:
       "QuipClip 无法在应用程序缓存目录中创建语音识别工作目录，或无法向该目录写入文件。",
     tooManySources: "语音识别请求使用的文件过多。",
-    piecesOutOfOrder: "语音识别请求需要超过 85 个 FFmpeg 输入。",
+    piecesOutOfOrder: "语音识别请求需要超过 83 个 FFmpeg 输入。",
     noAudio: "当前音轨中没有可供识别的音频。",
     workerStartFailed: "无法启动语音识别引擎。",
     workerFailed: "QuipClip 无法使用{{engine}}完成语音识别。",

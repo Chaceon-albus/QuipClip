@@ -207,14 +207,15 @@ pub enum RunCode {
 /// - the discovery of FFmpeg, the revisions, the re-probes and the audio stream that the user
 ///   chose: `ffmpegPairMissing`, `sourceRevisionMismatch`, `ffprobeSpawnFailed`,
 ///   `ffprobeProcessFailed`, `ffprobeParseFailed`, `ffprobeTimedOut`, `audioStreamChanged`;
-/// - the option probe of ADR 055 and the command: `ffmpegSpawnFailed`, `ffmpegProcessFailed`,
-///   `graphFileUnsupported`;
+/// - the option probe of ADR 055, the probe of the graphs in front of ADR 098, and the command:
+///   `ffmpegSpawnFailed`, `ffmpegProcessFailed`, `graphFileUnsupported`,
+///   `audioFormatChangeUnsupported`;
 /// - the helper of the preparation: `preparationTimedOut`, `commandExecutionFailed`;
 /// - the starts of the pieces (`invalidSegment`, `commandExecutionFailed`), and the run
 ///   (`ffmpegSpawnFailed`, `commandExecutionFailed`).
 ///
 /// [`EndMessage::failed`] gives `commandExecutionFailed` for any other code of the preparation.
-pub const PREPARATION_END_CODES: [ExportErrorCode; 27] = [
+pub const PREPARATION_END_CODES: [ExportErrorCode; 28] = [
     ExportErrorCode::AppDataUnavailable,
     ExportErrorCode::FfmpegPairMissing,
     ExportErrorCode::FfprobeSpawnFailed,
@@ -240,6 +241,7 @@ pub const PREPARATION_END_CODES: [ExportErrorCode; 27] = [
     ExportErrorCode::CommandExecutionFailed,
     ExportErrorCode::WorkDirectoryUnavailable,
     ExportErrorCode::GraphFileUnsupported,
+    ExportErrorCode::AudioFormatChangeUnsupported,
     ExportErrorCode::PiecesOutOfOrder,
     ExportErrorCode::TooManySources,
 ];

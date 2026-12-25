@@ -1,12 +1,13 @@
 use super::*;
 use crate::commands::audio_job::{prepare_audio_with, AudioPreparation, PreparedAudio};
 use crate::commands::export::tests::{
-    first_packet_unread, real_tools, revision_of, sample_preset, sample_probe,
+    first_packet_unread, no_front_graphs, real_tools, revision_of, sample_preset, sample_probe,
     sample_probe_with_a_missed_audio_start, sample_probe_with_two_audio_streams,
     sample_rate_not_read, second_stream_override, slash_graph_file, write_real_flv,
     write_two_audio_streams, TestDirectory,
 };
 use crate::commands::export::PreparationStageCell;
+use crate::ffmpeg::export::front_graph::probe_front_graphs;
 use crate::ffmpeg::export::graph_file::probe_graph_file_option;
 use crate::ffmpeg::preview::PreviewWindows;
 use crate::ffmpeg::{AudioFrames, AudioGap, AudioGapRead, ExecutableOrigin};
@@ -134,6 +135,7 @@ fn prepare_recognition(
             preview_windows: &PreviewWindows::default(),
             stage: &PreparationStageCell::default(),
             graph_file: &slash_graph_file,
+            front_graph: &no_front_graphs,
         },
         Some(16_000),
         |_| Ok(executables_in(&directory.path)),
@@ -446,6 +448,7 @@ fn each_code_of_the_preparation_keeps_its_name_or_goes_into_the_detail() {
         ExportErrorCode::AudioGapTooLong,
         ExportErrorCode::WorkDirectoryUnavailable,
         ExportErrorCode::GraphFileUnsupported,
+        ExportErrorCode::AudioFormatChangeUnsupported,
         ExportErrorCode::FfmpegSpawnFailed,
         ExportErrorCode::FfmpegProcessFailed,
     ];
@@ -643,6 +646,7 @@ fn the_starts_of_real_files_are_the_starts_of_a_recognition() {
             preview_windows: &PreviewWindows::default(),
             stage: &PreparationStageCell::default(),
             graph_file: &probe_graph_file_option,
+            front_graph: &probe_front_graphs,
         },
         Some(16_000),
         |_| Ok(tools),

@@ -11,12 +11,15 @@
 
 use super::copy::{self, CopyQuestion};
 use super::{
-    AudioCut, ExportAudioMode, ExportErrorCode, ExportPlan, ExportStreams, OutputTiming,
-    PlannedAudio, PlannedSegment, PlannedSource, PlannedVideo, SourceAudio, VideoFit,
+    AudioCut, ExportAudioMode, ExportErrorCode, ExportPlan, ExportStreams, FrontGraph,
+    OutputTiming, PlannedAudio, PlannedSegment, PlannedSource, PlannedVideo, SourceAudio, VideoFit,
     AUDIO_CUT_MARGIN_MILLISECONDS, LONG_AUDIO_GAP_MILLISECONDS, MAX_AUDIO_CUTS, MAX_EXPORT_PIECES,
-    MAX_HELD_AUDIO_SILENCE_SECONDS, SEEK_MARGIN_SECONDS,
+    MAX_HELD_AUDIO_SILENCE_SECONDS, MOVED_AUDIO_CUT_MARGIN_SECONDS, SEEK_MARGIN_SECONDS,
 };
-use crate::ffmpeg::audio_formats::{source_layout, AudioLayout, SourceLayout, Span};
+use crate::ffmpeg::audio_formats::{
+    has_change, has_misleading_times, has_open_end, has_unknown_rate, sample_formats,
+    source_layout, AudioLayout, SourceLayout, Span,
+};
 use crate::ffmpeg::probe::{AudioFrames, AudioGap, MediaProbe};
 use crate::project::Resolution;
 use crate::settings::{
@@ -68,8 +71,8 @@ pub struct PlanSource<'a> {
     /// The fill of a chain holds the silence of each gap of [`AudioFrames::gaps`] in memory, so the
     /// plan cuts long ones. It bounds the sum of the longest one that it leaves in each piece
     /// (check 15). The layout of the source in the plan comes from [`AudioFrames::formats`]
-    /// ([`layouts_of_sources`]). The decision on a copy of the audio reads the formats and the
-    /// other fields (step 13a).
+    /// ([`layouts_of_sources`]), and so do its graphs in front ([`needs_front_graphs`]). The
+    /// decision on a copy of the audio reads the formats and the other fields (step 13a).
     pub audio_frames: &'a AudioFrames,
     /// True when the export opens a piece of this source as an FLV slice whose head holds another
     /// audio configuration than the first one in the file
@@ -90,7 +93,9 @@ pub struct PlanRequest<'a> {
     pub sources: &'a [PlanSource<'a>],
     /// The final output location. Must also be an absolute path. `None` for a request that
     /// writes no file, such as the measurement of the audio of an export (ADR 061): the plan
-    /// then skips the checks of the output path (checks 7 to 11 of [`build_plan`]).
+    /// then skips the checks of the output path (checks 7 to 11 of [`build_plan`]). No encoder of
+    /// the preset reads the audio of such a request, so the rule for [`NARROW_ENCODER`] does not
+    /// hold for it.
     pub destination: Option<&'a Path>,
     /// The requested pieces, in concat order.
     pub segments: &'a [SegmentBoundary],
@@ -440,7 +445,7 @@ pub fn build_plan(
         && copied_audio.is_none()
         && sources.iter().any(|source| source.probe.audio.is_some());
     let (audio, source_audio) = if writes_audio {
-        let (mut audio, source_audio) = plan_audio(sources, segments, preset)?;
+        let (mut audio, source_audio) = plan_audio(request)?;
         // ADR 061: the gain of the request replaces the gain of the preset.
         if let Some(gain) = request.audio_gain_tenths_db {
             audio.gain_tenths_db = gain;
@@ -499,6 +504,7 @@ pub fn build_plan(
                         seconds: (in_seconds, out_seconds),
                         ticks: (in_tick, out_tick),
                         sample_rate: stream.sample_rate,
+                        times_move: stream.drops_calculated_times,
                     };
                     let start = probe.audio.as_ref().and_then(|audio| audio.start_time);
                     gaps.extend(
@@ -647,27 +653,32 @@ fn highest_nominal_rate(sources: &[PlanSource<'_>]) -> Option<Rational> {
 ///
 /// With one source, the rate is its rate. No chain names a layout, as before ADR 053, when its
 /// marked parts hold one layout: its pieces either all read the stream or all generate silence.
+///
+/// `libmp3lame` is an exception to this in an export without video ([`NARROW_ENCODER`]). Each chain
+/// can then name `stereo`, also when no source gets the graphs or the option below.
+///
+/// A source whose audio can change gets the graphs in front of its inputs ([`needs_front_graphs`]),
+/// and a source with wrong calculated times gets the option against them
+/// ([`has_misleading_times`]). The one does not depend on the other.
 fn plan_audio(
-    sources: &[PlanSource<'_>],
-    segments: &[SegmentBoundary],
-    preset: &Preset,
+    request: &PlanRequest<'_>,
 ) -> Result<(PlannedAudio, Vec<Option<SourceAudio>>), ExportErrorCode> {
-    let layouts = layouts_of_sources(sources, segments);
+    let &PlanRequest {
+        sources, preset, ..
+    } = request;
+    let layouts = layouts_of_sources(sources, request.segments);
     let mut source_audio = Vec::with_capacity(sources.len());
     let mut highest_rate: Option<u32> = None;
     let mut first: Option<&AudioLayout> = None;
     let mut layouts_differ = false;
-    // Whether the first frame that each chain reads has the layout of its source in the plan.
-    let mut first_frames_known = true;
+    let mut other_than_probed = false;
     for (source, found) in sources.iter().zip(&layouts) {
         let (Some(audio), Some(found)) = (source.probe.audio.as_ref(), found) else {
             source_audio.push(None);
             continue;
         };
         let layout = &found.layout;
-        // Without audio in the list, the probe tells the layout, but it reports the start of the
-        // file.
-        first_frames_known &= found.alone.unwrap_or(!source.other_audio_config);
+        other_than_probed |= found.other;
         let sample_rate = audio
             .sample_rate
             .ok_or(ExportErrorCode::SourceAudioRateUnknown)?;
@@ -679,6 +690,8 @@ fn plan_audio(
             silence_layout: audio
                 .holds_no_packets
                 .then(|| silence_layout(preset.audio_channels, layout)),
+            front: None,
+            drops_calculated_times: has_misleading_times(&source.audio_frames.formats),
         }));
     }
     let (Some(highest_rate), Some(widest)) = (highest_rate, widest_layout(&layouts)) else {
@@ -689,7 +702,7 @@ fn plan_audio(
         AudioSampleRateSetting::Source => highest_rate,
         AudioSampleRateSetting::Fixed(rate) => rate,
     };
-    let absent_layout = silence_layout(preset.audio_channels, widest);
+    let mut absent_layout = silence_layout(preset.audio_channels, widest);
     // The layout the streams that are read share, when they share one, and whether a silence of
     // another name meets them in `concat`.
     let read_layout = sources
@@ -712,18 +725,59 @@ fn plan_audio(
             })
             .any(|silence| read != Some(silence))
     });
-    let output_layout = match preset.audio_channels {
+    let mut output_layout = match preset.audio_channels {
         AudioChannels::Source => (layouts_differ || silence_differs).then(|| absent_layout.clone()),
         AudioChannels::Stereo | AudioChannels::Mono => Some(absent_layout.clone()),
     };
-    let channel_count = match preset.audio_channels {
+    let mut channel_count = match preset.audio_channels {
         AudioChannels::Mono => Some(1),
         AudioChannels::Stereo => Some(2),
         AudioChannels::Source if output_layout.is_some() => silence_channel_count(widest),
-        // The sources share the layout, and the output keeps the one of the first frame that a
-        // chain reads.
-        AudioChannels::Source => widest.channels.filter(|_| first_frames_known),
+        AudioChannels::Source => widest.channels,
     };
+    let encoder_mixes = !request.streams.writes_video()
+        && request.destination.is_some()
+        && preset.audio_encoder == NARROW_ENCODER.name
+        && channel_count.is_some_and(|count| count > NARROW_ENCODER.channels);
+    if encoder_mixes && other_than_probed {
+        absent_layout = NARROW_ENCODER.layout.to_owned();
+        output_layout = Some(absent_layout.clone());
+        channel_count = Some(NARROW_ENCODER.channels);
+    }
+    let every_piece_reads = sources.iter().all(|source| {
+        let audio = source.probe.audio.as_ref();
+        audio.is_some_and(|audio| !audio.holds_no_packets)
+    });
+    for ((source, found), planned) in sources.iter().zip(&layouts).zip(&mut source_audio) {
+        let (Some(found), Some(planned)) = (found, planned) else {
+            continue;
+        };
+        // Without audio in the list, the probe tells the layout, but it reports the start of the
+        // file.
+        let first_frame_known = found.alone.unwrap_or(!source.other_audio_config);
+        planned.front = needs_front_graphs(source).then(|| FrontGraph {
+            sample_formats: front_sample_formats(source, planned.sample_rate, output_sample_rate),
+            layout: match &output_layout {
+                Some(layout) => Some(layout.clone()),
+                None if encoder_mixes && every_piece_reads => {
+                    Some(NARROW_ENCODER.layout.to_owned())
+                }
+                None => {
+                    let name = found.layout.name.as_deref();
+                    name.filter(|name| is_plain_layout_name(name))
+                        .map(str::to_owned)
+                }
+            },
+            count_known_without: first_frame_known,
+        });
+        // The sources share the layout then, and the output keeps the one of the first frame that a
+        // chain reads. A graph in front that names a layout gives each frame that layout.
+        let front = planned.front.as_ref();
+        let layout_fixed = front.is_some_and(|front| front.layout.is_some());
+        if output_layout.is_none() && !first_frame_known && !layout_fixed {
+            channel_count = None;
+        }
+    }
     Ok((
         PlannedAudio {
             output_sample_rate,
@@ -740,6 +794,83 @@ fn plan_audio(
         },
         source_audio,
     ))
+}
+
+/// An audio encoder that takes fewer channels than 5.1 has.
+struct NarrowEncoder {
+    name: &'static str,
+    /// The most channels that it takes, and their layout.
+    channels: u32,
+    layout: &'static str,
+}
+
+/// The one encoder whose count of channels the plan reads (ADR 098). Of the encoders that QuipClip
+/// tests, only this one takes fewer channels than 5.1. The user can type the name of another such
+/// encoder, and it gets no rule.
+///
+/// FFmpeg mixes wider audio in front of the encoder. In an export without video, that is in the
+/// main graph: in each chain, or for all parts together behind `concat`. A mix of all parts uses
+/// the data for a downmix and the sample format of one part for all of them. So when the chains
+/// would end in more channels than the encoder takes, two rules hold:
+///
+/// - Each chain names the layout of this encoder at its end when a marked part holds another layout
+///   than the probe of its source reports.
+/// - Otherwise, the graph in front names it when the chains name no layout and each piece reads a
+///   stream with packets. FFmpeg mixes in each chain there, and the graph in front must do it with
+///   the data of each part.
+///
+/// Neither holds for an export with video, whose audio process writes PCM, nor for a request
+/// without a destination ([`PlanRequest::destination`]).
+const NARROW_ENCODER: NarrowEncoder = NarrowEncoder {
+    name: "libmp3lame",
+    channels: 2,
+    layout: "stereo",
+};
+
+/// The audio codecs, as ffprobe names them, whose frames can hold data that say how a downmix mixes
+/// the channels (ADR 098 measurement 17).
+///
+/// FFmpeg builds the filter graph again when these data change. For the levels of AC-3 and E-AC-3,
+/// that is so from version 8.0 on, and for the matrix of DTS from 9.1 on.
+///
+/// The read of the frames does not ask for these data. ffprobe 9.1 reports the levels of AC-3 and
+/// E-AC-3, but of DTS only that a frame has a matrix. ffprobe 8.0 reports only that a frame has
+/// such data. ffprobe 5.0 and older refuse a request that names the side data of a frame. So the
+/// codec decides, and each source in one of these codecs gets the graphs in front.
+///
+/// In the library of FFmpeg 9.1, only the decoders of these three write such data. A later FFmpeg
+/// can write them for another codec too, which must then come here.
+///
+/// The codec is no sign of a change of the format, so it refuses no copy and no job.
+const DOWNMIX_CODECS: [&str; 3] = ["ac3", "eac3", "dts"];
+
+/// Whether each input of `source` needs a graph in front of it (ADR 098). It does when the read of
+/// the frames holds a change of the format, or audio with an unknown rate, or when an input has an
+/// open end, or when the codec is one of [`DOWNMIX_CODECS`]. A source without a list of the formats
+/// gets none.
+fn needs_front_graphs(source: &PlanSource<'_>) -> bool {
+    let formats = &source.audio_frames.formats;
+    let codec = source.probe.audio.as_ref();
+    let codec = codec.and_then(|audio| audio.codec.as_deref());
+    !formats.is_empty()
+        && (has_change(formats)
+            || has_unknown_rate(formats)
+            || has_open_end(formats, source.probe.audio_end())
+            || codec.is_some_and(|codec| DOWNMIX_CODECS.contains(&codec)))
+}
+
+/// [`FrontGraph::sample_formats`] of `source`, whose audio has the rate `sample_rate`, in a plan
+/// whose chains end at `output_sample_rate`.
+fn front_sample_formats(
+    source: &PlanSource<'_>,
+    sample_rate: u32,
+    output_sample_rate: u32,
+) -> Vec<String> {
+    let names = sample_formats(&source.audio_frames.formats);
+    if sample_rate == output_sample_rate || names.is_empty() {
+        return vec!["fltp".to_owned()];
+    }
+    names.into_iter().map(str::to_owned).collect()
 }
 
 /// The layout of the audio of each source in the plan, in the order of `sources`, or `None` for a
@@ -1183,6 +1314,10 @@ struct PieceAudio {
     ticks: (i64, i64),
     /// The rate of these ticks.
     sample_rate: u32,
+    /// Whether the inputs of the source drop the calculated times
+    /// ([`SourceAudio::drops_calculated_times`]). The gaps come from these times, so the audio in
+    /// front of a gap can then end later.
+    times_move: bool,
 }
 
 /// One long gap of one piece ([`LONG_AUDIO_GAP_MILLISECONDS`]).
@@ -1212,10 +1347,12 @@ struct LongGap {
 /// time inside the piece counts.
 ///
 /// [`AudioCut::start`] is `ceil(from * rate)` plus the margin of [`AUDIO_CUT_MARGIN_MILLISECONDS`]
-/// in whole ticks, or the In tick plus that margin for a gap that starts at the In point.
-/// [`AudioCut::end`] is `floor((to - margin) * rate)`. At a sample rate of a few hertz, such a cut
-/// can have no length, or it can reach an edge of the piece. The gap is then no long gap here,
-/// because its silence has only a few samples for each second.
+/// in whole ticks, or the In tick plus that margin for a gap that starts at the In point. When the
+/// inputs drop the calculated times, this margin is [`MOVED_AUDIO_CUT_MARGIN_SECONDS`].
+/// [`AudioCut::end`] is `floor((to - margin) * rate)`, always with the first margin. A gap of 1.25
+/// s can thus give a cut without a length. At a sample rate of a few hertz, a cut can have no
+/// length too, or it can reach an edge of the piece. The gap is then no long gap here, because its
+/// silence is short or has only a few samples for each second.
 fn long_gaps(
     piece: PieceAudio,
     frames: &AudioFrames,
@@ -1226,7 +1363,11 @@ fn long_gaps(
     let shortest = milliseconds_rational(LONG_AUDIO_GAP_MILLISECONDS);
     let margin = milliseconds_rational(AUDIO_CUT_MARGIN_MILLISECONDS);
     let rate = Rational::new(i64::from(piece.sample_rate), 1)?;
-    let margin_ticks = floor_rational(margin.mul(rate)?);
+    let margin_ticks = if piece.times_move {
+        MOVED_AUDIO_CUT_MARGIN_SECONDS * i64::from(piece.sample_rate)
+    } else {
+        floor_rational(margin.mul(rate)?)
+    };
 
     let probed_start = audio_start.map(|to| AudioGap { from: None, to });
     let gaps = if frames.end.is_some() {
@@ -1346,10 +1487,14 @@ fn ceil_rational(value: Rational) -> i64 {
 /// Returns `None` only on an arithmetic overflow; the caller distinguishes that case from
 /// "no audio," which never calls this function at all.
 fn audio_tick(pts: Pts, time_base: Rational, sample_rate: u32) -> Option<i64> {
-    let seconds = pts_seconds(pts, time_base)?;
+    sample_at(pts_seconds(pts, time_base)?, sample_rate)
+}
+
+/// The sample at the time `seconds`, rounded as each audio tick of the plan. `None` when a number
+/// overflows.
+pub(in crate::ffmpeg) fn sample_at(seconds: Rational, sample_rate: u32) -> Option<i64> {
     let sample_rate = Rational::new(i64::from(sample_rate), 1)?;
-    let ticks = seconds.mul(sample_rate)?;
-    let rounded = round_rational_to_i128(ticks)?;
+    let rounded = round_rational_to_i128(seconds.mul(sample_rate)?)?;
     i64::try_from(rounded).ok()
 }
 
@@ -1396,7 +1541,7 @@ fn round_rational_to_i128(value: Rational) -> Option<i128> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ffmpeg::audio_formats::{FormatFold, FormatFrame, FrameTime, RangeFormats};
     use crate::ffmpeg::export::copy::CopyRefusal;
@@ -1507,6 +1652,7 @@ mod tests {
             format_names: vec!["mov,mp4,m4a,3gp,3g2,mj2".to_owned()],
             format_long_name: None,
             format_start_time: None,
+            format_end_time: None,
             video_codec: "h264".to_owned(),
             video_profile: None,
             pixel_format: None,
@@ -1530,7 +1676,7 @@ mod tests {
         }
     }
 
-    fn sample_preset() -> Preset {
+    pub(crate) fn sample_preset() -> Preset {
         Preset {
             id: "preset-1".to_owned(),
             name: "Test preset".to_owned(),
@@ -2350,6 +2496,7 @@ mod tests {
             channel_layout: None,
             reported_packets: None,
             holds_no_packets: false,
+            time_base: None,
         });
         // 1001 ticks * 1/30000 s = 1001/30000 s; * 44100 = 44144100/30000 = 1471.47,
         // which rounds to 1471.
@@ -2382,6 +2529,8 @@ mod tests {
                 stream_index: 1,
                 sample_rate: 44_100,
                 silence_layout: None,
+                front: None,
+                drops_calculated_times: false,
             })
         );
         assert_eq!(plan.segments[0].audio_in_tick, Some(0));
@@ -2403,6 +2552,7 @@ mod tests {
             channel_layout: None,
             reported_packets: None,
             holds_no_packets: false,
+            time_base: None,
         });
         // 1001 ticks * 1/30000 s = 1001/30000 s; * 48000 = 48048000/30000 = 1601.6,
         // which rounds to 1602.
@@ -2435,6 +2585,8 @@ mod tests {
                 stream_index: 2,
                 sample_rate: 48_000,
                 silence_layout: None,
+                front: None,
+                drops_calculated_times: false,
             })
         );
         assert_eq!(plan.segments[0].audio_in_tick, Some(0));
@@ -2466,6 +2618,7 @@ mod tests {
             channel_layout: None,
             reported_packets: None,
             holds_no_packets: false,
+            time_base: None,
         });
         let plan = plan_with(
             &[boundary(128_000, 140_800)],
@@ -2508,6 +2661,7 @@ mod tests {
             channel_layout: None,
             reported_packets: None,
             holds_no_packets: false,
+            time_base: None,
         });
         let error = plan_with(
             &[boundary(0, 1001)],
@@ -2541,6 +2695,7 @@ mod tests {
             channel_layout: None,
             reported_packets: None,
             holds_no_packets: false,
+            time_base: None,
         });
         probe
     }
@@ -2583,6 +2738,8 @@ mod tests {
                 stream_index: 1,
                 sample_rate: 44_100,
                 silence_layout: None,
+                front: None,
+                drops_calculated_times: false,
             })
         );
         assert_eq!(plan.segments[0].audio_out_tick, Some(1471));
@@ -2682,6 +2839,7 @@ mod tests {
             channel_layout: None,
             reported_packets: None,
             holds_no_packets: false,
+            time_base: None,
         });
         // in_pts = -3s: seek = -3 - 0 - 5 margin = -8, clamps to None.
         // audio_in_tick = round(-3s * 2 Hz) = -6.
@@ -2771,6 +2929,7 @@ mod tests {
             channel_layout: None,
             reported_packets: None,
             holds_no_packets: false,
+            time_base: None,
         });
         let with_audio =
             plan_with(&[boundary(0, 90_000)], &probe, &preset, valid_path_facts()).unwrap();
@@ -2795,6 +2954,7 @@ mod tests {
             channel_layout: None,
             reported_packets: None,
             holds_no_packets: false,
+            time_base: None,
         });
         probe
     }
@@ -2813,6 +2973,7 @@ mod tests {
             channel_layout: None,
             reported_packets: None,
             holds_no_packets: false,
+            time_base: None,
         });
         probe
     }
@@ -4962,6 +5123,7 @@ mod tests {
             channel_layout: layout.map(str::to_owned),
             reported_packets: None,
             holds_no_packets: false,
+            time_base: None,
         }
     }
 
@@ -4976,7 +5138,8 @@ mod tests {
 
     /// The list of the formats of a source of 48000 Hz whose audio has `parts`, from one read.
     fn formats_of(parts: &[FormatPart<'_>]) -> Vec<RangeFormats> {
-        let mut fold = FormatFold::new(48_000);
+        let range_end = Rational::new(1_000_000, 1).unwrap();
+        let mut fold = FormatFold::new(48_000, range_end, &[]).unwrap();
         for &(start, end, (sample_format, layout, channels), length) in parts {
             let starts = (0..).map(|index| start * 100 + index * length);
             for start in starts.take_while(|&start| start < end * 100) {
@@ -5014,7 +5177,7 @@ mod tests {
     }
 
     /// [`plan_sources`] after the reads `frames` of the audio frames, one for each source.
-    fn plan_sources_reading(
+    pub(crate) fn plan_sources_reading(
         streams: ExportStreams,
         probes: &[MediaProbe],
         frames: &[AudioFrames],
@@ -5763,11 +5926,11 @@ mod tests {
     }
 
     /// A piece of the source `source` from `start` to `end` seconds.
-    fn seconds_piece(source: usize, start: i64, end: i64) -> SegmentBoundary {
+    pub(crate) fn seconds_piece(source: usize, start: i64, end: i64) -> SegmentBoundary {
         piece(source, start * 90_000, end * 90_000)
     }
 
-    fn source_with(rate: u32, channels: u32, layout: Option<&str>) -> MediaProbe {
+    pub(crate) fn source_with(rate: u32, channels: u32, layout: Option<&str>) -> MediaProbe {
         MediaProbe {
             audio: Some(audio_stream(1, rate, channels, layout)),
             ..sample_probe()
@@ -5784,10 +5947,10 @@ mod tests {
         let without_a_frame = seconds_piece(0, 150, 155);
         for (pieces, layout, absent, count) in [
             // The marked parts hold one layout, so no chain names it. The list also holds the other
-            // one in front of the last two pieces, so the count is not known.
+            // one in front of the last two pieces, but the graph in front names the layout.
             (&[in_front][..], None, "stereo", Some(2)),
-            (&[behind], None, "5.1(side)", None),
-            (&[without_a_frame], None, "stereo", None),
+            (&[behind], None, "5.1(side)", Some(6)),
+            (&[without_a_frame], None, "stereo", Some(2)),
             // Two layouts, in two pieces in both orders and in one piece.
             (&[in_front, behind], Some("5.1(side)"), "5.1(side)", Some(6)),
             (&[behind, in_front], Some("5.1(side)"), "5.1(side)", Some(6)),
@@ -5938,7 +6101,16 @@ mod tests {
                 audio_channels: channels,
                 ..sample_preset()
             };
-            let (audio, _) = plan_audio(&[source], &pieces, &preset).unwrap();
+            let request = PlanRequest {
+                sources: &[source],
+                destination: None,
+                preset: &preset,
+                segments: &pieces,
+                streams: ExportStreams::AudioOnly,
+                audio_mode: ExportAudioMode::Encode,
+                audio_gain_tenths_db: None,
+            };
+            let (audio, _) = plan_audio(&request).unwrap();
             audio.channel_count
         };
         let count = |channels, frames: &AudioFrames, other_audio_config| {
@@ -5949,13 +6121,18 @@ mod tests {
         assert_eq!(count(source, &unread, true), None);
         assert_eq!(count(source, &mono, true), Some(1));
         assert_eq!(count(source, &mono, false), Some(1));
-        // The audio changes to mono in front of the segment, or behind it. The input also decodes
-        // the audio in front of it, and the output keeps the layout of the first frame.
+        // The audio changes to mono in front of the segment, or behind it. The graph in front names
+        // the layout of the plan, and all audio of the input goes through it.
         let in_front = formats_read(&[(480, 550, STEREO, 100), (550, 770, MONO, 100)]);
-        assert_eq!(count(source, &in_front, false), None);
-        assert_eq!(count(source, &in_front, true), None);
+        assert_eq!(count(source, &in_front, false), Some(1));
+        assert_eq!(count(source, &in_front, true), Some(1));
         let behind = formats_read(&[(430, 650, STEREO, 100), (650, 770, MONO, 100)]);
         assert_eq!(count(source, &behind, false), Some(2));
+        // The graph names no layout without a plain name. The input also decodes the audio in front
+        // of the segment, and the output keeps the layout of the first frame.
+        let four = ("fltp", "4 channels (FL+FR+LFE+TC)", 4);
+        let to_four = formats_read(&[(480, 550, STEREO, 100), (550, 770, four, 100)]);
+        assert_eq!(count(source, &to_four, false), None);
         // The mono audio ends in front of the segment. So the plan keeps the stereo of the probe,
         // but the first frame of the output is in mono.
         let ended = formats_read(&[(480, 560, MONO, 100)]);
@@ -5975,18 +6152,33 @@ mod tests {
         assert_eq!(count(AudioChannels::Stereo, &unread, true), Some(2));
         assert_eq!(count(AudioChannels::Mono, &in_front, true), Some(1));
 
-        // Each source counts, whatever its place is.
+        // Each source counts, whatever its place is. A job without the graphs in front does not
+        // know the count of a source with a change in front of its segment.
         let whole = formats_read(&[(480, 770, STEREO, 100)]);
         let changed = formats_read(&[(480, 550, MONO, 100), (550, 770, STEREO, 100)]);
         let pieces = [seconds_piece(0, 60, 65), seconds_piece(1, 60, 65)];
-        for (frames, known) in [
+        let preset = Preset {
+            audio_channels: source,
+            ..sample_preset()
+        };
+        for (frames, without_graphs) in [
             ([&whole, &whole], Some(2)),
             ([&changed, &whole], None),
             ([&whole, &changed], None),
         ] {
-            let sources = frames.map(|frames| (&probe, frames));
-            let (layout, _, found) = layout_of_plan(source, &sources, &pieces);
-            assert_eq!((layout, found), (None, known));
+            let mut plan = plan_sources_reading(
+                ExportStreams::AudioOnly,
+                &[probe.clone(), probe.clone()],
+                &frames.map(Clone::clone),
+                &pieces,
+                &preset,
+            )
+            .unwrap();
+            let count = |plan: &ExportPlan| plan.audio.as_ref().unwrap().channel_count;
+            assert_eq!(plan.audio.as_ref().unwrap().output_layout, None);
+            assert_eq!(count(&plan), Some(2));
+            plan.leave_out_front_graphs();
+            assert_eq!(count(&plan), without_graphs);
         }
     }
 

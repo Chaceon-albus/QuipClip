@@ -39,7 +39,7 @@ export const MAX_EXPORT_PIECES = 256;
  * `src-tauri/src/ffmpeg/export/inputs.rs`, which is the source of truth, and `types.test.ts`
  * reads that file and asserts that the two values are equal.
  */
-export const MAX_EXPORT_INPUTS = 85;
+export const MAX_EXPORT_INPUTS = 83;
 
 /** A piece as the count of runs reads it: its source and its In and Out points. */
 export type RunPiece = Pick<ExportPiece, "sourceId" | "inPts" | "outPts">;

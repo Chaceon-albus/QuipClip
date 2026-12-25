@@ -108,6 +108,7 @@ export const RECOGNITION_PREPARATION_ERROR_CODES = [
   "commandExecutionFailed",
   "workDirectoryUnavailable",
   "graphFileUnsupported",
+  "audioFormatChangeUnsupported",
   "piecesOutOfOrder",
   "tooManySources",
 ] as const satisfies readonly BackendExportErrorCode[];

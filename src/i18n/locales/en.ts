@@ -1701,6 +1701,10 @@ export const en = {
       "QuipClip could not create the work folder of the export in the application cache folder.",
     graphFileUnsupported:
       "This FFmpeg build cannot read a filter graph from a file. Install another FFmpeg build.",
+    // The audio changes its sample rate, its channels or its sample format inside the video file.
+    // 7.1 is the first FFmpeg that can run the filters that such audio needs (ADR 098).
+    audioFormatChangeUnsupported:
+      "The format of the audio changes in or near the marked segments. To export such audio, QuipClip needs FFmpeg 7.1 or later. Update FFmpeg in Settings, or export only the video.",
     piecesOutOfOrder: "The segments are too far out of the order of their source.",
     // {{limit}} is the largest number of groups of parts that one export reads. In a group, each
     // part comes after the part before it in the same source file.
@@ -2382,11 +2386,11 @@ export const en = {
     // The command did not reach its end.
     commandExecutionFailed:
       "QuipClip could not complete the command that computes the times of the exported video.",
-    // 85 is MAX_EXPORT_INPUTS of the Rust export module (`inputs.rs`, copied in
+    // 83 is MAX_EXPORT_INPUTS of the Rust export module (`inputs.rs`, copied in
     // `sequenceRequest.ts`). In a group, each part comes after the part before it in the same
     // source file. One segment over many clips of one video can give the code.
     piecesOutOfOrder:
-      "The marked segments use the same part of a video too many times, or in an order that is too different from the order of the video. One export can read at most 85 groups of parts that follow the order of their source. Remove some of the segments, or make them shorter.",
+      "The marked segments use the same part of a video too many times, or in an order that is too different from the order of the video. One export can read at most 83 groups of parts that follow the order of their source. Remove some of the segments, or make them shorter.",
     tooManySources: "The marked segments use too many source files.",
     invalidResponse:
       "The command that computes the times of the exported video gave a result that QuipClip does not recognize.",
@@ -2440,6 +2444,9 @@ export const en = {
     // from the request, so the text offers no other action.
     audioGapTooLong:
       "The audio of this video has too many long gaps. So QuipClip cannot recognize this video.",
+    // The limit is that of `exportError.audioFormatChangeUnsupported`.
+    audioFormatChangeUnsupported:
+      "The format of the audio of this video changes. To recognize such audio, QuipClip needs FFmpeg 7.1 or later. Update FFmpeg in Settings.",
     ffmpegProcessFailed: "FFmpeg failed while QuipClip prepared the recognition.",
     // The command did not reach Rust, or Rust could not run it.
     commandExecutionFailed: "QuipClip could not run the speech recognition.",
@@ -2448,10 +2455,10 @@ export const en = {
     workDirectoryUnavailable:
       "QuipClip could not create the speech recognition work folder in the application cache, or could not write to it.",
     tooManySources: "The speech recognition request uses too many files.",
-    // 85 is MAX_EXPORT_INPUTS of the Rust export module (`inputs.rs`, copied in
+    // 83 is MAX_EXPORT_INPUTS of the Rust export module (`inputs.rs`, copied in
     // `sequenceRequest.ts`).
     piecesOutOfOrder:
-      "The speech recognition request needs more than 85 FFmpeg inputs.",
+      "The speech recognition request needs more than 83 FFmpeg inputs.",
     // The failures of the run.
     // The audio track that the user chose can have no audio while another one has some.
     noAudio: "QuipClip found no audio to recognize in the current audio track.",

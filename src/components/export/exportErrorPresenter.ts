@@ -57,6 +57,8 @@ const EXPORT_ERROR_RECOVERY: Readonly<Record<ExportErrorCode, ExportErrorRecover
   encoderUnavailable: OPEN_FFMPEG_SETTINGS,
   // The installed FFmpeg reads no filter graph from a file (ADR 055). Another build fixes it.
   graphFileUnsupported: OPEN_FFMPEG_SETTINGS,
+  // The installed FFmpeg cannot export audio whose format changes (ADR 098). A later one can.
+  audioFormatChangeUnsupported: OPEN_FFMPEG_SETTINGS,
 
   // The destination: another name or another folder can succeed.
   outputPathInvalid: BACK_TO_SETUP,

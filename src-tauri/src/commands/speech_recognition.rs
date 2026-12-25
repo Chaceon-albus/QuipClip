@@ -42,6 +42,7 @@ use super::export::{
     discover_for_export, prepare_on_helper, validate_request_preset, ExportCommandError,
     ExportPieceWire, ExportSourceWire, PlanScope, PreparationLimits, PreparationStageCell,
 };
+use crate::ffmpeg::export::front_graph::probe_front_graphs;
 use crate::ffmpeg::export::graph_file::probe_graph_file_option;
 use crate::ffmpeg::export::{ExportAudioMode, ExportErrorCode, ExportPlan, ExportStreams};
 use crate::ffmpeg::preview::PreviewWindows;
@@ -480,6 +481,7 @@ fn run_recognition(
                 preview_windows: &preview_windows,
                 stage,
                 graph_file: &probe_graph_file_option,
+                front_graph: &probe_front_graphs,
             },
             discover_for_export,
             ffmpeg::probe_media_until_canceled,

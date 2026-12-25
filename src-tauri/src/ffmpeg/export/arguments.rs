@@ -34,7 +34,9 @@
 //!   name of the file: `-/filter_complex encoder.graph` on FFmpeg 7.0 and later, and
 //!   `-filter_complex_script encoder.graph` on older builds. ADR 014 measurement 13 found no single
 //!   spelling that every build reads, so the probe of [`super::graph_file`] chooses one of the two.
-//!   The command line no longer grows with the chains of the graph.
+//!   The command line no longer grows with the chains of the graph. A graph in front of an input
+//!   is in a file of its own, and the command names it for each such input (ADR 098,
+//!   [`super::front_graph`]).
 //!
 //! Without the graph, the command holds the fixed arguments and the inputs, and the inputs decide
 //! its length. The inputs come from an [`InputAssignment`] of [`super::inputs`], which the caller
@@ -51,6 +53,7 @@
 
 use super::flv_input::{FlvInput, InputSlice};
 use super::frame::{frame_graph, FrameInput, FramePlan};
+use super::front_graph::{front_graph_name, DROP_CALCULATED_TIMES, FRONT_GRAPH_FLAG};
 use super::graph::{build_filter_graph, build_video_graph, input_layout};
 use super::graph_file::GraphFile;
 use super::inputs::InputAssignment;
@@ -424,8 +427,14 @@ pub fn build_audio_arguments_at(
 
 /// The command of the measurement of an export without video (ADR 061): the inputs and the
 /// graph of the one process of that export ([`encoder_graph`]), with its `[a]` written to stdout
-/// as the audio process writes it. The measurement then reads the audio that the encoder of the
-/// export would receive.
+/// as the audio process writes it. The measurement then reads the audio that this graph gives to
+/// the encoder of the export.
+///
+/// There is one exception (ADR 098). An export to `libmp3lame` whose audio has more than two
+/// channels can name `stereo` at the end of its chains or in its graphs in front, because this
+/// encoder takes no more channels. The measurement runs no encoder, so its plan names no such
+/// layout ([`super::plan::PlanRequest::destination`]). It then reads the audio in the layout of the
+/// marked parts, in front of the downmix.
 ///
 /// The plan must have no video. With video, the measurement runs [`build_audio_arguments`], the
 /// command of the audio process itself.
@@ -514,7 +523,7 @@ const FRAME_PROCESS_FLAGS: [&str; 6] = [
 /// decodes the frame of `plan` and writes it to `output` as one PNG picture.
 ///
 /// The input is the input of an export: `-copyts`, then the file with the input seek of ADR 014,
-/// or with no seek when there is none ([`push_input`]), or the FLV input of ADR 046 with no seek.
+/// or with no seek when there is none ([`push_seek`]), or the FLV input of ADR 046 with no seek.
 /// The graph is [`frame_graph`], and the output part is
 /// `-map [v] -frames:v 1 -c:v png -f image2 -update 1 <output>`. `-f image2` is necessary: the
 /// temporary name does not end in `.png`, so FFmpeg cannot infer a muxer from it, as for an
@@ -530,7 +539,8 @@ pub fn build_frame_arguments(plan: &FramePlan, output: &Path) -> Vec<String> {
     arguments.push("-copyts".to_owned());
     match &plan.input {
         FrameInput::File { seek_seconds } => {
-            push_input(&mut arguments, *seek_seconds, &plan.source)
+            push_seek(&mut arguments, *seek_seconds);
+            push_input(&mut arguments, &plan.source);
         }
         FrameInput::Flv { url } => push_pair(&mut arguments, "-i", url),
     }
@@ -702,6 +712,11 @@ fn push_copy_codec(arguments: &mut Vec<String>, copied: &CopiedAudio) {
 /// The encoder and the audio process open the same kind of inputs. A process that reads the
 /// audio of a source and one that reads its video each read from the keyframe in front of the
 /// seek, so the same seeks serve both.
+///
+/// Without `every_piece`, the command filters the audio of its inputs. An input then has
+/// [`DROP_CALCULATED_TIMES`] in front of its `-i` when its source needs it, for the stream that the
+/// graph reads. Behind all inputs, the command names the graph in front of each input whose source
+/// has one (ADR 098).
 fn push_inputs(
     arguments: &mut Vec<String>,
     plan: &ExportPlan,
@@ -709,17 +724,38 @@ fn push_inputs(
     every_piece: bool,
 ) -> usize {
     let layout = input_layout(plan, inputs, every_piece);
-    for input in &layout.inputs {
+    let mut fronts = Vec::new();
+    for (number, input) in layout.inputs.iter().enumerate() {
         let pieces = &inputs.inputs()[input.assigned].pieces;
-        let path = &plan.sources[input.source].path;
+        let source = &plan.sources[input.source];
+        let stream = source.audio.as_ref().filter(|_| !every_piece);
+        let options = stream
+            .filter(|stream| stream.drops_calculated_times)
+            .map(|stream| {
+                let flag = format!("-bsf:{}", stream.stream_index);
+                [flag, DROP_CALCULATED_TIMES.to_owned()]
+            });
+        if stream.is_some_and(|stream| stream.front.is_some()) {
+            fronts.push(front_graph_name(number));
+        }
         match flv_slice(plan, inputs, input.assigned) {
-            Some((flv, slice)) => push_flv_input(arguments, flv, slice, path),
+            Some((flv, slice)) => {
+                arguments.extend(options.into_iter().flatten());
+                push_flv_input(arguments, flv, slice, &source.path);
+            }
             // The seek of the earliest piece of the input, which is its first piece in an
             // assignment of `assign_inputs`. This must be `input_seek_seconds`, not the seek of the
             // first piece of the plan: concat order need not match source order, so seeking to a
             // later piece would skip material an earlier one still needs.
-            None => push_input(arguments, plan.input_seek_seconds(pieces), path),
+            None => {
+                push_seek(arguments, plan.input_seek_seconds(pieces));
+                arguments.extend(options.into_iter().flatten());
+                push_input(arguments, &source.path);
+            }
         }
+    }
+    for name in fronts {
+        push_pair(arguments, FRONT_GRAPH_FLAG, &name);
     }
     layout.inputs.len()
 }
@@ -731,7 +767,7 @@ fn push_inputs(
 /// [`FlvInput::slices`] holds one slice for each input of its source, in the order of the inputs,
 /// so the slice of an input is at the number of inputs of the same source in front of it.
 /// `commands::export` checks these slices with their heads before the export (ADR 046, ADR 055).
-fn flv_slice<'a>(
+pub(super) fn flv_slice<'a>(
     plan: &'a ExportPlan,
     inputs: &InputAssignment,
     assigned: usize,
@@ -803,22 +839,25 @@ pub(crate) fn push_muxer_arguments(
     push_pair(arguments, "-f", muxer);
 }
 
-/// Append one input group: the seek when there is one, and `-i <source>`.
-///
-/// `-copyts` is not here. It belongs to the command, not to an input: ADR 014 measurement 18
-/// found the option global, so [`build_arguments`] emits it once ahead of every input group.
-/// What it buys is the timestamp domain the plan's `trim` boundaries are written in --
-/// measurement 1 found that without it the filter graph observes shifted timestamps, and the
-/// boundaries are raw source PTS values that only line up under the unshifted ones.
-fn push_input(arguments: &mut Vec<String>, seek: Option<Rational>, source: &Path) {
+/// Append the seek of one input when there is one.
+fn push_seek(arguments: &mut Vec<String>, seek: Option<Rational>) {
     // No `else` branch on purpose: a seek of zero is spelled by the absence of `-ss`, never by
     // `-ss 0`. See this module's documentation, and `render_seek` for the second way a seek
     // reaches this point as a zero.
     if let Some(rendered) = seek.and_then(render_seek) {
         push_pair(arguments, "-ss", &rendered);
     }
-    arguments.push("-i".to_owned());
-    arguments.push(path_argument(source));
+}
+
+/// Append `-i <source>`.
+///
+/// `-copyts` is not here. It belongs to the command, not to an input: ADR 014 measurement 18
+/// found the option global, so [`build_arguments`] emits it once ahead of every input.
+/// What it buys is the timestamp domain the plan's `trim` boundaries are written in --
+/// measurement 1 found that without it the filter graph observes shifted timestamps, and the
+/// boundaries are raw source PTS values that only line up under the unshifted ones.
+fn push_input(arguments: &mut Vec<String>, source: &Path) {
+    push_pair(arguments, "-i", &path_argument(source));
 }
 
 /// Append a flag and its value as two separate arguments.
@@ -982,8 +1021,8 @@ mod tests {
     use crate::ffmpeg::export::inputs::{assign_inputs, check_runs, MAX_EXPORT_INPUTS};
     use crate::ffmpeg::export::plan::SegmentBoundary;
     use crate::ffmpeg::export::{
-        AudioCut, OutputTiming, PlannedAudio, PlannedSegment, PlannedSource, PlannedVideo,
-        SourceAudio, VideoFit, MAX_EXPORT_PIECES,
+        AudioCut, FrontGraph, OutputTiming, PlannedAudio, PlannedSegment, PlannedSource,
+        PlannedVideo, SourceAudio, VideoFit, MAX_EXPORT_PIECES,
     };
     use crate::project::Resolution;
     use crate::settings::{
@@ -1145,6 +1184,8 @@ mod tests {
                 stream_index: audio_index,
                 sample_rate,
                 silence_layout: None,
+                front: None,
+                drops_calculated_times: false,
             }),
             flv_input: None,
         }
@@ -2781,31 +2822,34 @@ mod tests {
     fn the_widest_options_are_at_both_limits_of_the_settings() {
         // `widest_plan` is only as wide as these lists: the most entries in each list, and
         // the most bytes both lists may render together. The settings must also accept them.
-        let options = widest_options();
-        assert_eq!(options.len(), MAX_PRESET_OPTIONS);
-        let bytes: usize = [OptionStream::Video, OptionStream::Audio]
-            .iter()
-            .map(|stream| {
-                options
-                    .iter()
-                    .map(|option| option.rendered_bytes(*stream))
-                    .sum::<usize>()
-            })
-            .sum();
-        assert_eq!(bytes, MAX_PRESET_OPTION_BYTES);
+        // An export without video writes the audio list alone, which can have all of these bytes.
+        for (video, audio) in [
+            (widest_options(), widest_options()),
+            (vec![], widest_options_of_one_stream()),
+        ] {
+            assert_eq!(audio.len(), MAX_PRESET_OPTIONS);
+            let bytes = |stream: OptionStream, options: &[PresetOption]| -> usize {
+                let options = options.iter();
+                options.map(|option| option.rendered_bytes(stream)).sum()
+            };
+            assert_eq!(
+                bytes(OptionStream::Video, &video) + bytes(OptionStream::Audio, &audio),
+                MAX_PRESET_OPTION_BYTES
+            );
 
-        let mut preset = crate::settings::defaults::default_presets().remove(0);
-        preset.pixel_format = "a".repeat(MAX_PIXEL_FORMAT_CHARS);
-        preset.video_options = options.clone();
-        preset.audio_options = options;
-        preset.quality = Quality {
-            kind: QualityKind::Cq,
-            value: MAX_CONSTANT_QUALITY,
-        };
-        let mut settings = crate::settings::defaults::seeded_settings();
-        settings.presets = vec![preset];
-        settings.active_preset_id = None;
-        assert_eq!(crate::settings::validate_settings(&settings), Ok(()));
+            let mut preset = crate::settings::defaults::default_presets().remove(0);
+            preset.pixel_format = "a".repeat(MAX_PIXEL_FORMAT_CHARS);
+            preset.video_options = video;
+            preset.audio_options = audio;
+            preset.quality = Quality {
+                kind: QualityKind::Cq,
+                value: MAX_CONSTANT_QUALITY,
+            };
+            let mut settings = crate::settings::defaults::seeded_settings();
+            settings.presets = vec![preset];
+            settings.active_preset_id = None;
+            assert_eq!(crate::settings::validate_settings(&settings), Ok(()));
+        }
     }
 
     #[test]
@@ -3306,10 +3350,13 @@ mod tests {
     }
 
     /// The source that spells the widest inputs and chains: a path of `MAX_PATH`, two-digit stream
-    /// indices, an audio stream at [`MAX_AUDIO_SAMPLE_RATE`], and a fit step whose numbers have the
-    /// digits of [`MAX_RESOLUTION_DIMENSION`] on every side and offset.
+    /// indices, an audio stream at [`MAX_AUDIO_SAMPLE_RATE`], a graph in front of each input (ADR
+    /// 098), and a fit step whose numbers have the digits of [`MAX_RESOLUTION_DIMENSION`] on every
+    /// side and offset. The command holds only the name of a graph in front, so what is in it does
+    /// not count here.
     fn widest_source(suffix: &str) -> PlannedSource {
         let mut source = source_at(&longest_windows_path(suffix), 10, 11, MAX_AUDIO_SAMPLE_RATE);
+        audio_of(&mut source).front = Some(front_of(WIDEST_CHANNEL_LAYOUT));
         source.fit = Some(VideoFit {
             width: MAX_RESOLUTION_DIMENSION,
             height: MAX_RESOLUTION_DIMENSION,
@@ -3319,18 +3366,45 @@ mod tests {
         source
     }
 
-    /// The option list that, on both streams, spells the longest options the settings permit: [`MAX_PRESET_OPTIONS`] entries of 16 bytes each,
-    /// so the two lists render exactly [`MAX_PRESET_OPTION_BYTES`].
+    /// A graph in front that converts to `fltp` in `layout`.
+    fn front_of(layout: &str) -> FrontGraph {
+        FrontGraph {
+            sample_formats: vec!["fltp".to_owned()],
+            layout: Some(layout.to_owned()),
+            count_known_without: true,
+        }
+    }
+
+    /// The audio stream of `source`, which has one.
+    fn audio_of(source: &mut PlannedSource) -> &mut SourceAudio {
+        source.audio.as_mut().expect("the source has audio")
+    }
+
+    /// The option list that, on both streams, spells the longest options the settings permit:
+    /// [`MAX_PRESET_OPTIONS`] entries of 16 bytes each, so the two lists render exactly
+    /// [`MAX_PRESET_OPTION_BYTES`].
     ///
     /// The count is at its maximum because each option costs two arguments, and each argument
     /// costs [`ARGUMENT_OVERHEAD_BYTES`] beyond its content. For a fixed number of rendered
     /// bytes, more options spell a longer command line.
     /// `the_widest_options_are_at_both_limits_of_the_settings` checks both limits.
     fn widest_options() -> Vec<PresetOption> {
+        options_of_bytes(MAX_PRESET_OPTION_BYTES / 2)
+    }
+
+    /// The option list that renders all bytes that the settings permit for both lists. A preset can
+    /// give them all to the audio, and an export without video writes only that list.
+    fn widest_options_of_one_stream() -> Vec<PresetOption> {
+        options_of_bytes(MAX_PRESET_OPTION_BYTES)
+    }
+
+    /// [`MAX_PRESET_OPTIONS`] options of one length that render `bytes` bytes together.
+    fn options_of_bytes(bytes: usize) -> Vec<PresetOption> {
         (0..MAX_PRESET_OPTIONS)
             .map(|index| PresetOption {
                 name: format!("opt{index:02}"),
-                value: "v".repeat(8),
+                // The flag has eight bytes, such as `-opt00:a`.
+                value: "v".repeat(bytes / MAX_PRESET_OPTIONS - 8),
             })
             .collect()
     }
@@ -3437,11 +3511,15 @@ mod tests {
                     stream_index: 11,
                     sample_rate: MAX_AUDIO_SAMPLE_RATE,
                     silence_layout: Some(WIDEST_CHANNEL_LAYOUT.to_owned()),
+                    front: None,
+                    drops_calculated_times: false,
                 }),
                 1 => Some(SourceAudio {
                     stream_index: 11,
                     sample_rate: MAX_AUDIO_SAMPLE_RATE,
                     silence_layout: Some(SECOND_CHANNEL_LAYOUT.to_owned()),
+                    front: None,
+                    drops_calculated_times: false,
                 }),
                 _ => None,
             };
@@ -3632,9 +3710,11 @@ mod tests {
         without_video(widest_plan(count))
     }
 
-    /// `plan` without its video part, every segment ending at [`WIDEST_AUDIO_TICK`].
+    /// `plan` without its video part, every segment ending at [`WIDEST_AUDIO_TICK`], and with all
+    /// bytes of the options in the audio list ([`widest_options_of_one_stream`]).
     fn without_video(mut plan: ExportPlan) -> ExportPlan {
         plan.video = None;
+        plan.audio.as_mut().expect("the plan has audio").options = widest_options_of_one_stream();
         for segment in &mut plan.segments {
             segment.audio_out_tick = Some(WIDEST_AUDIO_TICK);
         }
@@ -3650,6 +3730,11 @@ mod tests {
     /// of at most fourteen characters for a source shorter than 12.9 days, `-i` and the path. An
     /// FLV input writes `-i` and the path with the head, two numbers of twenty digits, and the
     /// separators of the concat protocol around them, about 60 bytes more.
+    ///
+    /// Each input has a graph in front, which the audio process and the one process of an export
+    /// without video name (ADR 098). The option against calculated times is not here, because no
+    /// time of an FLV is a calculated one. A seeked input with that option is shorter than an FLV
+    /// input: `the_option_against_calculated_times_is_shorter_than_an_flv_input` measures it.
     fn widest_inputs_plan(count: usize) -> ExportPlan {
         with_flv_inputs_everywhere(widest_plan_of_sources(count, count))
     }
@@ -3695,9 +3780,30 @@ mod tests {
             "the audio process of {MAX_EXPORT_INPUTS} inputs needs {audio} bytes, over the \
              {WINDOWS_COMMAND_LINE_BUDGET}-byte budget"
         );
-        // The audio process opens the inputs of the encoder, and no pipe, so it is never the
-        // longer command.
+        // The one process of an export without video names the same graphs in front as the audio
+        // process, and it also has the options of the preset. So it is the longest command.
         assert!(audio <= encoder);
+        println!("{MAX_EXPORT_INPUTS} inputs: {encoder} bytes, and {audio} for the audio process");
+    }
+
+    #[test]
+    fn the_option_against_calculated_times_is_shorter_than_an_flv_input() {
+        // An input of an MPEG-TS can have the seek, the option and the graph in front together
+        // (ADR 098). The index of its audio stream can have ten digits.
+        let flv = without_video(widest_inputs_plan(MAX_EXPORT_INPUTS));
+        let mut seeked =
+            without_video(widest_plan_of_sources(MAX_EXPORT_INPUTS, MAX_EXPORT_INPUTS));
+        for source in &mut seeked.sources {
+            let audio = audio_of(source);
+            audio.stream_index = u32::MAX;
+            audio.drops_calculated_times = true;
+        }
+        let length = |plan: &ExportPlan| {
+            let inputs = production_inputs(plan);
+            assert_eq!(inputs.inputs().len(), MAX_EXPORT_INPUTS);
+            measured_length(plan, &inputs, &longest_windows_path(".m4a.tmp-13724-0"))
+        };
+        assert!(length(&seeked) < length(&flv));
     }
 
     #[test]
@@ -3705,6 +3811,7 @@ mod tests {
         // `MAX_EXPORT_INPUTS` is the largest count that fits, not a count that fits: a command
         // made shorter must raise it, as a longer one must lower it.
         let (encoder, _) = widest_lengths(MAX_EXPORT_INPUTS + 1);
+        println!("{} inputs: {encoder} bytes", MAX_EXPORT_INPUTS + 1);
         assert!(
             encoder > WINDOWS_COMMAND_LINE_BUDGET,
             "the encoder of {} inputs needs only {encoder} bytes; raise MAX_EXPORT_INPUTS",

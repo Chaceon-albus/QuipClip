@@ -76,6 +76,7 @@ use crate::app_cache::work::{remove_stale_work_directories, WorkDirectory, EXPOR
 use crate::ffmpeg::export::flv_input::{
     locate_flv_input, FlvInput, FlvInputFallback, FlvInputRequest, InputSlice, LocatedFlvInput,
 };
+use crate::ffmpeg::export::front_graph::{format_changes_in_inputs, FrontGraphSupport};
 use crate::ffmpeg::export::graph_file::{
     probe_graph_file_option, GraphFile, GraphFileOption, GraphFileProbeError, AUDIO_GRAPH_FILE,
     ENCODER_GRAPH_FILE,
@@ -83,13 +84,13 @@ use crate::ffmpeg::export::graph_file::{
 use crate::ffmpeg::export::inputs::check_runs;
 use crate::ffmpeg::export::{
     assign_inputs, build_arguments, build_audio_arguments, build_audio_graph, build_copy_arguments,
-    build_plan, check_command_line, encoder_graph, input_seek_seconds, inspect_path,
-    run_export_process, verify_audio_output, verify_copied_audio_output, verify_copy_streams,
-    AudioOutputMismatch, CopyOutput, ExportAudioMode, ExportErrorCode, ExportPlan,
-    ExportProcessOutcome, ExportProcessRequest, ExportProcessStatus, ExportRegistry, ExportSlot,
-    ExportStreams, InputAssignment, PendingOutput, PlanRequest, PlanSource, ProgressSnapshot,
-    SegmentBoundary, Submission, WaitingRun, AUDIO_FILL_MIN_GAP_MILLISECONDS, MAX_EXPORT_INPUTS,
-    MAX_EXPORT_PIECES, SEEK_MARGIN_SECONDS,
+    build_plan, check_command_line, encoder_graph, front_graphs, input_seek_seconds, inspect_path,
+    probe_front_graphs, run_export_process, verify_audio_output, verify_copied_audio_output,
+    verify_copy_streams, AudioOutputMismatch, CopyOutput, ExportAudioMode, ExportErrorCode,
+    ExportPlan, ExportProcessOutcome, ExportProcessRequest, ExportProcessStatus, ExportRegistry,
+    ExportSlot, ExportStreams, InputAssignment, PendingOutput, PlanRequest, PlanSource,
+    ProgressSnapshot, SegmentBoundary, Submission, WaitingRun, AUDIO_FILL_MIN_GAP_MILLISECONDS,
+    FORMAT_MARGIN_SECONDS, MAX_EXPORT_INPUTS, MAX_EXPORT_PIECES, SEEK_MARGIN_SECONDS,
 };
 use crate::ffmpeg::preview::PreviewWindows;
 use crate::ffmpeg::{
@@ -795,13 +796,25 @@ pub(super) fn discover_for_export(app_data_directory: &Path) -> Result<FfmpegPat
 pub(super) type GraphFileProbe<'a> =
     dyn Fn(&Path, &WorkDirectory, &AtomicBool) -> Result<GraphFileOption, GraphFileProbeError> + 'a;
 
+/// The probe of the graphs in front as [`settle_front_graphs`] runs it (ADR 098): the path of
+/// `ffmpeg`, the option that reads a graph file, the work directory, and the stop flag of
+/// preparation. Production passes [`probe_front_graphs`].
+pub(super) type FrontGraphProbe<'a> = dyn Fn(
+        &Path,
+        GraphFileOption,
+        &WorkDirectory,
+        &AtomicBool,
+    ) -> Result<FrontGraphSupport, GraphFileProbeError>
+    + 'a;
+
 /// The plain data [`prepare_export_with`] needs, grouped apart from the five functions it also
-/// takes, and the option probe of ADR 055.
+/// takes, and the two probes of `ffmpeg`.
 ///
 /// `clippy`'s `too-many-arguments` lint (see `clippy.toml`) counts each injected function as one
 /// argument. `ffmpeg::capabilities::ProbeRequest` gives the reason to group the data rather than
-/// to raise the threshold. The option probe is a sixth function, so it rides here as a reference,
-/// [`Self::graph_file`], rather than as a sixth argument that would trip the lint.
+/// to raise the threshold. The option probe of ADR 055 and the probe of the graphs in front of ADR
+/// 098 are two more functions, so they ride here as references, [`Self::graph_file`] and
+/// [`Self::front_graph`], rather than as arguments that would trip the lint.
 #[derive(Clone, Copy)]
 struct PrepareRequest<'a> {
     /// The export the interface asked for.
@@ -823,6 +836,9 @@ struct PrepareRequest<'a> {
     /// The option probe of ADR 055, which finds how `ffmpeg` reads a graph file. Injected so the
     /// tests of preparation need no `ffmpeg`.
     graph_file: &'a GraphFileProbe<'a>,
+    /// The probe of ADR 098, which finds whether `ffmpeg` can run graphs in front of its inputs.
+    /// It runs only when a command needs them. Injected as [`Self::graph_file`] is.
+    front_graph: &'a FrontGraphProbe<'a>,
 }
 
 /// The plain data [`prepare_plan_with`] needs, grouped for the reason of [`PrepareRequest`]. The
@@ -851,6 +867,9 @@ pub(super) struct PreparedPlan {
     /// The one assignment of the inputs (obligation 3 of this module), which the graphs and the
     /// commands must read.
     pub(super) inputs: InputAssignment,
+    /// Whether the audio of the command that filters it is wrong without the graphs in front of its
+    /// inputs ([`format_changes_in_inputs`]). [`settle_front_graphs`] reads it.
+    pub(super) format_changes: bool,
     /// The located `ffmpeg` and `ffprobe`.
     pub(super) executables: FfmpegPaths,
     /// The work directory (ADR 055). It holds the FLV heads of the plan, and it removes itself
@@ -1079,9 +1098,12 @@ where
     for (index, flv_input) in flv_inputs.into_iter().enumerate() {
         plan.sources[index].flv_input = flv_input;
     }
+    // Behind the FLV inputs, because the start of an input can be the one of its slice.
+    let format_changes = format_changes_in_inputs(&plan, &inputs, &plan_sources);
     Ok(PreparedPlan {
         plan,
         inputs,
+        format_changes,
         executables,
         work,
     })
@@ -1343,14 +1365,75 @@ where
     plan_request(scope, None, &resolved, &sources, stage)
 }
 
+/// The plain data [`settle_front_graphs`] needs, grouped for the reason of [`PrepareRequest`].
+#[derive(Clone, Copy)]
+pub(super) struct FrontGraphStep<'a> {
+    pub(super) probe: &'a FrontGraphProbe<'a>,
+    pub(super) ffmpeg: &'a Path,
+    /// The option that reads a graph file, from the option probe of ADR 055.
+    pub(super) option: GraphFileOption,
+    pub(super) work: &'a WorkDirectory,
+    pub(super) inputs: &'a InputAssignment,
+    /// [`PreparedPlan::format_changes`].
+    pub(super) format_changes: bool,
+    pub(super) cancel: &'a AtomicBool,
+}
+
+/// Prepare the graphs in front of the audio inputs of a job (ADR 098), before its commands are
+/// built.
+///
+/// A plan that needs no such graph and no option against calculated times stays as it is, and no
+/// process runs. For each other plan, the probe asks `ffmpeg` whether it can run them:
+///
+/// - It can: this writes each graph into its file in the work directory.
+/// - It cannot, and FFmpeg would read a change of the format after it wrote audio: the job fails
+///   with `audioFormatChangeUnsupported`, because its audio would be wrong.
+/// - It cannot, and there is no such change: the plan loses the graphs and the option
+///   ([`ExportPlan::leave_out_front_graphs`]), and the job runs without them. The cuts of the plan
+///   stay, because their places change no sample.
+pub(super) fn settle_front_graphs(
+    step: FrontGraphStep<'_>,
+    plan: &mut ExportPlan,
+) -> Result<(), ExportCommandError> {
+    if !plan.needs_front_graphs() {
+        return Ok(());
+    }
+    let answer = (step.probe)(step.ffmpeg, step.option, step.work, step.cancel);
+    let detail = match answer.map_err(probe_failure)? {
+        FrontGraphSupport::Supported => {
+            for (name, graph) in front_graphs(plan, step.inputs) {
+                write_graph(step.work, &name, &graph)?;
+            }
+            return Ok(());
+        }
+        FrontGraphSupport::Unsupported(detail) => detail,
+    };
+    if step.format_changes {
+        return Err(probe_failure(GraphFileProbeError {
+            code: ExportErrorCode::AudioFormatChangeUnsupported,
+            detail,
+        }));
+    }
+    plan.leave_out_front_graphs();
+    Ok(())
+}
+
+/// The error of a preparation that ends with the answer of a probe of `ffmpeg`.
+pub(super) fn probe_failure(error: GraphFileProbeError) -> ExportCommandError {
+    match error.detail {
+        Some(detail) => ExportCommandError::with_detail(error.code, detail),
+        None => ExportCommandError::new(error.code),
+    }
+}
+
 /// Do every fallible step an export needs before ffmpeg starts, in ADR 016's order.
 ///
 /// [`prepare_plan_with`] does the steps up to the plan, with the destination of the request. This
-/// function then does the steps of the output: the option probe of ADR 055, the reservation of
-/// the output file, the graph files, and the commands. The option probe, which asks `ffmpeg` how it
-/// reads a graph file, rides in [`PrepareRequest::graph_file`]. It runs before the reservation,
-/// only for an export whose commands carry a graph, and each graph is then written into its file
-/// in the work directory.
+/// function then does the steps of the output: the option probe of ADR 055, the graphs in front of
+/// the audio inputs ([`settle_front_graphs`]), the reservation of the output file, the graph files,
+/// and the commands. The option probe, which asks `ffmpeg` how it reads a graph file, rides in
+/// [`PrepareRequest::graph_file`]. It runs before the reservation, only for an export whose
+/// commands carry a graph, and each graph is then written into its file in the work directory.
 ///
 /// See this module's documentation for the five ordering obligations that the two functions
 /// carry. [`prepare_plan_with`] states the injected functions, the stop flag `cancel`, and the
@@ -1379,6 +1462,7 @@ where
         preview_windows,
         stage,
         graph_file,
+        front_graph,
     } = prepare;
     // Read the same way `ExportSlot::is_canceled` reads it, so the ordering pairs with
     // `ExportRegistry::cancel`'s store.
@@ -1386,8 +1470,9 @@ where
 
     let destination = PathBuf::from(&request.output_path);
     let PreparedPlan {
-        plan,
+        mut plan,
         inputs,
+        format_changes,
         executables,
         work,
     } = prepare_plan_with(
@@ -1423,16 +1508,24 @@ where
     } else {
         // Before the option probe of ADR 055. The probe gives the answer that it keeps for this
         // binary with no process, or runs at most two attempts, each with the time limit
-        // `PROBE_TIMEOUT` of 10 s.
+        // `PROBE_TIMEOUT` of 10 s. The probe of ADR 098 behind it runs at most one more.
         if canceled() {
             return Err(ExportCommandError::new(ExportErrorCode::Canceled));
         }
         stage.enter(PreparationStage::GraphFile);
-        let option =
-            graph_file(&executables.ffmpeg, &work, cancel).map_err(|error| match error.detail {
-                Some(detail) => ExportCommandError::with_detail(error.code, detail),
-                None => ExportCommandError::new(error.code),
-            })?;
+        let option = graph_file(&executables.ffmpeg, &work, cancel).map_err(probe_failure)?;
+        settle_front_graphs(
+            FrontGraphStep {
+                probe: front_graph,
+                ffmpeg: &executables.ffmpeg,
+                option,
+                work: &work,
+                inputs: &inputs,
+                format_changes,
+                cancel,
+            },
+            &mut plan,
+        )?;
         Some(option)
     };
 
@@ -1651,6 +1744,8 @@ struct GapRanges {
     /// One range for each piece of the source, in the same form, as [`AudioGapRead::counted`] takes
     /// them.
     counted: Vec<(Option<Rational>, Rational)>,
+    /// The last Out point of each input of the source, as [`AudioGapRead::input_ends`] takes them.
+    input_ends: Vec<Rational>,
     /// The start of the container, as the plan reads it.
     container_start: Rational,
 }
@@ -1669,12 +1764,6 @@ impl GapRanges {
 fn file_size(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|metadata| metadata.len())
 }
-
-/// How far the read of the audio gaps goes beyond an input on each side, in seconds (ADR 098).
-///
-/// Another rate of the audio shows only over some time, and a change just outside of the marked
-/// parts can move the audio inside of them.
-const FORMAT_MARGIN_SECONDS: i64 = 12;
 
 /// The ranges of one source of an export that [`read_audio_gaps`] reads, or `None` when the export
 /// reads no gaps of that source. `inputs` holds the pieces of each input of the source
@@ -1731,6 +1820,7 @@ fn gap_ranges(
         .expect("FORMAT_MARGIN_SECONDS/1 always reduces to a valid Rational");
     let mut ranges = Vec::with_capacity(inputs.len());
     let mut counted = Vec::with_capacity(count);
+    let mut input_ends = Vec::with_capacity(inputs.len());
     for pieces in inputs {
         let mut of_input = Vec::with_capacity(pieces.len());
         for piece in pieces {
@@ -1755,6 +1845,7 @@ fn gap_ranges(
             seek => seek,
         };
         ranges.push((start, end.add(margin)?));
+        input_ends.push(end);
         counted.append(&mut of_input);
     }
     if seek_reads_from_the_start(probe, has_slices) {
@@ -1767,6 +1858,7 @@ fn gap_ranges(
         sample_rate,
         ranges,
         counted,
+        input_ends,
         container_start,
     })
 }
@@ -1834,6 +1926,7 @@ where
         sample_rate: ranges.sample_rate,
         ranges: &ranges.ranges,
         counted: &ranges.counted,
+        input_ends: &ranges.input_ends,
         min_gap: Rational::new(AUDIO_FILL_MIN_GAP_MILLISECONDS, 1000)
             .expect("AUDIO_FILL_MIN_GAP_MILLISECONDS/1000 always reduces to a valid Rational"),
         flv,
@@ -2645,7 +2738,8 @@ fn spawn_export_job(
 /// The checks of the slices of an FLV source share that bound once more ([`SliceChecks`]), and the
 /// walks behind the starts of its slices have [`crate::flv::SLICE_WALKS_TIME`] together (ADR 098).
 /// Once for each export, the option probe of ADR 055 runs `ffmpeg` up to twice for at most
-/// [`crate::ffmpeg::export::graph_file::PROBE_TIMEOUT`] each. Six times the bound of a read of
+/// [`crate::ffmpeg::export::graph_file::PROBE_TIMEOUT`] each, and the probe of the graphs in front
+/// runs it once more for at most that time (ADR 098). Six times the bound of a read of
 /// FFprobe covers all of them with a margin. The read of the audio gaps and the scan of an FLV
 /// source each have a limit of their own, and their time does not count here up to that limit
 /// ([`LongReadClock`], ADR 096, ADR 098). The bound is for the steps that have none: a stat, a
@@ -2759,7 +2853,8 @@ pub(super) enum PreparationStage {
     /// work directory of this export (ADR 055).
     WorkDirectory = 8,
     /// The option probe of ADR 055, which finds how `ffmpeg` reads a graph file
-    /// ([`probe_graph_file_option`]).
+    /// ([`probe_graph_file_option`]), and the graphs in front of the audio inputs with their probe
+    /// ([`settle_front_graphs`]).
     GraphFile = 9,
 }
 
@@ -3064,6 +3159,7 @@ fn run_export_job(app: &tauri::AppHandle, slot: ExportSlot, job: ExportJob) {
                     preview_windows: &job.preview_windows,
                     stage,
                     graph_file: &probe_graph_file_option,
+                    front_graph: &probe_front_graphs,
                 },
                 discover_for_export,
                 ffmpeg::probe_media_until_canceled,
@@ -3911,6 +4007,9 @@ pub(crate) mod tests {
     use std::cell::{Cell, RefCell};
     use std::fs;
 
+    mod changed_audio;
+    mod front_graphs;
+
     fn sample_snapshot(frame: Option<u64>) -> ProgressSnapshot {
         ProgressSnapshot {
             frame,
@@ -3951,6 +4050,7 @@ pub(crate) mod tests {
             format_names: vec!["mov".to_owned(), "mp4".to_owned()],
             format_long_name: Some("QuickTime / MOV".to_owned()),
             format_start_time: None,
+            format_end_time: None,
             video_codec: "h264".to_owned(),
             video_profile: Some("High".to_owned()),
             pixel_format: Some("yuv420p".to_owned()),
@@ -4015,6 +4115,17 @@ pub(crate) mod tests {
         _: &AtomicBool,
     ) -> Result<GraphFileOption, GraphFileProbeError> {
         Ok(GraphFileOption::Slash)
+    }
+
+    /// A probe of the graphs in front that a test expects never to run, because no command needs
+    /// such a graph (ADR 098).
+    pub(crate) fn no_front_graphs(
+        _: &Path,
+        _: GraphFileOption,
+        _: &WorkDirectory,
+        _: &AtomicBool,
+    ) -> Result<FrontGraphSupport, GraphFileProbeError> {
+        panic!("this job must not ask for graphs in front of its inputs")
     }
 
     /// A read of the sample rate that a test expects never to run.
@@ -4385,6 +4496,7 @@ pub(crate) mod tests {
                     sample_rate: 48_000,
                     ranges: &ranges.map(|(start, end)| (Some(start), end)),
                     counted: &ranges.map(|(start, end)| (Some(start), end)),
+                    input_ends: &[],
                     min_gap: Rational::new(1, 100).unwrap(),
                     flv,
                     timeout: ffmpeg::PROBE_TIMEOUT,
@@ -5854,6 +5966,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -5894,6 +6007,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -6185,6 +6299,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| Ok(executables.clone()),
             |_, _, _| Ok(sample_probe()),
@@ -6232,6 +6347,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -6320,6 +6436,7 @@ pub(crate) mod tests {
                     preview_windows: &PreviewWindows::default(),
                     stage: &PreparationStageCell::default(),
                     graph_file: &slash_graph_file,
+                    front_graph: &no_front_graphs,
                 },
                 |_| {
                     Ok(FfmpegPaths {
@@ -6417,6 +6534,7 @@ pub(crate) mod tests {
                     preview_windows: &PreviewWindows::default(),
                     stage: &PreparationStageCell::default(),
                     graph_file: &slash_graph_file,
+                    front_graph: &no_front_graphs,
                 },
                 |_| {
                     Ok(FfmpegPaths {
@@ -6559,6 +6677,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -6617,6 +6736,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -6693,6 +6813,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -6793,6 +6914,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 *discovered.borrow_mut() = true;
@@ -6859,6 +6981,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 cancel.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -6925,6 +7048,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -6971,6 +7095,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -7028,6 +7153,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| Err(LocateError::NotFound { inspected: vec![] }),
             |_, _, _| unreachable!(),
@@ -7186,6 +7312,7 @@ pub(crate) mod tests {
                 channel_layout: None,
                 reported_packets: None,
                 holds_no_packets: false,
+                time_base: None,
             }),
             ..sample_probe()
         }
@@ -7365,6 +7492,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -7634,6 +7762,7 @@ pub(crate) mod tests {
                     preview_windows: &PreviewWindows::default(),
                     stage: &PreparationStageCell::default(),
                     graph_file: &slash_graph_file,
+                    front_graph: &no_front_graphs,
                 },
                 |_| {
                     Ok(FfmpegPaths {
@@ -8078,6 +8207,11 @@ pub(crate) mod tests {
             for (has_slices, expected) in [(false, by_seek), (true, with_slices)] {
                 let ranges = ranges_in_tenths(container_start, inputs, has_slices);
                 assert_eq!(ranges.ranges, expected, "{inputs:?} {has_slices}");
+                // The last Out point of each input is 12 s in front of the end of its range.
+                let ends = expected
+                    .iter()
+                    .map(|(_, end)| end.sub(tenths(120)).unwrap());
+                assert_eq!(ranges.input_ends, ends.collect::<Vec<_>>());
                 let pieces: usize = inputs.iter().map(|pieces| pieces.len()).sum();
                 assert_eq!(ranges.counted.len(), pieces);
             }
@@ -8118,7 +8252,8 @@ pub(crate) mod tests {
                 assert_eq!(far.ranges, far_apart, "{names}");
                 assert_eq!(from_the_start.ranges, with_none, "{names}");
             }
-            // The ranges of the gaps stay those of the pieces.
+            // The last Out points and the ranges of the gaps stay those of the pieces.
+            assert_eq!(far.input_ends, [6_100, 1_100, 3_100].map(tenths), "{names}");
             assert_eq!(
                 far.counted,
                 [some(5_950, 6_100), some(950, 1_100), some(2_950, 3_100)],
@@ -8922,6 +9057,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -9051,6 +9187,8 @@ pub(crate) mod tests {
             stream_index: 1,
             sample_rate: 48_000,
             silence_layout: None,
+            front: None,
+            drops_calculated_times: false,
         });
         plan.segments[0].audio_in_tick = Some(0);
         plan.segments[0].audio_out_tick = Some(48_000);
@@ -10083,6 +10221,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &stage,
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 seen.borrow_mut().push(stage.current());
@@ -10145,6 +10284,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &stage,
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -10188,10 +10328,11 @@ pub(crate) mod tests {
     fn the_bounded_steps_of_a_source_leave_time_in_the_limit_of_the_preparation() {
         // The re-probe, the two reads of the audio, and the checks of the slices.
         let probes = crate::ffmpeg::probe::PROBE_TIMEOUT * 4;
-        let option_probe = crate::ffmpeg::export::graph_file::PROBE_TIMEOUT * 2;
-        let steps = probes + option_probe + crate::flv::SLICE_WALKS_TIME;
-        assert_eq!(steps, Duration::from_secs(150));
-        assert_eq!(PREPARATION_TIMEOUT - steps, Duration::from_secs(30));
+        // The two runs of the option probe, and the one of the probe of the graphs in front.
+        let runs_of_ffmpeg = crate::ffmpeg::export::graph_file::PROBE_TIMEOUT * 3;
+        let steps = probes + runs_of_ffmpeg + crate::flv::SLICE_WALKS_TIME;
+        assert_eq!(steps, Duration::from_secs(160));
+        assert_eq!(PREPARATION_TIMEOUT - steps, Duration::from_secs(20));
     }
 
     /// An audio-only run, ready for [`run_export_with`], and the reserved path it writes.
@@ -10800,6 +10941,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &stage,
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -10844,6 +10986,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &stage,
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -10953,6 +11096,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage,
                 graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -11359,6 +11503,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -11673,6 +11818,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &probe_graph_file_option,
+                front_graph: &probe_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -12367,6 +12513,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage,
                 graph_file: &probe_graph_file_option,
+                front_graph: &probe_front_graphs,
             },
             |_| Ok(real_executables(tools)),
             ffmpeg::probe_media_until_canceled,
@@ -12642,6 +12789,9 @@ pub(crate) mod tests {
         let Some(tools) = real_tools() else {
             return;
         };
+        // With an FFmpeg without graphs in front of its inputs, a job across the change fails. So
+        // does one whose second input seeks to a point less than 12 s behind the change.
+        let graphs = changed_audio::tools().is_some();
         // The second part, the name at the end of each chain of an export of both parts, and the
         // layout of an export of the second part alone.
         for (second, both, behind) in [
@@ -12673,6 +12823,9 @@ pub(crate) mod tests {
                     ((0, 12_000, 18_000), Some(FormatChange)),
                     (second_part, Some(OtherFormat)),
                 ] {
+                    if refusal == Some(FormatChange) && !graphs {
+                        continue;
+                    }
                     let plan = prepare(&[piece], ExportAudioMode::Copy);
                     let name = format!("{second:?} {many} {piece:?}");
                     assert_eq!(plan.audio_copy_refusal, refusal, "{name}");
@@ -12684,6 +12837,9 @@ pub(crate) mod tests {
                     (&[first_part, second_part], both, both.unwrap_or("stereo")),
                     (&[second_part, first_part], both, both.unwrap_or("stereo")),
                 ] {
+                    if pieces[1..].contains(&second_part) && !graphs {
+                        continue;
+                    }
                     let plan = prepare(pieces, ExportAudioMode::Encode);
                     let audio = plan.audio.unwrap();
                     let name = format!("{second:?} {many} {pieces:?}");
@@ -12744,11 +12900,13 @@ pub(crate) mod tests {
         };
         write_changed_flv(&tools.0, &source, &[FIRST_PART, second]);
         // Each slice starts about 5 s in front of its segment. The first and the second one start
-        // in the first part, and the third one starts in the second part. The count of the second
-        // one is not known: its WAV has the layout of the first frame of the slice.
+        // in the first part, and the third one starts in the second part. The second one gets a
+        // graph in front, which gives its WAV the layout of the segment, and not the one of the
+        // first frame of the slice. An older FFmpeg cannot run that graph.
+        let graphs = changed_audio::tools().is_some();
         for (piece, refusal, known, channels) in [
             ((0, 1_000, 3_000), None, Some(2), 2),
-            ((0, 12_000, 14_000), Some(OtherFormat), None, 2),
+            ((0, 12_000, 14_000), Some(OtherFormat), Some(1), 1),
             ((0, 22_000, 24_000), Some(OtherAudioConfig), Some(1), 1),
         ] {
             let mut request = real_request(
@@ -12768,6 +12926,7 @@ pub(crate) mod tests {
                     preview_windows: &PreviewWindows::default(),
                     stage: &PreparationStageCell::default(),
                     graph_file: &probe_graph_file_option,
+                    front_graph: &probe_front_graphs,
                 },
                 Some(16_000),
                 |_| Ok(real_executables(&tools)),
@@ -12778,6 +12937,15 @@ pub(crate) mod tests {
             )
             .unwrap();
             assert!(audio.plan.sources[0].flv_input.is_some(), "{piece:?}");
+
+            request.audio_mode = ExportAudioMode::Copy;
+            let stage = PreparationStageCell::default();
+            let plan = real_preparation(&tools, &directory, &request, &stage).plan;
+            assert_eq!(plan.audio_copy_refusal, refusal, "{piece:?}");
+
+            if refusal == Some(OtherFormat) && !graphs {
+                continue;
+            }
             let count = audio.plan.audio.unwrap().channel_count;
             assert_eq!(count, known, "{piece:?}");
             let wav = crate::procutil::command_without_console(&tools.0)
@@ -12793,11 +12961,6 @@ pub(crate) mod tests {
                 .unwrap();
             let found = u16::from_le_bytes([wav.stdout[format + 10], wav.stdout[format + 11]]);
             assert_eq!(u32::from(found), channels, "{piece:?}");
-
-            request.audio_mode = ExportAudioMode::Copy;
-            let stage = PreparationStageCell::default();
-            let plan = real_preparation(&tools, &directory, &request, &stage).plan;
-            assert_eq!(plan.audio_copy_refusal, refusal, "{piece:?}");
         }
     }
 
@@ -12998,6 +13161,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &probe_graph_file_option,
+                front_graph: &probe_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -13361,6 +13525,7 @@ pub(crate) mod tests {
                 stage: &PreparationStageCell::default(),
                 // The real option probe of ADR 055, on the real `ffmpeg`.
                 graph_file: &probe_graph_file_option,
+                front_graph: &probe_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -13672,6 +13837,7 @@ pub(crate) mod tests {
             channel_layout: Some("stereo".to_owned()),
             reported_packets: None,
             holds_no_packets: false,
+            time_base: None,
         });
 
         let prepared = prepare_export_with(
@@ -13683,6 +13849,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -13761,6 +13928,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &stage,
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -13845,6 +14013,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &stage,
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -13918,6 +14087,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -14182,6 +14352,7 @@ pub(crate) mod tests {
                         preview_windows: &PreviewWindows::default(),
                         stage: &stage,
                         graph_file: &slash_graph_file,
+                        front_graph: &no_front_graphs,
                     },
                     |_| {
                         Ok(FfmpegPaths {
@@ -14249,6 +14420,7 @@ pub(crate) mod tests {
                     preview_windows: &PreviewWindows::default(),
                     stage: &stage,
                     graph_file: &slash_graph_file,
+                    front_graph: &no_front_graphs,
                 },
                 |_| {
                     Ok(FfmpegPaths {
@@ -14300,6 +14472,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &stage,
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -14369,6 +14542,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &stage,
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -14505,6 +14679,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| -> Result<FfmpegPaths, LocateError> {
                 panic!("a refused request discovers no ffmpeg")
@@ -14551,6 +14726,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -14604,6 +14780,7 @@ pub(crate) mod tests {
             channel_layout: None,
             reported_packets: None,
             holds_no_packets: false,
+            time_base: None,
             start_time: Some(Rational::new(0, 1).unwrap()),
             duration: Some(Rational::new(10, 1).unwrap()),
             tagged_end: None,
@@ -14683,6 +14860,7 @@ pub(crate) mod tests {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &slash_graph_file,
+                front_graph: &no_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {
@@ -15128,6 +15306,7 @@ pub(crate) mod tests {
                     preview_windows: &PreviewWindows::default(),
                     stage: &PreparationStageCell::default(),
                     graph_file: &probe_graph_file_option,
+                    front_graph: &probe_front_graphs,
                 },
                 |_| {
                     Ok(FfmpegPaths {

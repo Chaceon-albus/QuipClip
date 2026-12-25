@@ -38,7 +38,8 @@ output is **right** when it has the planned length and each tone is less than 3 
      the second piece starts 5 s in front of its In point (ADR 014), and the change was in these 5 s.
    - A change in front of the first In point does no harm, because FFmpeg wrote nothing before it. In 48 outputs
      of the files of measurement 12, the first piece started 1.4 s behind the change, with one frame in each
-     packet. All 48 were right. When a later piece started at the start of the file, it lost its first frame.
+     packet. All 48 were right. When a later piece started at the start of the file, it lost up to three
+     frames of its audio.
    - A change up to 32 ms behind the Out point also reached the graph.
    - A change much farther behind it can also reach the graph. The audio of five other sources stopped at 12 s
      and went on 90 s later in another format. When a piece ended behind 12 s, FFmpeg read on to the next audio.
@@ -48,10 +49,11 @@ output is **right** when it has the planned length and each tone is less than 3 
    - One source changed from stereo to mono. A piece behind that change and a piece of a stereo source gave a
      mono output or a stereo one. The order of the two pieces decided it. Two pieces of one source, one on each
      side of the change, had the same fault.
-   - The input seek of FFmpeg can land far in front of its point. In MKV and MP4 files with 10 s between two
-     keyframes, it landed on the keyframe in front of the point. AC-3 in 5.1 lasted from 7 s to 4.5 s in front
-     of the point. It then reached the graph, and two pieces of 8 s together gave 16.0 s. But ffprobe, which
-     reads only the audio, landed on the audio at its point.
+   - The input seek of FFmpeg can land far in front of its point. In MKV, MP4 and FLV files with 10 s between
+     two keyframes, it landed on the keyframe in front of the point. In MPEG-TS files, it landed at most 0.11 s
+     in front of it. In an MKV and an MP4, AC-3 in 5.1 lasted from 7 s to 4.5 s in front of the point. It then
+     reached the graph, and two pieces of 8 s together gave 16.0 s. But ffprobe, which reads only the audio,
+     landed on the audio at its point.
 2. **An FLV piece wholly behind the change.** The input seek and a slice with the head of the file start gave
    none of 5 tones right. The pitch was 8.8 % too high. A slice with the head in force at its start gave all 5.
    In MPEG-TS, such a piece is right today when each audio packet holds one frame (see measurement 12).
@@ -73,6 +75,11 @@ output is **right** when it has the planned length and each tone is less than 3 
      had the chain of the audio process, and half had the chain of an export without video. There was one input
      for each piece, one input for three pieces, or the cuts of ADR 096. In 2,272 of the outputs, a piece ended
      3 s behind the end of the audio. In 2,600 more, it ended within 1.5 ms of that end.
+   - Between two graphs, FFmpeg removes all audio in front of zero. The clock of an MPEG-TS starts again at zero
+     after 26.5 hours. When it does so in the first minute of a file, FFmpeg gives the audio in front of that
+     point times below zero. In two such files, with AC-3 and with E-AC-3, 40 of 48 jobs lost this audio. Then
+     the graph in front moved all times behind zero, and the main graph moved them back. All 48 jobs had the
+     samples of today.
    - An export without video has no exact end. FLV and MKV round their timestamps to whole milliseconds. So the
      first of the two frames can start in front of an Out point, although the audio already fills the piece. In
      2,016 such outputs from 56 files, a piece ended within 1 ms of the end of the audio. 24 of them were one
@@ -138,7 +145,12 @@ output is **right** when it has the planned length and each tone is less than 3 
    - The last packets in front of a gap have no complete step. The last packets of a file have none either. 320
      copies lay there, in 20 files whose audio had another rate there than the probe. The rule refused each of
      them.
-   - With timestamps in whole milliseconds, it found each change that had 1.2 s of audio behind it.
+   - With timestamps in whole milliseconds, it found each change that had 1.2 s of audio behind it. In FLV files
+     whose timestamps also went too fast behind the change, it missed some. From 96000 Hz to 88200 Hz, it missed
+     those of 1 % or more. From 48000 Hz to 44100 Hz, it missed those of 3.5 % or more. A measurement of 9 s was
+     then 13 s long, as today. In 24 FLAC files in MKV, a frame had 96 to 1,024 samples, and the rate changed
+     between 44100 Hz and 48000 Hz. With 240 samples or fewer, a frame lasts 5.4 ms or less, and the rule missed
+     5 of 10 changes. With more samples, it missed none of 14.
    - Made-up lists of frames had faults in their timestamps. For each of 14 kinds, 12 lists of one hour had
      about 86,000 blocks. No block was wrong for whole milliseconds, for a jitter of 3 ms, and for 1 % or 5 % of
      lost frames. At most 7 were wrong for a jitter of 6 ms, and 99 for 20 % of lost frames. A jitter of 12 ms
@@ -211,7 +223,9 @@ output is **right** when it has the planned length and each tone is less than 3 
     the probe. In 120 files with 12 pairs of rates, the audio changed its rate, and a gap of 90 s followed
     later. The audio in front of the gap ended up to 0.53 s behind the end that the read gave. The option of
     measurement 12 puts it there. A cut of ADR 096 that started 0.25 s behind the end of the read then moved
-    the sounds of 3 outputs. A cut that started 1 s behind it moved none.
+    the sounds of 3 outputs. A cut that started 1 s behind it moved none. In 304 more outputs, the input had
+    neither the option nor a graph in front. A gap of 3 s to 70 s lay in the middle of a piece or at its In
+    point. The later start moved the cut, or it left too little of the gap for one. The samples stayed the same.
 15. **One run of ffprobe for each range.** ffprobe can read several ranges in one run. But its answer does not
     say where one range ends and the next one starts. A seek can also land in front of the end of the range
     before. The measurement read 80 ranges of an MP4 of 8.4 GB, of an MPEG-TS of 950 MB and of an MKV of 920 MB.
@@ -294,6 +308,134 @@ output is **right** when it has the planned length and each tone is less than 3 
       a graph in front, all 36 had 22.0 s, and each part had the level of a piece on its side.
     - 45 sources in AC-3 and E-AC-3 without a change, from mono to 5.1, gave 2,520 outputs with a graph in
       front. 20 sources in DTS gave 1,120 more. All had the samples of today.
+18. **The audio beside a gap and at a joint.** The older FFmpeg in these measurements is only imitated: a script
+    refuses the option against calculated times and runs FFmpeg 9.1 for each other command.
+    - **A range that starts in a gap.** The audio had 48000 Hz and stereo in front of a gap of 5 s, 20 s or
+      90 s. Behind it came the same format, 44100 Hz, or 44100 Hz and mono. One piece lay in front of the gap,
+      and another one started 0 s to 13 s behind its end. The sources had AAC or MP2 in MPEG-TS, or AAC in FLV.
+      With the gap of 90 s, the range of the second piece started in the gap. The first frame of the read was
+      then one from in front of the gap. Without a graph in front for the unknown rate, 28 of 540 outputs were
+      about 6 s too long. All 28 were in MPEG-TS, with this gap and a change of the rate alone. With it, all 540
+      were right.
+    - **What an older FFmpeg reads.** 600 jobs had one piece each and no graph in front. The In or the Out point
+      was up to 0.05 s from the change. The new audio started 8 s or 0.045 s behind the end of the old one. Or
+      it started 0.055 s or 0.3 s in front of that end. Of the outputs, 290 were wrong. In all of them, a frame
+      in front of the change ended behind the In point. And no such frame started at or behind the Out point.
+      The order of the file says what is in front. That was also so in 12 jobs with a right output. They had
+      less than 1 ms of old audio. The rule of the decision refused these 302 jobs. Of the other 298, it refused
+      42, and the rest gave right outputs. In these 42, only the rate changed, without a gap.
+    - **Pieces beside a gap.** 414 jobs had a piece beside a gap of 8 s or 40 s. This piece was alone, or in
+      front of another one, or behind it. Without the graphs, 121 outputs were wrong, and FFmpeg ended 14 jobs
+      with an error. With them, all 414 were right. With the older FFmpeg, the rule refused 138 jobs, and 29 of
+      them were right without the graphs. One of these was wrong in other runs, because FFmpeg reads its inputs
+      in parallel. In 248 jobs, the output was right. FFmpeg ended 16 jobs with an error, and this count changes
+      from run to run. In these, the change was in front of the first In point, and the job had a second input.
+      The last 12 were wrong. Their last Out point was in the gap of 40 s, which went on behind the range.
+    - **Audio between two gaps.** Six sources had 44100 Hz and later 48000 Hz, with a gap between the two. Short
+      audio lay in that gap. It lasted 0.2 s or 0.6 s in one of the two rates, or 1.6 s in 32000 Hz. One source
+      had two such parts. In one, the short audio lay directly behind the 44100 Hz. A piece started in the
+      44100 Hz, in the gap or in the short audio. Of 150 jobs without the graphs, 72 were wrong. These outputs
+      were 0.1 s to 10 s too long. With the older FFmpeg, the rule refused these 72 jobs, and 58 of the 78
+      others. With the graphs, 148 were right. The last 2 were exports without video. They were 0.04 s too long,
+      because the audio overlapped itself.
+    - **The points in samples.** The format changed behind a gap of 2 s. In 66 jobs, a point lay up to 6 units
+      of 1/90000 s from an edge of the last old frame. It was the In point at the end of this frame, or the Out
+      point at its start. Without the graphs, 30 outputs were too long. In 15 of them, the piece held 1 to 3
+      samples of old audio, and the output was longer by these samples. In the other 15, the last old frame
+      started 1 sample or more in front of the Out point. The output was then 2.8 s too long. With the older
+      FFmpeg, the rule refused these 30 jobs. It also refused the 18 others that ended at the start of this
+      frame or in front of it.
+    - **Short parts beside a gap.** In 72 jobs, a part of 0.1 s to 0.8 s in the other rate touched the audio
+      beside a gap. A piece started or ended in it. Without the graphs, all 72 outputs were wrong. The rule
+      refused 32 of these. In the other 40, the part lay in a block with the audio that it touched. It lasted up
+      to 0.54 s in front of the gap, and up to 0.28 s behind it. The outputs were 0.04 s to 4 s too long.
+    - **A seek in front of a change.** The audio had another layout from 11 s to 13.5 s. The first piece lay in
+      front of it. The second piece started at each half second from 11 s to 34 s. There were 470 exports
+      without video and measurements. An MKV, an MP4 and an MPEG-TS had 10 s between two keyframes, and another
+      MKV and another MP4 had 1 s. Without the graphs, 206 outputs were wrong. With the older FFmpeg, the rule
+      refused these 206 jobs, and 194 of the 264 others. When it did not count the 12 s in front of the point of
+      a seek, 48 of the wrong ones ran.
+    - **A clock that goes back.** The audio had 48000 Hz for 7 s. Then its clock went back to zero, and 4 s
+      later the rate changed to 44100 Hz. In 20 jobs, the last piece ended in front of the end of the first 7 s.
+      Without the graphs, these outputs were right, and the rule refused none. In 4 jobs, the piece ended behind
+      it. These outputs were 6 s too long, and the rule refused all 4.
+    - **Random pieces.** A script made 264 sources of 2 to 6 parts, with random lengths, rates, channels and
+      gaps. Many parts were shorter than 1 s, and in 31 sources some parts overlapped. The sources had AAC, MP2
+      or MP3, in MPEG-TS or FLV, with up to 0.64 s of audio in a packet. There were 2,640 jobs, with one or two
+      random pieces each. With the graphs, 2,549 outputs were right. In the other 91, the list did not see a
+      part of less than 1 s in another rate, in or beside a piece. With the older FFmpeg, the rule refused 1,061
+      jobs, and 87 of them were right without the graphs. Of the others, 1,029 were right. The last 550 were
+      wrong, or FFmpeg ended with an error, for a reason that the consequences name. Another 44 sources had AC-3
+      or MP2 in MKV or MP4, with 440 jobs. With the graphs, 438 outputs were right. The other 2 had such a short
+      part. With the older FFmpeg, the rule refused 175 jobs, and 20 of them were right without the graphs. Of
+      the others, 204 were right.
+    - **Old audio in another rate than the probe.** FFmpeg converts such audio to the rate of the probe, and its
+      resampler holds some samples back. With each pair of 15 rates from 7350 Hz to 192000 Hz, it placed a frame
+      15.1 to 16.9 samples of the lower rate earlier. For 8000 Hz, that is 2 ms. In 34 sources, the audio in
+      front of the last change had another rate than the start of the file. The change lay behind a gap, at the
+      end of this audio, or up to 61 ms in front of this end. In 1,466 measurements, a point lay near an edge of
+      the last old frame or of the first new one. Without the graphs, 690 outputs were wrong. With the older
+      FFmpeg, the rule refused these 690, and 46 of the 776 others.
+    - **Timestamps that do not go at the rate.** In 19 sources, the audio in front of the change also had
+      another rate than the probe. Its timestamps went up to 4 % too fast or too slowly, or one of 25 frames was
+      lost. In two of the sources, each second was a recording of its own, and it ended behind the start of the
+      next one. In 486 measurements, a point lay near an edge of the last old frame. Without the graphs, 208
+      outputs were wrong. With the older FFmpeg, the rule refused these 208, and 102 of the 278 others. In 52 of
+      these 102, the audio overlapped itself, and the piece ended near the start of the last old frame. In 15,
+      frames were lost. In the last 35, the timestamps went too slowly, and the piece started up to 11 ms behind
+      the old audio. In 6 more sources, the audio in front of the change had the rate of the probe. Its
+      timestamps went up to 5 % too fast or up to 4 % too slowly. Of 102 outputs, 39 were wrong. The rule
+      refused these 39, and 32 of the 63 others.
+    - **Rates that are not usual.** In 5 sources, the old audio was FLAC at 40000 Hz, 46200 Hz or 47000 Hz. In 4
+      more, it was AAC at 7350 Hz. In 3 more, it had a usual rate, and its timestamps went about 4.5 % too fast
+      or too slowly. Of 234 measurements near an edge of the last old frame, 95 were wrong. With the older
+      FFmpeg, the rule refused 94 of them, and 34 of the 139 others. The last one was 0.6 ms too long. Its rate
+      was 46200 Hz, and its timestamps went 3 % too fast. With the nearest usual rate in place of the lowest
+      one, 15 of the wrong ones ran.
+    - **Audio that seems to fit.** In 10 sources, audio in the rate of the probe came first. The old audio
+      followed it, in a rate near to that one, for example 7820 Hz behind 8000 Hz. Or its timestamps went about
+      4.5 % too fast or too slowly, so that it seemed to have the rate of the probe. In 4 more sources, it had
+      that rate. Of 272 measurements near an edge of the last old frame, 108 were wrong. With the older FFmpeg,
+      the rule refused these 108, and 37 of the 164 others. With the rate of the probe for such audio, 14 of the
+      wrong ones ran. They were up to 6 ms too long at an In point, and up to 4 s at an Out point.
+    - **Lost frames shortly in front of a change.** In 18 sources, the old audio had the rate of the probe, and
+      it lost 0.1 s to 0.64 s in its last 2 s. Audio with other channels followed behind a gap of 8 s. With the
+      older FFmpeg, the rule refused the 18 measurements that started in the last old frame, and these were
+      wrong. It also refused 111 of the 270 others. They started up to 30 ms behind the old audio at 48000 Hz,
+      and up to 0.18 s behind it at 8000 Hz.
+    - **Lost frames in front of a change of the rate alone.** In 5 sources, the old audio had another rate than
+      the probe, and it lost one frame in each 1.2 s to 7.7 s. With the older FFmpeg, the rule refused the
+      measurements of three of them. In the other two, a frame of 43 ms was lost in each 1.7 s, or one of 128 ms
+      in each 3.2 s. These measurements ran, and their outputs were 4 s to 8 s too long.
+    - **Random points near a change.** A script made 176 more sources of 3 to 5 parts, with random lengths,
+      rates, channels, gaps and overlaps. In 4,847 measurements, a point lay up to 20 ms from an edge of the
+      last frame in front of a change. Without the graphs, 2,676 outputs were wrong. The rule counted each of
+      these when it used the real rate of each part. With the older FFmpeg and the rates of the list, it refused
+      2,190 of them, and 710 of the 2,171 others. The other 486 ran. In 482 of these, the rate changed beside a
+      part of less than about 4 s. In the last 4, the slice of an FLV held only 2 s of the old audio.
+    - **MPEG audio.** Only the rate changed, behind a gap of 8 s. One piece started in the gap or in the first
+      new frame. In MP2 and MP3, 19 of 36 outputs were 2 ms to 0.11 s too long. In AAC, AC-3, E-AC-3 and DTS,
+      all 48 were right. When the piece ended in the gap, all outputs in MP2 and MP3 were right. The source code
+      of 5.0, 6.1 and 7.0 sets the rate of the decoder behind the decode of a frame too.
+    - **The first frame of another rate in MPEG audio.** With the graphs, this frame still has the old rate. So
+      its samples last too long or too short. The audio behind it then has another place, up to the next gap of
+      more than 0.1 s (ADR 014). It comes later when the rate rises, and earlier when it falls. In MP2, that was
+      2 ms from 44100 Hz to 48000 Hz, and 12 ms between 32000 Hz and 48000 Hz. In MP3, it was 27 ms from
+      22050 Hz to 44100 Hz, and 13 ms back. When the rate rose, an export without video was longer by this time.
+      A measurement and an export with video kept their length.
+    - **Whole milliseconds.** In 12 FLV files, a piece ended at the start of the last old frame. Of these
+      outputs, 6 were wrong. When the piece ended 1 ms or 2 ms earlier, all 24 were right. In 120 other files,
+      the audio had 44100 Hz, and its layout changed behind a gap of 1 s. These were MKV files with AC-3, MP2 or
+      MP3, and FLV files with AAC or MP3. A piece started at one of the four whole milliseconds around the end
+      of the last old frame. FFmpeg ended this frame up to 0.5 ms earlier or later than the list. Without the
+      graphs, 213 of 480 measurements were too long, by up to 2.2 ms. With the older FFmpeg, the rule refused
+      these 213, and 51 others. In 6 of the files, the place of this frame differed by up to 2 samples between
+      two seeks.
+    - **The time base of the audio.** In 30 MP4 files, one unit of the times of the pictures was 1/90000 s to
+      1/30 s. One unit of the times of the audio was one sample. In 240 measurements, a point lay at one of the
+      four ticks of the pictures around an edge of the last old frame. Without the graphs, 106 outputs were
+      wrong. With the older FFmpeg, the rule refused these 106, and 40 others. In these 40, the piece ended less
+      than 17 samples in front of this frame.
 
 ## Decision
 
@@ -335,6 +477,10 @@ last known value in front of it. An unknown value makes no change.
   together. A step that several blocks hold counts once, for the first of these blocks. A gap inside a stretch
   does not count.
 - Two stretches of one range that follow each other are a change. A gap can lie between them.
+- The gaps and the jumps divide the audio of a range into parts. The frames of a gap or a jump belong to the
+  part in front of it. A part without a block has an **unknown rate** when the range has a gap or a jump. An
+  example is a range that starts in a long gap. A seek there can give the last frame in front of the gap first
+  (measurement 18).
 
 A frame has a **place**, and that is its step. A calculated time does not say where in the step the frame lies.
 In a gap or a jump, the place ends 0.7 s behind the start of the step. It ends with the samples of the step when
@@ -408,9 +554,13 @@ preparation still knows all ranges, and the total of ADR 097, before the first r
 A **marked part** is the time from the In point to the Out point of a piece. A frame belongs to it when a part
 of the place of the frame lies inside (measurement 13). The list answers five questions:
 
-- **The graphs in front** (see below). A source gets them in three cases. Its list holds a change, or one of its
-  inputs has an open end, or its codec is AC-3, E-AC-3 or DTS. The list does not show a change of the data for a
-  downmix, so each source in these three codecs gets the graphs (measurement 17).
+- **The graphs in front** (see below). A source gets them in four cases:
+  1. Its list holds a change.
+  2. Its list holds audio with an unknown rate. That audio can have another rate than the audio on the other
+     side of the gap (measurement 18).
+  3. One of its inputs has an open end.
+  4. Its codec is AC-3, E-AC-3 or DTS. The list does not show a change of the data for a downmix (measurement
+     17).
 - **The option against calculated times** (see below). A source gets it when its list holds two things. One is
   a block that does not fit the rate of the probe. The other is a frame with a calculated time.
 - **The layout** of the source in the plan. The marked parts can hold another layout than the probe reports, or
@@ -466,7 +616,7 @@ audio:
 ```
 [<n>:<audioStreamIndex>]aformat=f=<sampleFormats>:r=<sourceRate>:cl=<layout><oneFormat>,
      asettb=1/<sourceRate>,apad=pad_len=2:packet_size=1,
-     asetpts='if(eq(S,1)*(isnan(PTS)+eq(PTS,PREV_INPTS+1)),<last>,PTS)',
+     asetpts='if(eq(S,1)*(isnan(PTS)+eq(PTS,PREV_INPTS+1)),<last>,PTS<shift>)',
      aselect='1-eq(samples_n,1)*lt(pts,<last>)'[n<n>]
 ```
 
@@ -474,7 +624,7 @@ audio:
   055). The command names it with `-/lavfi n<n>`, behind all inputs and in front of the main graph. `-/lavfi`
   is the short name of `-/filter_complex`.
 - In the main graph, `[n<n>]` takes the place of `[<n>:<audioStreamIndex>]aformat=r=<sourceRate>,`. The rest of
-  the main graph does not change.
+  the main graph does not change, but for `<shift>`.
 - `<sourceRate>` is the rate that the probe reports.
 - `<layout>` is the layout that each chain names at its end. That is the layout of the preset, or the one of the
   plan when the layouts differ (ADR 053). When the chains name none, it is the layout of the source in the plan.
@@ -508,6 +658,11 @@ audio:
   no timestamp, and both get `<last>`.
 - `aselect` removes each frame of one sample that starts in front of `<last>`. That is the first of the two
   frames, which could make an export without video one sample longer (measurement 4).
+- `<shift>` is empty when each piece of the input starts at zero or behind it. A piece can also start in front
+  of zero, and FFmpeg removes the audio there between two graphs (measurement 4). Then `<shift>` is
+  `+<samples>`. `<samples>` is the count of samples from the earliest In point of the input to zero, as the
+  plan rounds this point. `<last>` moves by the same count. The main graph moves the times back with
+  `asetpts=PTS-<samples>,` directly behind `[n<n>]`.
 - A frame of the source with only one sample loses this sample when it starts in front of `<last>`. It passes
   for the second frame when it also has no timestamp. That is also so when it starts one tick behind the start
   of the frame in front of it. That needs two frames of one sample in a row, or audio that overlaps itself.
@@ -557,26 +712,101 @@ option of the graph file (ADR 055). The command has the option and a graph in fr
 the second `aformat`. An exit that is not 0 means that FFmpeg cannot do it. QuipClip keeps a positive answer for
 each FFmpeg binary, in the same way. An export that copies its audio does not ask this.
 
-When FFmpeg cannot do it, the job fails with `audioFormatChangeUnsupported` in one case. That is a change whose
-place reaches into the time from the start of an input to its last Out point. For the input of the first piece,
-this time starts at the In point of that piece. FFmpeg writes nothing before that point, so a change there does
-no harm (measurement 1).
+When FFmpeg cannot do it, the job fails with `audioFormatChangeUnsupported` in one case. That is a change that
+FFmpeg reads after it wrote audio. The frames in front of the change, in the order of the file, show whether
+that is so (measurement 18):
+
+- **The input of the first piece.** FFmpeg wrote audio when one of these frames ends behind the In point of that
+  piece. Each other change does no harm (measurement 1).
+- **Each other input.** FFmpeg wrote the first piece before. So the change counts when it lies behind the start
+  of the input, or when one of these frames ends behind that start. An input seek can land on a keyframe in
+  front of its point (measurement 1). So such an input starts 12 s in front of this point here, as its range
+  does. An FLV slice starts 1 ms behind its keyframe here, because the times of an FLV are whole milliseconds.
+- **The end of an input.** FFmpeg reads an input up to the first frame that starts at or behind its last Out
+  point. So the change counts only when none of these frames starts at or behind that point.
 
 For a change of the rate, only the stretches of 3 s or more count here. The change is then between two of them
 that follow each other. Two of them are no change when both fit the rate of the probe. They are also none when
 neither fits, and the first blocks of the two have one rate. The 3 % are then those of the earlier block. So a
 short false sign fails no job (measurement 6).
 
+The second stretch can start a new row, for example behind a gap. The change is then at the first frame of that
+stretch. In each other case, its place goes from the last block of the first stretch to the first block of the
+second one.
+
+Other audio can lie between the two stretches. It is a row without a block, for example a few packets between
+two gaps, or it is a shorter stretch. The change can then be at each point from the start of that audio on. So
+the place of the change starts there. That is the first frame of this audio when it starts a row. In each other
+case, it is the last block of the first stretch.
+
+For such a change, the first two rules above use the latest point of that place, and the third one uses the
+earliest point. So the rules cover each point of the place. They can also refuse a job that none of these points
+would make wrong. A change at a frame with a calculated time has the place of that frame, and the same is true
+for it.
+
+The end of a frame comes from its samples and their rate. FFmpeg uses the rate that the codec names, and the
+list does not hold that rate. So it takes the later one of two ends. The first one uses the rate of the last
+stretch. The second one uses the rate of the probe. The list knows the last stretch only up to the last block in
+front of the frame. Without such a block, only the second end counts.
+
+A stretch can hold two rates that are near to each other, for example 48000 Hz and later 46200 Hz. So the list
+measures the rate twice: with all samples of the stretch and their time, and with its last block alone. The
+lower one of the two is the measured rate.
+
+The second end does not count when the audio surely has a higher rate than the probe. For this, the stretch must
+not fit the rate of the probe, and it must have 3 s or more there. The row of the frame must also have a block.
+When the stretch does not fit, but one of the last two is not so, a third end counts too. It is the end of the
+place of the frame (measurement 18).
+
+The timestamps can go a little faster or more slowly than the samples, for example behind lost frames. The end
+of a frame must not come out too early here, and a lower rate gives a later end. So the rate of a stretch is the
+lowest usual rate that is at most 5 % below the measured one. When there is none, it is the measured one. The
+usual rates are 7.35, 8, 11.025, 12, 16, 22.05, 24, 32, 44.1, 48, 64, 88.2, 96, 176.4 and 192 kHz. When the
+audio has one of these rates and its timestamps go at it, the rule gives that rate.
+
+QuipClip compares these times in samples of the source, as the plan rounds an In or an Out point. The times of
+ffprobe are in whole microseconds. So a frame that ends exactly at the In point can seem to end behind it
+(measurement 18). For about 1 % of the times of 44100 Hz audio in an MPEG-TS, this rounding gives the sample
+beside the right one.
+
+Three facts of FFmpeg also move these points a little (measurement 18):
+
+- The decoder of MP1, MP2 and MP3 gives the first frame of another rate the rate of the frame in front of it. So
+  FFmpeg builds the graph again one frame later. For a change of the rate at the first frame of a row, this
+  frame is then also in front of the change. It lasts as long as its samples at the old rate.
+- FFmpeg converts audio in another rate to the rate of the probe. The resampler then places a frame 15 to 17
+  samples earlier, in samples of the lower one of the two rates. Audio that fits the rate of the probe can have
+  another rate too, for example 46200 Hz beside 48000 Hz. So each frame starts 17 of these samples earlier here.
+  The end at the rate of the stretch comes 15 of them earlier. The end at the rate of the probe comes as it is,
+  because FFmpeg then converts nothing.
+- The times of an FLV and of a Matroska file are whole milliseconds, so they are less exact than the samples.
+  FFmpeg then moves a frame to the end of the frame in front of it, by up to 0.5 ms to each side. How far
+  depends on the first frame that it decodes, and the list does not know that frame. So for the last Out point,
+  a frame starts 0.5 ms earlier here. For the In point of the first piece, it ends 0.5 ms later.
+
+The last rule holds for each source in which one unit of the time base of the audio is longer than a sample.
+The time there is a half of that unit, and a half of a sample for the rounding of FFmpeg. The pictures can have
+another time base, for example in an MP4. That one does not count.
+
+The read of a range can start shortly in front of such a change. So one more case counts. The first stretch of
+3 s or more in a range does not fit the rate of the probe. In front of it, the range has a shorter stretch that
+fits, or audio with an unknown rate. The file starts with the rate of the probe, so this audio probably has that
+rate too. The change is then between this audio and the first stretch of 3 s or more. Other audio can lie
+between these two as well.
+
 The message says that the format of the audio changes in or near the marked parts, and that this needs FFmpeg
 7.1 or later. The user can update FFmpeg, or export only the video. Settings can download a newer FFmpeg. The
 message of a recognition speaks of the audio of the video, because its user marks no part (ADR 091). A wrong
 output without a message is worse than a refusal.
 
-In each other case the job runs without the graphs in front and without the option. With an FFmpeg before
-version 7.1, that is right for a source in AC-3, E-AC-3 or DTS whose list holds no change. Such an FFmpeg does
-not build the graph again when only the data for a downmix change (measurement 17). A later FFmpeg can fail the
-small command too, when its build has no `setts`. A change of these data then still gives a wrong output, as
-before.
+In each other case the job runs without the graphs in front and without the option. It keeps the layout and the
+cuts of the plan. The place of a cut only decides which filter makes a part of the silence, so the sound is the
+same (measurement 14).
+
+With an FFmpeg before version 7.1, such a job is right for a source in AC-3, E-AC-3 or DTS whose list holds no
+change. This FFmpeg does not build the graph again when only the data for a downmix change (measurement 17). A
+later FFmpeg can fail the small command too, when its build has no `setts`. A change of these data then still
+gives a wrong output, as before.
 
 The read of the gaps needs ffprobe 5.0 or later, as before. An older one has another name for the time of a
 frame, so the read fails. Then the list is absent too, and the job runs as before.
@@ -676,9 +906,21 @@ another QuipClip process removes its work directory.
 - **Stereo in each graph in front for `libmp3lame`.** FFmpeg can mix all parts together behind `concat`. A
   source of one format beside another one would then get another level than today, and another stereo
   separation.
-- **The data for a downmix from ffprobe.** ffprobe 8.0 does not report them. It reports only that a frame has
-  such data. But ffprobe 5.0 and older refuse a request that names the side data of a frame. The read of each
-  source would then fail. The codec says enough.
+- **The data for a downmix from ffprobe.** ffprobe 9.1 reports the levels of AC-3 and E-AC-3. It does not report
+  the matrix of DTS, only that a frame has one. ffprobe 8.0 reports only that a frame has such data. And ffprobe
+  5.0 and older refuse a request that names the side data of a frame. The read of each source would then fail.
+  The codec says enough.
+- **A second read in front of a gap.** When a range starts in a gap, one more read could find the rate in front
+  of that gap. That is one more run of ffprobe for the range. The graph in front costs almost nothing.
+- **A failed job for each unknown rate, with an older FFmpeg.** Many recordings have a gap, and their audio
+  mostly goes on in the same format.
+- **The exact end of the audio in front of a change, with an older FFmpeg.** The list could move each frame as
+  FFmpeg does. But FFmpeg starts at another frame than the read of the list. So the place of one frame differed
+  by up to 2 samples between two seeks (measurement 18).
+- **The nearest usual rate for the audio in front of a change, with an older FFmpeg.** It is a guess. When it is
+  too high, the end of this audio comes out too early, and a wrong job runs (measurement 18).
+- **The rate of the probe for the audio in front of a change that fits it, with an older FFmpeg.** Audio in
+  another rate can fit too, by up to 4 %. Then wrong jobs ran, as with the nearest usual rate (measurement 18).
 - **One sample format in the graph in front.** For a source with two or more, a part can then be up to 10.7 dB
   louder than today (measurement 16).
 - **A smaller limit for the gaps that the main graph fills.** It could also fill the samples that a change of
@@ -703,14 +945,39 @@ another QuipClip process removes its work directory.
   piece behind a change gets the right audio, and the right picture when the picture size is the same. An
   MPEG-TS piece behind a change of the rate gets the right audio too.
 - A piece whose audio changes needs FFmpeg 7.1 or later. Before, it ran with an older FFmpeg and gave a wrong
-  output. An older FFmpeg still gives a wrong output, as before, for a change that the refusal does not count.
-  Such a change lies behind the last Out point or in front of the input. Or it changes only the rate, and the
-  read has a stretch of less than 3 s on one side. A change in front of the first In point can cost a later
-  piece its first frame, as before.
+  output.
+- With an older FFmpeg, a job can still run and give a wrong output, as before (measurement 18):
+  - A gap holds the last Out point and goes on behind the range, and the audio behind this gap has another
+    format.
+  - Only the rate changes, and the read has less than about 4 s of audio on one side of the change. The read of
+    an FLV slice starts about 5 s in front of the In point. So there, a gap of 1 s or more in front of this
+    point is enough. In MP1, MP2 and MP3, this can also occur when the layout changes too. FFmpeg then builds
+    the graph again twice, and the second time is one frame later.
+  - Only the rate changes, and the audio on one side of the change loses a frame every few seconds. When one
+    frame lasts about 30 ms or more, the list can have no stretch of 3 s there.
+  - Only the rate changes, less than about 1 s from a gap. The piece starts or ends in the short part between
+    the two, or in the gap. The list can then put the change at the gap. A hole of less than 0.7 s beside the
+    change can have the same effect.
+  - A part lasts less than about 1.6 s, and it has another rate than the audio in front of it. The list can then
+    put the last frame of this part in the wrong place. That matters for a piece that starts in this frame, or
+    that ends up to 2 ms in front of it.
+  - A packet holds several frames, and their rate is not that of the probe. Without the option, the sound can
+    be up to 0.2 s from its place. The rule can also refuse a job that ends in the last such packet, although
+    the output has the right length.
+  - The timestamps of the audio in front of a change go about 5 % or more too fast. Or they go a little too
+    fast, and the audio has a rate that is not usual. Or this audio overlaps itself in its last second, and it
+    follows audio in a near rate. The output is then some milliseconds too long. When these timestamps go too
+    slowly, or when frames are lost, a right job can be refused. Its first piece then starts some milliseconds
+    behind this audio. When the frames are lost in its last 2 s, that can be up to about 0.2 s.
+  - A point lies one sample from an edge of the last frame in front of a change. The time of ffprobe for this
+    frame gives the sample beside the right one. This can also refuse a right job.
+  - A change is in front of the first In point. A later piece near the start of the file can then lose up to
+    three frames of its audio. In a job with two or more inputs, FFmpeg can also end with an error.
 - The place of a change of the rate is known to two blocks only. So a copy that ends or starts within about 1 s
   of such a change is refused, and its audio is encoded. With many frames in a packet, that can be 2 s. With an
-  older FFmpeg, such a change fails the job too, although it does no harm there. That is so up to the same time
-  behind the last Out point or in front of the first In point.
+  older FFmpeg, such a change fails the job too, although it does no harm there. That is so when the two blocks
+  are in one row. The change is then up to that time behind the last Out point or in front of the first In
+  point.
 - With the channel setting Source, the plan now takes the widest known layout in the marked parts of each
   source. When these parts give no known layout, it takes the layout of the probe. That is different from before
   when a marked part holds another layout than the probe of its source reports. The layout of the output can
@@ -748,13 +1015,43 @@ another QuipClip process removes its work directory.
   sign (measurement 6).
 - With an older FFmpeg, a false sign that lasts can fail a job whose audio has one format. That needs a fault
   of the timestamps that goes on for 3 s or more, for example jitter together with lost frames.
+- With an older FFmpeg, a job can also fail in nine cases that would give a right output:
+  - An input starts in a gap, and the audio on its two sides has one rate that is not the rate of the probe. The
+    read of the input has only a few packets in front of the gap, so their rate is unknown.
+  - An input starts in a gap, and the audio behind it has another format. But the seek of FFmpeg lands behind
+    the audio in front of the gap.
+  - The first piece starts in a gap in front of a change, less than 0.7 s behind the last packet. The audio in
+    front of the gap does not fit the rate of the probe, and the list is not sure of its rate. For example, this
+    audio lasts less than 3.5 s. So the list is not sure of its end.
+  - Other audio lies between two rates, and a piece starts or ends in it, beside it or in a gap next to it. The
+    list does not know which of the two rates it has. This audio can also be the start of the new part. That
+    is so when a hole of less than 0.7 s follows it, or when the new part overlaps the old one.
+  - A later piece has an input seek, and the change lies up to 12 s in front of the point of this seek. FFmpeg
+    can land behind the change, as it does in most MPEG-TS files. These 12 s count from the estimated end of the
+    old audio. That end can be some hundredths of a second too late.
+  - A later piece has an FLV slice that starts at the change. The old audio can end some milliseconds behind
+    this point. The list also knows the place of a change of the rate to two blocks only.
+  - The times of the audio are less exact than its samples, as in an FLV or a Matroska file. The first piece
+    starts up to 0.5 ms behind the audio in front of a change. Or a piece ends up to 0.5 ms in front of the last
+    frame of this audio. When FFmpeg converts this audio to the rate of the probe, the two edges are also known
+    to 2 samples only.
+  - A piece ends up to 17 samples in front of the last frame of the audio in front of a change. For 48000 Hz,
+    that is 0.35 ms. The list does not know whether FFmpeg converts this audio to another rate.
+  - The audio of a piece overlaps itself, and the piece ends in the last frame in front of a change. FFmpeg can
+    then fill the piece before it reads the change.
+- In MP1, MP2 and MP3, the first frame behind a change of the rate still gets the old rate. So the audio behind
+  it is up to 27 ms from its place, up to the next gap. When the rate rises, an export without video is longer
+  by this time (measurement 18).
+- A source also gets the graphs in front when a range holds only a few packets on one side of a gap. The samples
+  are the same (measurement 4).
 - An FLV piece that ends less than 1 s in front of the last audio of its file gets the graph in front. The
   samples are the same (measurement 4).
 - A change of the rate alone can stay unseen when the read holds less than about 1 s of audio in the other rate.
   With 0.64 s of audio in a packet, that is about 1.5 s. The ranges are longer than the pieces. So this happens
   only in a very short part, next to a gap, or near an end of the audio or of an FLV slice. It can also happen
-  in a file with more than 0.7 s between two timestamps. Lost frames or much jitter can hide a change too
-  (measurement 6).
+  in a file with more than 0.7 s between two timestamps. Lost frames, much jitter, or timestamps that go more
+  than 1 % too fast can hide a change too. So can frames of about 5 ms or less when the timestamps are whole
+  milliseconds (measurement 6).
 - A part in another rate can also lie between two gaps or two changes of the layout. The rule then needs three
   complete steps inside the part, or four when they last less than 1 s. With 0.64 s of audio in a packet, a part
   of up to 2.5 s can stay unseen. Then the output is wrong, as before (measurement 6).

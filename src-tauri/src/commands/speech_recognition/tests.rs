@@ -1,9 +1,10 @@
 use super::*;
 use crate::commands::export::tests::{
     check_in_two_steps, check_until_stopped, each_report, first_packet_unread, no_audio_gaps,
-    sample_preset, sample_probe_with_a_missed_audio_start, sample_rate_not_read, slash_graph_file,
-    TestDirectory,
+    no_front_graphs, sample_preset, sample_probe_with_a_missed_audio_start, sample_rate_not_read,
+    slash_graph_file, TestDirectory,
 };
+use crate::ffmpeg::export::front_graph::probe_front_graphs;
 use crate::ffmpeg::export::graph_file::AUDIO_GRAPH_FILE;
 use crate::ffmpeg::ExecutableOrigin;
 use crate::speech::apple::probe::{LocaleState, ProbeReport};
@@ -489,6 +490,7 @@ fn prepare(
             preview_windows: &PreviewWindows::default(),
             stage: &PreparationStageCell::default(),
             graph_file: &slash_graph_file,
+            front_graph: &no_front_graphs,
         },
         |_| {
             Ok(FfmpegPaths {
@@ -689,6 +691,7 @@ fn a_source_preset_checks_the_count_of_the_plan_and_fails_a_wav_of_another_count
             preview_windows: &PreviewWindows::default(),
             stage: &PreparationStageCell::default(),
             graph_file: &slash_graph_file,
+            front_graph: &no_front_graphs,
         },
         |_| {
             Ok(FfmpegPaths {
@@ -983,6 +986,7 @@ fn a_real_recognition_with_each_engine() {
                 preview_windows: &PreviewWindows::default(),
                 stage: &PreparationStageCell::default(),
                 graph_file: &probe_graph_file_option,
+                front_graph: &probe_front_graphs,
             },
             |_| {
                 Ok(FfmpegPaths {

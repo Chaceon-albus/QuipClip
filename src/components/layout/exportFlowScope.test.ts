@@ -1147,9 +1147,9 @@ describe("the readers of a list (ADR 067)", () => {
   });
 
   it("opens a small list when the whole timeline passes the limit of the input runs", async () => {
-    // 43 segments from a1 into b1 repeat two ranges: 86 parts that need 86 runs.
+    // 42 segments from a1 into b1 repeat two ranges: 84 parts that need 84 runs.
     loadSequence(
-      Array.from({ length: 43 }, (_, index) =>
+      Array.from({ length: 42 }, (_, index) =>
         anchored(`s${index}`, "a1", "100", "b1", "1000"),
       ),
     );
@@ -1157,18 +1157,18 @@ describe("the readers of a list (ADR 067)", () => {
     expect(await runExportFlow(whole.options)).toBe(false);
     expect(whole.exportStore.getState().error).toMatchObject({
       code: "piecesOutOfOrder",
-      inputLimit: 85,
+      inputLimit: 83,
     });
     const small = harness();
     expect(await runExportFlow({ ...small.options, scope: listOf(["s0", "s1"]) })).toBe(
       true,
     );
     const large = harness();
-    const all = Array.from({ length: 43 }, (_, index) => `s${index}`);
+    const all = Array.from({ length: 42 }, (_, index) => `s${index}`);
     expect(await runExportFlow({ ...large.options, scope: listOf(all) })).toBe(false);
     expect(large.exportStore.getState().error).toMatchObject({
       code: "piecesOutOfOrder",
-      inputLimit: 85,
+      inputLimit: 83,
     });
   });
 });

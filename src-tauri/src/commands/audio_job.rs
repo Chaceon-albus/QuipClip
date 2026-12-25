@@ -11,8 +11,9 @@
 //!   of ADR 055, the graph file and the command of the process that writes the audio.
 
 use super::export::{
-    prepare_plan_with, write_graph, ExportCommandError, GraphFileProbe, PlanPreparation, PlanScope,
-    PreparationStage, PreparationStageCell, PreparedPlan,
+    prepare_plan_with, probe_failure, settle_front_graphs, write_graph, ExportCommandError,
+    FrontGraphProbe, FrontGraphStep, GraphFileProbe, PlanPreparation, PlanScope, PreparationStage,
+    PreparationStageCell, PreparedPlan,
 };
 use crate::app_cache::work::WorkDirectory;
 use crate::ffmpeg::export::graph_file::{GraphFile, AUDIO_GRAPH_FILE};
@@ -210,6 +211,7 @@ pub(super) struct AudioPreparation<'a> {
     pub(super) preview_windows: &'a PreviewWindows,
     pub(super) stage: &'a PreparationStageCell,
     pub(super) graph_file: &'a GraphFileProbe<'a>,
+    pub(super) front_graph: &'a FrontGraphProbe<'a>,
 }
 
 /// What a job runs after the preparation of the audio of an export.
@@ -231,12 +233,15 @@ pub(super) struct PreparedAudio {
 /// Do every step that a job needs before the process that writes the audio starts.
 ///
 /// The steps up to the plan are the steps of an export, with no destination
-/// ([`prepare_plan_with`]). Then the option probe of ADR 055, the graph file, and the command,
-/// which [`check_command_line`] checks as the export checks its commands:
+/// ([`prepare_plan_with`]). Then the option probe of ADR 055, the graphs in front of the inputs
+/// ([`settle_front_graphs`]), the graph file, and the command, which [`check_command_line`] checks
+/// as the export checks its commands:
 ///
 /// - With video, the audio process of ADR 043, with its graph and its command.
 /// - Without video, the graph of the one process, with `[a]` mapped to the WAV output of the
-///   audio process ([`build_measurement_arguments_at`]).
+///   audio process ([`build_measurement_arguments_at`]). The graph of an export to `libmp3lame`
+///   can name another layout
+///   ([`build_measurement_arguments`](crate::ffmpeg::export::build_measurement_arguments)).
 ///
 /// `sample_rate` adds the output option `-ar` to the WAV output ([`build_audio_arguments_at`]).
 /// With video and no piece that reads an audio stream, or with no audio, the preparation stops
@@ -266,11 +271,13 @@ where
         preview_windows,
         stage,
         graph_file,
+        front_graph,
     } = preparation;
     let canceled = || cancel.load(Ordering::SeqCst);
     let PreparedPlan {
-        plan,
+        mut plan,
         inputs,
+        format_changes,
         executables,
         work,
     } = prepare_plan_with(
@@ -304,16 +311,24 @@ where
 
     // Before the option probe of ADR 055. The probe gives the answer that it keeps for this binary
     // with no process, or runs at most two attempts, each with the time limit `PROBE_TIMEOUT` of
-    // 10 s.
+    // 10 s. The probe of ADR 098 behind it runs at most one more.
     if canceled() {
         return Err(ExportCommandError::new(ExportErrorCode::Canceled));
     }
     stage.enter(PreparationStage::GraphFile);
-    let option =
-        graph_file(&executables.ffmpeg, &work, cancel).map_err(|error| match error.detail {
-            Some(detail) => ExportCommandError::with_detail(error.code, detail),
-            None => ExportCommandError::new(error.code),
-        })?;
+    let option = graph_file(&executables.ffmpeg, &work, cancel).map_err(probe_failure)?;
+    settle_front_graphs(
+        FrontGraphStep {
+            probe: front_graph,
+            ffmpeg: &executables.ffmpeg,
+            option,
+            work: &work,
+            inputs: &inputs,
+            format_changes,
+            cancel,
+        },
+        &mut plan,
+    )?;
     stage.enter(PreparationStage::Arguments);
     let file = GraphFile {
         option,

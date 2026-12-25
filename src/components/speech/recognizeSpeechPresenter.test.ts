@@ -219,6 +219,7 @@ describe("the catalog keys of the dialog", () => {
       "invalidSources",
       "invalidSegmentCount",
       "audioGapTooLong",
+      "audioFormatChangeUnsupported",
       "ffmpegProcessFailed",
       "commandExecutionFailed",
       "workDirectoryUnavailable",
@@ -229,7 +230,12 @@ describe("the catalog keys of the dialog", () => {
     ] as const) {
       expect(RECOGNITION_ERROR_KEYS[code]).toBe(`speechRecognitionError.${code}`);
     }
-    expect(en.speechRecognitionError.audioGapTooLong).not.toContain("only the video");
+    for (const code of ["audioGapTooLong", "audioFormatChangeUnsupported"] as const) {
+      expect(en.exportError[code]).toContain("only the video");
+      expect(en.speechRecognitionError[code]).not.toContain("only the video");
+      expect(zhCN.exportError[code]).toContain("只导出视频");
+      expect(zhCN.speechRecognitionError[code]).not.toContain("导出");
+    }
   });
 
   it("name no marked segment and no export preset: a recognition reads one whole video (ADR 091)", () => {
@@ -281,6 +287,12 @@ describe("the catalog keys of the dialog", () => {
     expect(zhCN.speechRecognitionError.audioGapTooLong).toBe(
       "此视频的音频中有过多较长的中断。因此 QuipClip 无法识别此视频。",
     );
+    // The first FFmpeg that can filter audio whose format changes (ADR 098).
+    for (const catalog of [en, zhCN]) {
+      for (const texts of [catalog.exportError, catalog.speechRecognitionError]) {
+        expect(texts.audioFormatChangeUnsupported).toContain(" FFmpeg 7.1 ");
+      }
+    }
   });
 
   it("translate in each language of the interface", async () => {

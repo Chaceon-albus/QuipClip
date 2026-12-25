@@ -24,7 +24,8 @@
 //! - Every audio chain **pins its input link to the source's own sample rate** with an
 //!   `aformat` in front of `atrim`. This one looks redundant beside the `aformat` that ends
 //!   the same chain, and it is not: see [`audio_input_pin`] for the measurement, and do not
-//!   delete it.
+//!   delete it. A graph in front of the input holds the rate in its place (ADR 098): see
+//!   [`audio_source`].
 //! - The one exception to the rules of this list and the next two is a chain of an audio stream
 //!   that holds no packets. It reads no input: it generates the silence of its segment, at the
 //!   length and in the output format of every other chain. See [`audio_silence_chain`].
@@ -72,6 +73,7 @@
 //! No step here uses floating point. A frame rate renders as `num/den` (ADR 002), so an NTSC
 //! rate reaches ffmpeg as the exact `30000/1001`, never a rounded decimal.
 
+use super::front_graph::{front_graph_name, front_shift};
 use super::inputs::InputAssignment;
 use super::{
     AudioCut, ExportPlan, OutputTiming, PlannedAudio, PlannedSegment, PlannedVideo, SourceAudio,
@@ -142,10 +144,11 @@ fn video_output_format(pixel_format: &str) -> String {
 /// Every chain reads the same audio stream, or generates silence in one layout
 /// ([`audio_silence_chain`]), and renders this same filter, so every chain ends at one rate and
 /// with one layout, and `concat` still receives inputs that agree. The filter names a channel
-/// layout when the plan has one, and [`PlannedAudio::output_layout`] says when that is so.
-/// Without one, each chain keeps the layout of its stream. ADR 023 measurement 3 found that
-/// ffmpeg then converts in front of an encoder that cannot take that layout, so no filter here
-/// depends on the encoder.
+/// layout when the plan has one, and [`PlannedAudio::output_layout`] says when that is so. Without
+/// one, each chain keeps the layout that it reads: the one of its stream, or of the graph in front.
+/// ADR 023 measurement 3 found that ffmpeg then converts in front of an encoder that cannot take
+/// that layout. So this filter does not read the encoder. The plan has one encoder for which it can
+/// name another layout, here or in the graph in front (`plan::NARROW_ENCODER`).
 ///
 /// The filter spells its options by their short names: `f` for `sample_fmts`, `r` for
 /// `sample_rates`, and `cl` for `channel_layouts`. ffmpeg declares each short name as a second
@@ -662,10 +665,9 @@ fn video_splitters(plan: &ExportPlan, layout: &InputLayout) -> Vec<String> {
         .enumerate()
         .filter(|(_, input)| input.splits())
         .map(|(number, input)| {
+            let stream_index = plan.sources[input.source].video_stream_index;
             splitter_chain(
-                number,
-                plan.sources[input.source].video_stream_index,
-                "",
+                &format!("[{number}:{stream_index}]"),
                 "split",
                 "sv",
                 &input.pieces,
@@ -689,11 +691,9 @@ fn audio_splitters(plan: &ExportPlan, layout: &InputLayout) -> Vec<String> {
                 .filter(|stream| stream.reads_stream())?;
             // The rate pin goes in front of `asplit`, not on each branch behind it: this
             // chain's head *is* the input link, so one filter pins it directly. See
-            // `audio_input_pin`.
+            // `audio_source`.
             Some(splitter_chain(
-                number,
-                stream.stream_index,
-                &audio_input_pin(stream),
+                &audio_source(plan, stream, number, &input.pieces),
                 "asplit",
                 "sa",
                 &input.pieces,
@@ -704,25 +704,42 @@ fn audio_splitters(plan: &ExportPlan, layout: &InputLayout) -> Vec<String> {
 
 /// Render the `split`/`asplit` chain that feeds the chains of `pieces` from one input.
 ///
-/// `input` is the input that the splitter reads. `pin` is inserted between the input link and the
-/// splitter, already carrying its own trailing comma, or is empty. Only the audio splitter uses it,
-/// for [`audio_input_pin`]'s reason; the video link has no equivalent hazard, because ADR 014
-/// measurement 3 found the video input link time base equal to the video stream's own with or
-/// without a seek. Each output is labelled with the number of its piece.
-fn splitter_chain(
-    input: usize,
-    stream_index: u32,
-    pin: &str,
-    filter: &str,
-    label: &str,
-    pieces: &[usize],
-) -> String {
+/// `source` is the text in front of the splitter: the input link, and for audio [`audio_source`],
+/// which holds the rate too. The video link needs no such pin, because ADR 014 measurement 3 found
+/// the video input link time base equal to the video stream's own with or without a seek. Each
+/// output is labelled with the number of its piece.
+fn splitter_chain(source: &str, filter: &str, label: &str, pieces: &[usize]) -> String {
     let outputs: String = pieces
         .iter()
         .map(|piece| format!("[{label}{piece}]"))
         .collect();
     let count = pieces.len();
-    format!("[{input}:{stream_index}]{pin}{filter}={count}{outputs}")
+    format!("{source}{filter}={count}{outputs}")
+}
+
+/// Render what stands in front of the first filter that reads the audio of the input `number`,
+/// whose source has the audio `stream`. `pieces` holds the pieces of the input.
+///
+/// That is the input link with its rate pin ([`audio_input_pin`]). When the source has graphs in
+/// front of its inputs, it is the output of the one in front of this input. That graph already
+/// gives the audio at the rate of the source, with one tick for each sample (ADR 098,
+/// [`super::front_graph`]). When a piece of the input starts in front of zero, that graph moves all
+/// times up, and an `asetpts` here moves them back down ([`front_shift`]).
+fn audio_source(
+    plan: &ExportPlan,
+    stream: &SourceAudio,
+    number: usize,
+    pieces: &[usize],
+) -> String {
+    if stream.front.is_none() {
+        let pin = audio_input_pin(stream);
+        return format!("[{number}:{}]{pin}", stream.stream_index);
+    }
+    let name = front_graph_name(number);
+    match front_shift(plan, pieces) {
+        0 => format!("[{name}]"),
+        shift => format!("[{name}]asetpts=PTS-{shift},"),
+    }
 }
 
 /// Render the `aformat` that holds an audio **input** link at the source's own sample rate,
@@ -980,12 +997,12 @@ impl ChainEnd {
     }
 }
 
-/// Render one segment's audio chain, from its input link to its `[a<index>]` output label:
+/// Render one segment's audio chain, from `source` to its `[a<index>]` output label:
 /// the cut, the timestamp reset, the gap fill, the end that `end` names, and the output
 /// format. With `cuts` ([`PlannedSegment::audio_cuts`]), [`cut_audio_chain`] renders it.
 ///
-/// When its input feeds this segment alone, this chain starts at the input link, so it carries
-/// [`audio_input_pin`] itself. When its input feeds several segments, it starts behind `asplit`,
+/// When its input feeds this segment alone, `source` is [`audio_source`], so this chain carries
+/// the rate pin itself. When its input feeds several segments, `source` is an output of `asplit`,
 /// and the splitter chain already pinned the one input link they share; repeating the pin
 /// here would only add a filter for each segment.
 ///
@@ -1034,20 +1051,12 @@ impl ChainEnd {
 fn audio_chain(
     audio: &PlannedAudio,
     stream: &SourceAudio,
-    input: Option<usize>,
+    source: &str,
     index: usize,
     ticks: (i64, i64),
     cuts: &[AudioCut],
     end: ChainEnd,
 ) -> String {
-    let source = match input {
-        Some(input) => format!(
-            "[{input}:{}]{}",
-            stream.stream_index,
-            audio_input_pin(stream)
-        ),
-        None => format!("[sa{index}]"),
-    };
     let (in_tick, out_tick) = ticks;
     let head = format!("{source}atrim=start_pts={in_tick}:end_pts={out_tick}");
     if !cuts.is_empty() {
@@ -1074,9 +1083,9 @@ fn audio_chain(
 ///
 /// The fill ([`audio_gap_fill`]) makes all of the silence of a gap at once, and FFmpeg holds it in
 /// memory: 535 MiB for a gap of 600 s in 48000 Hz stereo. So the timestamps take each cut out of
-/// the timeline in front of the fill ([`audio_offset`]), and the fill makes a silence of about 0.5
-/// s for the gap. Behind the fill, `asplit` and one `atrim` for each part split the audio in the
-/// middle of that silence. The `apad` of a part puts the silence of the cut behind it back. It
+/// the timeline in front of the fill ([`audio_offset`]), and the fill makes a short silence for the
+/// gap ([`AudioCut`]). Behind the fill, `asplit` and one `atrim` for each part split the audio
+/// inside that silence. The `apad` of a part puts the silence of the cut behind it back. It
 /// writes one frame when the next filter asks for one, so the same gap took 27 MiB, and the samples
 /// were the same (ADR 096 measurements 1 and 2).
 ///
@@ -1220,15 +1229,14 @@ fn piece_audio_chain(
     match plan.sources[segment.source].audio.as_ref() {
         Some(stream) => match &stream.silence_layout {
             Some(silence) => audio_silence_chain(audio, stream.sample_rate, silence, index, ticks),
-            None => audio_chain(
-                audio,
-                stream,
-                layout.direct_input(index),
-                index,
-                ticks,
-                &segment.audio_cuts,
-                end,
-            ),
+            None => {
+                let source = match layout.direct_input(index) {
+                    Some(input) => audio_source(plan, stream, input, &layout.inputs[input].pieces),
+                    None => format!("[sa{index}]"),
+                };
+                let cuts = &segment.audio_cuts;
+                audio_chain(audio, stream, &source, index, ticks, cuts, end)
+            }
         },
         None => audio_silence_chain(
             audio,
@@ -1417,6 +1425,8 @@ mod tests {
             stream_index,
             sample_rate,
             silence_layout: None,
+            front: None,
+            drops_calculated_times: false,
         }
     }
 
@@ -2437,6 +2447,7 @@ mod tests {
             format_names: vec!["mov,mp4,m4a,3gp,3g2,mj2".to_owned()],
             format_long_name: None,
             format_start_time: None,
+            format_end_time: None,
             video_codec: "h264".to_owned(),
             video_profile: None,
             pixel_format: None,
@@ -2465,6 +2476,7 @@ mod tests {
                 channel_layout: None,
                 reported_packets: None,
                 holds_no_packets: false,
+                time_base: None,
             }),
             audio_streams: Vec::new(),
             audio_stream_probes: Vec::new(),

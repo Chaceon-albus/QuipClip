@@ -152,6 +152,8 @@ export const RECOGNITION_ERROR_KEYS: Readonly<Record<RecognitionErrorCode, strin
   commandExecutionFailed: "speechRecognitionError.commandExecutionFailed",
   workDirectoryUnavailable: "speechRecognitionError.workDirectoryUnavailable",
   graphFileUnsupported: "exportError.graphFileUnsupported",
+  // The export text names the marked segments and offers an export of the video only.
+  audioFormatChangeUnsupported: "speechRecognitionError.audioFormatChangeUnsupported",
   // The export text names the order of the segments. The limit is a count of inputs.
   piecesOutOfOrder: "speechRecognitionError.piecesOutOfOrder",
   tooManySources: "speechRecognitionError.tooManySources",

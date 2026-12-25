@@ -72,6 +72,9 @@ pub fn head_name(number: usize) -> String {
 pub struct InputSlice {
     /// The byte offset of the tag that the slice starts at.
     pub offset: u64,
+    /// The decoding time of the keyframe that the slice starts at, in milliseconds, or `None` when
+    /// the slice starts at the first frame of the file. All slices with one offset have one time.
+    pub start_ms: Option<i64>,
     /// The file name of the head in the work directory of the export, where FFmpeg runs. Several
     /// slices can share one head.
     pub head_name: String,
@@ -160,6 +163,7 @@ impl FlvInput {
     pub(crate) fn with_one_head(number: usize, source_size: u64, offsets: &[u64]) -> Self {
         let slices = offsets.iter().map(|&offset| InputSlice {
             offset,
+            start_ms: None,
             head_name: head_name(number),
             other_audio_config: false,
         });
@@ -332,7 +336,7 @@ pub fn locate_flv_input(
     // A locate records what it reads, and the table can then answer the next one without a read. So
     // the order of the locates decides which configurations they pass. It is the order of the
     // times, and not the order of the inputs.
-    let mut offset_at: BTreeMap<i64, u64> = BTreeMap::new();
+    let mut start_at: BTreeMap<i64, (u64, Option<i64>)> = BTreeMap::new();
     for target in targets.iter().copied().collect::<BTreeSet<i64>>() {
         let (located, _) = source
             .locate(target, request.cancel.clone())
@@ -344,15 +348,17 @@ pub fn locate_flv_input(
         } else {
             located.keyframe.offset
         };
-        offset_at.insert(target, offset);
+        let start_ms = (offset != first_frame).then_some(located.keyframe.dts);
+        start_at.insert(target, (offset, start_ms));
     }
-    let offsets: Vec<u64> = targets.iter().map(|target| offset_at[target]).collect();
+    let slice_starts: Vec<(u64, Option<i64>)> =
+        targets.iter().map(|target| start_at[target]).collect();
     // The table learned from the locates. The preview reads it too.
     save_table(&source, &cache);
     if source.non_monotonic() {
         return Err(FlvInputFallback::NonMonotonic);
     }
-    if offsets.is_empty() {
+    if slice_starts.is_empty() {
         return Err(FlvInputFallback::NotFlv);
     }
     // The slices end at the last complete tag, as the windows of the preview do. A recording that
@@ -363,20 +369,20 @@ pub fn locate_flv_input(
         .map_err(unreadable)?;
     // Damage near the end can stop the walk to the last tag in front of a slice start, and
     // FFmpeg cannot open a slice that starts at or after its end.
-    if offsets.iter().any(|offset| *offset >= end) {
+    if slice_starts.iter().any(|(offset, _)| *offset >= end) {
         return Err(FlvInputFallback::Unreadable(
             "a slice starts after the last whole tag that the reader found".to_owned(),
         ));
     }
     let mut kinds = vec![TagKind::Video];
     kinds.extend(request.probe.audio.as_ref().map(|_| TagKind::Audio));
-    let starts = offsets.iter().copied().collect();
+    let starts = slice_starts.iter().map(|(offset, _)| *offset).collect();
     let behind = source
         .configs_behind(&starts, &kinds, request.cancel.clone())
         .map_err(unreadable)?;
     // The walks behind the starts can pass a configuration that the locates did not pass.
     save_table(&source, &cache);
-    let (heads, slices) = make_heads(request, &source, &behind, &offsets)?;
+    let (heads, slices) = make_heads(request, &source, &behind, &slice_starts)?;
     Ok(LocatedFlvInput {
         input: FlvInput {
             source_size: end,
@@ -457,8 +463,9 @@ impl LocatedFlvInput {
         request: &FlvInputRequest<'_>,
     ) -> Result<BTreeSet<u64>, FlvInputFallback> {
         let slices = self.input.slices.iter();
-        let offsets: Vec<u64> = slices.map(|slice| slice.offset).collect();
-        let (heads, slices) = make_heads(request, &self.source, &self.behind, &offsets)?;
+        let starts: Vec<(u64, Option<i64>)> =
+            slices.map(|slice| (slice.offset, slice.start_ms)).collect();
+        let (heads, slices) = make_heads(request, &self.source, &self.behind, &starts)?;
         let changed = heads
             .iter()
             .filter(|(offset, head)| {
@@ -482,14 +489,15 @@ fn save_table(source: &FlvSource, cache: &SourceCache) {
 }
 
 /// Write the head of each slice of `source` from the configurations that the reader knows and those
-/// in `behind`, which holds an entry for each start in `offsets`. `offsets` holds the start of the
-/// slice of each input of the source, in the order of the inputs. The answer is the heads, and the
-/// slice of each input (ADR 098).
+/// in `behind`, which holds an entry for each offset in `starts`. `starts` holds the
+/// [`InputSlice::offset`] and the [`InputSlice::start_ms`] of the slice of each input of the
+/// source, in the order of the inputs. The answer is the heads, and the slice of each input (ADR
+/// 098).
 fn make_heads(
     request: &FlvInputRequest<'_>,
     source: &FlvSource,
     behind: &ConfigsBehind,
-    offsets: &[u64],
+    starts: &[(u64, Option<i64>)],
 ) -> Result<(BTreeMap<u64, SliceHead>, Vec<InputSlice>), FlvInputFallback> {
     let SliceHeads {
         by_offset: heads,
@@ -502,6 +510,7 @@ fn make_heads(
         return Err(FlvInputFallback::StreamOrder);
     }
 
+    let start_ms: BTreeMap<u64, Option<i64>> = starts.iter().copied().collect();
     // The map gives the slices in the order of their offsets.
     let mut files: Vec<(String, &SliceHead)> = Vec::new();
     let mut slice_at: BTreeMap<u64, InputSlice> = BTreeMap::new();
@@ -520,6 +529,7 @@ fn make_heads(
         };
         let slice = InputSlice {
             offset,
+            start_ms: start_ms[&offset],
             head_name,
             other_audio_config: head
                 .audio_config()
@@ -545,7 +555,7 @@ fn make_heads(
             .write(&name, &head.bytes)
             .map_err(|error| FlvInputFallback::HeadNotWritten(error.to_string()))?;
     }
-    let slices = offsets.iter().map(|offset| slice_at[offset].clone());
+    let slices = starts.iter().map(|(offset, _)| slice_at[offset].clone());
     let slices = slices.collect();
     Ok((heads, slices))
 }
@@ -603,6 +613,7 @@ mod tests {
             format_names: vec!["flv".to_owned()],
             format_long_name: None,
             format_start_time: None,
+            format_end_time: None,
             video_codec: "h264".to_owned(),
             video_profile: None,
             pixel_format: None,
@@ -628,6 +639,7 @@ mod tests {
                 channel_layout: None,
                 reported_packets: None,
                 holds_no_packets: false,
+                time_base: None,
                 start_time: None,
                 duration: None,
                 tagged_end: None,
@@ -704,14 +716,15 @@ mod tests {
         )
         .unwrap();
         let key = |pts: i64| {
-            recording
-                .keyframes
-                .iter()
-                .find(|keyframe| keyframe.pts == pts)
-                .unwrap()
-                .offset
+            let mut keyframes = recording.keyframes.iter();
+            keyframes.find(|keyframe| keyframe.pts == pts).unwrap()
         };
-        assert_eq!(input.offsets(), [key(10_067), key(2_067), key(2_067)]);
+        let keys = [key(10_067), key(2_067), key(2_067)];
+        assert_eq!(input.offsets(), keys.map(|key| key.offset));
+        // The audio of a slice starts at the decoding time of its keyframe (ADR 098).
+        let starts: Vec<Option<i64>> = input.slices.iter().map(|slice| slice.start_ms).collect();
+        assert_eq!(starts, keys.map(|key| Some(key.dts)));
+        assert_ne!(keys[0].dts, keys[0].pts);
         assert_eq!(input.source_size, recording.bytes.len() as u64);
         assert_eq!(input.head_names(), ["h3.flv"; 3]);
         assert_eq!(
@@ -934,6 +947,8 @@ mod tests {
         .unwrap();
         assert_eq!(input.offsets(), [recording.first_frame_offset]);
         assert_eq!(input.first_frame_offset, recording.first_frame_offset);
+        // The audio of this slice starts with the file, and not at the keyframe.
+        assert_eq!(input.slices[0].start_ms, None);
     }
 
     #[test]

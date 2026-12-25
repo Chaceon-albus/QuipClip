@@ -103,6 +103,14 @@ pub struct MediaProbe {
     /// container as if it started at zero, and an export can silently drop frames from the
     /// start of a segment when the real start time was not zero.
     pub format_start_time: Option<Rational>,
+    /// The end of the container in seconds on its own timeline: `format.duration` behind
+    /// [`Self::format_start_time`], or behind 0 without one. `None` when ffprobe reports no length.
+    ///
+    /// Some containers, such as Matroska and FLV, report their end there and not their length. For
+    /// a file that starts behind 0, this time is then behind the real end. Only
+    /// [`Self::audio_end`] reads it, and it is not on the import wire.
+    #[serde(skip)]
+    pub format_end_time: Option<Rational>,
     pub video_codec: String,
     pub video_profile: Option<String>,
     pub pixel_format: Option<String>,
@@ -167,6 +175,24 @@ impl MediaProbe {
             .clone();
         self.audio = Some(chosen);
         self.audio.as_ref()
+    }
+
+    /// The time in seconds behind which the file holds no audio of the stream of [`Self::audio`],
+    /// or `None` when its audio can always go on (ADR 098).
+    ///
+    /// It is the end of the stream, or the one of the container for a stream without a length. The
+    /// length of an FLV comes from its metadata, which can be wrong, so its audio can always go on.
+    #[must_use]
+    pub fn audio_end(&self) -> Option<Rational> {
+        if self.format_names.iter().any(|name| name == "flv") {
+            return None;
+        }
+        let audio = self.audio.as_ref()?;
+        let of_stream = audio
+            .start_time
+            .zip(audio.duration)
+            .and_then(|(start, length)| start.add(length));
+        of_stream.or(self.format_end_time)
     }
 }
 
@@ -238,6 +264,15 @@ pub struct AudioProbe {
     /// of the whole rest of the file in memory (ADR 014 measurement 26).
     #[serde(skip)]
     pub holds_no_packets: bool,
+    /// The time base of this stream: the unit of the times of its packets, in seconds. `None` when
+    /// ffprobe reports none.
+    ///
+    /// The pictures can have another one ([`MediaProbe::video_time_base`]), for example in an MP4.
+    /// Only the refusal of a job with an FFmpeg before version 7.1 reads this field
+    /// ([`super::export::front_graph::format_changes_in_inputs`], ADR 098). It is not on the import
+    /// wire.
+    #[serde(skip)]
+    pub time_base: Option<Rational>,
     /// The time of the first sample of this stream, in seconds on the timeline of the container,
     /// or `None` when ffprobe reports none.
     ///
@@ -247,12 +282,11 @@ pub struct AudioProbe {
     /// its video, such as a recording that opened the microphone late, has a value above the
     /// video's start here.
     ///
-    /// The export reads this only to find the silence that its segments need in front of the first
-    /// sample, and only when [`probe_audio_gaps`] failed or found no frame (ADR 096).
-    /// [`Self::duration`] decided, with this, whether the segments took their audio from a second
-    /// input, until the audio of an export with video got its own process (ADR 043). No decision
-    /// reads the length now. Neither is an edit boundary (ADR 002), and neither is on the import
-    /// wire: the interface does not read them.
+    /// The export reads this to find the silence that its segments need in front of the first
+    /// sample, but only when [`probe_audio_gaps`] failed or found no frame (ADR 096). With
+    /// [`Self::duration`], it also tells whether the audio can go on behind the read of the frames
+    /// ([`MediaProbe::audio_end`], ADR 098). Neither is an edit boundary (ADR 002), and neither is
+    /// on the import wire: the interface does not read them.
     ///
     /// ffprobe can report the start of the container here when the audio starts more than about
     /// 5 s into a Matroska, MPEG-TS or MPEG-PS file. An export that writes audio therefore
@@ -1405,6 +1439,10 @@ pub struct AudioGapRead<'a> {
     /// The ranges whose frames the gaps, the end and the longest frame count, in the same form. A
     /// frame counts when it reaches into one of them ([`CountedRanges`]).
     pub counted: &'a [(Option<Rational>, Rational)],
+    /// The last Out point of each input of the export, in seconds, in any order. Each one lies in
+    /// a range of [`Self::ranges`]. The list of the formats measures the audio behind them
+    /// ([`super::audio_formats::has_open_end`]).
+    pub input_ends: &'a [Rational],
     /// The longest gap that the answer leaves out. The frames on the two sides of a shorter gap
     /// join.
     pub min_gap: Rational,
@@ -1476,7 +1514,7 @@ pub fn probe_audio_gaps(
     let runs = joined_slices(read.ranges, read.flv.map(|(flv, _)| flv))
         .into_iter()
         .enumerate()
-        .map(|(range, (start, end, slice))| {
+        .map(|(range, (joined_start, end, slice))| {
             let input = match (read.flv, slice) {
                 (Some((flv, work_directory)), Some(slice)) => flv
                     .preparation_url(slice, work_directory, media_path)
@@ -1484,11 +1522,15 @@ pub fn probe_audio_gaps(
                 _ => media_path.as_os_str().to_owned(),
             };
             // A slice starts at the keyframe in front of the range, and FFmpeg reads it from there.
-            let start = start.filter(|_| slice.is_none());
+            let start = joined_start.filter(|_| slice.is_none());
+            let inside =
+                |out: &Rational| joined_start.is_none_or(|from| from <= *out) && *out <= end;
             Some(RangeRun {
                 range,
                 interval: read_interval_argument((start, end))?,
                 input,
+                end,
+                input_ends: read.input_ends.iter().copied().filter(inside).collect(),
             })
         })
         .collect::<Option<Vec<RangeRun>>>()
@@ -1504,7 +1546,10 @@ pub fn probe_audio_gaps(
                 stderr: Vec::new(),
             });
         }
-        let fold = FrameFold::new(read.sample_rate, read.min_gap, counted.clone())
+        let formats = FormatFold::new(read.sample_rate, run.end, &run.input_ends)
+            .ok_or_else(time_out_of_range)
+            .map_err(unreadable_frames)?;
+        let fold = FrameFold::new(read.sample_rate, read.min_gap, counted.clone(), formats)
             .map_err(unreadable_frames)?;
         // The ranges of the runs are those of `joined_ranges`, which the check has too.
         let check = read.check.run_of(run.range);
@@ -1535,12 +1580,15 @@ struct RangeRun {
     /// The value of `-read_intervals`.
     interval: String,
     input: OsString,
+    /// The end of the range, and the last Out point of each input whose range this is.
+    end: Rational,
+    input_ends: Vec<Rational>,
 }
 
 /// The most runs of [`probe_audio_gaps`] that work at the same time.
 ///
 /// Many runs read the audio of one short range, so their time is mostly the start of the process.
-/// With 85 ranges, eight runs at a time need about 11 rounds, which is a few seconds even where a
+/// With 83 ranges, eight runs at a time need about 11 rounds, which is a few seconds even where a
 /// start takes 300 ms, far inside [`PROBE_TIMEOUT`]. The count is chosen for the start of the
 /// processes, not for the reads: on a network share, eight reads at a time can each be slower. The
 /// ranges of two runs do not overlap, and a file in which each run would read from the start has
@@ -2207,6 +2255,7 @@ impl FrameFold {
         sample_rate: u32,
         min_gap: Rational,
         counted: CountedRanges,
+        formats: FormatFold,
     ) -> Result<Self, ProbeParseError> {
         if sample_rate == 0 {
             return Err(invalid_frames("the sample rate is 0"));
@@ -2215,7 +2264,7 @@ impl FrameFold {
             sample_rate,
             counted,
             found: FrameStretches::new(min_gap),
-            formats: FormatFold::new(sample_rate),
+            formats,
             end_in_front: None,
             unplaced: Vec::new(),
             unplaced_length: zero_seconds(),
@@ -2307,7 +2356,7 @@ impl FrameFold {
             // Frames without a timestamp and nothing behind them have no place.
             formats: match self.end_in_front {
                 Some(_) => self.formats.finish()?,
-                None => RangeFormats::default(),
+                None => self.formats.finish_without_a_place(),
             },
         })
     }
@@ -2855,6 +2904,8 @@ fn normalize(raw: RawProbe) -> Result<MediaProbe, ProbeDataError> {
         });
     let format_start_time =
         parse_format_start_time(format.and_then(|value| value.start_time.as_deref()));
+    let format_end_time = parse_decimal_seconds(format.and_then(|value| value.duration.as_deref()))
+        .and_then(|length| length.add(format_start_time.unwrap_or_else(zero_seconds)));
     let approximate_duration_seconds = approximate_duration(
         video.duration.as_deref(),
         format.and_then(|value| value.duration.as_deref()),
@@ -2872,6 +2923,7 @@ fn normalize(raw: RawProbe) -> Result<MediaProbe, ProbeDataError> {
         format_names,
         format_long_name: format.and_then(|value| value.format_long_name.clone()),
         format_start_time,
+        format_end_time,
         video_codec,
         video_profile: video.profile.clone(),
         pixel_format: video.pix_fmt.clone(),
@@ -3034,6 +3086,7 @@ fn normalize_audio_with(raw: &RawStream, strict: bool) -> Result<AudioProbe, Pro
         .flatten()
         .and_then(|count| u64::try_from(count).ok()),
         holds_no_packets: false,
+        time_base: audio_time_base(raw),
         start_time,
         duration: audio_duration(raw, start_time, tagged_end),
         tagged_end,
@@ -3052,9 +3105,13 @@ fn audio_time_base(raw: &RawStream) -> Option<Rational> {
 /// `start_time`.
 ///
 /// A value that does not parse reads as unknown and never fails the probe. The import needs the
-/// video stream only. The export takes the start of the audio from here only when its read of the
-/// frames found none, for the cut of a long silence at an In point (`export::plan::long_gaps`). It
-/// is no edit point, so a malformed audio field must not refuse a file that imported before.
+/// video stream only. The export uses the value in two places:
+///
+/// - The cut of a long silence at an In point takes the start of the audio from here only when the
+///   read of the frames found none (`export::plan::long_gaps`).
+/// - [`MediaProbe::audio_end`] adds the length of the stream to it, for each source.
+///
+/// It is no edit point, so a malformed audio field must not refuse a file that imported before.
 fn audio_start_time(raw: &RawStream) -> Option<Rational> {
     let exact = parse_optional_i64_value(raw.start_pts.as_ref(), "streams.audio.start_pts")
         .ok()
@@ -4169,6 +4226,10 @@ mod tests {
         assert_eq!(probe.audio.as_ref().unwrap().index, 1);
         // The preferred stream has the same full probe in the list as in `audio`.
         assert_eq!(probe.audio_stream_probes[0], probe.audio.clone().unwrap());
+        // Each stream has its own time base, which is not the one of the pictures.
+        let time_base = |probe: &MediaProbe| probe.audio.as_ref().unwrap().time_base;
+        assert_eq!(time_base(&probe), Rational::new(1, 48_000));
+        assert_ne!(Some(probe.video_time_base), Rational::new(1, 48_000));
 
         // No stream 9: nothing changes.
         assert_eq!(probe.take_audio_stream(9), None);
@@ -4176,6 +4237,7 @@ mod tests {
 
         let chosen = probe.take_audio_stream(2).cloned().unwrap();
         assert_eq!(probe.audio.as_ref(), Some(&chosen));
+        assert_eq!(time_base(&probe), Rational::new(1, 44_100));
         assert_eq!(chosen.codec.as_deref(), Some("opus"));
         assert_eq!(chosen.sample_rate, Some(44_100));
         assert_eq!(chosen.channels, Some(1));
@@ -4185,6 +4247,29 @@ mod tests {
         assert_eq!(chosen.tagged_end, Rational::new(4, 1));
         // The list of the page does not change.
         assert_eq!(probe.audio_streams.len(), 2);
+    }
+
+    #[test]
+    fn an_audio_stream_without_a_positive_time_base_has_none() {
+        for text in [
+            Some("1/0"),
+            Some("0/1"),
+            Some("-1/48000"),
+            Some("fast"),
+            None,
+        ] {
+            let mut value = base_probe();
+            let mut stream = serde_json::json!({
+                "index": 1, "codec_type": "audio", "codec_name": "aac", "sample_rate": "48000",
+                "channels": 2, "disposition": {"default": 1, "attached_pic": 0}
+            });
+            if let Some(text) = text {
+                stream["time_base"] = text.into();
+            }
+            value["streams"].as_array_mut().unwrap().push(stream);
+            let probe = parse_value(value).unwrap();
+            assert_eq!(probe.audio.unwrap().time_base, None, "{text:?}");
+        }
     }
 
     /// The language and the title that the list reads from an audio stream whose tags are the
@@ -4334,6 +4419,66 @@ mod tests {
         value["format"]["start_time"] = serde_json::json!("not-a-number");
         let probe = parse_value(value).unwrap();
         assert_eq!(probe.format_start_time, None);
+    }
+
+    #[test]
+    fn the_end_of_the_container_is_its_length_behind_its_start() {
+        for (start, length, end) in [
+            (Some("9.5"), Some("60.25"), Some("69.75")),
+            (Some("-0.5"), Some("60"), Some("59.5")),
+            (None, Some("60"), Some("60")),
+            (Some("9.5"), None, None),
+            (Some("9.5"), Some("N/A"), None),
+        ] {
+            let mut value = base_probe();
+            let text = |text: Option<&str>| text.map(serde_json::Value::from).unwrap_or_default();
+            value["format"]["start_time"] = text(start);
+            value["format"]["duration"] = text(length);
+            let probe = parse_value(value).unwrap();
+            assert_eq!(
+                probe.format_end_time,
+                end.map(seconds),
+                "{start:?} {length:?}"
+            );
+            // The page does not get it.
+            let page = serde_json::to_value(&probe).unwrap();
+            assert!(page.get("formatEndTime").is_none());
+        }
+    }
+
+    #[test]
+    fn the_audio_ends_with_its_stream_or_else_with_the_container() {
+        let mut value = base_probe();
+        value["streams"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "index": 3, "codec_type": "audio", "codec_name": "aac", "sample_rate": "44100",
+                "channels": 2
+            }));
+        let mut probe = parse_value(value).unwrap();
+        probe.format_end_time = Some(seconds("70"));
+        let mut end = |format: &str, start: Option<&str>, length: Option<&str>| {
+            probe.format_names = vec![format.to_owned()];
+            let audio = probe.audio.as_mut().unwrap();
+            audio.start_time = start.map(seconds);
+            audio.duration = length.map(seconds);
+            probe.audio_end()
+        };
+        assert_eq!(
+            end("mpegts", Some("10"), Some("50.5")),
+            Some(seconds("60.5"))
+        );
+        assert_eq!(end("mpegts", None, Some("50.5")), Some(seconds("70")));
+        assert_eq!(end("matroska", Some("10"), None), Some(seconds("70")));
+        // The length in the metadata of an FLV can be wrong.
+        assert_eq!(end("flv", Some("10"), Some("50.5")), None);
+        // Without a length of the container too, and for a source without audio.
+        assert_eq!(end("mpegts", Some("10"), None), Some(seconds("70")));
+        probe.format_end_time = None;
+        assert_eq!(probe.audio_end(), None);
+        probe.audio = None;
+        assert_eq!(probe.audio_end(), None);
     }
 
     #[test]
@@ -5082,7 +5227,17 @@ mod tests {
     fn fold_at(sample_rate: u32) -> Result<FrameFold, ProbeParseError> {
         let every_time = (None, Rational::new(1_000_000_000, 1).unwrap());
         let counted = CountedRanges::new(&[every_time]).unwrap();
-        FrameFold::new(sample_rate, seconds("0.1"), counted)
+        FrameFold::new(
+            sample_rate,
+            seconds("0.1"),
+            counted,
+            formats_at(sample_rate),
+        )
+    }
+
+    /// The fold of the formats at `sample_rate` for a range that holds no last Out point.
+    fn formats_at(sample_rate: u32) -> FormatFold {
+        FormatFold::new(sample_rate, seconds("1000000"), &[]).unwrap()
     }
 
     /// What one run of the read of the audio gaps makes of the lines `csv` at `sample_rate`.
@@ -5457,7 +5612,7 @@ mod tests {
             format!("N/A,900\nN/A,900\n8,1000\n9,1500\n12,7000\n{inside}35,2000\n40,1000\n");
         let read = |csv: &str| {
             let counted = CountedRanges::new(&[(Some(seconds("20")), seconds("30"))]).unwrap();
-            let fold = FrameFold::new(1000, seconds("0.1"), counted).unwrap();
+            let fold = FrameFold::new(1000, seconds("0.1"), counted, formats_at(1000)).unwrap();
             let mut ends = Vec::new();
             let lines = frame_lines(csv);
             let run = read_frame_lines(lines.as_bytes(), fold, |end| ends.push(end)).unwrap();
@@ -5509,7 +5664,7 @@ mod tests {
         // Frames of 1 s without a timestamp, then two of 0.5 s and one of 1 s.
         let frame = |samples: u32| format!("N/A,0,fltp,{samples},2,stereo");
         let counted = CountedRanges::new(&[(Some(seconds("10998.6")), seconds("20000"))]).unwrap();
-        let mut fold = FrameFold::new(1000, seconds("0.1"), counted).unwrap();
+        let mut fold = FrameFold::new(1000, seconds("0.1"), counted, formats_at(1000)).unwrap();
         for _ in 0..10_000 {
             fold.add_line(frame(1000).as_bytes()).unwrap();
         }
@@ -5593,7 +5748,7 @@ mod tests {
     #[test]
     fn the_changes_of_the_format_of_all_runs_count_together() {
         // Each frame has another count of channels than the one in front of it.
-        let mut fold = FormatFold::new(1000);
+        let mut fold = formats_at(1000);
         for index in 0..600_000 {
             let frame = FormatFrame {
                 start: Rational::new(index, 1000).unwrap(),
@@ -5881,6 +6036,7 @@ mod tests {
         ];
         let slice = |offset: u64, head: &str| InputSlice {
             offset,
+            start_ms: None,
             head_name: head.to_owned(),
             other_audio_config: false,
         };
@@ -6044,6 +6200,7 @@ mod tests {
                 sample_rate: 1000,
                 ranges: &[range],
                 counted: &[range],
+                input_ends: &[],
                 min_gap: seconds("0.1"),
                 flv: None,
                 timeout,
@@ -6052,6 +6209,54 @@ mod tests {
             cancel,
         );
         (answer, started.elapsed())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn each_run_measures_the_audio_behind_the_last_out_points_of_its_own_range() {
+        use crate::ffmpeg::audio_formats::has_open_end;
+        // Two joined ranges. The audio of the first one goes on up to 20 s. The one of the second
+        // one stops at 108 s, or it has no frame.
+        let script = |second: &str| {
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n*' 0.999999%'*) seconds='1 19' ;;\n\
+                 *) seconds='{second}' ;;\nesac\n\
+                 [ -z \"$seconds\" ] || for at in $(seq $seconds); do\n\
+                 echo \"$at,0,fltp,1000,2,stereo\"\ndone\n"
+            )
+        };
+        let range = |start, end| (Some(seconds(start)), seconds(end));
+        let ranges = [range("95", "122"), range("1", "17"), range("5", "20")];
+        for (second, outs, open) in [
+            ("95 107", ["8", "110", "5"], [false, true]),
+            ("95 107", ["8", "106", "5"], [false, false]),
+            ("95 107", ["8", "107.5", "20"], [true, true]),
+            ("", ["8", "110", "5"], [false, true]),
+        ] {
+            let (directory, program) = fake_ffprobe(&script(second));
+            let frames = probe_audio_gaps(
+                &program,
+                &directory.path.join("source.ts"),
+                &AudioGapRead {
+                    stream_index: 1,
+                    sample_rate: 1000,
+                    ranges: &ranges,
+                    counted: &ranges,
+                    input_ends: &outs.map(seconds),
+                    min_gap: seconds("0.1"),
+                    flv: None,
+                    timeout: PROBE_TIMEOUT,
+                    check: &SourceCheck::alone(&ranges),
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let found = [0, 1].map(|range| has_open_end(&frames.formats[range..=range], None));
+            assert_eq!(found, open, "{second} {outs:?}");
+            // The file ends at the end of the second range.
+            let end = Some(seconds("122"));
+            assert!(!has_open_end(&frames.formats[1..], end));
+        }
     }
 
     #[cfg(unix)]
@@ -6209,6 +6414,7 @@ mod tests {
                         sample_rate: 1000,
                         ranges: &ranges,
                         counted: &ranges,
+                        input_ends: &[],
                         min_gap: seconds("0.1"),
                         flv: Some((&flv, &directory.path)),
                         timeout,
@@ -6246,6 +6452,7 @@ mod tests {
                 sample_rate: 1000,
                 ranges: &ranges,
                 counted: &ranges,
+                input_ends: &[],
                 min_gap: seconds("0.1"),
                 flv: Some((&flv, &directory.path)),
                 timeout: Duration::from_secs(20),
@@ -6309,6 +6516,7 @@ mod tests {
                         sample_rate: 1000,
                         ranges: &ranges,
                         counted: &ranges,
+                        input_ends: &[],
                         min_gap: seconds("0.1"),
                         flv: None,
                         timeout: PROBE_TIMEOUT,
@@ -6375,6 +6583,7 @@ mod tests {
                     sample_rate: 1000,
                     ranges: &ranges,
                     counted: &ranges,
+                    input_ends: &[],
                     min_gap: seconds("0.1"),
                     flv: None,
                     timeout,
@@ -6453,6 +6662,7 @@ mod tests {
                 sample_rate: 1000,
                 ranges: &ranges,
                 counted: &ranges,
+                input_ends: &[],
                 min_gap: seconds("0.1"),
                 flv: None,
                 timeout: limit,
@@ -7423,6 +7633,7 @@ mod tests {
                         sample_rate: 48_000,
                         ranges,
                         counted,
+                        input_ends: &[],
                         min_gap: seconds("0.1"),
                         flv: None,
                         timeout: PROBE_TIMEOUT,
@@ -7451,7 +7662,8 @@ mod tests {
                     .unwrap();
                 assert!(output.status.success());
                 let ranges = CountedRanges::new(counted).unwrap();
-                let fold = FrameFold::new(48_000, seconds("0.1"), ranges).unwrap();
+                let fold =
+                    FrameFold::new(48_000, seconds("0.1"), ranges, formats_at(48_000)).unwrap();
                 let run = read_frame_lines(&output.stdout[..], fold, |_| {}).unwrap();
                 let one_run = without_formats(answer_of(run).unwrap());
 

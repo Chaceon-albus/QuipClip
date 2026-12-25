@@ -645,6 +645,7 @@ fn probe_by_hand(source: Source) -> (PathBuf, MediaProbe) {
         ),
         reported_packets: None,
         holds_no_packets: false,
+        time_base: None,
         start_time: Some(rate(0, 1)),
         duration: Some(rate(source.seconds, 1)),
         tagged_end: None,

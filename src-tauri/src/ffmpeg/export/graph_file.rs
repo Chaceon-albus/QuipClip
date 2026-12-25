@@ -44,7 +44,7 @@ pub const PROBE_GRAPH_FILE: &str = "probe.graph";
 /// no part of `ffmpeg` that an export does not.
 pub const PROBE_GRAPH: &str = "color=s=16x16:d=0.04[v]";
 
-/// The longest time that one run of the option probe can take.
+/// The longest time that one run of a probe can take.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often a run of the option probe is polled.
@@ -101,7 +101,7 @@ impl GraphFileProbeError {
 }
 
 /// The identity of one `ffmpeg` binary: its path, size and modification time.
-type BinaryKey = (PathBuf, u64, SystemTime);
+pub(super) type BinaryKey = (PathBuf, u64, SystemTime);
 
 /// The successful answers of the probe in this process, one for each binary.
 static PROBE_MEMO: Mutex<Vec<(BinaryKey, GraphFileOption)>> = Mutex::new(Vec::new());
@@ -127,9 +127,10 @@ pub fn probe_graph_file_option(
     probe_with(ffmpeg, work, stop, &PROBE_MEMO, run_probe)
 }
 
-/// One run of the probe command: `ffmpeg` with `arguments`, in `directory`, bounded by
-/// [`PROBE_TIMEOUT`] and by `stop`.
-fn run_probe(
+/// One run of a probe command: `ffmpeg` with `arguments`, in `directory`, bounded by
+/// [`PROBE_TIMEOUT`] and by `stop`. The probe of the graphs in front uses it too
+/// ([`super::front_graph`]).
+pub(super) fn run_probe(
     ffmpeg: &Path,
     arguments: &[String],
     directory: &Path,
@@ -172,7 +173,7 @@ fn probe_arguments(option: GraphFileOption) -> Vec<String> {
 
 /// The identity of the binary at `ffmpeg`, or `None` when it has no metadata. A binary without
 /// one is probed at each export.
-fn binary_key(ffmpeg: &Path) -> Option<BinaryKey> {
+pub(super) fn binary_key(ffmpeg: &Path) -> Option<BinaryKey> {
     let metadata = std::fs::metadata(ffmpeg).ok()?;
     Some((
         ffmpeg.to_path_buf(),
@@ -287,20 +288,20 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::app_cache::work::EXPORT_WORK_DIRECTORY;
     use std::cell::RefCell;
 
     /// A temporary directory with a stand-in `ffmpeg` file and a cache for work directories.
-    struct Fixture {
+    pub(crate) struct Fixture {
         root: PathBuf,
-        ffmpeg: PathBuf,
-        work: WorkDirectory,
+        pub(crate) ffmpeg: PathBuf,
+        pub(crate) work: WorkDirectory,
     }
 
     impl Fixture {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let root = std::env::temp_dir()
                 .join(format!("quipclip-graph-file-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
@@ -318,7 +319,7 @@ mod tests {
         }
     }
 
-    fn exited(success: bool, stderr: &str) -> io::Result<CommandOutcome> {
+    pub(crate) fn exited(success: bool, stderr: &str) -> io::Result<CommandOutcome> {
         Ok(CommandOutcome {
             status: CommandStatus::Exited {
                 code: Some(if success { 0 } else { 8 }),

@@ -768,6 +768,7 @@ mod tests {
             format_names: vec!["mov".to_owned(), "mp4".to_owned()],
             format_long_name: None,
             format_start_time: None,
+            format_end_time: None,
             video_codec: "h264".to_owned(),
             video_profile: None,
             pixel_format: None,

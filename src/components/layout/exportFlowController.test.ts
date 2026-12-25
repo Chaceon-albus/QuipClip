@@ -267,14 +267,14 @@ describe("ExportFlowController", () => {
         getMedia: () => media,
         readSourceRevision,
         getSourceId: () => "source-1",
-        // 86 segments in reverse order need 86 runs, one more than an export reads.
+        // 84 segments in reverse order need 84 runs, one more than an export reads.
         getSegments: () =>
-          Array.from({ length: 86 }, (_, index) =>
+          Array.from({ length: 84 }, (_, index) =>
             createSegment(
               `s${index}`,
               "source-1",
-              String((86 - index) * 100),
-              String((86 - index) * 100 + 50),
+              String((84 - index) * 100),
+              String((84 - index) * 100 + 50),
             ),
           ),
         getSettings: () => createSettings([createPreset()]),
@@ -283,7 +283,7 @@ describe("ExportFlowController", () => {
       expect(result).toBe(false);
       expect(readSourceRevision).not.toHaveBeenCalled();
       expect(reportError).toHaveBeenCalledWith(
-        expect.objectContaining({ code: "piecesOutOfOrder", inputLimit: 85 }),
+        expect.objectContaining({ code: "piecesOutOfOrder", inputLimit: 83 }),
       );
     });
 
@@ -2283,9 +2283,9 @@ describe("ExportFlowController with several clips (ADR 052, ADR 053)", () => {
   });
 
   it("run reports piecesOutOfOrder for pieces that need more runs than an export reads", async () => {
-    // 43 segments from a1 into b1 repeat two ranges: 86 pieces that need 86 runs.
+    // 42 segments from a1 into b1 repeat two ranges: 84 pieces that need 84 runs.
     loadSequence(
-      Array.from({ length: 43 }, (_, index) =>
+      Array.from({ length: 42 }, (_, index) =>
         anchored(`s${index}`, "a1", "100", "b1", "1000"),
       ),
     );
@@ -2309,7 +2309,7 @@ describe("ExportFlowController with several clips (ADR 052, ADR 053)", () => {
     expect(result).toBe(false);
     expect(readSourceRevision).not.toHaveBeenCalled();
     expect(reportError).toHaveBeenCalledWith(
-      expect.objectContaining({ code: "piecesOutOfOrder", inputLimit: 85 }),
+      expect.objectContaining({ code: "piecesOutOfOrder", inputLimit: 83 }),
     );
   });
 
@@ -2331,9 +2331,9 @@ describe("ExportFlowController with several clips (ADR 052, ADR 053)", () => {
   }
 
   it("run reports tooManySources for more sources than an export uses", async () => {
-    // 86 sources of one piece each: 86 pieces in 86 runs too, and the limit of sources comes
+    // 84 sources of one piece each: 84 pieces in 84 runs too, and the limit of sources comes
     // first (ADR 055).
-    loadManySources(86);
+    loadManySources(84);
     const reportError = vi.fn();
     const readSourceRevision = readerOf({});
 
@@ -2354,15 +2354,15 @@ describe("ExportFlowController with several clips (ADR 052, ADR 053)", () => {
     expect(result).toBe(false);
     expect(readSourceRevision).not.toHaveBeenCalled();
     expect(reportError).toHaveBeenCalledWith(
-      expect.objectContaining({ code: "tooManySources", sourceLimit: 85 }),
+      expect.objectContaining({ code: "tooManySources", sourceLimit: 83 }),
     );
   });
 
   it("run accepts exactly as many sources as an export uses", async () => {
-    loadManySources(85);
+    loadManySources(83);
     const reportError = vi.fn();
     const revisions = Object.fromEntries(
-      Array.from({ length: 85 }, (_, index) => [
+      Array.from({ length: 83 }, (_, index) => [
         `/S${index}.mp4`,
         { size: 10, mtime: index },
       ]),

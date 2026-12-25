@@ -76,7 +76,7 @@ describe("sequence export request (ADR 052, ADR 053)", () => {
 
   it("refuses the limits of ADR 055 in the order of the backend, each with its limit", () => {
     expect(MAX_EXPORT_PIECES).toBe(256);
-    expect(MAX_EXPORT_INPUTS).toBe(85);
+    expect(MAX_EXPORT_INPUTS).toBe(83);
     expect(exportLimitError(inOrder(MAX_EXPORT_PIECES), 1)).toBeNull();
     expect(exportLimitError(inOrder(MAX_EXPORT_PIECES + 1), 1)).toMatchObject({
       code: "tooManySegments",
