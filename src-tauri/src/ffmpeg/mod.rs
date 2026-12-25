@@ -7,6 +7,7 @@ pub mod export;
 pub mod install;
 pub mod locate;
 pub mod loudness;
+pub mod pictures;
 pub mod preview;
 pub mod probe;
 pub mod waveform;

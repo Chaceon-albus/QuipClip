@@ -10,6 +10,8 @@
 //! (ADR 046). Its frame data is a chain of NAL units, each after its length, and its decoder
 //! configuration gives the size of that length.
 
+use std::collections::BTreeSet;
+
 /// The signature at the start of every FLV file.
 pub const SIGNATURE: &[u8; 3] = b"FLV";
 /// The length of the fixed part of the file header.
@@ -251,6 +253,433 @@ pub fn nal_length_size(data: &[u8]) -> Option<usize> {
     }
 }
 
+/// How the frames behind a video configuration tag of H.264 or HEVC hold their NAL units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnitForm {
+    /// True for HEVC, and false for H.264.
+    pub hevc: bool,
+    /// The size in bytes of the NAL unit lengths in the frames.
+    pub length_size: usize,
+}
+
+/// The one sequence parameter set (SPS) that a video configuration tag holds. An SPS describes the
+/// pictures that use it: their size, sample aspect ratio, pixel format and colours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParameterSet<'a> {
+    pub form: UnitForm,
+    /// The whole NAL unit.
+    pub unit: &'a [u8],
+}
+
+/// The kinds of NAL unit that [`UnitForm::role_of`] tells apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UnitRole {
+    /// A video parameter set, which only HEVC has. A sequence parameter set selects it.
+    VideoSet,
+    /// A sequence parameter set.
+    ParameterSet,
+    /// A picture parameter set (PPS), through which a picture selects its sequence parameter set.
+    PictureSet,
+    /// A part of a coded picture.
+    Picture,
+    Other,
+}
+
+/// The kind and the number of a parameter set. A picture selects its sets by their numbers, and a
+/// decoder replaces a set when another one with the same key comes.
+pub type SetKey = (UnitRole, u32);
+
+/// Parameter sets in the order of the stream, each with its key and as its whole NAL unit.
+pub type KeyedSets = Vec<(SetKey, Vec<u8>)>;
+
+/// True when a decoder that takes `sets` keeps nothing of the earlier sets with these keys.
+///
+/// A decoder ties a set to the set that it selects at the time when it comes. So each key comes once,
+/// and each kind comes in front of the kind that selects it.
+pub fn stand_alone(sets: &KeyedSets) -> bool {
+    let keys: BTreeSet<_> = sets.iter().map(|(key, _)| key).collect();
+    keys.len() == sets.len() && sets.is_sorted_by_key(|((role, _), _)| *role)
+}
+
+impl ParameterSet<'_> {
+    /// True when `other` describes the same pictures.
+    pub fn same_pictures(&self, other: &Self) -> bool {
+        self.form.hevc == other.form.hevc && self.unit == other.unit
+    }
+}
+
+impl UnitForm {
+    /// The role of a NAL unit whose first byte is `first`.
+    pub fn role_of(&self, first: u8) -> UnitRole {
+        if self.hevc {
+            match (first >> 1) & 0x3F {
+                HEVC_VPS => UnitRole::VideoSet,
+                HEVC_SPS => UnitRole::ParameterSet,
+                HEVC_PPS => UnitRole::PictureSet,
+                0..=31 => UnitRole::Picture,
+                _ => UnitRole::Other,
+            }
+        } else {
+            match first & 0x1F {
+                AVC_SPS => UnitRole::ParameterSet,
+                AVC_PPS => UnitRole::PictureSet,
+                1..=5 => UnitRole::Picture,
+                _ => UnitRole::Other,
+            }
+        }
+    }
+}
+
+impl UnitForm {
+    /// The key of the parameter set `unit`, or `None` for another unit and for a damaged one. A set of
+    /// a higher layer of HEVC gives `None` too, because a decoder can pass over it.
+    pub fn set_key(&self, unit: &[u8]) -> Option<SetKey> {
+        let role = self.role_of(*unit.first()?);
+        let mut bits = Bits::of(unit, KEY_BYTES);
+        if self.hevc {
+            // One bit and the type, the layer, and then its sublayer.
+            bits.skip(7);
+            if bits.read(6)? != 0 {
+                return None;
+            }
+            bits.skip(3);
+        }
+        match (role, self.hevc) {
+            // A number of four bits.
+            (UnitRole::VideoSet, _) => return Some((role, bits.read(4)?)),
+            // The header, the profile, the constraints and the level.
+            (UnitRole::ParameterSet, false) => bits.skip(32),
+            (UnitRole::PictureSet, false) => bits.skip(8),
+            (UnitRole::PictureSet, true) => {}
+            (UnitRole::ParameterSet, true) => {
+                // The number of the video parameter set.
+                bits.skip(4);
+                let layers = bits.read(3)?;
+                // The nesting flag, the general profile, and the general level.
+                bits.skip(1 + 88 + 8);
+                // Two flags for each lower layer: it has a profile, and it has a level.
+                let mut of_layers = 0;
+                for _ in 0..layers {
+                    of_layers += 88 * bits.read(1)? as usize;
+                    of_layers += 8 * bits.read(1)? as usize;
+                }
+                if layers > 0 {
+                    bits.skip(2 * (8 - layers as usize));
+                }
+                bits.skip(of_layers);
+            }
+            (UnitRole::Picture | UnitRole::Other, _) => return None,
+        }
+        Some((role, bits.exponential_golomb()?))
+    }
+}
+
+/// The bytes of a parameter set that [`UnitForm::set_key`] can need. The longest profile of an HEVC
+/// stream ends in front of this.
+const KEY_BYTES: usize = 128;
+
+/// The color values that a sequence parameter set names ([`UnitForm::named_colors`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NamedColors {
+    /// The range.
+    pub range: bool,
+    /// The primaries, the transfer characteristic and the matrix, which always come together.
+    pub description: bool,
+}
+
+/// The H.264 profiles whose sequence parameter sets name the form of the samples.
+const AVC_HIGH_PROFILES: [u32; 11] = [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 144];
+
+impl UnitForm {
+    /// The color values that the sequence parameter set `unit` names, or `None` for a damaged one.
+    ///
+    /// The H.264 decoder of FFmpeg keeps each value of an earlier set while a new one does not name it.
+    /// The HEVC decoder sets such a value back, so for HEVC each set counts as one that names all.
+    pub fn named_colors(&self, unit: &[u8]) -> Option<NamedColors> {
+        if self.hevc {
+            return Some(NamedColors {
+                range: true,
+                description: true,
+            });
+        }
+        let mut bits = Bits::of(unit, unit.len());
+        bits.skip(8);
+        let profile = bits.read(8)?;
+        // The constraints, the level, and the number of the set.
+        bits.skip(16);
+        bits.exponential_golomb()?;
+        if AVC_HIGH_PROFILES.contains(&profile) {
+            let separate = bits.exponential_golomb()? == 3;
+            if separate {
+                bits.skip(1);
+            }
+            // The two depths, and a flag for a coding without a loss.
+            bits.exponential_golomb()?;
+            bits.exponential_golomb()?;
+            bits.skip(1);
+            if bits.read(1)? == 1 {
+                for list in 0..if separate { 12 } else { 8 } {
+                    if bits.read(1)? == 1 {
+                        bits.skip_scaling_list(if list < 6 { 16 } else { 64 })?;
+                    }
+                }
+            }
+        }
+        // The numbers of the frames, and the order of the pictures.
+        bits.exponential_golomb()?;
+        match bits.exponential_golomb()? {
+            0 => {
+                bits.exponential_golomb()?;
+            }
+            1 => {
+                bits.skip(1);
+                bits.exponential_golomb()?;
+                bits.exponential_golomb()?;
+                for _ in 0..bits.exponential_golomb()? {
+                    bits.exponential_golomb()?;
+                }
+            }
+            _ => {}
+        }
+        // The reference frames, the width and the height.
+        bits.exponential_golomb()?;
+        bits.skip(1);
+        bits.exponential_golomb()?;
+        bits.exponential_golomb()?;
+        let only_frames = bits.read(1)? == 1;
+        bits.skip(if only_frames { 1 } else { 2 });
+        // The rows and the columns that a decoder removes.
+        if bits.read(1)? == 1 {
+            for _ in 0..4 {
+                bits.exponential_golomb()?;
+            }
+        }
+        if bits.read(1)? == 0 {
+            return Some(NamedColors::default());
+        }
+        // The shape of a pixel, and the overscan.
+        if bits.read(1)? == 1 && bits.read(8)? == 255 {
+            bits.skip(32);
+        }
+        if bits.read(1)? == 1 {
+            bits.skip(1);
+        }
+        let range = bits.read(1)? == 1;
+        if range {
+            // The kind of the video, and the range.
+            bits.skip(4);
+        }
+        Some(NamedColors {
+            range,
+            description: range && bits.read(1)? == 1,
+        })
+    }
+}
+
+/// The bits of the start of a NAL unit.
+struct Bits {
+    bytes: Vec<u8>,
+    /// The number of the next bit.
+    next: usize,
+}
+
+impl Bits {
+    /// The first `limit` bytes of `unit`, without the byte 3 that an encoder puts behind two zeros.
+    fn of(unit: &[u8], limit: usize) -> Self {
+        let mut bytes = Vec::with_capacity(limit.min(unit.len()));
+        let mut zeros = 0;
+        for &byte in unit.iter().take(limit) {
+            if zeros >= 2 && byte == 3 {
+                zeros = 0;
+                continue;
+            }
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+            bytes.push(byte);
+        }
+        Self { bytes, next: 0 }
+    }
+
+    fn skip(&mut self, count: usize) {
+        self.next += count;
+    }
+
+    /// The next `count` bits as a number, or `None` behind the end. `count` is at most 32.
+    fn read(&mut self, count: u32) -> Option<u32> {
+        let mut value = 0;
+        for _ in 0..count {
+            let byte = *self.bytes.get(self.next / 8)?;
+            value = (value << 1) | u32::from((byte >> (7 - self.next % 8)) & 1);
+            self.next += 1;
+        }
+        Some(value)
+    }
+
+    /// The next number in the code of both codecs: as many zeros as bits behind the first one.
+    fn exponential_golomb(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.read(1)? == 0 {
+            zeros += 1;
+        }
+        // No number that this reader needs is greater.
+        if zeros > 16 {
+            return None;
+        }
+        Some((1 << zeros) - 1 + self.read(zeros)?)
+    }
+
+    /// Pass over a scaling list of H.264 with `count` values. Each value is a difference to the last
+    /// one, and a zero ends the list.
+    fn skip_scaling_list(&mut self, count: usize) -> Option<()> {
+        let mut last = 8;
+        for _ in 0..count {
+            let code = self.exponential_golomb()? as i32;
+            let difference = if code % 2 == 1 {
+                (code + 1) / 2
+            } else {
+                -code / 2
+            };
+            last = (last + difference).rem_euclid(256);
+            if last == 0 {
+                break;
+            }
+        }
+        Some(())
+    }
+}
+
+/// The type of a sequence parameter set among the NAL units of H.264, and of HEVC.
+const AVC_SPS: u8 = 7;
+const HEVC_SPS: u8 = 33;
+/// The type of a video parameter set of HEVC.
+const HEVC_VPS: u8 = 32;
+/// The type of a picture parameter set in both codecs.
+const AVC_PPS: u8 = 8;
+const HEVC_PPS: u8 = 34;
+/// The offset of the count of sequence parameter sets in an AVC decoder configuration record.
+const AVC_SET_COUNT: usize = 5;
+/// The offset of the count of unit arrays in an HEVC decoder configuration record.
+const HEVC_ARRAY_COUNT: usize = 22;
+
+/// The sequence parameter set of the H.264 or HEVC configuration tag `data`. `None` for another
+/// codec, for a damaged record, and for a record with no set or with more than one, because each
+/// picture can then select its own.
+pub fn only_parameter_set(data: &[u8]) -> Option<ParameterSet<'_>> {
+    let form = unit_form(data)?;
+    // The record comes after five bytes in both forms of the tag.
+    let unit = only_set_of(data.get(5..)?, form.hevc)?;
+    Some(ParameterSet { form, unit })
+}
+
+/// The form of the frames behind the H.264 or HEVC configuration tag `data`, or `None` for another
+/// codec.
+fn unit_form(data: &[u8]) -> Option<UnitForm> {
+    let length_size = nal_length_size(data)?;
+    let first = *data.first()?;
+    // `nal_length_size` accepts no other codec than these two.
+    let hevc = if first & VIDEO_EX_HEADER != 0 {
+        data.get(1..5)? == b"hvc1"
+    } else {
+        first & 0x0F == VIDEO_CODEC_HEVC_EXTENSION
+    };
+    Some(UnitForm { hevc, length_size })
+}
+
+/// The form of the frames behind the H.264 or HEVC configuration tag `data`, and the parameter sets
+/// of the tag. `None` for another codec, and for a damaged tag.
+pub fn keyed_sets(data: &[u8]) -> Option<(UnitForm, KeyedSets)> {
+    let (form, units) = parameter_sets(data)?;
+    let mut sets = KeyedSets::new();
+    for unit in units {
+        // An HEVC tag can hold other units too.
+        if form.role_of(*unit.first()?) != UnitRole::Other {
+            sets.push((form.set_key(unit)?, unit.to_vec()));
+        }
+    }
+    Some((form, sets))
+}
+
+/// The form of the frames behind the H.264 or HEVC configuration tag `data`, and each NAL unit that
+/// the tag holds. `None` for another codec, and for a damaged record.
+pub fn parameter_sets(data: &[u8]) -> Option<(UnitForm, Vec<&[u8]>)> {
+    let form = unit_form(data)?;
+    let record = data.get(5..)?;
+    let mut units = Vec::new();
+    if form.hevc {
+        let mut position = HEVC_ARRAY_COUNT + 1;
+        for _ in 0..*record.get(HEVC_ARRAY_COUNT)? {
+            let count = big_endian_16(record, position + 1)?;
+            position += 3;
+            for _ in 0..count {
+                units.push(sized_unit(record, &mut position)?);
+            }
+        }
+    } else {
+        // The sequence parameter sets, and then the picture parameter sets behind a count of their
+        // own.
+        let mut position = AVC_SET_COUNT;
+        for count_bits in [0x1F, 0xFF] {
+            let count = *record.get(position)? & count_bits;
+            position += 1;
+            for _ in 0..count {
+                units.push(sized_unit(record, &mut position)?);
+            }
+        }
+    }
+    Some((form, units))
+}
+
+/// True when the decoder configuration record `record` of H.264, or of HEVC when `hevc`, holds one
+/// sequence parameter set. An MP4 and a Matroska file have such a record in their header.
+///
+/// False for a damaged record, and for parameter sets in another form, which this reader does not
+/// know.
+pub fn holds_one_parameter_set(record: &[u8], hevc: bool) -> bool {
+    // The version of a record. The other form starts with a zero.
+    record.first() == Some(&1) && only_set_of(record, hevc).is_some()
+}
+
+/// The one sequence parameter set of a decoder configuration record, or `None` when it holds none or
+/// more than one.
+fn only_set_of(record: &[u8], hevc: bool) -> Option<&[u8]> {
+    let mut units: Vec<&[u8]> = Vec::new();
+    if hevc {
+        let mut position = HEVC_ARRAY_COUNT + 1;
+        for _ in 0..*record.get(HEVC_ARRAY_COUNT)? {
+            let kind = record.get(position)? & 0x3F;
+            let count = big_endian_16(record, position + 1)?;
+            position += 3;
+            for _ in 0..count {
+                let unit = sized_unit(record, &mut position)?;
+                if kind == HEVC_SPS {
+                    units.push(unit);
+                }
+            }
+        }
+    } else {
+        let mut position = AVC_SET_COUNT + 1;
+        for _ in 0..*record.get(AVC_SET_COUNT)? & 0x1F {
+            units.push(sized_unit(record, &mut position)?);
+        }
+    }
+    match units[..] {
+        [unit] if !unit.is_empty() => Some(unit),
+        _ => None,
+    }
+}
+
+/// The unit at `position` of `record`, after its length of two bytes. `position` moves behind it.
+fn sized_unit<'a>(record: &'a [u8], position: &mut usize) -> Option<&'a [u8]> {
+    let start = *position + 2;
+    let end = start + big_endian_16(record, *position)?;
+    *position = end;
+    record.get(start..end)
+}
+
+fn big_endian_16(bytes: &[u8], position: usize) -> Option<usize> {
+    let bytes = bytes.get(position..position + 2)?;
+    Some(usize::from(u16::from_be_bytes([bytes[0], bytes[1]])))
+}
+
 /// The NAL units of the H.264 or HEVC video frame tag `data`, or `None` for any other tag.
 pub fn frame_nal_units(data: &[u8]) -> Option<&[u8]> {
     let first = *data.first()?;
@@ -368,6 +797,7 @@ fn signed_24(bytes: &[u8]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flv::test_support::{avc_config_of, avc_sequence_set, avc_set};
 
     #[test]
     fn parses_the_file_header_and_refuses_other_bytes() {
@@ -599,5 +1029,329 @@ mod tests {
         assert_eq!(classify(TagKind::Audio, &[0x94, b'O']), TagRole::Other);
         assert_eq!(classify(TagKind::Audio, &[0xAF]), TagRole::Other);
         assert_eq!(classify(TagKind::Script, &[2, 0, 10]), TagRole::Other);
+    }
+
+    /// The data of an HEVC configuration with the arrays `arrays`, each the type of its units and
+    /// the units.
+    fn hevc_config(prefix: &[u8], arrays: &[(u8, &[&[u8]])]) -> Vec<u8> {
+        let mut data = prefix.to_vec();
+        let mut record = [0u8; 23];
+        record[0] = 1;
+        record[21] = 0xFF;
+        record[22] = arrays.len() as u8;
+        data.extend_from_slice(&record);
+        for (kind, units) in arrays {
+            data.push(0x80 | kind);
+            data.extend_from_slice(&(units.len() as u16).to_be_bytes());
+            for unit in *units {
+                data.extend_from_slice(&(unit.len() as u16).to_be_bytes());
+                data.extend_from_slice(unit);
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn a_configuration_with_one_parameter_set_gives_it() {
+        let (first, second) = (avc_set(1), avc_set(2));
+        for length_size in [1, 2, 4] {
+            let data = avc_config_of(length_size, &[&first]);
+            let set = only_parameter_set(&data).unwrap();
+            assert_eq!(set.unit, first);
+            assert_eq!(set.form.length_size, usize::from(length_size));
+        }
+        // Each picture can select its own set of two.
+        assert_eq!(
+            only_parameter_set(&avc_config_of(4, &[&first, &second])),
+            None
+        );
+        assert_eq!(only_parameter_set(&avc_config_of(4, &[])), None);
+        assert_eq!(only_parameter_set(&avc_config_of(4, &[&[]])), None);
+
+        let (vps, sps, pps) = ([0x40, 1, 9], [0x42, 1, 7, 7], [0x44, 1]);
+        let arrays: [(u8, &[&[u8]]); 3] = [(32, &[&vps]), (33, &[&sps]), (34, &[&pps, &pps])];
+        for prefix in [&[0x1C, 0, 0, 0, 0][..], &[0x90, b'h', b'v', b'c', b'1']] {
+            let data = hevc_config(prefix, &arrays);
+            assert_eq!(only_parameter_set(&data).unwrap().unit, sps);
+            let data = hevc_config(prefix, &[(33, &[&sps, &sps])]);
+            assert_eq!(only_parameter_set(&data), None);
+            let data = hevc_config(prefix, &[(33, &[&sps]), (33, &[&sps])]);
+            assert_eq!(only_parameter_set(&data), None);
+            assert_eq!(only_parameter_set(&hevc_config(prefix, &[])), None);
+        }
+    }
+
+    #[test]
+    fn a_record_of_a_file_header_tells_whether_it_holds_one_parameter_set() {
+        let (first, second) = (avc_set(1), avc_set(2));
+        let sps = [0x42, 1, 7, 7];
+        let hevc = |arrays: &[(u8, &[&[u8]])]| {
+            let mut record = hevc_config(&[0x1C, 0, 0, 0, 0], arrays)[5..].to_vec();
+            record[0] = 1;
+            record
+        };
+        let avc = |sets: &[&[u8]]| avc_config_of(4, sets)[5..].to_vec();
+        for (record, is_hevc, one) in [
+            (avc(&[&first]), false, true),
+            (avc(&[&first, &second]), false, false),
+            (avc(&[]), false, false),
+            (hevc(&[(33, &[&sps])]), true, true),
+            (hevc(&[(33, &[&sps, &sps])]), true, false),
+            // The sets with start codes, as a transport stream has them.
+            ([&[0, 0, 0, 1][..], &first].concat(), false, false),
+            (Vec::new(), false, false),
+        ] {
+            assert_eq!(holds_one_parameter_set(&record, is_hevc), one, "{record:?}");
+        }
+    }
+
+    #[test]
+    fn a_cut_configuration_and_one_of_another_codec_give_no_parameter_set() {
+        let sps = [0x42, 1, 7, 7];
+        let hevc = hevc_config(&[0x1C, 0, 0, 0, 0], &[(33, &[&sps])]);
+        for (data, end_of_set) in [
+            (avc_config_of(4, &[&avc_set(1)]), 5 + 8 + 6),
+            (hevc, 38 - 3),
+        ] {
+            assert!(only_parameter_set(&data).is_some());
+            for length in 0..end_of_set {
+                assert_eq!(only_parameter_set(&data[..length]), None, "{length}");
+            }
+        }
+        for data in [
+            &[0x90, b'a', b'v', b'0', b'1', 0x81, 0, 0, 0][..],
+            &[0x14, 0, 0, 0],
+            &[],
+        ] {
+            assert_eq!(only_parameter_set(data), None);
+        }
+    }
+
+    #[test]
+    fn a_configuration_gives_each_of_its_parameter_sets() {
+        let (set, other) = (avc_set(1), avc_set(2));
+        let sets = |config: &[u8]| {
+            let (_, units) = parameter_sets(config)?;
+            Some(units.into_iter().map(<[u8]>::to_vec).collect::<Vec<_>>())
+        };
+        let picture_set = vec![0x68, 0xEE];
+        let avc = avc_config_of(4, &[&set, &other]);
+        let wanted = vec![set.clone(), other.clone(), picture_set];
+        assert_eq!(sets(&avc), Some(wanted));
+        assert_eq!(sets(&avc[..avc.len() - 1]), None);
+
+        let picture_set = [34 << 1, 1, 7];
+        let arrays: [(u8, &[&[u8]]); 2] = [(33, &[&set, &other]), (34, &[&picture_set])];
+        let hevc = hevc_config(&[0x1C, 0, 0, 0, 0], &arrays);
+        let wanted = vec![set, other, picture_set.to_vec()];
+        assert_eq!(sets(&hevc), Some(wanted));
+        // Another codec.
+        assert_eq!(sets(&[0x12, 0, 0, 0, 0, 1]), None);
+    }
+
+    #[test]
+    fn a_parameter_set_has_the_number_that_a_picture_selects() {
+        let avc = UnitForm {
+            hevc: false,
+            length_size: 4,
+        };
+        let hevc = UnitForm { hevc: true, ..avc };
+        let (sequence, picture) = (UnitRole::ParameterSet, UnitRole::PictureSet);
+        // The profile and the level of an HEVC stream, with the byte that an encoder puts behind two
+        // zeros. This is what x265 writes.
+        let profile = [1, 0x60, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x3C];
+        let hevc_set = |layers: u8, behind: &[u8]| {
+            [&[0x42, 1, (layers << 1) | 1], &profile[..], behind].concat()
+        };
+        for (form, unit, key) in [
+            (avc, vec![0x67, 0x64, 0, 0x1F, 0xAC], Some((sequence, 0))),
+            (avc, vec![0x27, 0x42, 0xC0, 0x1F, 0x40], Some((sequence, 1))),
+            // 00000100001 is 32, over the limit of two bytes.
+            (
+                avc,
+                vec![0x67, 0x64, 0, 0x1F, 0x04, 0x20],
+                Some((sequence, 32)),
+            ),
+            (avc, vec![0x68, 0xEE], Some((picture, 0))),
+            (avc, vec![0x68, 0x60], Some((picture, 2))),
+            (avc, vec![0x67, 0x64, 0, 0x1F], None),
+            (avc, vec![0x68, 0, 0], None),
+            (avc, vec![0x65, 0xEE], None),
+            (avc, vec![], None),
+            (hevc, vec![34 << 1, 1, 0xC1], Some((picture, 0))),
+            (hevc, vec![34 << 1, 1, 0x41], Some((picture, 1))),
+            (hevc, vec![32 << 1, 1, 0x2C], Some((UnitRole::VideoSet, 2))),
+            (hevc, vec![39 << 1, 1, 0xC1], None),
+            // Sets of the layers 1 and 32.
+            (hevc, vec![34 << 1, 9, 0xC1], None),
+            (hevc, vec![(34 << 1) | 1, 1, 0xC1], None),
+            (hevc, hevc_set(0, &[0xA0]), Some((sequence, 0))),
+            (hevc, hevc_set(0, &[0x60]), Some((sequence, 2))),
+            // One lower layer that has a level of one byte and no profile.
+            (
+                hevc,
+                hevc_set(1, &[0x40, 0, 0x5D, 0x60]),
+                Some((sequence, 2)),
+            ),
+            // One lower layer that has a profile of 11 bytes and no level.
+            (
+                hevc,
+                hevc_set(1, &[&[0x80, 0][..], &[7; 11], &[0x60]].concat()),
+                Some((sequence, 2)),
+            ),
+        ] {
+            assert_eq!(form.set_key(&unit), key, "{unit:x?}");
+        }
+    }
+
+    /// Sequence parameter sets of H.264, and whether each names its range and the description of its
+    /// colors. The filter `trace_headers` of FFmpeg gives the same answers.
+    const SEQUENCE_SETS: [(&str, &str, (bool, bool)); 11] = [
+        (
+            "plain",
+            "6742c00bda0a37e4c044000003000400000300c83c50aa80",
+            (false, false),
+        ),
+        (
+            "full range",
+            "6742c00bda0a37e4c05b20000003002000000641e28554",
+            (true, false),
+        ),
+        (
+            "BT.2020",
+            "676e000ba6cb4146fc980b50910094000003000400000300c83c50aa80",
+            (true, true),
+        ),
+        (
+            "4:4:4 with the full range",
+            "67f4000b9196828df9f016c80000030008000003019078a155",
+            (true, false),
+        ),
+        (
+            "4:4:4",
+            "67f4000b9196828df9f011000003000100000300320f142aa0",
+            (false, false),
+        ),
+        (
+            "High with the full range",
+            "6764000bacd9428df93016c80000030008000003019078a14cb0",
+            (true, false),
+        ),
+        (
+            "interlaced with the full range",
+            "674d4015f414db016c8000000300800000190f8a1550",
+            (true, false),
+        ),
+        (
+            "a shape of 77:76 with the full range",
+            "6742c00bda0a37e4ffc01340133d9000000300100000030320f142aa",
+            (true, false),
+        ),
+        (
+            "scaling lists and BT.2020",
+            "6764001f4b6469a69a69a69a11880cc26a469a69a69a69c8d34d34d34d34d34d34d34d34d34d34d3\
+             4d34d34d34d34d391a69a69a69a69a69a69a69a69a69a69a69a69a69a69a69a6552998a12828df92\
+             6a12201204",
+            (true, true),
+        ),
+        (
+            "scaling lists in 4:4:4 with the full range",
+            "67f4001f446c8d34d34d34d3423101984d48d34d34d34d391a69a69a69a69a69a69a69a69a69a69a\
+             69a69a69a69a69a7234d34d34d34d34d34d34d34d34d34d34d34d34d34d34d34e469a69a69a69a69\
+             a69a69a69a69a69a69a69a69a69a69a69c8d34d34d34d34d34d34d34d34d34d34d34d34d34d34d34\
+             d391a69a69a69a69a69a69a69a69a69a69a69a69a69a69a69a7234d34d34d34d34d34d34d34d34d3\
+             4d34d34d34d34d34d34cb2a0a37e49a010",
+            (true, false),
+        ),
+        (
+            "scaling lists, and nothing behind the size",
+            "6764001f4b6469a69a69a69a11880cc26a469a69a69a69c8d34d34d34d34d34d34d34d34d34d34d3\
+             4d34d34d34d34d391a69a69a69a69a69a69a69a69a69a69a69a69a69a69a69a6552998a12828df91",
+            (false, false),
+        ),
+    ];
+
+    #[test]
+    fn a_sequence_set_of_h264_tells_which_colors_it_names() {
+        let form = |hevc| UnitForm {
+            hevc,
+            length_size: 4,
+        };
+        let names = |range, description| Some(NamedColors { range, description });
+        // The first sets come from x264, and h264_metadata of FFmpeg put the colors into some of them.
+        for (name, unit, wanted) in SEQUENCE_SETS {
+            let unit = unit.as_bytes().chunks(2).map(|digits| {
+                u8::from_str_radix(std::str::from_utf8(digits).unwrap(), 16).unwrap()
+            });
+            let unit: Vec<u8> = unit.collect();
+            let wanted = names(wanted.0, wanted.1);
+            assert_eq!(form(false).named_colors(&unit), wanted, "{name}");
+            assert_eq!(form(true).named_colors(&unit), names(true, true));
+            // A set that ends in front of its colors.
+            assert_eq!(form(false).named_colors(&unit[..6]), None, "{name}");
+        }
+        for (range, description) in [(false, false), (true, false), (true, true)] {
+            let unit = avc_sequence_set(1, 7, NamedColors { range, description });
+            assert_eq!(form(false).named_colors(&unit), names(range, description));
+            assert_eq!(
+                form(false).set_key(&unit),
+                Some((UnitRole::ParameterSet, 1))
+            );
+        }
+    }
+
+    #[test]
+    fn sets_stand_alone_when_each_comes_once_and_in_front_of_those_that_select_it() {
+        use UnitRole::{ParameterSet as Sequence, PictureSet as Picture, VideoSet as Video};
+        for (keys, alone) in [
+            (&[][..], true),
+            (&[(Sequence, 0), (Picture, 0)], true),
+            (
+                &[(Video, 0), (Sequence, 1), (Sequence, 0), (Picture, 1)],
+                true,
+            ),
+            (&[(Picture, 0), (Sequence, 0)], false),
+            (&[(Sequence, 0), (Video, 0), (Picture, 0)], false),
+            (&[(Sequence, 0), (Sequence, 0), (Picture, 0)], false),
+            (
+                &[(Sequence, 0), (Picture, 0), (Sequence, 1), (Picture, 1)],
+                false,
+            ),
+        ] {
+            let sets = keys.iter().map(|&key| (key, vec![1])).collect();
+            assert_eq!(stand_alone(&sets), alone, "{keys:?}");
+        }
+    }
+
+    #[test]
+    fn a_parameter_set_tells_the_role_of_a_unit() {
+        let avc = avc_config_of(4, &[&avc_set(1)]);
+        let avc = only_parameter_set(&avc).unwrap();
+        let hevc = hevc_config(&[0x1C, 0, 0, 0, 0], &[(33, &[&avc_set(1)])]);
+        let hevc = only_parameter_set(&hevc).unwrap();
+        for (set, first, role) in [
+            (avc, 0x67, UnitRole::ParameterSet),
+            (avc, 0x27, UnitRole::ParameterSet),
+            (avc, 0x65, UnitRole::Picture),
+            (avc, 0x41, UnitRole::Picture),
+            (avc, 0x68, UnitRole::PictureSet),
+            (avc, 0x06, UnitRole::Other),
+            (avc, 0x09, UnitRole::Other),
+            (hevc, 33 << 1, UnitRole::ParameterSet),
+            (hevc, 19 << 1, UnitRole::Picture),
+            (hevc, 0, UnitRole::Picture),
+            (hevc, 34 << 1, UnitRole::PictureSet),
+            (hevc, 32 << 1, UnitRole::VideoSet),
+            (hevc, 39 << 1, UnitRole::Other),
+        ] {
+            assert_eq!(set.form.role_of(first), role, "{first:#x}");
+        }
+        // The same bytes describe other pictures in another codec.
+        assert_eq!(avc.unit, hevc.unit);
+        assert!(!avc.same_pictures(&hevc));
+        let short = avc_config_of(2, &[&avc_set(1)]);
+        assert!(avc.same_pictures(&only_parameter_set(&short).unwrap()));
+        let other = avc_config_of(4, &[&avc_set(2)]);
+        assert!(!avc.same_pictures(&only_parameter_set(&other).unwrap()));
     }
 }

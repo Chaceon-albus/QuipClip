@@ -259,7 +259,7 @@ fn source_at(tools: &Tools, path: PathBuf) -> Source {
 
 /// The audio of a file.
 #[derive(PartialEq)]
-struct Sound {
+pub(super) struct Sound {
     /// The bytes of the samples as 32-bit floats, with those of all channels beside each other.
     bytes: Vec<u8>,
     rate: u32,
@@ -267,7 +267,7 @@ struct Sound {
 }
 
 impl Sound {
-    fn of(tools: &Tools, path: &Path) -> Self {
+    pub(super) fn of(tools: &Tools, path: &Path) -> Self {
         let audio = ["-v", "error", "-select_streams", "a:0", "-show_entries"];
         let audio = [
             &audio[..],
@@ -305,7 +305,7 @@ impl Sound {
 
     /// The start of each tone, in seconds: the first sample with 0.4 of the peak of the tone. An
     /// encoder can put noise in front of a tone.
-    fn tones(&self) -> Vec<f64> {
+    pub(super) fn tones(&self) -> Vec<f64> {
         self.tones_with_peaks().iter().map(|&(at, _)| at).collect()
     }
 
@@ -354,7 +354,7 @@ const JOBS: [Job; 4] = [
 type Piece = (usize, i64, i64);
 
 /// The preset of the jobs: FLAC, which keeps each sample, in Matroska.
-fn flac(rate: Option<u32>, channels: AudioChannels) -> Preset {
+pub(super) fn flac(rate: Option<u32>, channels: AudioChannels) -> Preset {
     use AudioSampleRateSetting::{Fixed, Source};
     let mut preset = sample_preset("active");
     preset.container = Container::Mkv;

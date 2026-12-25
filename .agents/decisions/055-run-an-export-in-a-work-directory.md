@@ -5,7 +5,7 @@
 - Deciders: capric98
 - Amends: ADR 004, ADR 014, ADR 016, ADR 017, ADR 040, ADR 043, ADR 046, ADR 048, ADR 050,
   ADR 053, ADR 054
-- Amended by: ADR 057, ADR 068, ADR 093, ADR 096, ADR 098
+- Amended by: ADR 057, ADR 068, ADR 093, ADR 096, ADR 098, ADR 101
 
 ## Context
 
@@ -123,7 +123,8 @@ fails, and it tries again at the next export.
 (Changed on 2026-12-23.) The read of the audio gaps has a limit of its own, which grows with the
 size of the file. A preparation then ends after at most 17 hours, so the 24 hours stay above it
 (ADR 096). (Changed on 2026-12-23, ADR 098: the scan of an FLV source adds up to 30 s for each
-source. A preparation then ends after less than 18 hours.)
+source. A preparation then ends after less than 18 hours.) (Changed on 2026-12-25, ADR 101: the read
+of the pictures adds up to 30 s too. A preparation then ends after less than 19 hours.)
 
 (Changed on 2026-11-01.) The work directory is in the subdirectory `work` of the cache
 directory, not at its top (ADR 057). The cleanup at start of ADR 057 also runs the sweep, in
@@ -218,6 +219,11 @@ bytes. In the fixture of the test, whose paths are ASCII, the encoder needs 31,4
 29,552 bytes since ADR 061 gave it `-map_metadata -1`. The guard at the start of a run counts
 the bytes of the real command in UTF-8, so a command with other paths can be wider than the
 fixture.
+
+(Changed on 2026-12-25, ADR 101.) On Windows, the guard counts UTF-16 code units, as Windows does. So
+a path in another script costs no more than the one of the fixture. An input of a source whose picture
+size changes has one more option. With paths of at most 259 characters, a command over the budget then
+needs FLV files above 10 TB, and about as many inputs as the limit allows.
 
 (Changed on 2026-12-23.) `MAX_EXPORT_INPUTS` is 83. The graphs in front of ADR 098 cost up to 16
 bytes for each input. With them, the widest command is that of an export without video, whose

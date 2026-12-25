@@ -9,8 +9,8 @@
 use super::reader::{read_exact_at, ByteSource, BLOCK_LEN};
 use super::table::ConfigTag;
 use super::tag::{
-    classify, parse_tag_header, TagHeader, TagKind, TagRole, PREVIOUS_TAG_SIZE_LEN,
-    ROLE_PREFIX_LEN, TAG_HEADER_LEN,
+    classify, frame_nal_units, parse_tag_header, KeyedSets, ParameterSet, TagHeader, TagKind,
+    TagRole, UnitForm, UnitRole, PREVIOUS_TAG_SIZE_LEN, ROLE_PREFIX_LEN, TAG_HEADER_LEN,
 };
 use std::io::{self, Read};
 
@@ -105,7 +105,7 @@ pub fn chain_holds(source: &mut dyn ByteSource, offset: u64, count: usize) -> io
 
 /// True when `position` is the end of the source, or the start of a last tag that the source
 /// cuts off.
-fn reaches_end(source: &mut dyn ByteSource, position: u64) -> io::Result<bool> {
+pub fn reaches_end(source: &mut dyn ByteSource, position: u64) -> io::Result<bool> {
     let len = source.len();
     if position >= len {
         return Ok(position == len);
@@ -187,6 +187,142 @@ pub fn previous_tag(
         return Ok(None);
     }
     Ok(read_tag(source, start)?.filter(|tag| tag.end() == offset))
+}
+
+/// The most NAL units in front of the picture of a frame that [`units_in_front`] takes.
+const LOOKED_UNITS: usize = 64;
+
+/// A NAL unit in front of the picture of a frame ([`units_in_front`]).
+struct FrontUnit {
+    role: UnitRole,
+    /// The offset of the unit behind its length, and that length.
+    offset: u64,
+    length: u64,
+}
+
+impl FrontUnit {
+    fn read(&self, source: &mut dyn ByteSource) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![0u8; self.length as usize];
+        read_exact_at(source, self.offset, &mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+/// How far [`units_in_front`] looks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Look {
+    /// To the first unit of the picture. A parameter set behind a picture starts the next frame in both
+    /// codecs.
+    ToThePicture,
+    /// To the end of the frame. A parameter set behind the first unit of the picture then gives no
+    /// answer.
+    ToTheEnd,
+}
+
+/// The NAL units in front of the picture of the video frame `tag`, or `None` when the look cannot
+/// tell.
+///
+/// The look reads the lengths and the first bytes of the units, but no picture.
+fn units_in_front(
+    source: &mut dyn ByteSource,
+    tag: &Tag,
+    form: UnitForm,
+    look: Look,
+) -> io::Result<Option<Vec<FrontUnit>>> {
+    let data = tag.offset + TAG_HEADER_LEN as u64;
+    let end = data + u64::from(tag.header.data_size);
+    let mut prefix = [0u8; ROLE_PREFIX_LEN];
+    let prefix = &mut prefix[..(tag.header.data_size as usize).min(ROLE_PREFIX_LEN)];
+    read_exact_at(source, data, prefix)?;
+    // The units start in the prefix or at its end.
+    let Some(units) = frame_nal_units(prefix) else {
+        return Ok(None);
+    };
+    let mut position = data + (prefix.len() - units.len()) as u64;
+    let mut found = Vec::new();
+    let mut in_picture = false;
+    while position != end {
+        // A length of at most four bytes, and the first byte of the unit.
+        let mut start = [0u8; 5];
+        let start = &mut start[..=form.length_size];
+        if position + start.len() as u64 > end {
+            return Ok(None);
+        }
+        read_exact_at(source, position, start)?;
+        let (length, first) = start.split_at(form.length_size);
+        let length = length
+            .iter()
+            .fold(0u64, |length, byte| (length << 8) | u64::from(*byte));
+        let offset = position + form.length_size as u64;
+        if length == 0 || offset + length > end {
+            return Ok(None);
+        }
+        let role = form.role_of(first[0]);
+        position = offset + length;
+        match role {
+            UnitRole::Picture if look == Look::ToThePicture => return Ok(Some(found)),
+            UnitRole::Picture => in_picture = true,
+            UnitRole::Other if in_picture => {}
+            _ if in_picture || found.len() == LOOKED_UNITS => return Ok(None),
+            _ => found.push(FrontUnit {
+                role,
+                offset,
+                length,
+            }),
+        }
+    }
+    Ok(Some(found))
+}
+
+/// True when each sequence parameter set in front of the picture of the video frame `tag` is `set`,
+/// and also when there is none. False when the look cannot tell.
+///
+/// Some encoders repeat the parameter sets in each keyframe. An FLV that FFmpeg copies from an
+/// MPEG-TS holds a change of the picture size only there.
+pub fn repeats_set(
+    source: &mut dyn ByteSource,
+    tag: &Tag,
+    set: &ParameterSet<'_>,
+) -> io::Result<bool> {
+    let Some(units) = units_in_front(source, tag, set.form, Look::ToThePicture)? else {
+        return Ok(false);
+    };
+    for unit in units {
+        if unit.role != UnitRole::ParameterSet {
+            continue;
+        }
+        if unit.length != set.unit.len() as u64 || unit.read(source)? != set.unit {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The most bytes of a parameter set that [`sets_of_frame`] reads.
+const MOST_SET_BYTES: u64 = 64 * 1024;
+
+/// The parameter sets of the video frame `tag`, which all are in front of its picture. `None` when the
+/// look cannot tell, and when a set is behind a part of the picture.
+pub fn sets_of_frame(
+    source: &mut dyn ByteSource,
+    tag: &Tag,
+    form: UnitForm,
+) -> io::Result<Option<KeyedSets>> {
+    let Some(units) = units_in_front(source, tag, form, Look::ToTheEnd)? else {
+        return Ok(None);
+    };
+    let mut sets = KeyedSets::new();
+    for unit in units.iter().filter(|unit| unit.role != UnitRole::Other) {
+        if unit.length > MOST_SET_BYTES {
+            return Ok(None);
+        }
+        let bytes = unit.read(source)?;
+        let Some(key) = form.set_key(&bytes) else {
+            return Ok(None);
+        };
+        sets.push((key, bytes));
+    }
+    Ok(Some(sets))
 }
 
 /// Copy the configuration tag `tag` whole.
@@ -328,7 +464,10 @@ pub fn is_media(kind: TagKind) -> bool {
 mod tests {
     use super::*;
     use crate::flv::reader::SliceSource;
-    use crate::flv::test_support::{recording, FlvBuilder, RecordingOptions};
+    use crate::flv::tag::only_parameter_set;
+    use crate::flv::test_support::{
+        avc_config_of, avc_set, recording, sized_units, FlvBuilder, RecordingOptions,
+    };
 
     #[test]
     fn reads_tags_and_walks_backward() {
@@ -468,5 +607,82 @@ mod tests {
             stream.next_tag(&mut buf).unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
         );
+    }
+
+    #[test]
+    fn a_keyframe_repeats_the_set_when_each_of_its_sets_is_that_one() {
+        let (set, other) = (avc_set(1), avc_set(2));
+        let (information, picture) = (&[0x06, 1, 2, 3][..], &[0x65, 9, 9, 9, 9][..]);
+        let longer = [&set[..], &[0]].concat();
+        for length_size in [2, 4] {
+            let config = avc_config_of(length_size as u8, &[&set]);
+            let wanted = only_parameter_set(&config).unwrap();
+            for (units, repeats) in [
+                (&[picture][..], true),
+                (&[&set, picture], true),
+                (&[information, &set, &set, picture], true),
+                (&[&other, picture], false),
+                (&[&set, &other, picture], false),
+                (&[&longer, picture], false),
+                // The look ends at the picture.
+                (&[&set, picture, &other], true),
+                (&[information], true),
+                (&vec![information; 63], true),
+                (&vec![information; 65], false),
+                (&[&[], picture], false),
+            ] {
+                let mut builder = FlvBuilder::new(false, true);
+                let units = sized_units(length_size, units);
+                let key = builder.video_units(0, true, 0, &units);
+                let mut source = SliceSource::new(builder.finish());
+                let tag = read_tag(&mut source, key).unwrap().unwrap();
+                let found = repeats_set(&mut source, &tag, &wanted).unwrap();
+                assert_eq!(found, repeats, "{units:?}");
+            }
+            // The numbers of the sets are the first bits behind their headers.
+            let first: &[u8] = &[0x68, 0xEE];
+            let again: &[u8] = &[0x68, 0xEF];
+            let second: &[u8] = &[0x68, 0x50];
+            let number = |unit| wanted.form.set_key(unit).unwrap();
+            assert_eq!(number(first), number(again));
+            assert_ne!(number(first), number(second));
+            for (units, found) in [
+                (&[picture][..], Some(&[][..])),
+                (&[information, &set, picture], Some(&[&set[..]])),
+                (
+                    &[&set, first, second, picture],
+                    Some(&[&set, first, second]),
+                ),
+                // Two sets with one number.
+                (&[first, again, picture], Some(&[first, again])),
+                (&[first, picture, picture, information], Some(&[first])),
+                (&[first, picture, second], None),
+                (&[first, picture, &[]], None),
+                (&[&[], picture], None),
+                // A set that ends in front of its number.
+                (&[&[0x68], picture], None),
+            ] {
+                let mut builder = FlvBuilder::new(false, true);
+                let key = builder.video_units(0, true, 0, &sized_units(length_size, units));
+                let mut source = SliceSource::new(builder.finish());
+                let tag = read_tag(&mut source, key).unwrap().unwrap();
+                let sets = sets_of_frame(&mut source, &tag, wanted.form).unwrap();
+                let found = found.map(|units| {
+                    let sets = units.iter().map(|unit| (number(unit), unit.to_vec()));
+                    sets.collect::<KeyedSets>()
+                });
+                assert_eq!(sets, found, "{units:?}");
+            }
+            // A unit that is longer than its tag, and a length that the tag cuts.
+            for cut in [2, picture.len() + 1] {
+                let mut units = sized_units(length_size, &[&set, picture]);
+                units.truncate(units.len() - cut);
+                let mut builder = FlvBuilder::new(false, true);
+                let key = builder.video_units(0, true, 0, &units);
+                let mut source = SliceSource::new(builder.finish());
+                let tag = read_tag(&mut source, key).unwrap().unwrap();
+                assert!(!repeats_set(&mut source, &tag, &wanted).unwrap(), "{cut}");
+            }
+        }
     }
 }

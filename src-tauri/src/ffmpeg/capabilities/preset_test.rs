@@ -995,6 +995,7 @@ mod tests {
                     probe: &probe,
                     audio_frames: &crate::ffmpeg::AudioFrames::default(),
                     other_audio_config: false,
+                    pictures: &[],
                 }],
                 destination: Some(&destination),
                 segments: &segments,

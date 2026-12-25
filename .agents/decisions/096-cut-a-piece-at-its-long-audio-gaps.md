@@ -5,7 +5,7 @@
 - Deciders: capric98
 - Amends: ADR 014, ADR 016, ADR 036, ADR 043, ADR 046, ADR 048, ADR 049, ADR 050, ADR 053, ADR 054, ADR 055,
   ADR 091
-- Amended by: ADR 097, ADR 098
+- Amended by: ADR 097, ADR 098, ADR 101
 
 ## Context
 
@@ -231,7 +231,8 @@ the silence in the layout of the audio, so FFmpeg converts no mono silence.
 - An export has at most 85 sources (ADR 055). So a preparation ends after at most 17 hours. That is before the
   24 hours after which another QuipClip process removes its work directory. (Changed on 2026-12-23, ADR
   098: an export has at most 83 sources. The scan of an FLV source shares the 12 hours, and it has 30 s of its
-  own. So a preparation ends after less than 18 hours.)
+  own. So a preparation ends after less than 18 hours.) (Changed on 2026-12-25, ADR 101: the read of the
+  pictures shares them too. So a preparation ends after less than 19 hours.)
 - QuipClip takes the answer line by line while ffprobe writes it. It keeps only the results that the answer
   gives today: the gaps, the gaps joined across 2 ms, the end and the longest frame. So the answer has no size
   limit any more. These results grow with the number of gaps, so they have a limit. While the answer arrives,

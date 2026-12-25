@@ -12,14 +12,16 @@
 use super::copy::{self, CopyQuestion};
 use super::{
     AudioCut, ExportAudioMode, ExportErrorCode, ExportPlan, ExportStreams, FrontGraph,
-    OutputTiming, PlannedAudio, PlannedSegment, PlannedSource, PlannedVideo, SourceAudio, VideoFit,
-    AUDIO_CUT_MARGIN_MILLISECONDS, LONG_AUDIO_GAP_MILLISECONDS, MAX_AUDIO_CUTS, MAX_EXPORT_PIECES,
-    MAX_HELD_AUDIO_SILENCE_SECONDS, MOVED_AUDIO_CUT_MARGIN_SECONDS, SEEK_MARGIN_SECONDS,
+    OutputTiming, PictureFit, PlannedAudio, PlannedSegment, PlannedSource, PlannedVideo,
+    SourceAudio, SourceFit, VideoFit, AUDIO_CUT_MARGIN_MILLISECONDS, LONG_AUDIO_GAP_MILLISECONDS,
+    MAX_AUDIO_CUTS, MAX_EXPORT_PIECES, MAX_HELD_AUDIO_SILENCE_SECONDS,
+    MOVED_AUDIO_CUT_MARGIN_SECONDS, SEEK_MARGIN_SECONDS,
 };
 use crate::ffmpeg::audio_formats::{
     has_change, has_misleading_times, has_open_end, has_unknown_rate, sample_formats,
     source_layout, AudioLayout, SourceLayout, Span,
 };
+use crate::ffmpeg::pictures::PictureRun;
 use crate::ffmpeg::probe::{AudioFrames, AudioGap, MediaProbe};
 use crate::project::Resolution;
 use crate::settings::{
@@ -79,6 +81,10 @@ pub struct PlanSource<'a> {
     /// (`flv_input::InputSlice::other_audio_config`). Such a piece does not copy its audio (step
     /// 13a). False for a source without an FLV input.
     pub other_audio_config: bool,
+    /// The parts of this source with their picture formats, in the order of time, when the pictures
+    /// change near its pieces, from `commands::export::read_pictures` (ADR 101). Empty for each other
+    /// source, whose pictures all have the format of the probe.
+    pub pictures: &'a [PictureRun],
 }
 
 /// The plain data [`build_plan`] needs to plan one export.
@@ -568,7 +574,8 @@ pub fn build_plan(
 
     // The canvas and the fit step of each source, only for a plan that writes video.
     let (canvas, fits) = if output_frame_rate.is_some() {
-        video_geometry(sources, preset.resolution).ok_or(ExportErrorCode::InvalidSegment)?
+        video_geometry(sources, segments, preset.resolution)
+            .ok_or(ExportErrorCode::InvalidSegment)?
     } else {
         (None, vec![None; sources.len()])
     };
@@ -942,17 +949,23 @@ pub fn display_size(probe: &MediaProbe) -> Option<(u32, u32)> {
 /// The [`DisplayGeometry`] of `probe`, or `None` for a frame without a size. An unknown SAR
 /// counts as 1.
 fn display_geometry(probe: &MediaProbe) -> Option<DisplayGeometry> {
+    let sar = probe.sample_aspect_ratio.or(Rational::new(1, 1))?;
+    geometry_of((probe.width, probe.height), sar, probe.rotation)
+}
+
+/// The [`DisplayGeometry`] of a picture of the coded size `coded` with the SAR `sar`, turned
+/// clockwise by `rotation` degrees.
+fn geometry_of(coded: (u32, u32), sar: Rational, rotation: u16) -> Option<DisplayGeometry> {
     let one = Rational::new(1, 1)?;
-    let sar = probe.sample_aspect_ratio.unwrap_or(one);
-    let coded_width = Rational::new(i64::from(probe.width), 1)?;
-    let scaled_width = coded_width.mul(sar)?;
+    let (coded_width, coded_height) = coded;
+    let scaled_width = Rational::new(i64::from(coded_width), 1)?.mul(sar)?;
     let width = u32::try_from(round_half_up(scaled_width)?).ok()?;
-    let aspect = scaled_width.div(Rational::new(i64::from(probe.height), 1)?)?;
-    let quarter_turn = matches!(probe.rotation, 90 | 270);
+    let aspect = scaled_width.div(Rational::new(i64::from(coded_height), 1)?)?;
+    let quarter_turn = matches!(rotation, 90 | 270);
     let (width, height, aspect) = if quarter_turn {
-        (probe.height, width, one.div(aspect)?)
+        (coded_height, width, one.div(aspect)?)
     } else {
-        (width, probe.height, aspect)
+        (width, coded_height, aspect)
     };
     (width > 0 && height > 0).then_some(DisplayGeometry {
         width,
@@ -979,27 +992,101 @@ fn even_side(side: u32) -> u32 {
     }
 }
 
-/// The canvas of a plan with video, and the [`VideoFit`] of each source, in the order of
+/// The parts `runs` of the source `index` that its pieces hold, in the order of the pieces and then
+/// of time, and only the first part of each coded size (ADR 101). `runs` is not empty.
+///
+/// A piece holds the part in force at its In point and each part that starts inside it. A piece in
+/// front of the first part that the export knows holds that part.
+fn held_runs<'a>(
+    index: usize,
+    runs: &'a [PictureRun],
+    segments: &[SegmentBoundary],
+) -> Vec<&'a PictureRun> {
+    let size = |run: &PictureRun| (run.format.width, run.format.height);
+    let mut held: Vec<&PictureRun> = Vec::new();
+    for piece in segments.iter().filter(|segment| segment.source == index) {
+        let from = runs.partition_point(|run| run.start <= piece.in_pts);
+        let until = runs.partition_point(|run| run.start < piece.out_pts);
+        for run in &runs[from.saturating_sub(1)..until.max(1)] {
+            if held.iter().all(|known| size(known) != size(run)) {
+                held.push(run);
+            }
+        }
+    }
+    held
+}
+
+/// The fit step of a source with the parts `runs`. When two parts with one coded size have two SARs,
+/// the first one counts, because the chain knows a picture by its size alone. `None` without a part.
+fn picture_fit<'a>(runs: impl IntoIterator<Item = &'a PictureRun>) -> Option<PictureFit> {
+    let mut formats = runs.into_iter().map(|run| &run.format);
+    let first = formats.next()?;
+    let mut fit = PictureFit {
+        sample_aspect_ratio: first.sample_aspect_ratio,
+        others: Vec::new(),
+    };
+    let mut sizes = vec![(first.width, first.height)];
+    for format in formats {
+        let size = (format.width, format.height);
+        if sizes.contains(&size) {
+            continue;
+        }
+        sizes.push(size);
+        if format.sample_aspect_ratio != fit.sample_aspect_ratio {
+            let sar = format.sample_aspect_ratio;
+            fit.others.push((format.width, format.height, sar));
+        }
+    }
+    Some(fit)
+}
+
+/// The geometries of the pictures of the source `index`, and its fit step when its pictures change
+/// (ADR 101). `None` when a picture has no size or the arithmetic overflows.
+///
+/// The geometry is the one of the probe, or for a source whose pictures change those of the parts
+/// that its pieces hold ([`held_runs`]). These parts come first in the fit step too. So the SAR that
+/// counts for a size is one of the output, and the canvas and the fit step have the same one.
+fn pictures_of(
+    index: usize,
+    source: &PlanSource<'_>,
+    segments: &[SegmentBoundary],
+) -> Option<(Vec<DisplayGeometry>, Option<PictureFit>)> {
+    if source.pictures.is_empty() {
+        return Some((vec![display_geometry(source.probe)?], None));
+    }
+    let held = held_runs(index, source.pictures, segments);
+    let fit = picture_fit(held.iter().copied().chain(source.pictures))?;
+    let geometries = held.iter().map(|run| {
+        let size = (run.format.width, run.format.height);
+        geometry_of(size, fit.sample_aspect_ratio_of(size), 0)
+    });
+    Some((geometries.collect::<Option<_>>()?, Some(fit)))
+}
+
+/// The canvas of a plan with video, and the [`SourceFit`] of each source, in the order of
 /// `sources` (ADR 053), or `None` when a source has a frame without a size or the arithmetic
 /// overflows.
 ///
 /// - An explicit preset size is the canvas, with even sides.
 /// - With `source`, sources that all share the coded size, the SAR and the rotation get no canvas
-///   and no fit, as a single source always does. Two SARs compare after an unknown SAR is read
-///   as 1, as the probe reads it.
+///   and no fit, as a single source always does, unless the pictures of one of them change. Two SARs
+///   compare after an unknown SAR is read as 1, as the probe reads it.
 /// - Otherwise the canvas is the display size with the largest area, the earlier source on a
-///   tie, with even sides.
+///   tie, with even sides. A source whose pictures change takes part with the sizes that its pieces
+///   hold ([`pictures_of`], ADR 101).
 ///
 /// A source whose display size is not the canvas, or whose SAR is not 1, gets a fit step
-/// ([`fit_on_canvas`]).
+/// ([`fit_on_canvas`]). A source whose pictures change always gets one ([`picture_fit`]).
 #[allow(clippy::type_complexity)]
 fn video_geometry(
     sources: &[PlanSource<'_>],
+    segments: &[SegmentBoundary],
     resolution: ResolutionSetting,
-) -> Option<(Option<Resolution>, Vec<Option<VideoFit>>)> {
-    let geometries: Vec<DisplayGeometry> = sources
+) -> Option<(Option<Resolution>, Vec<Option<SourceFit>>)> {
+    let pictures: Vec<(Vec<DisplayGeometry>, Option<PictureFit>)> = sources
         .iter()
-        .map(|source| display_geometry(source.probe))
+        .enumerate()
+        .map(|(index, source)| pictures_of(index, source, segments))
         .collect::<Option<_>>()?;
     let canvas = match resolution {
         ResolutionSetting::Custom(Resolution { w, h }) => Some(Resolution {
@@ -1018,12 +1105,15 @@ fn video_geometry(
                 )
             };
             let first = key(sources[0].probe);
-            if sources.iter().all(|source| key(source.probe) == first) {
+            let as_first =
+                |source: &PlanSource<'_>| source.pictures.is_empty() && key(source.probe) == first;
+            if sources.iter().all(as_first) {
                 None
             } else {
-                let mut largest = geometries[0];
-                for geometry in &geometries[1..] {
-                    // Strictly larger, so an earlier source wins a tie.
+                let mut geometries = pictures.iter().flat_map(|(geometries, _)| geometries);
+                let mut largest = *geometries.next()?;
+                for geometry in geometries {
+                    // Strictly larger, so an earlier picture wins a tie.
                     if u64::from(geometry.width) * u64::from(geometry.height)
                         > u64::from(largest.width) * u64::from(largest.height)
                     {
@@ -1040,13 +1130,17 @@ fn video_geometry(
     let Some(canvas) = canvas else {
         return Some((None, vec![None; sources.len()]));
     };
-    let fits = geometries
-        .iter()
-        .map(|geometry| {
+    let fits = pictures
+        .into_iter()
+        .map(|(geometries, fit)| {
+            if let Some(fit) = fit {
+                return Some(Some(SourceFit::EachPicture(fit)));
+            }
+            let geometry = geometries.first()?;
             if geometry.square && geometry.width == canvas.w && geometry.height == canvas.h {
                 Some(None)
             } else {
-                fit_on_canvas(canvas, geometry.aspect).map(Some)
+                fit_on_canvas(canvas, geometry.aspect).map(|fit| Some(SourceFit::Whole(fit)))
             }
         })
         .collect::<Option<_>>()?;
@@ -1545,7 +1639,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::ffmpeg::audio_formats::{FormatFold, FormatFrame, FrameTime, RangeFormats};
     use crate::ffmpeg::export::copy::CopyRefusal;
-    use crate::ffmpeg::export::{CopiedAudio, MAX_EXPORT_INPUTS};
+    use crate::ffmpeg::export::{encoder_graph, CopiedAudio, InputAssignment, MAX_EXPORT_INPUTS};
+    use crate::ffmpeg::pictures::PictureFormat;
     use crate::ffmpeg::probe::AudioProbe;
     use crate::project::Resolution;
     use crate::settings::{AudioChannels, Container, Quality, QualityKind};
@@ -1647,7 +1742,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn sample_probe() -> MediaProbe {
+    pub(crate) fn sample_probe() -> MediaProbe {
         MediaProbe {
             format_names: vec!["mov,mp4,m4a,3gp,3g2,mj2".to_owned()],
             format_long_name: None,
@@ -1817,6 +1912,7 @@ pub(crate) mod tests {
                 probe,
                 audio_frames: frames,
                 other_audio_config: false,
+                pictures: &[],
             }],
             destination: Some(Path::new(DESTINATION)),
             segments,
@@ -1912,6 +2008,7 @@ pub(crate) mod tests {
                     probe: &sample_probe(),
                     audio_frames: &AudioFrames::default(),
                     other_audio_config: false,
+                    pictures: &[],
                 }],
                 destination: Some(Path::new(DESTINATION)),
                 segments: &[boundary(0, 1)],
@@ -1973,6 +2070,7 @@ pub(crate) mod tests {
                     probe: &sample_probe(),
                     audio_frames: &AudioFrames::default(),
                     other_audio_config: false,
+                    pictures: &[],
                 }],
                 destination: Some(Path::new(destination)),
                 segments: &[boundary(0, 1)],
@@ -2054,6 +2152,7 @@ pub(crate) mod tests {
                 probe: &sample_probe(),
                 audio_frames: &AudioFrames::default(),
                 other_audio_config: false,
+                pictures: &[],
             }],
             destination: Some(Path::new(SOURCE)),
             segments: &[boundary(0, 1)],
@@ -2173,6 +2272,7 @@ pub(crate) mod tests {
                 probe,
                 audio_frames: &AudioFrames::default(),
                 other_audio_config: false,
+                pictures: &[],
             }],
             destination: None,
             segments: &[boundary(0, 90_000)],
@@ -4099,6 +4199,7 @@ pub(crate) mod tests {
                     probe: &probe,
                     audio_frames: &frames,
                     other_audio_config: false,
+                    pictures: &[],
                 }],
                 destination: Some(Path::new(DESTINATION)),
                 segments: &segments,
@@ -5193,6 +5294,7 @@ pub(crate) mod tests {
                 probe,
                 audio_frames,
                 other_audio_config: false,
+                pictures: &[],
             })
             .collect();
         build_plan(
@@ -5391,7 +5493,12 @@ pub(crate) mod tests {
             ..sample_preset()
         };
         let plan = plan_sources(ExportStreams::VideoOnly, probes, &pieces, &preset).unwrap();
-        let fits = plan.sources.iter().map(|source| source.fit).collect();
+        let whole = |fit: &SourceFit| match fit {
+            SourceFit::Whole(fit) => *fit,
+            SourceFit::EachPicture(fit) => panic!("no picture changes here: {fit:?}"),
+        };
+        let fits = plan.sources.iter();
+        let fits = fits.map(|source| source.fit.as_ref().map(whole)).collect();
         (video(&plan).canvas, fits)
     }
 
@@ -5564,6 +5671,383 @@ pub(crate) mod tests {
         assert_eq!(size_of(3, (1, 2), 0), (2, 480));
         assert_eq!(size_of(720, (32, 27), 90), (480, 853));
         assert_eq!(size_of(720, (32, 27), 180), (853, 480));
+    }
+
+    /// The part of a source from `start` on, in ticks of 1/90000 s, whose pictures have `size` and
+    /// the sample aspect ratio `sar`.
+    fn pictures_from(start: i64, size: (u32, u32), sar: (i64, i64)) -> PictureRun {
+        PictureRun {
+            start: Pts::new(start),
+            format: PictureFormat {
+                width: size.0,
+                height: size.1,
+                sample_aspect_ratio: Rational::new(sar.0, sar.1).unwrap(),
+            },
+        }
+    }
+
+    /// The plan of `pieces` of sources with the probes and the pictures of `sources`.
+    fn plan_of_pictures(
+        sources: &[(MediaProbe, Vec<PictureRun>)],
+        pieces: &[SegmentBoundary],
+        resolution: ResolutionSetting,
+    ) -> ExportPlan {
+        let frames = AudioFrames::default();
+        let sources: Vec<PlanSource<'_>> = sources
+            .iter()
+            .zip(SOURCES)
+            .map(|((probe, pictures), path)| PlanSource {
+                path: Path::new(path),
+                probe,
+                audio_frames: &frames,
+                other_audio_config: false,
+                pictures,
+            })
+            .collect();
+        let preset = Preset {
+            resolution,
+            ..sample_preset()
+        };
+        let request = PlanRequest {
+            sources: &sources,
+            destination: Some(Path::new(DESTINATION)),
+            segments: pieces,
+            preset: &preset,
+            streams: ExportStreams::VideoOnly,
+            audio_mode: ExportAudioMode::Encode,
+            audio_gain_tenths_db: None,
+        };
+        build_plan(&request, inspect_from(several_path_facts())).unwrap()
+    }
+
+    #[test]
+    fn the_canvas_of_a_changing_source_has_the_largest_size_of_the_marked_parts() {
+        // The size of the probe is the one of the first part. The largest part is from 20 s to 30 s.
+        let second = 90_000;
+        let one = (1, 1);
+        let source = (
+            video_probe(1280, 720, None, 0, Some((30, 1))),
+            vec![
+                pictures_from(second, (1280, 720), one),
+                pictures_from(10 * second, (640, 360), one),
+                pictures_from(20 * second, (1920, 1080), one),
+                pictures_from(30 * second, (853, 481), one),
+            ],
+        );
+        let sources = std::slice::from_ref(&source);
+        for (pieces, wanted) in [
+            // One part alone, also with points on its limits. The Out point is not in the piece.
+            (&[(2, 4)][..], (1280, 720)),
+            (&[(1, 10)], (1280, 720)),
+            (&[(10, 20)], (640, 360)),
+            (&[(12, 14), (15, 16)], (640, 360)),
+            (&[(20, 30)], (1920, 1080)),
+            // A side of the canvas is even.
+            (&[(30, 40)], (852, 480)),
+            // A piece in front of the first known picture.
+            (&[(0, 1)], (1280, 720)),
+            // Two parts, in one piece and in two, in any order.
+            (&[(8, 12)], (1280, 720)),
+            (&[(12, 14), (2, 4)], (1280, 720)),
+            (&[(12, 14), (31, 32)], (852, 480)),
+            // The largest part lies inside the piece.
+            (&[(12, 32)], (1920, 1080)),
+        ] {
+            let pieces: Vec<_> = pieces
+                .iter()
+                .map(|&(from, to)| piece(0, from * second, to * second))
+                .collect();
+            let plan = plan_of_pictures(sources, &pieces, ResolutionSetting::Source);
+            let (w, h) = wanted;
+            assert_eq!(video(&plan).canvas, Some(Resolution { w, h }), "{pieces:?}");
+            // Each picture of the source gets its fit, also when the pieces hold one size: the
+            // decoder passes other sizes.
+            assert!(matches!(
+                plan.sources[0].fit,
+                Some(SourceFit::EachPicture(_))
+            ));
+        }
+        // The size of the preset is the canvas, and the pictures still get their fit.
+        let custom = Resolution { w: 1000, h: 500 };
+        let pieces = [piece(0, 2 * second, 4 * second)];
+        let plan = plan_of_pictures(sources, &pieces, ResolutionSetting::Custom(custom));
+        assert_eq!(video(&plan).canvas, Some(custom));
+        assert!(matches!(
+            plan.sources[0].fit,
+            Some(SourceFit::EachPicture(_))
+        ));
+    }
+
+    #[test]
+    fn the_canvas_of_two_sources_counts_the_sizes_of_a_changing_one() {
+        let second = 90_000;
+        let steady = (video_probe(1280, 720, None, 0, Some((30, 1))), Vec::new());
+        let changing = (
+            video_probe(1280, 720, None, 0, Some((30, 1))),
+            vec![
+                pictures_from(0, (1280, 720), (1, 1)),
+                pictures_from(10 * second, (720, 1280), (1, 1)),
+                // This shows 1920x1080.
+                pictures_from(20 * second, (1440, 1080), (4, 3)),
+            ],
+        );
+        let sources = [steady, changing];
+        let plan = |from: i64, to: i64| {
+            let pieces = [piece(0, 0, second), piece(1, from * second, to * second)];
+            plan_of_pictures(&sources, &pieces, ResolutionSetting::Source)
+        };
+        // The size of the steady source is the canvas, so that source keeps its pictures. The first
+        // one of two equal areas wins.
+        for (from, to) in [(0, 5), (10, 15)] {
+            let plan = plan(from, to);
+            let canvas = Some(Resolution { w: 1280, h: 720 });
+            assert_eq!(video(&plan).canvas, canvas);
+            assert_eq!(plan.sources[0].fit, None);
+            assert!(plan.sources[1].fit.is_some());
+        }
+        let plan = plan(15, 25);
+        let canvas = Some(Resolution { w: 1920, h: 1080 });
+        assert_eq!(video(&plan).canvas, canvas);
+        let whole = fit(1920, 1080, 0, 0).map(SourceFit::Whole);
+        assert_eq!(plan.sources[0].fit, whole);
+        let wanted = PictureFit {
+            sample_aspect_ratio: Rational::new(1, 1).unwrap(),
+            others: vec![(1440, 1080, Rational::new(4, 3).unwrap())],
+        };
+        assert_eq!(plan.sources[1].fit, Some(SourceFit::EachPicture(wanted)));
+    }
+
+    #[test]
+    fn the_fit_names_each_size_with_another_aspect_ratio_once() {
+        let (anamorphic, square) = ((4, 3), (1, 1));
+        let runs = [
+            pictures_from(0, (1440, 1080), anamorphic),
+            pictures_from(1, (1920, 1080), square),
+            pictures_from(2, (720, 540), anamorphic),
+            pictures_from(3, (1920, 1080), square),
+            pictures_from(4, (1280, 720), square),
+            // One size with two aspect ratios keeps the first one.
+            pictures_from(5, (1440, 1080), square),
+            pictures_from(6, (1280, 720), anamorphic),
+        ];
+        let one = Rational::new(1, 1).unwrap();
+        assert_eq!(
+            picture_fit(&runs),
+            Some(PictureFit {
+                sample_aspect_ratio: Rational::new(4, 3).unwrap(),
+                others: vec![(1920, 1080, one), (1280, 720, one)],
+            })
+        );
+        assert_eq!(picture_fit(&[]), None);
+    }
+
+    #[test]
+    fn the_canvas_and_the_fit_take_one_aspect_ratio_for_a_size_from_the_marked_parts() {
+        let second = 90_000;
+        let (square, anamorphic) = ((1, 1), (4, 3));
+        // One coded size shows 720x480 up to 10 s, and 960x480 behind that.
+        let source = (
+            video_probe(720, 480, None, 0, Some((30, 1))),
+            vec![
+                pictures_from(0, (720, 480), square),
+                pictures_from(10 * second, (720, 480), anamorphic),
+            ],
+        );
+        let sources = std::slice::from_ref(&source);
+        for (pieces, width, sar) in [
+            (&[(2, 4)][..], 720, square),
+            // The part in front of the change is near the piece, but not in it.
+            (&[(12, 14)], 960, anamorphic),
+            // With both in the output, the first one counts for all pictures of this size.
+            (&[(8, 12)], 720, square),
+            (&[(12, 14), (2, 4)], 960, anamorphic),
+        ] {
+            let pieces: Vec<_> = pieces
+                .iter()
+                .map(|&(from, to)| piece(0, from * second, to * second))
+                .collect();
+            let plan = plan_of_pictures(sources, &pieces, ResolutionSetting::Source);
+            let canvas = Some(Resolution { w: width, h: 480 });
+            assert_eq!(video(&plan).canvas, canvas, "{pieces:?}");
+            let wanted = PictureFit {
+                sample_aspect_ratio: Rational::new(sar.0, sar.1).unwrap(),
+                others: Vec::new(),
+            };
+            assert_eq!(plan.sources[0].fit, Some(SourceFit::EachPicture(wanted)));
+        }
+    }
+
+    #[test]
+    fn the_plan_takes_each_size_of_the_marked_parts_once() {
+        let runs: Vec<PictureRun> = (0..1_000)
+            .map(|index| {
+                let size = [(64, 48), (80, 48), (96, 48)][index as usize % 3];
+                pictures_from(index * 10, size, (1, 1))
+            })
+            .collect();
+        let held = |pieces: &[SegmentBoundary]| -> Vec<(i64, u32)> {
+            held_runs(0, &runs, pieces)
+                .iter()
+                .map(|run| (run.start.value(), run.format.width))
+                .collect()
+        };
+        let whole = piece(0, 0, 10_000);
+        assert_eq!(held(&[whole; 100]), [(0, 64), (10, 80), (20, 96)]);
+        assert_eq!(
+            held(&[piece(0, 45, 55), whole]),
+            [(40, 80), (50, 96), (0, 64)]
+        );
+        assert_eq!(held(&[piece(0, 42, 48), piece(1, 0, 100)]), [(40, 80)]);
+    }
+
+    /// The value of the FFmpeg expression `text` for a picture of `iw`x`ih`. It knows what the fit
+    /// step writes: numbers, `iw`, `ih`, the operators, brackets, and some functions.
+    fn value_of(text: &str, iw: f64, ih: f64) -> f64 {
+        struct Reader<'a> {
+            rest: &'a str,
+            iw: f64,
+            ih: f64,
+        }
+        impl Reader<'_> {
+            fn takes(&mut self, sign: &str) -> bool {
+                let rest = self.rest.strip_prefix(sign);
+                self.rest = rest.unwrap_or(self.rest);
+                rest.is_some()
+            }
+            fn sum(&mut self) -> f64 {
+                let mut value = self.product();
+                loop {
+                    if self.takes("+") {
+                        value += self.product();
+                    } else if self.takes("-") {
+                        value -= self.product();
+                    } else {
+                        return value;
+                    }
+                }
+            }
+            fn product(&mut self) -> f64 {
+                let mut value = self.factor();
+                loop {
+                    if self.takes("*") {
+                        value *= self.factor();
+                    } else if self.takes("/") {
+                        value /= self.factor();
+                    } else {
+                        return value;
+                    }
+                }
+            }
+            fn factor(&mut self) -> f64 {
+                if self.takes("(") {
+                    let value = self.sum();
+                    assert!(self.takes(")"), "{}", self.rest);
+                    return value;
+                }
+                let is_word = |one: char| one.is_ascii_alphanumeric() || one == '.';
+                let end = self.rest.find(|one| !is_word(one));
+                let (word, rest) = self.rest.split_at(end.unwrap_or(self.rest.len()));
+                self.rest = rest;
+                match word {
+                    "iw" => return self.iw,
+                    "ih" => return self.ih,
+                    _ => {}
+                }
+                if !self.takes("(") {
+                    return word.parse().unwrap();
+                }
+                let mut values = vec![self.sum()];
+                while self.takes(",") {
+                    values.push(self.sum());
+                }
+                assert!(self.takes(")"), "{}", self.rest);
+                match (word, &values[..]) {
+                    ("if", [test, yes, no]) => {
+                        if *test == 0.0 {
+                            *no
+                        } else {
+                            *yes
+                        }
+                    }
+                    ("gt", [a, b]) => f64::from(u8::from(a > b)),
+                    ("eq", [a, b]) => f64::from(u8::from(a == b)),
+                    ("max", [a, b]) => a.max(*b),
+                    ("floor", [a]) => a.floor(),
+                    _ => panic!("{word}{values:?}"),
+                }
+            }
+        }
+        let mut reader = Reader { rest: text, iw, ih };
+        let value = reader.sum();
+        assert_eq!(reader.rest, "", "{text}");
+        value
+    }
+
+    #[test]
+    fn the_expressions_of_the_fit_give_the_numbers_of_the_plan_for_each_picture() {
+        let one = (1, 1);
+        let mut runs = vec![
+            pictures_from(0, (1920, 1080), one),
+            pictures_from(0, (1280, 720), one),
+            pictures_from(0, (1080, 1920), one),
+            pictures_from(0, (720, 576), (64, 45)),
+            pictures_from(0, (720, 480), (8, 9)),
+            pictures_from(0, (720, 482), (32, 27)),
+            pictures_from(0, (1440, 1080), (4, 3)),
+            pictures_from(0, (1, 4000), one),
+            pictures_from(0, (4000, 1), one),
+            pictures_from(0, (853, 481), one),
+            pictures_from(0, (606, 1080), one),
+            pictures_from(0, (607, 1080), one),
+            pictures_from(0, (2, 2), one),
+        ];
+        // Many sizes near each other, for the ties of the rounding.
+        for side in 0..40 {
+            runs.push(pictures_from(0, (640 + side, 480), one));
+            runs.push(pictures_from(0, (639, 460 + side), (16, 15)));
+        }
+        let probe = video_probe(1920, 1080, None, 0, Some((30, 1)));
+        for (w, h) in [
+            (1920, 1080),
+            (1080, 1920),
+            (1280, 720),
+            (852, 480),
+            (2, 2),
+            (640, 480),
+        ] {
+            let canvas = Resolution { w, h };
+            let source = (probe.clone(), runs.clone());
+            let plan = plan_of_pictures(
+                &[source],
+                &[piece(0, 0, 90_000)],
+                ResolutionSetting::Custom(canvas),
+            );
+            let inputs = InputAssignment::one_per_piece(&[0]);
+            let graph = encoder_graph(&plan, &inputs);
+            // scale=w='<width>':h='<height>':...,pad=<w>:<h>:'<x>':'<y>':eval=frame
+            let step = graph.split_once("scale=w=").unwrap().1;
+            let texts: Vec<&str> = step.split('\'').skip(1).step_by(2).take(4).collect();
+            let [width, height, x, y] = texts[..] else {
+                panic!("{graph}");
+            };
+            for run in &runs {
+                let format = &run.format;
+                let size = (format.width, format.height);
+                let sar = format.sample_aspect_ratio;
+                let aspect = super::geometry_of(size, sar, 0).unwrap().aspect;
+                let wanted = fit_on_canvas(canvas, aspect).unwrap();
+                let of_source = |text| value_of(text, size.0.into(), size.1.into());
+                let scaled = (of_source(width), of_source(height));
+                let place = |text| value_of(text, scaled.0, scaled.1);
+                let found = [scaled.0, scaled.1, place(x), place(y)];
+                let wanted = [wanted.width, wanted.height, wanted.x, wanted.y];
+                assert_eq!(
+                    found,
+                    wanted.map(f64::from),
+                    "{size:?} {sar:?} on {canvas:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -6096,6 +6580,7 @@ pub(crate) mod tests {
                 probe,
                 audio_frames: frames,
                 other_audio_config,
+                pictures: &[],
             };
             let preset = Preset {
                 audio_channels: channels,
@@ -6312,12 +6797,14 @@ pub(crate) mod tests {
                 probe: &probe,
                 audio_frames: &frames,
                 other_audio_config: false,
+                pictures: &[],
             },
             PlanSource {
                 path: Path::new(SOURCES[1]),
                 probe: &probe,
                 audio_frames: &frames,
                 other_audio_config: false,
+                pictures: &[],
             },
         ];
         let plan = build_plan(
@@ -6367,6 +6854,7 @@ pub(crate) mod tests {
                 probe,
                 audio_frames: &frames,
                 other_audio_config: false,
+                pictures: &[],
             })
             .collect();
         let preset = sample_preset();
@@ -6471,6 +6959,7 @@ pub(crate) mod tests {
                 probe: &probe,
                 audio_frames: &frames,
                 other_audio_config: false,
+                pictures: &[],
             })
             .collect();
         build_plan(

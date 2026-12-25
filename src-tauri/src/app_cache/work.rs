@@ -50,10 +50,10 @@ pub const WORK_DIRECTORY_REMOVAL_BUDGET: Duration = Duration::from_millis(511);
 ///
 /// For an export and an install of `ffmpeg`, the age is the only guard against the removal of a
 /// directory that a job of another QuipClip process uses now. It is above the longest preparation
-/// of an export, which is less than 18 hours (ADR 050, ADR 096, ADR 098). An install of `ffmpeg`
-/// has no total time limit (ADR 059), and its download does not change the modification time of
-/// its directory. So a download of another process that runs for more than 24 hours can lose its
-/// directory to a sweep, and then fails.
+/// of an export, which is less than 19 hours (ADR 050, ADR 096, ADR 098, ADR 101). An install of
+/// `ffmpeg` has no total time limit (ADR 059), and its download does not change the modification
+/// time of its directory. So a download of another process that runs for more than 24 hours can lose
+/// its directory to a sweep, and then fails.
 ///
 /// An install of a speech model has a second guard: its sweeps run only while they hold the
 /// exclusive lock of the model, which an install of any process holds for its whole run

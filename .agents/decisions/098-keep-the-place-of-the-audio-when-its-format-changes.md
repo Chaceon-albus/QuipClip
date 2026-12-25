@@ -5,6 +5,7 @@
 - Deciders: capric98
 - Amends: ADR 014, ADR 016, ADR 023, ADR 043, ADR 046, ADR 048, ADR 050, ADR 053, ADR 055, ADR 058, ADR 061,
   ADR 066, ADR 068, ADR 069, ADR 096
+- Amended by: ADR 101
 
 ## Context
 
@@ -856,7 +857,7 @@ slice with ffprobe (ADR 046). These rules of the check change:
    their head now holds other configurations. The second check asks for two things. The first picture must
    decode at the picture size of the probe. When the job reads the audio of the source, the slice must have an
    audio stream with the index of the probe. It needs no audio frame. So a harmless reason, such as a jitter, no
-   longer costs the slices.
+   longer costs the slices. (Changed on 2026-12-25, ADR 101: in an export, the picture can have each size here.)
 5. The export keeps the input seek, as before, in three cases. The first check runs out of its time, the scan
    is not complete, or the second check does not accept a slice.
 
@@ -878,7 +879,8 @@ pieces get one input each.
 
 A preparation then ends after less than 18 hours. The reads and the scans share 12 hours. Each source adds 240
 s: 180 s for the steps, 30 s for the read and 30 s for the scan. That is still before the 24 hours after which
-another QuipClip process removes its work directory.
+another QuipClip process removes its work directory. (Changed on 2026-12-25, ADR 101: the read of the pictures
+shares the 12 hours, and each source adds 30 s more. A preparation then ends after less than 19 hours.)
 
 ## Rejected alternatives
 
@@ -935,7 +937,7 @@ another QuipClip process removes its work directory.
   costs almost nothing.
 - **A slice for a part with another picture size.** `concat` refuses pictures of two sizes, and FFmpeg builds
   the graph of the video again in the same way. The video then needs a graph in front too. That is separate
-  work.
+  work. (Changed on 2026-12-25: ADR 101 does it, with an option of the input in place of a graph in front.)
 - **A scan of all tags before each export of an FLV.** The check needs one short read for each slice. The scan
   reads the file from the last known configuration to the last slice.
 
@@ -1068,7 +1070,8 @@ another QuipClip process removes its work directory.
   On a slow share, the read of many ranges takes longer than before (measurement 15).
 - The pictures of an FLV piece behind a change of the picture size stay damaged, as before. Such a source keeps
   the input seek, so its audio behind a change can be wrong too. This is also so for the other sources that
-  keep it. Their path holds `|`, their timestamps decrease, or their streams have another order.
+  keep it. Their path holds `|`, their timestamps decrease, or their streams have another order. (Changed on
+  2026-12-25, ADR 101: an FLV with a change of the picture size gets its slices, and its pictures are right.)
 - When no read saw a change from stereo to mono alone, an FLV piece behind it has sound in the left channel
   only. That is as before (measurement 7). When no read saw a change of the colors alone, the pictures of an
   FLV piece behind it have wrong colors. That is as before too (measurement 3).

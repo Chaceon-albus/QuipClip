@@ -517,6 +517,7 @@ where
                     strict_revision: true,
                     // The command does not read the whole file, so it runs no scan (ADR 098).
                     scan_clock: None,
+                    fits_pictures: false,
                 },
                 &owned.preview_windows,
                 stop,
@@ -656,7 +657,9 @@ fn locate_frame_flv_input(
             error.detail,
         ),
     })?;
-    located.ok_or_else(|| FrameExportError::new(FrameExportErrorCode::FlvInputUnavailable))
+    located
+        .map(|located| located.input)
+        .ok_or_else(|| FrameExportError::new(FrameExportErrorCode::FlvInputUnavailable))
 }
 
 /// Run `process` with a watch that stops it when the exit sets `cancel`, or when it runs for
