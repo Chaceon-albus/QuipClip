@@ -126,6 +126,15 @@ to 7 had 720 pictures at 30 fps, in three parts of 8 s.
       change, and all 256 levels stay.
     - A step that names the format of the piece gave the right pictures in 7.1 and 9.1. But 7 of 15 exports then had
       other pictures in 4.4.
+16. **A part with one keyframe (2026-12-26).** An MPEG-TS had 160x96, then 128x128 for 10 or 100 pictures, then 160x96.
+    The middle part had one keyframe, and the codec was MPEG-1, MPEG-2 or MPEG-4. With FFmpeg 9.1, all 24 exports of
+    this part failed before, and no file with wrong pictures came. With the new options of ffprobe, all 24 were right.
+    21 other exports did not change. They had more keyframes in this part, or H.264.
+    - A second test compared 86 reads of the three codecs with a decode of each picture. Some files had two fields for
+      each picture, a damaged start, or few times. The keyframes alone gave the right formats in 65 reads. With
+      `low_delay`, it was 74. With `low_delay` and all pictures but the B-frames, all 86 were right.
+    - In 8 of the 86 reads, a change came one picture early. In these files, most packets had no time.
+    - For 60 s of 1080i, the read took 0.8 s in place of 0.3 s.
 
 ## Decision
 
@@ -141,6 +150,11 @@ format and the colors do not belong to it, because an export must not keep its g
 
 The read decodes the keyframes near the pieces with ffprobe (measurement 8). So QuipClip gets what the decoder of the
 export will give, and it needs no parser of its own. The format of the pictures can change only at a keyframe.
+
+(Changed on 2026-12-26.) The decoders of MPEG-1, MPEG-2 and MPEG-4 with B-frames hold one picture back, and they lose
+it at another size. So the read missed a part with only one keyframe. For these three codecs, ffprobe now has the flag
+`low_delay`, and the decoders then hold none back. A keyframe of MPEG-2 can also have an I-field and a P-field, and the
+decoder needs both. So for these codecs, ffprobe skips only the B-frames (measurement 16).
 
 **The ranges.** Each input of the source has a range. It starts 12 s in front of the seek point of the input, and it
 ends 12 s behind the last Out point. The read of the audio has the same 12 s (ADR 098). Ranges that overlap are one
@@ -364,6 +378,8 @@ So it could refuse a command with many paths in Chinese that Windows accepts, an
     when a slice starts behind the start of the file.
   - An H.264 FLV with an SPS that names a color value, when a later SPS at the start of a slice does not name it.
   - An FLV in a codec with a configuration, when that codec is not H.264 or HEVC. An example is AV1.
+- The decoders of other codecs, such as VC-1, can also hold a picture back. The read can then miss a part with one
+  keyframe in an MPEG-TS. There is no measurement of this.
 - A part of an MPEG-TS can have a much lower rate than the probe reports. A keyframe there can decode more than 12 s
   before it shows. When it lies at the limit of two chunks, a change can stay unknown.
 - A source can change only the rows or the columns that the decoder removes. An example is 160x96 behind 160x82. In an

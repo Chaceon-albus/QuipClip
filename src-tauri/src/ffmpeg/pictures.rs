@@ -204,6 +204,7 @@ pub fn probe_file_pictures(
     }
     let input = read.source.as_os_str();
     let stream_index = read.probe.video_stream_index;
+    let options = decoder_options(&read.probe.video_codec);
     let changes = AtomicUsize::new(0);
     let run_all = |intervals: &[String]| {
         let jobs: Vec<_> = intervals.iter().map(|text| (input, &**text)).collect();
@@ -211,6 +212,7 @@ pub fn probe_file_pictures(
             ffprobe_path,
             &jobs,
             stream_index,
+            options,
             read.time,
             &changes,
             cancel,
@@ -278,7 +280,17 @@ pub fn probe_input_pictures(
         .map(|((input, _), interval)| (input.as_os_str(), &**interval))
         .collect();
     let changes = AtomicUsize::new(0);
-    let found = run_jobs(ffprobe_path, &jobs, stream_index, time, &changes, cancel)?;
+    // No codec that an FLV mostly has needs the options of `decoder_options`.
+    let options = ONLY_KEYFRAMES;
+    let found = run_jobs(
+        ffprobe_path,
+        &jobs,
+        stream_index,
+        options,
+        time,
+        &changes,
+        cancel,
+    )?;
     if found.iter().any(|found| found.runs.is_empty()) {
         return Err(ProbeError::Parse {
             source: invalid_frames("an input has no picture"),
@@ -475,35 +487,48 @@ impl Keyframes {
     }
 }
 
+/// The options of ffprobe that decode only the keyframes.
+const ONLY_KEYFRAMES: &[&str] = &["-skip_frame", "nokey"];
+
+/// The options of ffprobe with which the decoder of `codec` shows each format of the pictures.
+///
+/// The decoders of MPEG-1, MPEG-2 and MPEG-4 with B-frames hold each picture back until the next one
+/// that is no B-frame, and they lose the held one at another size. With only the keyframes, this can be
+/// the only one of a part. With the flag `low_delay`, they hold none back.
+///
+/// A keyframe of MPEG-2 can have two fields, and the second one can be a P-field. Without it, the
+/// decoder shows no picture. So for these codecs, the read skips only the B-frames.
+fn decoder_options(codec: &str) -> &'static [&'static str] {
+    match codec {
+        "mpeg1video" | "mpeg2video" | "mpeg4" => &["-skip_frame", "bidir", "-flags", "low_delay"],
+        _ => ONLY_KEYFRAMES,
+    }
+}
+
 /// Decode the keyframes of the stream `stream_index` of each of `jobs`, an input and the value of
-/// `-read_intervals`, and give the answers in the order of the jobs. `changes` counts the changes that
-/// all runs of the read found ([`count_changes`]).
+/// `-read_intervals`, and give the answers in the order of the jobs. `options` are those of the
+/// decoder ([`decoder_options`]). `changes` counts the changes that all runs of the read found
+/// ([`count_changes`]).
 fn run_jobs(
     ffprobe_path: &Path,
     jobs: &[(&OsStr, &str)],
     stream_index: u32,
+    options: &[&str],
     time: ReadTime,
     changes: &AtomicUsize,
     cancel: &AtomicBool,
 ) -> Result<Vec<Keyframes>, ProbeError> {
     let stream = stream_index.to_string();
     let run = |&(input, interval): &(&OsStr, &str), failed: &AtomicBool| {
-        let arguments = [
-            OsStr::new("-v"),
-            OsStr::new("error"),
-            OsStr::new("-select_streams"),
-            OsStr::new(&stream),
-            OsStr::new("-skip_frame"),
-            OsStr::new("nokey"),
-            OsStr::new("-show_entries"),
-            OsStr::new("frame=best_effort_timestamp,width,height,sample_aspect_ratio"),
-            OsStr::new("-read_intervals"),
-            OsStr::new(interval),
-            OsStr::new("-of"),
-            OsStr::new("compact=p=0"),
-            OsStr::new("-i"),
-            input,
-        ];
+        let mut arguments = ["-v", "error", "-select_streams", &stream]
+            .map(OsStr::new)
+            .to_vec();
+        arguments.extend(options.iter().map(OsStr::new));
+        let entries = "frame=best_effort_timestamp,width,height,sample_aspect_ratio";
+        arguments.extend(["-show_entries", entries].map(OsStr::new));
+        arguments.extend(["-read_intervals", interval].map(OsStr::new));
+        arguments.extend(["-of", "compact=p=0", "-i"].map(OsStr::new));
+        arguments.push(input);
         let found = read_lines(
             ffprobe_path,
             &arguments,

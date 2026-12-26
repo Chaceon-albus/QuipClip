@@ -401,39 +401,29 @@ fn write_ts(ffmpeg: &Path, path: &Path, parts: &[(&str, u32, u32)]) {
 
 /// [`write_ts`] with `rate` pictures in a second.
 fn write_ts_at(rate: &str, ffmpeg: &Path, path: &Path, parts: &[(&str, u32, u32)]) {
+    let encoder = ["-c:v", "libx264", "-preset", "ultrafast", "-g", "5"];
+    write_ts_with(&encoder, rate, ffmpeg, path, parts);
+}
+
+/// [`write_ts_at`] with the options `encoder`.
+fn write_ts_with(
+    encoder: &[&str],
+    rate: &str,
+    ffmpeg: &Path,
+    path: &Path,
+    parts: &[(&str, u32, u32)],
+) {
     let mut joined = Vec::new();
     for (index, (size, from, to)) in parts.iter().enumerate() {
         let own = path.with_extension(format!("{index}.ts"));
         let input = format!("color=gray:s={size}:r={rate}:d={}", to - from);
         let offset = from.to_string();
-        run_ffmpeg(
-            ffmpeg,
-            &[
-                "-f",
-                "lavfi",
-                "-i",
-                &input,
-                "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
-                "-g",
-                "5",
-                "-bf",
-                "2",
-                "-pix_fmt",
-                "yuv420p",
-                "-output_ts_offset",
-                &offset,
-                "-muxdelay",
-                "0",
-                "-muxpreload",
-                "0",
-                "-f",
-                "mpegts",
-            ],
-            &own,
-        );
+        let mut arguments = vec!["-f", "lavfi", "-i", &input];
+        arguments.extend(encoder);
+        arguments.extend(["-bf", "2", "-pix_fmt", "yuv420p"]);
+        arguments.extend(["-output_ts_offset", &offset]);
+        arguments.extend(["-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts"]);
+        run_ffmpeg(ffmpeg, &arguments, &own);
         joined.extend(std::fs::read(&own).unwrap());
     }
     std::fs::write(path, joined).unwrap();
@@ -534,6 +524,23 @@ fn a_part_that_starts_at_the_limit_of_two_chunks_is_in_the_answer() {
     write_ts(&ffmpeg, &path, &parts);
     let wanted = [(1.0, 64), (301.0, 80), (302.0, 64)];
     assert_eq!(sizes(&ffprobe, &path, &[(None, 325)], 5), wanted);
+}
+
+#[test]
+fn a_part_with_one_keyframe_is_in_the_answer_when_the_decoder_holds_pictures_back() {
+    let Some((ffmpeg, ffprobe)) = real_tools() else {
+        return;
+    };
+    let directory = TestDirectory::new();
+    for codec in ["mpeg1video", "mpeg2video", "mpeg4"] {
+        let path = directory.path.join(format!("{codec}.ts"));
+        // The middle part has 25 pictures.
+        let encoder = ["-c:v", codec, "-g", "30"];
+        let parts = [("64x48", 1, 6), ("80x48", 6, 7), ("64x48", 7, 12)];
+        write_ts_with(&encoder, "25", &ffmpeg, &path, &parts);
+        let found = sizes(&ffprobe, &path, &[(None, 10)], 1);
+        assert_eq!(found, [(1.0, 64), (6.0, 80), (7.0, 64)], "{codec}");
+    }
 }
 
 #[test]
