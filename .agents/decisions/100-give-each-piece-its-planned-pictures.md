@@ -4,7 +4,7 @@
 - Date: 2026-12-24
 - Deciders: capric98
 - Amends: ADR 014, ADR 016, ADR 043, ADR 053, ADR 069, ADR 096
-- Amended by: ADR 101
+- Amended by: ADR 101, ADR 102
 
 ## Context
 
@@ -210,7 +210,7 @@ not in the file.
 - An In point more than 0.25 s behind the last picture in front of it, and not near the next one, fails with
   `frameCountMismatch`. That is an In point inside a stop, or between two pictures of a source with fewer than 4
   pictures per second. Before, an export of such a slow source could pass, with moved video. The user can move the In
-  point to a picture.
+  point to a picture. (Added on 2026-12-25, ADR 102: with FFmpeg 6.1 and 7.1, such an export can also never end.)
 - A piece across a change of the picture size or of the pixel format normally still fails. Short pieces beside such a
   change can still pass with moved sound (measurement 6). A fix must keep the main graph from seeing the change.
   (Changed on 2026-12-25, ADR 101.) When QuipClip finds a change of the picture size or of the sample aspect ratio in

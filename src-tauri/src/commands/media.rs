@@ -1655,6 +1655,7 @@ mod tests {
             reported_frame_count: Some(FrameCount::new(300).unwrap()),
             sample_aspect_ratio: None,
             rotation: 0,
+            has_display_matrix: false,
             video_end_pts: None,
             audio: None,
             audio_streams: Vec::new(),

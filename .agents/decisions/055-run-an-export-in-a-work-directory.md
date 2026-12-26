@@ -5,7 +5,7 @@
 - Deciders: capric98
 - Amends: ADR 004, ADR 014, ADR 016, ADR 017, ADR 040, ADR 043, ADR 046, ADR 048, ADR 050,
   ADR 053, ADR 054
-- Amended by: ADR 057, ADR 068, ADR 093, ADR 096, ADR 098, ADR 101
+- Amended by: ADR 057, ADR 068, ADR 093, ADR 096, ADR 098, ADR 101, ADR 102
 
 ## Context
 
@@ -124,7 +124,8 @@ fails, and it tries again at the next export.
 size of the file. A preparation then ends after at most 17 hours, so the 24 hours stay above it
 (ADR 096). (Changed on 2026-12-23, ADR 098: the scan of an FLV source adds up to 30 s for each
 source. A preparation then ends after less than 18 hours.) (Changed on 2026-12-25, ADR 101: the read
-of the pictures adds up to 30 s too. A preparation then ends after less than 19 hours.)
+of the pictures adds up to 30 s too. A preparation then ends after less than 19 hours.) (Changed on
+2026-12-25, ADR 102: three more reads add up to 90 s. A preparation then ends after less than 21 hours.)
 
 (Changed on 2026-11-01.) The work directory is in the subdirectory `work` of the cache
 directory, not at its top (ADR 057). The cleanup at start of ADR 057 also runs the sweep, in

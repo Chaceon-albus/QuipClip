@@ -123,6 +123,7 @@ document summarizes them and shows how the parts fit together.
 | [`099-give-flac-a-block-size-when-it-reads-the-graph.md`](../.agents/decisions/099-give-flac-a-block-size-when-it-reads-the-graph.md)                                   | The command names the block size of `flac` and `wavpack` when they read the graph          |
 | [`100-give-each-piece-its-planned-pictures.md`](../.agents/decisions/100-give-each-piece-its-planned-pictures.md)                                                       | Each piece has its planned number of pictures, so the audio of later pieces stays in place |
 | [`101-export-a-source-whose-picture-size-changes.md`](../.agents/decisions/101-export-a-source-whose-picture-size-changes.md)                                           | A source can change its picture size, and an export fits each picture                      |
+| [`102-end-each-export-with-an-older-ffmpeg.md`](../.agents/decisions/102-end-each-export-with-an-older-ffmpeg.md)                                                       | An export ends also with the FFmpeg versions that wait for ever at two kinds of pieces     |
 
 ## Shape
 
@@ -438,6 +439,19 @@ the segment. In the audio process below, each chain also cuts its audio to that 
 the audio of the source does not reach then gets silence (measurement 23). The chains end in `concat`,
 in project array order.
 
+Some versions of FFmpeg never end at two kinds of pieces (ADR 102). The first kind has no output frame, and
+`concat` must write silence at the end of the piece in front of it. The stand-ins of these two pieces (see the
+audio process below) then have other lengths, so that `concat` does not wait. In the second kind, the input of a
+later piece passes a change of the pixel format or the colors. The input of the first piece can have the same
+effect when another input has only a few pictures. For each kind, QuipClip asks the installed `ffmpeg` with a
+small command whether it has the fault (`src-tauri/src/ffmpeg/export/faults.rs`). The encoder of an `ffmpeg`
+without the fault stays as it is. For the second kind, QuipClip also asks an `ffmpeg` with the fault at which
+inputs it builds a new graph. The encoder then keeps its graph at a change in these inputs. For a
+source with a display matrix, or for another size, it cannot do this. The export then fails with
+`pictureFormatChangeUnsupported` before it starts, but only when it can wait without an end. An input
+that ends with its file, and not at its Out point, does not cause the fault. When only such inputs are in
+front of the change, the export stays as it is.
+
 The audio of a recording can change its sample rate, its channels or its sample format. FFmpeg then
 builds the filter graph again, and each filter starts at zero. When FFmpeg wrote audio before that, the
 audio behind the change can come too late. So the read of the gaps also looks for such a change
@@ -492,7 +506,8 @@ the video, reads that WAV stream as `pipe:0`, and maps it past its graph. Each m
 for the half of the other process, so that `concat` places each segment as one process would. The
 graph of the encoder has no audio input, so FFmpeg never keeps decoded video while it waits for
 audio that comes late, never, or after a gap. An export without video, an export without audio, and
-an export whose audio stream holds no packets stay one process.
+an export whose audio stream holds no packets stay one process. The last kind has two processes when
+the installed `ffmpeg` would never end with the graph of one process (ADR 102).
 
 An export of one segment in one clip can copy the packets of the source audio in place of the audio
 chain (ADR 048). The setup step shows a Copy audio switch where the import probe allows a copy. The plan
@@ -532,7 +547,8 @@ ffmpeg converts the samples in front of it.
 When `flac` or `wavpack` reads the audio from the graph, and not from the pipe of the audio process,
 the command also names the size of the audio blocks, with `-frame_size:a 4608` (ADR 099). Without this
 option, FFmpeg 9.0 and later take that size from the first audio frame. The In point can cut this
-frame to a few samples, and both encoders refuse a size outside of their limits.
+frame to a few samples, and both encoders refuse a size outside of their limits. An export whose audio
+is all silence has this option also when it has the two processes (ADR 102).
 
 A preset with a gain (ADR 054) adds one `volume` chain behind `concat`, in the process that filters
 the audio: the audio process of ADR 043, or the one process of an export without video. `concat`

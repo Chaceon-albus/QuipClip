@@ -94,6 +94,7 @@ fn prepare_request(
             stage,
             graph_file: &|_, _, _| Ok(option),
             front_graph,
+            fault: &no_fault,
         },
         |_| Ok(fake_executables(directory)),
         |_, _, _| Ok(sample_probe_with_a_missed_audio_start()),

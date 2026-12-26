@@ -4,6 +4,7 @@
 - Date: 2026-12-25
 - Deciders: capric98
 - Amends: ADR 014, ADR 046, ADR 053, ADR 055, ADR 096, ADR 098, ADR 100
+- Amended by: ADR 102
 
 ## Context
 
@@ -180,7 +181,8 @@ There is no read in these cases, and the export runs as before:
 **The limits.** The read has a limit of its own for each source: 30 s, and 1 s more for each started 10 MB of the file.
 What it uses above the 30 s comes from the 12 hours that it shares with the reads of ADR 096 and ADR 098. The limit of
 the preparation does not count its time. Each source thus adds at most 270 s, and a preparation ends after less than
-19 hours. A Stop ends the read.
+19 hours. A Stop ends the read. (Changed on 2026-12-25, ADR 102.) Three more reads share the 12 hours. Each source
+now adds at most 360 s, and a preparation ends after less than 21 hours.
 
 When the read fails, its reason goes to the log, and the export runs as before. An FLV then keeps the input seek when
 one of its slices has another size than the probe. The same is true when a source has more than 64 sizes, because the
@@ -198,7 +200,9 @@ A source that does not change keeps its command and its graph byte for byte. FFm
 (see "The slices of an FLV").
 
 A change of the pixel format, the color range or the color matrix alone is no change here. Such an export stays as it
-was, also when it fails (see "Consequences").
+was, also when it fails (see "Consequences"). (Changed on 2026-12-25, ADR 102.) Some versions of FFmpeg never end such
+an export when the input of a later piece passes the change. With these versions, the encoder then keeps its graph at a
+change in this input.
 
 ### The chain
 

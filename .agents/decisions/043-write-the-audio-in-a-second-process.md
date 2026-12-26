@@ -4,7 +4,7 @@
 - Date: 2026-10-03
 - Deciders: capric98
 - Amends: ADR 014, ADR 016, ADR 017, ADR 018, ADR 036
-- Amended by: ADR 046, ADR 048, ADR 053, ADR 055, ADR 061, ADR 096, ADR 098, ADR 100
+- Amended by: ADR 046, ADR 048, ADR 053, ADR 055, ADR 061, ADR 096, ADR 098, ADR 100, ADR 102
 
 ## Context
 
@@ -128,6 +128,11 @@ because none of them waits for an audio input while it decodes video:
 - an export without video
 - an export without audio
 - an export whose audio stream holds no packets (ADR 014 measurement 26)
+
+(Changed on 2026-12-25, ADR 102.) Some versions of FFmpeg never end when a piece without a frame comes
+behind a piece whose video is longer than its audio. The stand-ins of these two pieces then differ from
+the ones of measurement 1. The encoder has this other stand-in only with one of these versions. An export
+whose audio stream holds no packets has two processes in this case, but also only with one of them.
 
 ### The audio process
 

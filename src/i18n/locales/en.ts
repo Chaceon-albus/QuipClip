@@ -1705,6 +1705,11 @@ export const en = {
     // 7.1 is the first FFmpeg that can run the filters that such audio needs (ADR 098).
     audioFormatChangeUnsupported:
       "The format of the audio changes in or near the marked segments. To export such audio, QuipClip needs FFmpeg 7.1 or later. Update FFmpeg in Settings, or export only the video.",
+    // The pixel format, the colors or the size of the pictures change inside a video file, and the source has
+    // a rotation or another size there. FFmpeg 7.0, 7.1 and 8.0 can then wait for ever for a segment
+    // (ADR 102). An export of one segment in one clip does not have this fault.
+    pictureFormatChangeUnsupported:
+      "The format or the size of the pictures changes in a source video. This FFmpeg version could wait forever when it joins the marked segments, so QuipClip did not start the export. Try to export the segments one by one. If a segment is over several clips, mark a segment in each clip instead.",
     piecesOutOfOrder: "The segments are too far out of the order of their source.",
     // {{limit}} is the largest number of groups of parts that one export reads. In a group, each
     // part comes after the part before it in the same source file.

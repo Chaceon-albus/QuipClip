@@ -5,7 +5,7 @@
 - Deciders: capric98
 - Amends: ADR 014, ADR 016, ADR 023, ADR 043, ADR 046, ADR 048, ADR 050, ADR 053, ADR 055, ADR 058, ADR 061,
   ADR 066, ADR 068, ADR 069, ADR 096
-- Amended by: ADR 101
+- Amended by: ADR 101, ADR 102
 
 ## Context
 
@@ -881,6 +881,8 @@ A preparation then ends after less than 18 hours. The reads and the scans share 
 s: 180 s for the steps, 30 s for the read and 30 s for the scan. That is still before the 24 hours after which
 another QuipClip process removes its work directory. (Changed on 2026-12-25, ADR 101: the read of the pictures
 shares the 12 hours, and each source adds 30 s more. A preparation then ends after less than 19 hours.)
+(Changed on 2026-12-25, ADR 102: with three more reads, each source adds 90 s more. A preparation then ends after
+less than 21 hours.)
 
 ## Rejected alternatives
 

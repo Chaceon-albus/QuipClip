@@ -138,6 +138,11 @@ pub struct MediaProbe {
     /// The clockwise turn, 0, 90, 180 or 270 degrees, that a player applies to show the stored
     /// picture upright. See [`display_rotation`].
     pub rotation: u16,
+    /// Whether the stream has a display matrix or a `rotate` tag. FFmpeg can then turn or mirror the
+    /// pictures in front of a filter graph, also when [`Self::rotation`] is 0 for the angle. Only the
+    /// export reads it, so it is not on the import wire.
+    #[serde(skip)]
+    pub has_display_matrix: bool,
     /// The exclusive end of the video: the PTS that follows the last presented frame, in
     /// `video_time_base` (ADR 052). Only the probe of an import reads it ([`probe_media`]), from
     /// the tags of an FLV ([`flv_video_end`]) or from the last packets of any other file
@@ -2934,6 +2939,7 @@ fn normalize(raw: RawProbe) -> Result<MediaProbe, ProbeDataError> {
         .and_then(FrameCount::new),
         sample_aspect_ratio: parse_sample_aspect_ratio(video.sample_aspect_ratio.as_deref()),
         rotation: display_rotation(video),
+        has_display_matrix: has_display_matrix(video),
         // The first run reads no packet at the end. `probe_media` and the FLV correction set it.
         video_end_pts: None,
         audio: audio.map(normalize_audio).transpose()?,
@@ -3334,6 +3340,15 @@ fn display_rotation(video: &RawStream) -> u16 {
         .and_then(|text| text.trim().parse::<f64>().ok())
         .filter(|degrees| degrees.is_finite());
     matrix.or(legacy).map(quarter_turn).unwrap_or(0)
+}
+
+/// Whether `video` has a display matrix, or the legacy `rotate` tag of one ([`display_rotation`]).
+fn has_display_matrix(video: &RawStream) -> bool {
+    let entries = video.side_data_list.as_ref().and_then(Value::as_array);
+    let is_matrix = |entry: &Value| {
+        entry.get("side_data_type").and_then(Value::as_str) == Some("Display Matrix")
+    };
+    video.tags.rotate.is_some() || entries.is_some_and(|entries| entries.iter().any(is_matrix))
 }
 
 /// An angle in degrees as a JSON number or numeric text, when it is finite.
@@ -7073,6 +7088,10 @@ mod tests {
     }
 
     fn rotation_of(side_data: Option<Value>, rotate_tag: Option<&str>) -> u16 {
+        turned_probe(side_data, rotate_tag).rotation
+    }
+
+    fn turned_probe(side_data: Option<Value>, rotate_tag: Option<&str>) -> MediaProbe {
         let mut raw = base_probe();
         if let Some(side_data) = side_data {
             raw["streams"][0]["side_data_list"] = side_data;
@@ -7080,7 +7099,7 @@ mod tests {
         if let Some(rotate) = rotate_tag {
             raw["streams"][0]["tags"] = serde_json::json!({ "rotate": rotate });
         }
-        parse_value(raw).unwrap().rotation
+        parse_value(raw).unwrap()
     }
 
     fn display_matrix(rotation: Value) -> Value {
@@ -7183,6 +7202,20 @@ mod tests {
         assert_eq!(rotation_of(Some(serde_json::json!("odd")), None), 0);
         let value = serde_json::to_value(parse_value(base_probe()).unwrap()).unwrap();
         assert_eq!(value["rotation"], 0);
+    }
+
+    #[test]
+    fn each_display_matrix_counts_also_one_without_a_quarter_turn() {
+        let has = |side_data: Option<Value>, rotate_tag: Option<&str>| {
+            turned_probe(side_data, rotate_tag).has_display_matrix
+        };
+        for rotation in [-90, 45, 0] {
+            assert!(has(Some(display_matrix(rotation.into())), None));
+        }
+        assert!(has(None, Some("45")));
+        assert!(!has(None, None));
+        let other = serde_json::json!([{"side_data_type": "CPB properties"}]);
+        assert!(!has(Some(other), None));
     }
 
     fn tail_probe() -> MediaProbe {

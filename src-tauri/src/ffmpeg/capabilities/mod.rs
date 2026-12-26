@@ -26,7 +26,7 @@ pub use listing::{
 pub use smoke::{
     classify, run_smoke_report, run_smoke_test, run_with_timeout, run_with_timeout_in,
     smoke_arguments, stderr_tail, CommandOutcome, CommandStatus, RunPlace, SmokeReport,
-    StdoutCapture, PROBE_DETAIL_LIMIT, SMOKE_TIMEOUT,
+    StdoutCapture, PROBE_DETAIL_LIMIT, SMOKE_TIMEOUT, STDOUT_CAPTURE_LIMIT,
 };
 
 use serde::{Deserialize, Serialize};

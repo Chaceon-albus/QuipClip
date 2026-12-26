@@ -1174,6 +1174,8 @@ export const zhCN: TranslationCatalog = {
       "此 FFmpeg 版本无法从文件读取滤镜图。请安装其他 FFmpeg 版本。",
     audioFormatChangeUnsupported:
       "标记的片段内或附近的音频格式有变化。导出这样的音频需要 FFmpeg 7.1 或更高版本。请在“设置”中更新 FFmpeg，或只导出视频。",
+    pictureFormatChangeUnsupported:
+      "源视频中的画面格式或尺寸有变化。此 FFmpeg 版本合并已标记的片段时可能一直等待，因此 QuipClip 没有开始导出。请尝试逐个导出这些片段。如果某个片段跨越多个视频，请改为在每个视频中分别标记片段。",
     piecesOutOfOrder: "片段与其在源中的顺序相差太大。",
     piecesOutOfOrderLimit:
       "片段与其在源中的顺序相差太大。一次导出最多读取 {{limit}} 组按源内顺序排列的部分。请让片段更接近源内的顺序，或分成两次或更多次导出。",

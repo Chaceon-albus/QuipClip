@@ -280,6 +280,7 @@ where
         format_changes,
         executables,
         work,
+        ..
     } = prepare_plan_with(
         PlanPreparation {
             scope,
@@ -297,9 +298,9 @@ where
         audio_gaps,
     )?;
     let with_video = plan.video.is_some();
-    // A plan with video in which no piece reads an audio stream has no audio process: the
-    // encoder generates the silence. A plan without video always has audio, because check 13 of
-    // the plan refuses one without an audio stream that holds packets.
+    // A plan with video in which no piece reads an audio stream has no audio process here, because its
+    // audio is all silence. A plan without video always has audio, because check 13 of the plan
+    // refuses one without an audio stream that holds packets.
     if (with_video && !plan.separate_audio_process()) || plan.audio.is_none() {
         return Ok(PreparedAudio {
             ffmpeg: executables.ffmpeg,

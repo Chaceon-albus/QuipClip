@@ -328,7 +328,8 @@ fn parse_request(value: Option<serde_json::Value>) -> Result<PieceStartsRequest,
 /// The starts of the `pieces` pieces of `plan`. The rule of the starts is about the audio process,
 /// so a plan with no audio process is `noAudio`, as for a recognition. Such a plan has one of two
 /// causes. No piece has an audio stream, and the export then has no audio. Or no audio stream has a
-/// packet, and the encoder then makes the silence of the export.
+/// packet, and the audio of the export is all silence. An export can give this silence a process
+/// ([`ExportPlan::kept_silence_waits`]), but the plan of a job never has it.
 fn starts_of(plan: &ExportPlan, pieces: usize) -> Result<ExportPieceStarts, StartsFailure> {
     if !plan.separate_audio_process() {
         return Err(StartsFailure::no_audio_stream());

@@ -229,6 +229,7 @@ describe("Export Types & Wire Constants", () => {
         "workDirectoryUnavailable",
         "graphFileUnsupported",
         "audioFormatChangeUnsupported",
+        "pictureFormatChangeUnsupported",
         "piecesOutOfOrder",
         "tooManySources",
       ]);

@@ -440,6 +440,8 @@ const EXPECTED_RECOVERY: Record<ExportErrorCode, ExportErrorRecovery> = {
   // An older FFmpeg must be replaced, in the FFmpeg section.
   graphFileUnsupported: OPEN_FFMPEG,
   audioFormatChangeUnsupported: OPEN_FFMPEG,
+  // One export for each segment can succeed, and the timeline gives them.
+  pictureFormatChangeUnsupported: null,
   dialogFailed: BACK,
   outputAlreadyQueued: BACK,
   sourceRevisionChanged: null,

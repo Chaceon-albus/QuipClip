@@ -9,11 +9,11 @@ use super::changed_audio::{flac, Sound};
 use super::pictures::{can_keep_a_size, read_pictures, PictureReadRequest};
 use super::*;
 use crate::ffmpeg::export::SourceFit;
-use crate::ffmpeg::pictures::PictureFormat;
+use crate::ffmpeg::pictures::{PictureFormat, PictureRun};
 use crate::flv::tag::parameter_sets;
 
 /// The pictures in one second of each source.
-const RATE: u32 = 25;
+pub(super) const RATE: u32 = 25;
 
 /// The sample rate of each source. Four seconds of it are a full number of AAC frames, so the
 /// audio of a part ends where the next part starts.
@@ -22,19 +22,21 @@ const SAMPLE_RATE: u32 = 32_000;
 /// One part of a source: its size, and its start and its end in seconds of the source. Its length
 /// is a multiple of 4 s.
 #[derive(Debug, Clone, Copy)]
-struct Part {
+pub(super) struct Part {
     width: u32,
     height: u32,
     from: u32,
     to: u32,
     /// The quality of the encoder. Its number is in the picture parameter set.
-    crf: u32,
+    pub(super) crf: u32,
     /// The colors that the sequence parameter set names, as options of the filter `h264_metadata`.
-    colors: &'static str,
-    pixel_format: &'static str,
+    pub(super) colors: &'static str,
+    pub(super) pixel_format: &'static str,
+    /// More parameters of x264.
+    pub(super) x264: &'static str,
 }
 
-const fn part(width: u32, height: u32, from: u32, to: u32) -> Part {
+pub(super) const fn part(width: u32, height: u32, from: u32, to: u32) -> Part {
     Part {
         width,
         height,
@@ -43,6 +45,7 @@ const fn part(width: u32, height: u32, from: u32, to: u32) -> Part {
         crf: 15,
         colors: "",
         pixel_format: "yuv420p",
+        x264: "",
     }
 }
 
@@ -67,7 +70,7 @@ fn tone_time(second: i64) -> i64 {
 
 /// How the parts come into one file.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum File {
+pub(super) enum File {
     /// The bytes of one MPEG-TS for each part.
     Ts,
     /// The tags of one FLV for each part, each with its own configurations.
@@ -80,7 +83,7 @@ enum File {
 }
 
 /// Write `parts` to one file in `directory`.
-fn write_source(ffmpeg: &Path, directory: &Path, parts: &[Part], file: File) -> PathBuf {
+pub(super) fn write_source(ffmpeg: &Path, directory: &Path, parts: &[Part], file: File) -> PathBuf {
     let format = match file {
         File::Flv | File::Joined => "flv",
         File::Ts | File::CopiedTo(_) => "mpegts",
@@ -173,6 +176,7 @@ fn write_part(ffmpeg: &Path, part: &Part, format: &str, path: &Path) {
         .args(["-f", "lavfi", "-i", &tone])
         .args(["-c:v", "libx264", "-preset", "ultrafast"])
         .args(["-pix_fmt", part.pixel_format])
+        .args(["-x264-params", part.x264])
         .args(["-crf", &part.crf.to_string(), "-bsf:v", &colors])
         .args(["-g", &RATE.to_string(), "-c:a", "aac"])
         .args(["-output_ts_offset", &part.from.to_string()])
@@ -184,7 +188,7 @@ fn write_part(ffmpeg: &Path, part: &Part, format: &str, path: &Path) {
 }
 
 /// What an export wrote.
-struct Output {
+pub(super) struct Output {
     /// The canvas, and the luma of each picture.
     width: usize,
     height: usize,
@@ -239,7 +243,7 @@ fn check_times(ffprobe: &Path, path: &Path, length: i64) {
 
 impl Output {
     /// Read `path`, which must have `length` milliseconds.
-    fn of(tools: &(PathBuf, PathBuf), path: &Path, length: i64) -> Self {
+    pub(super) fn of(tools: &(PathBuf, PathBuf), path: &Path, length: i64) -> Self {
         check_times(&tools.1, path, length);
         let probe = ffmpeg::probe_media(&tools.1, path).unwrap();
         let (width, height) = (probe.width as usize, probe.height as usize);
@@ -270,17 +274,27 @@ fn prepared(
     pieces: &[(i64, i64)],
     output: &Path,
 ) -> PreparedExport {
+    let request = request_for(tools, source, pieces, output);
+    let stage = PreparationStageCell::default();
+    real_preparation(tools, directory, &request, &stage)
+}
+
+/// The request of [`prepared`].
+pub(super) fn request_for(
+    tools: &(PathBuf, PathBuf),
+    source: &Path,
+    pieces: &[(i64, i64)],
+    output: &Path,
+) -> ExportRequestWire {
     let pieces: Vec<_> = pieces.iter().map(|&(from, to)| (0, from, to)).collect();
-    let request = real_request(
+    real_request(
         &tools.1,
         &[source],
         &pieces,
         flac(None, AudioChannels::Source),
         ExportStreams::VideoAndAudio,
         output,
-    );
-    let stage = PreparationStageCell::default();
-    real_preparation(tools, directory, &request, &stage)
+    )
 }
 
 /// Export `pieces` ([`prepared`]). The run itself fails when the count of pictures is not the one of
@@ -320,7 +334,13 @@ fn try_export(
 
 /// Check that `output` holds `pieces` of a source of `parts` on a canvas of `canvas`: the pictures
 /// in their order, each fitted with black bars, and the tones at their places.
-fn check(name: &str, output: &Output, parts: &[Part], pieces: &[(i64, i64)], canvas: (u32, u32)) {
+pub(super) fn check(
+    name: &str,
+    output: &Output,
+    parts: &[Part],
+    pieces: &[(i64, i64)],
+    canvas: (u32, u32),
+) {
     let (width, height) = (canvas.0 as usize, canvas.1 as usize);
     assert_eq!((output.width, output.height), (width, height), "{name}");
     let numbers: Vec<u32> = pieces

@@ -42,7 +42,8 @@ exactly those codes and those payloads.
 the unit that uses it lands. Preparation also
 runs the option probe of ADR 055. It is the only `ffmpeg` process before the export that reads
 no source. (Changed on 2026-12-23: ADR 098 adds the code `audioFormatChangeUnsupported`, and one
-more such process.)
+more such process. Changed on 2026-12-26: ADR 102 adds the code `pictureFormatChangeUnsupported`,
+and two more such processes.)
 
 ## Decision
 

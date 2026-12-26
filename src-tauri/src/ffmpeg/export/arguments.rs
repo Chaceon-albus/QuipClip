@@ -405,7 +405,9 @@ pub fn build_arguments(
 
     push_no_chapters(&mut arguments);
 
-    let origin = if plan.separate_audio_process() {
+    // The encoder of a plan of silence keeps the options of the graph when it reads the pipe (ADR 102).
+    // Its whole audio can be shorter than one block that the encoder accepts.
+    let origin = if plan.separate_audio_process() && plan.reads_audio_stream() {
         AudioOrigin::Pipe
     } else {
         AudioOrigin::Graph
@@ -608,7 +610,7 @@ pub fn build_frame_arguments(plan: &FramePlan, output: &Path) -> Vec<String> {
 }
 
 /// The codec of the audio in the pipe from the audio process to the encoder.
-const AUDIO_PIPE_CODEC: &str = "pcm_f32le";
+pub(super) const AUDIO_PIPE_CODEC: &str = "pcm_f32le";
 
 /// The container of the audio in the pipe from the audio process to the encoder.
 const AUDIO_PIPE_FORMAT: &str = "wav";
@@ -768,7 +770,7 @@ enum InputReads {
 /// The option of an input that tells FFmpeg whether it builds the filter graph again when the
 /// pictures of a stream change their format. The value `0` keeps the graph. The option needs the
 /// stream in its name ([`push_inputs`]).
-const KEEP_GRAPH_FLAG: &str = "-reinit_filter";
+pub(super) const KEEP_GRAPH_FLAG: &str = "-reinit_filter";
 
 /// Append the inputs of `inputs` that the command reads, and return how many there are.
 ///
@@ -785,7 +787,9 @@ const KEEP_GRAPH_FLAG: &str = "-reinit_filter";
 /// With [`InputReads::Video`], an input of a source whose pictures change has `-reinit_filter:<v> 0`
 /// in front of its `-i`, for the video stream `<v>` that the graph reads. FFmpeg then keeps the
 /// graph at a change, and the chain fits each picture by its own size (ADR 101). With a new graph,
-/// each chain would start again, and the output would lose pictures.
+/// each chain would start again, and the output would lose pictures. An input in which the colors alone
+/// change has the option only with an FFmpeg that otherwise never ends
+/// ([`PlannedSegment::keeps_graph`], ADR 102).
 ///
 /// With [`InputReads::Audio`], the command filters the audio of its inputs. An input then has
 /// [`DROP_CALCULATED_TIMES`] in front of its `-i` when its source needs it, for the stream that the
@@ -800,9 +804,11 @@ fn push_inputs(
     let layout = input_layout(plan, inputs, reads != InputReads::Audio);
     let mut fronts = Vec::new();
     for (number, input) in layout.inputs.iter().enumerate() {
-        let pieces = &inputs.inputs()[input.assigned].pieces;
         let source = &plan.sources[input.source];
-        if reads == InputReads::Video && matches!(source.fit, Some(SourceFit::EachPicture(_))) {
+        let mut pieces = inputs.inputs()[input.assigned].pieces.iter();
+        let keeps_graph = pieces.any(|&piece| plan.segments[piece].keeps_graph)
+            || matches!(source.fit, Some(SourceFit::EachPicture(_)));
+        if reads == InputReads::Video && keeps_graph {
             let flag = format!("{KEEP_GRAPH_FLAG}:{}", source.video_stream_index);
             push_pair(arguments, &flag, "0");
         }
@@ -813,29 +819,44 @@ fn push_inputs(
                 let flag = format!("-bsf:{}", stream.stream_index);
                 [flag, DROP_CALCULATED_TIMES.to_owned()]
             });
+        let options = options.into_iter().flatten();
         if stream.is_some_and(|stream| stream.front.is_some()) {
             fronts.push(front_graph_name(number));
         }
-        match flv_slice(plan, inputs, input.assigned) {
-            Some((flv, slice)) => {
-                arguments.extend(options.into_iter().flatten());
-                push_flv_input(arguments, flv, slice, &source.path);
-            }
-            // The seek of the earliest piece of the input, which is its first piece in an
-            // assignment of `assign_inputs`. This must be `input_seek_seconds`, not the seek of the
-            // first piece of the plan: concat order need not match source order, so seeking to a
-            // later piece would skip material an earlier one still needs.
-            None => {
-                push_seek(arguments, plan.input_seek_seconds(pieces));
-                arguments.extend(options.into_iter().flatten());
-                push_input(arguments, &source.path);
-            }
-        }
+        push_source(arguments, plan, inputs, input.assigned, options);
     }
     for name in fronts {
         push_pair(arguments, FRONT_GRAPH_FLAG, &name);
     }
     layout.inputs.len()
+}
+
+/// Append the input `assigned` of `inputs`: its seek and its source, or its FLV slice. `options` are
+/// the options of the input that come directly in front of its `-i`.
+pub(super) fn push_source(
+    arguments: &mut Vec<String>,
+    plan: &ExportPlan,
+    inputs: &InputAssignment,
+    assigned: usize,
+    options: impl IntoIterator<Item = String>,
+) {
+    let input = &inputs.inputs()[assigned];
+    let source = &plan.sources[input.source].path;
+    match flv_slice(plan, inputs, assigned) {
+        Some((flv, slice)) => {
+            arguments.extend(options);
+            push_flv_input(arguments, flv, slice, source);
+        }
+        // The seek of the earliest piece of the input, which is its first piece in an
+        // assignment of `assign_inputs`. This must be `input_seek_seconds`, not the seek of the
+        // first piece of the plan: concat order need not match source order, so seeking to a
+        // later piece would skip material an earlier one still needs.
+        None => {
+            push_seek(arguments, plan.input_seek_seconds(&input.pieces));
+            arguments.extend(options);
+            push_input(arguments, source);
+        }
+    }
 }
 
 /// The FLV input of the source of the input `assigned` of `inputs`, and the slice that this input
@@ -870,6 +891,8 @@ fn push_flv_input(arguments: &mut Vec<String>, flv: &FlvInput, slice: &InputSlic
 pub(crate) enum AudioOrigin {
     /// The filter graph of the same command. Its first frame can have almost any size: an In point
     /// can cut it to one sample, and a resampler makes the frames at its start shorter.
+    ///
+    /// The silence of [`ExportPlan::kept_silence_waits`] counts as this one too.
     Graph,
     /// The WAV pipe of the audio process ([`ExportPlan::separate_audio_process`]). The WAV demuxer
     /// divides the audio into frames of its own size. The encoders of [`BLOCK_SIZE_ENCODERS`]
@@ -1132,7 +1155,7 @@ fn render_time(seconds: Rational) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::ffmpeg::capabilities::{CodecKind, TESTED_ENCODERS};
     use crate::ffmpeg::export::graph_file::{
@@ -1268,6 +1291,7 @@ mod tests {
             // 25 frames per second at the time base of 1/12800: one frame is 512 ticks.
             frames: Some(u64::try_from((out_pts - in_pts) / 512).unwrap()),
             rounds_end_up: false,
+            keeps_graph: false,
             audio_cuts: vec![],
         }
     }
@@ -1319,7 +1343,7 @@ mod tests {
     ///
     /// No audio bitrate, as a preset from before ADR 023 plans, so every pinned vector below
     /// that does not set one is the vector ADR 014 shipped.
-    fn fixture_plan(count: usize) -> ExportPlan {
+    pub(in crate::ffmpeg::export) fn fixture_plan(count: usize) -> ExportPlan {
         let frames = 6 + 12 * (count - 1);
         ExportPlan {
             sources: vec![source_at(SOURCE, 1, 2, 44_100)],
@@ -1341,6 +1365,7 @@ mod tests {
             total_duration: Rational::new(i64::try_from(frames).unwrap(), 25).unwrap(),
             copied_audio: None,
             audio_copy_refusal: None,
+            kept_silence_waits: false,
         }
     }
 
@@ -2121,6 +2146,14 @@ mod tests {
             assert!(plan.video.is_some() && !plan.separate_audio_process());
             let emitted = arguments(&plan, Inputs::PerPiece);
             let block = ["-c:a", encoder, "-frame_size:a", "4608"];
+            assert_eq!(audio_encoder_arguments(&emitted), block);
+            // Silence has these options from the pipe too.
+            let mut plan = fixture_plan(2);
+            audio_mut(&mut plan).encoder = encoder.to_owned();
+            plan.sources[0].audio.as_mut().unwrap().silence_layout = Some("stereo".to_owned());
+            plan.kept_silence_waits = true;
+            assert!(plan.separate_audio_process());
+            let emitted = arguments(&plan, Inputs::PerPiece);
             assert_eq!(audio_encoder_arguments(&emitted), block);
         }
     }
@@ -3399,6 +3432,7 @@ mod tests {
                     // 900900 ticks of 1/90000 s at 30000/1001 frames per second.
                     frames: Some(300),
                     rounds_end_up: false,
+                    keeps_graph: false,
                     audio_cuts: vec![],
                 }
             })
@@ -3436,6 +3470,7 @@ mod tests {
             .expect("the fixture duration is representable"),
             copied_audio: None,
             audio_copy_refusal: None,
+            kept_silence_waits: false,
         }
     }
 
@@ -3665,6 +3700,7 @@ mod tests {
                     frames: Some(WIDEST_FRAME_COUNT),
                     // A cut is only in the graph, and the command names the file of the graph.
                     rounds_end_up: false,
+                    keeps_graph: false,
                     audio_cuts: vec![],
                 }
             })
@@ -3698,6 +3734,7 @@ mod tests {
             .expect("the fixture duration is representable"),
             copied_audio: None,
             audio_copy_refusal: None,
+            kept_silence_waits: false,
         }
     }
 
@@ -4052,8 +4089,16 @@ mod tests {
         let audio = super::build_audio_arguments(&plan, &inputs, MEASURED_AUDIO_GRAPH);
         assert_eq!(options(&audio), []);
         assert_eq!(options(&encoder(&steady)), []);
-        let found = options(&encoder(&plan));
-        assert_eq!(found, [(1, "-reinit_filter:7".to_owned(), "0".to_owned())]);
+        let option = [(1, "-reinit_filter:7".to_owned(), "0".to_owned())];
+        assert_eq!(options(&encoder(&plan)), option);
+        // An input in which the colors change has the same option when the export must keep its graph
+        // (ADR 102). Its audio does not.
+        plan.sources[1].fit = steady.sources[1].fit.clone();
+        assert_eq!(options(&encoder(&plan)), []);
+        plan.segments[1].keeps_graph = true;
+        assert_eq!(options(&encoder(&plan)), option);
+        let audio = super::build_audio_arguments(&plan, &inputs, MEASURED_AUDIO_GRAPH);
+        assert_eq!(options(&audio), []);
     }
 
     #[test]

@@ -85,6 +85,7 @@
 
 pub mod arguments;
 pub mod copy;
+pub mod faults;
 pub mod flv_input;
 pub mod frame;
 pub mod front_graph;
@@ -92,6 +93,7 @@ pub mod fsinspect;
 pub mod graph;
 pub mod graph_file;
 pub mod inputs;
+pub mod new_graph;
 pub mod output;
 pub mod plan;
 pub mod process;
@@ -391,6 +393,12 @@ pub struct PlannedSegment {
     /// The exclusive end of the segment's audio, in the same tick unit and under the same
     /// sign convention as `audio_in_tick`.
     pub audio_out_tick: Option<i64>,
+    /// Whether the encoder keeps its graph when a picture of the input of this piece has another
+    /// pixel format, color range or color matrix than the one before.
+    ///
+    /// [`plan`] always writes `false`. `commands::export` changes it for each piece of an input at
+    /// whose change the installed FFmpeg would wait for ever ([`new_graph`], ADR 102).
+    pub keeps_graph: bool,
     /// The number of frames the video chain of this segment writes, or `None` when
     /// [`ExportPlan::video`] is `None`.
     ///
@@ -799,6 +807,13 @@ pub struct ExportPlan {
     pub container: Container,
     /// The exact total output duration: the rational sum of every segment's duration.
     pub total_duration: Rational,
+    /// Whether the installed FFmpeg would wait for ever at silence that `concat` keeps for a piece in
+    /// front of one without a frame ([`graph::waits_for_a_frame`], ADR 102). The encoder then gets
+    /// another stand-in for the audio of such a piece. Only a graph with a second process has
+    /// stand-ins, so an export of silence gets this process too.
+    ///
+    /// [`plan`] always writes `false`. `commands::export` asks the installed FFmpeg.
+    pub kept_silence_waits: bool,
 }
 
 impl ExportPlan {
@@ -814,9 +829,13 @@ impl ExportPlan {
     /// ([`SourceAudio::silence_layout`], or a source without an audio stream) reads no audio
     /// input, so each of those is one process. One piece that reads a stream is enough for a
     /// second process, and the other pieces get their silence chains there (ADR 053).
+    ///
+    /// [`Self::kept_silence_waits`] gives a plan of silence the second process too.
     #[must_use]
     pub fn separate_audio_process(&self) -> bool {
-        self.video.is_some() && self.audio.is_some() && self.reads_audio_stream()
+        self.video.is_some()
+            && self.audio.is_some()
+            && (self.reads_audio_stream() || self.kept_silence_waits)
     }
 
     /// True when the chain of at least one piece reads an audio stream of its source: a plan
@@ -1208,6 +1227,9 @@ export_error_codes! {
     /// (ADR 098). FFmpeg 7.1 and later can. The detail is what `ffmpeg` wrote about the small
     /// command that asked it.
     AudioFormatChangeUnsupported => "audioFormatChangeUnsupported",
+    /// Produced by `commands::export::settle_new_graphs`: the format or the size of the pictures changes
+    /// in a source, and the installed `ffmpeg` can wait for ever at that change (ADR 102).
+    PictureFormatChangeUnsupported => "pictureFormatChangeUnsupported",
     /// Produced by `commands::export::resolve_request` and [`plan::build_plan`]: the pieces need
     /// more runs in source order than [`inputs::MAX_EXPORT_INPUTS`] ([`inputs::check_runs`],
     /// ADR 055). A run is the pieces of one source that one input can feed through `split` without
@@ -1282,6 +1304,7 @@ mod tests {
                 "outputReadOnly",
                 "outputRenameFailed",
                 "outputStreamsMismatch",
+                "pictureFormatChangeUnsupported",
                 "piecesOutOfOrder",
                 "preparationTimedOut",
                 "sourceAudioRateUnknown",

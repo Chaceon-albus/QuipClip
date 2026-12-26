@@ -187,6 +187,7 @@ export const BACKEND_EXPORT_ERROR_CODES = [
   "workDirectoryUnavailable",
   "graphFileUnsupported",
   "audioFormatChangeUnsupported",
+  "pictureFormatChangeUnsupported",
   "piecesOutOfOrder",
   "tooManySources",
 ] as const;

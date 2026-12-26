@@ -136,12 +136,29 @@ pub(super) fn run_probe(
     directory: &Path,
     stop: &AtomicBool,
 ) -> io::Result<CommandOutcome> {
+    run_probe_within(
+        (PROBE_TIMEOUT, StdoutCapture::Discard),
+        ffmpeg,
+        arguments,
+        directory,
+        stop,
+    )
+}
+
+/// [`run_probe`] with the limit `timeout` and with `stdout`.
+pub(super) fn run_probe_within(
+    (timeout, stdout): (Duration, StdoutCapture),
+    ffmpeg: &Path,
+    arguments: &[String],
+    directory: &Path,
+    stop: &AtomicBool,
+) -> io::Result<CommandOutcome> {
     run_with_timeout_in(
         ffmpeg,
         arguments,
-        PROBE_TIMEOUT,
+        timeout,
         PROBE_POLL_INTERVAL,
-        StdoutCapture::Discard,
+        stdout,
         RunPlace {
             current_directory: Some(directory),
             stop: Some(stop),

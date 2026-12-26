@@ -491,6 +491,7 @@ impl Bench {
                 stage: &PreparationStageCell::default(),
                 graph_file: &probe_graph_file_option,
                 front_graph,
+                fault: &has_fault,
             },
             |_| Ok(real_executables(self.tools)),
             ffmpeg::probe_media_until_canceled,

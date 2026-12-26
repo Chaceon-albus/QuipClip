@@ -437,13 +437,16 @@ pub fn build_video_graph(plan: &ExportPlan, inputs: &InputAssignment) -> String 
     ];
     chains.extend(video_cut_chains(plan));
     let layout = input_layout(plan, inputs, true);
+    let OutputTiming::ConstantFrameRate(output_rate) = video.timing;
     chains.extend(video_splitters(plan, &layout));
     for (index, segment) in plan.segments.iter().enumerate() {
         chains.push(video_chain(plan, video, &layout, index, segment));
         let rate = plan
             .audio_tick_rate(index)
             .unwrap_or(audio.output_sample_rate);
-        chains.push(stand_in_audio_chain(audio, rate, index, ticks[index]));
+        let end = video_end_to_wait_for(plan, index, output_rate);
+        let end = end.filter(|_| plan.kept_silence_waits);
+        chains.push(stand_in_audio_chain(audio, rate, index, ticks[index], end));
     }
     chains.push("[pa]anullsink".to_owned());
     chains.join(";")
@@ -489,16 +492,18 @@ pub fn build_audio_graph(plan: &ExportPlan, inputs: &InputAssignment) -> String 
     // their silence, as a stream without packets does (ADR 053).
     let layout = input_layout(plan, inputs, false);
     chains.extend(audio_splitters(plan, &layout));
+    // The video of one process has the exact rate, and a plan of silence mostly has one process.
+    let exact = !plan.reads_audio_stream();
+    let OutputTiming::ConstantFrameRate(rate) = video.timing;
+    let rate = if exact { rate } else { rate_of_color(rate) };
     for (index, segment) in plan.segments.iter().enumerate() {
         debug_assert!(
             segment.frames.is_some(),
             "a plan with video carries the frame count of every segment"
         );
-        chains.push(stand_in_video_chain(
-            video,
-            index,
-            segment.frames.unwrap_or(0),
-        ));
+        let frames = segment.frames.unwrap_or(0);
+        let frames = frames.max(u64::from(needs_a_frame(plan, index, rate)));
+        chains.push(stand_in_video_chain(video, index, frames, exact));
         chains.push(piece_audio_chain(
             plan,
             audio,
@@ -523,19 +528,28 @@ pub fn build_audio_graph(plan: &ExportPlan, inputs: &InputAssignment) -> String 
 ///
 /// The video chain of the encoder has `fps=<rate>` and a cut at the same frame count
 /// ([`video_cut_chains`]), so its frames carry the timestamps `0, 1, 2, ...` in the time base
-/// `1/rate`, and `color` with the same rate gives the same. Only a rate with a
-/// numerator or a denominator above 1,001,000 can differ: ffmpeg 9.1 rounds `60000029/1000000` to 60
-/// for `color` and not for `fps`, which is 8.7 ms after five hours. `concat` takes the length of a segment's video from
-/// those timestamps, so the stand-in gives the audio of the segment the length that the real video
-/// gives it in the encoder. For a segment of one frame, both lengths are 0 (ADR 085), and its audio
-/// alone gives the start of the next segment. The frame count is the plan's rounding of the segment's
-/// length, the same term [`PlannedVideo::expected_frames`] sums and the frame count check compares.
-/// The frames are 2x2 because nothing reads their pixels.
-fn stand_in_video_chain(video: &PlannedVideo, index: usize, frames: u64) -> String {
-    let rate = match video.timing {
-        OutputTiming::ConstantFrameRate(rate) => format!("{}/{}", rate.num(), rate.den()),
+/// `1/rate`, and `color` with the same rate gives the same. Only a rate with a numerator or a
+/// denominator above 1,001,000 ([`MOST_IN_COLOR_RATE`]) can differ: ffmpeg 9.1 rounds
+/// `60000029/1000000` to 60 for `color` and not for `fps`, which is 8.7 ms after five hours. `concat`
+/// takes the length of a segment's video from those timestamps, so the stand-in gives the audio of the
+/// segment the length that the real video gives it in the encoder. For a segment of one frame, both
+/// lengths are 0 (ADR 085), and its audio alone gives the start of the next segment. The frame count
+/// is the plan's rounding of the segment's length, the same term [`PlannedVideo::expected_frames`]
+/// sums and the frame count check compares. The frames are 2x2 because nothing reads their pixels.
+///
+/// With `exact`, a rate that `color` would round goes through `fps` too, so it stays.
+fn stand_in_video_chain(video: &PlannedVideo, index: usize, frames: u64, exact: bool) -> String {
+    let OutputTiming::ConstantFrameRate(rate) = video.timing;
+    let fps = if exact && rate_of_color(rate) != rate {
+        format!(",fps={}/{}", rate.num(), rate.den())
+    } else {
+        String::new()
     };
-    format!("color=s=2x2:r={rate},trim=end_frame={frames}[pv{index}]")
+    format!(
+        "color=s=2x2:r={}/{}{fps},trim=end_frame={frames}[pv{index}]",
+        rate.num(),
+        rate.den()
+    )
 }
 
 /// Render the stand-in for the audio of one segment in the graph of the encoder: the silence of
@@ -549,18 +563,153 @@ fn stand_in_video_chain(video: &PlannedVideo, index: usize, frames: u64) -> Stri
 /// through the same conversion, so `concat` places the video of the segment where it places it
 /// with the real audio. One channel is enough, because the layout does not change the number of
 /// samples, and nothing reads them.
+///
+/// `video_end` is the answer of [`video_end_to_wait_for`]. With an end, each frame of the silence that
+/// comes too early gets a later time, so the last one ends with the video. `concat` gives the segment
+/// the length of the longer stream, so its length stays, and `concat` has no silence of its own to
+/// write.
+///
+/// The conversion can leave no frame at all, and `concat` then writes silence as before. This does not
+/// stop the export. FFmpeg first asks for the output with the earliest time, and here this is the audio
+/// (ADR 102 measurement 17).
 fn stand_in_audio_chain(
     audio: &PlannedAudio,
     rate: u32,
     index: usize,
     ticks: (i64, i64),
+    video_end: Option<i128>,
 ) -> String {
     let (in_tick, out_tick) = ticks;
     let length = out_tick.saturating_sub(in_tick).max(0);
+    let rate_out = audio.output_sample_rate;
+    let end = video_end.map_or_else(String::new, |end| {
+        // The end of a frame is its time and its length, each rounded to a microsecond, as `concat`
+        // calculates it.
+        format!(
+            ",asettb=1/{CONCAT_TIME_BASE},\
+             asetpts='max(PTS,{end}-round(NB_SAMPLES*{CONCAT_TIME_BASE}/{rate_out}))'"
+        )
+    });
     format!(
-        "anullsrc=r={rate}:cl=mono,atrim=end_sample={length},aformat=f=fltp:r={}[pa{index}]",
-        audio.output_sample_rate
+        "anullsrc=r={rate}:cl=mono,atrim=end_sample={length},aformat=f=fltp:r={rate_out}{end}[pa{index}]"
     )
+}
+
+/// The parts of a second in which `concat` counts its times.
+const CONCAT_TIME_BASE: i128 = 1_000_000;
+
+/// The largest numerator and denominator that the filter `color` keeps in a frame rate
+/// ([`stand_in_video_chain`]).
+const MOST_IN_COLOR_RATE: i64 = 1_001_000;
+
+/// The rate that the filter `color` uses for `rate`: the nearest one whose numerator and denominator are
+/// not above [`MOST_IN_COLOR_RATE`]. It is the calculation of `av_reduce` in FFmpeg.
+fn rate_of_color(rate: Rational) -> Rational {
+    let (mut num, mut den) = (i128::from(rate.num()), i128::from(rate.den()));
+    let most = i128::from(MOST_IN_COLOR_RATE);
+    if num.max(den) <= most {
+        return rate;
+    }
+    // The last two fractions of the continued fraction of the rate.
+    let (mut before, mut last) = ((0, 1), (1, 0));
+    while den != 0 {
+        let step = |times: i128| (times * last.0 + before.0, times * last.1 + before.1);
+        let next = step(num / den);
+        if next.0.max(next.1) > most {
+            // A smaller step can still be nearer than the last fraction.
+            let fits = |last: i128, before: i128| (most - before).checked_div(last);
+            let times = fits(last.0, before.0).into_iter();
+            let times = times.chain(fits(last.1, before.1)).min().unwrap_or(0);
+            if den * (2 * times * last.1 + before.1) > num * last.1 {
+                last = step(times);
+            }
+            break;
+        }
+        (before, last) = (last, next);
+        (num, den) = (den, num % den);
+    }
+    let numbers = i64::try_from(last.0).ok().zip(i64::try_from(last.1).ok());
+    let found = numbers.and_then(|(num, den)| Rational::new(num, den));
+    found.unwrap_or(rate)
+}
+
+/// The samples that FFmpeg gives at the rate `to` for `samples` at the rate `from`, or some less.
+///
+/// The conversion loses samples at the end of a very short piece. Counted at the lower one of the two
+/// rates, it can lose all of a piece with less than 24 samples, and up to 5 samples of one with less than
+/// 33 (ADR 102 measurement 17).
+fn converted_samples(samples: i128, from: i128, to: i128) -> i128 {
+    let lower = from.min(to);
+    let count = samples * lower / from;
+    let lost = match count {
+        _ if from == to => 0,
+        0..=23 => count,
+        _ => ((34 - count) / 2).max(0),
+    };
+    (count - lost) * to / lower
+}
+
+/// The end of the video of the piece `index` in its segment, in units of [`CONCAT_TIME_BASE`], when
+/// some versions of FFmpeg would never end behind it, or `None` for almost every piece (ADR 102). `rate`
+/// is the rate of this video. In the audio process, it can be the rounded one of [`rate_of_color`].
+///
+/// `concat` pads the audio of a segment to the length of its video. It writes this silence at the
+/// next request for audio. When a request for video comes first, and the next segment has no frame,
+/// `concat` writes the silence in answer to it and does not say that it has more to do. FFmpeg 5.1,
+/// 6.1 and 7.1 then wait for that frame for ever. This needs all of these:
+///
+/// - The piece has two frames or more. For `concat`, a video of one frame has no length
+///   ([`stand_in_video_chain`]).
+/// - The next piece has no frame.
+/// - The video is longer than the audio by half a sample of the output or more. `concat` rounds a
+///   shorter silence to none.
+///
+/// `concat` takes the time of the last frame and adds the mean duration of the frames in front of it,
+/// each rounded to its time base. This calculates the same number. The last condition is not exact,
+/// because the number of samples behind a conversion of the rate is not exact ([`converted_samples`]). A
+/// piece near the limit counts too. That does no harm, because no output changes with the answer. FFmpeg 4.4
+/// also rounds the rate of `fps` as `color` does, so the end can be another one there. It has no such
+/// fault, and the encoder of an FFmpeg without the fault does not use this end
+/// ([`ExportPlan::kept_silence_waits`]).
+fn video_end_to_wait_for(plan: &ExportPlan, index: usize, rate: Rational) -> Option<i128> {
+    let audio = plan.audio.as_ref()?;
+    let piece = plan.segments.get(index)?;
+    let frames = i128::from(piece.frames?);
+    if frames < 2 || plan.segments.get(index + 1)?.frames != Some(0) {
+        return None;
+    }
+    // FFmpeg rounds to the nearest number, and none of these is negative.
+    let rounded = |dividend: i128, divisor: i128| (2 * dividend + divisor) / (2 * divisor);
+    let (num, den) = (i128::from(rate.num()), i128::from(rate.den()));
+    let last = rounded((frames - 1) * den * CONCAT_TIME_BASE, num);
+    let end = rounded(last * frames, frames - 1);
+
+    let ticks = piece.audio_out_tick?.saturating_sub(piece.audio_in_tick?);
+    let from = i128::from(plan.audio_tick_rate(index)?);
+    let to = i128::from(audio.output_sample_rate);
+    let samples = converted_samples(i128::from(ticks.max(0)), from, to);
+    // `concat` rounds the end of the audio too.
+    (2 * (end + 1) * to >= (2 * samples + 1) * CONCAT_TIME_BASE).then_some(end)
+}
+
+/// Whether some versions of FFmpeg would never end with the graph of one process of `plan`
+/// ([`video_end_to_wait_for`]). There, `concat` writes the audio of the file and its video, so none of
+/// its inputs can have another length. The encoder of two processes has the same video, and it also needs
+/// a stand-in with another end then ([`ExportPlan::kept_silence_waits`]).
+#[must_use]
+pub fn waits_for_a_frame(plan: &ExportPlan) -> bool {
+    let Some(video) = &plan.video else {
+        return false;
+    };
+    let OutputTiming::ConstantFrameRate(rate) = video.timing;
+    (0..plan.segments.len()).any(|index| needs_a_frame(plan, index, rate))
+}
+
+/// Whether `concat` needs a frame from the piece `index`, which has none, so that it does not wait for
+/// ever ([`video_end_to_wait_for`]). For `concat`, one frame has no length, so nothing else changes. This
+/// does not need the answer of [`ExportPlan::kept_silence_waits`], which an audio job does not have.
+fn needs_a_frame(plan: &ExportPlan, index: usize, rate: Rational) -> bool {
+    index > 0 && video_end_to_wait_for(plan, index - 1, rate).is_some()
 }
 
 /// Pair the plan's audio stream with every segment's tick boundary, or report no audio.
@@ -902,6 +1051,10 @@ fn video_chain(
     let fit = match (&source.fit, video.canvas) {
         (Some(SourceFit::Whole(fit)), Some(canvas)) => fit_step(*fit, canvas),
         (Some(SourceFit::EachPicture(fit)), Some(canvas)) => each_picture_fit_step(fit, canvas),
+        // ADR 102: FFmpeg inserts a scaler only for the pixel format of the first picture. A graph
+        // that stays needs one for each other format too. It keeps the size, so it changes nothing
+        // in a picture that already has the format of the output.
+        _ if segment.keeps_graph => format!(",scale=flags={SCALER_FLAGS}"),
         _ => String::new(),
     };
     let in_pts = segment.in_pts.value();
@@ -1524,6 +1677,7 @@ mod tests {
             // 25 frames per second at the time base of 1/12800: one frame is 512 ticks.
             frames: Some(u64::try_from((out_pts - in_pts) / 512).unwrap()),
             rounds_end_up: false,
+            keeps_graph: false,
             audio_cuts: vec![],
         }
     }
@@ -1564,6 +1718,7 @@ mod tests {
             total_duration: Rational::new(i64::try_from(frames).unwrap(), 25).unwrap(),
             copied_audio: None,
             audio_copy_refusal: None,
+            kept_silence_waits: false,
         }
     }
 
@@ -2071,6 +2226,220 @@ mod tests {
             ),
             "{video}"
         );
+    }
+
+    /// The three pieces of the fixture with these lengths in samples and counts of frames, from a
+    /// source of 48000 Hz to an output at `rate`.
+    fn plan_of_lengths(pieces: [(i64, u64); 3], rate: (i64, i64)) -> ExportPlan {
+        let mut plan = fixture_plan(3);
+        stream_mut(&mut plan).sample_rate = 48_000;
+        for (segment, (samples, frames)) in plan.segments.iter_mut().zip(pieces) {
+            segment.audio_out_tick = segment.audio_in_tick.map(|tick| tick + samples);
+            segment.frames = Some(frames);
+        }
+        let rate = Rational::new(rate.0, rate.1).unwrap();
+        video_mut(&mut plan).timing = OutputTiming::ConstantFrameRate(rate);
+        plan
+    }
+
+    #[test]
+    fn only_a_longer_video_in_front_of_a_piece_without_frames_counts() {
+        // ADR 102. `None` is a piece that changes nothing in the graphs.
+        let film = (24, 1);
+        let exact = |rate: (i64, i64)| Rational::new(rate.0, rate.1).unwrap();
+        for (pieces, rate, wanted) in [
+            // 4 frames are 8000 samples.
+            ([(7_680, 4), (960, 0), (1_920, 1)], film, Some(166_667)),
+            ([(7_680, 4), (960, 0), (960, 0)], film, Some(166_667)),
+            ([(7_680, 4), (960, 1), (960, 0)], film, None),
+            // A video that is not longer: 2 frames are 4000 samples.
+            ([(4_800, 2), (960, 0), (1_920, 1)], film, None),
+            ([(8_000, 4), (960, 0), (1_920, 1)], film, None),
+            // `concat` rounds less than half a sample to none: 4 frames are 6406.4 samples.
+            (
+                [(6_405, 4), (960, 0), (1_920, 1)],
+                (30_000, 1_001),
+                Some(133_467),
+            ),
+            ([(6_406, 4), (960, 0), (1_920, 1)], (30_000, 1_001), None),
+            // For `concat`, one frame has no length.
+            ([(960, 1), (960, 0), (1_920, 1)], film, None),
+        ] {
+            let plan = plan_of_lengths(pieces, rate);
+            let rate = exact(rate);
+            assert_eq!(video_end_to_wait_for(&plan, 0, rate), wanted, "{pieces:?}");
+            assert_eq!(
+                needs_a_frame(&plan, 1, rate),
+                wanted.is_some(),
+                "{pieces:?}"
+            );
+            assert!(!needs_a_frame(&plan, 0, rate) && !needs_a_frame(&plan, 2, rate));
+            assert_eq!(waits_for_a_frame(&plan), wanted.is_some(), "{pieces:?}");
+        }
+        // `color` gives 24 fps for this rate, and only that video is longer than the audio.
+        let near = (2_400_001, 100_000);
+        let mut plan = plan_of_lengths([(2_879_999, 1_440), (800, 0), (48_000, 24)], near);
+        assert!(!waits_for_a_frame(&plan));
+        let audio = build_audio_graph(&plan, Inputs::PerPiece);
+        assert!(audio.contains("trim=end_frame=1[pv1]"), "{audio}");
+        plan.kept_silence_waits = true;
+        assert!(!build_video_graph(&plan, Inputs::PerPiece).contains("asettb"));
+        // It gives 60 fps for this one. After three hours, both videos are still shorter.
+        let pieces = [(518_400_400, 648_000), (400, 0), (48_000, 60)];
+        let plan = plan_of_lengths(pieces, (59_999_999, 1_000_000));
+        assert!(!waits_for_a_frame(&plan));
+        let audio = build_audio_graph(&plan, Inputs::PerPiece);
+        assert!(audio.contains("trim=end_frame=0[pv1]"), "{audio}");
+        // 2 frames are 160 samples of 48 kHz, or 26.7 of 8 kHz. For 27 samples, FFmpeg gives only 24.
+        // At 480 fps, they are 200 samples of 48 kHz, and a conversion of 228 samples loses none.
+        for (pieces, rate, output_rate, wanted) in [
+            ([(162, 2), (48, 0), (960, 6)], (600, 1), 48_000, None),
+            ([(162, 2), (48, 0), (960, 6)], (600, 1), 8_000, Some(3_334)),
+            ([(228, 2), (44, 0), (4_800, 48)], (480, 1), 44_100, None),
+        ] {
+            let mut plan = plan_of_lengths(pieces, rate);
+            plan.audio.as_mut().unwrap().output_sample_rate = output_rate;
+            let end = video_end_to_wait_for(&plan, 0, exact(rate));
+            assert_eq!(end, wanted, "{pieces:?} {output_rate}");
+        }
+        // The last piece has none behind it, and a graph without video has no such frame.
+        let mut plan = plan_of_lengths([(960, 0), (960, 0), (7_680, 4)], film);
+        assert!(!waits_for_a_frame(&plan));
+        plan = plan_of_lengths([(7_680, 4), (960, 0), (960, 0)], film);
+        assert!(waits_for_a_frame(&plan));
+        plan.video = None;
+        assert!(!waits_for_a_frame(&plan));
+    }
+
+    #[test]
+    fn a_conversion_never_gives_less_than_the_calculated_samples() {
+        // The last number is the count of FFmpeg.
+        for (samples, from, to, calculated, real) in [
+            (24, 48_000, 44_100, 0, 0),
+            (25, 48_000, 44_100, 0, 19),
+            (132, 48_000, 8_000, 0, 0),
+            (24, 48_000, 46_080, 0, 0),
+            (28, 48_000, 39_450, 0, 0),
+            (26, 192_000, 182_353, 19, 20),
+            (28, 32_000, 29_097, 21, 21),
+            (156, 48_000, 8_000, 22, 23),
+            (36, 32_000, 24_980, 25, 25),
+            (192, 48_000, 8_000, 31, 32),
+            (31, 8_000, 48_000, 180, 186),
+            (228, 48_000, 44_100, 209, 210),
+            (24, 48_000, 48_000, 24, 24),
+        ] {
+            let found = converted_samples(samples, from, to);
+            assert_eq!(found, calculated, "{samples} {from} {to}");
+            assert!(found <= real, "{samples} {from} {to}");
+        }
+    }
+
+    #[test]
+    fn a_large_fraction_gets_the_rate_that_ffmpeg_gives_to_color() {
+        // The answers of FFmpeg 4.4, 6.1, 7.1 and 9.1, which agree.
+        for (rate, wanted) in [
+            ((30_000, 1_001), (30_000, 1_001)),
+            ((2_399_999, 100_000), (24, 1)),
+            ((60_000_029, 1_000_000), (60, 1)),
+            ((1_234_567_890, 20_576_131), (60, 1)),
+            ((1_001_001, 40_040), (1_000_976, 40_039)),
+            ((17_990_000, 600_601), (981_331, 32_762)),
+        ] {
+            let [rate, wanted] = [rate, wanted].map(|(num, den)| Rational::new(num, den).unwrap());
+            assert_eq!(rate_of_color(rate), wanted, "{rate:?}");
+        }
+    }
+
+    #[test]
+    fn concat_has_no_silence_to_write_in_front_of_a_piece_without_frames() {
+        // ADR 102. Only the two stand-ins change. The chains that make the output stay.
+        let mut waits = plan_of_lengths([(7_680, 4), (960, 0), (1_920, 1)], (24, 1));
+        let chain = |graph: &str, label: &str| -> String {
+            let mut chains = graph.split(';').filter(|chain| chain.ends_with(label));
+            chains.next().unwrap().to_owned()
+        };
+        // With an FFmpeg that has no such fault, the encoder keeps its graph.
+        let encoder = build_video_graph(&waits, Inputs::PerPiece);
+        assert_eq!(
+            chain(&encoder, "[pa0]"),
+            "anullsrc=r=48000:cl=mono,atrim=end_sample=7680,aformat=f=fltp:r=48000[pa0]"
+        );
+        waits.kept_silence_waits = true;
+        let encoder = build_video_graph(&waits, Inputs::PerPiece);
+        assert_eq!(
+            chain(&encoder, "[pa0]"),
+            "anullsrc=r=48000:cl=mono,atrim=end_sample=7680,aformat=f=fltp:r=48000,\
+             asettb=1/1000000,asetpts='max(PTS,166667-round(NB_SAMPLES*1000000/48000))'[pa0]"
+        );
+        assert_eq!(
+            chain(&encoder, "[pa1]"),
+            "anullsrc=r=48000:cl=mono,atrim=end_sample=960,aformat=f=fltp:r=48000[pa1]"
+        );
+        assert!(chain(&encoder, "[v1]").ends_with("trim=end_frame=0[v1]"));
+        let audio = build_audio_graph(&waits, Inputs::PerPiece);
+        for (label, frames) in [("[pv0]", 4), ("[pv1]", 1), ("[pv2]", 1)] {
+            let wanted = format!("color=s=2x2:r=24/1,trim=end_frame={frames}{label}");
+            assert_eq!(chain(&audio, label), wanted);
+        }
+        // The same pieces in another order have the graphs of before.
+        let mut ends = plan_of_lengths([(960, 0), (7_680, 4), (1_920, 1)], (24, 1));
+        ends.kept_silence_waits = true;
+        assert!(!build_video_graph(&ends, Inputs::PerPiece).contains("asettb"));
+        let audio = build_audio_graph(&ends, Inputs::PerPiece);
+        assert!(audio.contains("trim=end_frame=0[pv0]"), "{audio}");
+    }
+
+    #[test]
+    fn a_plan_of_silence_can_have_the_two_graphs_with_the_stand_ins() {
+        // ADR 102. The graph of one process has no stand-ins, so it stays as it is.
+        let silent = |pieces, rate| {
+            let mut plan = plan_of_lengths(pieces, rate);
+            stream_mut(&mut plan).silence_layout = Some("stereo".to_owned());
+            assert!(!plan.reads_audio_stream() && !plan.separate_audio_process());
+            plan
+        };
+        let waits = [(7_680, 4), (960, 0), (1_920, 1)];
+        assert!(!waits_for_a_frame(&silent(
+            [(7_680, 4), (1_920, 1), (960, 0)],
+            (24, 1)
+        )));
+        let mut plan = silent(waits, (24, 1));
+        assert!(waits_for_a_frame(&plan));
+        let graph = build_filter_graph(&plan, Inputs::PerPiece);
+        assert!(graph.contains("trim=end_frame=0[v1]") && !graph.contains("asettb"));
+        plan.kept_silence_waits = true;
+        assert!(plan.separate_audio_process());
+        assert!(build_video_graph(&plan, Inputs::PerPiece).contains("asettb"));
+        // `color` gives 24 fps for this rate. The video of one process has the exact rate, so the
+        // stand-in for it has the exact rate too.
+        let rate = (2_400_001, 100_000);
+        plan = silent(waits, rate);
+        plan.kept_silence_waits = true;
+        let audio = build_audio_graph(&plan, Inputs::PerPiece);
+        let exact = "color=s=2x2:r=2400001/100000,fps=2400001/100000,trim=end_frame=4[pv0];";
+        assert!(audio.starts_with(exact), "{audio}");
+        let audio = build_audio_graph(&plan_of_lengths(waits, rate), Inputs::PerPiece);
+        assert!(audio.starts_with("color=s=2x2:r=2400001/100000,trim=end_frame=4[pv0];"));
+    }
+
+    #[test]
+    fn a_chain_whose_input_keeps_the_graph_has_one_scaler() {
+        // ADR 102. The scaler of the fit step converts each picture already.
+        let mut plan = fixture_plan(2);
+        let before = build_video_graph(&plan, Inputs::PerPiece);
+        plan.segments[1].keeps_graph = true;
+        let scaler = ",scale=flags=lanczos+accurate_rnd+full_chroma_int,format=yuv420p,";
+        let (first, second) = before.split_at(before.rfind(",format=yuv420p,").unwrap());
+        assert!(first.contains(",format=yuv420p,") && second.contains("[f1]"));
+        assert_eq!(
+            build_video_graph(&plan, Inputs::PerPiece),
+            format!("{first}{}", second.replace(",format=yuv420p,", scaler))
+        );
+        fit_to(&mut plan, 1280, 720);
+        let kept = build_video_graph(&plan, Inputs::PerPiece);
+        plan.segments[1].keeps_graph = false;
+        assert_eq!(kept, build_video_graph(&plan, Inputs::PerPiece));
     }
 
     #[test]
@@ -2645,6 +3014,7 @@ mod tests {
             reported_frame_count: None,
             sample_aspect_ratio: None,
             rotation: 0,
+            has_display_matrix: false,
             video_end_pts: None,
             audio: with_audio.then(|| AudioProbe {
                 index: 2,
@@ -3511,6 +3881,7 @@ mod tests {
                 audio_out_tick: Some(ticks.1),
                 frames: Some(60),
                 rounds_end_up: false,
+                keeps_graph: false,
                 audio_cuts: vec![],
             }
         };
@@ -3563,6 +3934,7 @@ mod tests {
             total_duration: Rational::new(3, 1).unwrap(),
             copied_audio: None,
             audio_copy_refusal: None,
+            kept_silence_waits: false,
         }
     }
 

@@ -788,6 +788,7 @@ mod tests {
             reported_frame_count: None,
             sample_aspect_ratio: None,
             rotation: 0,
+            has_display_matrix: false,
             video_end_pts: None,
             audio: None,
             audio_streams: Vec::new(),

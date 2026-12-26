@@ -4,6 +4,7 @@
 - Date: 2026-12-24
 - Deciders: capric98
 - Amends: ADR 014, ADR 023, ADR 040
+- Amended by: ADR 102
 
 ## Context
 
@@ -82,7 +83,8 @@ When the encoder is `flac` or `wavpack` and it reads the graph, the command has 
 behind `-c:a`. FFmpeg then divides the audio into frames of 4608 samples. Only the last one can be shorter.
 
 - The command of each other encoder does not change. The command of an encoder that reads the pipe does not change
-  either.
+  either. (Changed on 2026-12-25, ADR 102.) An export whose audio is all silence can have two processes with
+  some versions of FFmpeg. Its encoder reads the pipe, and it still has this option.
 - The options of the preset come behind this option. So a `frame_size` in the audio options of the preset has
   priority. It is the choice of the user, and QuipClip does not check it. This changes the rule of ADR 040 for
   this one option.

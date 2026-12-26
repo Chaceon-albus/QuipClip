@@ -573,6 +573,7 @@ pub fn build_plan(
             audio_out_tick,
             frames,
             rounds_end_up,
+            keeps_graph: false,
             audio_cuts: Vec::new(),
         });
     }
@@ -642,6 +643,7 @@ pub fn build_plan(
         segments: planned_segments,
         container: preset.container,
         total_duration,
+        kept_silence_waits: false,
     })
 }
 
@@ -1813,6 +1815,7 @@ pub(crate) mod tests {
             reported_frame_count: None,
             sample_aspect_ratio: None,
             rotation: 0,
+            has_display_matrix: false,
             video_end_pts: None,
             audio: None,
             audio_streams: Vec::new(),

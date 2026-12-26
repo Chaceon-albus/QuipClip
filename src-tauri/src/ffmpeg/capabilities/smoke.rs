@@ -46,7 +46,7 @@ const STDERR_CAPTURE_LIMIT: usize = 8 * 1024;
 /// it: `ffmpeg -encoders` on a full GPL build prints tens of kilobytes, and `-filters` prints
 /// more. One mebibyte leaves that whole range untouched and still bounds the memory a runaway
 /// process can make this process hold.
-const STDOUT_CAPTURE_LIMIT: usize = 1024 * 1024;
+pub const STDOUT_CAPTURE_LIMIT: usize = 1024 * 1024;
 
 /// The largest number of stderr-tail *input* bytes a probe failure puts in a `detail` field.
 ///
