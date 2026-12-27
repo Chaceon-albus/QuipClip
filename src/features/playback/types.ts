@@ -30,9 +30,9 @@ export interface PlaybackSource {
    * The media time of `videoStartPts`, when the mapping is known before the first frame. The
    * remux windows of a MediaSource source keep the absolute source timestamps and the page sets
    * `timestampOffset`, so this media time is known by construction, and the store takes the
-   * anchor of ADR 003 from it instead of from the first frame callback (ADR 046). A native MP4 that
-   * hides pictures in front of its first one has it too: the import reads it from the file on macOS
-   * (`ImportMediaResult.firstPictureTime`, ADR 107).
+   * anchor of ADR 003 from it instead of from the first frame callback (ADR 046). Some native MP4
+   * files have it too: the import reads it from the file on macOS
+   * (`ImportMediaResult.firstPictureTime`, ADR 107, ADR 108).
    */
   readonly anchorMediaTime?: number | null;
 }
@@ -519,10 +519,11 @@ export interface PlaybackActions {
    * play.
    *
    * A native source with a known anchor is an MP4 that hides pictures in front of its first one (ADR
-   * 107). WebKit starts to play such a file at the next keyframe, and it can then give no frame
-   * callback at all. Such a source gets no play. While no navigation is pending, it gets one paused
-   * seek to `videoStartPts`, which shows its first picture. The store checks the known anchor with the
-   * first frame callback, as for a MediaSource source.
+   * 107), or one with no edit list whose first picture starts behind 0 (ADR 108). WebKit starts to
+   * play the first kind at the next keyframe, and a play of both kinds can give no frame callback at
+   * all. Such a source gets no play. While no navigation is pending, it gets one paused seek to
+   * `videoStartPts`, which shows its first picture. The store checks the known anchor with the first
+   * frame callback, as for a MediaSource source.
    *
    * Does nothing unless the element is attached, ready, paused and has no stall. The muted play also
    * needs a calibration that is "calibrating" with no anchor and no seek before it, a source with no
@@ -931,16 +932,37 @@ export interface PlaybackActions {
    * nothing while the element seeks. The seek over a gap, the flush of a play and the repairs of
    * `repairSeek` do not wait, and the seek over a gap and a play start the request that waits.
    *
-   * The preview also holds them at the start of an MP4 that hides pictures in front of its first one,
-   * from the `seeked` of the first seek to the first frame callback (ADR 107).
+   * The preview also holds them at the start of a native source with a known anchor, from the
+   * `seeked` of the first seek to the first frame callback (ADR 107).
    */
   holdSeeks: (sourceRevisionKey: string, element: PlaybackMediaElement) => void;
 
   /**
-   * Ends the hold of `holdSeeks` on the matching element, and starts the seek that waited in the
-   * queue, unless a seek runs.
+   * Ends the hold of `holdSeeks` or of `setSeekSettler` on the matching element, and starts the seek
+   * that waited in the queue, unless a seek runs.
    */
   releaseSeekHold: (sourceRevisionKey: string, element: PlaybackMediaElement) => void;
+
+  /**
+   * Gives the function that settles the matching element behind a playback, or null to take it back
+   * (ADR 108). In WKWebView, the first paused seek of a native source behind a playback often gets
+   * the frame callback of another frame, or none.
+   *
+   * When the element played, the next seek that finds it paused does not start. It waits in the
+   * queue, the store holds the seeks of the element as `holdSeeks` does, and it calls `settle` one
+   * time. The preview then prepares the element and calls `releaseSeekHold`, which starts the seek.
+   * Each play counts: one of the user, the muted play of `primeFirstFrame`, and one from outside the
+   * store, such as from a media key. A newer request replaces the one that waits, and a play starts
+   * it at once. A seek that keeps the playback running, the seek over a gap and the repairs do not
+   * wait. With no function, no seek waits.
+   *
+   * An attach, a detach and a reset drop the function, the wait and the memory of the play.
+   */
+  setSeekSettler: (
+    sourceRevisionKey: string,
+    element: PlaybackMediaElement,
+    settle: (() => void) | null,
+  ) => void;
 
   /** Reads and stores a finite non-negative browser duration for the matching source. */
   syncBrowserDuration: (
@@ -964,7 +986,8 @@ export interface PlaybackActions {
 
   /**
    * Synchronizes state when the matching video element finishes a seek (onSeeked event).
-   * Dispatches the next queued seek if one is pending. Otherwise, unless the last seek was a
+   * Dispatches the next queued seek if one is pending, unless the element still settles
+   * (`setSeekSettler`). With no queued seek, and unless the last seek was a
    * scrub or a navigation is deferred, it clears the display target: when not in the ready
    * state, and in the ready state when the presented frame holds the position of the element,
    * because the frame callback of the seek can run before the seek ends (ADR 022). In the ready

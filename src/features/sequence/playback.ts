@@ -1329,6 +1329,7 @@ export function createSequencePlayback(
     repairStalledSeek: (...args) => playback.getState().repairStalledSeek(...args),
     holdSeeks: (...args) => playback.getState().holdSeeks(...args),
     releaseSeekHold: (...args) => playback.getState().releaseSeekHold(...args),
+    setSeekSettler: (...args) => playback.getState().setSeekSettler(...args),
     syncBrowserDuration: (...args) => playback.getState().syncBrowserDuration(...args),
     syncBrowserTime: (...args) => playback.getState().syncBrowserTime(...args),
     syncSeeking: (...args) => playback.getState().syncSeeking(...args),

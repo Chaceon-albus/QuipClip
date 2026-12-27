@@ -129,6 +129,7 @@ document summarizes them and shows how the parts fit together.
 | [`105-export-a-piece-across-a-change-of-the-colors.md`](../.agents/decisions/105-export-a-piece-across-a-change-of-the-colors.md)                                       | With FFmpeg 9.1, a piece across a change of only the colors has all its pictures           |
 | [`106-keep-an-flv-playing-where-its-audio-or-both-tracks-are-missing.md`](../.agents/decisions/106-keep-an-flv-playing-where-its-audio-or-both-tracks-are-missing.md)   | The preview of an FLV goes on where the recording has no audio, or no audio and no video   |
 | [`107-show-the-right-picture-in-a-cut-mp4-and-after-each-seek.md`](../.agents/decisions/107-show-the-right-picture-in-a-cut-mp4-and-after-each-seek.md)                 | A cut MP4 has the right marks, and a seek to a PTS shows the picture of that PTS           |
+| [`108-show-the-right-pts-at-the-first-seek-behind-a-playback.md`](../.agents/decisions/108-show-the-right-pts-at-the-first-seek-behind-a-playback.md)                   | On macOS, the first seek behind a playback of an MP4 gives the right mark                  |
 
 ## Shape
 
@@ -292,6 +293,9 @@ quarter of the normal rate, until its first frame callback, and pauses it there
 (`primeFirstFrame`, ADR 003). An MP4 that was cut without a new encode can hide frames in
 front of its first one. The import on macOS then reads the media time of the first frame from the
 file. The store takes this time as the anchor, and it sends one seek in place of the play (ADR 107).
+WebKit can lose the frame callback of the first paused seek behind a playback. So on macOS, the store
+lets this seek wait in its queue. The page waits for two animation frames and requests the callback
+again, and then the seek starts (ADR 108).
 
 Version 1 precise editing assumes a continuous, linear, slope-one mapping between the
 browser timeline and source PTS. It also assumes that separately editable presented frames

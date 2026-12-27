@@ -44,6 +44,7 @@ import type {
   PlaybackMediaElement,
   PlaybackSource,
   PlaybackStop,
+  SeekOptions,
   SegmentPlayback,
 } from "./types";
 
@@ -14680,6 +14681,432 @@ describe("An MP4 that hides pictures in front of its first one (ADR 107)", () =>
     prime();
     expect(video.currentTimeSets).toBe(0);
     expect(video.playCalls).toBe(0);
+  });
+});
+
+describe("The first paused seek behind a playback (setSeekSettler, ADR 108)", () => {
+  const source: PlaybackSource = {
+    path: "/media/plain.mp4",
+    size: 4194304,
+    mtime: 1795151828,
+    videoTimeBase: { n: 1, d: 15360 },
+    videoStartPts: "0" as Pts,
+    videoDurationTicks: "307200" as TickCount,
+    avgFrameRate: { n: 30, d: 1 },
+    rFrameRate: { n: 30, d: 1 },
+    approximateDurationSeconds: 20,
+  };
+  const key = getSourceRevisionKey(source);
+  type FakeVideo = ReturnType<typeof createFakeVideo>;
+
+  /** Attaches a new element with its metadata, and gives the store `settle` for it. */
+  function load(
+    store: PlaybackStore,
+    settle: (() => void) | null,
+    options?: Parameters<typeof createFakeVideo>[0],
+  ) {
+    const video = Object.assign(createFakeVideo({ duration: 20, ...options }), {
+      muted: false,
+      playbackRate: 1,
+    });
+    store.getState().attach(source, video);
+    video.readyState = 1;
+    store.getState().syncReady(key, video);
+    if (settle !== null) {
+      store.getState().setSeekSettler(key, video, settle);
+    }
+    return video;
+  }
+
+  /** A calibrated element that never played, and the function that settles it. */
+  function setup(options?: Parameters<typeof createFakeVideo>[0]) {
+    const store = createPlaybackStore();
+    const settle = vi.fn();
+    const video = load(store, settle, options);
+    store.getState().syncPresentedFrame(key, 0, 1, video);
+    expect(store.getState().calibrationStatus).toBe("ready");
+    return { store, video, settle };
+  }
+
+  /** The playback of the user, with its event and the frame of 1 s. */
+  function playOn(store: PlaybackStore, video: FakeVideo): void {
+    store.getState().play();
+    store.getState().syncPlay(key, video);
+    video.currentTime = 1;
+    video.seeking = false;
+    store.getState().syncPresentedFrame(key, 1, 30, video);
+    expect(store.getState().isPlaying).toBe(true);
+  }
+
+  const seekTo = (store: PlaybackStore, seconds: number, options?: SeekOptions) =>
+    store.getState().seekToPts(String(seconds * 15360) as Pts, options);
+
+  it("waits until the preview settled the element, and then goes to its exact target", () => {
+    const { store, video, settle } = setup();
+    playOn(store, video);
+    const sets = video.currentTimeSets;
+
+    seekTo(store, 3);
+
+    expect(settle).toHaveBeenCalledTimes(1);
+    expect(video.currentTimeSets).toBe(sets);
+    // The user sees the request at once.
+    expect(video.paused).toBe(true);
+    expect(store.getState().isPlaying).toBe(false);
+    expect(store.getState().presentedFrame).toBeNull();
+    expect(store.getState().seekTargetSeconds).toBe(3);
+
+    store.getState().releaseSeekHold(key, video);
+    expect(video.currentTimeSets).toBe(sets + 1);
+    expect(video.currentTime).toBeCloseTo(aimed(3), 12);
+    fireSeeked(store, key, video);
+    store.getState().syncPresentedFrame(key, 3, 31, video);
+    expect(store.getState().presentedFrame?.inferredSourcePts).toBe("46080");
+    expect(store.getState().seekTargetSeconds).toBeNull();
+    expect(settle).toHaveBeenCalledTimes(1);
+  });
+
+  it("can start inside of the call that settles the element", () => {
+    const { store, video, settle } = setup();
+    settle.mockImplementation(() => store.getState().releaseSeekHold(key, video));
+    playOn(store, video);
+    seekTo(store, 3);
+    expect(video.currentTime).toBeCloseTo(aimed(3), 12);
+    expect(settle).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not make the second seek wait", () => {
+    const { store, video, settle } = setup();
+    playOn(store, video);
+    seekTo(store, 3);
+    store.getState().releaseSeekHold(key, video);
+    fireSeeked(store, key, video);
+
+    seekTo(store, 5);
+    expect(video.currentTime).toBeCloseTo(aimed(5), 12);
+    expect(settle).toHaveBeenCalledTimes(1);
+  });
+
+  it("makes a frame step wait, and the seek of a playback that the user paused before", () => {
+    const { store, video, settle } = setup();
+    playOn(store, video);
+    store.getState().pause();
+    store.getState().syncPause(key, video);
+    expect(settle).not.toHaveBeenCalled();
+    const sets = video.currentTimeSets;
+
+    expect(store.getState().seekNominal(1)).toBe("stepped");
+    expect(settle).toHaveBeenCalledTimes(1);
+    expect(video.currentTimeSets).toBe(sets);
+    store.getState().releaseSeekHold(key, video);
+    expect(video.currentTime).toBeCloseTo(31.5 / 30, 9);
+  });
+
+  it("starts the latest request, and settles the element one time", () => {
+    const { store, video, settle } = setup();
+    playOn(store, video);
+    const sets = video.currentTimeSets;
+    seekTo(store, 3);
+    seekTo(store, 5);
+    store.getState().seekNominal(1);
+    store.getState().seekNominal(1);
+
+    expect(settle).toHaveBeenCalledTimes(1);
+    store.getState().releaseSeekHold(key, video);
+    expect(video.currentTimeSets).toBe(sets + 1);
+    expect(video.currentTime).toBeCloseTo(152.5 / 30, 9);
+  });
+
+  it("gives no late frame of the playback to the edit actions while the seek waits", () => {
+    const { store, video } = setup();
+    playOn(store, video);
+    seekTo(store, 3);
+    store.getState().syncPresentedFrame(key, 31 / 30, 31, video);
+    expect(store.getState().presentedFrame).toBeNull();
+    expect(store.getState().seekTargetSeconds).toBe(3);
+
+    store.getState().releaseSeekHold(key, video);
+    expect(store.getState().presentedFrame).toBeNull();
+    store.getState().syncPresentedFrame(key, 3, 32, video);
+    fireSeeked(store, key, video);
+    expect(store.getState().presentedFrame?.inferredSourcePts).toBe("46080");
+    expect(store.getState().seekTargetSeconds).toBeNull();
+  });
+
+  it("gives the frames of a playback that starts in the wait at once", () => {
+    const { store, video } = setup();
+    playOn(store, video);
+    seekTo(store, 3);
+    store.getState().play();
+    fireSeeked(store, key, video);
+    store.getState().syncPresentedFrame(key, 3, 31, video);
+    expect(store.getState().presentedFrame?.inferredSourcePts).toBe("46080");
+  });
+
+  it("names that late frame when the seek lands on it and gets no callback", () => {
+    const { store, video } = setup();
+    playOn(store, video);
+    store.getState().seekToPts("15872" as Pts);
+    store.getState().syncPresentedFrame(key, 31 / 30, 31, video);
+    expect(store.getState().presentedFrame).toBeNull();
+
+    store.getState().releaseSeekHold(key, video);
+    fireSeeked(store, key, video);
+    expect(store.getState().presentedFrame?.inferredSourcePts).toBe("15872");
+    expect(store.getState().seekTargetSeconds).toBeNull();
+  });
+
+  it("does not start at a late seeked", () => {
+    const { store, video } = setup();
+    playOn(store, video);
+    seekTo(store, 2, { keepPlaying: true });
+    // The element ended this seek, and its event is still on its way.
+    video.seeking = false;
+    const sets = video.currentTimeSets;
+    seekTo(store, 3);
+    store.getState().syncSeeked(key, video);
+    expect(video.currentTimeSets).toBe(sets);
+    expect(store.getState().seekTargetSeconds).toBe(3);
+    store.getState().releaseSeekHold(key, video);
+    expect(video.currentTime).toBeCloseTo(aimed(3), 12);
+  });
+
+  it("makes no seek wait that keeps the playback running, and none over a gap", () => {
+    const { store, video, settle } = setup();
+    playOn(store, video);
+    seekTo(store, 3, { keepPlaying: true });
+    expect(video.currentTime).toBeCloseTo(aimed(3), 12);
+    expect(video.paused).toBe(false);
+    fireSeeked(store, key, video);
+
+    store.getState().seekApproximate(5, { overGap: true });
+    expect(video.currentTime).toBe(5);
+    expect(settle).not.toHaveBeenCalled();
+  });
+
+  it("makes a paused seek wait that was behind a seek of the playback", () => {
+    const { store, video, settle } = setup();
+    playOn(store, video);
+    seekTo(store, 3, { keepPlaying: true });
+    seekTo(store, 5);
+    expect(settle).not.toHaveBeenCalled();
+    const sets = video.currentTimeSets;
+    // The frame of the first seek comes in front of its `seeked`.
+    store.getState().syncPresentedFrame(key, 3, 31, video);
+
+    fireSeeked(store, key, video);
+    expect(settle).toHaveBeenCalledTimes(1);
+    expect(video.currentTimeSets).toBe(sets);
+    expect(store.getState().presentedFrame).toBeNull();
+    expect(store.getState().seekTargetSeconds).toBe(5);
+    store.getState().releaseSeekHold(key, video);
+    expect(video.currentTime).toBeCloseTo(aimed(5), 12);
+  });
+
+  it("goes at once at a play, and a seek behind that play waits again", () => {
+    const { store, video, settle } = setup();
+    playOn(store, video);
+    seekTo(store, 3);
+    store.getState().play();
+    expect(video.currentTime).toBeCloseTo(aimed(3), 12);
+    expect(video.paused).toBe(false);
+    expect(store.getState().isPlaying).toBe(true);
+    fireSeeked(store, key, video);
+    const sets = video.currentTimeSets;
+
+    // Still in the first wait, whose end starts the second one.
+    seekTo(store, 5);
+    expect(settle).toHaveBeenCalledTimes(1);
+    store.getState().releaseSeekHold(key, video);
+    expect(settle).toHaveBeenCalledTimes(2);
+    expect(video.currentTimeSets).toBe(sets);
+    store.getState().releaseSeekHold(key, video);
+    expect(video.currentTime).toBeCloseTo(aimed(5), 12);
+    expect(settle).toHaveBeenCalledTimes(2);
+  });
+
+  it("starts the sound of a scrub sample together with its seek", () => {
+    const request = vi.fn();
+    setScrubCue({ request, stop: vi.fn() });
+    try {
+      const { store, video } = setup();
+      playOn(store, video);
+      seekTo(store, 3, { scrub: true });
+      expect(request).not.toHaveBeenCalled();
+      store.getState().releaseSeekHold(key, video);
+      expect(request.mock.calls).toEqual([[aimed(3), 1, "drag"]]);
+    } finally {
+      setScrubCue(null);
+    }
+  });
+
+  it("waits behind the muted play of the first picture", () => {
+    const store = createPlaybackStore();
+    const settle = vi.fn();
+    const video = load(store, settle);
+    store.getState().primeFirstFrame(key, video, () => false);
+    expect(video.playCalls).toBe(1);
+    store.getState().syncPresentedFrame(key, 0, 1, video);
+    expect(video.paused).toBe(true);
+
+    seekTo(store, 3);
+    expect(settle).toHaveBeenCalledTimes(1);
+    expect(video.currentTimeSets).toBe(0);
+    store.getState().releaseSeekHold(key, video);
+    expect(video.currentTime).toBeCloseTo(aimed(3), 12);
+  });
+
+  it.each([
+    ["a seek", (store: PlaybackStore) => seekTo(store, 3), aimed(3)],
+    ["a step", (store: PlaybackStore) => store.getState().seekNominal(4), 4.5 / 30],
+    [
+      "a seek and a step",
+      (store: PlaybackStore) => {
+        seekTo(store, 3);
+        store.getState().seekNominal(1);
+      },
+      91.5 / 30,
+    ],
+  ])("makes %s wait that already waited for the first picture", (_name, go, target) => {
+    const store = createPlaybackStore();
+    const settle = vi.fn();
+    const video = load(store, settle);
+    store.getState().primeFirstFrame(key, video, () => false);
+    go(store);
+    expect(settle).not.toHaveBeenCalled();
+
+    store.getState().syncPresentedFrame(key, 0, 1, video);
+    expect(settle).toHaveBeenCalledTimes(1);
+    expect(video.currentTimeSets).toBe(0);
+    store.getState().releaseSeekHold(key, video);
+    expect(video.currentTimeSets).toBe(1);
+    expect(video.currentTime).toBeCloseTo(target, 9);
+  });
+
+  it("does not wait on an element that never played", () => {
+    const { store, video, settle } = setup();
+    seekTo(store, 3);
+    expect(video.currentTime).toBeCloseTo(aimed(3), 12);
+    expect(settle).not.toHaveBeenCalled();
+  });
+
+  it("counts a play from outside the store", () => {
+    const { store, video, settle } = setup();
+    // The store does not know of this play, such as from a media key.
+    video.paused = false;
+    store.getState().syncPlay(key, video);
+    seekTo(store, 3);
+    expect(settle).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not count a play again when its event comes behind the pause of the seek", () => {
+    const { store, video, settle } = setup();
+    store.getState().play();
+    seekTo(store, 3);
+    expect(settle).toHaveBeenCalledTimes(1);
+
+    // The event of that play finds the element paused.
+    store.getState().syncPlay(key, video);
+    store.getState().releaseSeekHold(key, video);
+    expect(video.currentTime).toBeCloseTo(aimed(3), 12);
+    fireSeeked(store, key, video);
+    seekTo(store, 5);
+    expect(video.currentTime).toBeCloseTo(aimed(5), 12);
+    expect(settle).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not wait with no function, or with one that the preview took back", () => {
+    const store = createPlaybackStore();
+    const video = load(store, null);
+    store.getState().syncPresentedFrame(key, 0, 1, video);
+    playOn(store, video);
+    seekTo(store, 3);
+    expect(video.currentTime).toBeCloseTo(aimed(3), 12);
+    fireSeeked(store, key, video);
+
+    const settle = vi.fn();
+    store.getState().setSeekSettler(key, video, settle);
+    playOn(store, video);
+    store.getState().setSeekSettler(key, video, null);
+    seekTo(store, 5);
+    expect(video.currentTime).toBeCloseTo(aimed(5), 12);
+    expect(settle).not.toHaveBeenCalled();
+  });
+
+  it("leaves the queue behind a seek as it was when the preview gave no function", () => {
+    const store = createPlaybackStore();
+    const video = load(store, null);
+    store.getState().syncPresentedFrame(key, 0, 1, video);
+    // The hold of a MediaSource source, and in it a play that sends the seek and a new request.
+    store.getState().holdSeeks(key, video);
+    seekTo(store, 3);
+    store.getState().play();
+    seekTo(store, 5);
+    expect(video.currentTime).toBeCloseTo(aimed(3), 12);
+    fireSeeked(store, key, video);
+    expect(video.currentTime).toBeCloseTo(aimed(5), 12);
+  });
+
+  it("starts a seek that waits when the preview takes the function back and ends the hold", () => {
+    const { store, video, settle } = setup();
+    playOn(store, video);
+    seekTo(store, 3);
+    // With the function, the seek to 5 s would wait again for this play.
+    store.getState().play();
+    fireSeeked(store, key, video);
+    seekTo(store, 5);
+    store.getState().setSeekSettler(key, video, null);
+    store.getState().releaseSeekHold(key, video);
+    expect(video.currentTime).toBeCloseTo(aimed(5), 12);
+    expect(settle).toHaveBeenCalledTimes(1);
+  });
+
+  it("takes no function for another element or another source", () => {
+    const { store, video, settle } = setup();
+    const other = vi.fn();
+    store.getState().setSeekSettler(key, createFakeVideo(), other);
+    store.getState().setSeekSettler("other", video, other);
+    store.getState().setSeekSettler("other", video, null);
+    playOn(store, video);
+    seekTo(store, 3);
+    expect(other).not.toHaveBeenCalled();
+    expect(settle).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [
+      "a detach",
+      (store: PlaybackStore, video: FakeVideo) => store.getState().detach(key, video),
+    ],
+    ["an attach", () => undefined],
+    ["a reset", (store: PlaybackStore) => store.getState().reset()],
+  ])("%s drops the wait, the function and the memory of the play", (_name, drop) => {
+    const { store, video, settle } = setup();
+    playOn(store, video);
+    seekTo(store, 3);
+    // The element plays once more in the wait.
+    store.getState().play();
+    drop(store, video);
+
+    // The wait and the play of the old element do not reach the new one.
+    const settleNext = vi.fn();
+    const next = load(store, settleNext);
+    store.getState().syncPresentedFrame(key, 0, 1, next);
+    seekTo(store, 5);
+    expect(next.currentTime).toBeCloseTo(aimed(5), 12);
+    expect(settleNext).not.toHaveBeenCalled();
+    store.getState().releaseSeekHold(key, video);
+    expect(next.currentTimeSets).toBe(1);
+
+    // Neither does its function.
+    drop(store, next);
+    const last = load(store, null);
+    store.getState().syncPresentedFrame(key, 0, 1, last);
+    playOn(store, last);
+    seekTo(store, 7);
+    expect(last.currentTime).toBeCloseTo(aimed(7), 12);
+    expect(settle).toHaveBeenCalledTimes(1);
+    expect(settleNext).not.toHaveBeenCalled();
   });
 });
 

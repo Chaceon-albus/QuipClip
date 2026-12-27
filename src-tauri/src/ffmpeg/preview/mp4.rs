@@ -1,6 +1,6 @@
 //! What the import reads from an MP4 for the web view of macOS, which plays the file itself: whether the
-//! pictures of an H.264 MP4 change their size or their bit depth (ADR 103), and the media time of the
-//! first picture behind hidden ones (ADR 107).
+//! pictures of an H.264 MP4 change their size or their bit depth (ADR 103), and the media time of a
+//! first picture that the muted play of the preview does not show (ADR 107, ADR 108).
 //!
 //! The web view stops at such a change. The import looks for one, and the preview then plays the file
 //! through remux windows.
@@ -65,8 +65,8 @@ pub struct Facts {
     /// True when the web view of macOS cannot play the file over a change of its H.264 pictures, and
     /// the windows can.
     pub changes_picture: bool,
-    /// The media time of the first picture that the edit list shows, when it hides pictures in front of
-    /// it ([`first_picture`]).
+    /// The media time of the first picture, when the edit list hides pictures in front of it, or when
+    /// there is no edit list and it starts behind 0 ([`first_picture`]).
     pub first_picture: Option<Rational>,
 }
 
@@ -153,33 +153,18 @@ fn within<T: Send + 'static>(
 ///
 /// The list must have one edit with media, at the normal rate, with or without empty ones in front.
 /// `None` for each other list, and for tables that do not fit together.
+///
+/// Without an edit list, the media time is the time in the tables. With B-pictures, the first picture
+/// can then start behind 0, and this gives its start (ADR 108). `None` when the first picture starts at 0
+/// or in front of it.
 fn first_picture(moov: &[u8], stream: usize) -> Option<Rational> {
     let movie = find(moov, 0..moov.len(), &[b"moov"])?;
     let trak = tracks(moov, movie).nth(stream)?;
-    let list = &moov[find(moov, trak.body(), &[b"edts", b"elst"])?.body()];
-    let wide = list.first()? == &1;
-    let (mut empty, mut cut) = (0_u64, None);
-    for index in 0..u32_at(list, 4)? as usize {
-        let (length, media_time, rate) = if wide {
-            let at = 8 + 20 * index;
-            let media_time = u64_at(list, at + 8)?.cast_signed();
-            (u64_at(list, at)?, media_time, u32_at(list, at + 16)?)
-        } else {
-            let at = 8 + 12 * index;
-            let media_time = u32_at(list, at + 4)?.cast_signed();
-            (
-                u32_at(list, at)?.into(),
-                media_time.into(),
-                u32_at(list, at + 8)?,
-            )
-        };
-        match (cut, media_time) {
-            (None, -1) => empty = empty.checked_add(length)?,
-            (None, 0..) if rate == 1 << 16 => cut = Some(media_time),
-            _ => return None,
-        }
-    }
-    let cut = cut?;
+    let list = find(moov, trak.body(), &[b"edts", b"elst"]);
+    let (empty, cut) = match list {
+        Some(list) => read_edits(&moov[list.body()])?,
+        None => (0, 0),
+    };
 
     let stbl = find(moov, trak.body(), &[b"mdia", b"minf", b"stbl"])?;
     let table = |kind: &[u8; 4]| Some(&moov[find(moov, stbl.body(), &[kind])?.body()]);
@@ -208,13 +193,48 @@ fn first_picture(moov: &[u8], stream: usize) -> Option<Rational> {
         }
         decoded_at += i64::from(length);
     }
-    let behind_cut = first.filter(|_| hides)? - cut;
+    let behind_cut = first? - cut;
+    let is_known = match list {
+        Some(_) => hides,
+        None => !hides && behind_cut > 0,
+    };
+    if !is_known {
+        return None;
+    }
     // The empty edits count in the time scale of the movie.
     let scale = time_scale(moov, movie.body(), &[b"mvhd"])?;
     let empty = Rational::new(empty.try_into().ok()?, scale.into())?;
     let scale = time_scale(moov, trak.body(), &[b"mdia", b"mdhd"])?;
     let time = empty.add(Rational::new(behind_cut, scale.into())?)?;
     (time.num().max(time.den()) <= JAVASCRIPT_MAX_SAFE_INTEGER).then_some(time)
+}
+
+/// The length of the empty edits of `list`, in the time scale of the movie, and the media time of the
+/// one edit with media behind them. `None` for each other list.
+fn read_edits(list: &[u8]) -> Option<(u64, i64)> {
+    let wide = list.first()? == &1;
+    let (mut empty, mut cut) = (0_u64, None);
+    for index in 0..u32_at(list, 4)? as usize {
+        let (length, media_time, rate) = if wide {
+            let at = 8 + 20 * index;
+            let media_time = u64_at(list, at + 8)?.cast_signed();
+            (u64_at(list, at)?, media_time, u32_at(list, at + 16)?)
+        } else {
+            let at = 8 + 12 * index;
+            let media_time = u32_at(list, at + 4)?.cast_signed();
+            (
+                u32_at(list, at)?.into(),
+                media_time.into(),
+                u32_at(list, at + 8)?,
+            )
+        };
+        match (cut, media_time) {
+            (None, -1) => empty = empty.checked_add(length)?,
+            (None, 0..) if rate == 1 << 16 => cut = Some(media_time),
+            _ => return None,
+        }
+    }
+    Some((empty, cut?))
 }
 
 /// The values of a table of runs, one for each sample. Each run has the number of its samples and their
@@ -911,6 +931,8 @@ mod tests {
     /// A video track with an edit list, behind an audio track.
     #[derive(Clone)]
     struct Cut {
+        /// False for a video track with no edit list.
+        listed: bool,
         /// The length, the media time and the rate of each edit.
         edits: Vec<(u32, i32, u32)>,
         /// The runs of the lengths of the samples, and of the shifts of their times.
@@ -927,6 +949,7 @@ mod tests {
         /// Four pictures of 500 ticks in the order I, P, B, B. They show at 500, 2000, 1000 and 1500.
         fn at(media_time: i32) -> Self {
             Self {
+                listed: true,
                 edits: vec![(1000, media_time, NORMAL)],
                 lengths: vec![(4, 500)],
                 shifts: vec![(1, 500), (1, 1500), (2, 0)],
@@ -975,7 +998,12 @@ mod tests {
             }
             let minf = boxed(b"minf", &[&boxed(b"stbl", &[&stbl.concat()])]);
             let mdia = boxed(b"mdia", &[&header(b"mdhd", self.scales.1), &minf]);
-            let video = boxed(b"trak", &[&boxed(b"edts", &[&elst]), &mdia]);
+            let edts = if self.listed {
+                boxed(b"edts", &[&elst])
+            } else {
+                vec![]
+            };
+            let video = boxed(b"trak", &[&edts, &mdia]);
             let audio = boxed(b"trak", &[&boxed(b"mdia", &[&header(b"mdhd", 48_000)])]);
             boxed(b"moov", &[&header(b"mvhd", self.scales.0), &audio, &video])
         }
@@ -1032,6 +1060,36 @@ mod tests {
         for stream in [0, 2] {
             assert_eq!(first_picture(&Cut::at(700).moov(false), stream), None);
         }
+    }
+
+    #[test]
+    fn without_an_edit_list_a_first_picture_behind_0_gives_its_start() {
+        let without_list = |shifts: Vec<(u32, i32)>| Cut {
+            listed: false,
+            shifts,
+            ..Cut::at(0)
+        };
+        for (shifts, start) in [
+            // The pictures show at 500, 2000, 1000 and 1500. An edit list from 0 gives no time here.
+            (Cut::at(0).shifts, Some(500)),
+            // The second picture in the file shows first, at 400: 1000, 400, 1500 and 2000.
+            (vec![(1, 1000), (1, -100), (2, 500)], Some(400)),
+            // The first picture shows at 0, with and without shifts.
+            (vec![(1, 0), (1, 1000), (2, -500)], None),
+            (vec![], None),
+            // The first picture shows at -100, and the next one at 500.
+            (vec![(1, -100), (1, 1500), (1, -500), (1, 0)], None),
+        ] {
+            let start = start.and_then(|ticks| Rational::new(ticks, 16_000));
+            assert_eq!(without_list(shifts.clone()).first(), start, "{shifts:?}");
+        }
+        // The `moov` of a file of fragments has no samples.
+        let fragments = Cut {
+            lengths: vec![],
+            count: 0,
+            ..without_list(vec![])
+        };
+        assert_eq!(fragments.first(), None);
     }
 
     #[test]

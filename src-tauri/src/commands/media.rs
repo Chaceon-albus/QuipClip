@@ -38,7 +38,8 @@ pub struct ImportMediaResult {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub changes_picture: bool,
     /// The time in seconds at which the web view of macOS shows the picture of `video_start_pts`, for an
-    /// MP4 that hides pictures in front of it (ADR 107).
+    /// MP4 that hides pictures in front of it (ADR 107), and for one with no edit list whose first
+    /// picture starts behind 0 (ADR 108).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_picture_time: Option<Rational>,
 }

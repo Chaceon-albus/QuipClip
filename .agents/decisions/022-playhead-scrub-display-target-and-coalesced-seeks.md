@@ -4,7 +4,7 @@
 - Date: 2026-09-22
 - Deciders: capric98
 - Amends: ADR 019
-- Amended by: ADR 035, ADR 039, ADR 046, ADR 052, ADR 063, ADR 074, ADR 078, ADR 107
+- Amended by: ADR 035, ADR 039, ADR 046, ADR 052, ADR 063, ADR 074, ADR 078, ADR 107, ADR 108
 
 ## Context
 
@@ -158,6 +158,10 @@ the request, unless a seek runs then: the request then waits for the `seeked` of
 request that keeps the playback running lets the element play on during that wait. The seek
 over a gap, a play and the repairs of ADR 046 do not wait, and the seek over a gap and a play
 start the request that waits. ADR 046 states the rule.
+
+(Changed on 2026-12-27, ADR 108.) On macOS, the first paused seek behind a playback also waits in the
+queue, for two animation frames. This is so for a source that does not play through a `MediaSource`. A
+play of the user does not wait, and it starts the request that waits.
 
 (Added on 2026-12-27, ADR 107.) A seek to a PTS goes 3 µs behind the start of its tick, and at most
 0.4 ticks. The web view can cut the target to its own time, and before this change it could then show

@@ -4,6 +4,7 @@
 - Date: 2026-12-27
 - Deciders: capric98
 - Amends: ADR 003, ADR 022, ADR 026, ADR 046, ADR 103
+- Amended by: ADR 108
 
 ## Context
 
@@ -113,6 +114,8 @@ The rule is:
 The result of the import then has `firstPictureTime`, an exact fraction of a second. A file that hides no picture has
 no such time. A project file does not hold it, because each open of a project imports its sources again.
 
+(Changed on 2026-12-27, ADR 108.) A file with no edit list whose first picture starts behind 0 has this time too.
+
 For a file with this time, the page does not wait for a frame to know the anchor:
 
 - The time is the known anchor of the source, as for a source that plays through windows (ADR 046). The calibration is
@@ -189,5 +192,6 @@ These limits are known:
   or after 0 still do not show.
 - On macOS, the first seek behind the load of an MP4 with no cut can keep the old picture until the next seek. The old
   code did this in 14 of 72 loads, and the new code in 18 of 72. A page with only a `<video>` element does it too.
-  This fault is older than this record.
+  This fault is older than this record. (Changed on 2026-12-27: ADR 108 repairs it. The test read the picture that
+  came with the last frame callback, and not the picture on the screen.)
 - There was no test on Windows or in the built application.

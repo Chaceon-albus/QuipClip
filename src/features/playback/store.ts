@@ -75,8 +75,9 @@ export function getNominalFrameRate(
 /**
  * The media time of `videoStartPts` when the mapping of the source is known before its first
  * frame, or null for a source that the first frame callback anchors (ADR 003). A source that plays
- * through a MediaSource has a known anchor (ADR 046), and so has an MP4 that hides pictures in front
- * of its first one, on macOS (ADR 107).
+ * through a MediaSource has a known anchor (ADR 046). On macOS, so has an MP4 that hides pictures in
+ * front of its first one (ADR 107), and one with no edit list whose first picture starts behind 0
+ * (ADR 108).
  */
 function knownAnchor(source: PlaybackSource | null): number | null {
   const anchor = source?.anchorMediaTime;
@@ -867,6 +868,16 @@ export function createPlaybackStore(
    * after each `seeked`, and releaseSeekHold starts the seek that waits. The store has no timer.
    */
   let seekHoldElement: PlaybackMediaElement | null = null;
+  /**
+   * The function of the preview that settles the attached element (setSeekSettler, ADR 108), or
+   * null. An attach, a detach and a reset drop it, so it never acts for another element.
+   */
+  let settleElement: (() => void) | null = null;
+  /**
+   * True when the attached element played, and no paused seek waited for it to settle since then
+   * (waitsToSettle). The muted play of the priming counts too.
+   */
+  let playedSinceSettle = false;
   /** True when the last seek that issueSeek sent kept the playback running. */
   let issuedKeepsPlaying = false;
   // Position of the last scrub audio burst request, or of the last backward scrub sample, which
@@ -1089,8 +1100,8 @@ export function createPlaybackStore(
       // and the page sets `timestampOffset` so that this media time is videoStartPts. The anchor
       // is therefore known now, and the calibration does not wait for a first frame. The first
       // frame of such a source need not be the frame of videoStartPts: FFmpeg and MSE drop the
-      // frames before the first keyframe. The import reads the anchor of an MP4 that hides
-      // pictures in front of its first one from the file (ADR 107).
+      // frames before the first keyframe. The import reads the known anchor of an MP4 from the
+      // file (ADR 107, ADR 108).
       const anchor = knownAnchor(attachedSource);
       const anchorsNow =
         anchor !== null && calibratedMediaTime === null && status === "calibrating";
@@ -1265,13 +1276,41 @@ export function createPlaybackStore(
     };
 
     /**
+     * Puts `entry` into the queue and asks the preview to settle the element, when `entry` is the
+     * first paused seek behind a playback (setSeekSettler, ADR 108). Returns true when it waits.
+     * The hold of the seeks keeps it there, and releaseSeekHold starts it.
+     */
+    const waitsToSettle = (
+      element: PlaybackMediaElement,
+      entry: { mediaTime: number; scrub: boolean },
+    ): boolean => {
+      if (settleElement === null || !playedSinceSettle || element.paused !== true) {
+        return false;
+      }
+      playedSinceSettle = false;
+      queuedSeek = entry;
+      seekHoldElement = element;
+      settleElement();
+      return true;
+    };
+
+    /**
      * Starts the seek that waits in the queue (ADR 022), as the `seeked` of the running seek does.
      * A queued seek that kept the playback running (SeekOptions.keepPlaying) starts on the element
-     * that still plays, and issueSeek never pauses, so the playback goes on from its target.
+     * that still plays, and issueSeek never pauses, so the playback goes on from its target. The
+     * first paused seek behind a playback can wait once more (waitsToSettle).
      */
     const startQueuedSeek = (element: PlaybackMediaElement): void => {
       const nextEntry = queuedSeek;
       if (nextEntry === null) {
+        return;
+      }
+      if (waitsToSettle(element, nextEntry)) {
+        // The frame of the seek that ran before can be in the state. The wait does not give the
+        // edit actions more time to read it (syncPresentedFrame).
+        if (get().presentedFrame !== null) {
+          set({ presentedFrame: null });
+        }
         return;
       }
       queuedSeek = null;
@@ -1344,8 +1383,8 @@ export function createPlaybackStore(
     };
 
     /**
-     * The seek to the first PTS of a native source with a known anchor, which is an MP4 that hides
-     * pictures in front of its first one (ADR 107). Null for each other source.
+     * The seek to the first PTS of a native source with a known anchor (knownAnchor, ADR 107). Null
+     * for each other source.
      */
     const firstPictureSeek = (
       source: PlaybackSource,
@@ -1573,6 +1612,9 @@ export function createPlaybackStore(
             !replacesStarvingSeek(element, mediaTime, scrub)))
       ) {
         queuedSeek = { mediaTime, scrub };
+        return true;
+      }
+      if (!overGap && waitsToSettle(element, { mediaTime, scrub })) {
         return true;
       }
 
@@ -3695,6 +3737,8 @@ export function createPlaybackStore(
         issuedStallRepaired = false;
         issuedSeekEnded = false;
         seekHoldElement = null;
+        settleElement = null;
+        playedSinceSettle = false;
         issuedKeepsPlaying = false;
         calibratedMediaTime = null;
         lastPresentedMediaTime = null;
@@ -3808,6 +3852,8 @@ export function createPlaybackStore(
         issuedStallRepaired = false;
         issuedSeekEnded = false;
         seekHoldElement = null;
+        settleElement = null;
+        playedSinceSettle = false;
         issuedKeepsPlaying = false;
         activeSourceRevisionKey = null;
         calibratedMediaTime = null;
@@ -3894,9 +3940,10 @@ export function createPlaybackStore(
           return;
         }
 
-        // A native source with a known anchor hides pictures in front of its first one (ADR 107).
-        // WebKit starts to play such a file at the next keyframe, so a paused seek shows the first
-        // picture. A request that already moves the element shows its own picture.
+        // WebKit starts to play a native source that hides pictures at the next keyframe (ADR 107).
+        // A play of one with no edit list whose first picture starts behind 0 often brings no frame
+        // callback (ADR 108). So a paused seek shows the first picture of a native source with a known
+        // anchor. A request that already moves the element shows its own picture.
         if (
           attachedSource.mediaSource !== true &&
           knownAnchor(attachedSource) !== null
@@ -3933,6 +3980,7 @@ export function createPlaybackStore(
           // source is not heard.
           element.muted = true;
           element.playbackRate = FIRST_FRAME_PRIMING_RATE;
+          playedSinceSettle = true;
           result = element.play();
         } catch {
           endPriming(true);
@@ -4320,6 +4368,7 @@ export function createPlaybackStore(
 
         let result: Promise<void> | void;
         try {
+          playedSinceSettle = true;
           result = targetElement.play();
         } catch {
           if (
@@ -5142,6 +5191,18 @@ export function createPlaybackStore(
         lastPresentedMediaTime = mediaTime;
         lastInferredPts = inferredPts;
 
+        // The last frame of a playback can come while the seek behind that playback waits
+        // (waitsToSettle, ADR 108). The element is about to leave this frame, so no edit action may
+        // read it. The two lines above keep it for a seek that lands on it: that seek may bring no
+        // callback, and syncSeeked then restores the frame.
+        if (
+          settleElement !== null &&
+          seekHoldElement === element &&
+          queuedSeek !== null
+        ) {
+          return;
+        }
+
         set({
           presentedFrame: { mediaTime, inferredSourcePts: inferredPts },
           ...(settled ? { seekTargetSeconds: null } : {}),
@@ -5418,6 +5479,21 @@ export function createPlaybackStore(
         }
       },
 
+      setSeekSettler: (
+        sourceRevisionKey: string,
+        element: PlaybackMediaElement,
+        settle: (() => void) | null,
+      ) => {
+        if (
+          !attachedSource ||
+          attachedElement !== element ||
+          getSourceRevisionKey(attachedSource) !== sourceRevisionKey
+        ) {
+          return;
+        }
+        settleElement = settle;
+      },
+
       syncBrowserDuration: (
         sourceRevisionKey: string,
         element: PlaybackMediaElement,
@@ -5528,7 +5604,11 @@ export function createPlaybackStore(
         issuedSeekEnded = true;
 
         if (queuedSeek !== null) {
-          startQueuedSeek(element);
+          // A late `seeked` does not end the hold of an element that settles (waitsToSettle). Its
+          // release starts the seek.
+          if (settleElement === null || seekHoldElement !== element) {
+            startQueuedSeek(element);
+          }
         } else if (
           lastAcceptedSeek?.scrub !== true &&
           deferredNavigation === null &&
@@ -5615,6 +5695,11 @@ export function createPlaybackStore(
         }
 
         issuedKeepsPlaying = true;
+        // The event of a play that a pause already ended comes late. A seek can have waited for that
+        // play in the meantime (waitsToSettle).
+        if (element.paused === false) {
+          playedSinceSettle = true;
+        }
 
         // A play that the store did not start, such as from a media key, can also make the first
         // frame callback name a later frame (ADR 046).
@@ -5777,6 +5862,8 @@ export function createPlaybackStore(
         issuedStallRepaired = false;
         issuedSeekEnded = false;
         seekHoldElement = null;
+        settleElement = null;
+        playedSinceSettle = false;
         issuedKeepsPlaying = false;
         scrubCue.stop();
         lastScrubAudioTarget = null;

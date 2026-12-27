@@ -237,8 +237,9 @@ export type ImportMediaResult = {
   changesPicture?: boolean;
   /**
    * The media time in seconds at which the web view shows the picture of `videoStartPts`, for an MP4
-   * that hides pictures in front of it, as a cut with no new encode makes it (ADR 107). Absent for
-   * each other file. Only the import on macOS reads it.
+   * that hides pictures in front of it, as a cut with no new encode makes it (ADR 107), and for one
+   * with no edit list whose first picture starts behind 0 (ADR 108). Absent for each other file. Only
+   * the import on macOS reads it.
    */
   firstPictureTime?: Rational;
 };

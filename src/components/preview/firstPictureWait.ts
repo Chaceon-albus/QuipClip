@@ -1,7 +1,7 @@
 /**
- * The wait for the first frame callback of a native MP4 that hides pictures in front of its first one
- * (ADR 107). The element starts with one paused seek to that picture (`primeFirstFrame`), and
- * WKWebView has two faults there:
+ * The wait for the first frame callback of a native MP4 whose import gives the time of its first
+ * picture (`firstPictureTime`, ADR 107, ADR 108). The element starts with one paused seek to that
+ * picture (`primeFirstFrame`), and WKWebView has two faults there:
  *
  * - A second seek that starts before the callback of the first picture often shows nothing: the
  *   first picture stays. So the store gets the `seeked` of the element, which starts a queued seek,

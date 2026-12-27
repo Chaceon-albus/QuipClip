@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-08-31
 - Deciders: capric98
-- Amended by: ADR 039, ADR 046, ADR 052, ADR 063, ADR 074, ADR 075, ADR 083, ADR 107
+- Amended by: ADR 039, ADR 046, ADR 052, ADR 063, ADR 074, ADR 075, ADR 083, ADR 107, ADR 108
 
 ## Context
 
@@ -180,6 +180,11 @@ first one. WebKit starts to play such a file at the next keyframe, and it can th
 callback at all. So the import on macOS reads the media time of the first frame of such a file from
 the file. This time is the anchor, and it needs no frame callback. The preview sends one seek of the
 paused element in place of the priming play. ADR 107 gives the rules.
+
+(Changed on 2026-12-27, ADR 108.) An MP4 with no edit list whose first frame starts behind 0 also starts
+in this way. The priming play often got no frame callback there. The first paused seek behind a playback,
+also behind the priming play, now waits for two animation frames. The page then requests the frame
+callback again, and the seek starts. Before, the callback of this seek could be lost.
 
 (Changed on 2026-11-28.) A measurement in the application on macOS looked at the first frame
 callback of native sources. It used six MP4 files of one recorder. The files are H.264 at 60

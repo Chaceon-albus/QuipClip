@@ -132,6 +132,7 @@ import {
 } from "./previewPath";
 import { audioStreamChangeEffect } from "./audioStreamChange";
 import { createFirstPictureWait, type FirstPictureWait } from "./firstPictureWait";
+import { createSettleWait } from "./settleWait";
 import { dispatchEndedEvent, dispatchPauseEvent } from "./pauseEndedEvents";
 import {
   addMediaSourceNotice,
@@ -178,6 +179,7 @@ const {
   syncBrowserTime,
   holdSeeks,
   releaseSeekHold,
+  setSeekSettler,
   syncSeeking,
   syncSeeked,
   syncPlay,
@@ -392,7 +394,7 @@ function toPlaybackSource(media: ImportMediaResult | null): PlaybackSource | nul
     return null;
   }
   // The anchor of a MediaSource source is known before its first frame (ADR 046). So is the anchor
-  // of an MP4 that hides pictures in front of its first one (ADR 107).
+  // of an MP4 whose import gives the time of its first picture (ADR 107, ADR 108).
   const isMediaSource = previewPathOf(media).kind === "mediaSource";
   const first = media.firstPictureTime;
   return {
@@ -876,8 +878,8 @@ export function PreviewPane() {
   // The picture check of the mounted video element. The ref callback clears it when the
   // element leaves the tree: on a source change, on the decode-failure panel, and on unmount.
   const pictureCheckRef = useRef<PictureCheck | null>(null);
-  // The wait for the first frame callback of an MP4 that hides pictures in front of its first one,
-  // or null for each other source (ADR 107). The frame callback loop starts and ends it.
+  // The wait for the first frame callback of an MP4 whose import gives the time of its first
+  // picture, or null for each other source (ADR 107). The frame callback loop starts and ends it.
   const firstPictureWaitRef = useRef<FirstPictureWait | null>(null);
   // The picture check runner of the latest render. The frame callback loop and the wait
   // timer outlive the render that started them, so they call the runner through this ref.
@@ -1250,10 +1252,23 @@ export function PreviewPane() {
     const expectedRevisionKey = sourceRevisionKey;
     let cancelled = false;
     let handle: number | null = null;
-    // Gives the store the `seeked` that waited for the first picture (ADR 107).
+    // Requests the frame callback again, which drops the request that waits.
+    let requestAgain: (() => void) | null = null;
+    // The wait of the first paused seek behind a playback (ADR 108). An element that plays again
+    // brings its callbacks, so it needs no new request.
+    const settleWait = createSettleWait(() => {
+      if (video.paused) {
+        requestAgain?.();
+      }
+      releaseSeekHold(expectedRevisionKey, video);
+    });
+    // Gives the store the `seeked` that waited for the first picture (ADR 107). A seek that waits
+    // for the element to settle keeps its hold up to the end of that wait.
     const endSeekedWait = () => {
       syncSeeked(expectedRevisionKey, video);
-      releaseSeekHold(expectedRevisionKey, video);
+      if (!settleWait.runs()) {
+        releaseSeekHold(expectedRevisionKey, video);
+      }
     };
 
     const hasRvfc =
@@ -1326,13 +1341,20 @@ export function PreviewPane() {
         ) => number;
       };
       handle = videoElement.requestVideoFrameCallback(onFrame);
+      requestAgain = () => {
+        video.cancelVideoFrameCallback(handle ?? 0);
+        handle = videoElement.requestVideoFrameCallback(onFrame);
+      };
       // Only the import on macOS gives this time, and only a native element needs the wait.
       if (media.firstPictureTime !== undefined && !isMediaSource) {
         firstPictureWaitRef.current = createFirstPictureWait(() => {
-          video.cancelVideoFrameCallback(handle ?? 0);
-          handle = videoElement.requestVideoFrameCallback(onFrame);
+          requestAgain?.();
           endSeekedWait();
         });
+      }
+      // Only WKWebView loses the callback of a seek behind a playback, and only on a native element.
+      if (PRIMES_FIRST_FRAME && !isMediaSource) {
+        setSeekSettler(expectedRevisionKey, video, settleWait.start);
       }
     } else {
       syncPresentationUnavailable(expectedRevisionKey, video);
@@ -1341,7 +1363,11 @@ export function PreviewPane() {
     return () => {
       cancelled = true;
       // The element can stay, as after a new import of the same file. The store refuses one that is
-      // gone.
+      // gone. The function goes first, so a seek that waited starts now.
+      setSeekSettler(expectedRevisionKey, video, null);
+      if (settleWait.cancel()) {
+        releaseSeekHold(expectedRevisionKey, video);
+      }
       if (firstPictureWaitRef.current?.cancel()) {
         endSeekedWait();
       }
