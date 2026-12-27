@@ -7,6 +7,7 @@ use crate::ffmpeg::export::plan::tests::sample_probe;
 use crate::ffmpeg::probe::probe_media;
 use crate::ffmpeg::ExecutableOrigin;
 use crate::flv::test_support::TestDirectory;
+#[cfg(unix)]
 use std::path::PathBuf;
 
 fn seconds(value: i64) -> Rational {

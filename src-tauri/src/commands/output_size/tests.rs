@@ -4,6 +4,7 @@ use crate::commands::export::tests::{real_tools, sample_preset, TestDirectory};
 use crate::ffmpeg::export::ExportSlot;
 use crate::ffmpeg::ExecutableOrigin;
 use crate::time::Pts;
+#[cfg(unix)]
 use std::time::Instant;
 
 fn stopped(flag: &AtomicBool) -> bool {

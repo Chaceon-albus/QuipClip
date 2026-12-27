@@ -1257,6 +1257,7 @@ mod tests {
     }
 
     /// The size that the graph of `command` scales the picture to.
+    #[cfg(unix)]
     fn scaled_to(command: &[String]) -> (u32, u32) {
         let graph = command.iter().find(|text| text.contains("scale=")).unwrap();
         let size = graph.split("scale=").nth(1).unwrap();
