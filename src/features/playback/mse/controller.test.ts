@@ -194,8 +194,11 @@ class FakeSourceBuffer implements MseSourceBuffer {
     this.scanner = new Fmp4Scanner();
   }
 
+  /** As in browsers, a change of the type drops an unfinished box. */
   changeType(type: string): void {
     this.types.push(type);
+    this.log.push("changeType");
+    this.scanner = new Fmp4Scanner();
   }
 
   addEventListener(_type: "updateend", listener: () => void): void {
@@ -704,6 +707,56 @@ describe("createMseController", () => {
       last().send(highProfileInit());
       buffer().drain();
       expect(buffer().types).toEqual(['video/mp4; codecs="avc1.64400a,mp4a.40.2"']);
+    });
+
+    // Rust puts a header into a window where the size of the pictures changes, and it sends that
+    // header as a message of its own (ADR 103).
+    it("goes on behind a header inside a window, with its type and all of its frames", () => {
+      const { buffer, last, controller, events } = playing(0, 8);
+      const header = highProfileInit();
+      const behind = media(8, 4);
+      last().send(header);
+      last().send(behind);
+      buffer().drain();
+      expect(buffer().log.slice(-3)).toEqual([
+        "changeType",
+        `append ${header.byteLength}`,
+        `append ${behind.byteLength}`,
+      ]);
+      expect(buffer().types).toEqual(['video/mp4; codecs="avc1.64400a,mp4a.40.2"']);
+      expect(buffer().errors).toBe(0);
+      expect(buffer().video).toEqual([[0, 12]]);
+      expect(controller.frameStarts()).toHaveLength(12 * 25);
+      // The page acknowledges the header too.
+      expect(last().acks.slice(-2)).toEqual([header.byteLength, behind.byteLength]);
+      expect(events.onExpectedFirstFrame).toHaveBeenCalledTimes(1);
+      expect(events.onFailure).not.toHaveBeenCalled();
+    });
+
+    it("takes the header of the start of the file again with each next window", () => {
+      const { buffer, last, windows, element } = playing(0, 40, {
+        source: {
+          container: "mpegTs",
+          formatStartTime: { n: START, d: 1 },
+          pcm: false,
+        },
+      });
+      last().send(highProfileInit());
+      last().send(media(40, 20));
+      last().end();
+      buffer().drain();
+      element.play(35);
+      expect(windows).toHaveLength(2);
+      // The second window starts in front of the end of the first one, and behind the change.
+      last().send(init());
+      last().send(highProfileInit());
+      last().send(media(54, 20));
+      buffer().drain();
+      const high = 'video/mp4; codecs="avc1.64400a,mp4a.40.2"';
+      expect(buffer().types).toEqual([high, MIME, high]);
+      expect(buffer().errors).toBe(0);
+      // The page removed what lies more than 20 s behind the position, up to a keyframe.
+      expect(buffer().video).toEqual([[14, 74]]);
     });
 
     it("changes the type again after a seek dropped a queued change", () => {

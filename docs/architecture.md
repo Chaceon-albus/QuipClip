@@ -124,6 +124,7 @@ document summarizes them and shows how the parts fit together.
 | [`100-give-each-piece-its-planned-pictures.md`](../.agents/decisions/100-give-each-piece-its-planned-pictures.md)                                                       | Each piece has its planned number of pictures, so the audio of later pieces stays in place |
 | [`101-export-a-source-whose-picture-size-changes.md`](../.agents/decisions/101-export-a-source-whose-picture-size-changes.md)                                           | A source can change its picture size, and an export fits each picture                      |
 | [`102-end-each-export-with-an-older-ffmpeg.md`](../.agents/decisions/102-end-each-export-with-an-older-ffmpeg.md)                                                       | An export ends also with the FFmpeg versions that wait for ever at two kinds of pieces     |
+| [`103-go-on-with-the-preview-across-a-change-of-the-picture-size.md`](../.agents/decisions/103-go-on-with-the-preview-across-a-change-of-the-picture-size.md)           | On macOS, the preview goes on where the picture size changes in the middle of a window     |
 
 ## Shape
 
@@ -261,7 +262,8 @@ macOS, when `MediaSource.isTypeSupported` accepts the video codec. FFmpeg remuxe
 the source at a time into fMP4 with `-c copy`. Rust sends the bytes to the page through a
 channel. For FLV, Rust finds the keyframe itself and writes the window to the stdin of FFmpeg.
 FFmpeg cannot seek in an FLV without a keyframe index: it reads the file from its start. For
-MPEG-TS and MKV, FFmpeg seeks with `-ss`. The preview reads only the windows that it plays. It
+MPEG-TS and MKV, FFmpeg seeks with `-ss`. When the picture size changes inside a window, Rust puts a
+second header into it (ADR 103). The preview reads only the windows that it plays. It
 writes only a keyframe sidecar to the application cache directory (ADR 057). AVI,
 ASF (WMV) and a video codec that the web view cannot decode keep the decode failure panel.
 

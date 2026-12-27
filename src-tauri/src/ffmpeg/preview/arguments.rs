@@ -156,6 +156,29 @@ pub fn seek_remux_arguments(
     arguments
 }
 
+/// The MP4 of one keyframe with start codes, read from stdin. Its header states the parameters of
+/// the keyframe (ADR 103).
+pub fn header_arguments(hevc: bool) -> Vec<String> {
+    strings(&[
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        if hevc { "hevc" } else { "h264" },
+        "-i",
+        "pipe:0",
+        "-map",
+        "0:v:0",
+        "-c",
+        "copy",
+        "-f",
+        "mp4",
+        "-movflags",
+        "empty_moov+default_base_moof",
+        "pipe:1",
+    ])
+}
+
 fn push_seek(arguments: &mut Vec<String>, seek: Option<f64>, length: f64, path: &Path) {
     if let Some(seek) = seek.filter(|seek| *seek > 0.0) {
         arguments.extend(["-ss".to_owned(), seconds(seek)]);
@@ -234,6 +257,16 @@ mod tests {
 
     fn joined(arguments: &[String]) -> String {
         arguments.join(" ")
+    }
+
+    #[test]
+    fn the_header_of_a_keyframe_comes_from_its_raw_stream() {
+        assert_eq!(
+            joined(&header_arguments(false)),
+            "-hide_banner -loglevel error -f h264 -i pipe:0 -map 0:v:0 -c copy -f mp4 \
+             -movflags empty_moov+default_base_moof pipe:1"
+        );
+        assert!(joined(&header_arguments(true)).contains("-f hevc -i pipe:0"));
     }
 
     #[test]

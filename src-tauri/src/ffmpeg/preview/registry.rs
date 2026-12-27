@@ -68,6 +68,12 @@ impl Credit {
         true
     }
 
+    /// The bytes in flight.
+    #[cfg(test)]
+    pub fn in_flight(&self) -> u64 {
+        self.lock().in_flight
+    }
+
     /// Count `bytes` as acknowledged.
     pub fn release(&self, bytes: u64) {
         let mut state = self.lock();

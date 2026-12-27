@@ -4,7 +4,7 @@
 - Date: 2026-12-25
 - Deciders: capric98
 - Amends: ADR 014, ADR 046, ADR 053, ADR 055, ADR 096, ADR 098, ADR 100
-- Amended by: ADR 102
+- Amended by: ADR 102, ADR 103
 
 ## Context
 
@@ -400,5 +400,6 @@ So it could refuse a command with many paths in Chinese that Windows accepts, an
 - Export Frame gives a picture behind a change the display size of the probe. So it stretches a picture with another
   aspect ratio. This record does not change that.
 - The preview does not change. On macOS, a window of an MPEG-TS stops at a change (measurement 13). A window of an FLV
-  ends in front of the change (ADR 046), so the preview goes on there.
+  ends in front of the change (ADR 046), so the preview goes on there. (Changed on 2026-12-26, ADR 103: the preview of
+  an MPEG-TS and of a Matroska file goes on too.)
 - The measurements cover no other version of FFmpeg, and not Windows.

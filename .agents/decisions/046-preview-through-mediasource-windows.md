@@ -6,7 +6,7 @@
 - Amends: ADR 002, ADR 003, ADR 014, ADR 017, ADR 019, ADR 022, ADR 026, ADR 028, ADR 039,
   ADR 043
 - Amended by: ADR 048, ADR 055, ADR 056, ADR 057, ADR 058, ADR 062, ADR 064, ADR 070, ADR 079,
-  ADR 096, ADR 098, ADR 101
+  ADR 096, ADR 098, ADR 101, ADR 103
 
 ## Context
 
@@ -336,6 +336,10 @@ reader of the window waits for the writer while it reads on. At the end of the f
 reached the end, and the tags after the config tag never play. A read on that finds no keyframe
 within 64 MiB stops there, as at damage. A copy of the configuration of the head passes.
 
+(Added on 2026-12-26, ADR 103.) A picture size can also change with no config tag: in the frames of
+an FLV, in an MPEG-TS, and in a Matroska file. The window then goes on, and Rust puts a second
+header into it, in front of the keyframe where the size changes.
+
 The head of a window also takes each config tag that follows its keyframe before the first frame
 of its kind, within 64 tags, because FFmpeg's flv muxer writes the new configuration of a stream
 in front of its next packet.
@@ -496,6 +500,7 @@ of MPEG-TS or Matroska still needs the same size and modification time (ADR 058)
   1 s before the range. The end of a span can lie up to 1 s after the range, where the audio
   ended.
 - A later init segment with other codec strings, as after a reconnect, takes `changeType` first.
+  (Changed on 2026-12-26, ADR 103: such a segment can also come in the middle of a window.)
 - A window that goes on by time must start at least 1 s later than the one before it. Otherwise
   the windows end at the same place each time. The video before that place plays, and the
   preview stops when the position reaches it, as for a failed window (see "Failures"). The

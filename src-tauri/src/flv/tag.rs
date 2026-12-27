@@ -602,9 +602,14 @@ pub fn keyed_sets(data: &[u8]) -> Option<(UnitForm, KeyedSets)> {
 /// the tag holds. `None` for another codec, and for a damaged record.
 pub fn parameter_sets(data: &[u8]) -> Option<(UnitForm, Vec<&[u8]>)> {
     let form = unit_form(data)?;
-    let record = data.get(5..)?;
+    Some((form, record_units(data.get(5..)?, form.hevc)?))
+}
+
+/// Each NAL unit that the decoder configuration record `record` of H.264 holds, or of HEVC when
+/// `hevc`. `None` for a damaged record.
+pub fn record_units(record: &[u8], hevc: bool) -> Option<Vec<&[u8]>> {
     let mut units = Vec::new();
-    if form.hevc {
+    if hevc {
         let mut position = HEVC_ARRAY_COUNT + 1;
         for _ in 0..*record.get(HEVC_ARRAY_COUNT)? {
             let count = big_endian_16(record, position + 1)?;
@@ -625,7 +630,7 @@ pub fn parameter_sets(data: &[u8]) -> Option<(UnitForm, Vec<&[u8]>)> {
             }
         }
     }
-    Some((form, units))
+    Some(units)
 }
 
 /// True when the decoder configuration record `record` of H.264, or of HEVC when `hevc`, holds one

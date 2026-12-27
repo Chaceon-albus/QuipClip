@@ -13,9 +13,14 @@
 //! keyframe that passes, and it keeps the audio. The reader of the remux output waits for the
 //! credit of the page, so a page that does not append stops the whole chain down to the reads of
 //! the share.
+//!
+//! The video output goes through a [`HeaderFilter`], which adds a header where the size of the
+//! pictures changes (ADR 103).
 
+use super::arguments::header_arguments;
+use super::headers::HeaderFilter;
 use super::registry::{reap_by, Lane, WindowHandle, CREDIT_LIMIT};
-use crate::ffmpeg::capabilities::smoke::{read_capped_tail, start_thread};
+use crate::ffmpeg::capabilities::smoke::{read_capped, read_capped_tail, start_thread};
 use crate::flv::locate::DECREASE_LIMIT_MS;
 use crate::flv::scan::TagStream;
 use crate::flv::table::{ConfigTag, KeyframeEntry};
@@ -44,6 +49,10 @@ const STDERR_TAIL: usize = 4 * 1024;
 /// report, before it reports what it knows.
 const EXIT_WAIT: Duration = Duration::from_secs(5);
 const EXIT_POLL: Duration = Duration::from_millis(10);
+/// How long a window waits for the header of a new picture size. FFmpeg writes it in about 50 ms.
+const HEADER_WAIT: Duration = Duration::from_secs(5);
+/// The most bytes of the output for a header. It has some KiB.
+const MOST_HEADER_BYTES: usize = 256 * 1024;
 
 /// The page side of a window: a Tauri channel in the application, a recorder in the tests.
 pub trait WindowSink: Send + Sync {
@@ -218,8 +227,8 @@ fn spawn(ffmpeg: &Path, arguments: &[String], piped_stdin: bool) -> io::Result<S
     })
 }
 
-/// Report the processes of a window that were not reaped in [`EXIT_WAIT`] on an error path. A
-/// thread of their own reaps them later ([`reap_by`]).
+/// Report the processes of a window that were not reaped in [`EXIT_WAIT`]. A thread of their own
+/// reaps them later ([`reap_by`]).
 fn report_unended(count: usize) {
     if count > 0 {
         eprintln!(
@@ -292,7 +301,7 @@ pub fn start_flv_window(
         let reader_handle = handle.clone();
         let finisher = finisher.clone();
         start_window_thread(&handle, "preview-pcm", move || {
-            drain(spawned.stdout, &*pcm_sink, None, &reader_handle);
+            drain(spawned.stdout, &*pcm_sink, None, &reader_handle, None);
             let message = finish_process(spawned.child, spawned.stderr, &reader_handle, None);
             trace_pcm_end("flv", reader_handle.id, &message);
             pcm_sink.end(&message);
@@ -301,12 +310,14 @@ pub fn start_flv_window(
     }
 
     let reader_handle = handle.clone();
+    let ffmpeg = ffmpeg.to_path_buf();
     start_window_thread(&handle, "preview-remux", move || {
         drain(
             remux.stdout,
             &*sink,
             Some(&reader_handle.credit),
             &reader_handle,
+            Some(header_filter(&ffmpeg, &reader_handle)),
         );
         let outcome = wait_for_writer(&outcome_receiver, &draining, &reader_handle);
         let message = finish_process(remux.child, remux.stderr, &reader_handle, outcome);
@@ -372,12 +383,15 @@ pub fn start_seek_window(
     let spawned = spawn(ffmpeg, arguments, false)?;
     handle.adopt(spawned.child.clone());
     let reader_handle = handle.clone();
+    let ffmpeg = ffmpeg.to_path_buf();
     start_window_thread(&handle, "preview-seek", move || {
+        let video = reader_handle.lane == Lane::Video;
         drain(
             spawned.stdout,
             &*sink,
             Some(&reader_handle.credit),
             &reader_handle,
+            video.then(|| header_filter(&ffmpeg, &reader_handle)),
         );
         let message = finish_process(spawned.child, spawned.stderr, &reader_handle, None);
         if reader_handle.lane == Lane::Audio {
@@ -399,14 +413,98 @@ fn trace_pcm_end(lane: &str, window_id: u64, message: &EndMessage) {
     crate::cue_trace::record_pcm_end(lane, window_id, status, message.detail.as_deref());
 }
 
+/// The filter of the video output of the window of `handle`.
+fn header_filter<'a>(ffmpeg: &'a Path, handle: &'a Arc<WindowHandle>) -> HeaderFilter<'a> {
+    HeaderFilter::new(Box::new(|hevc, keyframe| {
+        write_header(ffmpeg, hevc, keyframe, handle, HEADER_WAIT)
+    }))
+}
+
+/// The MP4 that FFmpeg writes for `keyframe`, or `None` when it does not come within `wait`.
+fn write_header(
+    ffmpeg: &Path,
+    hevc: bool,
+    keyframe: Vec<u8>,
+    handle: &Arc<WindowHandle>,
+    wait: Duration,
+) -> Option<Vec<u8>> {
+    let ffmpeg = ffmpeg.to_path_buf();
+    let start = move || spawn(&ffmpeg, &header_arguments(hevc), true);
+    answer_of(start, keyframe, handle, wait)
+}
+
+/// The output of the process of `start` for the input `keyframe`.
+///
+/// A thread of its own starts the process and serves its pipes, so the window waits only for the
+/// output. The process ends when its output is complete, at the end of `wait`, or with the window.
+/// The end does not wait for its pipes, which another process can hold open.
+fn answer_of(
+    start: impl FnOnce() -> io::Result<Spawned> + Send + 'static,
+    keyframe: Vec<u8>,
+    handle: &Arc<WindowHandle>,
+    wait: Duration,
+) -> Option<Vec<u8>> {
+    // A handle for the process alone: the end of `wait` ends the process and not the window. It
+    // also ends a process that starts later.
+    let question = Arc::new(WindowHandle::new(handle.id, handle.lane, Arc::default()));
+    let (sender, receiver) = mpsc::channel();
+    let (of_window, of_process) = (handle.clone(), question.clone());
+    let started = start_thread("preview-header", move || {
+        let mut spawned = match start() {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                let _ = sender.send(Err(error));
+                return;
+            }
+        };
+        // The handle of the process comes first. When it already ended, its wait for the process does not
+        // hold up the window.
+        of_process.adopt(spawned.child.clone());
+        of_window.adopt(spawned.child);
+        if let Some(mut stdin) = spawned.stdin.take() {
+            let _ = stdin.write_all(&keyframe);
+        }
+        let _ = sender.send(Ok(read_capped(spawned.stdout, MOST_HEADER_BYTES)));
+        // The output is complete, so the process has nothing left to do.
+        report_unended(of_process.end_within(EXIT_WAIT, EXIT_POLL));
+    });
+    let answer = started.and_then(|_| {
+        receiver
+            .recv_timeout(wait)
+            .unwrap_or_else(|error| Err(io::Error::other(error)))
+    });
+    let error = match answer {
+        Ok(output) if !handle.is_canceled() => return Some(output),
+        answer => answer.err(),
+    };
+    report_unended(question.end_within(EXIT_WAIT, EXIT_POLL));
+    if let Some(error) = error.filter(|_| !handle.is_canceled()) {
+        eprintln!("preview: FFmpeg gave no header for a new picture size: {error}");
+    }
+    None
+}
+
 /// Send the output of a process to `sink` until its stdout closes, under `credit` when one is
-/// given.
+/// given, and through `headers` when it is a video.
 fn drain(
     mut stdout: impl Read,
     sink: &dyn WindowSink,
     credit: Option<&super::registry::Credit>,
     handle: &WindowHandle,
+    mut headers: Option<HeaderFilter<'_>>,
 ) {
+    // The credit counts the bytes that the page gets, and an added header is among them.
+    let mut send = |bytes: Vec<u8>| {
+        if credit.is_some_and(|credit| !credit.reserve(bytes.len() as u64, CREDIT_LIMIT)) {
+            return false;
+        }
+        let taken = sink.chunk(bytes);
+        if !taken {
+            // The page is gone, so nothing will read the rest.
+            handle.kill();
+        }
+        taken
+    };
     let mut buffer = vec![0u8; CHUNK_LEN];
     loop {
         let count = match stdout.read(&mut buffer) {
@@ -415,16 +513,16 @@ fn drain(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        if let Some(credit) = credit {
-            if !credit.reserve(count as u64, CREDIT_LIMIT) {
-                break;
-            }
+        let goes_on = match &mut headers {
+            Some(headers) => headers.pass(&buffer[..count], &mut send),
+            None => send(buffer[..count].to_vec()),
+        };
+        if !goes_on {
+            return;
         }
-        if !sink.chunk(buffer[..count].to_vec()) {
-            // The page is gone, so nothing will read the rest.
-            handle.kill();
-            break;
-        }
+    }
+    if let Some(headers) = headers {
+        headers.finish(&mut send);
     }
 }
 
@@ -775,6 +873,7 @@ mod tests {
         flv_pcm_arguments, flv_remux_arguments, seek_pcm_arguments, seek_remux_arguments,
         AudioMode, SeekContainer, PCM_SAMPLE_RATE,
     };
+    use crate::ffmpeg::preview::boxes::boxes;
     use crate::ffmpeg::preview::registry::Lane;
     use crate::flv::test_support::TestDirectory;
     use std::path::PathBuf;
@@ -782,6 +881,8 @@ mod tests {
     /// A sink that keeps what it receives and acknowledges each piece at once.
     struct Recorder {
         bytes: Mutex<Vec<u8>>,
+        /// Where each piece starts in `bytes`.
+        starts: Mutex<Vec<usize>>,
         end: Mutex<Option<EndMessage>>,
         handle: Mutex<Option<Arc<WindowHandle>>>,
     }
@@ -790,6 +891,7 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 bytes: Mutex::new(Vec::new()),
+                starts: Mutex::new(Vec::new()),
                 end: Mutex::new(None),
                 handle: Mutex::new(None),
             })
@@ -810,7 +912,9 @@ mod tests {
     impl WindowSink for Recorder {
         fn chunk(&self, bytes: Vec<u8>) -> bool {
             let len = bytes.len() as u64;
-            self.bytes.lock().unwrap().extend(bytes);
+            let mut all = self.bytes.lock().unwrap();
+            self.starts.lock().unwrap().push(all.len());
+            all.extend(bytes);
             if let Some(handle) = &*self.handle.lock().unwrap() {
                 handle.credit.release(len);
             }
@@ -1858,6 +1962,390 @@ mod tests {
         assert_eq!(end.status, EndStatus::Complete, "{:?}", end.detail);
         let bytes = sink.bytes.lock().unwrap().clone();
         assert_eq!(&bytes[4..8], b"ftyp");
+    }
+
+    /// An MPEG-TS with a keyframe each second and 4 s of each size.
+    fn ts_with_sizes(ffmpeg: &Path, dir: &TestDirectory, sizes: &[&str]) -> PathBuf {
+        let parts: Vec<_> = sizes.iter().map(|size| (*size, "")).collect();
+        ts_with_parts(ffmpeg, dir, &parts)
+    }
+
+    /// The same for parts that are each a size and more options of the encoder.
+    fn ts_with_parts(ffmpeg: &Path, dir: &TestDirectory, parts: &[(&str, &str)]) -> PathBuf {
+        let mut bytes = Vec::new();
+        for (part, (size, options)) in parts.iter().enumerate() {
+            let path = dir.path.join(format!("part{part}.ts"));
+            let video = format!("testsrc2=size={size}:rate=30:duration=4");
+            let offset = (part * 4 + 1).to_string();
+            let status = command_without_console(ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-y"])
+                .args(["-f", "lavfi", "-i", &video])
+                .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=4"])
+                .args(["-c:v", "libx264", "-preset", "ultrafast"])
+                .args(options.split_whitespace())
+                .args(["-bf", "2", "-g", "30", "-c:a", "aac"])
+                .args(["-output_ts_offset", &offset])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            bytes.extend(std::fs::read(&path).unwrap());
+        }
+        let path = dir.path.join("sizes.ts");
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// Check the headers of a window that the page got, and return the window without its second
+    /// header. `second` is the width and the height that this header states. It is a piece of its own.
+    fn without_second_header(sink: &Recorder, second: Option<[u16; 2]>, what: &str) -> Vec<u8> {
+        let mut bytes = sink.bytes.lock().unwrap().clone();
+        let places: Vec<_> = boxes(&bytes, 0..bytes.len()).collect();
+        assert_eq!(places.last().unwrap().end, bytes.len(), "{what}");
+        let headers: Vec<_> = places
+            .windows(2)
+            .filter(|pair| [pair[0].kind, pair[1].kind] == [*b"ftyp", *b"moov"])
+            .map(|pair| pair[0].start..pair[1].end)
+            .collect();
+        assert_eq!(headers.len(), 1 + usize::from(second.is_some()), "{what}");
+        if let Some([width, height]) = second {
+            let header = headers[1].clone();
+            let starts = sink.starts.lock().unwrap();
+            let at = starts.iter().position(|start| *start == header.start);
+            assert_eq!(starts[at.expect(what) + 1], header.end, "{what}");
+            // The size of the track, each number with a fraction of 16 bits.
+            let [width, height] = [width, height].map(u16::to_be_bytes);
+            let size = [width, [0, 0], height, [0, 0]].concat();
+            assert!(bytes[header.clone()].windows(8).any(|part| part == size));
+            bytes.drain(header);
+        }
+        bytes
+    }
+
+    /// Gives at most `size` bytes with each read.
+    struct SmallReads<'a> {
+        bytes: &'a [u8],
+        size: usize,
+    }
+
+    impl Read for SmallReads<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.size.min(buffer.len());
+            self.bytes.read(&mut buffer[..count])
+        }
+    }
+
+    #[test]
+    fn a_window_gets_a_header_where_the_size_changes_and_only_there() {
+        let Some(ffmpeg) = ffmpeg() else {
+            return;
+        };
+        let dir = TestDirectory::new();
+        for (sizes, seek, second) in [
+            (["320x180", "320x240"], None, Some([320, 240])),
+            // The header of a window behind the change still describes the start of the file.
+            (["320x180", "320x240"], Some(5.5), Some([320, 240])),
+            (["320x180", "320x180"], None, None),
+        ] {
+            let path = ts_with_sizes(&ffmpeg, &dir, &sizes);
+            let arguments = seek_remux_arguments(
+                &path,
+                SeekContainer::MpegTs,
+                seek,
+                65.0,
+                AudioMode::Copy,
+                Some(1),
+                true,
+            );
+            let direct = command_without_console(&ffmpeg)
+                .args(&arguments)
+                .output()
+                .unwrap();
+            let what = format!("{sizes:?} from {seek:?}");
+
+            let window = handle();
+            let sink = Recorder::new();
+            *sink.handle.lock().unwrap() = Some(window.clone());
+            start_seek_window(&ffmpeg, &arguments, window, sink.clone(), Box::new(|| {})).unwrap();
+            let end = sink.wait_end();
+            assert_eq!(end.status, EndStatus::Complete, "{:?}", end.detail);
+            let rest = without_second_header(&sink, second, &what);
+            assert!(rest == direct.stdout, "{what}: not what FFmpeg wrote");
+
+            for size in [7, 997] {
+                let window = handle();
+                let sink = Recorder::new();
+                *sink.handle.lock().unwrap() = Some(window.clone());
+                let output = SmallReads {
+                    bytes: &direct.stdout,
+                    size,
+                };
+                let headers = header_filter(&ffmpeg, &window);
+                drain(output, &*sink, Some(&window.credit), &window, Some(headers));
+                let what = format!("{what}, reads of {size} bytes");
+                let rest = without_second_header(&sink, second, &what);
+                assert!(rest == direct.stdout, "{what}: not what FFmpeg wrote");
+            }
+        }
+    }
+
+    /// FFmpeg keeps the sets in the frames when it copies an MPEG-TS into an FLV, and it writes no
+    /// configuration tag for the second size. So the window does not end in front of it. A window that
+    /// starts behind the change gets a first header with the size of its frames and the sets of the
+    /// tag.
+    #[test]
+    fn an_flv_window_gets_a_header_for_each_size_that_only_its_frames_state() {
+        let Some(ffmpeg) = ffmpeg() else {
+            return;
+        };
+        check_flv_windows(&ffmpeg, "");
+        // The new sets can have another number, so a picture that uses them finds no other set. They
+        // can also state another depth.
+        check_flv_windows(&ffmpeg, "-x264-params sps-id=1");
+        check_flv_windows(&ffmpeg, "-pix_fmt yuv420p10le");
+    }
+
+    /// Check a window of an FLV with three parts from its start, and one that starts in the second part.
+    /// `options` are more options of the encoder for that part.
+    fn check_flv_windows(ffmpeg: &Path, options: &str) {
+        let dir = TestDirectory::new();
+        let parts = [("320x180", ""), ("320x240", options), ("320x180", "")];
+        let recording = ts_with_parts(ffmpeg, &dir, &parts);
+        let path = dir.path.join("sizes.flv");
+        let status = command_without_console(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&recording)
+            .args(["-c", "copy"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let source = Arc::new(FlvSource::open(&path, None).unwrap());
+        let mut bytes = Vec::new();
+        let mut window_from = |offset: u64, dts: i64| {
+            let window = handle();
+            let sink = Recorder::new();
+            *sink.handle.lock().unwrap() = Some(window.clone());
+            start_flv_window(
+                ffmpeg,
+                slice(&source, offset, dts, 60_000),
+                &flv_remux_arguments(AudioMode::Copy),
+                None,
+                window,
+                sink.clone(),
+                Box::new(|| {}),
+                Box::new(|| {}),
+            )
+            .unwrap();
+            let end = sink.wait_end();
+            assert_eq!(end.status, EndStatus::Complete, "{:?}", end.detail);
+            assert!(end.reached_end);
+            bytes = sink.bytes.lock().unwrap().clone();
+            headers_of(&bytes)
+        };
+        let whole = window_from(source.head().first_frame_offset, 0);
+        let [first, second, third] = &whole[..] else {
+            panic!("{} headers", whole.len());
+        };
+        assert_eq!(
+            [first.0, second.0, third.0],
+            [[320, 180], [320, 240], [320, 180]]
+        );
+        assert_eq!(first.1, third.1);
+        assert_ne!(first.1, second.1);
+
+        let (located, _) = source.locate(5_500, None).unwrap();
+        let behind = window_from(located.keyframe.offset, located.keyframe.dts);
+        assert_eq!(behind[0], ([320, 240], first.1.clone()));
+        assert_eq!(behind[1..], [second.clone(), third.clone()]);
+    }
+
+    /// The picture size and the decoder configuration that each header in `bytes` states.
+    fn headers_of(bytes: &[u8]) -> Vec<([u16; 2], Vec<u8>)> {
+        let headers = boxes(bytes, 0..bytes.len()).filter(|place| &place.kind == b"moov");
+        let headers = headers.map(|moov| {
+            let bytes = &bytes[moov.body()];
+            let entry = bytes.windows(4).position(|kind| kind == b"avc1").unwrap() + 4;
+            let size =
+                [24, 26].map(|at| u16::from_be_bytes([bytes[entry + at], bytes[entry + at + 1]]));
+            let record = boxes(bytes, entry + 78..bytes.len()).next().unwrap();
+            assert_eq!(&record.kind, b"avcC");
+            (size, bytes[record.body()].to_vec())
+        });
+        headers.collect()
+    }
+
+    /// The page acknowledges an added header as each other piece, so the credit must count it.
+    #[test]
+    fn the_credit_counts_an_added_header() {
+        let Some(ffmpeg) = ffmpeg() else {
+            return;
+        };
+        let dir = TestDirectory::new();
+        let path = ts_with_sizes(&ffmpeg, &dir, &["320x180", "320x240"]);
+        let arguments = seek_remux_arguments(
+            &path,
+            SeekContainer::MpegTs,
+            None,
+            65.0,
+            AudioMode::Omit,
+            None,
+            false,
+        );
+        let window = handle();
+        // This sink has no handle, so it acknowledges nothing.
+        let sink = Recorder::new();
+        start_seek_window(
+            &ffmpeg,
+            &arguments,
+            window.clone(),
+            sink.clone(),
+            Box::new(|| {}),
+        )
+        .unwrap();
+        assert_eq!(sink.wait_end().status, EndStatus::Complete);
+        let sent = sink.bytes.lock().unwrap().len() as u64;
+        assert_eq!(window.credit.in_flight(), sent);
+    }
+
+    /// A program that writes its process id into the file `pid`, runs `then`, and does nothing for a
+    /// long time.
+    #[cfg(unix)]
+    fn hanging_program(dir: &TestDirectory, pid: &Path, then: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.path.join("hanging");
+        let script = format!(
+            "#!/bin/sh\necho $$ > '{0}.part'\nmv '{0}.part' '{0}'\n{then}\nexec sleep 30\n",
+            pid.display()
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// Wait until the thread of the process `pid` reaped it.
+    #[cfg(unix)]
+    fn assert_reaped_soon(pid: u32) {
+        use crate::ffmpeg::capabilities::smoke::pid_child;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pid_child::is_known(pid) {
+            assert!(Instant::now() < deadline, "process {pid} stays");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_header_that_does_not_come_in_time_ends_its_process_and_not_the_window() {
+        use crate::ffmpeg::capabilities::smoke::pid_child;
+        let dir = TestDirectory::new();
+        let pid = dir.path.join("process.pid");
+        let program = hanging_program(&dir, &pid, "");
+        let window = handle();
+        let began = Instant::now();
+        // More bytes than a pipe takes, so the thread that writes them waits too.
+        let keyframe = vec![0; 1 << 20];
+        let wait = Duration::from_secs(1);
+        let answer = write_header(&program, false, keyframe, &window, wait);
+        assert_eq!(answer, None);
+        assert!(began.elapsed() >= wait);
+        assert!(began.elapsed() < Duration::from_secs(10));
+        assert_reaped_soon(pid_child::wait_for_pid(&pid));
+        assert!(!window.is_canceled());
+    }
+
+    /// A program can close its output and run on.
+    #[cfg(unix)]
+    #[test]
+    fn the_process_of_a_header_ends_with_its_output() {
+        use crate::ffmpeg::capabilities::smoke::pid_child;
+        let dir = TestDirectory::new();
+        let pid = dir.path.join("process.pid");
+        let program = hanging_program(&dir, &pid, "echo header\nexec >&-");
+        let window = handle();
+        let answer = write_header(&program, false, vec![0; 100], &window, HEADER_WAIT * 5);
+        assert_eq!(answer.as_deref(), Some(&b"header\n"[..]));
+        assert_reaped_soon(pid_child::wait_for_pid(&pid));
+        assert!(!window.is_canceled());
+    }
+
+    /// Another process can hold the output open, so the end of the output can come much later.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_ended_is_reaped_while_its_output_stays_open() {
+        use crate::ffmpeg::capabilities::smoke::pid_child;
+        let dir = TestDirectory::new();
+        for stopped in [false, true] {
+            let pid = dir.path.join(format!("process-{stopped}.pid"));
+            let program = hanging_program(&dir, &pid, "sleep 20 &\nexit 0");
+            let window = handle();
+            let of_writer = window.clone();
+            let wait = Duration::from_secs(1);
+            let writer = thread::spawn(move || {
+                write_header(&program, false, vec![0; 100], &of_writer, wait)
+            });
+            let pid = pid_child::wait_for_pid(&pid);
+            if stopped {
+                window.signal();
+            }
+            assert_eq!(writer.join().unwrap(), None);
+            assert_reaped_soon(pid);
+        }
+    }
+
+    /// The start of a process can take long, and the window does not wait for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_starts_behind_the_limit_ends_at_once() {
+        let dir = TestDirectory::new();
+        let program = hanging_program(&dir, &dir.path.join("process.pid"), "");
+        let (allow, allowed) = mpsc::channel::<()>();
+        let (report, reported) = mpsc::channel();
+        let start = move || {
+            let _ = allowed.recv();
+            let spawned = spawn(&program, &[], true)?;
+            let _ = report.send(spawned.child.lock().unwrap().id());
+            Ok(spawned)
+        };
+        // The start waits for the end of this call.
+        let answer = answer_of(start, vec![0; 100], &handle(), Duration::from_millis(100));
+        assert_eq!(answer, None);
+        allow.send(()).unwrap();
+        assert_reaped_soon(reported.recv().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_of_the_window_ends_the_wait_for_a_header() {
+        use crate::ffmpeg::capabilities::smoke::pid_child;
+        let dir = TestDirectory::new();
+        let pid = dir.path.join("process.pid");
+        let program = hanging_program(&dir, &pid, "");
+        let window = handle();
+        let of_writer = window.clone();
+        let writer = thread::spawn(move || {
+            write_header(&program, false, vec![0; 100], &of_writer, HEADER_WAIT * 5)
+        });
+        let pid = pid_child::wait_for_pid(&pid);
+        let began = Instant::now();
+        window.signal();
+        assert_eq!(writer.join().unwrap(), None);
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert_reaped_soon(pid);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_header_without_a_thread_starts_no_process() {
+        let _refusal = refuse_after_pids("preview-header", &[]);
+        let started = Arc::new(AtomicBool::new(false));
+        let of_start = started.clone();
+        let start = move || {
+            of_start.store(true, Ordering::SeqCst);
+            Err(io::Error::other("no program"))
+        };
+        assert_eq!(answer_of(start, Vec::new(), &handle(), HEADER_WAIT), None);
+        assert!(!started.load(Ordering::SeqCst));
     }
 
     /// The PCM of the audio stream `stream` in a seek window from `start_seconds`, as
