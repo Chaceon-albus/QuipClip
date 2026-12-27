@@ -521,6 +521,11 @@ function media(
   return concat(...parts);
 }
 
+/** A fragment that does not parse, so its frames stay unknown. */
+function damagedFragment(): Uint8Array {
+  return box("moof", box("traf", box("tfhd"), box("tfdt")));
+}
+
 /** Media data that no fragment names, to make a piece large. */
 function filler(size: number): Uint8Array {
   return box("mdat", new Uint8Array(size));
@@ -940,7 +945,9 @@ describe("createMseController", () => {
       const { element, windows, last, buffer, events } = playing(0, 30);
       element.seek(35);
       // The window read past the target, but the target lies in a hole of the data, farther
-      // than the gap limit from the next frame.
+      // than the gap limit from the next frame, and the source can have frames there.
+      last().send(damagedFragment());
+      buffer().drain();
       last().send(media(51, 4));
       buffer().drain();
       last().end({ next: { offset: 900000, ptsMs: 65067 } });
@@ -1094,7 +1101,10 @@ describe("createMseController", () => {
     it("reports the data of a waiting seek after the page restarted it", () => {
       const { element, windows, last, buffer, events } = playing(0, 30);
       element.seek(35);
-      // The window read past the target, but the target lies in a hole, so the page restarts.
+      // The window read past the target, but the target lies in a hole where the source can have
+      // frames, so the page restarts.
+      last().send(damagedFragment());
+      buffer().drain();
       last().send(media(51, 4));
       buffer().drain();
       last().end({ next: { offset: 900000, ptsMs: 65067 } });
@@ -1309,11 +1319,270 @@ describe("createMseController", () => {
       expect(events.onGap).not.toHaveBeenCalled();
     });
 
-    it("asks nothing for a gap longer than the limit", () => {
-      const { element, events } = skipped(46);
+    it("asks for the seek over a longer hole that two windows in a row prove", () => {
+      const { element, events, windows } = skipped(100);
       element.stall(29.9);
-      element.seek(30.5);
+      expect(gapSeeks(events)).toEqual([100]);
+      element.seek(100);
+      element.seeking = false;
+      element.paused = true;
+      element.fire("seeked");
+      // A seek from after the hole goes back to the end of the range before it.
+      element.seek(60);
+      expect(gapSeeks(events)).toEqual([100, 29.749]);
+      expect(windows).toHaveLength(2);
+    });
+
+    it("asks for the seek over a longer hole inside one window of each container", () => {
+      for (const container of ["flv", "matroska"] as const) {
+        const { element, events, last, buffer } = playing(0, 10, {
+          source: { container },
+        });
+        events.onGap.mockClear();
+        last().send(media(50, 10));
+        buffer().drain();
+        element.stall(9.9);
+        expect(gapSeeks(events)).toEqual([50]);
+      }
+    });
+
+    it("asks for the seek over a longer hole when the audio ends earlier and starts later", () => {
+      const { element, events, buffer } = skipped(100);
+      buffer().audio = [
+        [0, 29.1],
+        [100.9, 110],
+      ];
+      element.stall(29);
+      expect(gapSeeks(events)).toEqual([100.9]);
+    });
+
+    it("asks nothing for a gap longer than the limit where the source has frames", () => {
+      const { element, events, buffer } = playing(0, 60);
+      events.onGap.mockClear();
+      // The browser removed the middle, or the audio of the middle is missing.
+      for (const [end, start] of [
+        [30, 46],
+        [28.9, 58],
+      ] as const) {
+        buffer().audio = [
+          [0, end],
+          [start, 60],
+        ];
+        element.stall(end - 0.1);
+        element.seek(end + 0.5);
+        expect(events.onGap).not.toHaveBeenCalled();
+      }
+    });
+
+    it("asks nothing for a longer gap that is larger than the hole in the frames", () => {
+      const { element, events, buffer } = skipped(50);
+      buffer().audio = [
+        [0, 28.8],
+        [50, 60],
+      ];
+      element.stall(28.7);
       expect(events.onGap).not.toHaveBeenCalled();
+      buffer().audio = [
+        [0, 30],
+        [51.2, 60],
+      ];
+      element.stall(29.9);
+      expect(events.onGap).not.toHaveBeenCalled();
+    });
+
+    it("asks for the seek over a gap above the limit when only the audio makes it so long", () => {
+      // The pictures end at 30 s and come back after 14.8 s. The audio comes back at 45.2 s.
+      const { element, events, buffer } = skipped(44.8);
+      buffer().audio = [
+        [0, 30],
+        [45.2, 54.8],
+      ];
+      element.stall(29.9);
+      expect(gapSeeks(events)).toEqual([45.2]);
+    });
+
+    /** One fragment with frames at `seconds`, in the order of their decode times. */
+    const reordered = (...seconds: number[]): Uint8Array => {
+      const ticks = (at: number): number => Math.round((at + START) * VIDEO_TIMESCALE);
+      const decodeTime = ticks(10);
+      const fragments = fragment(
+        {
+          id: 1,
+          decodeTime,
+          duration: FRAME_TICKS,
+          count: seconds.length,
+          sync: true,
+          offsets: seconds.map(
+            (at, index) => ticks(at) - decodeTime - index * FRAME_TICKS,
+          ),
+        },
+        { id: 2, decodeTime: Math.round((10 + START) * AUDIO_TIMESCALE) },
+      );
+      return concat(fragments, box("mdat", new Uint8Array(64)));
+    };
+
+    it("proves a hole from the latest frame, not from the last one in decode order", () => {
+      const { element, events, last, buffer } = playing(0, 10);
+      events.onGap.mockClear();
+      last().send(concat(reordered(10, 24, 12), media(36, 10)));
+      buffer().drain();
+      buffer().video = [
+        [0, 13],
+        [36, 46],
+      ];
+      buffer().audio = buffer().video;
+      element.stall(12.9);
+      expect(events.onGap).not.toHaveBeenCalled();
+    });
+
+    it("proves no hole over a frame that comes behind a later one", () => {
+      const { element, events, last, buffer } = playing(0, 10);
+      events.onGap.mockClear();
+      last().send(concat(reordered(10, 24, 12), media(24.8, 10)));
+      buffer().drain();
+      // The browser has no data for the frame at 12 s.
+      buffer().video = [
+        [0, 9.2],
+        [24.8, 34.8],
+      ];
+      buffer().audio = buffer().video;
+      element.stall(9.1);
+      expect(events.onGap).not.toHaveBeenCalled();
+    });
+
+    it("keeps the hole on each side of a frame that comes behind a later one", () => {
+      // The frames in decode order, the end of the first range, and the frame behind the hole.
+      const cases: [number[], number, number][] = [
+        [[10, 40.5, 40], 10, 40],
+        [[10, 40, 12], 13, 40],
+      ];
+      for (const [frames, end, next] of cases) {
+        const { element, events, last, buffer } = playing(0, 10);
+        events.onGap.mockClear();
+        last().send(concat(reordered(...frames), media(41, 10)));
+        buffer().drain();
+        buffer().video = [
+          [0, end],
+          [next, 51],
+        ];
+        buffer().audio = buffer().video;
+        element.stall(end - 0.1);
+        expect(gapSeeks(events)).toEqual([next]);
+      }
+    });
+
+    it("drops the proofs and takes no new one when the timestamps start again", () => {
+      // One hole lies in front of the restart, up to 40 s, and one behind it, up to 60 s.
+      for (const next of [40, 60]) {
+        const { element, events, last, buffer } = playing(0, 10);
+        last().send(media(40, 8));
+        buffer().drain();
+        last().end({ nonMonotonic: true, next: { offset: 5000, ptsMs: START * 1000 } });
+        buffer().drain();
+        // The first seek drops the data, so a window of the second one reads the part behind the
+        // restart.
+        element.seek(100);
+        element.seek(5);
+        buffer().drain();
+        expect(last().request.start).toEqual({
+          kind: "time",
+          seconds: 5 + START,
+        });
+        last().send(concat(init(), media(4, 6), media(60, 10)));
+        buffer().drain();
+        events.onGap.mockClear();
+        buffer().video = [
+          [0, 10],
+          [next, next + 8],
+        ];
+        buffer().audio = buffer().video;
+        element.stall(9.9);
+        element.seek(30);
+        expect(events.onGap).not.toHaveBeenCalled();
+      }
+    });
+
+    it("takes no hole from the windows of two seeks", () => {
+      const { element, events, last, buffer } = playing(0, 30);
+      element.seek(100);
+      buffer().drain();
+      last().send(concat(init(), media(98, 10)));
+      buffer().drain();
+      events.onGap.mockClear();
+      buffer().video = [
+        [0, 30],
+        [98, 108],
+      ];
+      buffer().audio = buffer().video;
+      element.stall(29.9);
+      expect(events.onGap).not.toHaveBeenCalled();
+    });
+
+    it("takes no hole over a fragment whose frames are unknown", () => {
+      const { element, events, last, buffer } = playing(0, 10);
+      events.onGap.mockClear();
+      last().send(damagedFragment());
+      buffer().drain();
+      last().send(media(50, 10));
+      buffer().drain();
+      expect(buffer().buffered.length).toBe(2);
+      element.stall(9.9);
+      expect(events.onGap).not.toHaveBeenCalled();
+    });
+
+    it("starts the next window for a seek into a hole of any length", () => {
+      const { element, events, windows, last, buffer } = playing(0, 30);
+      events.onGap.mockClear();
+      element.seek(100);
+      buffer().drain();
+      last().send(concat(init(), media(58, 2)));
+      buffer().drain();
+      // The next keyframe lies at 130 s of the media.
+      last().end({ next: { offset: 900000, ptsMs: 140000 } });
+      buffer().drain();
+      expect(windows[2]?.request.start).toEqual({
+        kind: "resume",
+        offset: 900000,
+        ptsMs: 140000,
+      });
+      last().send(concat(init(), media(130, 4)));
+      buffer().drain();
+      expect(gapSeeks(events)).toEqual([130]);
+    });
+
+    it("starts the next window for a seek to a place close in front of its keyframe", () => {
+      const { element, events, windows, last, buffer } = playing(0, 30);
+      events.onGap.mockClear();
+      element.seek(129.999);
+      buffer().drain();
+      last().send(concat(init(), media(58, 2)));
+      buffer().drain();
+      last().end({ next: { offset: 900000, ptsMs: 140000 } });
+      buffer().drain();
+      expect(windows[2]?.request.start.kind).toBe("resume");
+    });
+
+    it("does not start the next window again when it ends at the same place", () => {
+      const { element, windows, last, buffer } = playing(0, 30);
+      element.seek(100);
+      buffer().drain();
+      // The file has no keyframe behind this place, so each window ends there.
+      const end = { next: { offset: 900000, ptsMs: 140000 } };
+      last().send(concat(init(), media(58, 2)));
+      buffer().drain();
+      last().end(end);
+      buffer().drain();
+      expect(windows).toHaveLength(3);
+      last().send(concat(init(), media(58, 2)));
+      buffer().drain();
+      last().end(end);
+      buffer().drain();
+      element.fire("timeupdate");
+      expect(windows).toHaveLength(3);
+      // The next seek starts at its own target.
+      element.seek(20);
+      expect(windows).toHaveLength(4);
+      expect(windows[3]?.request.start).toEqual({ kind: "time", seconds: 20 + START });
     });
 
     it("asks for the seek over the gap at once for a seek into it, and keeps the data", () => {

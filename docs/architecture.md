@@ -127,6 +127,7 @@ document summarizes them and shows how the parts fit together.
 | [`103-go-on-with-the-preview-across-a-change-of-the-picture-size.md`](../.agents/decisions/103-go-on-with-the-preview-across-a-change-of-the-picture-size.md)           | On macOS, the preview goes on where the picture size changes in the middle of a window     |
 | [`104-use-the-picture-size-of-the-marked-place.md`](../.agents/decisions/104-use-the-picture-size-of-the-marked-place.md)                                               | Export Frame and the export dialog use the picture size of the marked place                |
 | [`105-export-a-piece-across-a-change-of-the-colors.md`](../.agents/decisions/105-export-a-piece-across-a-change-of-the-colors.md)                                       | With FFmpeg 9.1, a piece across a change of only the colors has all its pictures           |
+| [`106-keep-an-flv-playing-where-its-audio-or-both-tracks-are-missing.md`](../.agents/decisions/106-keep-an-flv-playing-where-its-audio-or-both-tracks-are-missing.md)   | The preview of an FLV goes on where the recording has no audio, or no audio and no video   |
 
 ## Shape
 
@@ -265,6 +266,8 @@ H.264 MP4 files whose picture size changes. The import looks for the change in t
 keyframes of the file (ADR 103). FFmpeg remuxes one window of
 the source at a time into fMP4 with `-c copy`. Rust sends the bytes to the page through a
 channel. For FLV, Rust finds the keyframe itself and writes the window to the stdin of FFmpeg.
+Where the AAC audio of a recording is missing beside its video, Rust adds silent audio frames
+(ADR 106).
 FFmpeg cannot seek in an FLV without a keyframe index: it reads the file from its start. For
 MPEG-TS, MKV and MP4, FFmpeg seeks with `-ss`. When the picture size changes inside a window, Rust puts a
 second header into it (ADR 103). The preview reads only the windows that it plays. It

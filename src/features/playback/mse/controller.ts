@@ -61,7 +61,8 @@ export const MAX_SEEK_MARGIN_SECONDS = 60;
 /**
  * The largest gap that the controller asks the store to seek over: from a waiting position before
  * the first keyframe of the file to the first frame, or a hole between two buffered ranges in the
- * middle of the file, where the windows skip a stretch.
+ * middle of the file, where the windows skip a stretch. A hole that the frames of the windows prove
+ * has no limit (`provenHoles`).
  */
 export const GAP_LIMIT_SECONDS = 15;
 /**
@@ -119,7 +120,8 @@ const NO_PROGRESS_REACH_SECONDS = 0.25;
 const EPSILON_SECONDS = 1e-3;
 /**
  * The distance after a target at which a keyframe still counts as at or before it, for the
- * decode distance of a seek (`onBufferedSeek`): the rounding of a time, far less than one tick.
+ * decode distance of a seek (`onBufferedSeek`) and for a seek into a hole (`serveWaitingSeek`): the
+ * rounding of a time, far less than one tick.
  */
 const KEYFRAME_ROUNDING_SECONDS = 1e-6;
 /**
@@ -559,10 +561,52 @@ export function createMseController(
    * controller gives no frames and the step of the store keeps the grid.
    */
   let framesKnown = true;
+  /**
+   * The long stretches for which the source gives no frame. A window gives the frames of its part
+   * of the source in order, and an FLV window that starts at the keyframe tag where the last one
+   * stopped goes on with the next frame. So two frames in a row prove a hole. It is a fact about
+   * the source, so a remove and a seek keep it. When the timestamps start again, one part of the
+   * source can have frames for a hole of another part, so nothing is proven then.
+   */
+  const provenHoles: VideoSpan[] = [];
+  /** The latest start of a frame before the next fragment, when that fragment follows it. */
+  let latestFrame: number | null = null;
+
+  /**
+   * Notes the holes in front of the frames of the next fragment and between them. The buffered
+   * ranges can leave a larger gap than the frames, by the slack on each side (checkGap).
+   */
+  const noteHoles = (starts: readonly number[] | null): void => {
+    if (starts === null || reportedNonMonotonic) {
+      latestFrame = null;
+      return;
+    }
+    const note = (start: number, end: number): void => {
+      if (end - start > GAP_LIMIT_SECONDS - 2 * SPAN_BUFFERED_SLACK_SECONDS) {
+        provenHoles.push({ start, end });
+      }
+    };
+    for (const start of starts) {
+      // The frames come in the order of their decode times, so a frame can lie in a noted hole.
+      for (const hole of provenHoles.splice(0)) {
+        if (hole.start < start && start < hole.end) {
+          note(hole.start, start);
+          note(start, hole.end);
+        } else {
+          provenHoles.push(hole);
+        }
+      }
+      if (latestFrame !== null) {
+        note(latestFrame, start);
+      }
+      latestFrame = Math.max(latestFrame ?? start, start);
+    }
+  };
 
   const reportNonMonotonic = (): void => {
     if (!reportedNonMonotonic) {
       reportedNonMonotonic = true;
+      provenHoles.length = 0;
       events.onNonMonotonic();
     }
   };
@@ -1073,6 +1117,11 @@ export function createMseController(
    * (`rewrites`). It lies after the first frame of the window, and it goes when the window appends
    * past it, so it does not count until then.
    *
+   * The browser can also remove data on its own, and the video between two ranges can exist while
+   * its audio is missing. So a hole of more than GAP_LIMIT_SECONDS counts only when the source has
+   * no frame for it (`provenHoles`), up to 1 s from its edges, where the audio can end earlier or
+   * start later.
+   *
    * When the playback waits at the end of the range, the store seeks to the start of the next
    * range and plays on. A seek into the hole goes on in its direction: to the start of the next
    * range, or, for a seek of a paused element that came from that range or later, to the end of
@@ -1095,10 +1144,14 @@ export function createMseController(
       }
     }
     // With no range before the position, the gap lies before the first frame (checkStartGap).
+    if (before === null || next === null) {
+      return false;
+    }
+    const from = before.end + SPAN_BUFFERED_SLACK_SECONDS;
+    const to = next.start - SPAN_BUFFERED_SLACK_SECONDS;
     if (
-      before === null ||
-      next === null ||
-      next.start - before.end > GAP_LIMIT_SECONDS
+      next.start - before.end > GAP_LIMIT_SECONDS &&
+      !provenHoles.some((hole) => hole.start <= from && to <= hole.end)
     ) {
       return false;
     }
@@ -1195,6 +1248,9 @@ export function createMseController(
     }
     active?.session.close();
     firstWindowStarted = true;
+    if (start.kind !== "resume") {
+      latestFrame = null;
+    }
     const key = nextKey++;
     const request = windowRequest(start, margin, rescan);
     const window: ActiveWindow = {
@@ -1579,6 +1635,7 @@ export function createMseController(
     } catch {
       // The frames of this fragment stay unknown, so the frame list is no longer whole.
       framesKnown = false;
+      noteHoles(null);
       return;
     }
     if (fragment === undefined) {
@@ -1601,14 +1658,16 @@ export function createMseController(
     }
     window.lastVideoTime = time;
     window.videoEnd = Math.max(window.videoEnd ?? end, end);
+    const frames =
+      fragment.presentationTimes?.map((ticks) => mediaTimeOf(ticks, track)) ?? null;
+    noteHoles(frames);
     // The video counts as appended once the append of its `mdat` ends.
     window.pendingFragment = {
       start: time,
       end,
       decodeEnd: mediaTimeOf(fragment.decodeTime + (fragment.duration ?? 0), track),
       sync: fragment.sync === true,
-      frames:
-        fragment.presentationTimes?.map((ticks) => mediaTimeOf(ticks, track)) ?? null,
+      frames,
     };
   };
 
@@ -1709,10 +1768,16 @@ export function createMseController(
       }
       if (end.next !== null) {
         settleLastFrames();
-        resume = {
-          start: { kind: "resume", offset: end.next.offset, ptsMs: end.next.ptsMs },
-          end: videoEnd,
-        };
+        const from = window.request.start;
+        // With no keyframe behind the place where a window stopped, the next window starts in front
+        // of it and stops there again. The chain ends then, so a waiting seek does not start the
+        // same window in a loop.
+        if (from.kind !== "resume" || end.next.offset > from.offset) {
+          resume = {
+            start: { kind: "resume", offset: end.next.offset, ptsMs: end.next.ptsMs },
+            end: videoEnd,
+          };
+        }
         return;
       }
       // The writer did not report in time, as when a read of a share stalls. The next window
@@ -1830,6 +1895,9 @@ export function createMseController(
    * that stretch. That window starts when the target lies within GAP_LIMIT_SECONDS of the end of
    * the video, so the hole shows (checkGap). Such a seek never starts a window at its target
    * again. A requested seek over a gap replaces the seek, so nothing serves it then.
+   *
+   * An FLV window names the keyframe tag where the next one starts. When the target lies in front
+   * of that keyframe, no window holds it, so the next window starts whatever the distance.
    */
   const serveWaitingSeek = (): void => {
     const target = waitingTarget;
@@ -1850,11 +1918,14 @@ export function createMseController(
     ) {
       return;
     }
+    const inHole =
+      resume?.start.kind === "resume" &&
+      resume.start.ptsMs / 1000 > absoluteSeconds(target) + KEYFRAME_ROUNDING_SECONDS;
     const reach = waitingStarted ? GAP_LIMIT_SECONDS : WAIT_AHEAD_SECONDS;
     if (
       resume !== null &&
       resume.end <= target + EPSILON_SECONDS &&
-      target - resume.end <= reach
+      (inHole || target - resume.end <= reach)
     ) {
       const next = resume;
       resume = null;

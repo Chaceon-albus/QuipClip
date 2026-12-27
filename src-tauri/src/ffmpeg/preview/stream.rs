@@ -10,9 +10,10 @@
 //! and reads on to the next keyframe, where the next window starts. A video frame whose NAL units
 //! do not fill its data, as the last frame of a recording that was cut, fails the append of the
 //! whole window in Chromium, so the writer leaves out the video from that frame up to the next
-//! keyframe that passes, and it keeps the audio. The reader of the remux output waits for the
-//! credit of the page, so a page that does not append stops the whole chain down to the reads of
-//! the share.
+//! keyframe that passes, and it keeps the audio. Where the recording has video and no audio, the
+//! writer adds silent frames, because a browser plays only where a window holds both
+//! ([`crate::flv::silence`]). The reader of the remux output waits for the credit of the page, so a
+//! page that does not append stops the whole chain down to the reads of the share.
 //!
 //! The video output goes through a [`HeaderFilter`], which adds a header where the size of the
 //! pictures changes (ADR 103).
@@ -23,14 +24,16 @@ use super::registry::{reap_by, Lane, WindowHandle, CREDIT_LIMIT};
 use crate::ffmpeg::capabilities::smoke::{read_capped, read_capped_tail, start_thread};
 use crate::flv::locate::DECREASE_LIMIT_MS;
 use crate::flv::scan::TagStream;
+use crate::flv::silence::{Silence, SilentFrame, AUDIO_LAG_MS, VIDEO_STEP_LIMIT_MS};
 use crate::flv::table::{ConfigTag, KeyframeEntry};
 use crate::flv::tag::{
     frame_nal_units, nal_length_size, nal_units_fill, parse_tag_header, TagKind, TagRole,
     PREVIOUS_TAG_SIZE_LEN, TAG_HEADER_LEN,
 };
-use crate::flv::FlvSource;
+use crate::flv::{FlvSource, Side};
 use crate::procutil::{self, command_without_console, Child};
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -646,6 +649,24 @@ fn write_slice<V: Write, P: Write>(
         .iter()
         .find(|(kind, _)| *kind == TagKind::Video)
         .and_then(|(_, data)| nal_length_size(data));
+    // The bytes that the looks for the audio beside a tag read.
+    let looked = Cell::new(0);
+    let audio_beside = |offset, times, side| {
+        let source = &slice.source;
+        let (audio, read) = source.audio_beside(offset, times, side, cancel).ok()?;
+        looked.set(looked.get() + read);
+        audio
+    };
+    let mut silence = held_configs
+        .iter()
+        .find(|(kind, _)| *kind == TagKind::Audio)
+        .and_then(|(_, data)| SilentFrame::of(data))
+        .map(|frame| {
+            let (offset, dts) = (slice.start_offset, slice.start_dts);
+            // Audio that lies in front of its video in the file is later than the keyframe.
+            let times = dts - AUDIO_LAG_MS..=dts + VIDEO_STEP_LIMIT_MS;
+            Silence::new(frame, move || audio_beside(offset, times, Side::InFront))
+        });
     let mut video = Some(video);
     let mut buffer = Vec::new();
     let mut run = Vec::new();
@@ -727,6 +748,11 @@ fn write_slice<V: Write, P: Write>(
                     offset: tag.offset,
                     pts_ms: tag.pts(),
                 });
+                if let Some(mut silence) = silence.take() {
+                    let look = |times| audio_beside(tag.offset, times, Side::Behind);
+                    let silent_tags = silence.at_keyframe(tag.dts(), look);
+                    write_both(&silent_tags, &mut video, &mut pcm);
+                }
                 break;
             }
         }
@@ -744,7 +770,8 @@ fn write_slice<V: Write, P: Write>(
             // checks the timestamps. The page appends the init segment of the next window. A
             // copy of the configuration of the head changes nothing and passes, and so does a
             // configuration in front of the first frame of its kind, which the head of the
-            // window took (`FlvSource::window_head`).
+            // window took (`FlvSource::window_head`). Silence is no frame of the recording, so it
+            // does not count there.
             let changes = held_configs
                 .iter()
                 .any(|(kind, held)| *kind == tag.header.kind && held.as_slice() != config.data());
@@ -757,6 +784,10 @@ fn write_slice<V: Write, P: Write>(
             if changes && framed && drain_from.is_none() {
                 drain_from = Some(tag.offset);
                 draining.store(true, Ordering::SeqCst);
+                if let Some(mut silence) = silence.take() {
+                    let look = |times| audio_beside(tag.offset, times, Side::Behind);
+                    write_both(&silence.at_config(look), &mut video, &mut pcm);
+                }
                 video = None;
                 pcm = None;
             }
@@ -794,28 +825,30 @@ fn write_slice<V: Write, P: Write>(
                 continue;
             }
         }
-        if video
-            .as_mut()
-            .is_none_or(|stdin| stdin.write_all(&buffer).is_err())
+        let audio_frame = tag.header.kind == TagKind::Audio && tag.role.is_frame();
+        let silent_tags = match &mut silence {
+            Some(silence) if video_frame => silence.before_video(&tag),
+            Some(silence) if audio_frame => match silence.before_audio(tag.dts()) {
+                Some(silent_tags) => silent_tags,
+                None => continue,
+            },
+            _ => Vec::new(),
+        };
+        audio_written |= audio_frame;
+        if !write_both(&silent_tags, &mut video, &mut pcm)
+            || !write_both(&buffer, &mut video, &mut pcm)
         {
             // The remux process ended or was killed.
             break;
         }
-        if tag.header.kind == TagKind::Audio && tag.role.is_frame() {
-            audio_written = true;
-        }
-        if pcm
-            .as_mut()
-            .is_some_and(|stdin| stdin.write_all(&buffer).is_err())
-        {
-            // A PCM process that failed only ends the PCM of this window (ADR 064).
-            pcm = None;
-        }
         written += buffer.len() as u64;
+    }
+    if let Some(mut silence) = silence.filter(|_| !cancel.load(Ordering::SeqCst)) {
+        write_both(&silence.at_end(), &mut video, &mut pcm);
     }
     drop(video);
     drop(pcm);
-    outcome.bytes_read = stream_count(&stream);
+    outcome.bytes_read = stream_count(&stream) + looked.get();
     slice.source.record_run(&run, outcome.reached_end);
     // The stream stands at the end of the last tag that it read whole, and the loop recorded
     // every configuration up to there, so a later scan for configurations skips this range.
@@ -832,6 +865,28 @@ fn write_slice<V: Write, P: Write>(
         outcome.next = Some(ResumePoint { offset, pts_ms });
     }
     outcome
+}
+
+/// Write `bytes` to the remux process and to the PCM process. False when the remux process takes no
+/// more. A PCM process that failed only ends the PCM of its window (ADR 064).
+fn write_both<V: Write, P: Write>(
+    bytes: &[u8],
+    video: &mut Option<V>,
+    pcm: &mut Option<P>,
+) -> bool {
+    if video
+        .as_mut()
+        .is_none_or(|stdin| stdin.write_all(bytes).is_err())
+    {
+        return false;
+    }
+    if pcm
+        .as_mut()
+        .is_some_and(|stdin| stdin.write_all(bytes).is_err())
+    {
+        *pcm = None;
+    }
+    true
 }
 
 /// The data of each decoder configuration in `head`, the head of a window: the FLV header, its
@@ -1334,6 +1389,447 @@ mod tests {
     }
 
     use crate::flv::test_support::{nal_chain, FlvBuilder};
+
+    /// The bytes of a recording and each keyframe as (offset, dts).
+    type Recorded = (Vec<u8>, Vec<(u64, i64)>);
+
+    /// A recording of `seconds` with a video frame each 40 ms, a keyframe each 2 s, and AAC frames of
+    /// 1024 samples at 48000 Hz, each where `has_audio` says so. The audio lies `late` ms
+    /// behind its video in the file, or in front of it. `config` is the time and the data of a new
+    /// audio configuration.
+    fn recorded(
+        seconds: u32,
+        late: i64,
+        has_audio: impl Fn(u32) -> bool,
+        config: Option<(u32, &[u8])>,
+    ) -> Recorded {
+        let end = seconds * 1000;
+        // The place in the file, the order at one place, and the time.
+        let mut frames: Vec<(i64, u32, u32)> = Vec::new();
+        frames.extend(config.map(|(at, _)| (i64::from(at), 0, at)));
+        frames.extend((0..end).step_by(40).map(|at| (i64::from(at), 1, at)));
+        let times = (0..).map(|index: u32| (f64::from(index) * 1024.0 / 48.0).round() as u32);
+        let times = times.take_while(|at| i64::from(*at) + late.max(0) < i64::from(end));
+        frames.extend(
+            times
+                .filter(|at| has_audio(*at))
+                .map(|at| (i64::from(at) + late, 2, at)),
+        );
+        frames.sort_unstable();
+        let mut builder = FlvBuilder::new(true, true);
+        builder.avc_config(0, 0);
+        builder.aac_config(0);
+        let mut keyframes = Vec::new();
+        for (_, kind, at) in frames {
+            match kind {
+                0 => {
+                    builder.tag(8, at, config.unwrap().1);
+                }
+                1 => {
+                    let offset = builder.video(at, at % 2000 == 0, 0, 200);
+                    if at % 2000 == 0 {
+                        keyframes.push((offset, i64::from(at)));
+                    }
+                }
+                _ => {
+                    builder.audio(at, 60);
+                }
+            }
+        }
+        (builder.finish(), keyframes)
+    }
+
+    fn recording_with_audio_where(seconds: u32, has_audio: impl Fn(u32) -> bool) -> Recorded {
+        recorded(seconds, 0, has_audio, None)
+    }
+
+    /// The audio frames that `written` holds after its head of `head_len` bytes, as (time, whether the
+    /// frame is silence).
+    fn audio_frames(written: &[u8], head_len: usize) -> Vec<(i64, bool)> {
+        let mut stream = TagStream::new(&written[head_len..], 0);
+        let mut buffer = Vec::new();
+        let mut frames = Vec::new();
+        while let Some(tag) = stream.next_tag(&mut buffer).unwrap() {
+            if tag.header.kind == TagKind::Audio && tag.role.is_frame() {
+                let data = &buffer[TAG_HEADER_LEN..buffer.len() - PREVIOUS_TAG_SIZE_LEN];
+                frames.push((tag.dts(), data == [0xAF, 1, 0x21, 0, 0, 0, 0, 0x1C]));
+            }
+        }
+        frames
+    }
+
+    fn audio_times(written: &[u8], head_len: usize) -> Vec<i64> {
+        let frames = audio_frames(written, head_len);
+        frames.into_iter().map(|(at, _)| at).collect()
+    }
+
+    /// The audio of the windows of `source` from its start, each of `limit_ms`, in the order in which
+    /// they are written: the frames of each window. Fails when a time does not rise, also from one
+    /// window to the next one.
+    fn audio_of_windows(source: &Arc<FlvSource>, limit_ms: i64) -> Vec<Vec<(i64, bool)>> {
+        let (mut offset, mut dts) = (source.head().first_frame_offset, 0);
+        let mut windows = Vec::new();
+        loop {
+            let (outcome, written) = window_from(source, offset, dts, limit_ms);
+            windows.push(audio_frames(&written, source.head_bytes_at(offset).len()));
+            let Some(next) = outcome.next else {
+                break;
+            };
+            (offset, dts) = (next.offset, next.pts_ms);
+        }
+        for pair in windows.concat().windows(2) {
+            assert!(pair[0].0 < pair[1].0, "{pair:?}");
+        }
+        windows
+    }
+
+    #[test]
+    fn a_window_of_a_recording_with_no_missing_audio_holds_the_bytes_of_the_file() {
+        // Short holes and late audio are no missing audio.
+        let some: [fn(u32) -> bool; 3] = [
+            |_| true,
+            |at| at % 3000 > 100,
+            |at| !(5_600..6_050).contains(&at) && at > 400,
+        ];
+        for has_audio in some {
+            let (bytes, keyframes) = recording_with_audio_where(20, has_audio);
+            let dir = TestDirectory::new();
+            let source = write_file(&dir, &bytes);
+            for (first, last) in [(0, 3), (3, 6), (6, 9), (9, 10)] {
+                let (offset, dts) = keyframes[first];
+                let head = source.head_bytes_at(offset).len();
+                let (_, written) = window_from(&source, offset, dts, 6_000);
+                let end = keyframes
+                    .get(last)
+                    .map_or(bytes.len(), |(end, _)| *end as usize);
+                assert!(written[head..] == bytes[offset as usize..end], "{first}");
+            }
+        }
+        // A file with video only, and one with another codec.
+        let (video_only, _) = recording_with(false, |_, _| {});
+        let mut other = FlvBuilder::new(true, true);
+        other.avc_config(0, 0);
+        for at in 0..200 {
+            other.video(at * 40, at % 50 == 0, 0, 200);
+            if at < 20 {
+                other.tag(8, at * 40, &[0x2F, 0xFF, 0xFB, 0x90, 0x00]);
+            }
+        }
+        for bytes in [video_only, other.finish()] {
+            let dir = TestDirectory::new();
+            let source = write_file(&dir, &bytes);
+            let start = source.head().first_frame_offset as usize;
+            let (_, written) = whole_window(&source);
+            let head = source.head_bytes_at(start as u64).len();
+            assert!(written[head..] == bytes[start..]);
+        }
+    }
+
+    #[test]
+    fn two_windows_in_a_row_cover_a_hole_of_the_audio_at_each_place() {
+        // The windows meet at the keyframe at 6000 ms.
+        let holes = [
+            (3_000, 9_000),
+            (5_800, 9_000),
+            (3_000, 6_300),
+            (3_000, 6_000),
+            (6_000, 9_000),
+            (5_300, 6_700),
+            (0, 7_000),
+            (2_000, 90_000),
+        ];
+        for (from, to) in holes {
+            let (bytes, _) = recording_with_audio_where(12, |at| !(from..to).contains(&at));
+            let dir = TestDirectory::new();
+            let source = write_file(&dir, &bytes);
+            let windows = audio_of_windows(&source, 6_000);
+            assert_eq!(windows.len(), 2);
+            let covered = windows.concat();
+            // The last picture starts at 11960 ms.
+            assert_eq!(covered[0].0, 0, "{from} {to}");
+            assert!(covered.last().is_some_and(|(last, _)| last + 21 > 11_960));
+            for pair in covered.windows(2) {
+                assert!(pair[1].0 - pair[0].0 <= 43, "{from} {to}: {pair:?}");
+            }
+            // The silence takes the place of no audio of the file.
+            let real = covered
+                .iter()
+                .filter(|(_, silent)| !silent)
+                .map(|(at, _)| *at);
+            assert!(real.eq(audio_times(&bytes, 13)), "{from} {to}");
+        }
+    }
+
+    #[test]
+    fn windows_in_a_row_keep_the_audio_that_lies_behind_its_video_in_the_file() {
+        for late in [1_000, 5_500, 7_000, 9_500] {
+            let (bytes, _) = recorded(60, late, |_| true, None);
+            let dir = TestDirectory::new();
+            let windows = audio_of_windows(&write_file(&dir, &bytes), 20_000);
+            assert_eq!(windows.len(), 3);
+            for (index, window) in windows.iter().enumerate() {
+                let silent = window.iter().filter(|(_, silent)| *silent);
+                // Only the start of the recording loses audio, and the end of the file has none left.
+                let kept = match index {
+                    0 => silent.clone().all(|(at, _)| *at <= late - 5_000),
+                    1 => silent.clone().count() == 0,
+                    _ => silent.clone().all(|(at, _)| *at >= 60_000 - late - 21),
+                };
+                assert!(kept, "{late} {index}: {:?}", silent.collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn a_configuration_keeps_the_order_of_late_audio_in_two_windows() {
+        // The configuration lies in front of the keyframe at 12000 ms, or in the middle of a GOP.
+        for at in [12_000, 13_000] {
+            for late in [1_000, 7_000] {
+                let config = Some((at, &OTHER_AAC[..]));
+                // The audio goes on, or its last frames lie in front of the configuration.
+                for audio_end in [99_000, i64::from(at) - late - 100] {
+                    let (bytes, _) = recorded(30, late, |time| i64::from(time) < audio_end, config);
+                    let dir = TestDirectory::new();
+                    let windows = audio_of_windows(&write_file(&dir, &bytes), 60_000);
+                    assert_eq!(windows.len(), 2, "{at} {late} {audio_end}");
+                    if audio_end == 99_000 && late == 1_000 {
+                        assert!(windows[0].iter().all(|(_, silent)| !silent));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_hole_of_both_tracks_keeps_the_order_of_late_audio_in_two_windows() {
+        // The window ends at the keyframe behind the hole, and the last second of the audio in front of
+        // the hole lies behind that keyframe.
+        let present = |at: u32| !(6_000..30_000).contains(&at);
+        let mut builder = FlvBuilder::new(true, true);
+        builder.avc_config(0, 0);
+        builder.aac_config(0);
+        let mut audio = (0..).map(|index: u32| (f64::from(index) * 1024.0 / 48.0).round() as u32);
+        let mut audio = audio.by_ref().filter(|at| present(*at)).peekable();
+        for (index, at) in (0..40_000)
+            .step_by(40)
+            .filter(|at| present(*at))
+            .enumerate()
+        {
+            builder.video(at, index % 50 == 0, 0, 200);
+            // 25 frames of 40 ms.
+            let last = (index as u32).saturating_sub(25) * 40;
+            let last = if last < 6_000 { last } else { last + 24_000 };
+            while audio.peek().is_some_and(|time| *time < last) {
+                builder.audio(audio.next().unwrap(), 60);
+            }
+        }
+        let dir = TestDirectory::new();
+        let windows = audio_of_windows(&write_file(&dir, &builder.finish()), 6_000);
+        assert!(windows.len() > 1);
+        let silent = |(at, silent): &&(i64, bool)| *silent && *at < 30_000;
+        assert_eq!(windows.concat().iter().filter(silent).count(), 0);
+    }
+
+    #[test]
+    fn audio_that_lies_in_front_of_its_video_gets_no_silence_in_two_windows() {
+        for early in [1_000, 6_000, 9_500] {
+            let (bytes, _) = recorded(40, -early, |_| true, None);
+            let dir = TestDirectory::new();
+            let windows = audio_of_windows(&write_file(&dir, &bytes), 20_000);
+            assert_eq!(windows.len(), 2);
+            assert!(
+                windows.concat().iter().all(|(_, silent)| !silent),
+                "{early}"
+            );
+        }
+    }
+
+    #[test]
+    fn late_audio_that_comes_back_close_to_a_border_is_kept() {
+        let (bytes, _) = recorded(80, 7_000, |at| !(45_000..58_240).contains(&at), None);
+        let dir = TestDirectory::new();
+        let windows = audio_of_windows(&write_file(&dir, &bytes), 20_000);
+        assert_eq!(windows.len(), 4);
+        // The start of the recording loses its first 2 s.
+        let real = |frames: Vec<(i64, bool)>| {
+            let kept = |(at, silent): &(i64, bool)| !silent && *at > 2_100;
+            frames.into_iter().filter(kept).collect::<Vec<_>>()
+        };
+        assert_eq!(real(windows.concat()), real(audio_frames(&bytes, 13)));
+    }
+
+    #[test]
+    fn an_audio_configuration_behind_silence_alone_passes() {
+        // AAC-LC at 48000 Hz: two channels with the mark of an extension that is not in use, and one
+        // channel. No keyframe comes behind the configuration.
+        let same: &[u8] = &[0xAF, 0, 0x11, 0x90, 0x56, 0xE5, 0x00];
+        let mono: &[u8] = &[0xAF, 0, 0x11, 0x88];
+        let dir = TestDirectory::new();
+        for config in [same, mono] {
+            let (bytes, _) = recorded(10, 0, |at| at > 9_100, Some((9_000, config)));
+            let source = write_file(&dir, &bytes);
+            let (outcome, written) = whole_window(&source);
+            assert!(outcome.reached_end);
+            assert_eq!(outcome.next, None);
+            let head = source.head_bytes_at(source.head().first_frame_offset).len();
+            assert_eq!(
+                written_frames(&written, head).0,
+                written_frames(&bytes, 13).0
+            );
+            let audio = audio_frames(&written, head);
+            assert!(audio[0].1, "silence comes first");
+            let real = audio
+                .iter()
+                .filter(|(_, silent)| !silent)
+                .map(|(at, _)| *at);
+            assert!(real.eq(audio_times(&bytes, 13)));
+            // Behind real audio, it ends the window.
+            let (bytes, _) = recorded(12, 0, |_| true, Some((9_000, config)));
+            let (outcome, _) = whole_window(&write_file(&dir, &bytes));
+            assert_eq!(outcome.next.map(|next| next.pts_ms), Some(10_000));
+        }
+    }
+
+    /// A writer that cancels its window when it holds `at` bytes.
+    struct Canceling<'a> {
+        bytes: Vec<u8>,
+        at: usize,
+        cancel: &'a AtomicBool,
+    }
+
+    impl Write for Canceling<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.bytes.extend_from_slice(bytes);
+            if self.bytes.len() >= self.at {
+                self.cancel.store(true, Ordering::SeqCst);
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_canceled_window_ends_with_no_silence() {
+        let (bytes, _) = recording_with_audio_where(12, |_| false);
+        let dir = TestDirectory::new();
+        let source = write_file(&dir, &bytes);
+        let start = source.head().first_frame_offset;
+        let cancel = AtomicBool::new(false);
+        let mut video = Canceling {
+            bytes: Vec::new(),
+            at: bytes.len() * 3 / 4,
+            cancel: &cancel,
+        };
+        write_slice(
+            &slice(&source, start, 0, 60_000),
+            &mut video,
+            None::<Vec<u8>>,
+            &cancel,
+            &AtomicBool::new(false),
+        );
+        let head = source.head_bytes_at(start).len();
+        let (frames, audio) = (
+            written_frames(&video.bytes, head).0,
+            audio_times(&video.bytes, head),
+        );
+        // `written_frames` counts in steps of 33 ms.
+        let last = i64::from(*frames.last().unwrap()) * 33;
+        assert!((6_000..11_000).contains(&last), "{last}");
+        assert!(audio
+            .last()
+            .is_some_and(|at| (last - 5_100..last - 4_900).contains(at)));
+    }
+
+    #[test]
+    fn the_pcm_process_gets_the_silence_too() {
+        let (bytes, _) = recording_with_audio_where(12, |at| at < 5_000);
+        let dir = TestDirectory::new();
+        let source = write_file(&dir, &bytes);
+        let start = source.head().first_frame_offset;
+        let mut video = Vec::new();
+        let mut pcm = Vec::new();
+        write_slice(
+            &slice(&source, start, 0, 60_000),
+            &mut video,
+            Some(&mut pcm),
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+        );
+        let times = audio_times(&video, source.head_bytes_at(start).len());
+        assert!(times.last().is_some_and(|last| *last > 11_900));
+        assert_eq!(video, pcm);
+    }
+
+    #[test]
+    fn a_real_window_with_missing_audio_has_audio_for_its_whole_video() {
+        let Some(ffmpeg) = ffmpeg() else {
+            return;
+        };
+        let dir = TestDirectory::new();
+        let sample = std::fs::read(sample_flv(&ffmpeg, &dir)).unwrap();
+        for missing in [0..4_000, 4_000..60_000, 0..60_000] {
+            // The sample without the audio frames of that time.
+            let mut bytes = sample[..13].to_vec();
+            let mut stream = TagStream::new(&sample[13..], 13);
+            let mut buffer = Vec::new();
+            while let Some(tag) = stream.next_tag(&mut buffer).unwrap() {
+                let audio = tag.header.kind == TagKind::Audio && tag.role.is_frame();
+                if !(audio && missing.contains(&tag.dts())) {
+                    bytes.extend_from_slice(&buffer);
+                }
+            }
+            let source = write_file(&dir, &bytes);
+            let handle = handle();
+            let sink = Recorder::new();
+            *sink.handle.lock().unwrap() = Some(handle.clone());
+            start_flv_window(
+                &ffmpeg,
+                slice(&source, source.head().first_frame_offset, 0, 60_000),
+                &flv_remux_arguments(AudioMode::Copy),
+                None,
+                handle,
+                sink.clone(),
+                Box::new(|| {}),
+                Box::new(|| {}),
+            )
+            .unwrap();
+            let end = sink.wait_end();
+            assert_eq!(end.status, EndStatus::Complete, "{:?}", end.detail);
+            let window = dir.path.join("window.mp4");
+            std::fs::write(&window, &*sink.bytes.lock().unwrap()).unwrap();
+            let decoded = command_without_console(&ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(&window)
+                .args(["-map", "0:a", "-ac", "1", "-f", "s16le", "-"])
+                .output()
+                .unwrap();
+            assert!(
+                decoded.stderr.is_empty(),
+                "{:?}",
+                String::from_utf8_lossy(&decoded.stderr)
+            );
+            let (pairs, _) = decoded.stdout.as_chunks::<2>();
+            let samples: Vec<_> = pairs.iter().map(|pair| i16::from_le_bytes(*pair)).collect();
+            let seconds = samples.len() as f64 / 48_000.0;
+            assert!(
+                (11.95..12.15).contains(&seconds),
+                "{missing:?}: {seconds} s"
+            );
+            // The part in the middle of the hole is silent, and the rest has its tone.
+            for second in [2, 8] {
+                let part = &samples[second * 48_000..second * 48_000 + 24_000];
+                let loud = part.iter().any(|sample| sample.unsigned_abs() > 1000);
+                assert_eq!(
+                    loud,
+                    !missing.contains(&(second as i64 * 1000)),
+                    "{missing:?}"
+                );
+            }
+        }
+    }
 
     /// The data of a configuration of AAC at 44100 Hz, which differs from the one of
     /// `FlvBuilder::aac_config` at 48000 Hz.

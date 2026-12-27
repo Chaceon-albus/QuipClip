@@ -4,6 +4,7 @@
 - Date: 2026-12-26
 - Deciders: capric98
 - Amends: ADR 046, ADR 101
+- Amended by: ADR 106
 
 ## Context
 
@@ -279,7 +280,8 @@ These limits are for MP4 on macOS:
   second hole can then fail.
 - Playback in windows stops in front of a hole of more than 15 s in both tracks (`GAP_LIMIT_SECONDS`, ADR 046). FLV and
   Matroska do the same. A playback from behind the hole is right. With a hole of 70 s, some seeks to the last pictures
-  in front of it failed, also in Matroska.
+  in front of it failed, also in Matroska. (Changed on 2026-12-27, ADR 106.) The playback now goes on when one window
+  has pictures on both sides of the hole. In an FLV, it also goes on when the hole lies between two windows.
 - In a file that was cut with `-ss` and `-c copy`, the pictures in front of the first keyframe at or after 0 do not
   show. The windows are still better for it. In the native element, each In and Out point of the measured file is 21
   pictures off. The pictures behind the change do not show there (measurement 16).

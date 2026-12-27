@@ -6,7 +6,7 @@
 - Amends: ADR 002, ADR 003, ADR 014, ADR 017, ADR 019, ADR 022, ADR 026, ADR 028, ADR 039,
   ADR 043
 - Amended by: ADR 048, ADR 055, ADR 056, ADR 057, ADR 058, ADR 062, ADR 064, ADR 070, ADR 079,
-  ADR 096, ADR 098, ADR 101, ADR 103
+  ADR 096, ADR 098, ADR 101, ADR 103, ADR 106
 
 ## Context
 
@@ -399,6 +399,10 @@ within 64 MiB stops there, as at damage. A copy of the configuration of the head
 (Added on 2026-12-26, ADR 103.) A picture size can also change with no config tag: in the frames of
 an FLV, in an MPEG-TS, and in a Matroska file. The window then goes on, and Rust puts a second
 header into it, in front of the keyframe where the size changes.
+
+(Added on 2026-12-27, ADR 106.) An FLV with AAC audio can have video without audio for some time. The
+writer then adds silent AAC frames, because the element plays a window with two tracks only where it
+holds both.
 
 The head of a window also takes each config tag that follows its keyframe before the first frame
 of its kind, within 64 tags, because FFmpeg's flv muxer writes the new configuration of a stream
@@ -817,7 +821,8 @@ The browser then drops the old frames up to the next old keyframe, because they 
 frames that the window replaces. That hole lies after the first frame of the window, and it goes
 when the window appends past it, so it does not count until then. (Changed on 2026-12-26.) The page
 now writes that part in one append where it can, and such an append leaves no hole. The page asks
-the store to seek over a permanent hole of at most 15 s:
+the store to seek over a permanent hole of at most 15 s. (Changed on 2026-12-27, ADR 106.) It also
+does so over a longer hole that two pictures in a row prove. These are the rules:
 
 - When the playback waits at the end of the range, the store seeks to the start of the next range
   and plays on. The playback waits when the element plays, has no data after its frame, and
@@ -834,7 +839,8 @@ the store to seek over a permanent hole of at most 15 s:
   seek, so on macOS neither applies.
 - When the window of a seek ends before the target, the next window starts when the target lies
   at most 15 s after the video of that window. The hole then shows. Such a seek never starts a
-  window at its target again.
+  window at its target again. (Changed on 2026-12-27, ADR 106.) When an FLV window names a
+  keyframe behind the target, the next window starts at any distance.
 
 The page asks once until the next seek. The seek over a gap, before the first frame or over a
 hole, keeps a running playback and the stop point of a segment playback (ADR 026), because it
@@ -1130,14 +1136,29 @@ ADR 039, with no stall. An FLV keeps the mapping `0:a:0`.
     the rest of that GOP. A reconnect whose new part starts in the middle of a GOP, and damage,
     leave a hole that the preview seeks over (see "Seeks"). The frames of the hole do not show
     in the preview, and on Windows neither do the frames of the last 0.25 s before it. The
-    export still reads them. A hole of more than 15 s stops the playback until the user moves
-    the playhead.
+    export still reads them. (Changed on 2026-12-27, ADR 106.) The preview also seeks over a hole of
+    more than 15 s when two pictures in a row prove it. Every other hole of that length stops the
+    playback until the user moves the playhead.
   - A config change that no scan has seen yet gives a decode error and the stall of ADR 039.
     The reload after it scans first. The export checks each slice, and it keeps `-ss` when a
     slice does not decode.
   - An open GOP, where leading B-frames refer to the previous GOP, gives frames below the
     keyframe PTS in a window. MSE drops them or shows errors, and the self-check then disables
     the calibration. QuipClip assumes that live encoders write closed GOPs.
+  - (Added on 2026-12-27.) In WKWebView, an H.264 file with open GOPs can show damaged pictures
+    behind a seek. The position that QuipClip reports is right, and only the picture is wrong. An
+    MPEG-TS and a Matroska file came from x264 with `open-gop=1` and a keyframe each 30 frames. Each
+    test made 14 single seeks first, and no one of them showed a damaged picture. Then:
+    - In both files, a playback behind a seek to the picture 211 showed 8 wrong pictures, 212 to 219.
+      The pictures behind them were right.
+    - In the MPEG-TS, 4 of 34 steps behind a seek to the picture 231 showed parts of other pictures.
+
+    With no other seek in front of them, the same playback and the same steps were right. FFmpeg
+    decodes each picture of these files right. The cause is not proven. After a seek, WebKit
+    can start to decode at an I-frame without IDR, because the window marks it as a sync sample.
+    With marks on the IDR frames alone, each seek would need the data from the last IDR frame on. A
+    file can have only one IDR frame, at its start. So QuipClip does not repair this. Recordings of a
+    broadcast can have open GOPs. The default of x264 is closed GOPs.
   - An FLV whose timestamps decrease plays, but precise editing is disabled for it.
   - The reader accepts a `PreviousTagSize` of 11 + data size only. FFmpeg also accepts other
     values from some old muxers. Such a file fails the reader and keeps the decode failure
@@ -1154,9 +1175,10 @@ ADR 039, with no stall. An FLV keeps the mapping `0:a:0`.
     - a stretch at the start of a window that continues the data, which can follow the read on
       after a changed config tag or the 64 MiB reach
 
-    The gap rule of "Seeks" handles a hole of up to 15 s. A longer hole stops the playback with
-    no notice until the user moves the playhead. At the end of the file, the video ends at the
-    frame in front of the stretch.
+    The gap rule of "Seeks" handles a hole of up to 15 s. (Changed on 2026-12-27, ADR 106.) It
+    also handles a longer one that two pictures in a row prove. Every other longer hole stops the
+    playback with no notice until the user moves the playhead. At the end of the file, the video
+    ends at the frame in front of the stretch.
   - (Added with the NAL check.) When the start keyframe of a window that serves a seek fails the
     NAL check, the video of the window starts at the next keyframe that passes it. The store
     seeks over that gap, as before the first frame, up to 15 s. Over 15 s the seek waits with no

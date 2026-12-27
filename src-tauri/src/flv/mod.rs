@@ -9,6 +9,7 @@
 //! - `reader`: block reads with a cache, a byte count and a cancel flag.
 //! - `scan`: tag boundaries, resync, backward walks, and a stream reader.
 //! - `head`: the head of the file and of a window.
+//! - `silence`: the silence of a window where the recording has video and no audio.
 //! - `locate`: the keyframe at or before a time, and the extent of the file.
 //! - `table`: the keyframes and configurations that walks found.
 //! - `cache`: the keyframe sidecar under the application cache directory.
@@ -21,6 +22,7 @@ pub mod head;
 pub mod locate;
 pub mod reader;
 pub mod scan;
+pub mod silence;
 pub mod table;
 pub mod tag;
 
@@ -36,6 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -59,6 +62,13 @@ pub const WINDOW_HEAD_TAGS: usize = 64;
 /// (`commands::export::PREPARATION_TIMEOUT`), and the export would fail. This value keeps the sum
 /// of the bounded steps of a preparation well below that limit.
 pub const SLICE_WALKS_TIME: Duration = Duration::from_secs(10);
+
+/// A side of a tag in the order of the file ([`FlvSource::audio_beside`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    InFront,
+    Behind,
+}
 
 /// Why the reader could not do what it was asked.
 #[derive(Debug)]
@@ -566,6 +576,40 @@ impl FlvSource {
                 None => return Ok(None),
             }
         }
+    }
+
+    /// The decode time of the audio frame that is next to the tag at `offset` in the file, on the side
+    /// that `side` names, and the bytes that the walk to it read. The walk stops at the first frame
+    /// whose time is not in `times`, and at a tag that it cannot read. `None` stands for no audio up to
+    /// there.
+    pub fn audio_beside(
+        &self,
+        offset: u64,
+        times: RangeInclusive<i64>,
+        side: Side,
+        cancel: &AtomicBool,
+    ) -> Result<(Option<i64>, u64), FlvError> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(FlvError::Canceled);
+        }
+        let mut source = self.file(None)?;
+        let first = self.head.first_tag_offset();
+        let mut at = scan::read_tag(&mut source, offset)?;
+        while let Some(tag) = at.filter(|_| !cancel.load(Ordering::SeqCst)) {
+            if tag.role.is_frame() {
+                if !times.contains(&tag.dts()) {
+                    break;
+                }
+                if tag.header.kind == TagKind::Audio {
+                    return Ok((Some(tag.dts()), source.bytes_read()));
+                }
+            }
+            at = match side {
+                Side::InFront => scan::previous_tag(&mut source, tag.offset, first)?,
+                Side::Behind => scan::read_tag(&mut source, tag.end())?,
+            };
+        }
+        Ok((None, source.bytes_read()))
     }
 
     /// The end of the last complete tag within the limit ([`locate::complete_end`]).
@@ -2341,5 +2385,51 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(true));
         let walk = source.video_walk(&[(keys[0], 19_000)], Some(flag));
         assert!(matches!(walk, Err(FlvError::Canceled)));
+    }
+
+    #[test]
+    fn the_audio_beside_a_keyframe_is_found_on_each_side_within_the_reach() {
+        let mut builder = FlvBuilder::new(true, true);
+        builder.avc_config(0, 0);
+        builder.aac_config(0);
+        let mut offsets = Vec::new();
+        for second in 0..20 {
+            offsets.push(builder.video(second * 1000, true, 0, 5_000));
+            // A configuration is no frame, and it ends no walk.
+            builder.aac_config(0);
+            if second == 4 || second == 13 {
+                builder.audio(second * 1000 + 20, 60);
+            }
+        }
+        let dir = TestDirectory::new();
+        let path = write(&dir, &builder.finish());
+        let source = FlvSource::open(&path, None).unwrap();
+        let cancel = AtomicBool::new(false);
+        let beside =
+            |second: usize, side, times| source.audio_beside(offsets[second], times, side, &cancel);
+        let audio = |second, side, times| beside(second, side, times).unwrap().0;
+        assert_eq!(audio(8, Side::InFront, 3_000..=13_000), Some(4_020));
+        assert_eq!(audio(10, Side::Behind, 0..=15_000), Some(13_020));
+        // A frame out of the times ends the walk.
+        assert_eq!(audio(10, Side::InFront, 5_000..=15_000), None);
+        assert_eq!(audio(7, Side::Behind, 0..=12_000), None);
+        assert_eq!(audio(13, Side::Behind, 13_000..=13_010), None);
+        // The start and the end of the file.
+        assert_eq!(audio(2, Side::InFront, 0..=7_000), None);
+        assert_eq!(audio(18, Side::Behind, 0..=99_000), None);
+        // A walk stops at the audio that it looks for.
+        let all = std::fs::metadata(&path).unwrap().len();
+        assert!((1..all).contains(&beside(4, Side::Behind, 0..=9_000).unwrap().1));
+        // A canceled window reads nothing.
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            beside(8, Side::InFront, 0..=13_000),
+            Err(FlvError::Io(_))
+        ));
+        cancel.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            beside(8, Side::InFront, 0..=13_000),
+            Err(FlvError::Canceled)
+        ));
     }
 }
