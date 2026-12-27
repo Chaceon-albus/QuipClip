@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   CHROMIUM_SEEK_TAIL_SECONDS,
   createMseController,
+  MAX_JOINED_BYTES,
   mimeTypeFor,
   type MseControllerEvents,
   type MseElementEvent,
@@ -519,6 +520,11 @@ function media(
   return concat(...parts);
 }
 
+/** Media data that no fragment names, to make a piece large. */
+function filler(size: number): Uint8Array {
+  return box("mdat", new Uint8Array(size));
+}
+
 /**
  * A fragment of the pictures `shown`, in decode order, at 25 pictures per second. The decode
  * time of the first one is the start of the picture `decode`.
@@ -820,6 +826,72 @@ describe("createMseController", () => {
       expect(buffer().errors).toBe(0);
       // The page removed what lies more than 20 s behind the position, up to a keyframe.
       expect(buffer().video).toEqual([[14, 74]]);
+    });
+
+    it("appends what a window by time holds back before a change of the type", () => {
+      const { buffer, last, element } = playing(0, 64, {
+        source: { container: "matroska" },
+      });
+      last().end();
+      buffer().drain();
+      element.play(40);
+      buffer().drain();
+      buffer().log = [];
+      const first = concat(init(), media(58, 2));
+      const header = highProfileInit();
+      const behind = media(60, 6);
+      for (const piece of [first, header, behind]) {
+        last().send(piece);
+      }
+      buffer().drain();
+      expect(buffer().log).toEqual([
+        `append ${first.byteLength}`,
+        "changeType",
+        `append ${header.byteLength + behind.byteLength}`,
+      ]);
+      expect(buffer().errors).toBe(0);
+    });
+
+    it("counts the bytes of a window by time over a change of the type", () => {
+      const { buffer, last, element } = playing(0, 64, {
+        source: { container: "matroska" },
+      });
+      last().end();
+      buffer().drain();
+      element.play(40);
+      buffer().drain();
+      buffer().log = [];
+      const half = filler(MAX_JOINED_BYTES / 2);
+      const first = concat(init(), media(58, 2), half);
+      const second = concat(highProfileInit(), media(60, 2), half);
+      const rest = media(62, 1);
+      for (const piece of [first, second, rest]) {
+        last().send(piece);
+      }
+      buffer().drain();
+      expect(buffer().log).toEqual([
+        `append ${first.byteLength}`,
+        "changeType",
+        `append ${second.byteLength}`,
+        `append ${rest.byteLength}`,
+      ]);
+    });
+
+    it("changes the type before the first header of a window by time, also in two pieces", () => {
+      const { buffer, last, element } = playing(0, 64, {
+        source: { container: "matroska" },
+      });
+      last().end();
+      buffer().drain();
+      element.play(40);
+      buffer().drain();
+      buffer().log = [];
+      const bytes = concat(highProfileInit(), media(58, 8));
+      last().send(bytes.subarray(0, 10));
+      last().send(bytes.subarray(10));
+      buffer().drain();
+      expect(buffer().log).toEqual(["changeType", `append ${bytes.byteLength}`]);
+      expect(buffer().errors).toBe(0);
     });
 
     it("changes the type again after a seek dropped a queued change", () => {
@@ -1356,8 +1428,9 @@ describe("createMseController", () => {
       expect(windows).toHaveLength(2);
       // The window starts by time before the end of the data, and its first fragment replaces
       // old frames. The browser drops the old frames up to the next old keyframe, so `buffered`
-      // has a hole until the window fills it.
-      last().send(concat(init(), media(58, 0.5)));
+      // has a hole until the window fills it. A window shows that only when it holds back too
+      // many bytes for one append.
+      last().send(concat(init(), media(58, 0.5), filler(MAX_JOINED_BYTES)));
       buffer().drain();
       buffer().video = [
         [0, 58.5],
@@ -1397,7 +1470,7 @@ describe("createMseController", () => {
       last().end();
       buffer().drain();
       element.play(40);
-      // The first fragment of the window is known, and its append runs.
+      // The first fragment of the window is known. The window holds it back.
       last().send(concat(init(), media(58, 0.5)));
       buffer().video = [
         [0, 50],
@@ -1810,6 +1883,234 @@ describe("createMseController", () => {
       last().send(media(30, 2, { gop: 30 }));
       expect(buffer().appended).toHaveLength(count);
       expect(buffer().removed).toEqual([]);
+    });
+  });
+
+  describe("the data that a window by time writes again", () => {
+    /** Delivers 64 s of video, and starts the next window, which goes on by time from there. */
+    function rewriting(options?: Parameters<typeof setup>[0]) {
+      const harness = playing(0, 64, { source: { container: "matroska" }, ...options });
+      harness.last().end();
+      harness.buffer().drain();
+      harness.element.play(40);
+      harness.buffer().drain();
+      expect(harness.windows).toHaveLength(2);
+      const before = harness.buffer().appended.length;
+      return {
+        ...harness,
+        /** The sizes of the appends of the next window. */
+        appends: () => {
+          harness.buffer().drain();
+          return harness.buffer().appended.slice(before);
+        },
+      };
+    }
+
+    it("goes into the SourceBuffer in one append, up to a little after the old data", () => {
+      const { buffer, last, appends } = rewriting();
+      const behind = media(64.2, 2);
+      const pieces = [
+        init(),
+        media(58, 4),
+        media(62, 2),
+        media(64, 0.2),
+        // The `moof` states an end after the old data, and its frames are not all here yet.
+        behind.subarray(0, -10),
+      ];
+      for (const piece of pieces) {
+        last().send(piece);
+        expect(appends()).toEqual([]);
+      }
+      // Rust sends nothing more while 8 MiB have no acknowledgement.
+      expect(last().acks).toEqual(pieces.map((piece) => piece.byteLength));
+
+      last().send(behind.subarray(-10));
+      const size = pieces.reduce((sum, piece) => sum + piece.byteLength, 10);
+      expect(appends()).toEqual([size]);
+      expect(last().acks).toEqual([...pieces.map((piece) => piece.byteLength), 10]);
+      expect(buffer().errors).toBe(0);
+      expect(buffer().video).toEqual([[20, 66.2]]);
+
+      // The data after it goes in as it comes.
+      const next = [media(66.2, 1), media(67.2, 1).subarray(0, 100)];
+      next.forEach((piece) => last().send(piece));
+      expect(appends()).toEqual([size, ...next.map((piece) => piece.byteLength)]);
+      expect(last().acks.slice(-2)).toEqual(next.map((piece) => piece.byteLength));
+      last().end();
+      expect(appends()).toHaveLength(3);
+    });
+
+    it("goes in at the end of a window that ends before that", async () => {
+      const { mediaSource, buffer, last, controller, appends } = rewriting({
+        source: { container: "matroska", durationSeconds: 64.2 },
+      });
+      await last().open({ seekSeconds: 69 });
+      const piece = concat(init(), media(58, 6.2));
+      last().send(piece);
+      expect(appends()).toEqual([]);
+      last().end();
+      expect(appends()).toEqual([piece.byteLength]);
+      expect(buffer().video).toEqual([[20, 64.2]]);
+      expect(controller.frameStarts()).toHaveLength(44.2 * 25);
+      expect(mediaSource.ends).toBe(1);
+    });
+
+    it("goes in with one append and then piece by piece when it is large", () => {
+      const { buffer, last, appends } = rewriting();
+      const large = concat(init(), media(58, 2), filler(MAX_JOINED_BYTES));
+      last().send(large);
+      expect(appends()).toEqual([large.byteLength]);
+      // The window holds nothing back any more, so an acknowledgement waits for its append.
+      const rest = [media(60, 1), media(61, 1)];
+      rest.forEach((piece) => last().send(piece));
+      expect(last().acks).toEqual([large.byteLength]);
+      buffer().finish();
+      expect(last().acks).toEqual([large.byteLength, rest[0].byteLength]);
+      expect(appends()).toEqual([large, ...rest].map((piece) => piece.byteLength));
+    });
+
+    it("goes in piece by piece when the SourceBuffer has no room for one append", () => {
+      const { buffer, last, controller, element, appends } = rewriting();
+      const pieces = [concat(init(), media(58, 2)), media(60, 2), media(62, 4)];
+      // The first try removes the data behind the position. The second one finds nothing more.
+      buffer().quotaErrors = 2;
+      pieces.forEach((piece) => last().send(piece));
+      const sizes = pieces.map((piece) => piece.byteLength);
+      expect(buffer().appended.slice(-1)).not.toEqual(sizes.slice(0, 1));
+      buffer().finish();
+      expect(buffer().removed.slice(-1)).toEqual([[0, 38]]);
+      expect(buffer().appended.slice(-1)).toEqual(sizes.slice(0, 1));
+
+      // The room goes again, and the next piece waits until the position moves.
+      buffer().quotaErrors = 1;
+      expect(appends()).toEqual(sizes.slice(0, 1));
+      element.play(42.5);
+      expect(appends()).toEqual(sizes);
+      expect(last().acks).toEqual(sizes);
+      expect(buffer().errors).toBe(0);
+      expect(buffer().video).toEqual([[40, 66]]);
+      expect(controller.frameStarts()).toHaveLength(26 * 25);
+    });
+
+    it("stays one append when a remove makes the room", () => {
+      const { buffer, last, appends } = rewriting();
+      buffer().quotaErrors = 1;
+      const pieces = [concat(init(), media(58, 2)), media(60, 6)];
+      pieces.forEach((piece) => last().send(piece));
+      expect(appends()).toEqual([pieces[0].byteLength + pieces[1].byteLength]);
+      expect(buffer().removed.slice(-1)).toEqual([[0, 38]]);
+    });
+
+    it.each(["failed", "canceled"] as const)(
+      "does not go in when the window ends as %s",
+      (status) => {
+        const { buffer, last, appends } = rewriting();
+        last().send(concat(init(), media(58, 2)));
+        last().end({ status });
+        expect(appends()).toEqual([]);
+        expect(buffer().video).toEqual([[20, 64]]);
+      },
+    );
+
+    it("reports a running seek whose data that append wrote again", () => {
+      const { buffer, last, element, events } = rewriting();
+      last().send(concat(init(), media(58, 8)));
+      element.seek(61);
+      buffer().finish();
+      expect(events.onSeekDataArrived.mock.calls).toEqual([[61, true]]);
+
+      // An append that replaces no data leaves a seek alone.
+      element.seek(62);
+      last().send(media(66, 2));
+      buffer().drain();
+      expect(events.onSeekDataArrived).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["began and ended", false],
+      ["ended", true],
+    ])("reports a seek that %s while that append ran", (_name, before) => {
+      const { buffer, last, element, events } = rewriting();
+      const bytes = concat(init(), media(58, 8));
+      if (before) {
+        element.seek(61);
+        last().send(bytes);
+      } else {
+        last().send(bytes);
+        element.seek(61);
+      }
+      element.seeking = false;
+      element.fire("seeked");
+      buffer().finish();
+      expect(events.onSeekDataArrived.mock.calls).toEqual([[61, true]]);
+    });
+
+    it("reports a seek whose event comes after the end of that append", () => {
+      const { buffer, last, element, events } = rewriting();
+      last().send(concat(init(), media(58, 8)));
+      element.currentTime = 61;
+      element.seeking = true;
+      buffer().finish();
+      element.fire("seeking");
+      expect(events.onSeekDataArrived.mock.calls).toEqual([[61, true]]);
+    });
+
+    it.each([
+      ["far in front of the part that the append wrote", 57.5, false],
+      ["between the edges of two of its fragments", 60.1, true],
+      ["a little in front of it, as in an open group", 57.9, true],
+    ])("tells a running seek %s from the others", (_name, target, reported) => {
+      const { buffer, last, element, events } = rewriting();
+      last().send(concat(init(), media(58, 2), media(60.2, 5.8)));
+      element.seek(target);
+      buffer().finish();
+      expect(events.onSeekDataArrived).toHaveBeenCalledTimes(reported ? 1 : 0);
+    });
+
+    it("reports no running seek behind the first append of a large part", () => {
+      const { buffer, last, element, events } = rewriting();
+      last().send(concat(init(), media(58, 2), filler(MAX_JOINED_BYTES)));
+      // The old data at 62 s is not written again yet, and the browser can have dropped it.
+      element.seek(62);
+      buffer().finish();
+      expect(events.onSeekDataArrived).not.toHaveBeenCalled();
+    });
+
+    it("reports nothing while no seek runs", () => {
+      const { buffer, last, element, events } = rewriting();
+      element.seek(61);
+      element.seeking = false;
+      element.fire("seeked");
+      last().send(concat(init(), media(58, 8)));
+      buffer().finish();
+      expect(events.onSeekDataArrived).not.toHaveBeenCalled();
+    });
+
+    it("reports a seek once when its own window brings the data", () => {
+      const { buffer, last, element, events } = rewriting();
+      element.seek(100.9);
+      last().send(concat(init(), media(97, 4)));
+      buffer().drain();
+      last().send(media(101, 2));
+      buffer().drain();
+      expect(events.onSeekDataArrived.mock.calls).toEqual([[100.9, true]]);
+    });
+
+    it("holds back no piece of a window that writes no data again", () => {
+      const header = init();
+      // A window at the target of a seek, and an FLV window that starts where the last one ended.
+      const seek = playing(0, 30, { source: { container: "matroska" } });
+      seek.element.seek(100);
+      const flv = playing(0, 60);
+      flv.last().end({ next: { offset: 900000, ptsMs: 70000 } });
+      flv.buffer().drain();
+      flv.element.play(40);
+      for (const { windows, last, buffer } of [seek, flv]) {
+        expect(windows).toHaveLength(2);
+        last().send(header);
+        buffer().drain();
+        expect(buffer().appended.slice(-1)).toEqual([header.byteLength]);
+      }
     });
   });
 

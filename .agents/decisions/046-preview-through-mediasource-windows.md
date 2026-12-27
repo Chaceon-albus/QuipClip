@@ -300,6 +300,41 @@ One more file is 1920x1080 at 14 Mbit/s with a GOP of 10 s.
     repair of "Seeks", 40 of 40 are right in these files. In ten files without a gap, 46 of 46 are
     right. In some of these seeks, the element first showed an earlier frame for a moment, as it did
     before. The right frame came 215 to 248 ms after the seek.
+34. (Added on 2026-12-26.) A window of MPEG-TS or Matroska that goes on by time writes the last
+    seconds of the buffered data again. Its `-ss` is at least 5 s before the end of that data, and
+    FFmpeg starts at a keyframe near it. The page of measurement 32 opened a file and waited 1.5 s.
+    Then it made one exact seek into the last seconds of the first window, which ends at 65 s. This
+    seek of the paused element starts the next window. The table counts the seeks that still showed
+    their frame 1.5 s later. "One append" is the rule at the end of "Seeks":
+
+    | File                                                   | Each piece as it comes | One append |
+    | ------------------------------------------------------ | ---------------------- | ---------- |
+    | MPEG-TS, a keyframe each second                        | 15 of 17               | 17 of 17   |
+    | MPEG-TS, a keyframe each 2 s                           | 7 of 17                | 17 of 17   |
+    | Matroska, a keyframe each second                       | 14 of 17               | 17 of 17   |
+    | Matroska, a keyframe each 2 s                          | 6 of 17                | 17 of 17   |
+    | Matroska, a keyframe each 10 s                         | 2 of 17                | 17 of 17   |
+    | Matroska, 2 s, with a change of the codec string there | 7 of 17                | 17 of 17   |
+    | FLV, 2 s, which writes nothing again                   | 17 of 17               | 17 of 17   |
+
+    - Almost every other seek first showed its frame. When the next window arrived, the element
+      went to the next keyframe of the old data and stayed there. With a keyframe each 10 s, that
+      was up to 8.3 s forward. Six of these seeks went one frame back.
+    - The In and Out marks had the PTS of the target, so the screen showed another frame than the
+      mark. A playback that started there left out the frames up to that keyframe. With one append,
+      it leaves out none.
+    - The frame of the seek showed after a median of 48 to 56 ms with one append, and of 46 to 57 ms
+      before. One append of 64 MiB took 12 to 42 ms.
+    - A seek can run while such an append runs. In 3 of 39 such seeks, WebKit ended on another
+      frame. With the late repair for these seeks, 48 of 48 were right. In about 50 more runs, one
+      seek ended one frame early with no repair, and it did not happen again. A seek that ends before
+      the append can explain it. The rule now also covers that order.
+    - A canvas that copied the element read an empty picture for 14 to 79 ms while new frames took
+      the place of old ones. This was so with both ways, and also for FLV. The test did not show
+      whether a user sees it.
+    - HeadlessChrome 159 on macOS, with the user agent of Windows, opened an MPEG-TS of 71 s with
+      about 108 Mbit/s from 56 s on. After a seek to 63 s, it refused one append of 67 MB. The page
+      then appended the pieces one by one, and the playback reached the end of the file.
 
 ## Decision
 
@@ -502,6 +537,9 @@ of MPEG-TS or Matroska still needs the same size and modification time (ADR 058)
   from the share stop. The stdout and stdin pipes, one fragment that the muxer holds and the
   1 MiB read buffer of the writer come on top, so about 10 MiB lie beyond the acknowledged
   bytes. A window that the next request kills has read at most that much more.
+  (Changed on 2026-12-26.) The page also acknowledges the bytes that it holds for one append, as
+  soon as they come (see the end of "Seeks"). These are up to 64 MiB and at most one chunk more.
+  The append needs a copy of them.
 - An end message with the status `complete`, no resume point and no end of file comes from a
   writer that did not report in time, as when a read of the share stalls. The page then resumes
   by time from the last fragment that it appended.
@@ -512,7 +550,8 @@ of MPEG-TS or Matroska still needs the same size and modification time (ADR 058)
   behind the position. When no keyframe lies there, it waits until the position moves, and the
   credit holds FFmpeg. A seek counts the room from its target. When the target waits for that
   room, the page drops the data and starts a window at the target. Without known keyframes, it
-  removes the data more than 30 s behind the position.
+  removes the data more than 30 s behind the position. (Changed on 2026-12-26.) An append of
+  several pieces does not wait. When there is nothing to remove, its pieces go in one by one.
 - The page decides from the video that the fragments of the windows hold, not from `buffered`.
   The buffered ranges of a SourceBuffer with audio and video are the intersection of the two
   tracks. A browser removes data on its own when the SourceBuffer is full, so the page clips
@@ -774,8 +813,9 @@ A hole that the running window has passed is permanent, because the windows appe
 A window that starts by time, as an MPEG-TS or Matroska window does, rewrites the end of the data.
 The browser then drops the old frames up to the next old keyframe, because they depend on the
 frames that the window replaces. That hole lies after the first frame of the window, and it goes
-when the window appends past it, so it does not count until then. The page asks the store to seek
-over a permanent hole of at most 15 s:
+when the window appends past it, so it does not count until then. (Changed on 2026-12-26.) The page
+now writes that part in one append where it can, and such an append leaves no hole. The page asks
+the store to seek over a permanent hole of at most 15 s:
 
 - When the playback waits at the end of the range, the store seeks to the start of the next range
   and plays on. The playback waits when the element plays, has no data after its frame, and
@@ -798,6 +838,29 @@ The page asks once until the next seek. The seek over a gap, before the first fr
 hole, keeps a running playback and the stop point of a segment playback (ADR 026), because it
 continues the playback that the user started. The frames of the hole are out of reach of a seek.
 In Chromium, so are the frames of the last 0.25 s before it.
+
+(Added on 2026-12-26, measurement 34.) A window that goes on by time starts in the buffered data, and
+its first fragment makes such a hole for a moment. When a paused element stands in the hole, WebKit
+shows the next keyframe of the old data and stays there. So the page writes the part that such a
+window writes again in one append:
+
+- The page holds the bytes of the window until a complete fragment ends more than 0.25 s after the
+  end of the old video. Then it appends them together. After that, it appends each piece as it
+  comes.
+- It appends them earlier when the window ends, in front of an init segment that needs `changeType`,
+  and when they reach 64 MiB. After 64 MiB, the window holds nothing more.
+- It acknowledges the bytes that it holds as soon as they come. If it waited, FFmpeg would stop after
+  about 8 MiB, and the window would not reach the end of the old video.
+- A window that fails, or that another request stops, does not append what it holds. The old data
+  then stays whole.
+- A seek to a target in that part can run while such an append runs. When the append ends, the page
+  treats the data of that seek as late, also when the seek ended first. The late repair above then
+  runs on macOS.
+
+A window at the target of a seek writes nothing again, because the page removed the data before it.
+Neither does an FLV window that goes on at a keyframe tag. The page appends their pieces as they
+come. An FLV window that goes on by time follows the rule. That happens after a writer that did not
+report in time (see "The window policy").
 
 ### The scrub cue
 
@@ -1040,6 +1103,10 @@ ADR 039, with no stall. An FLV keeps the mapping `0:a:0`.
   starts that read, and its result goes into a cache.
 - **`negative_cts_offsets`.** It moves the PTS (measurement 6).
 - **A delay filter on the AAC transcode.** It makes the audio late (measurement 15).
+- (Added on 2026-12-26.) **A new window at the target of a seek into the part that the next window
+  writes again.** The frame showed after 210 to 320 ms. For about 100 ms of that time, WebKit
+  showed another frame, as after each seek outside the buffered data. It also does nothing for an
+  element that already stands there when the next window starts.
 
 ## Consequences
 
@@ -1097,6 +1164,10 @@ ADR 039, with no stall. An FLV keeps the mapping `0:a:0`.
     that fails the NAL check, ends with no video fragment and fails (`noFrames`). After a part of
     the source decoded, this is the stall of ADR 039. Before that, the panel says that the file
     could not be read. No test measured this case.
+  - (Added on 2026-12-26.) A window that goes on by time can need more than one append for the part
+    that it writes again. The part is then larger than 64 MiB, the SourceBuffer has no room for it, or
+    the type of the video changes inside it. On macOS, a paused element can then still go to the next
+    keyframe. A part of 64 MiB needs about 75 Mbit/s with a keyframe each 2 s.
 - Open checks:
   - The export with `concat` and `subfile` on Windows, with a drive letter, a UNC path and a
     `\\?\` path. Reading FFmpeg's `url_find_protocol` says that these work. Nothing on macOS
@@ -1112,3 +1183,4 @@ ADR 039, with no stall. An FLV keeps the mapping `0:a:0`.
     other than 30 frames per second.
   - (Added with the NAL check.) WebKit with a sample that fails the NAL check, the NAL check on
     HEVC, and the application itself on Windows with the recording of measurement 29.
+  - (Added on 2026-12-26.) WebView2 with the one append of measurement 34. The test ran only Chrome.

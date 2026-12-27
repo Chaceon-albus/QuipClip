@@ -100,6 +100,11 @@ const QUOTA_FALLBACK_BEHIND_SECONDS = 30;
  */
 const SPAN_JOIN_SECONDS = 0.25;
 /**
+ * The most bytes that a window holds back (`rewrites`), up to the size of one piece more. They
+ * stay in the memory of the page, and a larger append finds room less often in a SourceBuffer.
+ */
+export const MAX_JOINED_BYTES = 64 * 1024 * 1024;
+/**
  * A span may end this far after a buffered range, which is the intersection of the audio and the
  * video: the audio can end earlier than the video.
  */
@@ -267,8 +272,9 @@ export interface MseControllerEvents {
   readonly onPcmEnd?: (end: WindowEnd, windowKey: number) => void;
   /**
    * An append brought the video at `mediaTime`, the target of a seek that began with no video
-   * there. WKWebView completes such a seek wrongly: it shows the next keyframe, or it stays
-   * seeking. A new seek after the data arrived lands right (ADR 046, measurement 26).
+   * there, or it replaced that video while the seek ran. WKWebView completes such a seek wrongly:
+   * it shows the next keyframe, or it stays seeking. A new seek after the data arrived lands right
+   * (ADR 046, measurement 26).
    * `videoAfter` is false when no video follows the target, at the end of the file.
    */
   readonly onSeekDataArrived?: (mediaTime: number, videoAfter: boolean) => void;
@@ -313,8 +319,23 @@ interface ActiveWindow {
   readonly scanner: Fmp4Scanner;
   /** The tracks of the `moov` of the window. */
   tracks: readonly Fmp4Track[];
-  /** The bytes before the `moov` of the window. */
-  held: Uint8Array<ArrayBuffer>[];
+  /**
+   * The pieces that wait in the page: those before the `moov` of the window, and those that the
+   * window holds back while `rewrites` is true.
+   */
+  held: WindowPiece[];
+  /** The bytes that the window held back so far while `rewrites` was true. */
+  heldBytes: number;
+  /**
+   * True for a window that goes on by time, until it passed the end of the buffered data. It
+   * starts at a keyframe before that end, so it writes the last seconds of the data again. A
+   * browser that gets a keyframe again drops the old frames up to the next old keyframe. With one
+   * append for each piece, the frame of a paused element then goes for a moment, and WebKit can
+   * show the next keyframe and stay there. So these pieces go into the SourceBuffer in one append,
+   * which brings the dropped frames again. After `MAX_JOINED_BYTES` the window holds nothing back
+   * any more, and the rest goes in piece by piece.
+   */
+  rewrites: boolean;
   initDone: boolean;
   /** True while the browser drops the video, up to the first keyframe at or after 0. */
   dropsVideo: boolean;
@@ -355,15 +376,27 @@ interface VideoFragment {
   readonly frames: readonly number[] | null;
 }
 
+/** One piece of the data of a window, as it came. */
+interface WindowPiece {
+  readonly bytes: Uint8Array<ArrayBuffer>;
+  /** The fragments whose data this piece completes. */
+  readonly fragments: readonly VideoFragment[];
+}
+
+interface AppendOperation {
+  readonly kind: "append";
+  readonly key: number;
+  /** One piece, or the pieces that a window held back (`rewrites`), which one append joins. */
+  readonly pieces: readonly WindowPiece[];
+  /**
+   * The session that gets the acknowledgement of the bytes, or null for held pieces, whose
+   * session has it already.
+   */
+  readonly session: WindowSession | null;
+}
+
 type Operation =
-  | {
-      readonly kind: "append";
-      readonly key: number;
-      readonly bytes: Uint8Array<ArrayBuffer>;
-      readonly session: WindowSession;
-      /** The fragments whose data this append completes. */
-      readonly fragments: readonly VideoFragment[];
-    }
+  | AppendOperation
   /** `clears` marks the remove of all data at a seek, which `hasVideoAt` waits for. */
   | {
       readonly kind: "remove";
@@ -386,6 +419,21 @@ const NO_SESSION: WindowSession = {
   close: () => undefined,
   isClosed: () => true,
 };
+
+/** The bytes of the pieces of one append. */
+function joinPieces(pieces: readonly WindowPiece[]): Uint8Array<ArrayBuffer> {
+  if (pieces.length === 1) {
+    return pieces[0].bytes;
+  }
+  const size = pieces.reduce((sum, piece) => sum + piece.bytes.byteLength, 0);
+  const joined = new Uint8Array(size);
+  let offset = 0;
+  for (const { bytes } of pieces) {
+    joined.set(bytes, offset);
+    offset += bytes.byteLength;
+  }
+  return joined;
+}
 
 function isQuotaError(error: unknown): boolean {
   return (
@@ -467,9 +515,12 @@ export function createMseController(
   let seekOrigin: number | null = null;
   /**
    * The target of the seek that began with no video at its target, until an append brings that
-   * video (`onSeekDataArrived`). It goes at the next seek.
+   * video (`onSeekDataArrived`), or of a seek whose video an append replaced. It goes at the next
+   * seek.
    */
   let unbufferedSeekTarget: number | null = null;
+  /** The target of the last seek that ran while the running append ran, or null. */
+  let appendSeekTarget: number | null = null;
   /** The source time of the last window that went on by time, for the progress check. */
   let lastTimeResume: number | null = null;
   /**
@@ -769,10 +820,21 @@ export function createMseController(
             return;
           }
           try {
-            buffer.appendBuffer(operation.bytes);
+            buffer.appendBuffer(joinPieces(operation.pieces));
           } catch (error) {
             if (isQuotaError(error)) {
               makeRoom();
+              if (quotaBlocked && operation.pieces.length > 1) {
+                // There is nothing to remove, and a small piece can still fit, so the joined
+                // pieces go in one by one.
+                quotaBlocked = false;
+                const pieces = operation.pieces.map((piece) => ({
+                  ...operation,
+                  pieces: [piece],
+                }));
+                operations.splice(0, 1, ...pieces);
+                continue;
+              }
               return;
             }
             // The SourceBuffer is gone or closed, and the element reports the error. The
@@ -785,6 +847,7 @@ export function createMseController(
           }
           operations.shift();
           running = operation;
+          appendSeekTarget = element.seeking ? currentTime() : null;
           return;
         }
         case "remove": {
@@ -894,8 +957,23 @@ export function createMseController(
     running = null;
     endTried = false;
     if (operation?.kind === "append") {
-      operation.session.ack(operation.bytes.byteLength);
-      for (const fragment of operation.fragments) {
+      const fragments = operation.pieces.flatMap((piece) => piece.fragments);
+      // A seek sets `seeking` at once, and its event can still be on the way.
+      const target = element.seeking ? currentTime() : appendSeekTarget;
+      if (operation.session !== null) {
+        operation.session.ack(operation.pieces[0].bytes.byteLength);
+      } else if (
+        target !== null &&
+        fragments.some(
+          (fragment) =>
+            fragment.start - SPAN_JOIN_SECONDS <= target && target <= fragment.end,
+        )
+      ) {
+        // The append wrote the data under this seek again while the seek ran, and WebKit then can
+        // end the seek on a wrong frame, as one whose data arrives late.
+        unbufferedSeekTarget = target;
+      }
+      for (const fragment of fragments) {
         addSpan(fragment.start, fragment.end);
         if (fragment.sync) {
           addKeyframe(fragment.start);
@@ -989,8 +1067,9 @@ export function createMseController(
    * A hole that the running window has passed is permanent: the windows append in time order. A
    * window that starts by time rewrites the end of the data, and the browser then drops the old
    * frames up to the next old keyframe, because they depend on the frames that the window
-   * replaces. That hole lies after the first frame of the window, and it goes when the window
-   * appends past it, so it does not count until then.
+   * replaces. A hole shows only when the window needs more than one append for that part
+   * (`rewrites`). It lies after the first frame of the window, and it goes when the window appends
+   * past it, so it does not count until then.
    *
    * When the playback waits at the end of the range, the store seeks to the start of the next
    * range and plays on. A seek into the hole goes on in its direction: to the start of the next
@@ -1126,6 +1205,8 @@ export function createMseController(
       scanner: new Fmp4Scanner(),
       tracks: [],
       held: [],
+      heldBytes: 0,
+      rewrites: continues && start.kind === "time",
       initDone: false,
       dropsVideo: false,
       firstVideoTime: null,
@@ -1149,6 +1230,12 @@ export function createMseController(
           // Nothing of the window reached a SourceBuffer, so its end needs no wait.
           finishWindow(key, end);
           return;
+        }
+        // What a window holds back writes the old data again, up to a little after its end. A
+        // window that failed can hold a part of it only, and without that part the old data stays
+        // whole.
+        if (end.status === "complete") {
+          appendHeld(window);
         }
         operations.push({ kind: "done", key, end });
         pump();
@@ -1304,27 +1391,46 @@ export function createMseController(
         }
       }
     }
-    if (!window.initDone) {
-      window.held.push(bytes);
+    if (window.rewrites) {
+      window.held.push({ bytes, fragments: completed });
+      window.heldBytes += bytes.byteLength;
+      // Rust waits when too many bytes have no acknowledgement, so a held piece gets it now.
+      window.session.ack(bytes.byteLength);
+      // The end of a fragment is an estimate, which can lie a few frames late.
+      const past = window.target + SPAN_JOIN_SECONDS;
+      window.rewrites =
+        window.heldBytes < MAX_JOINED_BYTES &&
+        !completed.some((fragment) => fragment.end > past);
+      if (!window.rewrites) {
+        appendHeld(window);
+      }
       return;
     }
-    const pending = window.held;
-    window.held = [];
-    for (const piece of pending) {
+    if (!window.initDone) {
+      window.held.push({ bytes, fragments: [] });
+      return;
+    }
+    for (const piece of [...window.held.splice(0), { bytes, fragments: completed }]) {
       operations.push({
         kind: "append",
         key: window.key,
-        bytes: piece,
+        pieces: [piece],
         session: window.session,
-        fragments: [],
       });
+    }
+    pump();
+  };
+
+  /** Appends the pieces that a window holds back (`rewrites`) in one append, behind its `moov`. */
+  const appendHeld = (window: ActiveWindow): void => {
+    if (!window.initDone || window.held.length === 0) {
+      return;
     }
     operations.push({
       kind: "append",
       key: window.key,
-      bytes,
-      session: window.session,
-      fragments: completed,
+      pieces: window.held.splice(0),
+      session: null,
     });
     pump();
   };
@@ -1374,6 +1480,9 @@ export function createMseController(
         return false;
       }
     } else if (type !== queuedType) {
+      // The change of the type drops an unfinished box, so the pieces before this header go
+      // first.
+      appendHeld(window);
       // A reconnect can change the profile or the level. The track kinds stay.
       operations.push({ kind: "changeType", key: window.key, type });
       queuedType = type;
@@ -1827,6 +1936,7 @@ export function createMseController(
     const target = currentTime();
     seekOrigin = lastPosition;
     lastPosition = target;
+    appendSeekTarget = target;
     // A full SourceBuffer waits for the position to move, and a seek moves it with no
     // `timeupdate`. The room counts from the new position.
     if (quotaBlocked) {
