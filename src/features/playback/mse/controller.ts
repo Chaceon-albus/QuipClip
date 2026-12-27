@@ -345,6 +345,8 @@ interface VideoSpan {
 interface VideoFragment {
   readonly start: number;
   readonly end: number;
+  /** Where the decode times of its samples end. No later sample is shown before this time. */
+  readonly decodeEnd: number;
   readonly sync: boolean;
   /**
    * The start of each frame of the fragment, in the order of its samples, or null when the
@@ -496,6 +498,8 @@ export function createMseController(
   let keyframes: number[] = [];
   /** The media times at which the appended video frames start, ascending. */
   let frames: number[] = [];
+  /** The starts of appended frames that a later fragment can still put a frame in front of. */
+  let waitingFrames: number[] = [];
   /**
    * False once an appended fragment gave no frame times, or a `moof` did not parse, until a seek
    * drops the data. The list then lacks frames, and a step by it would skip them, so the
@@ -673,6 +677,33 @@ export function createMseController(
       );
     keyframes = keyframes.filter(inSpans);
     frames = frames.filter(inSpans);
+  };
+
+  /**
+   * Moves the frame starts up to `end` from `waitingFrames` to `frames`.
+   *
+   * A fragment can end, in decode order, with a P frame whose B frames come with the next
+   * fragment. A step must not go over those B frames, so the start of the P frame waits until
+   * the decode times pass it.
+   */
+  const settleFrames = (end: number): void => {
+    frames = mergeFrameStarts(
+      frames,
+      waitingFrames.filter((start) => start <= end),
+    );
+    waitingFrames = waitingFrames.filter((start) => start > end);
+  };
+
+  /**
+   * Settles the starts that wait where no later frame lies in front of them: at the end of the
+   * file, and at the end of an FLV window, which stops at a keyframe. The end of a span is an
+   * estimate, which can lie in front of these frames, so the span grows up to them.
+   */
+  const settleLastFrames = (): void => {
+    for (const start of waitingFrames) {
+      addSpan(start, start);
+    }
+    settleFrames(Infinity);
   };
 
   const addKeyframe = (time: number): void => {
@@ -872,7 +903,8 @@ export function createMseController(
         if (fragment.frames === null) {
           framesKnown = false;
         } else if (fragment.frames.length > 0) {
-          frames = mergeFrameStarts(frames, fragment.frames);
+          waitingFrames = [...waitingFrames, ...fragment.frames];
+          settleFrames(fragment.decodeEnd);
         }
         if (active?.key === operation.key) {
           active.appendedEnd = Math.max(
@@ -883,6 +915,8 @@ export function createMseController(
       }
     } else if (operation?.kind === "remove" && operation.clears) {
       clearing = false;
+      // An append that ran at the seek added its frames after the seek emptied the list.
+      waitingFrames = [];
     }
     clipSpansToBuffered();
     checkSeekData();
@@ -1459,6 +1493,7 @@ export function createMseController(
     window.pendingFragment = {
       start: time,
       end,
+      decodeEnd: mediaTimeOf(fragment.decodeTime + (fragment.duration ?? 0), track),
       sync: fragment.sync === true,
       frames:
         fragment.presentationTimes?.map((ticks) => mediaTimeOf(ticks, track)) ?? null,
@@ -1561,6 +1596,7 @@ export function createMseController(
         return;
       }
       if (end.next !== null) {
+        settleLastFrames();
         resume = {
           start: { kind: "resume", offset: end.next.offset, ptsMs: end.next.ptsMs },
           end: videoEnd,
@@ -1643,6 +1679,7 @@ export function createMseController(
   };
 
   const markTail = (): void => {
+    settleLastFrames();
     tailBuffered = true;
     resume = null;
   };
@@ -1746,6 +1783,7 @@ export function createMseController(
     spans = [];
     keyframes = [];
     frames = [];
+    waitingFrames = [];
     framesKnown = true;
     if (sourceBuffer !== null) {
       clearing = true;

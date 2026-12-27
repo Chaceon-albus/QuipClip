@@ -519,6 +519,35 @@ function media(
   return concat(...parts);
 }
 
+/**
+ * A fragment of the pictures `shown`, in decode order, at 25 pictures per second. The decode
+ * time of the first one is the start of the picture `decode`.
+ */
+function pictures(decode: number, shown: readonly number[], sync = false): Uint8Array {
+  return concat(
+    fragment({
+      id: 1,
+      decodeTime: START * VIDEO_TIMESCALE + decode * FRAME_TICKS,
+      duration: FRAME_TICKS,
+      count: shown.length,
+      sync,
+      offsets: shown.map((picture, index) => (picture - decode - index) * FRAME_TICKS),
+    }),
+    box("mdat", new Uint8Array(64)),
+  );
+}
+
+/** The numbers of the pictures from `from` on whose starts the controller gives. */
+function picturesFrom(
+  controller: { frameStarts: () => readonly number[] },
+  from: number,
+): number[] {
+  return controller
+    .frameStarts()
+    .map((time) => Math.round(time * 25))
+    .filter((picture) => picture >= from);
+}
+
 /** Opens the source and delivers a first window with media from `from` for `seconds`. */
 function playing(
   from = 0,
@@ -1644,6 +1673,96 @@ describe("createMseController", () => {
       expect(controller.frameStarts()).toEqual([]);
     });
 
+    describe("a fragment that ends in front of the B frames of its last P frame", () => {
+      /** 40 s of video, then two fragments of groups P B B B that cut a group. */
+      function cutGroup(source?: Partial<MseSource>) {
+        const harness = playing(0, 40, { source }, { gop: 10 });
+        const shown = [
+          1000, 1004, 1002, 1001, 1003, 1008, 1006, 1005, 1007, 1012, 1010,
+        ];
+        harness.last().send(pictures(998, shown, true));
+        harness.buffer().drain();
+        // 1009 is not there yet, so a step must not go from 1008 to 1010.
+        expect(picturesFrom(harness.controller, 1000)).toEqual([
+          1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008,
+        ]);
+        return harness;
+      }
+
+      it("gives the P frame once the frames in front of it are there", () => {
+        const { last, buffer, controller } = cutGroup();
+        last().send(pictures(1009, [1009, 1011]));
+        buffer().drain();
+        expect(picturesFrom(controller, 1007)).toEqual([1007, 1008, 1009, 1010, 1011]);
+        last().send(pictures(1011, [1016, 1014, 1013]));
+        buffer().drain();
+        expect(picturesFrom(controller, 1010)).toEqual([1010, 1011, 1012, 1013, 1014]);
+      });
+
+      it.each([
+        ["the file", { reachedEnd: true }],
+        ["an FLV window in front of a keyframe", { next: { offset: 9, ptsMs: 50520 } }],
+      ])("gives the last frames at the end of %s", (_name, end) => {
+        const { last, buffer, controller, element } = cutGroup();
+        last().send(pictures(1009, [1009, 1011]));
+        last().end(end);
+        buffer().drain();
+        expect(picturesFrom(controller, 1009)).toEqual([1009, 1010, 1011, 1012]);
+        // The span of the last fragment counts its two frames from 1009, so it ends in front of
+        // 1012. A remove behind the position compares the frames with the spans.
+        element.play(39);
+        expect(buffer().removed).toEqual([[0, 10]]);
+        buffer().drain();
+        expect(picturesFrom(controller, 1009)).toEqual([1009, 1010, 1011, 1012]);
+      });
+
+      it("waits for the next window at the end of a window by time", () => {
+        // Such a window ends in decode order, so the frames in front of its last P frame can be
+        // missing. The next window writes that part again.
+        const { last, buffer, controller, element, windows } = cutGroup({
+          container: "matroska",
+          pcm: false,
+        });
+        last().end();
+        buffer().drain();
+        expect(picturesFrom(controller, 1007)).toEqual([1007, 1008]);
+        element.play(15);
+        expect(windows).toHaveLength(2);
+        const shown = [1000, 1004, 1002, 1001, 1003, 1008, 1006, 1005, 1007, 1012];
+        last().send(concat(init(), pictures(998, shown, true)));
+        last().send(pictures(1008, [1010, 1009, 1011]));
+        last().send(pictures(1011, [1016, 1014, 1013, 1015, 1020, 1018, 1017, 1019]));
+        buffer().drain();
+        expect(picturesFrom(controller, 1007)).toEqual([
+          1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017, 1018, 1019,
+        ]);
+      });
+
+      it.each([
+        ["", false],
+        [" during an append", true],
+      ])("forgets the frames that wait when a seek drops the data%s", (_name, runs) => {
+        const { last, buffer, controller, element, windows } = cutGroup();
+        element.play(38);
+        buffer().drain();
+        if (runs) {
+          last().send(pictures(1009, [1009, 1011, 1016]));
+        }
+        element.seek(5);
+        last().send(concat(init(), media(4, 2)));
+        last().end({ next: { offset: 9, ptsMs: 16000 } });
+        buffer().drain();
+        expect(controller.frameStarts()).toHaveLength(50);
+        expect(picturesFrom(controller, 1000)).toEqual([]);
+        // The data of these frames is gone, so a seek to one of them asks for a window there.
+        element.seek(1016 / 25);
+        expect(windows[windows.length - 1].request.start).toEqual({
+          kind: "time",
+          seconds: START + 1016 / 25,
+        });
+      });
+    });
+
     it("gives no frames once a fragment states no frame times, until a seek drops the data", () => {
       const { buffer, element, controller, last } = playing(0, 4);
       expect(controller.frameStarts()).toHaveLength(100);
@@ -1733,8 +1852,9 @@ describe("createMseController", () => {
       last().send(concat(init(), group(0, true), mdat, group(4, false), mdat));
       buffer().drain();
       expect(events.onExpectedFirstFrame.mock.calls).toEqual([[0]]);
+      // Picture 7 waits: the next fragment could hold a picture in front of it.
       expect(controller.frameStarts().map((time) => Math.round(time * 25))).toEqual([
-        0, 1, 2, 3, 4, 5, 6, 7,
+        0, 1, 2, 3, 4, 5, 6,
       ]);
     });
 

@@ -277,6 +277,22 @@ One more file is 1920x1080 at 14 Mbit/s with a GOP of 10 s.
       callback, did not prevent the hang. A start 50 ms after the `seeked` had no hang in 1486
       seeks.
     - After each hang the page sent a seek to another frame, and each of these seeks ended.
+32. (Added on 2026-12-26.) In a WKWebView window of macOS 27.3, a test page made 240 single steps
+    forward from frame 60, and then 240 back. The files had 30 frames per second and a keyframe
+    each 2 s:
+
+    | B-frames between two P-frames         | Frames that no step showed       |
+    | ------------------------------------- | -------------------------------- |
+    | 2, as from a hardware encoder         | 90, 105, 150, 165, 210, 225, ... |
+    | 3                                     | 76, 92, 136, 152, 196, 212, ...  |
+    | 0 to 3, as the encoder `x264` chooses | none                             |
+    | none                                  | none                             |
+
+    - So 2 of each 60 frames were out of reach with a fixed number of B-frames. FLV and Matroska
+      gave the same frames, and so did the steps back.
+    - With the rule of "The media timeline and the calibration", the steps showed each frame of
+      these files. They also showed each frame over the end of a window and up to the end of a
+      file.
 
 ## Decision
 
@@ -563,6 +579,23 @@ it keeps its keyframes: it adds the frames of a fragment when the append of its 
 clips them to the spans, and a remove and a seek that drops the data drop them. While a
 calibration holds, the store moves a relative frame step by these frames (ADR 022). After a
 fragment with no frame times, the page gives none until a seek drops the data.
+
+(Added on 2026-12-26, measurement 32.) A fragment can end, in decode order, with a P-frame whose
+B-frames come with the next fragment. The end of a span counts the samples of the fragment, so that
+P-frame can start behind it. The page dropped such a frame start, and a step went over the frame. A
+step must also not reach that P-frame while the B-frames in front of it are missing. So the page
+adds the frame starts of a fragment as follows:
+
+- A start at or before the end of the decode times of the fragment goes into the list at once. Each
+  later sample has its decode time at or after that end, and no frame shows before its decode time.
+  So no later frame lies in front of this start.
+- Any other start waits until the decode times of a later fragment pass it.
+- An FLV window stops in front of a keyframe. At its end, and at the end of the file, no later frame
+  comes in front of the starts that wait. They go into the list there, and the span grows up to
+  them.
+- A window that starts by time ends in decode order, so frames in front of its last P-frame can be
+  missing. The last starts wait for the next window, which writes that part again. A step there
+  keeps the nominal target until then.
 
 ### Seeks
 
