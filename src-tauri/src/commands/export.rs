@@ -85,8 +85,8 @@ use crate::ffmpeg::export::graph_file::{
 };
 use crate::ffmpeg::export::inputs::check_runs;
 use crate::ffmpeg::export::new_graph::{
-    end_at_the_out, inputs_behind_ended_inputs, new_graphs_in, pictures_in_front, NewGraph,
-    NewGraphQuestion, PICTURES_AHEAD, PICTURES_OF_A_SHORT_INPUT,
+    end_at_the_out, inputs_behind_ended_inputs, keeps_the_colors, new_graphs_in, pictures_in_front,
+    NewGraph, NewGraphQuestion, PICTURES_AHEAD, PICTURES_OF_A_SHORT_INPUT,
 };
 use crate::ffmpeg::export::{
     assign_inputs, build_arguments, build_audio_arguments, build_audio_graph, build_copy_arguments,
@@ -99,7 +99,7 @@ use crate::ffmpeg::export::{
     AUDIO_FILL_MIN_GAP_MILLISECONDS, FORMAT_MARGIN_SECONDS, MAX_EXPORT_INPUTS, MAX_EXPORT_PIECES,
     SEEK_MARGIN_SECONDS,
 };
-use crate::ffmpeg::pictures::{PictureRun, ReadTime};
+use crate::ffmpeg::pictures::{colors_change_inside, ColorRun, PictureRun, Pictures, ReadTime};
 use crate::ffmpeg::preview::PreviewWindows;
 use crate::ffmpeg::{
     self, AudioCheck, AudioCheckProgress, AudioFrames, AudioGapRead, AudioProbe, CheckedRanges,
@@ -897,7 +897,10 @@ pub(super) struct PreparedPlan {
     /// Whether the audio of the command that filters it is wrong without the graphs in front of its
     /// inputs ([`format_changes_in_inputs`]). [`settle_front_graphs`] reads it.
     pub(super) format_changes: bool,
-    /// The probe of each source. [`settle_new_graphs`] reads it.
+    /// The inputs, by their number, with a piece across a change of the colors
+    /// ([`inputs_across_colors`]). [`settle_changed_colors`] reads it.
+    across_colors: BTreeSet<usize>,
+    /// The probe of each source. [`settle_new_graphs`] and [`settle_changed_colors`] read it.
     probes: Vec<MediaProbe>,
     /// The located `ffmpeg` and `ffprobe`.
     pub(super) executables: FfmpegPaths,
@@ -1136,7 +1139,7 @@ where
     // The fourth pass. It comes behind the reads of the audio, because those read a part of the same
     // bytes and show their progress (ADR 097). The pictures of the slices of an FLV are known since
     // the second pass, because they decide whether the source keeps its slices.
-    let mut pictures: Vec<Vec<PictureRun>> = Vec::with_capacity(resolved.sources.len());
+    let mut pictures: Vec<Pictures> = Vec::with_capacity(resolved.sources.len());
     if writes_pictures {
         for (index, (source, probe)) in probed.paths.iter().zip(&probed.probes).enumerate() {
             stage.enter_for(PreparationStage::PictureReads, Some(index));
@@ -1162,6 +1165,12 @@ where
         }
     }
 
+    // ADR 105: the plan gets only the formats. So a change of the colors gives no canvas and no fit step.
+    let lists = pictures.into_iter();
+    let (pictures, colors): (Vec<_>, Vec<_>) =
+        lists.map(|found| (found.formats, found.colors)).unzip();
+    let across_colors = inputs_across_colors(&inputs, &resolved.pieces, &colors);
+
     let flv_inputs: Vec<Option<FlvInput>> = flv_inputs
         .into_iter()
         .map(|located| located.map(|located| located.input))
@@ -1180,6 +1189,7 @@ where
         plan,
         inputs,
         format_changes,
+        across_colors,
         probes: probed.probes,
         executables,
         work,
@@ -1621,6 +1631,55 @@ fn settle_new_graphs(
     Ok(())
 }
 
+/// The inputs of `inputs`, by their number, with a piece of `pieces` across a change of the colors
+/// ([`colors_change_inside`], ADR 105). `colors` has the parts of each source.
+fn inputs_across_colors(
+    inputs: &InputAssignment,
+    pieces: &[SegmentBoundary],
+    colors: &[Vec<ColorRun>],
+) -> BTreeSet<usize> {
+    let is_across = |piece: usize| {
+        let SegmentBoundary {
+            source,
+            in_pts,
+            out_pts,
+        } = pieces[piece];
+        let runs = colors.get(source);
+        runs.is_some_and(|runs| colors_change_inside(runs, in_pts, out_pts))
+    };
+    let across = (0..pieces.len()).filter(|&piece| is_across(piece));
+    across.map(|piece| inputs.input_of(piece)).collect()
+}
+
+/// Let the encoder keep its graph in each of the inputs `across`, which have a piece across a change of
+/// the colors (ADR 105). Without that, FFmpeg builds a new graph at the change, and the piece loses its
+/// pictures. The size of the pictures stays there, or the source keeps its graph already (ADR 101).
+///
+/// The plan stays as it is with an `ffmpeg` that is not known to convert each picture right
+/// ([`keeps_the_colors`]). It also stays for a source with a display matrix: FFmpeg puts a filter that turns
+/// the pictures in front of the chain, and this one takes the pixel format of the first picture alone.
+///
+/// `is_known` asks the `ffmpeg` for its version. An export without such an input does not call it, so no
+/// process starts for it.
+fn settle_changed_colors(
+    across: &BTreeSet<usize>,
+    inputs: &InputAssignment,
+    probes: &[MediaProbe],
+    is_known: impl FnOnce() -> bool,
+    plan: &mut ExportPlan,
+) {
+    let across = across.iter().map(|&number| &inputs.inputs()[number]);
+    let across: Vec<_> = across
+        .filter(|input| !probes[input.source].has_display_matrix)
+        .collect();
+    if across.is_empty() || !is_known() {
+        return;
+    }
+    for &piece in across.iter().flat_map(|input| &input.pieces) {
+        plan.segments[piece].keeps_graph = true;
+    }
+}
+
 /// Whether an `ffmpeg` with the fault can wait for ever when it builds a new graph in the input `number`
 /// (ADR 102 measurements 15, 16 and 18). `ends` tells which inputs end at their Out point, and `pictures`
 /// is the answer of [`pictures_in_front`] for each input.
@@ -1796,6 +1855,7 @@ where
         mut plan,
         inputs,
         format_changes,
+        across_colors,
         probes,
         executables,
         work,
@@ -1865,6 +1925,13 @@ where
             },
             &mut plan,
         )?;
+        settle_changed_colors(
+            &across_colors,
+            &inputs,
+            &probes,
+            || keeps_the_colors(&executables.ffmpeg, cancel),
+            &mut plan,
+        );
         Some(option)
     };
 
@@ -4490,6 +4557,7 @@ pub(crate) mod tests {
     use std::fs;
 
     mod changed_audio;
+    mod changed_colors;
     pub(in crate::commands) mod changed_size;
     mod first_audio_frame;
     mod front_graphs;
@@ -13690,19 +13758,36 @@ pub(crate) mod tests {
     fn a_real_export_across_a_change_of_the_pixel_format_does_not_pass_with_moved_pictures() {
         // ffmpeg builds the graph again at the change, in the middle of the first piece. When the
         // new graph writes the rest of that piece, the count is right and the next piece starts one
-        // frame late (ADR 100 measurement 6). The export must fail instead.
+        // frame late (ADR 100 measurement 6). The export must fail instead. It keeps no graph at this
+        // change, because only the first part names its color matrix (ADR 105).
         let Some(tools) = real_tools() else {
             return;
         };
         let directory = TestDirectory::new();
         let source = directory.path.join("format.flv");
+        let first = FlvPart {
+            video: &[
+                "-preset",
+                "ultrafast",
+                "-bsf:v",
+                "h264_metadata=matrix_coefficients=6",
+            ],
+            ..FIRST_PART
+        };
         let second = FlvPart {
             from: 10,
             to: 20,
-            video: &["-preset", "ultrafast", "-pix_fmt", "yuv422p"],
+            video: &[
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv422p",
+                "-bsf:v",
+                "h264_metadata=matrix_coefficients=2",
+            ],
             ..FIRST_PART
         };
-        write_changed_flv(&tools.0, &source, &[FIRST_PART, second]);
+        write_changed_flv(&tools.0, &source, &[first, second]);
         let output = directory.path.join("never.mp4");
         let request = real_request(
             &tools.1,

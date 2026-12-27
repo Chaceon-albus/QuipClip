@@ -4,7 +4,7 @@
 - Date: 2026-12-25
 - Deciders: capric98
 - Amends: ADR 014, ADR 046, ADR 053, ADR 055, ADR 096, ADR 098, ADR 100
-- Amended by: ADR 102, ADR 103, ADR 104
+- Amended by: ADR 102, ADR 103, ADR 104, ADR 105
 
 ## Context
 
@@ -149,6 +149,8 @@ of a keyframe.)
 
 A **picture format** is the coded width and height and the SAR of a picture. An unknown SAR counts as 1. The pixel
 format and the colors do not belong to it, because an export must not keep its graph for them (measurement 15).
+(Changed on 2026-12-26, ADR 105: the read also gives the pixel format, the range and the matrix. They decide only
+whether a piece lies across a change of them.)
 
 The read decodes the keyframes near the pieces with ffprobe (measurement 8). So QuipClip gets what the decoder of the
 export will give, and it needs no parser of its own. The format of the pictures can change only at a keyframe.
@@ -218,7 +220,8 @@ A source that does not change keeps its command and its graph byte for byte. FFm
 A change of the pixel format, the color range or the color matrix alone is no change here. Such an export stays as it
 was, also when it fails (see "Consequences"). (Changed on 2026-12-25, ADR 102.) Some versions of FFmpeg never end such
 an export when the input of a later piece passes the change. With these versions, the encoder then keeps its graph at a
-change in this input.
+change in this input. (Changed on 2026-12-26, ADR 105.) With FFmpeg 9.1, the encoder also keeps its graph in an input
+with a piece across such a change.
 
 ### The chain
 
@@ -356,7 +359,7 @@ So it could refuse a command with many paths in Chinese that Windows accepts, an
 - An export gets each picture across a change of the size or the SAR, with each measured version of FFmpeg. The parts
   keep their place against the audio, because the count of the pictures is right.
 - A piece across a change of only the pixel format or the colors can still fail, as before (measurement 6). This needs
-  its own decision.
+  its own decision. (Changed on 2026-12-26: ADR 105 is this decision. With FFmpeg 9.1, most of these exports are right.)
 - The size or the SAR can change near a piece. Its pictures can then go through the pixel format or the color range of
   the first picture of its input. So a piece in the full range or in 10 bits can lose levels when its input starts in
   a part with less (measurement 15). That depends on the pixel format of the output. The part with less can also lie

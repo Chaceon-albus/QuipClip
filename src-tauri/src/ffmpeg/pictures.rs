@@ -10,6 +10,9 @@
 //! - [`probe_input_pictures`] reads the inputs of an FLV, each from the start of its slice.
 //!
 //! [`changing_runs`] then tells whether the export must do something about the answer.
+//!
+//! The answer also has the colors of the pictures, in a list of its own ([`Pictures`]).
+//! [`colors_change_inside`] tells whether a piece lies across a change of them (ADR 105).
 
 use crate::ffmpeg::export::arguments::render_seek;
 use crate::ffmpeg::probe::{
@@ -28,7 +31,8 @@ use std::time::{Duration, Instant};
 
 /// The most changes of the format that the runs of ffprobe of one read can give together. More of them
 /// fail the read, so a damaged file cannot fill the memory. Where two runs overlap, the changes count
-/// two times.
+/// two times. The changes of the colors have a count of their own with the same limit. More of them only
+/// drop the colors ([`Pictures::colors`]).
 const MOST_PICTURE_RUNS: usize = 10_000;
 
 /// The most pictures that a decoder of H.264 or HEVC holds back to show them in their order. A
@@ -56,9 +60,8 @@ const MOST_HEADER_BYTES: usize = 64 * 1024;
 
 /// The format of a decoded picture: what the fit step of an export depends on.
 ///
-/// The pixel format and the colors are not here. A graph that stays at a change can convert the
-/// pictures behind it through the pixel format or the color range of the first one. So for a change of
-/// these values alone, an export must not keep its graph (ADR 101 measurement 15).
+/// The pixel format and the colors are not here, because the canvas and the fit step do not depend on
+/// them. [`PictureColors`] has them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PictureFormat {
     /// The coded width, without the cropped columns.
@@ -77,6 +80,72 @@ pub struct PictureRun {
     /// picture between them decodes.
     pub start: Pts,
     pub format: PictureFormat,
+}
+
+/// The name that ffprobe gives to a color range or a color matrix that the picture does not name.
+const UNKNOWN: &str = "unknown";
+
+/// The pixel format, the color range and the color matrix of a decoded picture, with the names of
+/// ffprobe. When one of them changes, FFmpeg 9.1 builds a new filter graph.
+///
+/// `yuvj420p` is another name of `yuv420p` for the full range. The H.264 decoder takes one of them for
+/// its first picture, and it keeps the name when the range changes. So two reads of one picture can
+/// give two names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PictureColors {
+    /// The name without the `j` when [`Self::range`] is the full range.
+    pub pixel_format: String,
+    pub range: String,
+    pub matrix: String,
+}
+
+impl PictureColors {
+    fn new(pixel_format: &str, range: &str, matrix: &str) -> Self {
+        let pixel_format = match pixel_format.strip_prefix("yuvj") {
+            Some(rest) if range == "pc" => format!("yuv{rest}"),
+            _ => pixel_format.to_owned(),
+        };
+        Self {
+            pixel_format,
+            range: range.to_owned(),
+            matrix: matrix.to_owned(),
+        }
+    }
+
+    /// Whether the name of the pixel format means the full range, and the picture has another one. The
+    /// scaler goes by the name, so it converts such a picture wrong. The H.264 decoder gives one behind
+    /// a change from the full range to the limited one (ADR 105 measurement 4).
+    fn has_a_wrong_name(&self) -> bool {
+        self.pixel_format.starts_with("yuvj")
+    }
+
+    /// Whether these pictures and those of `other` name the same of the two values, the range and the
+    /// matrix. When only one of them names a value, FFmpeg does not convert the one to the other, and
+    /// the read can find the change too early (ADR 105 measurements 5 and 9).
+    fn names_the_same_as(&self, other: &Self) -> bool {
+        let is_named = |value: &str| value != UNKNOWN;
+        is_named(&self.range) == is_named(&other.range)
+            && is_named(&self.matrix) == is_named(&other.matrix)
+    }
+}
+
+/// A part of a source whose pictures have one kind of colors. It ends where the next part starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColorRun {
+    /// The start, as in [`PictureRun::start`].
+    pub start: Pts,
+    pub colors: PictureColors,
+}
+
+/// What a read found: two lists of the same pictures, each in the order of time. Each list has its own
+/// starts and its own count of the changes, so the colors cannot change the list of the formats.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pictures {
+    /// The parts with one format.
+    pub formats: Vec<PictureRun>,
+    /// The parts with one kind of colors. Empty when they change more than [`MOST_PICTURE_RUNS`]
+    /// times: they then count as unchanged.
+    pub colors: Vec<ColorRun>,
 }
 
 /// The time that a read has.
@@ -171,8 +240,8 @@ impl FileRead<'_> {
     }
 }
 
-/// The formats of the pictures of a file in the ranges of `read`, in the order of time. The answer
-/// holds each change that a decoder of the export passes.
+/// The formats and the colors of the pictures of a file in the ranges of `read`. The answer holds each
+/// change that a decoder of the export passes.
 ///
 /// Each range also shows the first keyframe behind its last Out point, because the export decodes
 /// a picture there, and a gap of a reconnect can lie in front of it. When no keyframe comes in the
@@ -191,7 +260,7 @@ pub fn probe_file_pictures(
     ffprobe_path: &Path,
     read: &FileRead<'_>,
     cancel: &AtomicBool,
-) -> Result<Vec<PictureRun>, ProbeError> {
+) -> Result<Pictures, ProbeError> {
     let container_start = read.container_start().ok_or_else(unwritable)?;
     let ranges = read.joined().ok_or_else(unwritable)?;
     let overlap = read.overlap().ok_or_else(unwritable)?;
@@ -209,7 +278,7 @@ pub fn probe_file_pictures(
     let input = read.source.as_os_str();
     let stream_index = read.probe.video_stream_index;
     let options = decoder_options(&read.probe.video_codec, read.for_frame);
-    let changes = AtomicUsize::new(0);
+    let changes = Changes::default();
     let run_all = |intervals: &[String]| {
         let jobs: Vec<_> = intervals.iter().map(|text| (input, &**text)).collect();
         run_jobs(
@@ -246,21 +315,19 @@ pub fn probe_file_pictures(
         found[index].append(keyframes);
     }
 
-    let mut runs = Vec::new();
-    for (&(start, _), keyframes) in ranges.iter().zip(found) {
-        let mut of_range = keyframes.runs;
-        if let (Some(start), Some(first)) = (start, of_range.first_mut()) {
-            let start = floor_ticks(start, time_base).ok_or_else(unwritable)?;
-            first.start = first.start.min(start);
+    let mut all = Keyframes::default();
+    for (&(start, _), mut keyframes) in ranges.iter().zip(found) {
+        if let Some(start) = start {
+            keyframes.start_by(floor_ticks(start, time_base).ok_or_else(unwritable)?);
         }
-        runs.extend(of_range);
+        all.append(keyframes);
     }
-    Ok(joined_runs(runs))
+    Ok(all.into_pictures())
 }
 
-/// The formats of the pictures of `inputs`, in the order of time: each input as FFmpeg reads it, and
-/// the time in seconds at which its read ends. Each read starts at the start of its input, so it
-/// needs no seek. The times of all inputs are on one timeline.
+/// The formats and the colors of the pictures of `inputs`: each input as FFmpeg reads it, and the time
+/// in seconds at which its read ends. Each read starts at the start of its input, so it needs no seek.
+/// The times of all inputs are on one timeline.
 ///
 /// # Errors
 ///
@@ -273,7 +340,7 @@ pub fn probe_input_pictures(
     for_frame: bool,
     time: ReadTime,
     cancel: &AtomicBool,
-) -> Result<Vec<PictureRun>, ProbeError> {
+) -> Result<Pictures, ProbeError> {
     let intervals = inputs
         .iter()
         .map(|(_, end)| interval_text(None, *end))
@@ -284,7 +351,7 @@ pub fn probe_input_pictures(
         .zip(&intervals)
         .map(|((input, _), interval)| (input.as_os_str(), &**interval))
         .collect();
-    let changes = AtomicUsize::new(0);
+    let changes = Changes::default();
     // No codec that an FLV mostly has needs the options that `decoder_options` gives for a codec.
     let options = decoder_options("", for_frame);
     let found = run_jobs(
@@ -302,9 +369,9 @@ pub fn probe_input_pictures(
             stderr: Vec::new(),
         });
     }
-    Ok(joined_runs(
-        found.into_iter().flat_map(|found| found.runs).collect(),
-    ))
+    let mut all = Keyframes::default();
+    found.into_iter().for_each(|found| all.append(found));
+    Ok(all.into_pictures())
 }
 
 /// Whether the pictures of a file with a header, such as an MP4 or a Matroska file, can have two
@@ -437,17 +504,47 @@ fn packets_hold_sets(
     Ok(all_answers(answers, cancel)?.contains(&true))
 }
 
+/// How the start of the last part of a list goes down with the times of its keyframes
+/// ([`Keyframes::push_line`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LastStart {
+    /// The last keyframe in front of the part.
+    before: Option<Pts>,
+    /// True while the times of the part went down from its first picture on.
+    falls: bool,
+}
+
+impl LastStart {
+    /// A new part behind the keyframe at `before`.
+    fn behind(before: Option<Pts>) -> Self {
+        Self {
+            before,
+            falls: true,
+        }
+    }
+
+    /// Let `start`, the start of the part, go down to its next keyframe at `time`.
+    fn follow(&mut self, start: &mut Pts, time: Pts) {
+        self.falls &= time < *start && self.before < Some(time);
+        if self.falls {
+            *start = time;
+        }
+    }
+}
+
 /// What a decode of keyframes gave.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Keyframes {
     /// The changes of the format, in the order in which ffprobe gives the pictures.
     runs: Vec<PictureRun>,
+    last_run: LastStart,
+    /// The changes of the colors, in the same order. Empty with [`Self::many_colors`].
+    colors: Vec<ColorRun>,
+    last_colors: LastStart,
+    /// True when the colors change too often for a list.
+    many_colors: bool,
     /// The last keyframe.
     last: Option<Pts>,
-    /// The last keyframe in front of the last part.
-    before: Option<Pts>,
-    /// True while the times of the last part went down from its first picture on.
-    falls: bool,
 }
 
 impl Keyframes {
@@ -485,13 +582,14 @@ impl Keyframes {
                 "sample_aspect_ratio",
             ))),
         };
+        // A value that ffprobe does not write is as unknown as the one that it calls so.
+        let name = |name: &str| field(name).unwrap_or(UNKNOWN);
+        let colors = PictureColors::new(name("pix_fmt"), name("color_range"), name("color_space"));
         let before = self.last;
         self.last = before.max(Some(start));
+        self.push_colors(start, before, colors);
         if let Some(run) = self.runs.last_mut().filter(|run| run.format == format) {
-            self.falls &= start < run.start && self.before < Some(start);
-            if self.falls {
-                run.start = start;
-            }
+            self.last_run.follow(&mut run.start, start);
             return Ok(());
         }
         // The first run is no change.
@@ -499,16 +597,65 @@ impl Keyframes {
             return Err(too_many_changes());
         }
         self.runs.push(PictureRun { start, format });
-        self.before = before;
-        self.falls = true;
+        self.last_run = LastStart::behind(before);
         Ok(())
     }
 
-    /// Add what a later run over the same range gave. Both can hold the same keyframes.
+    /// Add the colors of the keyframe at `start`. The last keyframe in front of it is `before`.
+    fn push_colors(&mut self, start: Pts, before: Option<Pts>, colors: PictureColors) {
+        if let Some(run) = self.colors.last_mut().filter(|run| run.colors == colors) {
+            self.last_colors.follow(&mut run.start, start);
+        } else if self.many_colors || self.colors.len() > MOST_PICTURE_RUNS {
+            self.drop_colors();
+        } else {
+            self.colors.push(ColorRun { start, colors });
+            self.last_colors = LastStart::behind(before);
+        }
+    }
+
+    /// Forget the colors, because they change too often.
+    fn drop_colors(&mut self) {
+        self.colors = Vec::new();
+        self.many_colors = true;
+    }
+
+    /// Let the first part of each list start at `start`, the start of the range, or in front of it.
+    fn start_by(&mut self, start: Pts) {
+        let formats = self.runs.first_mut().map(|run| &mut run.start);
+        let colors = self.colors.first_mut().map(|run| &mut run.start);
+        for first in formats.into_iter().chain(colors) {
+            *first = start.min(*first);
+        }
+    }
+
+    /// Add what another run gave. Both can hold the same keyframes.
     fn append(&mut self, later: Self) {
         self.runs.extend(later.runs);
+        self.colors.extend(later.colors);
+        self.many_colors |= later.many_colors;
         self.last = self.last.max(later.last);
     }
+
+    /// The two lists in the order of time.
+    fn into_pictures(mut self) -> Pictures {
+        if self.many_colors {
+            self.drop_colors();
+        }
+        let mut colors = self.colors;
+        colors.sort_by_key(|run| run.start);
+        colors.dedup_by(|next, earlier| next.colors == earlier.colors);
+        Pictures {
+            formats: joined_runs(self.runs),
+            colors,
+        }
+    }
+}
+
+/// The changes that all runs of one read found, for [`MOST_PICTURE_RUNS`].
+#[derive(Debug, Default)]
+struct Changes {
+    formats: AtomicUsize,
+    colors: AtomicUsize,
 }
 
 /// The options of ffprobe with which the decoder of `codec` shows each format of the pictures.
@@ -542,7 +689,7 @@ fn run_jobs(
     stream_index: u32,
     options: &[&str],
     time: ReadTime,
-    changes: &AtomicUsize,
+    changes: &Changes,
     cancel: &AtomicBool,
 ) -> Result<Vec<Keyframes>, ProbeError> {
     let stream = stream_index.to_string();
@@ -551,12 +698,13 @@ fn run_jobs(
             .map(OsStr::new)
             .to_vec();
         arguments.extend(options.iter().map(OsStr::new));
-        let entries = "frame=pts,best_effort_timestamp,width,height,sample_aspect_ratio";
+        let entries = "frame=pts,best_effort_timestamp,width,height,sample_aspect_ratio,\
+                       pix_fmt,color_range,color_space";
         arguments.extend(["-show_entries", entries].map(OsStr::new));
         arguments.extend(["-read_intervals", interval].map(OsStr::new));
         arguments.extend(["-of", "compact=p=0", "-i"].map(OsStr::new));
         arguments.push(input);
-        let found = read_lines(
+        let mut found = read_lines(
             ffprobe_path,
             &arguments,
             time,
@@ -564,16 +712,25 @@ fn run_jobs(
             Keyframes::default(),
             Keyframes::push_line,
         )?;
-        count_changes(changes, &found)?;
+        count_changes(&changes.formats, &found)?;
+        if !fits(&changes.colors, found.colors.len()) {
+            found.drop_colors();
+        }
         Ok(found)
     };
     all_answers(run_in_order(jobs, RANGE_READ_WORKERS, cancel, run), cancel)
 }
 
-/// Add the changes in `found` to `changes`, the count of all runs of one read.
+/// Add the changes between `parts` parts of one list to `count`, the count of all runs of one read. True
+/// when these are not too many.
+fn fits(count: &AtomicUsize, parts: usize) -> bool {
+    let more = parts.saturating_sub(1);
+    count.fetch_add(more, Ordering::SeqCst) + more <= MOST_PICTURE_RUNS
+}
+
+/// Add the changes of the format in `found` to `changes`, the count of all runs of one read.
 fn count_changes(changes: &AtomicUsize, found: &Keyframes) -> Result<(), ProbeError> {
-    let more = found.runs.len().saturating_sub(1);
-    if changes.fetch_add(more, Ordering::SeqCst) + more <= MOST_PICTURE_RUNS {
+    if fits(changes, found.runs.len()) {
         return Ok(());
     }
     Err(ProbeError::Parse {
@@ -744,6 +901,26 @@ fn joined_runs(mut runs: Vec<PictureRun>) -> Vec<PictureRun> {
     runs.sort_by_key(|run| run.start);
     runs.dedup_by(|next, earlier| next.format == earlier.format);
     runs
+}
+
+/// Whether the colors change behind `from` and not behind `until`, the In and the Out point of a
+/// piece, in the parts `runs` of its source (ADR 105).
+///
+/// A change at the Out point counts. The export decodes the first picture there, and that one builds a new
+/// graph before the old one wrote its last picture. A change at the In point does not count, because the
+/// piece then has pictures of the new graph alone. Such a piece must not get a graph that stays, because
+/// that graph can take levels away from its pictures (ADR 101 measurement 15).
+///
+/// The answer is false when FFmpeg cannot convert the pictures of all parts to the same colors
+/// ([`PictureColors::has_a_wrong_name`], [`PictureColors::names_the_same_as`]). The export then stays as
+/// it is, and it fails when it loses pictures. That is better than wrong colors without an error.
+#[must_use]
+pub fn colors_change_inside(runs: &[ColorRun], from: Pts, until: Pts) -> bool {
+    let converts = |pair: &[ColorRun]| pair[1].colors.names_the_same_as(&pair[0].colors);
+    let is_inside = |run: &ColorRun| from < run.start && run.start <= until;
+    !runs.iter().any(|run| run.colors.has_a_wrong_name())
+        && runs.windows(2).all(converts)
+        && runs.iter().skip(1).any(is_inside)
 }
 
 /// `runs`, when the pictures of the source with `probe` change there, and nothing otherwise.

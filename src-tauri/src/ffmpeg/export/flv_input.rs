@@ -44,7 +44,7 @@
 //! out wrong.
 
 use crate::app_cache::work::WorkDirectory;
-use crate::ffmpeg::pictures::PictureRun;
+use crate::ffmpeg::pictures::Pictures;
 use crate::ffmpeg::preview::PreviewWindows;
 use crate::ffmpeg::probe::MediaProbe;
 use crate::flv::cache::{Revision, SourceCache};
@@ -398,7 +398,7 @@ pub fn locate_flv_input(
         behind,
         heads,
         needs_config: kinds_with_config_tag(request.probe),
-        pictures: Vec::new(),
+        pictures: Pictures::default(),
     })
 }
 
@@ -415,9 +415,9 @@ pub struct LocatedFlvInput {
     heads: SliceHeads,
     /// The kinds that need a configuration in front of their frames ([`kinds_with_config_tag`]).
     needs_config: Vec<TagKind>,
-    /// The parts of the source near its pieces when its picture format changes there (ADR 101).
-    /// [`locate_flv_input`] leaves it empty.
-    pub pictures: Vec<PictureRun>,
+    /// The parts of the source near its pieces when its picture format changes there (ADR 101), or when
+    /// its colors change inside a piece (ADR 105). [`locate_flv_input`] leaves it empty.
+    pub pictures: Pictures,
 }
 
 impl LocatedFlvInput {

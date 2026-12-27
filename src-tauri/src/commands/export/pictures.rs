@@ -1,4 +1,5 @@
-//! The read of the pictures: where the picture format of a source changes near its pieces (ADR 101).
+//! The read of the pictures: where the picture format or the colors of a source change near its pieces
+//! (ADR 101, ADR 105).
 
 use super::{watch_flv_read, ExportCommandError, PreparationStageCell};
 use crate::ffmpeg::export::flv_input::{
@@ -8,8 +9,8 @@ use crate::ffmpeg::export::{
     input_seek_seconds, ExportErrorCode, SegmentBoundary, FORMAT_MARGIN_SECONDS,
 };
 use crate::ffmpeg::pictures::{
-    can_change, changing_runs, probe_file_pictures, probe_input_pictures, FileRead, PictureRange,
-    PictureRun, ReadTime,
+    can_change, changing_runs, colors_change_inside, probe_file_pictures, probe_input_pictures,
+    FileRead, PictureRange, PictureRun, Pictures, ReadTime,
 };
 use crate::ffmpeg::{FfmpegPaths, MediaProbe, ProbeError};
 use crate::flv::SliceHeads;
@@ -61,9 +62,10 @@ pub(super) struct FlvPictures<'a> {
     pub(super) stage: &'a PreparationStageCell,
 }
 
-/// The parts of a source near its pieces when its picture format changes there ([`changing_runs`]).
-/// Nothing when it does not change. The source opens no slices of an FLV, which
-/// [`fit_flv_pictures`] reads.
+/// The parts of a source near its pieces: those of one format when its picture format changes there
+/// ([`changing_runs`]), and those of one kind of colors when they change inside a piece
+/// ([`colors_change_inside`]). A list is empty in each other case. The source opens no slices of an FLV,
+/// which [`fit_flv_pictures`] reads.
 ///
 /// There is no read, and the export runs as for a source without a change, when:
 ///
@@ -80,20 +82,21 @@ pub(super) struct FlvPictures<'a> {
 pub(in crate::commands) fn read_pictures(
     request: PictureReadRequest<'_>,
     size_of: impl FnOnce(&Path) -> Option<u64>,
-) -> Result<Vec<PictureRun>, ExportCommandError> {
+) -> Result<Pictures, ExportCommandError> {
     let PictureReadRequest {
         source,
         probe,
+        inputs,
         cancel,
         stage,
         ..
     } = request;
     if probe.rotation != 0 {
-        return Ok(Vec::new());
+        return Ok(Pictures::default());
     }
     if probe.format_names.iter().any(|name| name == "flv") {
         stage.record_unknown_pictures();
-        return Ok(Vec::new());
+        return Ok(Pictures::default());
     }
     let size = size_of(source);
     // The look at the size can block on a share.
@@ -104,27 +107,38 @@ pub(in crate::commands) fn read_pictures(
         let running = stage.start_picture_read(stage.long_read_limit(size));
         pictures_of_file(request, ReadTime::starting(running.limit))
     };
-    Ok(usable_runs(found, probe, cancel, stage)?.unwrap_or_default())
+    Ok(usable_pictures(found, probe, inputs, cancel, stage)?.unwrap_or_default())
 }
 
-/// The changes among the parts in `found`, or `None` when the export cannot use them. The reason
-/// then goes to the log, and `stage` records it.
-fn usable_runs(
-    found: Result<Vec<PictureRun>, NoPictures>,
+/// The lists in `found`, each empty when the export must do nothing about it ([`read_pictures`]), or
+/// `None` when the export cannot use them. The reason then goes to the log, and `stage` records it.
+/// `inputs` has the pieces of each input of the source.
+fn usable_pictures(
+    found: Result<Pictures, NoPictures>,
     probe: &MediaProbe,
+    inputs: &[Vec<SegmentBoundary>],
     cancel: &AtomicBool,
     stage: &PreparationStageCell,
-) -> Result<Option<Vec<PictureRun>>, ExportCommandError> {
+) -> Result<Option<Pictures>, ExportCommandError> {
     let canceled = || ExportCommandError::new(ExportErrorCode::Canceled);
     let reason = match found {
-        Ok(runs) => {
-            let runs = changing_runs(runs, probe);
-            let sizes: BTreeSet<_> = runs
+        Ok(Pictures {
+            formats,
+            mut colors,
+        }) => {
+            let formats = changing_runs(formats, probe);
+            let sizes: BTreeSet<_> = formats
                 .iter()
                 .map(|run| (run.format.width, run.format.height))
                 .collect();
             if sizes.len() <= MOST_PICTURE_SIZES {
-                return Ok(Some(runs));
+                let is_across = |piece: &SegmentBoundary| {
+                    colors_change_inside(&colors, piece.in_pts, piece.out_pts)
+                };
+                if !inputs.iter().flatten().any(is_across) {
+                    colors.clear();
+                }
+                return Ok(Some(Pictures { formats, colors }));
             }
             format!("they have {} different sizes", sizes.len())
         }
@@ -174,14 +188,14 @@ pub(super) fn fit_flv_pictures(
             let time = ReadTime::starting(running.limit);
             pictures_of_slices(&mut located, read, time, &mut wrote_heads)
         };
-        let found = usable_runs(found, probe, read.cancel, read.stage)?;
+        let found = usable_pictures(found, probe, read.inputs, read.cancel, read.stage)?;
         if read.for_frame {
             // The second check can see a wider picture than this read ([`FileRead::for_frame`]).
             needs_pictures = found.is_none();
         }
         located.pictures = found.unwrap_or_default();
     }
-    if located.pictures.is_empty() && wrote_heads {
+    if located.pictures == Pictures::default() && wrote_heads {
         match write_heads(&mut located, read, first_heads) {
             Ok(()) => {}
             Err(FlvInputFallback::Canceled) => {
@@ -190,7 +204,7 @@ pub(super) fn fit_flv_pictures(
             Err(_) => needs_pictures = true,
         }
     }
-    if needs_pictures && located.pictures.is_empty() {
+    if needs_pictures && located.pictures.formats.is_empty() {
         eprintln!("export: the FLV source keeps the input seek: its slices need the pictures");
         return Ok(None);
     }
@@ -250,7 +264,7 @@ fn last_out(pieces: &[SegmentBoundary], probe: &MediaProbe) -> Option<Rational> 
 fn pictures_of_file(
     request: PictureReadRequest<'_>,
     time: ReadTime,
-) -> Result<Vec<PictureRun>, NoPictures> {
+) -> Result<Pictures, NoPictures> {
     let PictureReadRequest {
         executables,
         source,
@@ -286,7 +300,7 @@ fn pictures_of_file(
     };
     let is_mpegts = probe.format_names.iter().any(|name| name == "mpegts");
     if !is_mpegts && !can_change(executables, &read, cancel)? {
-        return Ok(Vec::new());
+        return Ok(Pictures::default());
     }
     Ok(probe_file_pictures(&executables.ffprobe, &read, cancel)?)
 }
@@ -315,7 +329,7 @@ fn pictures_of_slices(
     read: FlvPictures<'_>,
     time: ReadTime,
     wrote_heads: &mut bool,
-) -> Result<Vec<PictureRun>, NoPictures> {
+) -> Result<Pictures, NoPictures> {
     let FlvPictures {
         ffprobe,
         request,
@@ -334,7 +348,7 @@ fn pictures_of_slices(
     let goals = goals.ok_or_else(out_of_range)?;
     let walk = within(cancel, time, |stop| located.video_walk(&goals, stop))?;
     if walk.steady && !(read.for_frame && read.scanned) {
-        return Ok(Vec::new());
+        return Ok(Pictures::default());
     }
     if !read.for_frame {
         let Some(heads) = within(cancel, time, |stop| located.proven_heads(stop))? else {
@@ -360,14 +374,14 @@ fn pictures_of_slices(
         .collect::<Option<Vec<_>>>()
         .ok_or_else(out_of_range)?;
     let index = probe.video_stream_index;
-    let runs = probe_input_pictures(ffprobe, &inputs, index, read.for_frame, time, cancel)?;
+    let found = probe_input_pictures(ffprobe, &inputs, index, read.for_frame, time, cancel)?;
     let starts_later = |slice: &InputSlice| slice.offset != flv.first_frame_offset;
     let starts_later = !read.for_frame && flv.slices.iter().any(starts_later);
-    if starts_later && can_keep_a_size(&runs, probe) {
+    if starts_later && can_keep_a_size(&found.formats, probe) {
         let reason = "a decoder that starts at a slice can keep the size of its first picture";
         return Err(NoPictures::Unknown(reason.to_owned()));
     }
-    Ok(runs)
+    Ok(found)
 }
 
 /// True for H.264 when two sizes of `runs` and `probe` are the same after a round up to 16 pixels.

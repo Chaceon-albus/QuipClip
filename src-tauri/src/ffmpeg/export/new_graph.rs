@@ -8,8 +8,8 @@
 //!
 //! The option that keeps the graph ([`super::PlannedSegment::keeps_graph`]) avoids this. But for a
 //! change of the color range or the color matrix, it can also change the pictures of an FFmpeg that
-//! has no such fault. So an export uses it for a change of the colors only in an input at which its
-//! FFmpeg waits, and three questions decide:
+//! has no such fault. So for a change of the colors outside of its pieces, an export uses the option only
+//! in an input at which its FFmpeg waits, and three questions decide:
 //!
 //! 1. [`inputs_behind_ended_inputs`] and [`pictures_in_front`]: in which inputs can a change come after
 //!    another input ended? FFmpeg remembers the end of an input that ends with its file, so
@@ -26,6 +26,10 @@
 //!
 //! A source with a known change of its size needs no question, because its inputs always have the
 //! option (ADR 101).
+//!
+//! An input with a piece across a change of the colors has another reason for the option: without it, the
+//! new graph loses pictures of the piece. [`keeps_the_colors`] tells whether the installed `ffmpeg` is one
+//! that shows each picture right with the option (ADR 105).
 
 use super::arguments::{push_source, KEEP_GRAPH_FLAG};
 use super::graph_file::run_probe_within;
@@ -33,9 +37,10 @@ use super::inputs::InputAssignment;
 use super::ExportPlan;
 use crate::app_cache::work::WorkDirectory;
 use crate::ffmpeg::capabilities::{
-    stderr_tail, CommandOutcome, CommandStatus, StdoutCapture, PROBE_DETAIL_LIMIT,
+    parse_version, stderr_tail, CommandOutcome, CommandStatus, StdoutCapture, PROBE_DETAIL_LIMIT,
     STDOUT_CAPTURE_LIMIT,
 };
+use crate::ffmpeg::install::steps::{run_version, VersionRunner};
 use crate::ffmpeg::pictures::ReadTime;
 use crate::ffmpeg::probe::{run_in_order, RANGE_READ_WORKERS};
 use crate::time::Rational;
@@ -43,6 +48,45 @@ use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether `ffmpeg` is a version that converts each picture to the colors of the output in a graph that
+/// stays, also behind a change of the pixel format, the color range or the color matrix (ADR 105).
+///
+/// Only version 9.1 has a measurement, and its point releases count as this version. Versions 4.4 and 6.1
+/// do not convert the color range (ADR 101 measurement 6). A program that does not end with success is not
+/// known, and so is an answer behind a Stop. The caller reads the flag `stop`.
+#[must_use]
+pub fn keeps_the_colors(ffmpeg: &Path, stop: &AtomicBool) -> bool {
+    keeps_the_colors_with(&run_version, ffmpeg, stop)
+}
+
+/// [`keeps_the_colors`] with the runner of `ffmpeg -version`.
+fn keeps_the_colors_with(run: &VersionRunner<'_>, ffmpeg: &Path, stop: &AtomicBool) -> bool {
+    // No process may start behind a Stop (ADR 050).
+    if stop.load(Ordering::SeqCst) {
+        return false;
+    }
+    let Ok(outcome) = run(ffmpeg, Some(stop)) else {
+        return false;
+    };
+    let version = parse_version(&String::from_utf8_lossy(&outcome.stdout));
+    matches!(outcome.status, CommandStatus::Exited { success: true, .. })
+        && version.is_some_and(|version| is_9_1(&version.version))
+}
+
+/// Whether `version`, as `ffmpeg -version` prints it, is the release 9.1 or a point release of it, as
+/// 9.1.2. A build can put a text of its own behind the number, as in `9.1-full_build-www.gyan.dev`.
+fn is_9_1(version: &str) -> bool {
+    let number = version
+        .split_once('-')
+        .map_or(version, |(number, _)| number);
+    let is_point = |rest: &str| {
+        let point = rest.strip_prefix('.').unwrap_or_default();
+        !point.is_empty() && point.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let rest = number.strip_prefix("9.1");
+    rest.is_some_and(|rest| rest.is_empty() || is_point(rest))
+}
 
 /// The inputs, by their number in `inputs`, that a process still reads after another input can have
 /// ended.
@@ -648,6 +692,63 @@ mod tests {
         // The first input ends with its file, so only the end of the second one counts.
         assert_eq!(found_with(&[&[0], &[1], &[2]], &[false, true, true]), [2]);
         assert!(found_with(&[&[0], &[1]], &[false, true]).is_empty());
+    }
+
+    #[test]
+    fn only_the_releases_9_1_keep_the_colors() {
+        for version in [
+            "9.1",
+            "9.1-full_build-www.gyan.dev",
+            "9.1-https://www.martin-riedl.de",
+            "9.1.1",
+            "9.1.12",
+            "9.1.1-full_build-www.gyan.dev",
+        ] {
+            assert!(is_9_1(version), "{version}");
+        }
+        for version in [
+            "9.10", "9.2", "9.0.2", "9", "19.1", "n9.1", "9.1x", "9.1.", "9.1.x", "9.1.1x",
+            "N-1-g9.1", "",
+        ] {
+            assert!(!is_9_1(version), "{version}");
+        }
+        let nothing = Path::new("/no/such/ffmpeg");
+        assert!(!keeps_the_colors(nothing, &AtomicBool::new(false)));
+    }
+
+    #[test]
+    fn a_version_from_a_program_without_success_is_not_known() {
+        let failed = CommandStatus::Exited {
+            success: false,
+            code: Some(1),
+        };
+        let ended = CommandStatus::Exited {
+            success: true,
+            code: Some(0),
+        };
+        for (status, wanted) in [
+            (ended, true),
+            (failed, false),
+            (CommandStatus::TimedOut, false),
+        ] {
+            let run: &VersionRunner<'_> = &|_, _| {
+                Ok(CommandOutcome {
+                    status,
+                    stderr: Vec::new(),
+                    stdout: b"ffmpeg version 9.1 Copyright".to_vec(),
+                })
+            };
+            let stop = AtomicBool::new(false);
+            let found = keeps_the_colors_with(run, Path::new("ffmpeg"), &stop);
+            assert_eq!(found, wanted, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn a_stop_starts_no_process_for_the_version() {
+        let never: &VersionRunner<'_> = &|_, _| panic!("a process starts");
+        let stop = AtomicBool::new(true);
+        assert!(!keeps_the_colors_with(never, Path::new("ffmpeg"), &stop));
     }
 
     /// The output of `framemd5` with these times and hashes for each stream.

@@ -397,7 +397,8 @@ pub struct PlannedSegment {
     /// pixel format, color range or color matrix than the one before.
     ///
     /// [`plan`] always writes `false`. `commands::export` changes it for each piece of an input at
-    /// whose change the installed FFmpeg would wait for ever ([`new_graph`], ADR 102).
+    /// whose change the installed FFmpeg would wait for ever ([`new_graph`], ADR 102), and of an input
+    /// with a piece across such a change (ADR 105).
     pub keeps_graph: bool,
     /// The number of frames the video chain of this segment writes, or `None` when
     /// [`ExportPlan::video`] is `None`.

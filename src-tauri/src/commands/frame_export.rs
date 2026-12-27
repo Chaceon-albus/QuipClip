@@ -374,7 +374,7 @@ where
                     stage: &PreparationStageCell::default(),
                 };
                 // Without the size of the file, the read has the shortest limit.
-                read_pictures(request, |_| None)
+                read_pictures(request, |_| None).map(|found| found.formats)
             });
             let first = run(&arguments);
             if first.is_err() {
@@ -584,7 +584,7 @@ where
         None => None,
     };
 
-    let (flv, pictures) = flv.map(|flv| (flv.input, flv.pictures)).unzip();
+    let (flv, pictures) = flv.map(|flv| (flv.input, flv.pictures.formats)).unzip();
     stage.enter(PreparationStage::Plan);
     let mut plan =
         plan_frame(&source, &source_probe, request.pts, flv).map_err(|error| match error {

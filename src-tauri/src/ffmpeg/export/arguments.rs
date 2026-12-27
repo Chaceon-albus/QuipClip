@@ -788,8 +788,8 @@ pub(super) const KEEP_GRAPH_FLAG: &str = "-reinit_filter";
 /// in front of its `-i`, for the video stream `<v>` that the graph reads. FFmpeg then keeps the
 /// graph at a change, and the chain fits each picture by its own size (ADR 101). With a new graph,
 /// each chain would start again, and the output would lose pictures. An input in which the colors alone
-/// change has the option only with an FFmpeg that otherwise never ends
-/// ([`PlannedSegment::keeps_graph`], ADR 102).
+/// change has the option only when one of its pieces lies across the change (ADR 105), or with an FFmpeg
+/// that otherwise never ends (ADR 102). [`PlannedSegment::keeps_graph`] says so.
 ///
 /// With [`InputReads::Audio`], the command filters the audio of its inputs. An input then has
 /// [`DROP_CALCULATED_TIMES`] in front of its `-i` when its source needs it, for the stream that the

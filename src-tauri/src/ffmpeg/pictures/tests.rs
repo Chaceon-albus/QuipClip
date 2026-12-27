@@ -145,6 +145,111 @@ fn a_time_that_starts_again_does_not_move_the_start_of_a_part() {
     }
 }
 
+/// A part of pictures with these colors: the pixel format, the range and the matrix.
+fn color_run(start: i64, [pixel_format, range, matrix]: [&str; 3]) -> ColorRun {
+    ColorRun {
+        start: Pts::new(start),
+        colors: PictureColors::new(pixel_format, range, matrix),
+    }
+}
+
+/// The line of the keyframe at `at` with the width `width` and with these colors.
+fn color_line(at: i64, width: u32, [pixel_format, range, matrix]: [&str; 3]) -> String {
+    format!(
+        "pts={at}|width={width}|height=48|pix_fmt={pixel_format}|color_range={range}\
+         |color_space={matrix}\n"
+    )
+}
+
+#[test]
+fn a_change_of_the_colors_starts_a_part_of_the_colors_alone() {
+    let looks = [
+        ["yuv420p", "tv", "smpte170m"],
+        ["yuv420p", "tv", "smpte170m"],
+        ["yuv420p10le", "tv", "smpte170m"],
+        ["yuv420p10le", "tv", "bt709"],
+        // Two names of one picture.
+        ["yuv420p", "pc", "bt709"],
+        ["yuvj420p", "pc", "bt709"],
+    ];
+    let lines = (0..).zip(looks).map(|(at, look)| color_line(at, 64, look));
+    let found = keyframes(&lines.collect::<String>()).unwrap();
+    let found = found.into_pictures();
+    let wanted = [0, 2, 3, 4].map(|at| color_run(at as i64, looks[at]));
+    assert_eq!(found.colors, wanted);
+    assert_eq!(found.formats, [run(0, format(64, 48))]);
+    // Open groups of pictures: the decoder gives the first pictures of the second part from the latest one
+    // to the earliest one.
+    let lines = [(0, 0), (30, 2), (20, 2), (10, 2), (40, 2)];
+    let lines = lines.map(|(at, look): (i64, usize)| color_line(at, 64, looks[look]));
+    let found = keyframes(&lines.concat()).unwrap();
+    let wanted = [(0, 0), (10, 2)].map(|(at, look)| color_run(at, looks[look]));
+    assert_eq!(found.colors, wanted);
+    // The names are unknown in an answer without them.
+    let found = keyframes("pts=0|width=64|height=48").unwrap();
+    assert_eq!(found.colors, [color_run(0, ["unknown"; 3])]);
+}
+
+/// The size changes in open groups, and the names of the colors change at a keyframe that comes later in
+/// the answer and earlier in time (ADR 104).
+#[test]
+fn the_colors_do_not_move_the_start_of_a_part_of_one_format() {
+    let nameless = ["yuv420p", "unknown", "unknown"];
+    let named = ["yuv420p", "tv", "bt709"];
+    let times = [(1_000, 64), (11_400, 80), (10_200, 80), (9_000, 80)];
+    let formats_with = |looks: [[&str; 3]; 4]| {
+        let lines = times.iter().zip(looks);
+        let lines = lines.map(|(&(at, width), look)| color_line(at, width, look));
+        let found = keyframes(&lines.collect::<String>()).unwrap();
+        found.into_pictures().formats
+    };
+    let wanted = [run(1_000, format(64, 48)), run(9_000, format(80, 48))];
+    assert_eq!(formats_with([nameless; 4]), wanted);
+    let changing = [nameless, nameless, named, named];
+    assert_eq!(formats_with(changing), wanted);
+}
+
+#[test]
+fn colors_that_change_too_often_are_dropped_and_the_formats_stay() {
+    let looks = [["yuv420p", "tv", "bt709"], ["yuv422p", "tv", "bt709"]];
+    // The size changes at the last keyframe.
+    let lines = |count: i64| -> String {
+        let width = |at| if at + 1 == count { 80 } else { 64 };
+        (0..count)
+            .map(|at| color_line(at, width(at), looks[usize::from(at % 2 == 1)]))
+            .collect()
+    };
+    let most = i64::try_from(MOST_PICTURE_RUNS).unwrap();
+    for (count, parts) in [
+        (most + 1, MOST_PICTURE_RUNS + 1),
+        (most + 2, 0),
+        (most + 9, 0),
+    ] {
+        let found = keyframes(&lines(count)).unwrap().into_pictures();
+        assert_eq!(found.colors.len(), parts, "{count}");
+        let wanted = [run(0, format(64, 48)), run(count - 1, format(80, 48))];
+        assert_eq!(found.formats, wanted, "{count}");
+    }
+    // One run with too many changes drops the colors of all runs.
+    let mut all = keyframes(&lines(3)).unwrap();
+    all.append(keyframes(&lines(most + 2)).unwrap());
+    all.append(keyframes(&lines(3)).unwrap());
+    assert!(all.into_pictures().colors.is_empty());
+}
+
+#[test]
+fn the_first_part_of_each_list_starts_at_the_start_of_its_range_or_in_front_of_it() {
+    let look = ["yuv420p", "tv", "bt709"];
+    for (start, wanted) in [(5, 5), (10, 10), (15, 10)] {
+        let lines = [color_line(10, 64, look), color_line(20, 80, look)];
+        let mut found = keyframes(&lines.concat()).unwrap();
+        found.start_by(Pts::new(start));
+        let formats = [run(wanted, format(64, 48)), run(20, format(80, 48))];
+        assert_eq!(found.runs, formats);
+        assert_eq!(found.colors, [color_run(wanted, look)]);
+    }
+}
+
 #[test]
 fn an_answer_that_cannot_be_right_is_refused() {
     for line in [
@@ -332,6 +437,84 @@ fn a_source_changes_when_the_export_reads_two_formats_or_one_that_the_probe_does
     assert!(changes(&[as_probed, anamorphic]));
 }
 
+#[test]
+fn colors_change_inside_a_piece_from_its_in_point_to_its_out_point() {
+    let plain = ["yuv420p", "tv", "smpte170m"];
+    let full = ["yuvj420p", "pc", "smpte170m"];
+    let inside = |runs: &[(i64, [&str; 3])], from: i64, until: i64| {
+        let runs: Vec<_> = runs.iter().map(|&(at, look)| color_run(at, look)).collect();
+        colors_change_inside(&runs, Pts::new(from), Pts::new(until))
+    };
+    for other in [
+        ["yuv420p10le", "tv", "smpte170m"],
+        ["yuv420p", "tv", "bt709"],
+        full,
+    ] {
+        let runs = [(0, plain), (100, other), (200, plain)];
+        for (from, until, wanted) in [
+            (50, 99, false),
+            (50, 100, true),
+            (50, 150, true),
+            (99, 101, true),
+            (100, 199, false),
+            (100, 200, true),
+            (200, 300, false),
+        ] {
+            let name = format!("{other:?} {from} {until}");
+            assert_eq!(inside(&runs, from, until), wanted, "{name}");
+        }
+    }
+    // The first part starts inside the piece, and that is no change.
+    assert!(!inside(&[(60, plain)], 50, 150));
+    // Behind the full range, the decoder keeps the name of it. FFmpeg then converts these pictures wrong,
+    // also when the piece itself holds none of them.
+    let runs = [
+        (0, full),
+        (100, ["yuvj420p", "tv", "smpte170m"]),
+        (200, full),
+    ];
+    assert!(!inside(&runs, 50, 150));
+    assert!(!inside(&runs, 150, 250));
+}
+
+/// One part names its range or its matrix, and the part beside it does not (ADR 105 measurements 5 and 9).
+#[test]
+fn a_change_between_a_part_with_a_name_and_one_without_it_does_not_count() {
+    let inside = |looks: [[&str; 3]; 3], from: i64| {
+        let runs: Vec<_> = (0..)
+            .zip(looks)
+            .map(|(index, look)| color_run(100 * index, look))
+            .collect();
+        colors_change_inside(&runs, Pts::new(from), Pts::new(from + 100))
+    };
+    let named = ["yuv420p", "tv", "bt709"];
+    let ten = ["yuv420p10le", "tv", "bt709"];
+    for (nameless, other) in [
+        (["yuv420p", "tv", "unknown"], ["yuv422p", "tv", "unknown"]),
+        (
+            ["yuv420p", "unknown", "bt709"],
+            ["yuv422p", "unknown", "bt709"],
+        ),
+        (
+            ["yuv420p", "unknown", "unknown"],
+            ["yuv422p", "unknown", "unknown"],
+        ),
+    ] {
+        // Also for the piece whose own change is one between parts that name the same.
+        for looks in [
+            [nameless, named, ten],
+            [ten, named, nameless],
+            [named, nameless, other],
+            [other, nameless, named],
+        ] {
+            assert!(!inside(looks, 50), "{looks:?}");
+            assert!(!inside(looks, 150), "{looks:?}");
+        }
+        // No part names the value.
+        assert!(inside([nameless, other, nameless], 50));
+    }
+}
+
 // -- the processes
 // ---------------------------------------------------------------------------------
 
@@ -374,9 +557,27 @@ fn an_input_without_a_picture_fails_the_read() {
             .collect();
         probe_input_pictures(&program, &inputs, 0, false, soon(), &running)
     };
-    assert_eq!(read(&["first", "second"]).unwrap().len(), 1);
+    let found = read(&["first", "second"]).unwrap();
+    assert_eq!(found.formats.len(), 1);
     let error = read(&["first", "second-empty"]).unwrap_err();
     assert!(matches!(error, ProbeError::Parse { .. }), "{error:?}");
+}
+
+/// The runs of one read share the limit for the changes of the colors, as the one for the formats.
+#[cfg(unix)]
+#[test]
+fn too_many_changes_of_the_colors_in_all_runs_leave_the_formats() {
+    let half = MOST_PICTURE_RUNS / 2 + 2;
+    let line = "pts=$i|width=64|height=48|pix_fmt=yuv42$((i % 2 * 2))p";
+    let (_directory, program) = program(&format!(
+        "i=0; while [ $i -lt {half} ]; do echo \"{line}\"; i=$((i + 1)); done"
+    ));
+    for (count, parts) in [(1, half), (2, 0)] {
+        let inputs = vec![(OsString::from("input"), seconds(1)); count];
+        let running = AtomicBool::new(false);
+        let found = probe_input_pictures(&program, &inputs, 0, false, soon(), &running).unwrap();
+        assert_eq!((found.formats.len(), found.colors.len()), (1, parts));
+    }
 }
 
 #[cfg(unix)]
@@ -501,10 +702,10 @@ fn sizes(ffprobe: &Path, path: &Path, ranges: &[(Option<i64>, i64)], behind: i64
         for_frame: false,
         time: soon(),
     };
-    let runs = probe_file_pictures(ffprobe, &read, &AtomicBool::new(false)).unwrap();
+    let found = probe_file_pictures(ffprobe, &read, &AtomicBool::new(false)).unwrap();
     let start = |run: &PictureRun| pts_seconds(run.start, probe.video_time_base).unwrap();
-    runs.iter()
-        .map(|run| (start(run).to_f64(), run.format.width))
+    let runs = found.formats.iter();
+    runs.map(|run| (start(run).to_f64(), run.format.width))
         .collect()
 }
 
@@ -630,8 +831,8 @@ fn only_the_read_of_an_image_gives_the_width_that_a_cropped_stream_shows() {
             for_frame,
             time: soon(),
         };
-        let runs = probe_file_pictures(&ffprobe, &read, &AtomicBool::new(false)).unwrap();
-        runs[0].format.width
+        let found = probe_file_pictures(&ffprobe, &read, &AtomicBool::new(false)).unwrap();
+        found.formats[0].format.width
     });
     assert_eq!((widths, probe.width), ([72, 64], 64));
 }
@@ -800,7 +1001,8 @@ fn the_read_of_an_input_goes_from_its_start_to_its_end() {
         let inputs = ends.iter().map(|&end| (path.clone().into(), seconds(end)));
         let inputs: Vec<(OsString, Rational)> = inputs.collect();
         let running = AtomicBool::new(false);
-        let runs = probe_input_pictures(&ffprobe, &inputs, 0, false, soon(), &running).unwrap();
+        let found = probe_input_pictures(&ffprobe, &inputs, 0, false, soon(), &running).unwrap();
+        let runs = found.formats;
         runs.iter().map(|run| run.format.width).collect()
     };
     assert_eq!(widths(&[4]), [64]);

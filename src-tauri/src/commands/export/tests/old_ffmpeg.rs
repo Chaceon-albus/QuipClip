@@ -11,7 +11,7 @@ use crate::ffmpeg::export::new_graph::{PICTURES_AHEAD, PICTURES_OF_A_SHORT_INPUT
 use std::sync::mpsc;
 
 /// Run `prepared`, and stop it after a minute: an export that never ends must fail its test.
-fn run_for_a_minute(prepared: PreparedExport) -> Result<u64, ExportCommandError> {
+pub(super) fn run_for_a_minute(prepared: PreparedExport) -> Result<u64, ExportCommandError> {
     let registry = Arc::new(ExportRegistry::default());
     let slot = registry.begin("42-7").unwrap();
     std::thread::scope(|scope| {
@@ -141,6 +141,14 @@ fn with_second(second: impl FnOnce(&mut Part)) -> [Part; 2] {
     parts
 }
 
+/// Let the pictures of `parts` change from the full range to the limited one. At this change, only the
+/// questions of ADR 102 decide, also with an FFmpeg that keeps its graph at other ones (ADR 105).
+fn from_the_full_range(parts: &mut [Part; 2]) {
+    parts[0].pixel_format = "yuvj420p";
+    parts[0].colors = "video_full_range_flag=1";
+    parts[1].colors = "video_full_range_flag=0";
+}
+
 /// Prepare an export of `pieces` from `source` for an FFmpeg that has the fault of a new graph.
 fn prepared_for_a_fault(
     tools: &(PathBuf, PathBuf),
@@ -159,7 +167,7 @@ fn prepared_for_a_fault(
 const OPEN_GROUPS: &str = "bframes=3:b-pyramid=none:ref=3:open-gop=1";
 
 /// For each piece, whether the encoder keeps its graph at a change in the input of the piece.
-fn kept(prepared: &PreparedExport) -> Vec<bool> {
+pub(super) fn kept(prepared: &PreparedExport) -> Vec<bool> {
     let pieces = prepared.plan.segments.iter();
     pieces.map(|piece| piece.keeps_graph).collect()
 }
@@ -176,6 +184,8 @@ fn an_export_ends_when_the_colors_change_in_front_of_a_later_piece() {
             ("yuv420p10le", File::CopiedTo("mp4"), ""),
             ("yuv422p", File::Ts, OPEN_GROUPS),
             ("yuv422p", File::CopiedTo("mkv"), OPEN_GROUPS),
+            // The first part has the full range ([`from_the_full_range`]).
+            ("yuv420p", File::Ts, ""),
         ] {
             let tools = &tools;
             scope.spawn(move || {
@@ -207,7 +217,8 @@ fn libavcodec_of(ffmpeg: &Path) -> [u32; 2] {
     numbers[..2].try_into().unwrap()
 }
 
-/// Export a source whose second part has `pixel_format`, for an FFmpeg with the fault of a new graph.
+/// Export a source whose second part has `pixel_format`, for an FFmpeg with the fault of a new graph. When
+/// that is the one of the first part, the range changes instead.
 fn check_colors(
     tools: &(PathBuf, PathBuf),
     pixel_format: &'static str,
@@ -217,6 +228,10 @@ fn check_colors(
     let directory = TestDirectory::new();
     let mut parts = with_second(|part| part.pixel_format = pixel_format);
     parts.iter_mut().for_each(|part| part.x264 = x264);
+    let is_range = parts[0].pixel_format == pixel_format;
+    if is_range {
+        from_the_full_range(&mut parts);
+    }
     let source = write_source(&tools.0, &directory.path, &parts, file);
     // The input of the second piece starts at 1 s or earlier, so it reads the change at 5 s after
     // the first input ended.
@@ -238,10 +253,14 @@ fn check_colors(
         let prepared = prepared.unwrap();
         assert_eq!(kept(&prepared), wanted, "{name}");
         assert_eq!(prepared.plan.sources[0].fit, None, "{name}");
+        // The run counts the pictures of its output.
         run_for_a_minute(prepared).unwrap();
-        let length = pieces.iter().map(|(from, to)| to - from).sum();
-        let output = Output::of(tools, &output, length);
-        check(&name, &output, &parts, &pieces, (160, 90));
+        // The luma that `check` wants is the one of the limited range.
+        if !is_range {
+            let length = pieces.iter().map(|(from, to)| to - from).sum();
+            let output = Output::of(tools, &output, length);
+            check(&name, &output, &parts, &pieces, (160, 90));
+        }
     }
     // The source starts at 1 s, so the first picture of the second input ends that input. The piece
     // has no frame.
@@ -251,13 +270,15 @@ fn check_colors(
     let prepared = prepared.unwrap();
     assert_eq!(kept(&prepared), [true, false, false]);
     run_for_a_minute(prepared).unwrap();
-    // With one input, no other one can end, so no probe runs.
+    // With one input, no other one can end, so no probe runs. The piece lies across the change, so only the
+    // version decides (ADR 105).
     let output = directory.path.join(format!("{}.mkv", next_run_id()));
     let request = request_for(tools, &source, &[(4_000, 8_000)], &output);
     let stage = PreparationStageCell::default();
     let never: &FaultProbe<'_> = &|_, _, _, _| panic!("no input can end");
     let prepared = try_real_preparation(tools, &directory, &request, &stage, never);
-    assert_eq!(kept(&prepared.unwrap()), [false]);
+    let known = !is_range && keeps_the_colors(&tools.0, &AtomicBool::new(false));
+    assert_eq!(kept(&prepared.unwrap()), [known]);
     // With its own answer to the probe, the installed FFmpeg ends too. Without the fault, the new
     // graph can lose pictures.
     let output = directory.path.join(format!("{}.mkv", next_run_id()));
@@ -286,7 +307,7 @@ fn an_input_with_few_pictures_can_end_in_the_first_piece() {
     };
     let directory = TestDirectory::new();
     let mut parts = [part(160, 90, 1, 7), part(160, 90, 25, 30)];
-    parts[1].pixel_format = "yuv422p";
+    from_the_full_range(&mut parts);
     let source = write_source(&tools.0, &directory.path, &parts, File::Ts);
     // The input of the first piece starts at 1 s, and it reads the change at 25 s. The others start at
     // 1 s too, or at 25 s when their In point is less than 5 s behind the gap or in it.
@@ -451,7 +472,9 @@ fn ffmpeg_tells_where_it_builds_a_new_graph() {
     let Some(tools) = tools_for_the_question() else {
         return;
     };
-    let mut three = with_second(|part| part.pixel_format = "yuv422p").to_vec();
+    let mut three = with_second(|_| ());
+    from_the_full_range(&mut three);
+    let mut three = three.to_vec();
     three.push(part(160, 120, 9, 13));
     // The coded pictures have 96 rows, and the decoder removes 5 or 6 of them. The larger part comes
     // first, because the H.264 decoder gives a slightly larger one the size of the first part.
@@ -715,7 +738,7 @@ fn the_question_sees_a_picture_one_tick_in_front_of_the_out_point() {
 }
 
 /// Copy `source` to an MP4 with a display matrix of `degrees`.
-fn turned_by(ffmpeg: &Path, source: &Path, degrees: &str) -> PathBuf {
+pub(super) fn turned_by(ffmpeg: &Path, source: &Path, degrees: &str) -> PathBuf {
     let turned = source.with_file_name(format!("turned-{degrees}.mp4"));
     let status = crate::procutil::command_without_console(ffmpeg)
         .args(["-nostdin", "-v", "error", "-y"])

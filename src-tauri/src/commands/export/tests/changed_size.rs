@@ -946,7 +946,8 @@ fn answer_of(
         stage: &PreparationStageCell::default(),
     };
     let runs = read_pictures(request, |_| Some(1_000));
-    runs.map(|runs| runs.len()).map_err(|error| error.code)
+    runs.map(|runs| runs.formats.len())
+        .map_err(|error| error.code)
 }
 
 fn ts_probe() -> MediaProbe {

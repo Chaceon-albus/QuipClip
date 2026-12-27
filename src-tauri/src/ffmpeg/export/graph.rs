@@ -1053,7 +1053,8 @@ fn video_chain(
         (Some(SourceFit::EachPicture(fit)), Some(canvas)) => each_picture_fit_step(fit, canvas),
         // ADR 102: FFmpeg inserts a scaler only for the pixel format of the first picture. A graph
         // that stays needs one for each other format too. It keeps the size, so it changes nothing
-        // in a picture that already has the format of the output.
+        // in a picture that already has the format of the output. FFmpeg 9.1 also converts each picture
+        // to the one range and the one matrix that the output of this filter has (ADR 105).
         _ if segment.keeps_graph => format!(",scale=flags={SCALER_FLAGS}"),
         _ => String::new(),
     };

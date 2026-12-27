@@ -4,6 +4,7 @@
 - Date: 2026-12-25
 - Deciders: capric98
 - Amends: ADR 014, ADR 016, ADR 043, ADR 055, ADR 096, ADR 098, ADR 099, ADR 100, ADR 101
+- Amended by: ADR 105
 
 ## Context
 
@@ -309,7 +310,9 @@ this rate when `color` rounds it. An export that reads the audio of a source kee
 
 ### Case 2: keep the graph with an FFmpeg that has the fault
 
-Three questions decide for each input of the encoder. The later ones are only necessary after a yes.
+Three questions decide for each input of the encoder. The later ones are only necessary after a yes. (Changed on
+2026-12-26, ADR 105: with FFmpeg 9.1, an input with a piece across a change of the colors also keeps its graph. That is
+for another reason, and it needs none of these questions.)
 
 1. **Can another input end in front of a change in this input?** The plan gives a yes when the last piece of the input
    comes behind the first piece of another input. For the input of the first piece, another input with few pictures can
