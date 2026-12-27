@@ -421,7 +421,7 @@ fn header_filter<'a>(ffmpeg: &'a Path, handle: &'a Arc<WindowHandle>) -> HeaderF
 }
 
 /// The MP4 that FFmpeg writes for `keyframe`, or `None` when it does not come within `wait`.
-fn write_header(
+pub(super) fn write_header(
     ffmpeg: &Path,
     hevc: bool,
     keyframe: Vec<u8>,
@@ -874,8 +874,11 @@ mod tests {
         AudioMode, SeekContainer, PCM_SAMPLE_RATE,
     };
     use crate::ffmpeg::preview::boxes::boxes;
+    use crate::ffmpeg::preview::mp4::changes_picture;
     use crate::ffmpeg::preview::registry::Lane;
+    use crate::ffmpeg::MediaProbe;
     use crate::flv::test_support::TestDirectory;
+    use crate::time::{Pts, Rational, TickCount};
     use std::path::PathBuf;
 
     /// A sink that keeps what it receives and acknowledges each piece at once.
@@ -1994,6 +1997,166 @@ mod tests {
         let path = dir.path.join("sizes.ts");
         std::fs::write(&path, bytes).unwrap();
         path
+    }
+
+    /// An FLV with the pictures of [`ts_with_sizes`], where each size starts with a configuration tag.
+    fn flv_with_sizes(ffmpeg: &Path, dir: &TestDirectory, sizes: &[&str]) -> PathBuf {
+        let mut bytes = Vec::new();
+        for (part, size) in sizes.iter().enumerate() {
+            let path = dir.path.join(format!("part{part}.flv"));
+            let video = format!("testsrc2=size={size}:rate=30:duration=4");
+            let status = command_without_console(ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-y"])
+                .args(["-f", "lavfi", "-i", &video])
+                .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=4"])
+                .args(["-c:v", "libx264", "-preset", "ultrafast"])
+                .args(["-bf", "2", "-g", "30", "-c:a", "aac"])
+                .args(["-output_ts_offset", &(part * 4 + 1).to_string()])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let file = std::fs::read(&path).unwrap();
+            let (head, mut tags) = file.split_at(9 + PREVIOUS_TAG_SIZE_LEN);
+            if part == 0 {
+                bytes.extend(head);
+            }
+            while tags.len() > TAG_HEADER_LEN {
+                let size = u32::from_be_bytes([0, tags[1], tags[2], tags[3]]) as usize;
+                let (tag, rest) = tags.split_at(TAG_HEADER_LEN + size + PREVIOUS_TAG_SIZE_LEN);
+                // A second script tag has no place in the middle.
+                if part == 0 || tag[0] != 18 {
+                    bytes.extend(tag);
+                }
+                tags = rest;
+            }
+        }
+        let path = dir.path.join("sizes.flv");
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// The copy of `recording` in an MP4, with its probe.
+    fn mp4_copy(ffmpeg: &Path, recording: &Path) -> (PathBuf, MediaProbe) {
+        let path = recording.with_extension("mp4");
+        let status = command_without_console(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(recording)
+            .args(["-c", "copy"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let size = std::fs::metadata(&path).unwrap().len();
+        let ffprobe = ffmpeg.with_file_name(if cfg!(windows) {
+            "ffprobe.exe"
+        } else {
+            "ffprobe"
+        });
+        let probe = crate::ffmpeg::probe_media_up_to(&ffprobe, &path, size).unwrap();
+        (path, probe)
+    }
+
+    /// A copy of an FLV has a sample entry for each size, and a copy of an MPEG-TS has the new sets in
+    /// its keyframes.
+    #[test]
+    fn a_change_in_an_mp4_is_found_and_its_windows_get_a_header() {
+        let Some(ffmpeg) = ffmpeg() else {
+            return;
+        };
+        let dir = TestDirectory::new();
+        let make: [fn(&Path, &TestDirectory, &[&str]) -> PathBuf; 2] =
+            [flv_with_sizes, ts_with_sizes];
+        for (form, make) in make.into_iter().enumerate() {
+            for (sizes, second) in [
+                (["320x180", "320x240"], Some([320, 240])),
+                (["320x180", "320x180"], None),
+            ] {
+                let (path, probe) = mp4_copy(&ffmpeg, &make(&ffmpeg, &dir, &sizes));
+                let what = format!("form {form}, {sizes:?}");
+                let changes =
+                    |probe: &MediaProbe| changes_picture(&ffmpeg, &path, probe, HEADER_WAIT * 4);
+                assert_eq!(changes(&probe), second.is_some(), "{what}");
+                // The page plays another codec or container as before, so it needs no answer.
+                let mut other = probe.clone();
+                other.video_codec = "hevc".to_owned();
+                assert!(!changes(&other));
+                other = probe.clone();
+                other.format_names = vec!["matroska".to_owned()];
+                assert!(!changes(&other));
+                // The windows do not turn a picture, and they need audio beside the pictures.
+                other = probe.clone();
+                other.has_display_matrix = true;
+                assert!(!changes(&other));
+                // The start of a video of 20 s, and the start and the length of an audio stream, in
+                // milliseconds.
+                for (start, audio_start, length, fits) in [
+                    (0, Some(900), Some(19_100), true),
+                    (200, Some(1100), Some(19_100), true),
+                    (200, Some(1101), Some(19_100), false),
+                    (200, None, Some(19_100), false),
+                    (200, Some(200), Some(15_000), true),
+                    (200, Some(1100), Some(14_100), true),
+                    (200, Some(200), Some(14_999), false),
+                    (200, Some(200), None, false),
+                ] {
+                    let time = |milliseconds| Rational::new(milliseconds, 1000);
+                    let ticks = |milliseconds| milliseconds * probe.video_time_base.den() / 1000;
+                    other = probe.clone();
+                    other.video_start_pts = Some(Pts::new(ticks(start)));
+                    other.video_duration_ticks = TickCount::new(ticks(20_000));
+                    // The first stream goes with the video, and the second one tells the answer.
+                    let audio = &mut other.audio_stream_probes;
+                    audio[0].start_time = time(start);
+                    audio[0].duration = time(20_000);
+                    audio.push(audio[0].clone());
+                    audio[1].start_time = audio_start.and_then(time);
+                    audio[1].duration = length.and_then(time);
+                    let what = format!("{what}, {start}: {audio_start:?} {length:?}");
+                    assert_eq!(changes(&other), fits && second.is_some(), "{what}");
+                }
+                let video_stream = probe.video_stream_index;
+                for seek in [None, Some(5.5)] {
+                    let arguments = seek_remux_arguments(
+                        &path,
+                        SeekContainer::Mp4 { video_stream },
+                        seek,
+                        65.0,
+                        AudioMode::Copy,
+                        probe.audio.as_ref().map(|audio| audio.index),
+                        true,
+                    );
+                    let window = handle();
+                    let sink = Recorder::new();
+                    *sink.handle.lock().unwrap() = Some(window.clone());
+                    start_seek_window(&ffmpeg, &arguments, window, sink.clone(), Box::new(|| {}))
+                        .unwrap();
+                    let end = sink.wait_end();
+                    assert_eq!(end.status, EndStatus::Complete, "{:?}", end.detail);
+                    without_second_header(&sink, second, &format!("{what} from {seek:?}"));
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_check_of_an_mp4_that_takes_too_long_says_no_and_ends_its_process() {
+        use crate::ffmpeg::capabilities::smoke::pid_child;
+        let Some(ffmpeg) = ffmpeg() else {
+            return;
+        };
+        let dir = TestDirectory::new();
+        let recording = ts_with_sizes(&ffmpeg, &dir, &["320x180", "320x240"]);
+        let (path, probe) = mp4_copy(&ffmpeg, &recording);
+        let pid = dir.path.join("process.pid");
+        let program = hanging_program(&dir, &pid, "");
+        let wait = Duration::from_secs(1);
+        let began = Instant::now();
+        assert!(!changes_picture(&program, &path, &probe, wait));
+        assert!(began.elapsed() >= wait);
+        assert!(began.elapsed() < Duration::from_secs(10));
+        assert_reaped_soon(pid_child::wait_for_pid(&pid));
     }
 
     /// Check the headers of a window that the page got, and return the window without its second

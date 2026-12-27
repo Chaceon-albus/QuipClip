@@ -52,6 +52,7 @@ const SOURCE: MseSource = {
   audio: "copy",
   audioCodec: "aac",
   audioStreamIndex: 1,
+  videoStreamIndex: 2,
   pcm: true,
   rescanConfig: false,
 };
@@ -2120,6 +2121,22 @@ describe("createMseController", () => {
       formatStartTime: { n: 9, d: 1 },
       pcm: false,
     };
+
+    it("names the video stream of an MP4, and of no other source", () => {
+      const requests = (source: Partial<MseSource>) => {
+        const { windows, element } = playing(0, 30, {
+          source: { ...tsSource, ...source },
+        });
+        element.seek(100);
+        return windows.map((window) => window.request);
+      };
+      for (const request of requests({ container: "mp4" })) {
+        expect(request).toMatchObject({ container: "mp4", videoStreamIndex: 2 });
+      }
+      for (const request of requests({})) {
+        expect(request).not.toHaveProperty("videoStreamIndex");
+      }
+    });
 
     it("knows each frame of a window that starts with decode times below 0", () => {
       const { mediaSource, last, buffer, controller, events } = setup({

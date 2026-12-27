@@ -140,7 +140,7 @@ pub struct MediaProbe {
     pub rotation: u16,
     /// Whether the stream has a display matrix or a `rotate` tag. FFmpeg can then turn or mirror the
     /// pictures in front of a filter graph, also when [`Self::rotation`] is 0 for the angle. Only the
-    /// export reads it, so it is not on the import wire.
+    /// export and the check of an MP4 ([`super::preview::mp4`]) read it, so it is not on the import wire.
     #[serde(skip)]
     pub has_display_matrix: bool,
     /// The exclusive end of the video: the PTS that follows the last presented frame, in
@@ -161,8 +161,9 @@ pub struct MediaProbe {
     pub audio_streams: Vec<ListedAudioStream>,
     /// The full probe of each audio stream of the file, in the order of the file (ADR 070), for
     /// an export that reads a stream that the user chose in place of the preferred one
-    /// ([`Self::take_audio_stream`]). A stream whose index does not parse is not here, as it is
-    /// not in [`Self::audio_streams`]. Only the export reads it, so it is not on the import wire.
+    /// ([`Self::take_audio_stream`]), and for the check of an MP4 ([`super::preview::mp4`]). A
+    /// stream whose index does not parse is not here, as it is not in [`Self::audio_streams`]. Only
+    /// these two read it, so it is not on the import wire.
     #[serde(skip)]
     pub audio_stream_probes: Vec<AudioProbe>,
 }

@@ -421,9 +421,10 @@ is the macOS key. On Windows, use `Ctrl`.
 
 ## How it works
 
-- The preview plays the file in the system web view. For FLV and MPEG-TS, and for MKV on
-  macOS, `ffmpeg` copies the range that plays into fragmented MP4, and it does not decode
-  the video. The web view then plays it through MediaSource.
+- The preview plays the file in the system web view. For FLV and MPEG-TS, and on macOS also
+  for MKV and for most H.264 MP4 files whose picture size changes, `ffmpeg` copies the range
+  that plays into fragmented MP4, and it does not decode the video. The web view then plays
+  it through MediaSource.
 - Every edit point is a presentation timestamp from the source video stream. So an edit
   point keeps the timing of a variable frame rate, and each source keeps its own
   timestamps.

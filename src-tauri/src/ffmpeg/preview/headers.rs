@@ -24,7 +24,7 @@ use std::ops::Range;
 /// KiB.
 const MOST_BOX_BYTES: u64 = 1024 * 1024;
 /// How far the filter looks into a keyframe for its parameter sets and the start of its picture.
-const MOST_LOOK_BYTES: usize = 64 * 1024;
+pub(super) const MOST_LOOK_BYTES: usize = 64 * 1024;
 /// The bytes of the picture that FFmpeg gets. It writes the same header for them as for the whole
 /// picture (ADR 103).
 const PICTURE_BYTES: usize = 4 * 1024;
@@ -79,11 +79,11 @@ struct Answer {
 
 /// The parts of a picture description whose change needs a new header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Format {
+pub(super) struct Format {
     /// The width and the height.
-    size: [u16; 2],
+    pub size: [u16; 2],
     /// The bits of a sample above 8, for the luma and for the chroma.
-    depth: [u8; 2],
+    pub depth: [u8; 2],
 }
 
 /// The video track of a `moov`.
@@ -105,17 +105,38 @@ struct Video {
     shown_size: Range<usize>,
 }
 
+/// A sample entry of H.264 or HEVC.
+pub(super) struct Entry {
+    pub form: UnitForm,
+    /// The place of the byte that states the length of the unit sizes.
+    length_at: usize,
+    format: Format,
+    /// The parameter sets of its decoder configuration record.
+    sets: Vec<Vec<u8>>,
+}
+
+impl Entry {
+    /// The parameter sets as they stand in a sample, each behind its size.
+    pub fn sized_sets(&self) -> Vec<u8> {
+        let sets = self.sets.iter().flat_map(|set| {
+            let size = (set.len() as u32).to_be_bytes();
+            [&size[4 - self.form.length_size..], set].concat()
+        });
+        sets.collect()
+    }
+}
+
 /// A keyframe with a sequence parameter set that the last header does not know.
 #[derive(Debug, PartialEq, Eq)]
-struct Keyframe {
+pub(super) struct Keyframe {
     sets: Vec<Vec<u8>>,
-    sequence_sets: Vec<Vec<u8>>,
+    pub sequence_sets: Vec<Vec<u8>>,
     /// The keyframe with start codes, up to [`PICTURE_BYTES`] of its first picture unit.
-    stream: Vec<u8>,
+    pub stream: Vec<u8>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Look {
+pub(super) enum Look {
     /// More bytes of the sample are necessary.
     Short,
     /// The last header is right for this sample, or the sample is not as expected.
@@ -406,7 +427,29 @@ fn read_video(moov: &[u8]) -> Option<Video> {
     if u32_at(moov, stsd.body + 4)? != 1 {
         return None;
     }
-    let entry = boxes(moov, stsd.body + 8..stsd.end).next()?;
+    let entry = read_entry(moov, boxes(moov, stsd.body + 8..stsd.end).next()?)?;
+    let of_sequence = |set: &&Vec<u8>| entry.form.role_of(set[0]) == UnitRole::ParameterSet;
+    Some(Video {
+        track,
+        form: entry.form,
+        length_at: entry.length_at,
+        format: entry.format,
+        sequence_sets: entry.sets.iter().filter(of_sequence).cloned().collect(),
+        sets: entry.sets,
+        parents: around.map(|place| place.start),
+        stsd: stsd.start..stsd.end,
+        shown_size: tkhd.end - 8..tkhd.end,
+    })
+}
+
+/// The format that the header `output` of FFmpeg states.
+pub(super) fn format_of(output: &[u8]) -> Option<Format> {
+    let moov = find(output, 0..output.len(), &[b"moov"])?;
+    Some(read_video(&output[moov.start..moov.end])?.format)
+}
+
+/// The sample entry at `entry` of `moov`. `None` for another codec than H.264 and HEVC.
+pub(super) fn read_entry(moov: &[u8], entry: BoxPlace) -> Option<Entry> {
     let (hevc, record_kind) = match &entry.kind {
         b"avc1" | b"avc3" => (false, b"avcC"),
         b"hvc1" | b"hev1" => (true, b"hvcC"),
@@ -424,14 +467,7 @@ fn read_video(moov: &[u8]) -> Option<Video> {
         length_size: usize::from(record.get(length_at)? & 3) + 1,
     };
     let units = record_units(record, hevc)?;
-    let sets: Vec<_> = units
-        .iter()
-        .filter(|unit| !unit.is_empty())
-        .map(|unit| unit.to_vec())
-        .collect();
-    let of_sequence = |set: &&Vec<u8>| form.role_of(set[0]) == UnitRole::ParameterSet;
-    Some(Video {
-        track,
+    Some(Entry {
         form,
         length_at: place.body + length_at,
         format: Format {
@@ -441,11 +477,11 @@ fn read_video(moov: &[u8]) -> Option<Video> {
             ],
             depth: depth_of(record, hevc, &units),
         },
-        sequence_sets: sets.iter().filter(of_sequence).cloned().collect(),
-        sets,
-        parents: around.map(|place| place.start),
-        stsd: stsd.start..stsd.end,
-        shown_size: tkhd.end - 8..tkhd.end,
+        sets: units
+            .iter()
+            .filter(|unit| !unit.is_empty())
+            .map(|unit| unit.to_vec())
+            .collect(),
     })
 }
 
@@ -503,7 +539,7 @@ fn look_behind(bytes: &[u8], moof: usize, video: &Video) -> Look {
         .min(sample.start + MOST_LOOK_BYTES)
         .min(bytes.len());
     let there = bytes.get(sample.start..end).unwrap_or_default();
-    match read_keyframe(there, sample.len(), video) {
+    match read_keyframe(there, sample.len(), video.form, &video.sequence_sets) {
         Look::Short if there.len() == MOST_LOOK_BYTES => Look::Nothing,
         look => look,
     }
@@ -577,9 +613,13 @@ impl<'a> Fields<'a> {
 }
 
 /// Read the units of a sample of `length` bytes up to its first picture unit. `there` is the part of
-/// the sample that came.
-fn read_keyframe(there: &[u8], length: usize, video: &Video) -> Look {
-    let form = video.form;
+/// the sample that came, and `known` are the sequence parameter sets that are not new.
+pub(super) fn read_keyframe(
+    there: &[u8],
+    length: usize,
+    form: UnitForm,
+    known: &[Vec<u8>],
+) -> Look {
     let mut found = Keyframe {
         sets: Vec::new(),
         sequence_sets: Vec::new(),
@@ -602,8 +642,7 @@ fn read_keyframe(there: &[u8], length: usize, video: &Video) -> Look {
         };
         let role = form.role_of(first);
         let picture = role == UnitRole::Picture;
-        let known = |set: &Vec<u8>| video.sequence_sets.contains(set);
-        if picture && found.sequence_sets.iter().all(known) {
+        if picture && found.sequence_sets.iter().all(|set| known.contains(set)) {
             return Look::Nothing;
         }
         let taken = if picture {
@@ -633,42 +672,42 @@ fn read_keyframe(there: &[u8], length: usize, video: &Video) -> Look {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    fn boxed(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+    pub fn boxed(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
         let body = parts.concat();
         [&(body.len() as u32 + 8).to_be_bytes()[..], kind, &body].concat()
     }
 
-    fn be(value: u32) -> [u8; 4] {
+    pub fn be(value: u32) -> [u8; 4] {
         value.to_be_bytes()
     }
 
     /// A picture description. `mark` stands for anything else that a parameter set states, such as
     /// the sample aspect ratio.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct Shape {
-        width: u8,
-        height: u8,
-        depth: u8,
-        mark: u8,
+    pub struct Shape {
+        pub width: u8,
+        pub height: u8,
+        pub depth: u8,
+        pub mark: u8,
     }
 
-    const FIRST: Shape = Shape {
+    pub const FIRST: Shape = Shape {
         width: 32,
         height: 18,
         depth: 0,
         mark: 0,
     };
-    const TALLER: Shape = Shape {
+    pub const TALLER: Shape = Shape {
         height: 24,
         ..FIRST
     };
 
-    const DEEPER: Shape = Shape { depth: 2, ..FIRST };
+    pub const DEEPER: Shape = Shape { depth: 2, ..FIRST };
 
     impl Shape {
         /// The sequence parameter set, whose first byte gives its kind.
@@ -688,7 +727,7 @@ mod tests {
             vec![32 << 1, 1, self.height]
         }
 
-        fn of_stream(stream: &[u8], hevc: bool) -> Self {
+        pub fn of_stream(stream: &[u8], hevc: bool) -> Self {
             let start = [0, 0, 0, 1, if hevc { 33 << 1 } else { 0x67 }];
             let at = stream.windows(5).position(|bytes| bytes == start).unwrap() + 4;
             Self {
@@ -723,6 +762,20 @@ mod tests {
             }
         }
 
+        /// The sample entry, with the size of `stated`.
+        pub fn entry(self, stated: Shape, hevc: bool) -> Vec<u8> {
+            boxed(
+                if hevc { b"hev1" } else { b"avc1" },
+                &[
+                    &[0; 24],
+                    &[0, stated.width, 0, stated.height],
+                    &[0; 50],
+                    &boxed(if hevc { b"hvcC" } else { b"avcC" }, &[&self.record(hevc)]),
+                    &boxed(b"pasp", &[&be(self.mark.into()), &be(1)]),
+                ],
+            )
+        }
+
         /// A `moov` with an audio track of the id 1 and this video as the track `track`.
         fn moov(self, track: u32, hevc: bool) -> Vec<u8> {
             self.moov_stating(self, track, hevc)
@@ -731,16 +784,7 @@ mod tests {
         /// The same `moov` with the size of `stated`.
         fn moov_stating(self, stated: Shape, track: u32, hevc: bool) -> Vec<u8> {
             let size = [0, stated.width, 0, stated.height];
-            let entry = boxed(
-                if hevc { b"hev1" } else { b"avc1" },
-                &[
-                    &[0; 24],
-                    &size,
-                    &[0; 50],
-                    &boxed(if hevc { b"hvcC" } else { b"avcC" }, &[&self.record(hevc)]),
-                    &boxed(b"pasp", &[&be(self.mark.into()), &be(1)]),
-                ],
-            );
+            let entry = self.entry(stated, hevc);
             let trak = |id: u32, handler: &[u8; 4], size: &[u8], entry: &[u8]| {
                 let stsd = boxed(b"stsd", &[&be(0), &be(1), entry]);
                 let stbl = boxed(b"stbl", &[&stsd, &boxed(b"stts", &[&be(0), &be(0)])]);
@@ -767,7 +811,7 @@ mod tests {
         }
 
         /// The units of a keyframe with this shape and a picture of `picture` bytes.
-        fn keyframe(self, hevc: bool, picture: usize) -> Vec<Vec<u8>> {
+        pub fn keyframe(self, hevc: bool, picture: usize) -> Vec<Vec<u8>> {
             vec![
                 vec![if hevc { 39 << 1 } else { 6 }, 1, 2],
                 self.sequence_set(hevc),
@@ -777,11 +821,11 @@ mod tests {
         }
     }
 
-    fn ftyp() -> Vec<u8> {
+    pub fn ftyp() -> Vec<u8> {
         boxed(b"ftyp", &[b"isom", &be(512), b"isomiso6"])
     }
 
-    fn picture_unit(hevc: bool, length: usize) -> Vec<u8> {
+    pub fn picture_unit(hevc: bool, length: usize) -> Vec<u8> {
         let mut unit = vec![0xAB; length];
         unit[0] = if hevc { 19 << 1 } else { 0x65 };
         unit

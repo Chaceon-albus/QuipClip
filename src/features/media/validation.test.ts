@@ -700,6 +700,18 @@ describe("Media Validation & Normalization", () => {
       expect(() => validateImportMediaResult(payload)).toThrow(TypeError);
     });
 
+    it("keeps the mark of an MP4 whose picture changes, and refuses another type", () => {
+      const marked = { ...createValidImportResult(), changesPicture: true };
+      expect(validateImportMediaResult(marked).changesPicture).toBe(true);
+      expect(
+        validateImportMediaResult(createValidImportResult()).changesPicture,
+      ).toBeUndefined();
+      for (const changesPicture of [null, "true", 1]) {
+        const payload = { ...createValidImportResult(), changesPicture };
+        expect(() => validateImportMediaResult(payload)).toThrow(TypeError);
+      }
+    });
+
     it("accepts valid nullable optional fields in probe", () => {
       const validWithNulls = createValidImportResult({
         probe: {

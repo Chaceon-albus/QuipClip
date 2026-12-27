@@ -1,7 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { previewAudioStreamOf } from "@/features/media";
 import type { Pts } from "@/types/project";
-import { choosePreviewPath, type PreviewPathProbe } from "./previewPath";
+import {
+  choosePreviewPath,
+  previewPathOfMedia,
+  type PreviewPathProbe,
+} from "./previewPath";
 
 const FLV: PreviewPathProbe = {
   formatNames: ["flv"],
@@ -53,6 +57,41 @@ describe("choosePreviewPath", () => {
     expect(path(null)).toMatchObject({ audio: "transcode" });
     expect(path("eac3")).toMatchObject({ audio: "copy" });
     expect(path(null, false)).toMatchObject({ audio: "omit" });
+  });
+
+  it("plays an MP4 whose picture changes through windows, and each other MP4 itself", () => {
+    const path = (changesPicture?: boolean, videoCodec = "h264") =>
+      choosePreviewPath({
+        probe: { ...FLV, formatNames: ["mov", "mp4"], videoCodec },
+        audioStream: AAC,
+        changesPicture,
+        fileName: "copy.mp4",
+        platform: "macos",
+        isTypeSupported: webKit,
+      });
+    expect(path(true)).toEqual({
+      kind: "mediaSource",
+      container: "mp4",
+      audio: "copy",
+      videoStartSeconds: 1234.567,
+      durationSeconds: 240.04,
+    });
+    expect(path(false)).toEqual({ kind: "native" });
+    expect(path()).toEqual({ kind: "native" });
+    // The other rules hold too.
+    expect(path(true, "prores")).toEqual({ kind: "native" });
+  });
+
+  it("reads the mark of the import for an open file", () => {
+    vi.stubGlobal("MediaSource", { isTypeSupported: () => true });
+    const media = {
+      probe: { ...FLV, formatNames: ["mov", "mp4"] },
+      fileName: "copy.mp4",
+    };
+    const marked = { ...media, changesPicture: true };
+    expect(previewPathOfMedia(marked, AAC)).toMatchObject({ container: "mp4" });
+    expect(previewPathOfMedia(media, AAC)).toEqual({ kind: "native" });
+    vi.unstubAllGlobals();
   });
 
   it("takes MPEG-TS everywhere and Matroska on macOS only", () => {

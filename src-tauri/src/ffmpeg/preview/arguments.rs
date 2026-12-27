@@ -52,22 +52,33 @@ pub enum AudioMode {
 pub enum SeekContainer {
     MpegTs,
     Matroska,
+    /// An H.264 MP4 whose picture changes (ADR 103), and the absolute index of its video stream.
+    Mp4 {
+        video_stream: u32,
+    },
 }
 
 fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| (*item).to_owned()).collect()
 }
 
+/// The map of the video of a window: the first video stream of its input.
+const VIDEO_MAP: &str = "0:v:0";
 /// The map of the audio of an FLV window: the first audio stream of its input.
 const FLV_AUDIO_MAP: &str = "0:a:0";
 
-/// The map of the audio stream with the absolute index `index` (ADR 070, ADR 014).
+/// The map of the stream with the absolute index `index` (ADR 070, ADR 014).
 fn stream_map(index: u32) -> String {
     format!("0:{index}")
 }
 
-fn push_maps(arguments: &mut Vec<String>, audio: AudioMode, audio_map: Option<&str>) {
-    arguments.extend(strings(&["-map", "0:v:0"]));
+fn push_maps(
+    arguments: &mut Vec<String>,
+    video_map: &str,
+    audio: AudioMode,
+    audio_map: Option<&str>,
+) {
+    arguments.extend(strings(&["-map", video_map]));
     if let Some(map) = audio_map.filter(|_| audio != AudioMode::Omit) {
         arguments.extend(["-map".to_owned(), map.to_owned()]);
     }
@@ -103,7 +114,7 @@ pub fn flv_remux_arguments(audio: AudioMode) -> Vec<String> {
         "-i",
         "pipe:0",
     ]);
-    push_maps(&mut arguments, audio, Some(FLV_AUDIO_MAP));
+    push_maps(&mut arguments, VIDEO_MAP, audio, Some(FLV_AUDIO_MAP));
     push_codecs(&mut arguments, audio, false);
     arguments.extend(strings(MP4_OUTPUT));
     arguments.push("pipe:1".to_owned());
@@ -133,11 +144,21 @@ pub fn seek_remux_arguments(
     };
     let mut arguments = strings(&["-hide_banner", "-loglevel", "error", "-nostdin", "-copyts"]);
     push_seek(&mut arguments, seek, length, path);
+    let video_map = match container {
+        SeekContainer::Mp4 { video_stream } => stream_map(video_stream),
+        SeekContainer::MpegTs | SeekContainer::Matroska => VIDEO_MAP.to_owned(),
+    };
     push_maps(
         &mut arguments,
+        &video_map,
         audio,
         audio_stream.map(stream_map).as_deref(),
     );
+    if matches!(container, SeekContainer::Mp4 { .. }) {
+        // A sample entry can hold the new parameter sets of a change. The filter puts them into the
+        // keyframes, where the filter of the headers finds them (ADR 103).
+        arguments.extend(strings(&["-bsf:v", "h264_mp4toannexb"]));
+    }
     push_codecs(
         &mut arguments,
         audio,
@@ -302,6 +323,26 @@ mod tests {
             joined(&arguments),
             "-hide_banner -loglevel error -nostdin -copyts -ss 25.500000 -t 65.000000 \
              -i /media/live.ts -map 0:v:0 -map 0:1 -bsf:a aac_adtstoasc -c copy -f mp4 \
+             -movflags frag_keyframe+empty_moov+default_base_moof+frag_discont+delay_moov \
+             -frag_duration 500000 -use_editlist 0 -avoid_negative_ts disabled pipe:1"
+        );
+    }
+
+    #[test]
+    fn the_window_of_an_mp4_puts_the_parameter_sets_of_its_video_stream_into_the_keyframes() {
+        let arguments = seek_remux_arguments(
+            Path::new("/media/copy.mp4"),
+            SeekContainer::Mp4 { video_stream: 2 },
+            Some(25.5),
+            65.0,
+            AudioMode::Copy,
+            Some(1),
+            true,
+        );
+        assert_eq!(
+            joined(&arguments),
+            "-hide_banner -loglevel error -nostdin -copyts -ss 25.500000 -t 65.000000 \
+             -i /media/copy.mp4 -map 0:2 -map 0:1 -bsf:v h264_mp4toannexb -c copy -f mp4 \
              -movflags frag_keyframe+empty_moov+default_base_moof+frag_discont+delay_moov \
              -frag_duration 500000 -use_editlist 0 -avoid_negative_ts disabled pipe:1"
         );

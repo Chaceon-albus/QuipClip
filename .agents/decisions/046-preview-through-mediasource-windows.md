@@ -353,6 +353,8 @@ A source takes the MediaSource path when all of these are true:
 Any other source keeps the native element of ADR 003 or the decode failure panel. A source
 whose audio codec the web view rejects takes the path with its audio transcoded (see "The
 window").
+(Changed on 2026-12-26, ADR 103: on macOS, most H.264 MP4 files whose picture size changes take
+the path too.)
 
 ### The window
 

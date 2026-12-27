@@ -408,5 +408,5 @@ So it could refuse a command with many paths in Chinese that Windows accepts, an
   aspect ratio. This record does not change that. (Changed on 2026-12-26: ADR 104 changes this.)
 - The preview does not change. On macOS, a window of an MPEG-TS stops at a change (measurement 13). A window of an FLV
   ends in front of the change (ADR 046), so the preview goes on there. (Changed on 2026-12-26, ADR 103: the preview of
-  an MPEG-TS and of a Matroska file goes on too.)
+  an MPEG-TS and of a Matroska file goes on too, and the one of most MP4 files in H.264.)
 - The measurements cover no other version of FFmpeg, and not Windows.

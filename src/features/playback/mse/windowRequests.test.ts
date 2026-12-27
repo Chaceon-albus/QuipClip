@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   audioStreamField,
   pcmWindowRequest,
+  videoStreamField,
   type PcmWindowSource,
 } from "./windowRequests";
 
@@ -18,7 +19,7 @@ const MATROSKA: PcmWindowSource = {
 
 describe("audioStreamField", () => {
   it("names the stream of a source that is not an FLV", () => {
-    for (const container of ["mpegTs", "matroska", "native"] as const) {
+    for (const container of ["mpegTs", "matroska", "mp4", "native"] as const) {
       expect(audioStreamField(container, 3)).toEqual({ audioStreamIndex: 3 });
     }
     expect(audioStreamField("matroska", 0)).toEqual({ audioStreamIndex: 0 });
@@ -27,6 +28,15 @@ describe("audioStreamField", () => {
   it("names no stream for an FLV or a source with no audio", () => {
     expect(audioStreamField("flv", 1)).toEqual({});
     expect(audioStreamField("matroska", null)).toEqual({});
+  });
+});
+
+describe("videoStreamField", () => {
+  it("names the video stream of an MP4 only", () => {
+    expect(videoStreamField("mp4", 0)).toEqual({ videoStreamIndex: 0 });
+    for (const container of ["flv", "mpegTs", "matroska"] as const) {
+      expect(videoStreamField(container, 2)).toEqual({});
+    }
   });
 });
 

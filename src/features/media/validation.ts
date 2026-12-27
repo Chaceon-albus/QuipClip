@@ -418,6 +418,12 @@ export function validateImportMediaResult(value: unknown): ImportMediaResult {
     );
   }
 
+  if (r.changesPicture !== undefined && typeof r.changesPicture !== "boolean") {
+    throw new TypeError(
+      "Invalid media import result: changesPicture must be a boolean",
+    );
+  }
+
   const result: ImportMediaResult = {
     ...(value as ImportMediaResult),
     probe: normalizedProbe,

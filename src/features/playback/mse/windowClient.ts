@@ -13,8 +13,11 @@ import { BACKEND_COMMANDS, invokeCommand, type InvokeFn } from "@/lib/ipc";
 import type { Rational } from "@/types/project";
 
 export type WindowLane = "video" | "audio";
-/** `native` is a source that the web view plays itself. It opens only PCM windows (ADR 062). */
-export type WindowContainer = "flv" | "mpegTs" | "matroska" | "native";
+/**
+ * `mp4` is an MP4 whose picture changes, which the web view of macOS cannot play itself (ADR 103).
+ * `native` is a source that the web view plays itself. It opens only PCM windows (ADR 062).
+ */
+export type WindowContainer = "flv" | "mpegTs" | "matroska" | "mp4" | "native";
 /** What a window does with the audio: copy it, transcode it to AAC, or leave it out. */
 export type WindowAudio = "copy" | "transcode" | "omit";
 
@@ -33,9 +36,9 @@ export interface WindowRequest {
   readonly lane: WindowLane;
   readonly container: WindowContainer;
   readonly start: WindowStart;
-  /** The container start time of the probe, for the input seek of MPEG-TS and Matroska. */
+  /** The container start time of the probe, for the input seek of a source that is not an FLV. */
   readonly formatStartTime?: Rational | null;
-  /** The seek margin of MPEG-TS and Matroska, or the margin of ADR 014 when absent. */
+  /** The seek margin of a source that is not an FLV, or the margin of ADR 014 when absent. */
   readonly marginSeconds?: number;
   readonly audio: WindowAudio;
   /** The codec name of the audio stream from the probe. */
@@ -46,6 +49,8 @@ export interface WindowRequest {
    * `audioStreamField` of `windowRequests`.
    */
   readonly audioStreamIndex?: number;
+  /** The absolute index of the video stream. Rust refuses a video window of an MP4 without it. */
+  readonly videoStreamIndex?: number;
   /** On FLV, also decode the audio of the window to PCM into the second channel. */
   readonly pcm?: boolean;
   /** Scan for decoder configurations before the window, after a window failed to decode. */
@@ -84,7 +89,7 @@ export interface WindowOpened {
   readonly firstKeyframePtsMs: number | null;
   /** The absolute source time of sample 0 of the PCM of the window. */
   readonly pcmStartSeconds: number | null;
-  /** The input seek of an MPEG-TS or Matroska window. */
+  /** The input seek of a window of a source that is not an FLV. */
   readonly seekSeconds: number | null;
 }
 

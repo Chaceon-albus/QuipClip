@@ -271,6 +271,7 @@ function toMseSource(
     audio: path.audio,
     audioCodec: stream?.codec ?? null,
     audioStreamIndex: stream?.index ?? null,
+    videoStreamIndex: media.probe.videoStreamIndex,
     pcm: stream !== null,
     rescanConfig,
   };
@@ -355,8 +356,8 @@ function createPreviewMediaSourceOwner(pane: MediaSourcePaneReports): MediaSourc
         createOutput: createTracedWebAudioOutput,
         gain,
         trace: cueTrace,
-        // On FLV the PCM comes with the video windows. MPEG-TS and Matroska read their own PCM
-        // windows of the audio lane.
+        // On FLV the PCM comes with the video windows. Each other source reads its own PCM windows
+        // of the audio lane.
         openPcmWindow:
           source.container === "flv"
             ? undefined

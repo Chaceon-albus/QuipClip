@@ -39,7 +39,7 @@ import type {
   WindowSession,
   WindowStart,
 } from "./windowClient";
-import { audioStreamField } from "./windowRequests";
+import { audioStreamField, videoStreamField } from "./windowRequests";
 
 /** The media time that a window covers, as `WINDOW_MS` in Rust. */
 export const WINDOW_SECONDS = 60;
@@ -199,7 +199,7 @@ export interface MseSource {
   readonly size: number;
   readonly mtime: number;
   readonly container: WindowContainer;
-  /** The container start time of the probe, for the input seek of MPEG-TS and Matroska. */
+  /** The container start time of the probe, for the input seek of a source that is not an FLV. */
   readonly formatStartTime: Rational | null;
   /** The absolute source time of `videoStartPts`. */
   readonly videoStartSeconds: number;
@@ -214,6 +214,8 @@ export interface MseSource {
    * null when the source has no audio. Only a source that is not an FLV sends it (ADR 070).
    */
   readonly audioStreamIndex: number | null;
+  /** The absolute index of the video stream. Only an MP4 sends it (ADR 103). */
+  readonly videoStreamIndex: number;
   /** On FLV, decode the audio of each window to PCM for the scrub cue. */
   readonly pcm: boolean;
   /**
@@ -1156,6 +1158,7 @@ export function createMseController(
     audio,
     audioCodec: source.audioCodec,
     ...audioStreamField(source.container, source.audioStreamIndex),
+    ...videoStreamField(source.container, source.videoStreamIndex),
     pcm: source.pcm && source.container === "flv" && audio !== "omit",
     rescanConfig: rescan,
   });

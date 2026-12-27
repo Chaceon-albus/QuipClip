@@ -28,6 +28,7 @@ const SOURCE: MseSource = {
   audio: "copy",
   audioCodec: "aac",
   audioStreamIndex: 1,
+  videoStreamIndex: 0,
   pcm: true,
   rescanConfig: false,
 };

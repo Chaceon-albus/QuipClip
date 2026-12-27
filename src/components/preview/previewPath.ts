@@ -45,6 +45,8 @@ export interface PreviewPathInput {
    * audio (ADR 070).
    */
   readonly audioStream: Pick<AudioProbe, "codec"> | null;
+  /** True for an MP4 whose picture changes (`ImportMediaResult.changesPicture`). */
+  readonly changesPicture?: boolean;
   /** The base name of the open file. Only its extension is read. */
   readonly fileName: string;
   readonly platform: PreviewPlatform;
@@ -81,8 +83,9 @@ const NATIVE: PreviewPath = { kind: "native" };
 
 /**
  * Chooses the path of a source. A source takes the MediaSource path when the platform cannot
- * open its container, the container is one that the windows read, the web view has a
- * MediaSource that accepts the video codec, and the probe gives a duration and a video start.
+ * open its container, or cannot play an MP4 over a change of its picture (ADR 103), the container is
+ * one that the windows read, the web view has a MediaSource that accepts the video codec, and the
+ * probe gives a duration and a video start.
  * Every other source keeps the native element, which shows the decode failure panel when it
  * fails. Audio that the web view refuses is transcoded. MP3 in MP4 is refused by both web views
  * (ADR 046 measurement 15).
@@ -94,7 +97,11 @@ export function choosePreviewPath(input: PreviewPathInput): PreviewPath {
     input.fileName,
     input.platform,
   );
-  const container = format === null ? undefined : WINDOW_CONTAINERS[format];
+  const container = input.changesPicture
+    ? "mp4"
+    : format === null
+      ? undefined
+      : WINDOW_CONTAINERS[format];
   if (container === undefined || isTypeSupported === null) {
     return NATIVE;
   }
@@ -159,12 +166,17 @@ export function currentPreviewPlatform(): PreviewPlatform {
  * copy or transcode decision of a MediaSource source does.
  */
 export function previewPathOfMedia(
-  media: { readonly probe: PreviewPathProbe; readonly fileName: string },
+  media: {
+    readonly probe: PreviewPathProbe;
+    readonly fileName: string;
+    readonly changesPicture?: boolean;
+  },
   audioStream: Pick<AudioProbe, "codec"> | null,
 ): PreviewPath {
   return choosePreviewPath({
     probe: media.probe,
     audioStream,
+    changesPicture: media.changesPicture,
     fileName: media.fileName,
     platform: currentPreviewPlatform(),
     isTypeSupported: mediaSourceSupport(),

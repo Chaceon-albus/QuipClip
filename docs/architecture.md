@@ -260,11 +260,13 @@ range still gets at most 1000 KiB. The handler asks the asset scope of Tauri.
 
 The two target web views decode different codec sets. A source whose container the web view
 cannot open plays through a `MediaSource` (ADR 046). This applies to FLV, MPEG-TS, and MKV on
-macOS, when `MediaSource.isTypeSupported` accepts the video codec. FFmpeg remuxes one window of
+macOS, when `MediaSource.isTypeSupported` accepts the video codec. On macOS, it also applies to most
+H.264 MP4 files whose picture size changes. The import looks for the change in the tables and the
+keyframes of the file (ADR 103). FFmpeg remuxes one window of
 the source at a time into fMP4 with `-c copy`. Rust sends the bytes to the page through a
 channel. For FLV, Rust finds the keyframe itself and writes the window to the stdin of FFmpeg.
 FFmpeg cannot seek in an FLV without a keyframe index: it reads the file from its start. For
-MPEG-TS and MKV, FFmpeg seeks with `-ss`. When the picture size changes inside a window, Rust puts a
+MPEG-TS, MKV and MP4, FFmpeg seeks with `-ss`. When the picture size changes inside a window, Rust puts a
 second header into it (ADR 103). The preview reads only the windows that it plays. It
 writes only a keyframe sidecar to the application cache directory (ADR 057). AVI,
 ASF (WMV) and a video codec that the web view cannot decode keep the decode failure panel.

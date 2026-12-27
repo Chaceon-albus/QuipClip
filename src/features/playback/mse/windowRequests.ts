@@ -1,5 +1,5 @@
 /**
- * The parts of the window requests that name the audio stream of a source (ADR 070).
+ * The parts of the window requests that name the streams of a source (ADR 070, ADR 103).
  *
  * The page reads one audio stream of a source in its remux windows and in the PCM windows of
  * the cue (`previewAudioStreamOf`). A window of a source that is not an FLV names that stream by
@@ -21,6 +21,17 @@ export function audioStreamField(
   return container === "flv" || streamIndex === null
     ? {}
     : { audioStreamIndex: streamIndex };
+}
+
+/**
+ * The video stream field of a video window (ADR 103): the absolute index `streamIndex` for an MP4.
+ * The windows of the other containers read the first video stream.
+ */
+export function videoStreamField(
+  container: WindowContainer,
+  streamIndex: number,
+): Pick<WindowRequest, "videoStreamIndex"> {
+  return container === "mp4" ? { videoStreamIndex: streamIndex } : {};
 }
 
 /** The file and the audio stream that a PCM window of the audio lane reads. */

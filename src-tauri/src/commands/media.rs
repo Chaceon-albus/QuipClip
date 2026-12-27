@@ -1,6 +1,7 @@
 //! Media import validation and probing.
 
 use crate::ffmpeg::capabilities::PROBE_DETAIL_LIMIT;
+use crate::ffmpeg::preview::mp4;
 use crate::ffmpeg::{self, FfmpegPaths, MediaProbe, ProbeError};
 use crate::flv::cache::Revision;
 use crate::flv::growth;
@@ -31,6 +32,10 @@ pub struct ImportMediaResult {
     /// the project file (ADR 072), or `None` when it kept none. Only an FLV has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<SourceFingerprint>,
+    /// True for an MP4 whose picture changes, so that the web view of macOS cannot play it alone
+    /// (ADR 103).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub changes_picture: bool,
 }
 
 /// The revision of a file that the caller expects (ADR 072): the size, the modification time,
@@ -162,6 +167,11 @@ pub async fn import_media(
                     .allow_file(media_path)
                     .map_err(|error| error.to_string())
             },
+            // The web view of Windows plays on across such a change.
+            |ffmpeg, media_path, probe| {
+                cfg!(target_os = "macos")
+                    && mp4::changes_picture(ffmpeg, media_path, probe, mp4::CHECK_WAIT)
+            },
         )
     })
     .await
@@ -169,7 +179,7 @@ pub async fn import_media(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn import_media_with<ConfiguredPath, Discover, Probe, Allow>(
+fn import_media_with<ConfiguredPath, Discover, Probe, Allow, ChangesPicture>(
     path: &str,
     expected: Option<&ExpectedRevision>,
     app_data_directory: &Path,
@@ -177,12 +187,14 @@ fn import_media_with<ConfiguredPath, Discover, Probe, Allow>(
     discover: Discover,
     probe: Probe,
     allow: Allow,
+    changes_picture: ChangesPicture,
 ) -> Result<ImportMediaResult, ImportMediaError>
 where
     ConfiguredPath: FnOnce(&Path) -> Option<PathBuf>,
     Discover: FnOnce(Option<&Path>, &Path) -> Result<FfmpegPaths, ffmpeg::LocateError>,
     Probe: FnOnce(&Path, &Path, u64) -> Result<MediaProbe, ProbeError>,
     Allow: FnOnce(&Path) -> Result<(), String>,
+    ChangesPicture: FnOnce(&Path, &Path, &MediaProbe) -> bool,
 {
     let media = validate_media(path)?;
     // The check of an expected revision comes before the probe and before the grant (ADR 072).
@@ -241,6 +253,7 @@ where
         );
     }
 
+    let changes_picture = changes_picture(&executables.ffmpeg, &media.path, &probe);
     Ok(ImportMediaResult {
         path: media.path_text,
         file_name: media.file_name,
@@ -250,6 +263,7 @@ where
         fingerprint: kept.map(|fingerprint| {
             SourceFingerprint::from_parts(fingerprint.start(), fingerprint.fnv1a64())
         }),
+        changes_picture,
     })
 }
 
@@ -660,6 +674,7 @@ mod tests {
                 },
                 |_, _, _| unreachable!(),
                 |_| unreachable!(),
+                |_, _, _| false,
             )
             .unwrap_err();
             assert_eq!(error.code, expected);
@@ -748,6 +763,7 @@ mod tests {
                 *allow_called.borrow_mut() = true;
                 Ok(())
             },
+            |_, _, _| false,
         )
         .unwrap_err();
 
@@ -788,16 +804,34 @@ mod tests {
                 events.borrow_mut().push("allow-file");
                 Ok(())
             },
+            |ffmpeg, path, probe| {
+                assert_eq!(ffmpeg, fake_executables(&directory.path).ffmpeg);
+                assert_eq!(path, canonical);
+                assert_eq!(*probe, fake_probe());
+                events.borrow_mut().push("changes-picture");
+                true
+            },
         )
         .unwrap();
 
         assert_eq!(
             &*events.borrow(),
-            &["configured-path", "discover", "probe", "allow-file"]
+            &[
+                "configured-path",
+                "discover",
+                "probe",
+                "allow-file",
+                "changes-picture"
+            ]
         );
         assert_eq!(result.path, canonical.to_str().unwrap());
         assert_eq!(result.file_name, "clip.mp4");
         assert_eq!(result.size, 5);
+        // The page gets the field only for a file whose picture changes.
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(value["changesPicture"], true);
+        let value = serde_json::to_value(successful_import(&media_path)).unwrap();
+        assert!(value.get("changesPicture").is_none());
     }
 
     #[test]
@@ -817,6 +851,7 @@ mod tests {
             },
             |_, _, _| Ok(fake_probe()),
             |_| Ok(()),
+            |_, _, _| false,
         )
         .unwrap();
 
@@ -843,6 +878,7 @@ mod tests {
             },
             |_, _, _| Ok(fake_probe()),
             |_| Ok(()),
+            |_, _, _| false,
         )
         .unwrap();
 
@@ -871,6 +907,7 @@ mod tests {
                 *allowed.borrow_mut() = true;
                 Ok(())
             },
+            |_, _, _| false,
         )
         .unwrap_err();
 
@@ -927,6 +964,7 @@ mod tests {
             |_, _| Ok(fake_executables(&directory.path)),
             |_, _, _| Ok(fake_probe()),
             |_| Err("scope rejected pattern".to_owned()),
+            |_, _, _| false,
         )
         .unwrap_err();
 
@@ -1072,6 +1110,7 @@ mod tests {
             |_, _| Ok(fake_executables(app_data)),
             |_, _, _| Ok(fake_probe()),
             |_| Ok(()),
+            |_, _, _| false,
         )
         .unwrap()
     }
@@ -1097,6 +1136,7 @@ mod tests {
                 Ok(probe)
             },
             |_| Ok(()),
+            |_, _, _| false,
         )
         .unwrap();
         fs::write(&media_path, after).unwrap();
@@ -1180,6 +1220,7 @@ mod tests {
                 *grants.borrow_mut() += 1;
                 Ok(())
             },
+            |_, _, _| false,
         );
         ExpectedImport {
             result,
@@ -1459,6 +1500,7 @@ mod tests {
                 |_, _| Ok(fake_executables(&directory.path)),
                 |_, _, _| Ok(probe),
                 |_| Ok(()),
+                |_, _, _| false,
             )
             .unwrap()
         };
@@ -1544,6 +1586,7 @@ mod tests {
             |_, _| panic!("discovery must not run"),
             |_, _, _| panic!("the probe must not run"),
             |_| panic!("the grant must not happen"),
+            |_, _, _| false,
         )
         .unwrap_err();
         assert_eq!(error.code, ImportMediaErrorCode::RevisionMismatch);

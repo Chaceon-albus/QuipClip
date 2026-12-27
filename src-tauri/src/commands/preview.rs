@@ -56,7 +56,9 @@ pub enum ContainerHint {
     Flv,
     MpegTs,
     Matroska,
-    /// A source that the web view plays itself, such as an MP4. It has no video windows. On
+    /// An H.264 MP4 whose picture changes, which the web view of macOS cannot play itself (ADR 103).
+    Mp4,
+    /// A source that the web view plays itself, such as another MP4. It has no video windows. On
     /// macOS its scrub cue reads PCM windows of the audio lane (ADR 062).
     Native,
 }
@@ -93,6 +95,10 @@ pub struct OpenPreviewWindowRequest {
     /// reads the one audio stream of the tags that Rust writes, so it does not read this field.
     #[serde(default)]
     pub audio_stream_index: Option<u32>,
+    /// The absolute index of the video stream of an MP4, which its video windows need. The windows of
+    /// the other containers read the first video stream.
+    #[serde(default)]
+    pub video_stream_index: Option<u32>,
     /// On FLV, also decode the audio of the window to PCM for the scrub cue, into the second
     /// channel.
     #[serde(default)]
@@ -326,7 +332,10 @@ fn open_window(
             sink,
             pcm_sink,
         ),
-        ContainerHint::MpegTs | ContainerHint::Matroska | ContainerHint::Native => {
+        ContainerHint::MpegTs
+        | ContainerHint::Matroska
+        | ContainerHint::Mp4
+        | ContainerHint::Native => {
             open_seek(windows, request, &media.path, &ffmpeg, ticket, handle, sink)
         }
     }
@@ -361,7 +370,17 @@ fn check_request(request: &OpenPreviewWindowRequest) -> Result<(), PreviewWindow
     // reads audio cannot guess it (ADR 070). When the file has no stream with that index, FFmpeg
     // refuses the map, and the window ends as failed.
     let names_stream = request.audio_stream_index.is_some() || !reads_seek_audio(request);
-    if finite && margin && resume_on_flv && pcm_lane && not_native_video && names_stream {
+    let names_video = request.video_stream_index.is_some()
+        || request.lane == Lane::Audio
+        || request.container != ContainerHint::Mp4;
+    if finite
+        && margin
+        && resume_on_flv
+        && pcm_lane
+        && not_native_video
+        && names_stream
+        && names_video
+    {
         Ok(())
     } else {
         Err(error(PreviewWindowErrorCode::InvalidRequest))
@@ -373,6 +392,16 @@ fn check_request(request: &OpenPreviewWindowRequest) -> Result<(), PreviewWindow
 fn reads_seek_audio(request: &OpenPreviewWindowRequest) -> bool {
     request.container != ContainerHint::Flv
         && (request.lane == Lane::Audio || request.audio != AudioMode::Omit)
+}
+
+/// The container of a video window that FFmpeg seeks in. `check_request` keeps a native source out of
+/// the video lane, and an MP4 without its video stream.
+fn seek_container(request: &OpenPreviewWindowRequest) -> SeekContainer {
+    match (request.container, request.video_stream_index) {
+        (ContainerHint::MpegTs, _) => SeekContainer::MpegTs,
+        (ContainerHint::Mp4, Some(video_stream)) => SeekContainer::Mp4 { video_stream },
+        _ => SeekContainer::Matroska,
+    }
 }
 
 /// The keyframe where an FLV window starts, as (offset, decode time, first keyframe
@@ -554,17 +583,12 @@ fn open_seek(
         WindowStart::Time { seconds } => seek_of(seconds, format_start, margin),
         WindowStart::Resume { .. } => return Err(error(PreviewWindowErrorCode::InvalidRequest)),
     };
-    // Only the video lane reads the container. `check_request` keeps a native source out of it.
-    let container = match request.container {
-        ContainerHint::MpegTs => SeekContainer::MpegTs,
-        _ => SeekContainer::Matroska,
-    };
     let start_seconds = format_start + seek.unwrap_or(0.0);
     let (arguments, pcm_start_seconds) = match request.lane {
         Lane::Video => (
             seek_remux_arguments(
                 path,
-                container,
+                seek_container(request),
                 seek,
                 WINDOW_MS as f64 / 1000.0 + margin,
                 request.audio,
@@ -717,6 +741,41 @@ mod tests {
     }
 
     #[test]
+    fn a_video_window_of_an_mp4_names_its_video_stream() {
+        let mut json = serde_json::json!({
+            "path": "/media/a.mp4", "size": 10, "mtime": 1, "lane": "video", "sequence": 1,
+            "container": "mp4", "audio": "copy", "audioStreamIndex": 1, "videoStreamIndex": 2,
+            "start": {"kind": "fileStart"}
+        });
+        let named = request(json.clone()).unwrap();
+        assert!(check_request(&named).is_ok());
+        assert_eq!(
+            seek_container(&named),
+            SeekContainer::Mp4 { video_stream: 2 }
+        );
+        json.as_object_mut().unwrap().remove("videoStreamIndex");
+        let unnamed = request(json).unwrap();
+        assert!(check_request(&unnamed).is_err());
+        // The PCM of its cue has no video, and the other containers read the first video stream.
+        let pcm = OpenPreviewWindowRequest {
+            lane: Lane::Audio,
+            ..unnamed.clone()
+        };
+        assert!(check_request(&pcm).is_ok());
+        for (container, expected) in [
+            (ContainerHint::MpegTs, SeekContainer::MpegTs),
+            (ContainerHint::Matroska, SeekContainer::Matroska),
+        ] {
+            let other = OpenPreviewWindowRequest {
+                container,
+                ..unnamed.clone()
+            };
+            assert!(check_request(&other).is_ok());
+            assert_eq!(seek_container(&other), expected);
+        }
+    }
+
+    #[test]
     fn a_request_that_reads_the_audio_of_a_seek_source_names_its_stream() {
         let base = request(serde_json::json!({
             "path": "/media/a.mkv", "size": 10, "mtime": 1, "lane": "video", "sequence": 1,
@@ -807,6 +866,7 @@ mod tests {
             ContainerHint::Flv,
             ContainerHint::MpegTs,
             ContainerHint::Matroska,
+            ContainerHint::Mp4,
             ContainerHint::Native,
         ] {
             assert!(serves_revision(Verdict::Same, container));

@@ -229,6 +229,12 @@ export type ImportMediaResult = {
    * project file (ADR 072), or absent when it kept none. Only an FLV has one.
    */
   fingerprint?: SourceFingerprint;
+  /**
+   * True when the web view cannot play this MP4 over a change of its picture size or bit depth, so
+   * the preview plays it through remux windows (ADR 103). Absent for each other file. Only the
+   * import on macOS looks for it.
+   */
+  changesPicture?: boolean;
 };
 
 /**
