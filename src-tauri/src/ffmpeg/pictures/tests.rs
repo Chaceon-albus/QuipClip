@@ -34,6 +34,18 @@ fn soon() -> ReadTime {
     ReadTime::starting(Duration::from_secs(30))
 }
 
+#[test]
+fn a_pause_takes_no_time_from_a_read() {
+    let time = soon();
+    let pause = Duration::from_millis(50);
+    let (answer, later) = time.pausing(|| {
+        std::thread::sleep(pause);
+        7
+    });
+    assert_eq!(answer, 7);
+    assert!(later.deadline >= time.deadline + pause);
+}
+
 /// What [`Keyframes`] knows of `lines`, one for each line of ffprobe.
 fn keyframes(lines: &str) -> Result<Keyframes, ProbeParseError> {
     fold_lines(lines.as_bytes(), Keyframes::default(), Keyframes::push_line)
@@ -703,7 +715,7 @@ fn sizes(ffprobe: &Path, path: &Path, ranges: &[(Option<i64>, i64)], behind: i64
         for_frame: false,
         time: soon(),
     };
-    let found = probe_file_pictures(ffprobe, &read, &AtomicBool::new(false)).unwrap();
+    let found = probe_file_pictures(ffprobe, &read, false, &AtomicBool::new(false)).unwrap();
     let start = |run: &PictureRun| pts_seconds(run.start, probe.video_time_base).unwrap();
     let runs = found.formats.iter();
     runs.map(|run| (start(run).to_f64(), run.format.width))
@@ -799,43 +811,51 @@ fn a_part_with_one_keyframe_is_in_the_answer_when_the_decoder_holds_pictures_bac
     }
 }
 
-/// The parameter set crops 8 columns on each side of 80. Without the flag `unaligned`, ffprobe gives some
-/// of the left ones too. The read of an export stays as it was before ADR 104.
+/// A parameter set can crop the pictures on each side. Without the flag `unaligned`, ffprobe can give some
+/// of the columns on the left too ([`decoder_options`]).
 #[test]
-fn only_the_read_of_an_image_gives_the_width_that_a_cropped_stream_shows() {
+fn only_an_unaligned_read_gives_the_width_that_a_stream_with_a_crop_on_the_left_shows() {
     let Some((ffmpeg, ffprobe)) = real_tools() else {
         return;
     };
     let directory = TestDirectory::new();
-    let path = directory.path.join("cropped.ts");
-    let crop = "crop-rect=8,0,8,0:keyint=5";
-    let encoder = [
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-x264-params",
-        crop,
-    ];
-    write_ts_with(&encoder, "5", &ffmpeg, &path, &[("80x48", 1, 5)]);
-    let probe = probe_media(&ffprobe, &path).unwrap();
-    let range = PictureRange {
-        start: None,
-        out: seconds(3),
-    };
-    let widths = [false, true].map(|for_frame| {
+    // The columns on the left, the rows at the top, the columns on the right, the rows at the bottom.
+    for (crop, size) in [
+        ("2,0,0,0", (78, 48)),
+        ("8,0,8,0", (64, 48)),
+        ("18,0,0,0", (62, 48)),
+        ("0,4,6,10", (74, 34)),
+    ] {
+        let path = directory.path.join(format!("{crop}.ts"));
+        let x264 = format!("crop-rect={crop}:keyint=5");
+        let encoder = ["-c:v", "libx264", "-preset", "ultrafast", "-x264-params"];
+        let encoder = [&encoder[..], &[&x264]].concat();
+        write_ts_with(&encoder, "5", &ffmpeg, &path, &[("80x48", 1, 5)]);
+        let probe = probe_media(&ffprobe, &path).unwrap();
+        assert_eq!((probe.width, probe.height), size, "{crop}");
+        let range = PictureRange {
+            start: None,
+            out: seconds(3),
+        };
         let read = FileRead {
             source: &path,
             probe: &probe,
             ranges: &[range],
             behind: seconds(1),
-            for_frame,
+            for_frame: false,
             time: soon(),
         };
-        let found = probe_file_pictures(&ffprobe, &read, &AtomicBool::new(false)).unwrap();
-        found.formats[0].format.width
-    });
-    assert_eq!((widths, probe.width), ([72, 64], 64));
+        let size_with = |unaligned: bool| {
+            let running = AtomicBool::new(false);
+            let found = probe_file_pictures(&ffprobe, &read, unaligned, &running).unwrap();
+            let format = found.formats[0].format;
+            (format.width, format.height)
+        };
+        assert_eq!(size_with(true), size, "{crop}");
+        let (width, height) = size_with(false);
+        let is_wider = !crop.starts_with('0');
+        assert_eq!((width > size.0, height), (is_wider, size.1), "{crop}");
+    }
 }
 
 /// With only the keyframes of open groups, the decoder gives the last ones first, and only `pts` has

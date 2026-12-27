@@ -85,8 +85,8 @@ use crate::ffmpeg::export::graph_file::{
 };
 use crate::ffmpeg::export::inputs::check_runs;
 use crate::ffmpeg::export::new_graph::{
-    end_at_the_out, inputs_behind_ended_inputs, keeps_the_colors, new_graphs_in, pictures_in_front,
-    NewGraph, NewGraphQuestion, PICTURES_AHEAD, PICTURES_OF_A_SHORT_INPUT,
+    self, end_at_the_out, inputs_behind_ended_inputs, keeps_the_colors, new_graphs_in,
+    pictures_in_front, NewGraph, NewGraphQuestion, PICTURES_AHEAD, PICTURES_OF_A_SHORT_INPUT,
 };
 use crate::ffmpeg::export::{
     assign_inputs, build_arguments, build_audio_arguments, build_audio_graph, build_copy_arguments,
@@ -120,7 +120,7 @@ use tauri::{Emitter, Manager};
 
 mod pictures;
 
-use self::pictures::{fit_flv_pictures, FlvPictures};
+use self::pictures::{fit_flv_pictures, takes_the_shown_width, FlvPictures};
 pub(super) use self::pictures::{read_pictures, PictureReadRequest};
 use super::export_journal::{ExportJournal, RunFacts, SequencedEvent};
 use super::export_output::PublishedExports;
@@ -1038,6 +1038,10 @@ where
         .collect();
 
     let writes_pictures = reads_pictures && scope.streams.writes_video();
+    // The first read that needs the answer asks for it, and all later ones take it.
+    let answer = std::cell::OnceCell::new();
+    let crops_on_the_left =
+        || *answer.get_or_init(|| new_graph::crops_on_the_left(&executables.ffmpeg, cancel));
 
     // The second pass.
     let mut flv_inputs: Vec<Option<LocatedFlvInput>> = Vec::with_capacity(resolved.sources.len());
@@ -1075,6 +1079,7 @@ where
                 scan_clock: Some(stage),
                 fits_pictures: writes_pictures,
                 proves_heads: false,
+                crops_on_the_left: &crops_on_the_left,
             },
             preview_windows,
             cancel,
@@ -1152,6 +1157,7 @@ where
                         probe,
                         inputs: &source_inputs[index],
                         for_frame: false,
+                        crops_on_the_left: &crops_on_the_left,
                         cancel,
                         stage,
                     },
@@ -2426,6 +2432,7 @@ pub(super) fn flv_input_for(
                 .map(|audio| audio.index),
             any_size_after_scan: place.fits_pictures,
             has_other_size: false,
+            crops_on_the_left: place.crops_on_the_left,
             cancel,
             left: ffmpeg::PROBE_TIMEOUT,
         },
@@ -2574,6 +2581,7 @@ where
             has_other_size: checks.has_other_size,
             scanned,
             for_frame: place.proves_heads,
+            crops_on_the_left: place.crops_on_the_left,
             limit,
             cancel,
             stage,
@@ -2731,6 +2739,9 @@ pub(super) struct FlvPlace<'a> {
     /// scan must prove the head ([`HeadWork::Proof`]). The read of the pictures must give an answer. It
     /// needs [`Self::fits_pictures`].
     pub(super) proves_heads: bool,
+    /// The question of [`takes_the_shown_width`] for the checks of the slices and for the read of their
+    /// pictures. The Export Frame command answers no, because its image has a size of its own.
+    pub(super) crops_on_the_left: &'a dyn Fn() -> bool,
 }
 
 /// Sets its flag when it drops, also during the unwind of a panic.
@@ -2821,6 +2832,8 @@ struct SliceChecks<'a> {
     any_size_after_scan: bool,
     /// True when the second check accepted a slice with another size.
     has_other_size: bool,
+    /// The question of [`takes_the_shown_width`].
+    crops_on_the_left: &'a dyn Fn() -> bool,
     cancel: &'a AtomicBool,
     /// The time that is left for the runs of ffprobe of both checks. Only those runs take from it,
     /// so the time of a scan between the checks does not count.
@@ -2907,6 +2920,7 @@ impl SliceChecks<'_> {
         audio: Option<u32>,
         packets: u32,
     ) -> Result<ffmpeg::SliceStart, SliceCheck> {
+        let unaligned = takes_the_shown_width(self.probe, self.crops_on_the_left);
         self.run(input, slice, |checks, url, left| {
             ffmpeg::probe_slice_start(
                 checks.ffprobe,
@@ -2914,6 +2928,7 @@ impl SliceChecks<'_> {
                 checks.probe.video_stream_index,
                 audio,
                 packets,
+                unaligned,
                 left,
                 checks.cancel,
             )
@@ -4884,6 +4899,7 @@ pub(crate) mod tests {
             audio: reads_audio.then_some(1),
             any_size_after_scan: false,
             has_other_size: false,
+            crops_on_the_left: &|| false,
             cancel,
             left: ffmpeg::PROBE_TIMEOUT,
         }
@@ -5214,6 +5230,7 @@ pub(crate) mod tests {
                     scan_clock: None,
                     fits_pictures: false,
                     proves_heads: false,
+                    crops_on_the_left: &|| false,
                 },
                 &windows,
                 cancel,
@@ -5306,6 +5323,7 @@ pub(crate) mod tests {
                 scan_clock,
                 fits_pictures: false,
                 proves_heads: false,
+                crops_on_the_left: &|| false,
             }
         }
 

@@ -176,6 +176,16 @@ pub fn parse_program_version(stdout: &str, program: &str) -> Option<VersionInfo>
     })
 }
 
+/// The major and the minor version of the libavcodec with which `ffmpeg` was built, out of its
+/// `-version` output. A build can have a version text of its own, but its libraries keep their
+/// numbers. The line has the form `libavcodec     61. 19.101 / 61. 19.101`.
+pub fn parse_libavcodec_version(stdout: &str) -> Option<[u32; 2]> {
+    let mut lines = stdout.lines();
+    let line = lines.find_map(|line| line.strip_prefix("libavcodec"))?;
+    let mut numbers = line.split('.').map(|number| number.trim().parse().ok());
+    Some([numbers.next()??, numbers.next()??])
+}
+
 /// Read the licence flags ADR 005 needs for the consent dialog out of the configuration
 /// flags [`parse_program_version`] returns.
 pub fn license_flags(configuration_flags: &[String]) -> LicenseFlags {
@@ -322,6 +332,23 @@ configuration: --prefix=/opt/homebrew/Cellar/ffmpeg-full/9.0.1_1 --enable-shared
         let stdout = " V..... = Video\n V....D libx264              libx264 H.264\n";
         assert_eq!(parse_codec_list(stdout), Vec::new());
         assert_eq!(parse_filter_list(stdout), Vec::<String>::new());
+    }
+
+    #[test]
+    fn reads_the_libavcodec_of_a_version_text() {
+        for (line, wanted) in [
+            ("libavcodec     60. 31.102 / 60. 31.102", Some([60, 31])),
+            ("libavcodec     61.  3.100 / 61.  3.100", Some([61, 3])),
+            ("libavcodec     61. 19.101 / 61. 19.101\r", Some([61, 19])),
+            ("libavcodec     63. 24.100 / 63. 24.100", Some([63, 24])),
+            ("libavcodec     unknown", None),
+            ("libavformat    63. 24.100 / 63. 24.100", None),
+        ] {
+            let text = format!(
+                "ffmpeg version N-1-gabc\nlibavutil      61. 21.100 / 61. 21.100\n{line}\n"
+            );
+            assert_eq!(parse_libavcodec_version(&text), wanted, "{line}");
+        }
     }
 
     #[test]

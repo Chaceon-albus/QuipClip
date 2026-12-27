@@ -370,6 +370,7 @@ where
                     },
                     inputs: &inputs,
                     for_frame: true,
+                    crops_on_the_left: &|| false,
                     cancel: stop,
                     stage: &PreparationStageCell::default(),
                 };
@@ -576,6 +577,7 @@ where
                     scan_clock: Some(stage),
                     fits_pictures: true,
                     proves_heads: true,
+                    crops_on_the_left: &|| false,
                 },
                 &owned.preview_windows,
                 stop,
@@ -784,6 +786,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::commands::export::tests::changed_size::logged_tools;
     use crate::commands::export::tests::changed_size::{
         luma_of_field, move_configurations_into_keyframes, part, write_source, File,
     };
@@ -1837,6 +1841,28 @@ mod tests {
                 assert_eq!(checked, Ok(()), "{file:?} at {milliseconds}");
             }
         }
+    }
+
+    /// The check of its slice stays as it was, and a slice with a wider picture gets a proof of its head.
+    #[cfg(unix)]
+    #[test]
+    fn an_image_does_not_ask_for_the_version_of_ffmpeg() {
+        let Some(tools) = real_tools() else {
+            return;
+        };
+        let directory = TestDirectory::new();
+        let mut cropped = part(176, 90, 1, 21);
+        cropped.x264 = "crop-rect=8,0,8,0";
+        let source = write_source(&tools.0, &directory.path, &[cropped], File::Flv);
+        let (tools, log) = logged_tools(&tools, &directory.path, "63. 24.100");
+        let written = real_frame(&tools, &directory, &source, 19_000).unwrap();
+        assert_eq!(verify_png_file(&written, 160, 90), Ok(()));
+        let log = fs::read_to_string(log).unwrap();
+        assert!(!log.contains("ffmpeg -version"), "{log}");
+        let is_check = |line: &&str| line.contains("frame=media_type");
+        let mut checks = log.lines().filter(is_check).peekable();
+        assert!(checks.peek().is_some(), "{log}");
+        assert!(checks.all(|line| !line.contains("unaligned")), "{log}");
     }
 
     #[cfg(unix)]

@@ -36,6 +36,8 @@ pub(in crate::commands) struct PictureReadRequest<'a> {
     pub(in crate::commands) inputs: &'a [Vec<SegmentBoundary>],
     /// True for the Export Frame command, whose one piece holds one picture.
     pub(in crate::commands) for_frame: bool,
+    /// The question of [`takes_the_shown_width`]. The read of an image does not ask it.
+    pub(in crate::commands) crops_on_the_left: &'a dyn Fn() -> bool,
     pub(in crate::commands) cancel: &'a AtomicBool,
     /// The cell whose clock times the read, and which records a read that failed.
     pub(in crate::commands) stage: &'a PreparationStageCell,
@@ -55,11 +57,24 @@ pub(super) struct FlvPictures<'a> {
     pub(super) scanned: bool,
     /// True for the Export Frame command ([`super::FlvPlace::proves_heads`]).
     pub(super) for_frame: bool,
+    /// The question of [`takes_the_shown_width`]. The read of an image does not ask it.
+    pub(super) crops_on_the_left: &'a dyn Fn() -> bool,
     /// How long the read can take.
     pub(super) limit: Duration,
     pub(super) cancel: &'a AtomicBool,
     /// The cell whose clock times the read, and which records a read that failed.
     pub(super) stage: &'a PreparationStageCell,
+}
+
+/// Whether ffprobe must give the width that the stream with `probe` shows, also when a parameter set
+/// crops the pictures on the left (ADR 101). An export needs the width that the filter graph of its
+/// ffmpeg gets. `crops_on_the_left` tells whether that is the shown one, and only a codec with such
+/// parameter sets asks it.
+pub(super) fn takes_the_shown_width(
+    probe: &MediaProbe,
+    crops_on_the_left: &dyn Fn() -> bool,
+) -> bool {
+    matches!(&*probe.video_codec, "h264" | "hevc") && crops_on_the_left()
 }
 
 /// The parts of a source near its pieces: those of one format when its picture format changes there
@@ -170,7 +185,8 @@ fn usable_pictures(
 /// With [`FlvPictures::for_frame`], there is no step 2 (ADR 104). The FFmpeg process of the image
 /// decodes the slice with the head that passed its check, so step 3 decodes with that head too. It
 /// then finds the size that this process gives, and [`can_keep_a_size`] does not count. When step 3
-/// gives no answer, the size of the image is not known, and the source keeps the input seek.
+/// gives no answer, the size of the image is not known. The answer is then `None`, and the command
+/// fails with `flvInputUnavailable`.
 /// After a scan, step 1 does not end the read: the table of the reader does not know what the proof
 /// found, so the walk can miss the change.
 pub(super) fn fit_flv_pictures(
@@ -190,7 +206,7 @@ pub(super) fn fit_flv_pictures(
         };
         let found = usable_pictures(found, probe, read.inputs, read.cancel, read.stage)?;
         if read.for_frame {
-            // The second check can see a wider picture than this read ([`FileRead::for_frame`]).
+            // The second check can see a wider picture than this read, which gives the shown width.
             needs_pictures = found.is_none();
         }
         located.pictures = found.unwrap_or_default();
@@ -271,6 +287,7 @@ fn pictures_of_file(
         probe,
         inputs,
         for_frame,
+        crops_on_the_left,
         cancel,
         ..
     } = request;
@@ -302,7 +319,12 @@ fn pictures_of_file(
     if !is_mpegts && !can_change(executables, &read, cancel)? {
         return Ok(Pictures::default());
     }
-    Ok(probe_file_pictures(&executables.ffprobe, &read, cancel)?)
+    // The question about ffmpeg has a time limit of its own, so it takes nothing from this one.
+    let (unaligned, time) =
+        time.pausing(|| for_frame || takes_the_shown_width(probe, crops_on_the_left));
+    let read = FileRead { time, ..read };
+    let found = probe_file_pictures(&executables.ffprobe, &read, unaligned, cancel)?;
+    Ok(found)
 }
 
 /// Write `heads` for the slices of `located`. This reads no byte of the source, so only a cancel can
@@ -374,7 +396,10 @@ fn pictures_of_slices(
         .collect::<Option<Vec<_>>>()
         .ok_or_else(out_of_range)?;
     let index = probe.video_stream_index;
-    let found = probe_input_pictures(ffprobe, &inputs, index, read.for_frame, time, cancel)?;
+    // As in `pictures_of_file`.
+    let (unaligned, time) =
+        time.pausing(|| read.for_frame || takes_the_shown_width(probe, read.crops_on_the_left));
+    let found = probe_input_pictures(ffprobe, &inputs, index, unaligned, time, cancel)?;
     let starts_later = |slice: &InputSlice| slice.offset != flv.first_frame_offset;
     let starts_later = !read.for_frame && flv.slices.iter().any(starts_later);
     if starts_later && can_keep_a_size(&found.formats, probe) {

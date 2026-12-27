@@ -355,6 +355,7 @@ fn the_read_gives_no_parts_when_the_colors_change_outside_of_the_pieces() {
             probe: &probe,
             inputs: &[pieces.iter().map(piece).collect()],
             for_frame,
+            crops_on_the_left: &|| false,
             cancel: &AtomicBool::new(false),
             stage: &PreparationStageCell::default(),
         };

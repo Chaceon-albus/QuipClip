@@ -135,6 +135,27 @@ to 7 had 720 pictures at 30 fps, in three parts of 8 s.
       `low_delay`, it was 74. With `low_delay` and all pictures but the B-frames, all 86 were right.
     - In 8 of the 86 reads, a change came one picture early. In these files, most packets had no time.
     - For 60 s of 1080i, the read took 0.8 s in place of 0.3 s.
+17. **A crop on the left (2026-12-27).** A stream in H.264 and one in HEVC had 720x576 pixels. A filter wrote nine
+    crops into copies of each, and six of these crops took 2 to 18 columns on the left. The streams and their copies
+    were MPEG-TS, FLV, MP4 and Matroska files, 80 files in total. Each file gave one export of two pieces with 100
+    pictures. A second set of 24 exports put a piece of a file of 352x288 between two such pieces. A script compared the
+    100 pictures with the same columns and rows of the stream without a crop. It did not compare the 25 pictures of the
+    other file. An export is right when its size and the 100 pictures are right.
+
+    | FFmpeg                  | One source, right | Two sources, right |
+    | ----------------------- | ----------------- | ------------------ |
+    | 7.1.6 and 9.1, before   | 44 of 80          | 6 of 24            |
+    | 7.1.6 and 9.1, after    | 80 of 80          | 24 of 24           |
+    | 6.1.7, before and after | 32 of 80          | 0 of 24            |
+
+    - With 6.1.7, all 2266 commands stayed the same. Each export got one `ffmpeg -version` more, which took 47 ms (the
+      median of 10 runs). The right exports had no crop on the left. In the second set, the 6 exports with an FLV failed
+      before and after.
+    - One more export joined a source that shows 704x576, with a crop on the left, and one of 352x288. Its preset asked
+      for the resolution of the source. With 6.1.7, an MPEG-TS, an MP4 and a Matroska file gave 712x576, as before. A
+      first form of this change had the option with each version. These exports then failed with 6.1.7, because `concat`
+      got 712 and 704 columns.
+    - With 9.1, the option did not change the read of 464 test recordings and of 23 small files in 20 codecs.
 
 ## Decision
 
@@ -159,6 +180,24 @@ export will give, and it needs no parser of its own. The format of the pictures 
 it at another size. So the read missed a part with only one keyframe. For these three codecs, ffprobe now has the flag
 `low_delay`, and the decoders then hold none back. A keyframe of MPEG-2 can also have an I-field and a P-field, and the
 decoder needs both. So for these codecs, ffprobe skips only the B-frames (measurement 16).
+
+(Changed on 2026-12-27.) A parameter set of H.264 or HEVC can crop the pictures on the left. The decoder can round this
+crop down, because the rows of a picture start at aligned addresses. A picture then has some columns more than the
+stream shows, such as 712 for 704. ffprobe gives that width. With the option `-flags unaligned`, it gives the width that
+the stream shows. Since FFmpeg 7.1, the filter graph gets that width without an option, because `ffmpeg` then crops each
+picture itself. So with these versions, the read gave another width than the graph. The export took a canvas of 712
+columns and scaled the pictures up to it. The check of the start of an FLV slice also saw 712. It refused the slice, and
+the export kept the input seek.
+
+Now the read and the check have the option for H.264 and HEVC when the libavcodec of `ffmpeg` is 61.19 or later. This is
+the one of FFmpeg 7.1. A build can have a version text of its own, but its libraries keep their numbers. The first
+decode that needs the answer asks `ffmpeg -version`. This adds at most one run of it to a preparation. The run takes no
+time from the limit of the read. With an earlier version, each command stays as it was, and the read and the graph then
+both have the larger width (measurement 17). Each command also stays as it was when `ffmpeg -version` fails or does not
+name its libavcodec. With a later version, the canvas can then still be too wide.
+
+Export Frame does not ask for the version. Its read has the option with each version (ADR 104), and its check of a slice
+does not have it. No command of the encoder has the option. FFmpeg 9.1 gave the same pictures with it and without it.
 
 **The ranges.** Each input of the source has a range. It starts 12 s in front of the seek point of the input, and it
 ends 12 s behind the last Out point. The read of the audio has the same 12 s (ADR 098). Ranges that overlap are one
@@ -409,4 +448,8 @@ So it could refuse a command with many paths in Chinese that Windows accepts, an
 - The preview does not change. On macOS, a window of an MPEG-TS stops at a change (measurement 13). A window of an FLV
   ends in front of the change (ADR 046), so the preview goes on there. (Changed on 2026-12-26, ADR 103: the preview of
   an MPEG-TS and of a Matroska file goes on too, and the one of most MP4 files in H.264.)
+- (Added on 2026-12-27.) With an FFmpeg before 7.1, an export of a source with a crop on the left stays as before
+  (measurement 17). It can show some columns that the stream hides. An export that joins an FLV with such a crop and
+  another source can fail. No measurement covers version 7.0. Its source has no crop in `ffmpeg` itself, as the one of
+  6.1.
 - The measurements cover no other version of FFmpeg, and not Windows.

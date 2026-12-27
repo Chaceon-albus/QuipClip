@@ -167,6 +167,14 @@ impl ReadTime {
         }
     }
 
+    /// The answer of `work`, and the time of the read as if `work` took none.
+    pub fn pausing<T>(self, work: impl FnOnce() -> T) -> (T, Self) {
+        let started = Instant::now();
+        let answer = work();
+        let deadline = self.deadline + started.elapsed();
+        (answer, Self { deadline, ..self })
+    }
+
     /// The time that is left.
     ///
     /// # Errors
@@ -203,9 +211,8 @@ pub struct FileRead<'a> {
     pub ranges: &'a [PictureRange],
     /// The time behind the last Out point of a range that its read goes on.
     pub behind: Rational,
-    /// True for the Export Frame command (ADR 104). Each size is then the one that the stream shows
-    /// ([`decoder_options`]). A range shows the first keyframe behind its last Out point only when it
-    /// holds no other one.
+    /// True for the Export Frame command (ADR 104). The second read, from the last Out point of a range
+    /// on, then comes only when the first one found no keyframe in that range.
     pub for_frame: bool,
     pub time: ReadTime,
 }
@@ -253,12 +260,15 @@ impl FileRead<'_> {
 /// A seek in an MPEG-TS needs no index, and an MP4 always has one. In another file, a seek can read
 /// the file from its start, so each range is one run.
 ///
+/// With `unaligned`, each size is the one that the stream shows ([`decoder_options`]).
+///
 /// # Errors
 ///
 /// [`ProbeError::Canceled`] when `cancel` stopped the read, and the first failure of a run.
 pub fn probe_file_pictures(
     ffprobe_path: &Path,
     read: &FileRead<'_>,
+    unaligned: bool,
     cancel: &AtomicBool,
 ) -> Result<Pictures, ProbeError> {
     let container_start = read.container_start().ok_or_else(unwritable)?;
@@ -277,7 +287,7 @@ pub fn probe_file_pictures(
     }
     let input = read.source.as_os_str();
     let stream_index = read.probe.video_stream_index;
-    let options = decoder_options(&read.probe.video_codec, read.for_frame);
+    let options = decoder_options(&read.probe.video_codec, unaligned);
     let changes = Changes::default();
     let run_all = |intervals: &[String]| {
         let jobs: Vec<_> = intervals.iter().map(|text| (input, &**text)).collect();
@@ -327,7 +337,7 @@ pub fn probe_file_pictures(
 
 /// The formats and the colors of the pictures of `inputs`: each input as FFmpeg reads it, and the time
 /// in seconds at which its read ends. Each read starts at the start of its input, so it needs no seek.
-/// The times of all inputs are on one timeline.
+/// The times of all inputs are on one timeline. `unaligned` is the one of [`probe_file_pictures`].
 ///
 /// # Errors
 ///
@@ -337,7 +347,7 @@ pub fn probe_input_pictures(
     ffprobe_path: &Path,
     inputs: &[(OsString, Rational)],
     stream_index: u32,
-    for_frame: bool,
+    unaligned: bool,
     time: ReadTime,
     cancel: &AtomicBool,
 ) -> Result<Pictures, ProbeError> {
@@ -353,7 +363,7 @@ pub fn probe_input_pictures(
         .collect();
     let changes = Changes::default();
     // No codec that an FLV mostly has needs the options that `decoder_options` gives for a codec.
-    let options = decoder_options("", for_frame);
+    let options = decoder_options("", unaligned);
     let found = run_jobs(
         ffprobe_path,
         &jobs,
@@ -669,12 +679,13 @@ struct Changes {
 ///
 /// A parameter set can crop the pictures on the left. ffprobe can then give some columns more than the
 /// stream shows, such as 712 for 704. With the flag `unaligned`, it gives the width that the stream
-/// shows. The filter graph of ffmpeg gets that width without a flag. So the read of an image has the
-/// flag (`for_frame`). The read of an export has none, as before ADR 104.
-fn decoder_options(codec: &str, for_frame: bool) -> &'static [&'static str] {
+/// shows. The read of an image has the flag. The read of an export must give the width that the filter
+/// graph gets, so the version of ffmpeg decides
+/// ([`crops_on_the_left`](crate::ffmpeg::export::new_graph::crops_on_the_left)).
+fn decoder_options(codec: &str, unaligned: bool) -> &'static [&'static str] {
     match codec {
         "mpeg1video" | "mpeg2video" | "mpeg4" => &["-skip_frame", "bidir", "-flags", "low_delay"],
-        _ if for_frame => &["-skip_frame", "nokey", "-flags", "unaligned"],
+        _ if unaligned => &["-skip_frame", "nokey", "-flags", "unaligned"],
         _ => &["-skip_frame", "nokey"],
     }
 }

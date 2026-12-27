@@ -37,8 +37,8 @@ use super::inputs::InputAssignment;
 use super::ExportPlan;
 use crate::app_cache::work::WorkDirectory;
 use crate::ffmpeg::capabilities::{
-    parse_version, stderr_tail, CommandOutcome, CommandStatus, StdoutCapture, PROBE_DETAIL_LIMIT,
-    STDOUT_CAPTURE_LIMIT,
+    parse_libavcodec_version, parse_version, stderr_tail, CommandOutcome, CommandStatus,
+    StdoutCapture, PROBE_DETAIL_LIMIT, STDOUT_CAPTURE_LIMIT,
 };
 use crate::ffmpeg::install::steps::{run_version, VersionRunner};
 use crate::ffmpeg::pictures::ReadTime;
@@ -62,16 +62,41 @@ pub fn keeps_the_colors(ffmpeg: &Path, stop: &AtomicBool) -> bool {
 
 /// [`keeps_the_colors`] with the runner of `ffmpeg -version`.
 fn keeps_the_colors_with(run: &VersionRunner<'_>, ffmpeg: &Path, stop: &AtomicBool) -> bool {
+    let version = version_text(run, ffmpeg, stop).and_then(|text| parse_version(&text));
+    version.is_some_and(|version| is_9_1(&version.version))
+}
+
+/// Whether the filter graph of `ffmpeg` gets the width that a stream shows when its parameter set crops
+/// the pictures on the left (ADR 101).
+///
+/// Since version 7.1, whose libavcodec is 61.19, the program itself crops each decoded picture. In an
+/// earlier one, the decoder crops, and it rounds the crop down for the alignment of the rows. The graph
+/// can then get some columns more than the stream shows, such as 712 for 704.
+///
+/// A program that does not end with success counts as an earlier one, and so does an answer behind a
+/// Stop. The caller reads the flag `stop`.
+#[must_use]
+pub fn crops_on_the_left(ffmpeg: &Path, stop: &AtomicBool) -> bool {
+    crops_on_the_left_with(&run_version, ffmpeg, stop)
+}
+
+/// [`crops_on_the_left`] with the runner of `ffmpeg -version`.
+fn crops_on_the_left_with(run: &VersionRunner<'_>, ffmpeg: &Path, stop: &AtomicBool) -> bool {
+    let version = version_text(run, ffmpeg, stop).and_then(|text| parse_libavcodec_version(&text));
+    version.is_some_and(|version| version >= [61, 19])
+}
+
+/// What `ffmpeg -version` prints, or `None` when it does not end with success in front of a Stop.
+fn version_text(run: &VersionRunner<'_>, ffmpeg: &Path, stop: &AtomicBool) -> Option<String> {
     // No process may start behind a Stop (ADR 050).
     if stop.load(Ordering::SeqCst) {
-        return false;
+        return None;
     }
-    let Ok(outcome) = run(ffmpeg, Some(stop)) else {
-        return false;
-    };
-    let version = parse_version(&String::from_utf8_lossy(&outcome.stdout));
-    matches!(outcome.status, CommandStatus::Exited { success: true, .. })
-        && version.is_some_and(|version| is_9_1(&version.version))
+    let outcome = run(ffmpeg, Some(stop)).ok()?;
+    let is_known = matches!(outcome.status, CommandStatus::Exited { success: true, .. });
+    // A Stop can come while the process ends.
+    (is_known && !stop.load(Ordering::SeqCst))
+        .then(|| String::from_utf8_lossy(&outcome.stdout).into_owned())
 }
 
 /// Whether `version`, as `ffmpeg -version` prints it, is the release 9.1 or a point release of it, as
@@ -735,12 +760,39 @@ mod tests {
                 Ok(CommandOutcome {
                     status,
                     stderr: Vec::new(),
-                    stdout: b"ffmpeg version 9.1 Copyright".to_vec(),
+                    stdout: b"ffmpeg version 9.1 Copyright\nlibavcodec 63. 24.100".to_vec(),
                 })
             };
             let stop = AtomicBool::new(false);
             let found = keeps_the_colors_with(run, Path::new("ffmpeg"), &stop);
             assert_eq!(found, wanted, "{status:?}");
+            let found = crops_on_the_left_with(run, Path::new("ffmpeg"), &stop);
+            assert_eq!(found, wanted, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn the_libavcodec_tells_whether_the_graph_gets_the_width_that_a_stream_shows() {
+        for (libavcodec, wanted) in [
+            ("libavcodec     60. 31.102 / 60. 31.102", false),
+            ("libavcodec     61.  3.100 / 61.  3.100", false),
+            ("libavcodec     61. 19.101 / 61. 19.101", true),
+            ("libavcodec     63. 24.100 / 63. 24.100", true),
+            ("", false),
+        ] {
+            let run: &VersionRunner<'_> = &|_, _| {
+                Ok(CommandOutcome {
+                    status: CommandStatus::Exited {
+                        success: true,
+                        code: Some(0),
+                    },
+                    stderr: Vec::new(),
+                    stdout: format!("ffmpeg version of-my-own\n{libavcodec}\n").into_bytes(),
+                })
+            };
+            let stop = AtomicBool::new(false);
+            let found = crops_on_the_left_with(run, Path::new("ffmpeg"), &stop);
+            assert_eq!(found, wanted, "{libavcodec}");
         }
     }
 
@@ -749,6 +801,26 @@ mod tests {
         let never: &VersionRunner<'_> = &|_, _| panic!("a process starts");
         let stop = AtomicBool::new(true);
         assert!(!keeps_the_colors_with(never, Path::new("ffmpeg"), &stop));
+        assert!(!crops_on_the_left_with(never, Path::new("ffmpeg"), &stop));
+    }
+
+    #[test]
+    fn a_version_behind_a_stop_does_not_count() {
+        let stop = AtomicBool::new(false);
+        let run: &VersionRunner<'_> = &|_, _| {
+            stop.store(true, Ordering::SeqCst);
+            Ok(CommandOutcome {
+                status: CommandStatus::Exited {
+                    success: true,
+                    code: Some(0),
+                },
+                stderr: Vec::new(),
+                stdout: b"ffmpeg version 9.1 Copyright\nlibavcodec 63. 24.100".to_vec(),
+            })
+        };
+        assert!(!keeps_the_colors_with(run, Path::new("ffmpeg"), &stop));
+        stop.store(false, Ordering::SeqCst);
+        assert!(!crops_on_the_left_with(run, Path::new("ffmpeg"), &stop));
     }
 
     /// The output of `framemd5` with these times and hashes for each stream.

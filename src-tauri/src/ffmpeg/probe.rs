@@ -1819,18 +1819,25 @@ pub struct SliceStart {
 /// starts after a change of the decoder configuration that no read has seen decodes with the
 /// configurations of the head, which are older. `input` is the input as FFmpeg reads it, such as a
 /// `concat:` input. One run reads both streams, so this check costs one process for each slice.
+///
+/// With `unaligned`, the width is the one that the stream shows, also when its parameter set crops the
+/// pictures on the left. Without it, the width can then be larger than the one of the probe.
 pub fn probe_slice_start(
     ffprobe_path: &Path,
     input: &OsStr,
     video_stream: u32,
     audio_stream: Option<u32>,
     packets: u32,
+    unaligned: bool,
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Result<SliceStart, ProbeError> {
     let interval = format!("%+#{packets}");
     let video = video_stream.to_string();
     let mut arguments = vec![OsStr::new("-v"), OsStr::new("error")];
+    if unaligned {
+        arguments.extend([OsStr::new("-flags"), OsStr::new("unaligned")]);
+    }
     if audio_stream.is_none() {
         arguments.extend([OsStr::new("-select_streams"), OsStr::new(&video)]);
     }

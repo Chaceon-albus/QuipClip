@@ -6,6 +6,7 @@
 use super::changed_audio::flac;
 use super::changed_size::{check, part, request_for, write_source, File, Output, Part, RATE};
 use super::*;
+use crate::ffmpeg::capabilities::parse_libavcodec_version;
 use crate::ffmpeg::export::inputs::ExportInput;
 use crate::ffmpeg::export::new_graph::{PICTURES_AHEAD, PICTURES_OF_A_SHORT_INPUT, PICTURES_READ};
 use std::sync::mpsc;
@@ -202,19 +203,14 @@ fn tools_for_the_question() -> Option<(PathBuf, PathBuf)> {
     (libavcodec_of(&tools.0)[0] >= 61).then_some(tools)
 }
 
-/// The major and the minor version of the libavcodec of `ffmpeg`. A build can have a version text of its
-/// own, but not another version of its libraries.
-fn libavcodec_of(ffmpeg: &Path) -> [u32; 2] {
+/// The major and the minor version of the libavcodec of `ffmpeg`.
+pub(super) fn libavcodec_of(ffmpeg: &Path) -> [u32; 2] {
     let output = crate::procutil::command_without_console(ffmpeg)
         .arg("-version")
         .output()
         .unwrap();
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut lines = text.lines();
-    let line = lines.find_map(|line| line.strip_prefix("libavcodec"));
-    let numbers = line.expect("FFmpeg names its libraries").split('.');
-    let numbers: Vec<_> = numbers.map_while(|one| one.trim().parse().ok()).collect();
-    numbers[..2].try_into().unwrap()
+    let version = parse_libavcodec_version(&String::from_utf8_lossy(&output.stdout));
+    version.expect("FFmpeg names its libraries")
 }
 
 /// Export a source whose second part has `pixel_format`, for an FFmpeg with the fault of a new graph. When

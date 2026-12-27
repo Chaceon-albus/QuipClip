@@ -6,6 +6,7 @@
 //! the sound is at its place, also when two pieces changed places.
 
 use super::changed_audio::{flac, Sound};
+use super::old_ffmpeg::{libavcodec_of, run_for_a_minute};
 use super::pictures::{can_keep_a_size, read_pictures, PictureReadRequest};
 use super::*;
 use crate::ffmpeg::export::SourceFit;
@@ -34,6 +35,8 @@ pub(in crate::commands) struct Part {
     pub(super) pixel_format: &'static str,
     /// More parameters of x264.
     pub(in crate::commands) x264: &'static str,
+    /// A filter behind the picture.
+    filter: &'static str,
 }
 
 pub(in crate::commands) const fn part(width: u32, height: u32, from: u32, to: u32) -> Part {
@@ -46,6 +49,7 @@ pub(in crate::commands) const fn part(width: u32, height: u32, from: u32, to: u3
         colors: "",
         pixel_format: "yuv420p",
         x264: "",
+        filter: "null",
     }
 }
 
@@ -157,10 +161,11 @@ fn joined_by_ffmpeg(ffmpeg: &Path, directory: &Path, parts: &[Part], owns: &[Pat
 fn write_part(ffmpeg: &Path, part: &Part, format: &str, path: &Path) {
     let picture = format!(
         "color=gray:s={}x{}:r={RATE},format=yuv420p,\
-         geq=lum='40+10*mod(floor((N+{})/pow(15,if(lt(Y,H/2),gte(X,W/2),2))),15)':cb=128:cr=128",
+         geq=lum='40+10*mod(floor((N+{})/pow(15,if(lt(Y,H/2),gte(X,W/2),2))),15)':cb=128:cr=128,{}",
         part.width,
         part.height,
-        part.from * RATE
+        part.from * RATE,
+        part.filter
     );
     // The encoder puts one frame in front of the audio, so the sound starts one frame late.
     let delay = 1_024.0 / f64::from(SAMPLE_RATE);
@@ -884,6 +889,248 @@ fn a_source_whose_parts_have_one_size_gets_no_fit() {
     }
 }
 
+/// The installed FFmpeg when its filter graph gets the width that a stream with a crop on the left shows.
+/// That is so since version 7.1, whose libavcodec is 61.19.
+fn tools_that_crop_on_the_left() -> Option<(PathBuf, PathBuf)> {
+    let tools = real_tools()?;
+    (libavcodec_of(&tools.0) >= [61, 19]).then_some(tools)
+}
+
+/// A parameter set can crop the pictures on the left. The export writes the columns that the stream shows,
+/// and it scales nothing.
+#[test]
+fn a_source_with_a_crop_on_the_left_exports_the_columns_that_it_shows() {
+    let Some(tools) = tools_that_crop_on_the_left() else {
+        return;
+    };
+    let pieces = [(2_000, 3_000), (19_000, 20_000)];
+    for (file, crop, x264) in [
+        (File::Ts, 2, "crop-rect=2,0,2,0"),
+        (File::Ts, 18, "crop-rect=18,0,18,0"),
+        (File::Ts, 8, "crop-rect=8,0,8,0"),
+        (File::Flv, 8, "crop-rect=8,0,8,0"),
+        (File::CopiedTo("mkv"), 8, "crop-rect=8,0,8,0"),
+        (File::CopiedTo("mp4"), 8, "crop-rect=8,0,8,0"),
+    ] {
+        let name = format!("{file:?}, {crop} columns");
+        let directory = TestDirectory::new();
+        let coded = Part {
+            x264,
+            ..part(160 + 2 * crop, 90, 1, 21)
+        };
+        let source = write_source(&tools.0, &directory.path, &[coded], file);
+        let (fit, output) = export(&tools, &directory, &source, &pieces);
+        assert_eq!(fit, None, "{name}");
+        let shown = [part(160, 90, 1, 21)];
+        check(&name, &output, &shown, &pieces, (160, 90));
+    }
+}
+
+/// The crop is on the left alone here, so columns at a wrong place would move the stripe.
+#[test]
+fn a_source_with_a_crop_on_the_left_alone_keeps_each_column_at_its_place() {
+    let Some(tools) = tools_that_crop_on_the_left() else {
+        return;
+    };
+    let directory = TestDirectory::new();
+    let coded = Part {
+        x264: "crop-rect=8,0,0,0",
+        filter: "drawbox=x=48:w=4:c=white:t=fill",
+        ..part(168, 90, 1, 5)
+    };
+    let source = write_source(&tools.0, &directory.path, &[coded], File::Ts);
+    let (_, output) = export(&tools, &directory, &source, &[(2_000, 4_000)]);
+    assert_eq!((output.width, output.height), (160, 90));
+    for picture in &output.pictures {
+        for row in picture.chunks(output.width) {
+            // The other lumas are 180 at most.
+            let stripe: Vec<_> = (0..output.width).filter(|&x| row[x] > 208).collect();
+            assert_eq!(stripe, [40, 41, 42, 43]);
+        }
+    }
+}
+
+/// FFmpeg before 7.1 gives the graph more columns than the stream shows. The export must then know them,
+/// because `concat` refuses pieces of two sizes. So this test runs with each version.
+#[test]
+fn a_source_with_a_crop_on_the_left_joins_one_of_the_size_that_it_shows() {
+    let Some(tools) = real_tools() else {
+        return;
+    };
+    let directory = TestDirectory::new();
+    let coded = Part {
+        x264: "crop-rect=8,0,8,0",
+        ..part(176, 90, 1, 5)
+    };
+    let sources = [("cropped", coded), ("plain", part(160, 90, 1, 5))].map(|(name, part)| {
+        let own = directory.path.join(name);
+        fs::create_dir(&own).unwrap();
+        write_source(&tools.0, &own, &[part], File::Ts)
+    });
+    let output = directory.path.join("output.mkv");
+    let request = real_request(
+        &tools.1,
+        &[&sources[0], &sources[1]],
+        &[(0, 2_000, 3_000), (1, 2_000, 3_000)],
+        flac(None, AudioChannels::Source),
+        ExportStreams::VideoAndAudio,
+        &output,
+    );
+    let stage = PreparationStageCell::default();
+    let prepared = real_preparation(&tools, &directory, &request, &stage);
+    assert_eq!(run_for_a_minute(prepared).unwrap(), 50);
+    let width = ffmpeg::probe_media(&tools.1, &output).unwrap().width;
+    if tools_that_crop_on_the_left().is_some() {
+        assert_eq!(width, 160);
+    }
+}
+
+/// The installed tools as programs that write their arguments to the file at the second path. This `ffmpeg`
+/// says that its libavcodec is `libavcodec`.
+#[cfg(unix)]
+pub(in crate::commands) fn logged_tools(
+    tools: &(PathBuf, PathBuf),
+    directory: &Path,
+    libavcodec: &str,
+) -> ((PathBuf, PathBuf), PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let log = directory.join("commands.log");
+    fs::write(&log, "").unwrap();
+    let version = format!("printf 'ffmpeg version 9.1\\nlibavcodec {libavcodec}\\n'; exit 0");
+    let write = |name: &str, real: &Path, first: &str| {
+        let program = directory.join(name);
+        let (log, real) = (log.display(), real.display());
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"{name} $*\" >> '{log}'\n{first}\nexec '{real}' \"$@\"\n"
+        );
+        fs::write(&program, script).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    };
+    let version = format!("case \"$*\" in -version) {version};; esac");
+    let ffmpeg = write("ffmpeg", &tools.0, &version);
+    ((ffmpeg, write("ffprobe", &tools.1, "")), log)
+}
+
+/// With an FFmpeg before 7.1, each command stays as it was before the flag `unaligned`.
+#[cfg(unix)]
+#[test]
+fn the_version_of_ffmpeg_decides_whether_an_export_reads_the_shown_width() {
+    let Some(tools) = real_tools() else {
+        return;
+    };
+    let cropped = |width: u32, height: u32, from: u32| Part {
+        x264: "crop-rect=8,0,8,0",
+        ..part(width, height, from, 21)
+    };
+    let parts = [part(160, 90, 1, 5), cropped(336, 180, 5)];
+    for (file, parts) in [
+        (File::Ts, &[cropped(176, 90, 1)][..]),
+        // The check of the slices, and the read through them.
+        (File::Flv, &[cropped(176, 90, 1)]),
+        (File::Flv, &parts),
+    ] {
+        for (libavcodec, shown) in [("60. 31.102", false), ("61. 19.101", true), ("?", false)] {
+            let name = format!("{file:?}, {} parts, {libavcodec}", parts.len());
+            let directory = TestDirectory::new();
+            let source = write_source(&tools.0, &directory.path, parts, file);
+            let (tools, log) = logged_tools(&tools, &directory.path, libavcodec);
+            let output = directory.path.join("output.mkv");
+            let pieces = [(4_000, 6_000), (19_000, 20_000)];
+            let prepared = prepared(&tools, &directory, &source, &pieces, &output);
+            let log = fs::read_to_string(log).unwrap();
+            let count = |text: &str| log.lines().filter(|line| line.contains(text)).count();
+            assert_eq!(count("ffmpeg -version"), 1, "{name}");
+            assert_eq!(count("-flags unaligned") > 0, shown, "{name}");
+            let planned = &prepared.plan.sources[0];
+            if parts.len() == 1 {
+                assert_eq!(planned.fit.is_none(), shown || file == File::Flv, "{name}");
+                let has_slices = planned.flv_input.is_some();
+                assert_eq!(has_slices, shown && file == File::Flv, "{name}");
+            }
+        }
+    }
+}
+
+/// The question costs one process, so only a read that needs the answer asks it.
+#[cfg(unix)]
+#[test]
+fn an_export_without_a_decode_of_h264_or_hevc_does_not_ask_for_the_version() {
+    let Some(tools) = real_tools() else {
+        return;
+    };
+    let directory = TestDirectory::new();
+    let (logged, log) = logged_tools(&tools, &directory.path, "61. 19.101");
+    for (name, encoder) in [("one-set.mp4", "libx264"), ("mpeg2.ts", "mpeg2video")] {
+        let source = directory.path.join(name);
+        let status = crate::procutil::command_without_console(&tools.0)
+            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+            .args(["testsrc2=s=160x90:r=25:d=6", "-c:v", encoder])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let output = directory.path.join("output.mkv");
+        let request = real_request(
+            &tools.1,
+            &[&source],
+            &[(0, 2_000, 4_000)],
+            flac(None, AudioChannels::Source),
+            ExportStreams::VideoOnly,
+            &output,
+        );
+        let stage = PreparationStageCell::default();
+        real_preparation(&logged, &directory, &request, &stage);
+        let log = fs::read_to_string(&log).unwrap();
+        assert!(log.contains(name), "{name}: {log}");
+        assert!(!log.contains("ffmpeg -version"), "{name}: {log}");
+    }
+}
+
+#[test]
+fn a_part_with_a_crop_on_the_left_gives_the_canvas_the_size_that_it_shows() {
+    let Some(tools) = tools_that_crop_on_the_left() else {
+        return;
+    };
+    let coded = Part {
+        x264: "crop-rect=8,0,8,0",
+        ..part(336, 180, 5, 21)
+    };
+    let shown = [part(160, 90, 1, 5), part(320, 180, 5, 21)];
+    let pieces = [(4_000, 6_000), (19_000, 20_000)];
+    for file in [
+        File::Ts,
+        File::Flv,
+        File::CopiedTo("mkv"),
+        File::CopiedTo("mp4"),
+    ] {
+        let directory = TestDirectory::new();
+        let source = write_source(&tools.0, &directory.path, &[shown[0], coded], file);
+        let (_, output) = export(&tools, &directory, &source, &pieces);
+        check(&format!("{file:?}"), &output, &shown, &pieces, (320, 180));
+    }
+}
+
+/// The first check of a slice compares the size of its picture with the one of the probe.
+#[test]
+fn an_flv_with_a_crop_on_the_left_keeps_its_slices() {
+    let Some(tools) = tools_that_crop_on_the_left() else {
+        return;
+    };
+    let directory = TestDirectory::new();
+    let coded = Part {
+        x264: "crop-rect=8,0,8,0",
+        ..part(176, 90, 1, 21)
+    };
+    let source = write_source(&tools.0, &directory.path, &[coded], File::Flv);
+    let output = directory.path.join("output.mkv");
+    let prepared = prepared(&tools, &directory, &source, &[(19_000, 20_000)], &output);
+    let slices = prepared.plan.sources[0].flv_input.as_ref();
+    assert_eq!(slices.map(|flv| flv.slices.len()), Some(1));
+}
+
 /// A graph that stays at a change can convert the pictures behind it through the pixel format or the
 /// color range of the first picture.
 #[test]
@@ -942,6 +1189,7 @@ fn answer_of(
         probe,
         inputs: &[vec![piece]],
         for_frame: false,
+        crops_on_the_left: &|| false,
         cancel,
         stage: &PreparationStageCell::default(),
     };

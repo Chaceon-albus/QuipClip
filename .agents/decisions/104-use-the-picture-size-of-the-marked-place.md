@@ -90,7 +90,8 @@ Four things differ from an export, because each image has a command of its own:
 - Each size is the one that the stream shows. A parameter set can crop the pictures on the left. ffprobe can then give
   some columns too many, such as 712 for a stream of 704. With the option `-flags unaligned`, it gives 704. The filter
   graph of ffmpeg gets 704 without an option. The read of an export does not have this option, because this record does
-  not change it.
+  not change it. (Changed on 2026-12-27: the graph gets 704 since FFmpeg 7.1. When a successful `ffmpeg -version` names
+  libavcodec 61.19 or later, the read of an export has the option too, see ADR 101.)
 - An FLV slice that passed its first check needs no proof of its head. FFmpeg decodes the image with the same head, so
   the read shows the pictures that FFmpeg decodes.
 
@@ -226,7 +227,9 @@ slot. So in each order, one of the two rules stops the read.
     keyframe.
   - A slice whose head is wrong can pass the first check when its pictures have the size of the probe.
 - A parameter set can crop the pictures on the left. An export and the dialog can then take a width that is some columns
-  too large, such as 712 for 704, as before this record. An image has the right width.
+  too large, such as 712 for 704, as before this record. An image has the right width. (Changed on 2026-12-27: when a
+  successful `ffmpeg -version` names libavcodec 61.19 or later, the export and the dialog have the right width too, see
+  ADR 101.)
 - A part can have one keyframe, and then the times of the recorder start again behind the part before. This looks like
   open groups, so the start of that part goes down too far.
 - The numbers of the reads come from the clock of the computer. When the clock goes back and the page then loads again,
