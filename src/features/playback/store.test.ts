@@ -9161,6 +9161,84 @@ describe("Playback Store & PTS Presentation Engine", () => {
         expect(video.currentTime).toBeCloseTo(14.358, 9);
       });
 
+      describe("with the real frame starts of the controller", () => {
+        /** The place where the repair of a seek to `target` lands. */
+        function repaired(target: number, starts: number[], moved = false): number {
+          const store = createPlaybackStore();
+          const video = attachWithMetadata(store);
+          store.getState().syncFrameTable(flvKey, video, { frameStarts: () => starts });
+          store.getState().seekApproximate(target);
+          if (moved) {
+            video.currentTime = target + 2;
+            video.seeking = false;
+          }
+          store.getState().repairSeek(flvKey, video, target);
+          return video.currentTime;
+        }
+
+        it("goes to the other side when the nominal side leaves the frame", () => {
+          // The nominal frame holds 64.52 to 64.56 s. A gap moved the real frames off that grid.
+          expect(repaired(64.555, [64.515, 64.555, 64.595])).toBeCloseTo(64.558, 9);
+          expect(repaired(64.533, [64.495, 64.535, 64.575])).toBeCloseTo(64.53, 9);
+        });
+
+        it("does so too when WebKit moved the position itself", () => {
+          expect(repaired(14.358, [14.318, 14.358, 14.398], true)).toBeCloseTo(
+            14.361,
+            9,
+          );
+        });
+
+        it("keeps the nominal side where the starts do not show that it leaves the frame", () => {
+          expect(repaired(64.555, [64.54, 64.58])).toBeCloseTo(64.552, 9);
+          expect(repaired(64.555, [])).toBeCloseTo(64.552, 9);
+          // The starts end in front of the target.
+          expect(repaired(64.555, [10, 10.04])).toBeCloseTo(64.552, 9);
+        });
+
+        it("keeps the nominal side when neither side is safe", () => {
+          expect(repaired(64.555, [64.553, 64.555, 64.557])).toBeCloseTo(64.552, 9);
+        });
+
+        it("keeps the nominal side when its data is not in the buffered ranges yet", () => {
+          const store = createPlaybackStore();
+          const video = attachWithMetadata(
+            store,
+            Object.assign(createFakeVideo({ duration: 240 }), {
+              buffered: { length: 1, start: () => 60, end: () => 64.534 },
+            }),
+          );
+          store.getState().syncFrameTable(flvKey, video, { frameStarts: () => [64.5] });
+          store.getState().seekApproximate(64.533);
+          store.getState().repairSeek(flvKey, video, 64.533);
+          expect(video.currentTime).toBeCloseTo(64.536, 9);
+        });
+
+        it("repairs a frame too short for the nominal grid where the starts show room", () => {
+          const fast = {
+            ...flvSource,
+            avgFrameRate: { n: 100, d: 1 },
+            rFrameRate: { n: 100, d: 1 },
+          };
+          const key = getSourceRevisionKey(fast);
+          const store = createPlaybackStore();
+          const video = attachWithMetadata(
+            store,
+            createFakeVideo({ duration: 240 }),
+            fast,
+          );
+          store.getState().seekApproximate(10.005);
+          const sets = video.currentTimeSets;
+          store.getState().repairSeek(key, video, 10.005);
+          expect(video.currentTimeSets).toBe(sets);
+          store
+            .getState()
+            .syncFrameTable(key, video, { frameStarts: () => [10, 10.01, 10.02] });
+          store.getState().repairSeek(key, video, 10.005);
+          expect(video.currentTime).toBeCloseTo(10.008, 9);
+        });
+      });
+
       it("repairs a scrub sample with one fastSeek", () => {
         const store = createPlaybackStore();
         const video = attachWithMetadata(

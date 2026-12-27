@@ -126,13 +126,13 @@ const STARVING_SEEK_KEEP_AHEAD_SECONDS = 10;
 /**
  * How far from its target `repairSeek` seeks. WKWebView ignores a seek 1 ms away from the
  * position and honors one 3 ms away (ADR 046, measurement 26). It hangs, though, on a seek back
- * to the target of a seek that it did not end, so the element stays 3 ms from the target, toward
- * the middle of its nominal frame.
+ * to the target of a seek that it did not end, so the element stays 3 ms from the target.
  */
 export const SEEK_REPAIR_OFFSET_SECONDS = 0.003;
 
 /**
- * The offset of the seek of `repairSeek`, or null when the frame is too short for one.
+ * The offset of a repair by the nominal frame grid, or null when the nominal frame is too short
+ * for one.
  *
  * On an exact frame grid (hasExactFrameGrid) the seek goes 3 ms toward the middle of the nominal
  * frame that holds the target, `elapsed` seconds after the frame of `videoStartPts`, so it stays
@@ -1086,9 +1086,10 @@ export function createPlaybackStore(
     };
 
     /**
-     * The offset of the late repair of a seek to `mediaTime` (repairSeek), or null when its frame
-     * is too short for one (ADR 046). The frame grid needs the calibration, so without it the
-     * repair goes after the target, or before it when no video follows the target (repairOffset).
+     * The offset that the nominal grid gives to a repair of a seek to `mediaTime`, or null when
+     * the nominal frame is too short for one (ADR 046). The frame grid needs the calibration, so
+     * without it the repair goes after the target, or before it when no video follows the target
+     * (repairOffset).
      */
     const preferredRepairOffset = (
       mediaTime: number,
@@ -1110,13 +1111,13 @@ export function createPlaybackStore(
      * The offset of the repair of a seek to `mediaTime` that WebKit did not end
      * (repairStalledSeek), or null when no seek 3 ms away is safe now (ADR 046, measurement 30).
      *
-     * A source that plays through a MediaSource has two rules more than the late repair. The
+     * A source that plays through a MediaSource has two rules more than the nominal grid. The
      * landing must lie in the buffered ranges: in a hole the element waits, and the page moves a
      * paused element across the hole. It must also stay in the frame of the target by the real
      * frame starts of the controller (staysInFrame), which off the grid can lie less than 3 ms
-     * after the target. The side that the late repair prefers comes first, and the other side
-     * when the first one breaks a rule. Where the late repair finds the nominal frame too short,
-     * a side counts only when the frame starts show both ends of the real frame.
+     * after the target. The side of the nominal grid comes first, and the other side when the
+     * first one breaks a rule. Where the nominal frame is too short, a side counts only when the
+     * frame starts show both ends of the real frame.
      */
     const safeRepairOffset = (
       element: PlaybackMediaElement,
@@ -1144,6 +1145,27 @@ export function createPlaybackStore(
         }
       }
       return null;
+    };
+
+    /**
+     * The offset of the late repair of a seek to `mediaTime` (repairSeek), or null when its frame
+     * is too short for one (ADR 046).
+     *
+     * The side of the nominal grid stays until the frame starts show that it leaves the frame of
+     * the target, as after a gap that moved the frames off the grid. The safe side then replaces
+     * it. With no safe side, the nominal one stays. It can show a frame beside the target, but a
+     * seek with no repair can show a frame seconds away, or never end (measurement 26).
+     */
+    const lateRepairOffset = (
+      element: PlaybackMediaElement,
+      mediaTime: number,
+      videoAfter: boolean,
+    ): number | null => {
+      const nominal = preferredRepairOffset(mediaTime, videoAfter);
+      const starts = frameTable?.frameStarts() ?? [];
+      return nominal !== null && staysInFrame(starts, mediaTime, mediaTime + nominal)
+        ? nominal
+        : (safeRepairOffset(element, mediaTime, videoAfter) ?? nominal);
     };
 
     /**
@@ -5155,9 +5177,9 @@ export function createPlaybackStore(
         // keyframe, so one fastSeek repairs it. After WebKit moved the element, a seek back to
         // the target itself sometimes ended at once with no new frame (ADR 046, measurement 26),
         // so that repair goes 3 ms from the target too.
-        const offset = preferredRepairOffset(mediaTime, videoAfter);
+        const offset = lateRepairOffset(element, mediaTime, videoAfter);
         if (atTarget && offset === null) {
-          // A frame of 6 ms and four ticks or less holds no seek 3 ms from its target.
+          // The nominal frame holds no seek 3 ms from its target, and the frame starts show none.
           return;
         }
         sendRepair(element, mediaTime, offset);

@@ -293,6 +293,13 @@ One more file is 1920x1080 at 14 Mbit/s with a GOP of 10 s.
     - With the rule of "The media timeline and the calibration", the steps showed each frame of
       these files. They also showed each frame over the end of a window and up to the end of a
       file.
+33. (Added on 2026-12-26.) The same page opened copies of an FLV and a Matroska file with a gap of
+    25 ms in the timestamps of both tracks at 30 s. ffprobe still gave 30/1 for both frame rates. In
+    each file, 10 of 10 exact seeks to the start of a frame outside the buffered data ended one frame
+    early. In copies with a gap of 9 ms, 20 of 20 were right. With the frame starts in the late
+    repair of "Seeks", 40 of 40 are right in these files. In ten files without a gap, 46 of 46 are
+    right. In some of these seeks, the element first showed an earlier frame for a moment, as it did
+    before. The right frame came 215 to 248 ms after the seek.
 
 ## Decision
 
@@ -660,6 +667,23 @@ late seek costs one more seek on macOS, a decode from the keyframe. A seek that 
 1 s to decode is repaired during its decode and decodes again. WebView2 does not need the
 repair, and Windows does not do it.
 
+(Added on 2026-12-26, measurement 33.) The nominal grid alone can give the wrong side. After a gap in
+the timestamps, the frames of a recording can start anywhere in the nominal frames. ffprobe can still
+give one constant rate for it. The repair of a seek to the start of a frame then went 3 ms before that
+start, and it showed the frame before. So the repair now also reads the frame starts of the page (see
+"The media timeline and the calibration"):
+
+- The side above stays while its landing lies in the frame of the target by these starts. It also
+  stays where they do not know that frame.
+- Otherwise the repair takes the side that is safe by the two rules of the next repair below.
+- When neither side is safe, the side above stays. The landing is 3 ms from the target, so it can
+  show a frame beside it. Without a repair, the seek can show a frame seconds away, or never end
+  (measurement 26).
+- Where the grid gives no side, because the nominal frame is too short for a seek 3 ms away, the
+  store tries both sides and takes the first safe one. The starts must then show both ends of the
+  frame of the target. When no side is safe, an element that stands at the target gets no repair.
+  After WebKit moved the element, the store then seeks to the target itself.
+
 (Added with measurement 30.) In WKWebView, a seek into buffered data can also never end. The
 store then queues every later seek behind it, and only a play moves the preview again. So on
 macOS the page also watches each seek whose target lies in the buffered ranges when the seek
@@ -690,7 +714,7 @@ again. A step that waits in the queue stops that decode. This repair also runs f
 keeps a playback running, and the late repair does not. A seek that waits for a window does not
 take this path: the late repair above serves it.
 
-The repair of such a seek starts from the side that the late repair would take, and it then
+The repair of such a seek starts from the side that the late repair takes first, and it then
 tries the other side. A side is safe only when it obeys two rules:
 
 - The landing lies in the buffered ranges. In a hole the element waits, and the page moves a
@@ -705,7 +729,8 @@ tries the other side. A side is safe only when it obeys two rules:
 Where the late repair finds the nominal frame too short for a seek 3 ms away, the real frame can
 still hold one. The repair then takes the side after the target first, or the side before it
 when no data follows the target. A side is safe there only when the frame starts also show both
-ends of the frame of the target. The late repair keeps its own rules above.
+ends of the frame of the target. (Changed on 2026-12-26.) The late repair now uses these rules too,
+where the frame starts show that its first side is wrong.
 
 Two cases keep a seek that WebKit does not end until the next request of the user, which then
 starts at the next ask. The review of the change found them, and no test in WKWebView measured
