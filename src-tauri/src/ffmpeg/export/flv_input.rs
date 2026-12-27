@@ -668,6 +668,7 @@ mod tests {
         RecordingOptions, TestDirectory, MONO_44K, STEREO_48K,
     };
     use std::fs;
+    use std::path::MAIN_SEPARATOR;
 
     fn seconds(millis: i64) -> Rational {
         Rational::new(millis, 1000).unwrap()
@@ -1041,12 +1042,17 @@ mod tests {
         let work = Path::new("/cache/export-1-0");
         assert_eq!(late.head_path(work), Path::new("/cache/export-1-0/h0.flv"));
         assert_eq!(head_name(12), "h12.flv");
-        // A read of preparation names the head by its full path.
-        assert_eq!(
-            input.preparation_url(late, work, source),
-            "concat:/cache/export-1-0/h0.flv|subfile,,start,159993740,end,212906689,,:\
-             /media/live 1.flv"
-        );
+        // A read of preparation names the head by its full path. The separator in front of the name
+        // is the one of the system, so it is `\` on Windows.
+        for work in ["/cache/export-1-0", r"C:\Cache\export-1-0"] {
+            assert_eq!(
+                input.preparation_url(late, Path::new(work), source),
+                format!(
+                    "concat:{work}{MAIN_SEPARATOR}h0.flv|subfile,,start,159993740,end,212906689,,:\
+                     /media/live 1.flv"
+                )
+            );
+        }
     }
 
     #[test]
