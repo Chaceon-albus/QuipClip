@@ -102,6 +102,18 @@ function readUint64(data: DataView, offset: number): number {
   return Number(value);
 }
 
+/**
+ * Reads a 64-bit decode time, which must be a safe integer. FFmpeg writes a time below 0 as a signed
+ * value, as at the start of a Matroska file with B-frames.
+ */
+function readDecodeTime(data: DataView, offset: number): number {
+  const value = Number(data.getBigInt64(offset));
+  if (!Number.isSafeInteger(value)) {
+    throw new Fmp4Error("A decode time is too large.");
+  }
+  return value;
+}
+
 /** The boxes between `start` and `end` of `bytes`. */
 function children(bytes: Uint8Array, start: number, end: number): ChildBox[] {
   const data = view(bytes);
@@ -435,7 +447,7 @@ export function parseFragments(
     let decodeTime: number;
     if (tfdtVersion === 1) {
       requireBody(tfdt, 12);
-      decodeTime = readUint64(data, tfdt.start + 4);
+      decodeTime = readDecodeTime(data, tfdt.start + 4);
     } else {
       decodeTime = data.getUint32(tfdt.start + 4);
     }

@@ -154,6 +154,8 @@ export interface TestVideoRun {
   readonly sync?: boolean;
   /** The composition offset of the first sample. */
   readonly offset?: number;
+  /** The composition offset of each sample, in place of `offset`. */
+  readonly offsets?: readonly number[];
 }
 
 /** The audio part of a test fragment. */
@@ -172,7 +174,8 @@ export function fragment(video: TestVideoRun, audio?: TestAudioRun): Uint8Array 
   const count = video.count ?? 1;
   const samples: Uint8Array[] = [];
   for (let index = 0; index < count; index++) {
-    samples.push(u32(100), u32(index === 0 ? (video.offset ?? 0) : 0));
+    const offset = index === 0 ? (video.offset ?? 0) : 0;
+    samples.push(u32(100), u32(video.offsets?.[index] ?? offset));
   }
   const videoTraf = box(
     "traf",

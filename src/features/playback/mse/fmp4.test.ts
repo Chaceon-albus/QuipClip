@@ -248,6 +248,30 @@ describe("parseFragments", () => {
     ]);
   });
 
+  it("reads a decode time below 0", () => {
+    const moof = (time: Uint8Array) =>
+      box(
+        "moof",
+        box(
+          "traf",
+          box("tfhd", full(0, 0), u32(1)),
+          box("tfdt", full(1, 0), time),
+          box("trun", full(0, 0x800), u32(1), u32(1072)),
+        ),
+      );
+    const [first] = parseFragments(moof(u64(-1072)));
+    expect(first?.decodeTime).toBe(-1072);
+    expect(first?.presentationTime).toBe(0);
+    for (const time of [2 ** 53, -(2 ** 53)]) {
+      expect(() => parseFragments(moof(u64(time)))).toThrow(Fmp4Error);
+    }
+  });
+
+  it("refuses a box size with the highest bit", () => {
+    const inner = concat(u32(1), ascii("traf"), u64(-16), new Uint8Array(16));
+    expect(() => parseFragments(box("moof", inner))).toThrow("too large");
+  });
+
   it("takes the defaults of the tfhd, then of the trex", () => {
     const tracks = parseMovie(
       box(

@@ -532,6 +532,14 @@ frame callback must report the media time of that frame within half a frame inte
 for the attachment, and the store logs both values. A reload attaches a new element, which the
 check covers again.
 
+(Changed on 2026-12-26.) FFmpeg writes the decode time in a `tfdt` as a signed number. A Matroska
+file with B-frames starts with decode times below 0. The page read them as unsigned numbers and
+refused them as too large, so it did not know the first fragment of such a window. The self-check
+then failed, and no exact seek worked in that attachment. The page now reads signed numbers.
+
+The browser drops a keyframe in front of the media time 0, and the frames behind it up to the next
+keyframe. So the first keyframe at or after 0 counts as the first frame of the window.
+
 A play or a seek before the first frame callback can make that callback name another frame,
 so the check does not run. A playing element reports only the latest frame since the last
 callback. This holds for a play that the store did not start, such as from a media key. An exact

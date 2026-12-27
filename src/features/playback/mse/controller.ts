@@ -316,7 +316,9 @@ interface ActiveWindow {
   /** The bytes before the `moov` of the window. */
   held: Uint8Array<ArrayBuffer>[];
   initDone: boolean;
-  /** The media time of the first video sample, from the first `moof`. */
+  /** True while the browser drops the video, up to the first keyframe at or after 0. */
+  dropsVideo: boolean;
+  /** The media time of the first video sample that the browser keeps, from its `moof`. */
   firstVideoTime: number | null;
   /** The media time of the first video sample of the last `moof`. */
   lastVideoTime: number | null;
@@ -1091,6 +1093,7 @@ export function createMseController(
       tracks: [],
       held: [],
       initDone: false,
+      dropsVideo: false,
       firstVideoTime: null,
       lastVideoTime: null,
       videoEnd: null,
@@ -1440,6 +1443,13 @@ export function createMseController(
       fragment.duration === null
         ? time
         : mediaTimeOf(fragment.presentationTime + fragment.duration, track);
+    // The browser drops a keyframe in front of 0, and the frames behind it up to the next keyframe.
+    window.dropsVideo =
+      window.firstVideoTime === null &&
+      (time < 0 || (window.dropsVideo && fragment.sync !== true));
+    if (window.dropsVideo) {
+      return;
+    }
     if (window.firstVideoTime === null && !takeFirstFragment(window, time)) {
       return;
     }

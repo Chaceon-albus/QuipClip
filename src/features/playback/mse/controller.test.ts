@@ -121,6 +121,8 @@ class FakeSourceBuffer implements MseSourceBuffer {
   types: string[] = [];
   quotaErrors = 0;
   log: string[] = [];
+  /** True from a video fragment in front of 0 up to the next keyframe. A browser drops both. */
+  private drops = false;
   private scanner = new Fmp4Scanner();
   private tracks: Fmp4Track[] = [];
   private listeners = new Set<() => void>();
@@ -160,7 +162,10 @@ class FakeSourceBuffer implements MseSourceBuffer {
               item.presentationTime / track.timescale + this.timestampOffset;
             const end = start + item.duration / track.timescale;
             if (track.kind === "video") {
-              this.video = addRange(this.video, start, end);
+              this.drops = start < 0 || (this.drops && item.sync !== true);
+              if (!this.drops) {
+                this.video = addRange(this.video, start, end);
+              }
             } else {
               this.audio = addRange(this.audio, start, end);
             }
@@ -634,6 +639,35 @@ describe("createMseController", () => {
     it("asks for a seek over a gap before the first frame", () => {
       const { events } = playing(0.08, 30);
       expect(gapSeeks(events)).toEqual([0.08]);
+    });
+
+    it("takes the first keyframe at or after 0 as the first frame", () => {
+      // The browser drops the first keyframe and the frames up to the keyframe at 2 s.
+      for (const [first, seconds] of [
+        [-0.2, 2.2],
+        [-1 / VIDEO_TIMESCALE, 2],
+      ] as const) {
+        const start = concat(media(first, seconds), media(2, 28));
+        const { element, mediaSource, last, windows, buffer, events } = setup();
+        mediaSource.open();
+        last().send(concat(init(), start));
+        buffer().drain();
+        expect(events.onExpectedFirstFrame.mock.calls).toEqual([[2]]);
+        expect(gapSeeks(events)).toEqual([2]);
+
+        // Home, while that frame is buffered, and again when a new window has to deliver it.
+        element.seek(20);
+        element.seek(0);
+        expect(windows).toHaveLength(1);
+        expect(gapSeeks(events)).toEqual([2, 2]);
+        element.seek(100);
+        element.seek(0);
+        buffer().drain();
+        expect(windows).toHaveLength(3);
+        last().send(concat(init(), start));
+        buffer().drain();
+        expect(gapSeeks(events)).toEqual([2, 2, 2]);
+      }
     });
 
     it("reads the gap from the video, not from the later start of the audio", () => {
@@ -1666,6 +1700,43 @@ describe("createMseController", () => {
       formatStartTime: { n: 9, d: 1 },
       pcm: false,
     };
+
+    it("knows each frame of a window that starts with decode times below 0", () => {
+      const { mediaSource, last, buffer, controller, events } = setup({
+        source: {
+          container: "matroska",
+          formatStartTime: { n: -23, d: 1000 },
+          videoStartSeconds: 0,
+          pcm: false,
+        },
+      });
+      mediaSource.open();
+      // Two groups I P B B, whose first pictures show two frames after their decode time.
+      const group = (frame: number, sync: boolean) =>
+        fragment(
+          {
+            id: 1,
+            decodeTime: (frame - 2) * FRAME_TICKS,
+            duration: FRAME_TICKS,
+            count: 4,
+            sync,
+            offsets: [2, 4, 1, 1].map((frames) => frames * FRAME_TICKS),
+          },
+          {
+            id: 2,
+            decodeTime: Math.round((frame / 25) * AUDIO_TIMESCALE) - AAC_TICKS,
+            duration: AAC_TICKS,
+            count: 9,
+          },
+        );
+      const mdat = box("mdat", new Uint8Array(64));
+      last().send(concat(init(), group(0, true), mdat, group(4, false), mdat));
+      buffer().drain();
+      expect(events.onExpectedFirstFrame.mock.calls).toEqual([[0]]);
+      expect(controller.frameStarts().map((time) => Math.round(time * 25))).toEqual([
+        0, 1, 2, 3, 4, 5, 6, 7,
+      ]);
+    });
 
     it("names the audio stream of the source by its absolute index", () => {
       // The preferred stream of the file is its second audio stream (ADR 070).
