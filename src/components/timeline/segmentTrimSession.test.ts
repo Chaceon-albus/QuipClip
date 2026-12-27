@@ -10,6 +10,7 @@ import {
   type PlaybackSource,
   type PlaybackStore,
 } from "@/features/playback";
+import { aimed } from "@/features/playback/seekTestSupport";
 import type { ImportMediaResult } from "@/features/media/types";
 import { createSequencePlayback } from "@/features/sequence";
 import type { TimelineStore } from "@/features/timeline";
@@ -1043,7 +1044,7 @@ describe("segmentTrimSession: a trim on the grid of a clip (ADR 052)", () => {
     expect(h.segmentA()).toEqual({ inPts: "90000", outPts: "900000" });
     expect(h.session.getNoticeCount()).toBe(0);
     expect(h.session.getView()).toBeNull();
-    expect(lastSeek(h)).toBeCloseTo(899_999 / 90_000, 9);
+    expect(lastSeek(h)).toBeCloseTo(aimed(899_999 / 90_000), 9);
     h.present(9.96);
     expect(h.playback.getState().seekTargetSeconds).toBeNull();
   });
@@ -1059,7 +1060,7 @@ describe("segmentTrimSession: a trim on the grid of a clip (ADR 052)", () => {
       sequence: h.sequence,
     });
     h.session.abandon({ pts: pts("900000"), snap: null, writesAtOnce: true });
-    expect(lastSeek(h)).toBeCloseTo(899_999 / 90_000, 9);
+    expect(lastSeek(h)).toBeCloseTo(aimed(899_999 / 90_000), 9);
   });
 
   it("starts no trim on the grid of a clip without a seek to the frames of a clip", () => {

@@ -1,7 +1,9 @@
-//! Whether the pictures of an H.264 MP4 change their size or their bit depth (ADR 103).
+//! What the import reads from an MP4 for the web view of macOS, which plays the file itself: whether the
+//! pictures of an H.264 MP4 change their size or their bit depth (ADR 103), and the media time of the
+//! first picture behind hidden ones (ADR 107).
 //!
-//! On macOS the web view plays an MP4 itself, and it stops at such a change. The import looks for
-//! one, and the preview then plays the file through remux windows.
+//! The web view stops at such a change. The import looks for one, and the preview then plays the file
+//! through remux windows.
 //!
 //! The sample tables of the file name its keyframes, so nothing here scans the file. New parameter
 //! sets come in a sample entry of their own, as in a copy of an FLV, or in the keyframes, as in a copy
@@ -22,11 +24,15 @@ use crate::ffmpeg::{AudioProbe, MediaProbe};
 use crate::time::{pts_seconds, Pts, Rational};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-/// How long an import waits for the check.
+/// The largest integer that JavaScript holds exactly. The page refuses a larger one.
+const JAVASCRIPT_MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
+
+/// How long an import waits for the facts.
 pub const CHECK_WAIT: Duration = Duration::from_secs(2);
 /// The most milliseconds that the audio can start behind the video in a file for the windows. WebKit
 /// starts no playback when its buffer starts more than 1 s behind the position, and the buffer has only
@@ -53,16 +59,24 @@ struct Sample {
     size: u32,
 }
 
-/// True when the web view of macOS cannot play the MP4 or MOV at `path` over a change of its H.264
-/// pictures, and the windows can. False for each other file, and also when the check fails or takes
-/// longer than `wait`, with one line in the log.
-pub fn changes_picture(ffmpeg: &Path, path: &Path, probe: &MediaProbe, wait: Duration) -> bool {
-    if probe.video_codec != "h264" || !probe.format_names.iter().any(|name| name == "mov") {
-        return false;
+/// The facts about one file. The default is right for a file that says nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Facts {
+    /// True when the web view of macOS cannot play the file over a change of its H.264 pictures, and
+    /// the windows can.
+    pub changes_picture: bool,
+    /// The media time of the first picture that the edit list shows, when it hides pictures in front of
+    /// it ([`first_picture`]).
+    pub first_picture: Option<Rational>,
+}
+
+/// The facts about the MP4 or MOV at `path`. A file that takes longer than `wait` gives none. The log
+/// gets one line when the check for a change of the pictures fails.
+pub fn read_facts(ffmpeg: &Path, path: &Path, probe: &MediaProbe, wait: Duration) -> Facts {
+    if !probe.format_names.iter().any(|name| name == "mov") {
+        return Facts::default();
     }
-    if !suits_windows(probe) {
-        return false;
-    }
+    let checks_change = probe.video_codec == "h264" && suits_windows(probe);
     let (ffmpeg, path) = (ffmpeg.to_path_buf(), path.to_path_buf());
     let stream = probe.video_stream_index as usize;
     let answer = within(wait, move |handle| {
@@ -70,16 +84,24 @@ pub fn changes_picture(ffmpeg: &Path, path: &Path, probe: &MediaProbe, wait: Dur
             let output = write_header(&ffmpeg, false, keyframe, handle, wait)?;
             format_of(&output)
         };
-        let file = File::open(path).ok()?;
-        look(file, stream, &mut ask, &|| handle.is_canceled())
+        let stopped = || handle.is_canceled();
+        let mut file = File::open(path).ok()?;
+        let moov = read_movie(&mut file, &stopped)?;
+        let first_picture = first_picture(&moov, stream);
+        let change = checks_change.then(|| look(file, &moov, stream, &mut ask, &stopped));
+        Some((first_picture, change.flatten()))
     });
-    answer.unwrap_or_else(|| {
+    let (first_picture, change) = answer.unwrap_or_default();
+    if checks_change && change.is_none() {
         eprintln!(
             "preview: an MP4 could not be checked for a change of its pictures, so the web view plays \
              it alone"
         );
-        false
-    })
+    }
+    Facts {
+        changes_picture: change == Some(true),
+        first_picture,
+    }
 }
 
 /// False for a file that the web view shows better alone, also when its pictures change. The windows do
@@ -105,10 +127,10 @@ fn goes_with_video(audio: &AudioProbe, probe: &MediaProbe) -> Option<bool> {
 
 /// The answer of `work`, or `None` when it does not come within `wait`. The work has a thread of its
 /// own, and at the end of `wait` its handle stops it together with its process.
-fn within(
+fn within<T: Send + 'static>(
     wait: Duration,
-    work: impl FnOnce(&Arc<WindowHandle>) -> Option<bool> + Send + 'static,
-) -> Option<bool> {
+    work: impl FnOnce(&Arc<WindowHandle>) -> Option<T> + Send + 'static,
+) -> Option<T> {
     let handle = Arc::new(WindowHandle::new(0, Lane::Video, Arc::default()));
     let of_work = handle.clone();
     let (sender, receiver) = mpsc::channel();
@@ -122,39 +144,132 @@ fn within(
     answer
 }
 
+/// The media time in seconds of the first picture that the edit list of the stream `stream` shows, when
+/// the list hides pictures in front of it. FFmpeg writes such a file for `-ss` with `-c copy`.
+///
+/// The web view counts its media time from the start of the list. The edit starts at the cut, and the
+/// cut can lie inside of a picture. The first picture is the one that starts at the cut or behind it.
+/// FFmpeg hides the other ones and gives this one the first PTS.
+///
+/// The list must have one edit with media, at the normal rate, with or without empty ones in front.
+/// `None` for each other list, and for tables that do not fit together.
+fn first_picture(moov: &[u8], stream: usize) -> Option<Rational> {
+    let movie = find(moov, 0..moov.len(), &[b"moov"])?;
+    let trak = tracks(moov, movie).nth(stream)?;
+    let list = &moov[find(moov, trak.body(), &[b"edts", b"elst"])?.body()];
+    let wide = list.first()? == &1;
+    let (mut empty, mut cut) = (0_u64, None);
+    for index in 0..u32_at(list, 4)? as usize {
+        let (length, media_time, rate) = if wide {
+            let at = 8 + 20 * index;
+            let media_time = u64_at(list, at + 8)?.cast_signed();
+            (u64_at(list, at)?, media_time, u32_at(list, at + 16)?)
+        } else {
+            let at = 8 + 12 * index;
+            let media_time = u32_at(list, at + 4)?.cast_signed();
+            (
+                u32_at(list, at)?.into(),
+                media_time.into(),
+                u32_at(list, at + 8)?,
+            )
+        };
+        match (cut, media_time) {
+            (None, -1) => empty = empty.checked_add(length)?,
+            (None, 0..) if rate == 1 << 16 => cut = Some(media_time),
+            _ => return None,
+        }
+    }
+    let cut = cut?;
+
+    let stbl = find(moov, trak.body(), &[b"mdia", b"minf", b"stbl"])?;
+    let table = |kind: &[u8; 4]| Some(&moov[find(moov, stbl.body(), &[kind])?.body()]);
+    let count = u32_at(table(b"stsz")?, 8)?;
+    if count > MOST_SAMPLES {
+        return None;
+    }
+    let lengths = by_sample(table(b"stts")?, count)?;
+    // Without this table, each picture shows when it is decoded.
+    let mut shifts = match table(b"ctts") {
+        Some(shifts) => Some(by_sample(shifts, count)?),
+        None => None,
+    };
+    let (mut decoded_at, mut hides, mut first) = (0_i64, false, None);
+    for length in lengths {
+        let shift = match &mut shifts {
+            // FFmpeg reads this number with a sign in both versions of the table.
+            Some(shifts) => shifts.next()?.cast_signed(),
+            None => 0,
+        };
+        let shown_at = decoded_at + i64::from(shift);
+        if shown_at < cut {
+            hides = true;
+        } else if first.is_none_or(|first| shown_at < first) {
+            first = Some(shown_at);
+        }
+        decoded_at += i64::from(length);
+    }
+    let behind_cut = first.filter(|_| hides)? - cut;
+    // The empty edits count in the time scale of the movie.
+    let scale = time_scale(moov, movie.body(), &[b"mvhd"])?;
+    let empty = Rational::new(empty.try_into().ok()?, scale.into())?;
+    let scale = time_scale(moov, trak.body(), &[b"mdia", b"mdhd"])?;
+    let time = empty.add(Rational::new(behind_cut, scale.into())?)?;
+    (time.num().max(time.den()) <= JAVASCRIPT_MAX_SAFE_INTEGER).then_some(time)
+}
+
+/// The values of a table of runs, one for each sample. Each run has the number of its samples and their
+/// value. `None` for a table that does not have `count` samples.
+fn by_sample(table: &[u8], count: u32) -> Option<impl Iterator<Item = u32> + '_> {
+    let (runs, _) = table.get(8..)?.as_chunks::<8>();
+    let run = |run: &[u8; 8]| {
+        let (samples, value) = run.split_at(4);
+        Some((u32_at(samples, 0)?, u32_at(value, 0)?))
+    };
+    let samples: u64 = runs
+        .iter()
+        .filter_map(run)
+        .map(|(samples, _)| u64::from(samples))
+        .sum();
+    let values = runs.iter().filter_map(run);
+    let values = values.flat_map(|(samples, value)| std::iter::repeat_n(value, samples as usize));
+    (samples == u64::from(count)).then_some(values)
+}
+
+/// The tracks of `movie`. FFmpeg numbers its streams in this order.
+fn tracks(moov: &[u8], movie: BoxPlace) -> impl Iterator<Item = BoxPlace> + '_ {
+    boxes(moov, movie.body()).filter(|place| &place.kind == b"trak")
+}
+
 /// True when the pictures of the stream `stream` change and no audio track has a long hole beside them.
 /// `None` when the file does not tell it, when `ask` has no answer, and when `stopped` ends the check.
 fn look<F: Read + Seek>(
-    mut file: F,
+    file: F,
+    moov: &[u8],
     stream: usize,
     ask: &mut dyn FnMut(Vec<u8>) -> Option<Format>,
     stopped: &dyn Fn() -> bool,
 ) -> Option<bool> {
-    let moov = read_movie(&mut file, stopped)?;
-    let movie = find(&moov, 0..moov.len(), &[b"moov"])?;
-    // FFmpeg numbers its streams in the order of the tracks.
-    let tracks = || boxes(&moov, movie.body()).filter(|place| &place.kind == b"trak");
-    let trak = tracks().nth(stream)?;
+    let movie = find(moov, 0..moov.len(), &[b"moov"])?;
+    let trak = tracks(moov, movie).nth(stream)?;
     // A recording has a hole in both tracks after a reconnect. No picture is beside it.
-    let longest_hole = longest_sample(&moov, trak)?.add(Rational::new(MOST_AUDIO_HOLE, 1)?)?;
-    for track in tracks() {
-        let hdlr = find(&moov, track.body(), &[b"mdia", b"hdlr"])?;
-        if moov[hdlr.body()].get(8..12)? == b"soun" && longest_sample(&moov, track)? > longest_hole
-        {
+    let longest_hole = longest_sample(moov, trak)?.add(Rational::new(MOST_AUDIO_HOLE, 1)?)?;
+    for track in tracks(moov, movie) {
+        let hdlr = find(moov, track.body(), &[b"mdia", b"hdlr"])?;
+        if moov[hdlr.body()].get(8..12)? == b"soun" && longest_sample(moov, track)? > longest_hole {
             return Some(false);
         }
     }
-    let stbl = find(&moov, trak.body(), &[b"mdia", b"minf", b"stbl"])?;
-    let stsd = find(&moov, stbl.body(), &[b"stsd"])?;
-    let keyframes = keyframes_of(&moov, stbl)?;
+    let stbl = find(moov, trak.body(), &[b"mdia", b"minf", b"stbl"])?;
+    let stsd = find(moov, stbl.body(), &[b"stsd"])?;
+    let keyframes = keyframes_of(moov, stbl)?;
 
     // The sample entries that keyframes use, each with its first keyframe.
     let mut used: Vec<(Sample, Entry)> = Vec::new();
     for keyframe in &keyframes {
         if used.iter().all(|(first, _)| first.entry != keyframe.entry) {
             let place = keyframe.entry.checked_sub(1)? as usize;
-            let entry = boxes(&moov, stsd.body + 8..stsd.end).nth(place)?;
-            let entry = read_entry(&moov, entry).filter(|entry| !entry.form.hevc)?;
+            let entry = boxes(moov, stsd.body + 8..stsd.end).nth(place)?;
+            let entry = read_entry(moov, entry).filter(|entry| !entry.form.hevc)?;
             used.push((*keyframe, entry));
         }
     }
@@ -282,13 +397,18 @@ fn bytes_at(file: &mut (impl Read + Seek), offset: u64, length: usize) -> Option
 /// The seconds of the longest sample of the track `trak`. A sample lasts up to the next one, so the
 /// sample in front of a hole has the hole in its length.
 fn longest_sample(moov: &[u8], trak: BoxPlace) -> Option<Rational> {
-    let mdhd = &moov[find(moov, trak.body(), &[b"mdia", b"mdhd"])?.body()];
-    // Version 1 has two times of 64 bits in front of the time scale.
-    let scale = u32_at(mdhd, if mdhd.first()? == &1 { 20 } else { 12 })?;
+    let scale = time_scale(moov, trak.body(), &[b"mdia", b"mdhd"])?;
     let stts = find(moov, trak.body(), &[b"mdia", b"minf", b"stbl", b"stts"])?;
     let (runs, _) = moov[stts.body()].get(8..)?.as_chunks::<8>();
     let longest = runs.iter().filter_map(|run| u32_at(run, 4)).max()?;
     Rational::new(longest.into(), scale.into())
+}
+
+/// The time scale in the header on the way `path` from `range` down, a `mvhd` or a `mdhd`.
+fn time_scale(moov: &[u8], range: Range<usize>, path: &[&[u8; 4]]) -> Option<u32> {
+    let header = &moov[find(moov, range, path)?.body()];
+    // Version 1 has two times of 64 bits in front of the time scale.
+    u32_at(header, if header.first()? == &1 { 20 } else { 12 })
 }
 
 /// The keyframes that the sample tables in `stbl` name, in the order of the file. `None` for tables
@@ -516,6 +636,17 @@ mod tests {
         }
     }
 
+    /// The check of `file`, as [`read_facts`] runs it.
+    fn look_at(
+        mut file: impl Read + Seek,
+        stream: usize,
+        ask: &mut dyn FnMut(Vec<u8>) -> Option<Format>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Option<bool> {
+        let moov = read_movie(&mut file, stopped)?;
+        look(file, &moov, stream, ask, stopped)
+    }
+
     /// The answer of the check, the shapes that it asked for, and the bytes that it read.
     fn checked(file: Vec<u8>, stream: usize) -> (Option<bool>, Vec<Shape>, usize) {
         let mut questions = Vec::new();
@@ -532,7 +663,7 @@ mod tests {
             file: Cursor::new(file),
             read: &mut read,
         };
-        let answer = look(file, stream, &mut ask, &|| false);
+        let answer = look_at(file, stream, &mut ask, &|| false);
         (answer, questions, read)
     }
 
@@ -760,14 +891,211 @@ mod tests {
     fn a_check_without_an_answer_of_ffmpeg_and_a_stopped_check_give_no_answer() {
         let movie = Movie::new(&[FIRST, TALLER], &[(1, None), (2, None)]);
         let file = || Cursor::new(movie.file());
-        assert_eq!(look(file(), 1, &mut |_| None, &|| false), None);
-        assert_eq!(look(file(), 1, &mut |_| panic!("stopped"), &|| true), None);
+        assert_eq!(look_at(file(), 1, &mut |_| None, &|| false), None);
+        assert_eq!(
+            look_at(file(), 1, &mut |_| panic!("stopped"), &|| true),
+            None
+        );
         // The end of the time comes between two keyframes.
         let left = std::cell::Cell::new(4);
         let stopped = || {
             left.set(left.get() - 1);
             left.get() == 0
         };
-        assert_eq!(look(file(), 1, &mut |_| panic!("stopped"), &stopped), None);
+        assert_eq!(
+            look_at(file(), 1, &mut |_| panic!("stopped"), &stopped),
+            None
+        );
+    }
+
+    /// A video track with an edit list, behind an audio track.
+    #[derive(Clone)]
+    struct Cut {
+        /// The length, the media time and the rate of each edit.
+        edits: Vec<(u32, i32, u32)>,
+        /// The runs of the lengths of the samples, and of the shifts of their times.
+        lengths: Vec<(u32, u32)>,
+        shifts: Vec<(u32, i32)>,
+        count: u32,
+        /// The time scales of the movie and of the video.
+        scales: (u32, u32),
+    }
+
+    const NORMAL: u32 = 1 << 16;
+
+    impl Cut {
+        /// Four pictures of 500 ticks in the order I, P, B, B. They show at 500, 2000, 1000 and 1500.
+        fn at(media_time: i32) -> Self {
+            Self {
+                edits: vec![(1000, media_time, NORMAL)],
+                lengths: vec![(4, 500)],
+                shifts: vec![(1, 500), (1, 1500), (2, 0)],
+                count: 4,
+                scales: (1000, 16_000),
+            }
+        }
+
+        fn moov(&self, wide: bool) -> Vec<u8> {
+            let table = |head: u32, items: Vec<Vec<u8>>| {
+                [&be(head)[..], &be(items.len() as u32), &items.concat()].concat()
+            };
+            let version = u32::from(wide) << 24;
+            let header = |kind: &[u8; 4], scale: u32| {
+                boxed(
+                    kind,
+                    &[
+                        &be(version),
+                        &vec![7; if wide { 16 } else { 8 }],
+                        &be(scale),
+                    ],
+                )
+            };
+            let edits = self.edits.iter().map(|(length, media_time, rate)| {
+                if wide {
+                    let length = u64::from(*length).to_be_bytes();
+                    let media_time = i64::from(*media_time).to_be_bytes();
+                    [&length[..], &media_time, &be(*rate)].concat()
+                } else {
+                    [be(*length), media_time.to_be_bytes(), be(*rate)].concat()
+                }
+            });
+            let elst = boxed(b"elst", &[&table(version, edits.collect())]);
+            let lengths = self
+                .lengths
+                .iter()
+                .map(|(count, length)| [be(*count), be(*length)].concat());
+            let shifts = self.shifts.iter();
+            let shifts = shifts.map(|(count, shift)| [be(*count), shift.to_be_bytes()].concat());
+            let mut stbl = vec![
+                boxed(b"stts", &[&table(0, lengths.collect())]),
+                boxed(b"stsz", &[&be(0), &be(900), &be(self.count)]),
+            ];
+            if !self.shifts.is_empty() {
+                stbl.push(boxed(b"ctts", &[&table(1 << 24, shifts.collect())]));
+            }
+            let minf = boxed(b"minf", &[&boxed(b"stbl", &[&stbl.concat()])]);
+            let mdia = boxed(b"mdia", &[&header(b"mdhd", self.scales.1), &minf]);
+            let video = boxed(b"trak", &[&boxed(b"edts", &[&elst]), &mdia]);
+            let audio = boxed(b"trak", &[&boxed(b"mdia", &[&header(b"mdhd", 48_000)])]);
+            boxed(b"moov", &[&header(b"mvhd", self.scales.0), &audio, &video])
+        }
+
+        /// The answer, which is the same in each form of the times.
+        fn first(&self) -> Option<Rational> {
+            let answer = first_picture(&self.moov(false), 1);
+            assert_eq!(first_picture(&self.moov(true), 1), answer);
+            answer
+        }
+    }
+
+    #[test]
+    fn the_first_picture_is_the_one_that_starts_at_the_cut_or_behind_it() {
+        // The media time of the cut, and the ticks from it to the first picture.
+        for (cut, ticks) in [(501, 499), (700, 300), (1000, 0), (1001, 499), (2000, 0)] {
+            assert_eq!(Cut::at(cut).first(), Rational::new(ticks, 16_000), "{cut}");
+        }
+        // Without shifts, the pictures show at 0, 500, 1000 and 1500.
+        let plain = Cut {
+            shifts: vec![],
+            ..Cut::at(499)
+        };
+        assert_eq!(plain.first(), Rational::new(1, 16_000));
+        // Negative shifts: 0, 1500, 500 and 1000. The last two samples have other lengths.
+        let signed = Cut {
+            shifts: vec![(1, 0), (1, 1000), (2, -500)],
+            lengths: vec![(3, 500), (1, 40)],
+            ..Cut::at(200)
+        };
+        assert_eq!(signed.first(), Rational::new(300, 16_000));
+    }
+
+    #[test]
+    fn empty_edits_in_front_of_the_cut_move_the_first_picture() {
+        let mut cut = Cut::at(700);
+        cut.edits.insert(0, (1500, -1, NORMAL));
+        let time = |milliseconds| Rational::new(milliseconds, 1000).unwrap();
+        let behind_cut = Rational::new(300, 16_000).unwrap();
+        assert_eq!(cut.first(), time(1500).add(behind_cut));
+        cut.edits.insert(0, (20, -1, NORMAL));
+        assert_eq!(cut.first(), time(1520).add(behind_cut));
+        // The page cannot hold the sum of two times with such scales.
+        cut.scales = (999_999_937, 999_999_929);
+        assert_eq!(cut.first(), None);
+    }
+
+    #[test]
+    fn a_file_that_hides_no_picture_in_front_gives_no_first_picture() {
+        // The first picture shows at 500, as in each MP4 with such pictures from FFmpeg.
+        assert_eq!(Cut::at(500).first(), None);
+        assert_eq!(Cut::at(0).first(), None);
+        // The audio track has no edit list, and there is no third track.
+        for stream in [0, 2] {
+            assert_eq!(first_picture(&Cut::at(700).moov(false), stream), None);
+        }
+    }
+
+    #[test]
+    fn another_edit_list_gives_no_first_picture() {
+        let edit = (1000, 700, NORMAL);
+        for edits in [
+            vec![],
+            vec![(1000, -1, NORMAL)],
+            vec![edit, edit],
+            vec![edit, (1000, -1, NORMAL)],
+            vec![(1000, 700, 2 * NORMAL)],
+            vec![(1000, 700, 0)],
+            vec![(1000, -2, NORMAL)],
+        ] {
+            let cut = Cut {
+                edits: edits.clone(),
+                ..Cut::at(700)
+            };
+            assert_eq!(cut.first(), None, "{edits:?}");
+        }
+    }
+
+    #[test]
+    fn tables_that_do_not_fit_together_give_no_first_picture() {
+        let good = Cut::at(700);
+        for (name, cut) in [
+            ("no picture behind the cut", Cut::at(2001)),
+            (
+                "too few lengths",
+                Cut {
+                    lengths: vec![(3, 500)],
+                    ..good.clone()
+                },
+            ),
+            (
+                "too many lengths",
+                Cut {
+                    lengths: vec![(5, 500)],
+                    ..good.clone()
+                },
+            ),
+            (
+                "too few shifts",
+                Cut {
+                    shifts: vec![(3, 500)],
+                    ..good.clone()
+                },
+            ),
+            (
+                "more samples than the limit",
+                Cut {
+                    lengths: vec![(MOST_SAMPLES + 1, 500)],
+                    shifts: vec![],
+                    count: MOST_SAMPLES + 1,
+                    ..good.clone()
+                },
+            ),
+        ] {
+            assert_eq!(cut.first(), None, "{name}");
+        }
+        // A list that names more edits than it has.
+        let mut moov = good.moov(false);
+        let at = moov.windows(4).position(|kind| kind == b"elst").unwrap() + 8;
+        moov[at..at + 4].copy_from_slice(&be(2));
+        assert_eq!(first_picture(&moov, 1), None);
     }
 }

@@ -6,7 +6,7 @@
 - Amends: ADR 002, ADR 003, ADR 014, ADR 017, ADR 019, ADR 022, ADR 026, ADR 028, ADR 039,
   ADR 043
 - Amended by: ADR 048, ADR 055, ADR 056, ADR 057, ADR 058, ADR 062, ADR 064, ADR 070, ADR 079,
-  ADR 096, ADR 098, ADR 101, ADR 103, ADR 106
+  ADR 096, ADR 098, ADR 101, ADR 103, ADR 106, ADR 107
 
 ## Context
 
@@ -608,6 +608,10 @@ then failed, and no exact seek worked in that attachment. The page now reads sig
 The browser drops a keyframe in front of the media time 0, and the frames behind it up to the next
 keyframe. So the first keyframe at or after 0 counts as the first frame of the window.
 
+(Added on 2026-12-27, ADR 107.) A native MP4 that hides pictures in front of its first one also has
+a known anchor and this self-check. Its expected frame is the first picture. The tolerance there is
+half a tick, and at least 2 µs.
+
 A play or a seek before the first frame callback can make that callback name another frame,
 so the check does not run. A playing element reports only the latest frame since the last
 callback. This holds for a play that the store did not start, such as from a media key. An exact
@@ -764,12 +768,12 @@ tries the other side. A side is safe only when it obeys two rules:
 
 - The landing lies in the buffered ranges. In a hole the element waits, and the page moves a
   paused element across the hole.
-- The landing stays in the frame of the target, by the real frame starts that the page reads.
-  The frame of the target is the latest frame that starts at or before it, or up to 1 µs after
-  it. A target on a frame start and that start come from one timestamp through two conversions,
-  which round differently. A target one tick before a frame start, such as the last frame before
-  an exclusive Out, stays in the frame before. A frame start within 0.1 ms of the landing counts
-  as passed.
+- The landing stays in the frame of the target, by the real frame starts that the page reads. The
+  frame of the target is the latest frame that starts at or before it, or up to 1 µs after it.
+  (Changed on 2026-12-27, ADR 107: up to 0.1 µs.) A target on a frame start and that start come
+  from one timestamp through two conversions, which round differently. A target one tick before a
+  frame start, such as the last frame before an exclusive Out, stays in the frame before. A frame
+  start within 0.1 ms of the landing counts as passed.
 
 Where the late repair finds the nominal frame too short for a seek 3 ms away, the real frame can
 still hold one. The repair then takes the side after the target first, or the side before it

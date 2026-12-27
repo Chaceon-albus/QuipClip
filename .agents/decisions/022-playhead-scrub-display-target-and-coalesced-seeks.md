@@ -4,7 +4,7 @@
 - Date: 2026-09-22
 - Deciders: capric98
 - Amends: ADR 019
-- Amended by: ADR 035, ADR 039, ADR 046, ADR 052, ADR 063, ADR 074, ADR 078
+- Amended by: ADR 035, ADR 039, ADR 046, ADR 052, ADR 063, ADR 074, ADR 078, ADR 107
 
 ## Context
 
@@ -158,6 +158,10 @@ the request, unless a seek runs then: the request then waits for the `seeked` of
 request that keeps the playback running lets the element play on during that wait. The seek
 over a gap, a play and the repairs of ADR 046 do not wait, and the seek over a gap and a play
 start the request that waits. ADR 046 states the rule.
+
+(Added on 2026-12-27, ADR 107.) A seek to a PTS goes 3 µs behind the start of its tick, and at most
+0.4 ticks. The web view can cut the target to its own time, and before this change it could then show
+the frame in front. `seekTargetSeconds` stays the time of the PTS.
 
 (Changed on 2026-09-23.) On the frame grid, the step aims at the middle of the target
 nominal frame, not at its nominal start. Containers such as Matroska store each PTS rounded
@@ -397,7 +401,7 @@ option, the seek does nothing when all of these conditions are true:
 - No seek is pending: there is no display target, no queued seek and no scrub target, and
   the element does not report `seeking`.
 - The element stands at or after the target, or at or after the duration that the element
-  reports when that is earlier, within 1 µs.
+  reports when that is earlier, within 1 µs. (Changed on 2026-12-27, ADR 107: within 5 µs.)
 
 The frame that holds the last tick also holds every later position, so the frame on screen
 is that frame, and a seek to it may bring no frame callback. The element never stands after
@@ -520,8 +524,9 @@ end a segment playback that started after it. The field goes. The store does not
 cases: when the last frame of the segment is the last frame of the video, by the rule of the
 previous paragraph, because the element ends with the audio, which can last longer than the
 video, and the picture keeps the last frame of the video; and when `outPts` lies at or after
-the position where the element ended, within 1 µs. In every other case the playback passed the Out with
-no frame callback, and the store seeks back to the last frame.
+the position where the element ended, within 1 µs. (Changed on 2026-12-27, ADR 107: within 5 µs.) In
+every other case the playback passed the Out with no frame callback, and the store seeks back to the
+last frame.
 
 **What clears it.**
 
@@ -730,7 +735,8 @@ before (ADR 074).
   - A position up to 2 µs before the start of the frame that a late callback reports, when
     the web view shows the frame before it. A seek on a time base whose ticks are not whole
     microseconds, such as 1/90000, can land there when the web view truncates the seek
-    time, and so can a frame step off the grid.
+    time, and so can a frame step off the grid. (Changed on 2026-12-27, ADR 107.) A seek to a PTS no
+    longer lands there on a time base of 1/133333 or coarser.
 - (Added on 2026-09-24.) The `seeked` rule reads `currentTime` at the `seeked` event. The
   HTML specification sets the position before that event. If WebView2 truncates positions
   instead of rounding them, a position can read up to 1 µs low, which the 2 µs tolerance

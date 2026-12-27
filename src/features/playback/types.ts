@@ -30,7 +30,9 @@ export interface PlaybackSource {
    * The media time of `videoStartPts`, when the mapping is known before the first frame. The
    * remux windows of a MediaSource source keep the absolute source timestamps and the page sets
    * `timestampOffset`, so this media time is known by construction, and the store takes the
-   * anchor of ADR 003 from it instead of from the first frame callback (ADR 046).
+   * anchor of ADR 003 from it instead of from the first frame callback (ADR 046). A native MP4 that
+   * hides pictures in front of its first one has it too: the import reads it from the file on macOS
+   * (`ImportMediaResult.firstPictureTime`, ADR 107).
    */
   readonly anchorMediaTime?: number | null;
 }
@@ -516,9 +518,16 @@ export interface PlaybackActions {
    * recalibration follows it (ADR 063). The new element of a recalibration gets its own priming
    * play.
    *
-   * Does nothing unless the element is attached, ready, paused and has no stall, the calibration
-   * is "calibrating" with no anchor and no seek before it, the source has no known anchor (ADR
-   * 046), no priming runs, and the element exposes `muted` and `playbackRate`.
+   * A native source with a known anchor is an MP4 that hides pictures in front of its first one (ADR
+   * 107). WebKit starts to play such a file at the next keyframe, and it can then give no frame
+   * callback at all. Such a source gets no play. While no navigation is pending, it gets one paused
+   * seek to `videoStartPts`, which shows its first picture. The store checks the known anchor with the
+   * first frame callback, as for a MediaSource source.
+   *
+   * Does nothing unless the element is attached, ready, paused and has no stall. The muted play also
+   * needs a calibration that is "calibrating" with no anchor and no seek before it, a source with no
+   * known anchor (ADR 046), no priming that runs, and an element that exposes `muted` and
+   * `playbackRate`.
    */
   primeFirstFrame: (
     sourceRevisionKey: string,
@@ -921,6 +930,9 @@ export interface PlaybackActions {
    * preview holds the seeks right after each `seeked` that starts no queued seek. It does
    * nothing while the element seeks. The seek over a gap, the flush of a play and the repairs of
    * `repairSeek` do not wait, and the seek over a gap and a play start the request that waits.
+   *
+   * The preview also holds them at the start of an MP4 that hides pictures in front of its first one,
+   * from the `seeked` of the first seek to the first frame callback (ADR 107).
    */
   holdSeeks: (sourceRevisionKey: string, element: PlaybackMediaElement) => void;
 

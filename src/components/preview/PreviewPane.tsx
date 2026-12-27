@@ -131,6 +131,7 @@ import {
   type PreviewPath,
 } from "./previewPath";
 import { audioStreamChangeEffect } from "./audioStreamChange";
+import { createFirstPictureWait, type FirstPictureWait } from "./firstPictureWait";
 import { dispatchEndedEvent, dispatchPauseEvent } from "./pauseEndedEvents";
 import {
   addMediaSourceNotice,
@@ -175,6 +176,8 @@ const {
   syncPresentationUnavailable,
   syncBrowserDuration,
   syncBrowserTime,
+  holdSeeks,
+  releaseSeekHold,
   syncSeeking,
   syncSeeked,
   syncPlay,
@@ -388,8 +391,10 @@ function toPlaybackSource(media: ImportMediaResult | null): PlaybackSource | nul
   if (!media) {
     return null;
   }
-  // The anchor of a MediaSource source is known before its first frame (ADR 046).
+  // The anchor of a MediaSource source is known before its first frame (ADR 046). So is the anchor
+  // of an MP4 that hides pictures in front of its first one (ADR 107).
   const isMediaSource = previewPathOf(media).kind === "mediaSource";
+  const first = media.firstPictureTime;
   return {
     path: media.path,
     size: media.size,
@@ -402,7 +407,11 @@ function toPlaybackSource(media: ImportMediaResult | null): PlaybackSource | nul
     rFrameRate: media.probe.rFrameRate,
     reportedFrameCount: media.probe.reportedFrameCount,
     mediaSource: isMediaSource,
-    anchorMediaTime: isMediaSource ? ANCHOR_MEDIA_TIME : null,
+    anchorMediaTime: isMediaSource
+      ? ANCHOR_MEDIA_TIME
+      : first === undefined
+        ? null
+        : first.n / first.d,
   };
 }
 
@@ -867,6 +876,9 @@ export function PreviewPane() {
   // The picture check of the mounted video element. The ref callback clears it when the
   // element leaves the tree: on a source change, on the decode-failure panel, and on unmount.
   const pictureCheckRef = useRef<PictureCheck | null>(null);
+  // The wait for the first frame callback of an MP4 that hides pictures in front of its first one,
+  // or null for each other source (ADR 107). The frame callback loop starts and ends it.
+  const firstPictureWaitRef = useRef<FirstPictureWait | null>(null);
   // The picture check runner of the latest render. The frame callback loop and the wait
   // timer outlive the render that started them, so they call the runner through this ref.
   const runPictureCheckRef = useRef<
@@ -1238,6 +1250,11 @@ export function PreviewPane() {
     const expectedRevisionKey = sourceRevisionKey;
     let cancelled = false;
     let handle: number | null = null;
+    // Gives the store the `seeked` that waited for the first picture (ADR 107).
+    const endSeekedWait = () => {
+      syncSeeked(expectedRevisionKey, video);
+      releaseSeekHold(expectedRevisionKey, video);
+    };
 
     const hasRvfc =
       "requestVideoFrameCallback" in video &&
@@ -1284,6 +1301,9 @@ export function PreviewPane() {
           metadata.presentedFrames,
           video,
         );
+        if (firstPictureWaitRef.current?.endsAtFrame()) {
+          endSeekedWait();
+        }
 
         // Re-register the one-shot callback while the video remains active
         const videoElement = video as HTMLVideoElement & {
@@ -1306,12 +1326,26 @@ export function PreviewPane() {
         ) => number;
       };
       handle = videoElement.requestVideoFrameCallback(onFrame);
+      // Only the import on macOS gives this time, and only a native element needs the wait.
+      if (media.firstPictureTime !== undefined && !isMediaSource) {
+        firstPictureWaitRef.current = createFirstPictureWait(() => {
+          video.cancelVideoFrameCallback(handle ?? 0);
+          handle = videoElement.requestVideoFrameCallback(onFrame);
+          endSeekedWait();
+        });
+      }
     } else {
       syncPresentationUnavailable(expectedRevisionKey, video);
     }
 
     return () => {
       cancelled = true;
+      // The element can stay, as after a new import of the same file. The store refuses one that is
+      // gone.
+      if (firstPictureWaitRef.current?.cancel()) {
+        endSeekedWait();
+      }
+      firstPictureWaitRef.current = null;
       if (handle !== null) {
         const videoElement = video as HTMLVideoElement & {
           cancelVideoFrameCallback?: (handle: number) => void;
@@ -1325,6 +1359,7 @@ export function PreviewPane() {
     sourceRevisionKey,
     elementKey,
     media,
+    isMediaSource,
     decodeFailed,
     sourceGuard,
     recordDecodeEvidence,
@@ -1464,8 +1499,8 @@ export function PreviewPane() {
     syncBrowserDuration(sourceRevisionKey, element);
     recordBrowserDuration(element);
     syncBrowserTime(sourceRevisionKey, element);
-    // The store primes only an open first-frame anchor, so a MediaSource source, whose anchor
-    // is known, and a source that cannot calibrate are left alone.
+    // The store leaves a MediaSource source, which shows its first frame alone, and a source that
+    // cannot calibrate as they are.
     if (PRIMES_FIRST_FRAME) {
       primeFirstFrame(
         sourceRevisionKey,
@@ -1760,7 +1795,11 @@ export function PreviewPane() {
                     onSeeked={(e) => {
                       handleTimeUpdate(e);
                       if (acceptsEventsOf(e.currentTarget)) {
-                        syncSeeked(sourceRevisionKey, e.currentTarget);
+                        if (firstPictureWaitRef.current?.holdsSeeked()) {
+                          holdSeeks(sourceRevisionKey, e.currentTarget);
+                        } else {
+                          syncSeeked(sourceRevisionKey, e.currentTarget);
+                        }
                       }
                     }}
                     onDurationChange={(e) => {

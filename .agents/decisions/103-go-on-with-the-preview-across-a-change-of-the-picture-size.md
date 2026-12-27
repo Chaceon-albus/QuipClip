@@ -4,7 +4,7 @@
 - Date: 2026-12-26
 - Deciders: capric98
 - Amends: ADR 046, ADR 101
-- Amended by: ADR 106
+- Amended by: ADR 106, ADR 107
 
 ## Context
 
@@ -284,7 +284,9 @@ These limits are for MP4 on macOS:
   has pictures on both sides of the hole. In an FLV, it also goes on when the hole lies between two windows.
 - In a file that was cut with `-ss` and `-c copy`, the pictures in front of the first keyframe at or after 0 do not
   show. The windows are still better for it. In the native element, each In and Out point of the measured file is 21
-  pictures off. The pictures behind the change do not show there (measurement 16).
+  pictures off. The pictures behind the change do not show there (measurement 16). (Changed on 2026-12-27, ADR 107.)
+  In a cut file whose pictures do not change, the points of the native element are now right. There was no new
+  measurement of a file with a change in the native element.
 - HEVC in MP4 has no check, and it still stops at a change. `hevc_mp4toannexb` does not put the sets of a second sample
   entry into the keyframes.
 - A fragmented MP4 does not name its samples in the tables of the `moov`. The check gives no answer, and the web view

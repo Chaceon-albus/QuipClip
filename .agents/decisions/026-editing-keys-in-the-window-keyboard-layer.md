@@ -5,7 +5,7 @@
 - Deciders: capric98
 - Amends: ADR 021
 - Amended by: ADR 035, ADR 037, ADR 038, ADR 039, ADR 046, ADR 052, ADR 065, ADR 066, ADR 067,
-  ADR 069, ADR 072, ADR 074, ADR 085, ADR 091
+  ADR 069, ADR 072, ADR 074, ADR 085, ADR 091, ADR 107
 
 ## Context
 
@@ -143,7 +143,8 @@ or change nothing:
   screen is the index of the last frame or a later index. Off the grid, End does nothing
   when the frame on screen starts at or after the last tick of the extent. The playback
   store also does nothing when the element stands at or after that tick, or at the end of
-  the element when that is earlier, within 1 µs (`extentEnd`, ADR 022). On the
+  the element when that is earlier, within 1 µs (`extentEnd`, ADR 022).
+  (Changed on 2026-12-27, ADR 107: within 5 µs.) On the
   approximate clock, End does nothing when the element is within half a nominal frame of
   the end of the ruler. Each of these tests needs a frame on screen, no pending seek and no
   playback. The first two also need a ready calibration.

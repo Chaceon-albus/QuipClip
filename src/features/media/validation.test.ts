@@ -712,6 +712,32 @@ describe("Media Validation & Normalization", () => {
       }
     });
 
+    it("keeps the time of the first picture of a cut MP4, and refuses another value", () => {
+      for (const firstPictureTime of [
+        { n: 2, d: 125 },
+        { n: 0, d: 1 },
+      ]) {
+        const cut = { ...createValidImportResult(), firstPictureTime };
+        expect(validateImportMediaResult(cut).firstPictureTime).toEqual(
+          firstPictureTime,
+        );
+      }
+      expect(
+        validateImportMediaResult(createValidImportResult()).firstPictureTime,
+      ).toBeUndefined();
+      for (const firstPictureTime of [
+        null,
+        0.016,
+        { n: -1, d: 125 },
+        { n: 2, d: 0 },
+        { n: 2 },
+        { n: 2 ** 53, d: 125 },
+      ]) {
+        const payload = { ...createValidImportResult(), firstPictureTime };
+        expect(() => validateImportMediaResult(payload)).toThrow(TypeError);
+      }
+    });
+
     it("accepts valid nullable optional fields in probe", () => {
       const validWithNulls = createValidImportResult({
         probe: {

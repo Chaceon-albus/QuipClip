@@ -97,7 +97,7 @@ describe("staysInFrame", () => {
     expect(staysInFrame(starts, 10.05305, 10.05005)).toBe(false);
   });
 
-  it("reads a start position up to 1 µs before a frame start as that frame", () => {
+  it("reads a start position up to 0.1 µs before a frame start as that frame", () => {
     // A target converted on another path than the frame start, such as 64.16 s against
     // 64.16000000000008 s.
     const table = [64.12, 64.16000000000008, 64.2];
@@ -106,6 +106,10 @@ describe("staysInFrame", () => {
     // One 90 kHz tick before a frame start is the frame before it.
     expect(staysInFrame(starts, 10.049989, 10.052989)).toBe(false);
     expect(staysInFrame(starts, 10.049989, 10.046989)).toBe(true);
+    // So is the aim of a seek to that tick on a clock of 1/720000, 0.6 ticks before the start.
+    const aim = 10.05 - 0.6 / 720000;
+    expect(staysInFrame(starts, aim, aim + 0.003)).toBe(false);
+    expect(staysInFrame(starts, aim, aim - 0.003)).toBe(true);
   });
 
   it("asks for both ends of the frame when bounded", () => {

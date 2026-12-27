@@ -38,6 +38,7 @@ import {
   type PlaybackStore,
   SAME_PRESENTATION_TOLERANCE_SECONDS,
 } from "./store";
+import { aimed } from "./seekTestSupport";
 import { resolveTimecodeDisplay } from "./timecodeDisplay";
 import type {
   PlaybackMediaElement,
@@ -790,7 +791,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
 
       // Seek to PTS 50 (at tb25: 50 * 1/25 = 2.0s)
       store.getState().seekToPts("50" as Pts);
-      expect(video.currentTime).toBeCloseTo(2.0, 9);
+      expect(video.currentTime).toBeCloseTo(aimed(2.0), 9);
       expect(video.pauseCalls).toBe(1);
 
       expect(store.getState().presentedFrame).toBeNull();
@@ -798,6 +799,90 @@ describe("Playback Store & PTS Presentation Engine", () => {
       // RVFC fires for the sought frame
       store.getState().syncPresentedFrame(identityA, 2.0, 51, video);
       expect(store.getState().presentedFrame?.inferredSourcePts).toBe("50");
+    });
+
+    describe("the aim of the seek", () => {
+      const onTimeBase = (d: number): PlaybackSource => ({
+        ...sourceA,
+        videoTimeBase: { n: 1, d },
+        avgFrameRate: { n: 30, d: 1 },
+        rFrameRate: { n: 30, d: 1 },
+      });
+      /** An element of a source on 1/`d`, calibrated at 0. */
+      function calibratedOn(d: number) {
+        const store = createPlaybackStore();
+        const video = createFakeVideo();
+        store.getState().attach(onTimeBase(d), video);
+        store.getState().syncReady(identityA, video);
+        store.getState().syncPresentedFrame(identityA, 0, 1, video);
+        return { store, video };
+      }
+
+      it.each([
+        [1000, 3e-6],
+        [15360, 3e-6],
+        [90000, 3e-6],
+        [1000000, 4e-7],
+        [10000000, 4e-8],
+      ])(
+        "goes behind the start of the tick and stays inside it on 1/%i",
+        (d, distance) => {
+          const { store, video } = calibratedOn(d);
+          const pts = 2 * d - 1;
+
+          store.getState().seekToPts(String(pts) as Pts);
+
+          expect(video.currentTime - pts / d).toBeCloseTo(distance, 10);
+          expect(video.currentTime).toBeLessThan((pts + 0.5) / d);
+          // The timeline shows the time of the PTS.
+          expect(store.getState().seekTargetSeconds).toBe(pts / d);
+        },
+      );
+
+      it.each([15360, 90000])(
+        "reaches each frame on 1/%i after a web view cuts the target to its own time",
+        (d) => {
+          const { store, video } = calibratedOn(d);
+          const early = { chromium: 0, webkit: 0 };
+          for (let frame = 1; frame < 600; frame++) {
+            const ticks = (frame * d) / 30;
+            store.getState().seekToPts(String(ticks) as Pts);
+            fireSeeked(store, identityA, video);
+            // Chromium rounds the start of the frame to 1 µs, and it cuts the target to 1 µs.
+            if (Math.floor(video.currentTime * 1e6) < Math.round((ticks / d) * 1e6)) {
+              early.chromium++;
+            }
+            if (Math.floor(video.currentTime * 1e7) / 1e7 < ticks / d) {
+              early.webkit++;
+            }
+          }
+          expect(early).toEqual({ chromium: 0, webkit: 0 });
+        },
+      );
+
+      it("does not make a step at the edge of the source a seek", () => {
+        // Off the frame grid a step compares the position of the element with the edge.
+        const store = createPlaybackStore();
+        const video = createFakeVideo();
+        const source: PlaybackSource = {
+          ...onTimeBase(90000),
+          avgFrameRate: { n: 2997, d: 100 },
+        };
+        store.getState().attach(source, video);
+        store.getState().syncReady(identityA, video);
+        store.getState().syncPresentedFrame(identityA, 0, 1, video);
+        store.getState().seekToPts("90000" as Pts);
+        fireSeeked(store, identityA, video);
+        store.getState().syncPresentedFrame(identityA, 1, 2, video);
+        store.getState().seekToPts("0" as Pts);
+        fireSeeked(store, identityA, video);
+        store.getState().syncPresentedFrame(identityA, 0, 3, video);
+        const sets = video.currentTimeSets;
+        expect(video.currentTime).toBe(aimed(0));
+
+        expect(store.getState().seekNominal(-1)).toBe("edge");
+        expect(video.currentTimeSets).toBe(sets);
+      });
     });
 
     it("reports seekFailed when targetPts is invalid string or causes arithmetic failure", () => {
@@ -890,7 +975,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
 
       store.getState().seekToPts(LAST_TICK, EXTENT_END_SEEK_OPTIONS);
       expect(video.currentTimeSets).toBe(1);
-      expect(video.currentTime).toBeCloseTo(LAST_TICK_TIME, 9);
+      expect(video.currentTime).toBeCloseTo(aimed(LAST_TICK_TIME), 9);
       fireSeeked(store, vfrKey, video);
       store.getState().syncPresentedFrame(vfrKey, LAST_FRAME_TIME, 2, video);
       expect(store.getState().presentedFrame?.inferredSourcePts).toBe("897030");
@@ -908,6 +993,21 @@ describe("Playback Store & PTS Presentation Engine", () => {
       expect(store.getState().seekTargetSeconds).toBeNull();
       expect(store.getState().error).toBeNull();
     });
+
+    it.each([
+      [4e-6, 0],
+      [6e-6, 1],
+    ])(
+      "allows for 5 µs in front of the last tick: at %s s it seeks %s times",
+      (gap, seeks) => {
+        const { store, video } = atExtentEnd();
+        video.currentTime = LAST_TICK_TIME - gap;
+        video.seeking = false;
+        const sets = video.currentTimeSets;
+        store.getState().seekToPts(LAST_TICK, EXTENT_END_SEEK_OPTIONS);
+        expect(video.currentTimeSets).toBe(sets + seeks);
+      },
+    );
 
     it("does nothing when the element stands after the last tick, as at the end of playback", () => {
       const { store, video } = atExtentEnd();
@@ -933,7 +1033,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
 
       store.getState().seekToPts(LAST_TICK, EXTENT_END_SEEK_OPTIONS);
       expect(video.currentTimeSets).toBe(sets + 1);
-      expect(video.currentTime).toBeCloseTo(LAST_TICK_TIME, 9);
+      expect(video.currentTime).toBeCloseTo(aimed(LAST_TICK_TIME), 9);
     });
 
     it("seeks from the last tick while a seek is pending, the source plays, or without the option", () => {
@@ -943,7 +1043,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       pending.store.getState().seekToPts(LAST_TICK, EXTENT_END_SEEK_OPTIONS);
       fireSeeked(pending.store, vfrKey, pending.video);
       expect(pending.video.currentTimeSets).toBe(3);
-      expect(pending.video.currentTime).toBeCloseTo(LAST_TICK_TIME, 9);
+      expect(pending.video.currentTime).toBeCloseTo(aimed(LAST_TICK_TIME), 9);
 
       // Playback: the frame on screen changes, and the seek also stops the playback.
       const playing = atExtentEnd();
@@ -1030,7 +1130,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
 
       store.getState().syncPresentedFrame(vfrKey, LEAD, 1, video);
       expect(video.currentTimeSets).toBe(1);
-      expect(video.currentTime).toBeCloseTo(LAST_TICK_TIME, 9);
+      expect(video.currentTime).toBeCloseTo(aimed(LAST_TICK_TIME), 9);
     });
   });
 
@@ -1060,11 +1160,11 @@ describe("Playback Store & PTS Presentation Engine", () => {
       const { store, video } = calibrated();
       // PTS 50 of 1/25 is 2 s from the first frame, which showed at media time 0.
       store.getState().seekToPts("50" as Pts, { stepCue: 1 });
-      expect(video.currentTime).toBe(2);
-      expect(requestSpy).toHaveBeenCalledWith(2, 1);
+      expect(video.currentTime).toBe(aimed(2));
+      expect(requestSpy).toHaveBeenCalledWith(aimed(2), 1);
       fireSeeked(store, identityA, video);
       store.getState().seekToPts("25" as Pts, { stepCue: -1 });
-      expect(requestSpy).toHaveBeenLastCalledWith(1, -1);
+      expect(requestSpy).toHaveBeenLastCalledWith(aimed(1), -1);
     });
 
     it("requests none for a seek without the option, or for a scrub seek", () => {
@@ -1074,7 +1174,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       store.getState().seekToPts("75" as Pts, { scrub: true, stepCue: 1 });
       expect(requestSpy).toHaveBeenCalledTimes(1);
       // The scrub seek requests a drag burst, not a step cue.
-      expect(requestSpy).toHaveBeenCalledWith(3, 1, "drag");
+      expect(requestSpy).toHaveBeenCalledWith(aimed(3), 1, "drag");
     });
 
     it("keeps the option of a seek that waits for the calibration", () => {
@@ -1086,7 +1186,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       expect(store.getState().hasDeferredNavigation).toBe(true);
       expect(requestSpy).not.toHaveBeenCalled();
       store.getState().syncPresentedFrame(identityA, 0, 1, video);
-      expect(requestSpy).toHaveBeenCalledWith(2, 1);
+      expect(requestSpy).toHaveBeenCalledWith(aimed(2), 1);
     });
 
     it("requests the cue of a waiting step whose frame the anchor already shows", () => {
@@ -1897,7 +1997,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
 
       // Seek to PTS 1000000005000 (delta 5000 ticks at 1/1000 = 5.0s)
       store.getState().seekToPts("1000000005000" as Pts);
-      expect(video.currentTime).toBeCloseTo(5.0, 9);
+      expect(video.currentTime).toBeCloseTo(aimed(5.0), 9);
     });
 
     it("clears error on next successful seek, nominal seek, or source change", async () => {
@@ -2053,7 +2153,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       // then runs.
       store.getState().syncPresentedFrame(identityA, 0, 1, video);
       expect(store.getState().calibrationStatus).toBe("ready");
-      expect(video.currentTime).toBe(300);
+      expect(video.currentTime).toBe(aimed(300));
       expect(store.getState().presentedFrame).toBeNull();
 
       store.getState().syncPresentedFrame(identityA, 300, 2, video);
@@ -2603,7 +2703,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       expect(store.getState().calibrationStatus).toBe("ready");
 
       store.getState().seekToPts("50" as Pts); // 50 / 25 = 2.0s
-      expect(video.currentTime).toBe(2.0);
+      expect(video.currentTime).toBe(aimed(2.0));
       expect(store.getState().seekTargetSeconds).toBe(2.0);
       expect(video.seeking).toBe(true);
     });
@@ -2666,7 +2766,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       fireSeeked(store, identityA, video);
 
       // Queued seek (4.0s) is now applied to currentTime, and target is preserved
-      expect(video.currentTime).toBe(4.0);
+      expect(video.currentTime).toBe(aimed(4.0));
       expect(store.getState().seekTargetSeconds).toBe(4.0);
       expect(video.seeking).toBe(true);
     });
@@ -2695,7 +2795,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
 
       // Seeked event fires and dispatches queued seek
       fireSeeked(store, identityA, video);
-      expect(video.currentTime).toBe(3.0);
+      expect(video.currentTime).toBe(aimed(3.0));
       expect(video.seeking).toBe(true);
 
       // RVFC arrives while new seek is in flight -> target kept
@@ -2856,22 +2956,22 @@ describe("Playback Store & PTS Presentation Engine", () => {
 
       // First seek is dispatched
       store.getState().seekToPts("25" as Pts); // 1.0s
-      expect(video.currentTime).toBe(1.0);
+      expect(video.currentTime).toBe(aimed(1.0));
       expect(video.seeking).toBe(true);
 
       // Newer seek is requested while element is seeking -> queued
       store.getState().seekToPts("75" as Pts); // 3.0s
-      expect(video.currentTime).toBe(1.0);
+      expect(video.currentTime).toBe(aimed(1.0));
       expect(store.getState().seekTargetSeconds).toBe(3.0);
 
       // A stale seeked task arrives while the element is still actively seeking (seeking === true)
       store.getState().syncSeeked(identityA, video);
-      expect(video.currentTime).toBe(1.0);
+      expect(video.currentTime).toBe(aimed(1.0));
       expect(store.getState().seekTargetSeconds).toBe(3.0);
 
       // When the running seek actually completes, fireSeeked dispatches the queued seek
       fireSeeked(store, identityA, video);
-      expect(video.currentTime).toBe(3.0);
+      expect(video.currentTime).toBe(aimed(3.0));
       expect(store.getState().seekTargetSeconds).toBe(3.0);
     });
 
@@ -3048,7 +3148,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       store.getState().seekToPts("100" as Pts, { keepPlaying: true });
       expect(video.pauseCalls).toBe(pauses);
       expect(video.paused).toBe(false);
-      expect(video.currentTime).toBe(4);
+      expect(video.currentTime).toBe(aimed(4));
       expect(store.getState().isPlaying).toBe(true);
       expect(store.getState().error).toBeNull();
       // The display target and the null presented frame follow the rules of any seek (ADR 003).
@@ -3094,7 +3194,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       store.getState().seekToPts("100" as Pts, { keepPlaying: true });
       // One seek at a time: the second waits, and the target shows it.
       expect(video.currentTimeSets).toBe(1);
-      expect(video.currentTime).toBe(2);
+      expect(video.currentTime).toBe(aimed(2));
       expect(store.getState().seekTargetSeconds).toBe(4);
       expect(store.getState().isPlaying).toBe(true);
 
@@ -3104,7 +3204,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
 
       fireSeeked(store, identityA, video);
       expect(video.currentTimeSets).toBe(2);
-      expect(video.currentTime).toBe(4);
+      expect(video.currentTime).toBe(aimed(4));
       expect(video.seeking).toBe(true);
       expect(video.paused).toBe(false);
       expect(store.getState().isPlaying).toBe(true);
@@ -3126,7 +3226,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       expect(store.getState().isPlaying).toBe(false);
 
       fireSeeked(store, identityA, video);
-      expect(video.currentTime).toBe(3);
+      expect(video.currentTime).toBe(aimed(3));
       expect(video.paused).toBe(true);
       expect(store.getState().isPlaying).toBe(false);
     });
@@ -3155,7 +3255,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       const pauses = video.pauseCalls;
       store.getState().seekToPts("50" as Pts, { keepPlaying: true });
       expect(video.pauseCalls).toBe(pauses + 1);
-      expect(video.currentTime).toBe(2);
+      expect(video.currentTime).toBe(aimed(2));
       expect(store.getState().isPlaying).toBe(false);
     });
 
@@ -3352,13 +3452,13 @@ describe("Playback Store & PTS Presentation Engine", () => {
       store.getState().syncPause(identityA, video);
       expect(store.getState().isPlaying).toBe(false);
       fireSeeked(store, identityA, video);
-      expect(video.fastSeek).toHaveBeenCalledWith(2.4);
+      expect(video.fastSeek).toHaveBeenCalledWith(aimed(2.4));
 
       // The release: its exact seek waits for the scrub seek, and play starts it at once.
       store.getState().seekToPts("75" as Pts);
       expect(store.getState().isPlaying).toBe(false);
       store.getState().play();
-      expect(video.currentTime).toBe(3);
+      expect(video.currentTime).toBe(aimed(3));
       expect(video.paused).toBe(false);
       expect(store.getState().isPlaying).toBe(true);
       expect(store.getState().seekTargetSeconds).toBe(3);
@@ -3382,7 +3482,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       expect(store.getState().isPlaying).toBe(false);
       // It waits for the seek of the press, and then brings the picture back to the pointer.
       fireSeeked(store, identityA, video);
-      expect(video.fastSeek).toHaveBeenCalledWith(2);
+      expect(video.fastSeek).toHaveBeenCalledWith(aimed(2));
 
       // While paused, the same sample again is a repeat, and the store drops it as before.
       fireSeeked(store, identityA, video);
@@ -3408,7 +3508,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
           // The running seek ends, and seeked starts the latest queued request.
           fireSeeked(store, identityA, video);
           issued++;
-          expect(video.currentTime).toBeCloseTo(i / 5, 12);
+          expect(video.currentTime).toBeCloseTo(aimed(i / 5), 12);
         }
       }
       // The first request, and one for each seeked that found a queued request.
@@ -3416,7 +3516,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
 
       // The queued request of the last press starts, and its frame settles the target.
       fireSeeked(store, identityA, video);
-      expect(video.currentTime).toBe(6);
+      expect(video.currentTime).toBe(aimed(6));
       fireSeeked(store, identityA, video);
       expect(video.currentTimeSets).toBe(2 + issued);
       store.getState().syncPresentedFrame(identityA, 6.0, 2, video);
@@ -3537,7 +3637,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       store.getState().seekToPts("249" as Pts);
       store.getState().resumeAfterSeek();
       expect(video.playCalls).toBe(plays + 1);
-      expect(video.currentTime).toBeCloseTo(9.96, 12);
+      expect(video.currentTime).toBeCloseTo(aimed(9.96), 12);
       expect(video.paused).toBe(false);
       expect(store.getState().isPlaying).toBe(true);
     });
@@ -3553,7 +3653,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       store.getState().seekToPts("100" as Pts);
       store.getState().resumeAfterSeek();
       expect(video.playCalls).toBe(plays + 1);
-      expect(video.currentTime).toBe(4);
+      expect(video.currentTime).toBe(aimed(4));
       expect(store.getState().isPlaying).toBe(true);
     });
 
@@ -3706,9 +3806,12 @@ describe("Playback Store & PTS Presentation Engine", () => {
      * A source calibrated at 0 whose element stands at `pts`, with the frame at `pts` on screen and
      * no seek pending. `frame(mediaTime)` reports a presented frame, as RVFC does.
      */
-    function settledOn(source: PlaybackSource, pts: string) {
+    function settledOn(source: PlaybackSource, pts: string, duration?: number) {
       const store = createPlaybackStore();
-      const video = createFakeVideo();
+      const video = createFakeVideo({
+        duration,
+        clampToDuration: duration !== undefined,
+      });
       const key = getSourceRevisionKey(source);
       let presented = 0;
       const frame = (mediaTime: number): void => {
@@ -3721,7 +3824,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       expect(store.getState().calibrationStatus).toBe("ready");
       store.getState().seekToPts(pts as Pts);
       fireSeeked(store, key, video);
-      frame(video.currentTime);
+      frame((Number(pts) * source.videoTimeBase.n) / source.videoTimeBase.d);
       expect(store.getState().presentedFrame?.inferredSourcePts).toBe(pts);
       expect(store.getState().seekTargetSeconds).toBeNull();
       return { store, video, key, frame };
@@ -3847,7 +3950,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       // The extent can leave out frames of the source, and a click past it can show one of them.
       const { store, video, key, frame } = settledOn(gridExtentSource, "249");
       store.getState().seekToPts("260" as Pts);
-      expect(video.currentTime).toBe(10.4);
+      expect(video.currentTime).toBe(aimed(10.4));
       frame(249 / 25);
       fireSeeked(store, key, video);
       expect(store.getState().seekTargetSeconds).toBe(10.4);
@@ -3859,7 +3962,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
 
     it("on the frame grid, a seek to the end of the extent shows its last frame, and that callback during the seek clears the target", () => {
       // Go to Out on an Out at the end of the extent, or a click at the right end of the ruler.
-      const { store, video, key, frame } = settledOn(gridExtentSource, "245");
+      const { store, video, key, frame } = settledOn(gridExtentSource, "245", 10);
       store.getState().seekToPts("250" as Pts);
       expect(video.currentTime).toBe(10);
       frame(249 / 25);
@@ -3880,7 +3983,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       const { store, video, key, frame } = settledOn(fineGridSource, "2000000");
 
       store.getState().seekToPts("1999999" as Pts);
-      expect(video.currentTime).toBeCloseTo(1.999999, 9);
+      expect(video.currentTime).toBeCloseTo(1.999999 + 4e-7, 9);
       frame(2.0);
       fireSeeked(store, key, video);
       expect(store.getState().seekTargetSeconds).toBeCloseTo(1.999999, 9);
@@ -3905,7 +4008,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
 
         const position = (1234567 - ticksBefore) / 1e6;
         store.getState().seekToPts(String(1234567 - ticksBefore) as Pts);
-        expect(video.currentTime).toBeCloseTo(position, 9);
+        expect(video.currentTime).toBeCloseTo(position + 4e-7, 9);
         frame(1.234567);
         fireSeeked(store, key, video);
         expect(store.getState().seekTargetSeconds).toBeCloseTo(position, 9);
@@ -4077,15 +4180,15 @@ describe("Playback Store & PTS Presentation Engine", () => {
       const { store, video, key, frame } = settledOn(offGridSource, "90000");
 
       store.getState().seekNominal(1);
-      expect(video.currentTime).toBe(1 + 100 / 2997);
+      expect(video.currentTime).toBe(aimed(1 + 100 / 2997));
       frame(93000 / 90000);
       fireSeeked(store, key, video);
-      expect(store.getState().seekTargetSeconds).toBeCloseTo(1 + 100 / 2997, 9);
+      expect(store.getState().seekTargetSeconds).toBeCloseTo(aimed(1 + 100 / 2997), 9);
       expect(store.getState().presentedFrame?.inferredSourcePts).toBe("93000");
 
       // End: the last frame starts 2999 ticks before the last tick.
       store.getState().seekToPts("899999" as Pts, EXTENT_END_SEEK_OPTIONS);
-      expect(video.currentTime).toBeCloseTo(899999 / 90000, 9);
+      expect(video.currentTime).toBeCloseTo(aimed(899999 / 90000), 9);
       frame(897000 / 90000);
       fireSeeked(store, key, video);
       expect(store.getState().seekTargetSeconds).toBeCloseTo(899999 / 90000, 9);
@@ -4097,7 +4200,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       const { store, video, key, frame } = settledOn(sourceA, "25");
 
       store.getState().seekToPts("50" as Pts, { scrub: true });
-      expect(video.currentTime).toBe(2.0);
+      expect(video.currentTime).toBe(aimed(2.0));
       frame(2.0);
       fireSeeked(store, key, video);
       expect(store.getState().seekTargetSeconds).toBe(2.0);
@@ -4130,7 +4233,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       // The anchor runs the seek, and its frame arrives before seeked.
       store.getState().syncPresentedFrame(identityA, 0.0, 1, video);
       expect(store.getState().calibrationStatus).toBe("ready");
-      expect(video.currentTime).toBe(2.0);
+      expect(video.currentTime).toBe(aimed(2.0));
       expect(video.seeking).toBe(true);
       store.getState().syncPresentedFrame(identityA, 2.0, 2, video);
       expect(store.getState().seekTargetSeconds).toBe(2.0);
@@ -4144,11 +4247,11 @@ describe("Playback Store & PTS Presentation Engine", () => {
 
       store.getState().seekToPts("50" as Pts);
       store.getState().seekToPts("75" as Pts);
-      expect(video.currentTime).toBe(2.0);
+      expect(video.currentTime).toBe(aimed(2.0));
       // The frame of the first seek arrives while it runs.
       frame(2.0);
       fireSeeked(store, key, video);
-      expect(video.currentTime).toBe(3.0);
+      expect(video.currentTime).toBe(aimed(3.0));
       expect(store.getState().seekTargetSeconds).toBe(3.0);
 
       // The frame of the queued seek arrives while it runs.
@@ -4246,7 +4349,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
         // Go to Out on an Out at the end of the extent, or a click at the right end of the ruler,
         // while the last frame of the extent is on screen. The position has the index of the end
         // of the extent, which the last frame also holds.
-        const { store, video, key } = settledOn(gridExtentSource, "249");
+        const { store, video, key } = settledOn(gridExtentSource, "249", 10);
 
         store.getState().seekToPts("250" as Pts);
         expect(video.currentTime).toBe(10);
@@ -4580,7 +4683,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       store.getState().seekToPts("25" as Pts); // 1.0s
       expect(video.fastSeek).not.toHaveBeenCalled();
       expect(video.currentTimeSets).toBe(3);
-      expect(video.currentTime).toBe(1.0);
+      expect(video.currentTime).toBe(aimed(1.0));
 
       // exact seekNominal
       fireSeeked(store, identityA, video);
@@ -4645,7 +4748,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       // Scrub seek issued (uses fastSeek)
       store.getState().seekToPts("25" as Pts, { scrub: true });
       expect(video.fastSeek).toHaveBeenCalledTimes(1);
-      expect(video.fastSeek).toHaveBeenCalledWith(1.0);
+      expect(video.fastSeek).toHaveBeenCalledWith(aimed(1.0));
       expect(video.currentTimeSets).toBe(0);
       expect(video.seeking).toBe(true);
 
@@ -4657,7 +4760,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       // Flushed by seeked: currentTime is assigned once more and fastSeek is not called again
       fireSeeked(store, identityA, video);
       expect(video.currentTimeSets).toBe(1);
-      expect(video.currentTime).toBe(2.0);
+      expect(video.currentTime).toBe(aimed(2.0));
       expect(video.fastSeek).toHaveBeenCalledTimes(1);
     });
 
@@ -4672,7 +4775,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       // Scrub seek issued (uses fastSeek)
       store.getState().seekToPts("25" as Pts, { scrub: true });
       expect(video.fastSeek).toHaveBeenCalledTimes(1);
-      expect(video.fastSeek).toHaveBeenCalledWith(1.0);
+      expect(video.fastSeek).toHaveBeenCalledWith(aimed(1.0));
       expect(video.currentTimeSets).toBe(0);
       expect(video.seeking).toBe(true);
 
@@ -4684,7 +4787,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       // Flushed by play() instead: currentTime assigned, fastSeek not called
       store.getState().play();
       expect(video.currentTimeSets).toBe(1);
-      expect(video.currentTime).toBe(2.0);
+      expect(video.currentTime).toBe(aimed(2.0));
       expect(video.fastSeek).toHaveBeenCalledTimes(1);
       expect(video.playCalls).toBe(1);
     });
@@ -5174,7 +5277,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
 
       store.getState().seekToPts("50" as Pts, { scrub: true }); // 2.0s
       expect(video.fastSeek).toHaveBeenCalledTimes(1);
-      expect(video.fastSeek).toHaveBeenCalledWith(2.0);
+      expect(video.fastSeek).toHaveBeenCalledWith(aimed(2.0));
       expect(video.currentTimeSets).toBe(0);
       expect(store.getState().seekTargetSeconds).toBe(2.0);
       expect(store.getState().presentedFrame).toBeNull();
@@ -5339,13 +5442,13 @@ describe("Playback Store & PTS Presentation Engine", () => {
 
     it("a step forward at the last position dispatches no seek, keeps presentedFrame and requests no cue", () => {
       const store = createPlaybackStore();
-      const video = createFakeVideo();
+      const video = createFakeVideo({ duration: 10, clampToDuration: true });
       attachCalibrated(store, video);
 
       // Reach the upper bound of the clamp (approximateDurationSeconds 10.0). The element
       // presents the last frame, PTS 249 at 25 fps.
       store.getState().seekToPts("250" as Pts);
-      expect(video.currentTime).toBe(sourceA.approximateDurationSeconds);
+      expect(video.currentTime).toBe(10);
       settle(store, video, 9.96, 2);
       const presented = store.getState().presentedFrame;
       expect(presented?.inferredSourcePts).toBe("249");
@@ -5357,7 +5460,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       store.getState().seekNominal(3);
 
       expect(video.currentTimeSets).toBe(setsBefore);
-      expect(video.currentTime).toBe(sourceA.approximateDurationSeconds);
+      expect(video.currentTime).toBe(10);
       expect(video.seeking).toBe(false);
       expect(video.pauseCalls).toBe(pauseCallsBefore);
       expect(store.getState().presentedFrame).toBe(presented);
@@ -5872,7 +5975,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
           store.getState().syncBrowserDuration(key, video);
 
           store.getState().seekToPts("899999" as Pts, EXTENT_END_SEEK_OPTIONS);
-          expect(video.currentTime).toBeCloseTo(lead + 899999 / 90000, 9);
+          expect(video.currentTime).toBeCloseTo(aimed(lead + 899999 / 90000), 9);
           // The last frame starts before the last tick.
           settleOn(store, key, video, lead + 897030 / 90000, 2);
           expect(store.getState().presentedFrame?.inferredSourcePts).toBe("897030");
@@ -6148,7 +6251,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
         expect(store.getState().calibrationStatus).toBe("ready");
 
         store.getState().seekToPts("240" as Pts);
-        expect(video.currentTime).toBeCloseTo(14.6, 9);
+        expect(video.currentTime).toBeCloseTo(aimed(14.6), 9);
         settle(store, video, 14.6, 2);
         requestSpy.mockClear();
         const setsBefore = video.currentTimeSets;
@@ -6484,7 +6587,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       k: number,
     ): void {
       store.getState().seekToPts(String(sim.ptsTicks[k]) as Pts);
-      expect(video.currentTime).toBe(sim.startSeconds[k]);
+      expect(video.currentTime).toBe(aimed(sim.startSeconds[k]));
       expect(settleOnTarget(store, sim, video)).toBe(k);
     }
 
@@ -6859,7 +6962,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
           // The click asks for the PTS one tick before the next frame starts.
           store.getState().seekToPts(String(sim.ptsTicks[k + 1] - 1) as Pts);
           expect(video.currentTime).toBeCloseTo(
-            origin + (sim.ptsTicks[k + 1] - 1 - sim.ptsTicks[0]) / 1000,
+            aimed(origin + (sim.ptsTicks[k + 1] - 1 - sim.ptsTicks[0]) / 1000),
             12,
           );
           expect(settleOnTarget(store, sim, video)).toBe(k);
@@ -7029,7 +7132,10 @@ describe("Playback Store & PTS Presentation Engine", () => {
       for (let k = 0; k + 2 < sim.startSeconds.length; k++) {
         goToFrameStart(store, sim, video, k);
         store.getState().seekNominal(1);
-        expect(video.currentTime).toBeCloseTo(sim.startSeconds[k] + interval, 12);
+        expect(video.currentTime).toBeCloseTo(
+          aimed(sim.startSeconds[k] + interval),
+          12,
+        );
         // The display target is the target itself, counted from the calibrated first frame.
         expect(store.getState().seekTargetSeconds).toBeCloseTo(
           video.currentTime - sim.startSeconds[0],
@@ -7683,7 +7789,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
           .getState()
           .syncPresentedFrame(sim.identity, sim.startSeconds[0], 1, video);
         expect(video.currentTimeSets).toBe(1);
-        expect(video.currentTime).toBe(sim.startSeconds[30]);
+        expect(video.currentTime).toBe(aimed(sim.startSeconds[30]));
       });
 
       it("runs on the approximate path when the calibration becomes unavailable", () => {
@@ -8034,7 +8140,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
 
       store.getState().syncPresentedFrame(identityA, 0, 1, video);
       expect(video.currentTimeSets).toBe(1);
-      expect(video.currentTime).toBe(7);
+      expect(video.currentTime).toBe(aimed(7));
       expect(store.getState().seekTargetSeconds).toBe(7);
       expect(store.getState().presentedFrame).toBeNull();
 
@@ -8052,7 +8158,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
 
       store.getState().syncPresentedFrame(identityA, 0, 1, video);
       expect(video.fastSeek).toHaveBeenCalledTimes(1);
-      expect(video.fastSeek).toHaveBeenCalledWith(5);
+      expect(video.fastSeek).toHaveBeenCalledWith(aimed(5));
       expect(video.currentTimeSets).toBe(0);
     });
 
@@ -8094,7 +8200,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
         store.getState().syncPresentedFrame(identityB, 1.5, 1, video);
         expect(store.getState().calibrationStatus).toBe("ready");
         expect(video.currentTimeSets).toBe(setsBefore + 1);
-        expect(video.currentTime).toBeCloseTo(11.51, 9);
+        expect(video.currentTime).toBeCloseTo(aimed(11.51), 9);
 
         store.getState().syncPresentedFrame(identityB, video.currentTime, 2, video);
         expect(store.getState().presentedFrame?.inferredSourcePts).toBe("1300");
@@ -8180,7 +8286,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       store.getState().syncPresentedFrame(identityA, 0.5, 1, video);
       expect(store.getState().calibrationStatus).toBe("ready");
       expect(video.currentTimeSets).toBe(1);
-      expect(video.currentTime).toBeCloseTo(10.5, 9);
+      expect(video.currentTime).toBeCloseTo(aimed(10.5), 9);
       expect(store.getState().seekTargetSeconds).toBeCloseTo(10, 9);
       expect(requestSpy).not.toHaveBeenCalled();
     });
@@ -8390,7 +8496,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
 
         // PTS 75 is 3 s after the calibrated first frame. The playhead does not move back.
         expect(video.currentTimeSets).toBe(1);
-        expect(video.currentTime).toBeCloseTo(LEAD + 3, 9);
+        expect(video.currentTime).toBeCloseTo(aimed(LEAD + 3), 9);
         expect(store.getState().seekTargetSeconds).toBeCloseTo(3, 9);
 
         fireSeeked(store, identityA, video);
@@ -8485,7 +8591,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
         store.getState().seekToPts("3600" as Pts);
         store.getState().syncPresentedFrame(fineIdentity, 0, 1, video);
         expect(video.currentTimeSets).toBe(1);
-        expect(video.currentTime).toBeCloseTo(0.04, 9);
+        expect(video.currentTime).toBeCloseTo(aimed(0.04), 9);
       });
 
       it("runs a seek inside frame 0 off the frame grid, where no frame boundary is known", () => {
@@ -8503,7 +8609,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
           .getState()
           .syncPresentedFrame(getSourceRevisionKey(variableSource), 0, 1, video);
         expect(video.currentTimeSets).toBe(1);
-        expect(video.currentTime).toBeCloseTo(0.02, 9);
+        expect(video.currentTime).toBeCloseTo(aimed(0.02), 9);
       });
     });
 
@@ -8915,7 +9021,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
         expect(store.getState().calibrationStatus).toBe("ready");
         expect(store.getState().hasDeferredNavigation).toBe(false);
         expect(next.currentTimeSets).toBe(1);
-        expect(next.currentTime).toBe(5);
+        expect(next.currentTime).toBe(aimed(5));
 
         // The seek moved the element away from the first frame, so the check is skipped.
         // (The element of the reload is the new attachment, which the check covers.)
@@ -10702,7 +10808,7 @@ describe("Play Segment (ADR 026)", () => {
         const h = attachPlaying(gridSource);
         h.store.getState().playSegment("50" as Pts, "100" as Pts);
         expect(h.video.seeks).toBe(1);
-        expect(h.video.currentTime).toBe(2);
+        expect(h.video.currentTime).toBe(aimed(2));
         expect(h.video.playCalls).toBe(1);
         expect(h.store.getState().seekTargetSeconds).toBe(2);
         h.seeked("50");
@@ -11316,7 +11422,7 @@ describe("Play Segment (ADR 026)", () => {
       // the Out frame: the store seeks back from it to the last tick before the Out.
       h.present("180000");
       expect(h.video.seeks).toBe(2);
-      expect(h.video.currentTime).toBeCloseTo(179999 / 90000, 9);
+      expect(h.video.currentTime).toBeCloseTo(aimed(179999 / 90000), 9);
       expect(h.store.getState().seekTargetSeconds).toBeCloseTo(179999 / 90000, 9);
       expect(h.store.getState().playbackStop).toBeNull();
       h.seeked("177000");
@@ -11340,7 +11446,7 @@ describe("Play Segment (ADR 026)", () => {
       // The Out frame after it is still pulled back.
       h.present("180000");
       expect(h.video.seeks).toBe(2);
-      expect(h.video.currentTime).toBeCloseTo(179999 / 90000, 9);
+      expect(h.video.currentTime).toBeCloseTo(aimed(179999 / 90000), 9);
     });
 
     it("clears the stop with no seek for a frame before the In after the stop", () => {
@@ -11375,7 +11481,7 @@ describe("Play Segment (ADR 026)", () => {
       inside.present("177000");
       inside.present("215100");
       expect(inside.video.seeks).toBe(2);
-      expect(inside.video.currentTime).toBeCloseTo(179999 / 90000, 9);
+      expect(inside.video.currentTime).toBeCloseTo(aimed(179999 / 90000), 9);
 
       h.present("216900");
       expect(h.video.seeks).toBe(1);
@@ -11427,7 +11533,7 @@ describe("Play Segment (ADR 026)", () => {
       // The callback of 177000 was skipped.
       h.frame("180000");
       expect(h.video.seeks).toBe(2);
-      expect(h.video.currentTime).toBeCloseTo(179999 / 90000, 9);
+      expect(h.video.currentTime).toBeCloseTo(aimed(179999 / 90000), 9);
       expect(h.store.getState().playbackStop).toBeNull();
     });
 
@@ -11443,7 +11549,7 @@ describe("Play Segment (ADR 026)", () => {
       expect(h.store.getState().isPlaying).toBe(true);
       h.frame("180000");
       expect(h.video.seeks).toBe(2);
-      expect(h.video.currentTime).toBeCloseTo(179999 / 90000, 9);
+      expect(h.video.currentTime).toBeCloseTo(aimed(179999 / 90000), 9);
     });
 
     // 23.976 fps on 1/24: one tick is almost one frame, so the grid is not exact.
@@ -11473,7 +11579,7 @@ describe("Play Segment (ADR 026)", () => {
       // A frame after the pause that is not the last tick gets one seek back.
       h.present("96");
       expect(h.video.seeks).toBe(2);
-      expect(h.video.currentTime).toBeCloseTo(95 / 24, 9);
+      expect(h.video.currentTime).toBeCloseTo(aimed(95 / 24), 9);
       expect(h.store.getState().playbackStop).toBeNull();
     });
 
@@ -11487,7 +11593,7 @@ describe("Play Segment (ADR 026)", () => {
       expect(h.store.getState().isPlaying).toBe(true);
       h.frame("96");
       expect(h.video.seeks).toBe(2);
-      expect(h.video.currentTime).toBeCloseTo(95 / 24, 9);
+      expect(h.video.currentTime).toBeCloseTo(aimed(95 / 24), 9);
     });
   });
 
@@ -11807,7 +11913,7 @@ describe("Play Segment (ADR 026)", () => {
       h.video.advanceTo(2.1);
       h.store.getState().syncBrowserTime(h.key, h.video);
       expect(h.video.seeks).toBe(2);
-      expect(h.video.currentTime).toBeCloseTo(179999 / 90000, 9);
+      expect(h.video.currentTime).toBeCloseTo(aimed(179999 / 90000), 9);
       expect(h.store.getState().playbackStop).toBeNull();
     });
   });
@@ -11878,7 +11984,7 @@ describe("Play Segment (ADR 026)", () => {
       playFrames(inside, 49, 95);
       inside.present("98");
       expect(inside.video.seeks).toBe(2);
-      expect(inside.video.currentTime).toBeCloseTo(95 / 24, 9);
+      expect(inside.video.currentTime).toBeCloseTo(aimed(95 / 24), 9);
 
       const elsewhere = attachPlaying(coarse);
       startSegment(elsewhere, "48", "96");
@@ -12575,7 +12681,7 @@ describe("Play Segment (ADR 026)", () => {
         expect(h.video.seeking).toBe(true);
         h.store.getState().playSegment(inPts as Pts, outPts as Pts);
         expect(h.store.getState().playbackStop?.phase).toBe("playing");
-        expect(h.video.currentTime).toBe(h.timeOf(inPts));
+        expect(h.video.currentTime).toBe(aimed(h.timeOf(inPts)));
         const w = watch(h);
         h.video.seeking = false;
         h.store.getState().syncSeeked(h.key, h.video);
@@ -12962,7 +13068,7 @@ describe("Play Segment (ADR 026)", () => {
         expect(w.published).toHaveLength(0);
         // The seek to the In of playback 2 is the last seek: no seek back of playback 1.
         expect(h.video.seeks).toBe(2);
-        expect(h.video.currentTime).toBe(h.timeOf("150"));
+        expect(h.video.currentTime).toBe(aimed(h.timeOf("150")));
         for (const write of w.writes) {
           if (write.stop?.inPts === "50") {
             expect(write.playback?.id).toBe(1);
@@ -13416,7 +13522,7 @@ describe("Decode Stall and Reload (decodeStall)", () => {
       expect(store.getState().calibrationStatus).toBe("ready");
       expect(store.getState().hasDeferredNavigation).toBe(false);
       expect(next.currentTimeSets).toBe(1);
-      expect(next.currentTime).toBe(15);
+      expect(next.currentTime).toBe(aimed(15));
       expect(store.getState().seekTargetSeconds).toBe(15);
 
       fireSeeked(store, joinedKey, next);
@@ -13446,7 +13552,7 @@ describe("Decode Stall and Reload (decodeStall)", () => {
       expect(store.getState().hasDeferredNavigation).toBe(true);
       store.getState().syncPresentedFrame(joinedKey, 0, 1, next);
       expect(next.currentTimeSets).toBe(1);
-      expect(next.currentTime).toBe(15);
+      expect(next.currentTime).toBe(aimed(15));
       expect(store.getState().seekTargetSeconds).toBe(15);
     });
 
@@ -13556,13 +13662,13 @@ describe("Decode Stall and Reload (decodeStall)", () => {
       const next = replaceElement(store, stalled);
       loadMetadata(store, next);
       store.getState().syncPresentedFrame(joinedKey, 0, 1, next);
-      expect(next.currentTime).toBe(12);
+      expect(next.currentTime).toBe(aimed(12));
       expect(store.getState().reloadGeneration).toBe(1);
 
       // The seek went into the part that does not decode.
       next.seeking = false;
       expect(store.getState().syncDecodeStall(joinedKey, next)).toBe(true);
-      expect(store.getState().decodeStall).toEqual({ atSeconds: 12 });
+      expect(store.getState().decodeStall).toEqual({ atSeconds: aimed(12) });
       expect(store.getState().seekTargetSeconds).toBeNull();
       expect(store.getState().reloadGeneration).toBe(1);
 
@@ -13730,7 +13836,7 @@ describe("Decode Stall and Reload (decodeStall)", () => {
       const next = replaceElement(store, stalled);
       loadMetadata(store, next);
       store.getState().syncPresentedFrame(joinedKey, 0, 1, next);
-      expect(next.currentTime).toBe(15);
+      expect(next.currentTime).toBe(aimed(15));
     });
 
     it("does nothing without a stall", () => {
@@ -14237,7 +14343,7 @@ describe("A frame step when WebKit keeps the frame of the seek before (ADR 022)"
     fireSeeked(store, key, video);
     store.getState().syncPresentedFrame(key, 15232 / 15360, 3, video);
     expect(store.getState().presentedFrame?.inferredSourcePts).toBe("15232");
-    expect(video.currentTime).toBeCloseTo(frameMiddle(59), 9);
+    expect(video.currentTime).toBeCloseTo(aimed(frameMiddle(59)), 9);
     const sets = video.currentTimeSets;
 
     expect(store.getState().seekNominal(-1)).toBe("edge");
@@ -14255,6 +14361,15 @@ describe("A frame step when WebKit keeps the frame of the seek before (ADR 022)"
     expect(store.getState().seekNominal(-1)).toBe("edge");
 
     expect(video.currentTimeSets).toBe(sets);
+  });
+
+  it("aims at the frame before in a native source with a known anchor too (ADR 107)", () => {
+    const cut: PlaybackSource = { ...source, anchorMediaTime: 0 };
+    const { store, video } = stepThatKeepsTheFrame(100, -1, cut);
+
+    expect(store.getState().seekNominal(-1)).toBe("stepped");
+
+    expect(video.currentTime).toBeCloseTo(frameMiddle(98), 9);
   });
 
   it("seeks once to a target away from the frame of the element", () => {
@@ -14295,6 +14410,276 @@ describe("A frame step when WebKit keeps the frame of the seek before (ADR 022)"
 
     expect(video.currentTimeSets).toBe(sets + 1);
     expect(video.currentTime).toBeCloseTo(frameMiddle(98), 9);
+  });
+});
+
+describe("An MP4 that hides pictures in front of its first one (ADR 107)", () => {
+  // An MP4 that was cut with `ffmpeg -ss … -c copy`. Its first picture starts 1440 ticks behind the
+  // cut, and WebKit counts its media time from the cut.
+  const START = 0.016;
+  const cutSource: PlaybackSource = {
+    path: "/media/cut.mp4",
+    size: 4194304,
+    mtime: 1795151828,
+    videoTimeBase: { n: 1, d: 90000 },
+    videoStartPts: "0" as Pts,
+    videoDurationTicks: "1504920" as TickCount,
+    avgFrameRate: { n: 30, d: 1 },
+    rFrameRate: { n: 30, d: 1 },
+    approximateDurationSeconds: 16.72,
+    anchorMediaTime: START,
+  };
+
+  /** A loaded element of `source`, and the calls of the preview for it. */
+  function setup(source: PlaybackSource = cutSource) {
+    const store = createPlaybackStore();
+    const key = getSourceRevisionKey(source);
+    const load = () => {
+      const video = Object.assign(createFakeVideo({ duration: 16.72 }), {
+        muted: false,
+        playbackRate: 1,
+      });
+      store.getState().attach(source, video);
+      video.readyState = 1;
+      store.getState().syncReady(key, video);
+      return video;
+    };
+    const video = load();
+    const prime = (element = video) =>
+      store.getState().primeFirstFrame(key, element, () => false);
+    let presented = 0;
+    const frame = (mediaTime: number, element = video) => {
+      presented += 1;
+      store.getState().syncPresentedFrame(key, mediaTime, presented, element);
+    };
+    const shownPts = () => store.getState().presentedFrame?.inferredSourcePts;
+    return { store, key, video, load, prime, frame, shownPts };
+  }
+
+  it("gets one paused seek to its first picture, and no play", () => {
+    const { store, video, prime } = setup();
+
+    prime();
+    prime();
+
+    expect(video.playCalls).toBe(0);
+    expect(video.muted).toBe(false);
+    expect(video.playbackRate).toBe(1);
+    expect(video.currentTimeSets).toBe(1);
+    expect(video.currentTime).toBeCloseTo(aimed(START), 12);
+    expect(store.getState().seekTargetSeconds).toBe(0);
+  });
+
+  it.each(["in front of", "behind"])(
+    "names the first picture and the later ones with the callback %s seeked",
+    (order) => {
+      const { store, key, video, prime, frame, shownPts } = setup();
+      const show = (mediaTime: number) => {
+        if (order === "behind") {
+          fireSeeked(store, key, video);
+        }
+        frame(mediaTime);
+        if (order === "in front of") {
+          fireSeeked(store, key, video);
+        }
+      };
+      prime();
+
+      show(START);
+      expect(store.getState().calibrationStatus).toBe("ready");
+      expect(shownPts()).toBe("0");
+      expect(store.getState().seekTargetSeconds).toBeNull();
+      expect(canMarkIn("ready", store.getState().presentedFrame, true)).toBe(true);
+
+      store.getState().seekToPts("63000" as Pts);
+      expect(video.currentTime).toBeCloseTo(aimed(START + 0.7), 12);
+      show(START + 0.7);
+      expect(shownPts()).toBe("63000");
+      expect(store.getState().seekTargetSeconds).toBeNull();
+    },
+  );
+
+  it.each([
+    ["the hidden picture in front of the first one", 0],
+    ["the next tick", START + 1 / 90000],
+    ["the next picture", START + 1 / 30],
+    ["the next keyframe", START + 0.7],
+  ])("loses its calibration when the first callback names %s", (_name, mediaTime) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { store, prime, frame } = setup();
+    prime();
+
+    frame(mediaTime);
+
+    expect(store.getState().calibrationStatus).toBe("unavailable");
+    expect(store.getState().presentedFrame).toBeNull();
+    expect(store.getState().canRecalibrate).toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
+  it("allows for the rounding of the time of the first callback", () => {
+    const { store, prime, frame, shownPts } = setup({
+      ...cutSource,
+      videoTimeBase: { n: 1, d: 10000000 },
+    });
+    prime();
+    frame(START - 1e-6);
+    expect(store.getState().calibrationStatus).toBe("ready");
+    expect(shownPts()).toBe("-10");
+  });
+
+  it.each([
+    ["the store", (store: PlaybackStore) => store.getState().play()],
+    [
+      "a media key",
+      (
+        store: PlaybackStore,
+        key: string,
+        video: ReturnType<typeof createFakeVideo>,
+      ) => {
+        video.paused = false;
+        store.getState().syncPlay(key, video);
+      },
+    ],
+  ])(
+    "takes no PTS from the first callback behind a play of %s during the seek",
+    (_name, play) => {
+      const { store, key, video, prime, frame, shownPts } = setup();
+      prime();
+      play(store, key, video);
+      video.seeking = false;
+
+      // The position of the clock, inside of the first picture.
+      frame(START + 0.0009);
+      expect(store.getState().calibrationStatus).toBe("ready");
+      expect(store.getState().presentedFrame).toBeNull();
+      expect(store.getState().seekTargetSeconds).toBeNull();
+
+      frame(START + 1 / 30);
+      expect(shownPts()).toBe("3000");
+      expect(store.getState().isPlaying).toBe(true);
+    },
+  );
+
+  it("gets the seek from a play that no seek came before, and only once", () => {
+    const { store, key, video, frame, shownPts } = setup();
+    // A jump to the first frame of the next clip while the video plays: the element stands there.
+    store.getState().seekToFrameIndex(0);
+    expect(video.currentTimeSets).toBe(0);
+
+    store.getState().play();
+    expect(video.playCalls).toBe(1);
+    expect(video.currentTimeSets).toBe(1);
+    expect(video.currentTime).toBeCloseTo(aimed(START), 12);
+    fireSeeked(store, key, video);
+    frame(START);
+    frame(START + 1 / 30);
+    expect(shownPts()).toBe("3000");
+
+    store.getState().pause();
+    store.getState().play();
+    expect(video.currentTimeSets).toBe(1);
+  });
+
+  it("takes the PTS from the first callback of a MediaSource source behind a play", () => {
+    const { store, video, frame, shownPts } = setup({
+      ...cutSource,
+      mediaSource: true,
+    });
+    store.getState().play();
+    expect(video.currentTimeSets).toBe(0);
+    frame(START + 1 / 30);
+    expect(shownPts()).toBe("3000");
+  });
+
+  it("gets no seek of its own while a navigation is pending", () => {
+    const { store, key, video, prime, frame, shownPts } = setup();
+    store.getState().seekToPts("90000" as Pts);
+
+    prime();
+
+    expect(store.getState().seekTargetSeconds).toBe(1);
+    fireSeeked(store, key, video);
+    expect(video.currentTimeSets).toBe(1);
+    expect(video.currentTime).toBeCloseTo(aimed(START + 1), 12);
+    frame(START + 1);
+    expect(store.getState().calibrationStatus).toBe("ready");
+    expect(shownPts()).toBe("90000");
+  });
+
+  it.each([
+    ["equal rates", { n: 30, d: 1 }],
+    ["different rates", { n: 2997, d: 100 }],
+  ])(
+    "shows a second picture one tick behind the first one with %s",
+    (_name, avgFrameRate) => {
+      const { store, prime, frame, shownPts } = setup({ ...cutSource, avgFrameRate });
+      store.getState().seekToPts("1" as Pts);
+      prime();
+
+      frame(START + 1 / 90000);
+      expect(store.getState().calibrationStatus).toBe("ready");
+      expect(shownPts()).toBe("1");
+    },
+  );
+
+  it.each([
+    ["the first PTS", (store: PlaybackStore) => store.getState().seekToPts("0" as Pts)],
+    ["frame 0", (store: PlaybackStore) => store.getState().seekToFrameIndex(0)],
+  ])("checks its anchor with the picture of a pending seek to %s", (_name, seek) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { store, prime, frame } = setup();
+    seek(store);
+    prime();
+
+    frame(0);
+    expect(store.getState().calibrationStatus).toBe("unavailable");
+    warn.mockRestore();
+  });
+
+  it("runs a step during the seek behind it", () => {
+    const { store, key, video, prime, frame, shownPts } = setup();
+    prime();
+    store.getState().seekNominal(1);
+    expect(video.currentTimeSets).toBe(1);
+
+    fireSeeked(store, key, video);
+    expect(video.currentTimeSets).toBe(2);
+    expect(video.currentTime).toBeCloseTo(START + 1.5 / 30, 9);
+    frame(START + 1 / 30);
+    fireSeeked(store, key, video);
+    expect(store.getState().calibrationStatus).toBe("ready");
+    expect(shownPts()).toBe("3000");
+  });
+
+  it("gets the seek on each new element", () => {
+    const { store, key, video, load, prime, frame, shownPts } = setup();
+    prime();
+    store.getState().detach(key, video);
+
+    const next = load();
+    prime(next);
+    expect(next.currentTimeSets).toBe(1);
+    frame(START, next);
+    expect(shownPts()).toBe("0");
+  });
+
+  it("gets neither a seek nor a play when it cannot calibrate", () => {
+    const { store, key, video, prime } = setup();
+    store.getState().denySourcePrecision(key, video);
+    prime();
+    expect(store.getState().calibrationStatus).toBe("unavailable");
+    expect(store.getState().error).toBeNull();
+    expect(video.currentTimeSets).toBe(0);
+    expect(video.playCalls).toBe(0);
+  });
+
+  it("gets no seek when it plays through a MediaSource", () => {
+    const { video, prime } = setup({ ...cutSource, mediaSource: true });
+    prime();
+    expect(video.currentTimeSets).toBe(0);
+    expect(video.playCalls).toBe(0);
   });
 });
 
@@ -14420,7 +14805,7 @@ describe("Recalibration (ADR 063)", () => {
 
       store.getState().syncPresentedFrame(key, 0, 1, next);
       expect(store.getState().calibrationStatus).toBe("ready");
-      expect(next.currentTime).toBe(12);
+      expect(next.currentTime).toBe(aimed(12));
       // The old element got nothing.
       expect(video.currentTimeSets).toBe(0);
     });
@@ -14440,7 +14825,7 @@ describe("Recalibration (ADR 063)", () => {
       store.getState().syncPresentedFrame(key, 0, 1, next);
       expect(next.fastSeek).not.toHaveBeenCalled();
       expect(next.currentTimeSets).toBe(1);
-      expect(next.currentTime).toBe(12);
+      expect(next.currentTime).toBe(aimed(12));
     });
 
     it("keeps the steps of the request", () => {
@@ -14586,7 +14971,7 @@ describe("Recalibration (ADR 063)", () => {
       store.getState().syncPresentedFrame(key, 0, 1, next);
       state = store.getState();
       expect(state.calibrationStatus).toBe("ready");
-      expect(next.currentTime).toBe(7);
+      expect(next.currentTime).toBe(aimed(7));
       expect(next.playCalls).toBe(0);
       expect(state.isPlaying).toBe(false);
       fireSeeked(store, key, next);
@@ -14605,7 +14990,7 @@ describe("Recalibration (ADR 063)", () => {
       const next = replaceElement(store, shown);
       loadMetadata(store, next);
       store.getState().syncPresentedFrame(key, 0, 1, next);
-      expect(next.currentTime).toBe(12);
+      expect(next.currentTime).toBe(aimed(12));
     });
 
     it("ends the playback, the cue and the queued seek, and sets no stall", () => {
@@ -14804,7 +15189,7 @@ describe("Recalibration (ADR 063)", () => {
       loadMetadata(store, next);
       store.getState().syncPresentedFrame(key, 0, 1, next);
       expect(next.fastSeek).not.toHaveBeenCalled();
-      expect(next.currentTime).toBe(9);
+      expect(next.currentTime).toBe(aimed(9));
     });
 
     it("does nothing for play, Play Segment, a frame step, a recalibration and a reload of a stall", () => {
@@ -14849,7 +15234,7 @@ describe("Recalibration (ADR 063)", () => {
       loadMetadata(store, next);
       expect(store.getState().isRecalibrating).toBe(false);
       store.getState().syncPresentedFrame(key, 0, 1, next);
-      expect(next.currentTime).toBe(12);
+      expect(next.currentTime).toBe(aimed(12));
     });
 
     it("ends with the attach of another source", () => {
@@ -14923,7 +15308,7 @@ describe("Recalibration (ADR 063)", () => {
       expect(store.getState().calibrationStatus).toBe("ready");
       expect(next.muted).toBe(false);
       expect(next.playbackRate).toBe(1);
-      expect(next.currentTime).toBe(12);
+      expect(next.currentTime).toBe(aimed(12));
     });
 
     it("is not set by the reload of a decode stall, and a stall turns the manual one off", () => {
@@ -15024,7 +15409,7 @@ describe("Recalibration (ADR 063)", () => {
       expect(store.getState().seekTargetSeconds).toBe(3);
       store.getState().syncPresentedFrame(key, 0, 1, next);
       expect(next.currentTimeSets).toBe(1);
-      expect(next.currentTime).toBe(3);
+      expect(next.currentTime).toBe(aimed(3));
     });
 
     it("lets a seek on the ready report of the new element of a stall replace its request", () => {
@@ -15043,7 +15428,7 @@ describe("Recalibration (ADR 063)", () => {
       loadMetadata(store, next);
       store.getState().syncPresentedFrame(key, 0, 1, next);
       expect(next.currentTimeSets).toBe(1);
-      expect(next.currentTime).toBe(3);
+      expect(next.currentTime).toBe(aimed(3));
     });
 
     it("lets a seek on the report of the anchor replace the deferred request", () => {
@@ -15180,7 +15565,7 @@ describe("Recalibration (ADR 063)", () => {
       const next = replaceElement(store, shown);
       loadMetadata(store, next);
       store.getState().syncPresentedFrame(key, 0, 1, next);
-      expect(next.currentTime).toBe(6);
+      expect(next.currentTime).toBe(aimed(6));
     });
 
     it("keeps a frame index on the retired element after a manual recalibration in its deferred form", () => {
@@ -15268,7 +15653,7 @@ describe("Recalibration (ADR 063)", () => {
       expect(state.hasDeferredNavigation).toBe(true);
       expect(state.seekTargetSeconds).toBe(12);
       store.getState().syncPresentedFrame(key, 0, 1, next);
-      expect(next.currentTime).toBe(12);
+      expect(next.currentTime).toBe(aimed(12));
     });
 
     it("hands the request of a stall over to a new element that attaches with its metadata", () => {
@@ -15283,7 +15668,7 @@ describe("Recalibration (ADR 063)", () => {
       replaceElement(store, video, next);
       expect(store.getState().hasDeferredNavigation).toBe(true);
       store.getState().syncPresentedFrame(key, 0, 1, next);
-      expect(next.currentTime).toBe(15);
+      expect(next.currentTime).toBe(aimed(15));
     });
 
     it("recomputes canRecalibrate when the same element attaches again with a source that cannot calibrate", () => {
@@ -15353,7 +15738,7 @@ describe("Recalibration (ADR 063)", () => {
       store.getState().syncPresentedFrame(key, 1.5, 1, next);
       expect(store.getState().calibrationStatus).toBe("ready");
       // 12 s after the anchor at 1.5 s.
-      expect(next.currentTime).toBe(13.5);
+      expect(next.currentTime).toBe(aimed(13.5));
     });
 
     it("takes the origin of a new element that attaches with its metadata", () => {
@@ -15403,7 +15788,7 @@ describe("Recalibration (ADR 063)", () => {
       onDeferredRunWrite(store, "ready", () => store.getState().seekToFrameIndex(-1));
       store.getState().syncPresentedFrame(key, 0, 1, video);
       expect(video.currentTimeSets).toBe(1);
-      expect(video.currentTime).toBe(12);
+      expect(video.currentTime).toBe(aimed(12));
     });
 
     it("keeps a deferred request when a command that the store refuses comes before the anchor", () => {
@@ -15414,7 +15799,7 @@ describe("Recalibration (ADR 063)", () => {
       store.getState().seekApproximate(Number.NaN);
       expect(store.getState().hasDeferredNavigation).toBe(true);
       store.getState().syncPresentedFrame(key, 0, 1, video);
-      expect(video.currentTime).toBe(12);
+      expect(video.currentTime).toBe(aimed(12));
     });
 
     it.each([
@@ -15559,7 +15944,7 @@ describe("Recalibration (ADR 063)", () => {
       expect(store.getState().hasDeferredNavigation).toBe(true);
       expect(store.getState().seekTargetSeconds).toBe(5);
       store.getState().syncPresentedFrame(key, 0, 1, other);
-      expect(other.currentTime).toBe(5);
+      expect(other.currentTime).toBe(aimed(5));
     });
   });
 });
@@ -15646,7 +16031,7 @@ describe("The replacement of the element for a new audio stream (ADR 070)", () =
     expect(state.isRecalibrating).toBe(false);
     expect(state.calibrationStatus).toBe("ready");
     expect(next.currentTimeSets).toBe(1);
-    expect(next.currentTime).toBe(12);
+    expect(next.currentTime).toBe(aimed(12));
     expect(next.playCalls).toBe(0);
     expect(video.currentTimeSets).toBe(sets);
     fireSeeked(store, key, next);
@@ -15674,7 +16059,7 @@ describe("The replacement of the element for a new audio stream (ADR 070)", () =
     const next = replaceWith(store, video);
     next.readyState = 1;
     store.getState().syncReady(key, next);
-    expect(next.currentTime).toBeCloseTo(12.04, 9);
+    expect(next.currentTime).toBeCloseTo(aimed(12.04), 9);
     expect(next.playCalls).toBe(0);
     expect(store.getState().isPlaying).toBe(false);
   });
@@ -15691,7 +16076,7 @@ describe("The replacement of the element for a new audio stream (ADR 070)", () =
     const next = replaceWith(store, video);
     next.readyState = 1;
     store.getState().syncReady(key, next);
-    expect(next.currentTime).toBe(30);
+    expect(next.currentTime).toBe(aimed(30));
   });
 
   describe("a pending frame seek at 23.976 fps on 1/90000", () => {
@@ -15845,7 +16230,7 @@ describe("The replacement of the element for a new audio stream (ADR 070)", () =
       store.getState().replacePreviewElement(ntscKey);
       expect(store.getState().seekTargetSeconds).toBeCloseTo(realStart(7), 12);
       const next = replaceLoaded(store, video);
-      expect(next.currentTime).toBe(26277 / 90000);
+      expect(next.currentTime).toBe(aimed(26277 / 90000));
     });
 
     it("keeps the display target in seconds when no calibration is ready", () => {
@@ -15858,7 +16243,7 @@ describe("The replacement of the element for a new audio stream (ADR 070)", () =
       store.getState().replacePreviewElement(ntscKey);
       expect(store.getState().seekTargetSeconds).toBe(7);
       const next = replaceLoaded(store, video);
-      expect(next.currentTime).toBe(7);
+      expect(next.currentTime).toBe(aimed(7));
       // The new element shows the elapsed seconds of its own request.
       expect(store.getState().seekTargetSeconds).toBeCloseTo(7, 4);
     });
@@ -15880,7 +16265,7 @@ describe("The replacement of the element for a new audio stream (ADR 070)", () =
     store.getState().syncReady(key, next);
     // The new element calibrates from its own anchor, and the position runs on it.
     expect(store.getState().calibrationStatus).toBe("ready");
-    expect(next.currentTime).toBe(7);
+    expect(next.currentTime).toBe(aimed(7));
   });
 
   it("takes a navigation that waits for the anchor with it", () => {
@@ -15908,7 +16293,7 @@ describe("The replacement of the element for a new audio stream (ADR 070)", () =
     store.getState().syncPresentedFrame(key, 0, 1, next);
     // The scrub request runs as an exact seek.
     expect(next.fastSeek).not.toHaveBeenCalled();
-    expect(next.currentTime).toBe(12);
+    expect(next.currentTime).toBe(aimed(12));
   });
 
   it("loads the new element at the start when the old one had no metadata", () => {
@@ -15946,7 +16331,7 @@ describe("The replacement of the element for a new audio stream (ADR 070)", () =
     const last = replaceWith(store, loading);
     last.readyState = 1;
     store.getState().syncReady(key, last);
-    expect(last.currentTime).toBe(12);
+    expect(last.currentTime).toBe(aimed(12));
     expect(loading.currentTimeSets).toBe(0);
   });
 
@@ -15973,7 +16358,7 @@ describe("The replacement of the element for a new audio stream (ADR 070)", () =
     const next = replaceWith(store, video);
     next.readyState = 1;
     store.getState().syncReady(key, next);
-    expect(next.currentTime).toBe(40);
+    expect(next.currentTime).toBe(aimed(40));
   });
 
   it("does nothing for another source, with no element, or for a stalled element", () => {

@@ -7,6 +7,7 @@ use crate::flv::cache::Revision;
 use crate::flv::growth;
 use crate::project::{self, SourceFingerprint};
 use crate::settings;
+use crate::time::Rational;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
@@ -36,6 +37,10 @@ pub struct ImportMediaResult {
     /// (ADR 103).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub changes_picture: bool,
+    /// The time in seconds at which the web view of macOS shows the picture of `video_start_pts`, for an
+    /// MP4 that hides pictures in front of it (ADR 107).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_picture_time: Option<Rational>,
 }
 
 /// The revision of a file that the caller expects (ADR 072): the size, the modification time,
@@ -167,10 +172,14 @@ pub async fn import_media(
                     .allow_file(media_path)
                     .map_err(|error| error.to_string())
             },
-            // The web view of Windows plays on across such a change.
+            // The web view of Windows plays on across a change of the pictures, and the preview sends no
+            // play there to show the first picture.
             |ffmpeg, media_path, probe| {
-                cfg!(target_os = "macos")
-                    && mp4::changes_picture(ffmpeg, media_path, probe, mp4::CHECK_WAIT)
+                if cfg!(target_os = "macos") {
+                    mp4::read_facts(ffmpeg, media_path, probe, mp4::CHECK_WAIT)
+                } else {
+                    mp4::Facts::default()
+                }
             },
         )
     })
@@ -179,7 +188,7 @@ pub async fn import_media(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn import_media_with<ConfiguredPath, Discover, Probe, Allow, ChangesPicture>(
+fn import_media_with<ConfiguredPath, Discover, Probe, Allow, ReadMp4>(
     path: &str,
     expected: Option<&ExpectedRevision>,
     app_data_directory: &Path,
@@ -187,14 +196,14 @@ fn import_media_with<ConfiguredPath, Discover, Probe, Allow, ChangesPicture>(
     discover: Discover,
     probe: Probe,
     allow: Allow,
-    changes_picture: ChangesPicture,
+    read_mp4: ReadMp4,
 ) -> Result<ImportMediaResult, ImportMediaError>
 where
     ConfiguredPath: FnOnce(&Path) -> Option<PathBuf>,
     Discover: FnOnce(Option<&Path>, &Path) -> Result<FfmpegPaths, ffmpeg::LocateError>,
     Probe: FnOnce(&Path, &Path, u64) -> Result<MediaProbe, ProbeError>,
     Allow: FnOnce(&Path) -> Result<(), String>,
-    ChangesPicture: FnOnce(&Path, &Path, &MediaProbe) -> bool,
+    ReadMp4: FnOnce(&Path, &Path, &MediaProbe) -> mp4::Facts,
 {
     let media = validate_media(path)?;
     // The check of an expected revision comes before the probe and before the grant (ADR 072).
@@ -253,7 +262,7 @@ where
         );
     }
 
-    let changes_picture = changes_picture(&executables.ffmpeg, &media.path, &probe);
+    let facts = read_mp4(&executables.ffmpeg, &media.path, &probe);
     Ok(ImportMediaResult {
         path: media.path_text,
         file_name: media.file_name,
@@ -263,7 +272,8 @@ where
         fingerprint: kept.map(|fingerprint| {
             SourceFingerprint::from_parts(fingerprint.start(), fingerprint.fnv1a64())
         }),
-        changes_picture,
+        changes_picture: facts.changes_picture,
+        first_picture_time: facts.first_picture,
     })
 }
 
@@ -620,7 +630,7 @@ fn diagnostic_text(bytes: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::ffmpeg::{ExecutableOrigin, ProbeParseError};
-    use crate::time::{FrameCount, Pts, Rational, TickCount};
+    use crate::time::{FrameCount, Pts, TickCount};
     use std::cell::RefCell;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
@@ -674,7 +684,7 @@ mod tests {
                 },
                 |_, _, _| unreachable!(),
                 |_| unreachable!(),
-                |_, _, _| false,
+                |_, _, _| mp4::Facts::default(),
             )
             .unwrap_err();
             assert_eq!(error.code, expected);
@@ -763,7 +773,7 @@ mod tests {
                 *allow_called.borrow_mut() = true;
                 Ok(())
             },
-            |_, _, _| false,
+            |_, _, _| mp4::Facts::default(),
         )
         .unwrap_err();
 
@@ -808,8 +818,11 @@ mod tests {
                 assert_eq!(ffmpeg, fake_executables(&directory.path).ffmpeg);
                 assert_eq!(path, canonical);
                 assert_eq!(*probe, fake_probe());
-                events.borrow_mut().push("changes-picture");
-                true
+                events.borrow_mut().push("read-mp4");
+                mp4::Facts {
+                    changes_picture: true,
+                    first_picture: Rational::new(2, 125),
+                }
             },
         )
         .unwrap();
@@ -821,17 +834,22 @@ mod tests {
                 "discover",
                 "probe",
                 "allow-file",
-                "changes-picture"
+                "read-mp4"
             ]
         );
         assert_eq!(result.path, canonical.to_str().unwrap());
         assert_eq!(result.file_name, "clip.mp4");
         assert_eq!(result.size, 5);
-        // The page gets the field only for a file whose picture changes.
+        // The page gets each field only for a file that has the fact.
         let value = serde_json::to_value(&result).unwrap();
         assert_eq!(value["changesPicture"], true);
+        assert_eq!(
+            value["firstPictureTime"],
+            serde_json::json!({"n": 2, "d": 125})
+        );
         let value = serde_json::to_value(successful_import(&media_path)).unwrap();
         assert!(value.get("changesPicture").is_none());
+        assert!(value.get("firstPictureTime").is_none());
     }
 
     #[test]
@@ -851,7 +869,7 @@ mod tests {
             },
             |_, _, _| Ok(fake_probe()),
             |_| Ok(()),
-            |_, _, _| false,
+            |_, _, _| mp4::Facts::default(),
         )
         .unwrap();
 
@@ -878,7 +896,7 @@ mod tests {
             },
             |_, _, _| Ok(fake_probe()),
             |_| Ok(()),
-            |_, _, _| false,
+            |_, _, _| mp4::Facts::default(),
         )
         .unwrap();
 
@@ -907,7 +925,7 @@ mod tests {
                 *allowed.borrow_mut() = true;
                 Ok(())
             },
-            |_, _, _| false,
+            |_, _, _| mp4::Facts::default(),
         )
         .unwrap_err();
 
@@ -964,7 +982,7 @@ mod tests {
             |_, _| Ok(fake_executables(&directory.path)),
             |_, _, _| Ok(fake_probe()),
             |_| Err("scope rejected pattern".to_owned()),
-            |_, _, _| false,
+            |_, _, _| mp4::Facts::default(),
         )
         .unwrap_err();
 
@@ -1110,7 +1128,7 @@ mod tests {
             |_, _| Ok(fake_executables(app_data)),
             |_, _, _| Ok(fake_probe()),
             |_| Ok(()),
-            |_, _, _| false,
+            |_, _, _| mp4::Facts::default(),
         )
         .unwrap()
     }
@@ -1136,7 +1154,7 @@ mod tests {
                 Ok(probe)
             },
             |_| Ok(()),
-            |_, _, _| false,
+            |_, _, _| mp4::Facts::default(),
         )
         .unwrap();
         fs::write(&media_path, after).unwrap();
@@ -1220,7 +1238,7 @@ mod tests {
                 *grants.borrow_mut() += 1;
                 Ok(())
             },
-            |_, _, _| false,
+            |_, _, _| mp4::Facts::default(),
         );
         ExpectedImport {
             result,
@@ -1500,7 +1518,7 @@ mod tests {
                 |_, _| Ok(fake_executables(&directory.path)),
                 |_, _, _| Ok(probe),
                 |_| Ok(()),
-                |_, _, _| false,
+                |_, _, _| mp4::Facts::default(),
             )
             .unwrap()
         };
@@ -1586,7 +1604,7 @@ mod tests {
             |_, _| panic!("discovery must not run"),
             |_, _, _| panic!("the probe must not run"),
             |_| panic!("the grant must not happen"),
-            |_, _, _| false,
+            |_, _, _| mp4::Facts::default(),
         )
         .unwrap_err();
         assert_eq!(error.code, ImportMediaErrorCode::RevisionMismatch);

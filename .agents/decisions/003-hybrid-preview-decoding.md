@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-08-31
 - Deciders: capric98
-- Amended by: ADR 039, ADR 046, ADR 052, ADR 063, ADR 074, ADR 075, ADR 083
+- Amended by: ADR 039, ADR 046, ADR 052, ADR 063, ADR 074, ADR 075, ADR 083, ADR 107
 
 ## Context
 
@@ -174,6 +174,12 @@ frame from there.
 At a quarter of the rate, each frame stays on screen four times as long. A frame callback that
 the main thread delays is then less likely to report the second frame as the first one. A play
 of the user has the same risk at the normal rate. Windows does not prime.
+
+(Changed on 2026-12-27.) An MP4 that was cut without a new encode can hide frames in front of its
+first one. WebKit starts to play such a file at the next keyframe, and it can then send no frame
+callback at all. So the import on macOS reads the media time of the first frame of such a file from
+the file. This time is the anchor, and it needs no frame callback. The preview sends one seek of the
+paused element in place of the priming play. ADR 107 gives the rules.
 
 (Changed on 2026-11-28.) A measurement in the application on macOS looked at the first frame
 callback of native sources. It used six MP4 files of one recorder. The files are H.264 at 60

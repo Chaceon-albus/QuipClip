@@ -7,6 +7,7 @@ import {
   scrubAudioController,
   type PlaybackSource,
 } from "@/features/playback";
+import { aimed } from "@/features/playback/seekTestSupport";
 import { createTimelineStore } from "@/features/timeline/store";
 import type { SequenceSource } from "@/features/timeline/sequence";
 import { toVirtualPts } from "@/features/timeline/virtualTime";
@@ -470,7 +471,7 @@ describe("sequence playback", () => {
       h.sequence.store.getState().seekToPts(h.virtual("b1", "25"), click);
       expect(h.timeline.getState().attachedClipId).toBe("b1");
       const element = showB(h);
-      expect(element.currentTime).toBe(1);
+      expect(element.currentTime).toBe(aimed(1));
       expect(element.paused).toBe(false);
       expect(h.playback.getState().isPlaying).toBe(true);
       expect(h.sequence.store.getState().switching).toBe(false);
@@ -501,7 +502,7 @@ describe("sequence playback", () => {
       h.sequence.store.getState().seekToPts(h.virtual("b1", "25"), click);
       const b = loadB(h);
       b.calibrate();
-      expect(b.element.currentTime).toBe(1);
+      expect(b.element.currentTime).toBe(aimed(1));
       expect(b.element.paused).toBe(true);
       expect(h.playback.getState().isPlaying).toBe(false);
     });
@@ -539,7 +540,7 @@ describe("sequence playback", () => {
       expect(element.paused).toBe(true);
       expect(element.currentTime).toBe(0);
       h.playback.getState().syncPresentedFrame(key, 0, 1, element);
-      expect(element.currentTime).toBe(2);
+      expect(element.currentTime).toBe(aimed(2));
       expect(element.paused).toBe(false);
       expect(h.playback.getState().isPlaying).toBe(true);
     });
@@ -551,7 +552,7 @@ describe("sequence playback", () => {
       const b = loadB(h);
       h.sequence.store.getState().seekToPts(h.virtual("b1", "50"));
       b.calibrate();
-      expect(b.element.currentTime).toBe(2);
+      expect(b.element.currentTime).toBe(aimed(2));
       expect(b.element.paused).toBe(true);
     });
 
@@ -560,7 +561,7 @@ describe("sequence playback", () => {
       endA(h, playingOnA(h));
       h.sequence.store.getState().seekToPts(h.virtual("b1", "50"), click);
       const element = showB(h);
-      expect(element.currentTime).toBe(2);
+      expect(element.currentTime).toBe(aimed(2));
       expect(element.paused).toBe(false);
     });
 
@@ -579,7 +580,7 @@ describe("sequence playback", () => {
       // The Play Segment of b1 waits for the attach, and the click takes its play.
       h.sequence.store.getState().seekToPts(h.virtual("b1", "25"), click);
       const element = showB(h);
-      expect(element.currentTime).toBe(1);
+      expect(element.currentTime).toBe(aimed(1));
       expect(element.paused).toBe(false);
       // The click drops the Out: the playback goes on with no stop point.
       expect(h.playback.getState().playbackStop).toBeNull();
@@ -597,7 +598,7 @@ describe("sequence playback", () => {
       h.sequence.store.getState().seekToPts(h.virtual("a2", "25"), click);
       // The two clips share an element, so the seek runs at once, and the store plays on.
       expect(h.timeline.getState().attachedClipId).toBe("a2");
-      expect(element.currentTime).toBe(1);
+      expect(element.currentTime).toBe(aimed(1));
       expect(element.paused).toBe(false);
       expect(h.playback.getState().isPlaying).toBe(true);
       expect(plays).toBe(0);
@@ -609,7 +610,7 @@ describe("sequence playback", () => {
       // The element paused at its end, and its `pause` event did not run yet.
       element.paused = true;
       h.sequence.store.getState().seekToPts(h.virtual("a1", "100"), click);
-      expect(element.currentTime).toBe(4);
+      expect(element.currentTime).toBe(aimed(4));
       expect(element.paused).toBe(true);
       expect(h.playback.getState().isPlaying).toBe(false);
     });
@@ -636,7 +637,7 @@ describe("sequence playback", () => {
       expect(plays).toBe(0);
       expect(first.paused).toBe(true);
       const element = showB(h);
-      expect(element.currentTime).toBe(2);
+      expect(element.currentTime).toBe(aimed(2));
       expect(element.paused).toBe(false);
       expect(h.playback.getState().isPlaying).toBe(true);
     });
@@ -739,7 +740,7 @@ describe("sequence playback", () => {
         h.clock.advance(60_000);
         expect(b.element.paused).toBe(true);
         b.calibrate();
-        expect(b.element.currentTime).toBe(0);
+        expect(b.element.currentTime).toBe(aimed(0));
         expect(b.element.paused).toBe(false);
       });
 
@@ -766,7 +767,7 @@ describe("sequence playback", () => {
         h.sequence.store.getState().reset();
         const b = loadB(h);
         b.calibrate();
-        expect(b.element.currentTime).toBe(1);
+        expect(b.element.currentTime).toBe(aimed(1));
         expect(b.element.paused).toBe(true);
       });
 
@@ -777,7 +778,7 @@ describe("sequence playback", () => {
         h.sequence.notePreviewFailure(getSourceRevisionKey(B.media));
         const b = loadB(h);
         b.calibrate();
-        expect(b.element.currentTime).toBe(1);
+        expect(b.element.currentTime).toBe(aimed(1));
         expect(b.element.paused).toBe(true);
       });
 
@@ -791,7 +792,7 @@ describe("sequence playback", () => {
           endA(h, playingOnA(h));
           end(h);
           const element = showB(h);
-          expect(element.currentTime).toBe(0);
+          expect(element.currentTime).toBe(aimed(0));
           expect(element.paused).toBe(false);
         }
       });
@@ -1039,7 +1040,7 @@ describe("sequence playback", () => {
       const h = harness([a1, b1], VARIABLE);
       const { element } = attach(h.playback, VARIABLE);
       h.sequence.seekToClipTime("a1", cue(1.01, null), KEEP);
-      expect(element.currentTime).toBe(1);
+      expect(element.currentTime).toBe(aimed(1));
       expect(h.playback.getState().seekTargetSeconds).toBe(1);
     });
 
@@ -1132,7 +1133,7 @@ describe("sequence playback", () => {
       // The time of the PTS, and not the seconds of the cue.
       expect(h.playback.getState().seekTargetSeconds).toBe(1);
       a.calibrate();
-      expect(a.element.currentTime).toBe(1);
+      expect(a.element.currentTime).toBe(aimed(1));
     });
 
     it("keeps the first frame of another clip on screen for a cue at 0", () => {
@@ -1228,7 +1229,7 @@ describe("sequence playback", () => {
       const b = load(h, B);
       h.sequence.store.getState().seekToPts(h.virtual("b1", "100"));
       b.calibrate();
-      expect(b.element.currentTime).toBe(4);
+      expect(b.element.currentTime).toBe(aimed(4));
     });
 
     it.each([
@@ -1329,7 +1330,7 @@ describe("sequence playback", () => {
 
     it.each([
       ["with an exact grid", A, cue(0.99, 25), 1, 1.02],
-      ["with a variable frame rate", VARIABLE, cue(1.01, null), 1, 1],
+      ["with a variable frame rate", VARIABLE, cue(1.01, null), 1, aimed(1)],
     ] as const)(
       "goes to the target on the new element of a manual recalibration of a source %s",
       (_name, which, time, shownSeconds, position) => {
@@ -1482,7 +1483,7 @@ describe("sequence playback", () => {
       const next = attachLoaded(h.playback, A);
       h.playback.getState().syncPresentedFrame(next.key, 0, 1, next.element);
       // The position of the store, in seconds of the clip, maps onto the virtual axis.
-      expect(next.element.currentTime).toBe(3);
+      expect(next.element.currentTime).toBe(aimed(3));
       expect(h.sequence.store.getState().seekTargetSeconds).toBe(3);
     });
 
@@ -1530,7 +1531,7 @@ describe("sequence playback", () => {
 
       h.playback.getState().syncPresentedFrame(next.key, 0, 1, next.element);
       expect(h.sequence.store.getState().switching).toBe(false);
-      expect(next.element.currentTime).toBe(1);
+      expect(next.element.currentTime).toBe(aimed(1));
       expect(h.sequence.store.getState().seekTargetSeconds).toBe(11);
     });
 
@@ -1670,7 +1671,7 @@ describe("sequence playback", () => {
       next.element.readyState = 1;
       h.playback.getState().syncReady(next.key, next.element);
       h.playback.getState().syncPresentedFrame(next.key, 0, 1, next.element);
-      expect(next.element.currentTime).toBe(6);
+      expect(next.element.currentTime).toBe(aimed(6));
     });
 
     it.each([
@@ -1706,7 +1707,7 @@ describe("sequence playback", () => {
         next.element.readyState = 1;
         h.playback.getState().syncReady(next.key, next.element);
         h.playback.getState().syncPresentedFrame(next.key, 0, 1, next.element);
-        expect(next.element.currentTime).toBe(6);
+        expect(next.element.currentTime).toBe(aimed(6));
       },
     );
   });
@@ -1812,7 +1813,7 @@ describe("sequence playback", () => {
 
       const next = replaceLoaded(h.playback, B, incoming);
       h.playback.getState().syncPresentedFrame(next.key, 0, 1, next.element);
-      expect(next.element.currentTime).toBe(1);
+      expect(next.element.currentTime).toBe(aimed(1));
       expect(next.element.paused).toBe(true);
       expect(h.playback.getState().isPlaying).toBe(false);
       expect(h.playback.getState().playbackStop).toBeNull();
@@ -1875,7 +1876,7 @@ describe("sequence playback", () => {
       next.readyState = 1;
       h.playback.getState().syncReady(shown.key, next);
       h.playback.getState().syncPresentedFrame(shown.key, 0, 1, next);
-      expect(next.currentTime).toBe(6);
+      expect(next.currentTime).toBe(aimed(6));
     });
 
     /**
@@ -1941,7 +1942,7 @@ describe("sequence playback", () => {
       h.sequence.dropPlayIntent();
 
       const retried = attachRetried(h.playback, A);
-      expect(retried.element.currentTime).toBe(8);
+      expect(retried.element.currentTime).toBe(aimed(8));
       expect(retried.element.paused).toBe(true);
       expect(h.playback.getState().isPlaying).toBe(false);
       // The Out across the junction is gone, so a late end does not go on at b1.
@@ -2167,7 +2168,7 @@ describe("the program play (ADR 074)", () => {
       phase: "playing",
     });
     expect(h.playback.getState().segmentPlayback).toEqual({ id: 1, reached: false });
-    expect(a.element.currentTime).toBe(2);
+    expect(a.element.currentTime).toBe(aimed(2));
 
     a.seeked("50");
     const state = h.runState();
@@ -2187,7 +2188,7 @@ describe("the program play (ADR 074)", () => {
       phase: "playing",
     });
     expect(h.playback.getState().segmentPlayback).toEqual({ id: 2, reached: false });
-    expect(a.element.currentTime).toBe(6);
+    expect(a.element.currentTime).toBe(aimed(6));
 
     a.seeked("150");
     const pauses = a.element.pauseCalls;
@@ -2213,7 +2214,7 @@ describe("the program play (ADR 074)", () => {
     a.frame("99");
     await settle();
     expect(h.runState()).toEqual({ action: "program", part: 2, count: 2 });
-    expect(a.element.currentTime).toBe(6);
+    expect(a.element.currentTime).toBe(aimed(6));
     a.seeked("150");
     a.frame("199");
     await settle();
@@ -2264,7 +2265,7 @@ describe("the program play (ADR 074)", () => {
       phase: "playing",
     });
     expect(h.playback.getState().segmentPlayback).toEqual({ id: 2, reached: false });
-    expect(b.element.currentTime).toBe(1);
+    expect(b.element.currentTime).toBe(aimed(1));
 
     b.seeked("25");
     b.frame("74");
@@ -2326,7 +2327,7 @@ describe("the program play (ADR 074)", () => {
     });
 
     // The seek of part two ends, and part two plays to its stop.
-    expect(a.element.currentTime).toBe(6);
+    expect(a.element.currentTime).toBe(aimed(6));
     a.seeked("150");
     a.frame("170");
     await settle();
@@ -2396,7 +2397,7 @@ describe("the program play (ADR 074)", () => {
       outPts: "75",
       phase: "playing",
     });
-    expect(b.element.currentTime).toBe(1);
+    expect(b.element.currentTime).toBe(aimed(1));
   });
 
   it("does not go on when the run ended in the task that reached the stop", async () => {
@@ -2409,7 +2410,7 @@ describe("the program play (ADR 074)", () => {
     expect(h.runState()).toBeNull();
     expect(h.playback.getState().segmentPlayback).toEqual({ id: 1, reached: true });
     expect(h.playback.getState().playbackStop).toBeNull();
-    expect(a.element.currentTime).toBeCloseTo(10 / 25, 9);
+    expect(a.element.currentTime).toBeCloseTo(aimed(10 / 25), 9);
   });
 
   it("takes reached in the timer before it fails, and one time for a part", async () => {
@@ -2514,7 +2515,7 @@ describe("the program play (ADR 074)", () => {
       // The clip that loads stays, and its request runs as a seek with no play.
       expect(h.timeline.getState().attachedClipId).toBe("b1");
       const b = h.show(B);
-      expect(b.element.currentTime).toBe(1);
+      expect(b.element.currentTime).toBe(aimed(1));
       expect(b.element.paused).toBe(true);
       expect(h.playback.getState().isPlaying).toBe(false);
       expect(h.playback.getState().playbackStop).toBeNull();
@@ -2541,7 +2542,7 @@ describe("the program play (ADR 074)", () => {
       // The first frame ends the prime, and the seek to the start of the part runs.
       b.present("0");
       expect(b.element.paused).toBe(true);
-      expect(b.element.currentTime).toBe(1);
+      expect(b.element.currentTime).toBe(aimed(1));
       expect(h.playback.getState().isPlaying).toBe(false);
       expect(h.playback.getState().playbackStop).toBeNull();
     });
@@ -2557,7 +2558,7 @@ describe("the program play (ADR 074)", () => {
       expect(h.timeline.getState().attachedClipId).toBe("b1");
       const b = h.show(B);
       await settle();
-      expect(b.element.currentTime).toBe(2);
+      expect(b.element.currentTime).toBe(aimed(2));
       expect(b.element.paused).toBe(true);
       expect(h.playback.getState().isPlaying).toBe(false);
     });
@@ -2612,7 +2613,7 @@ describe("the program play (ADR 074)", () => {
       expect(h.playback.getState().isPlaying).toBe(false);
       const b = h.show(B);
       await settle();
-      expect(b.element.currentTime).toBe(1);
+      expect(b.element.currentTime).toBe(aimed(1));
       expect(b.element.paused).toBe(true);
     });
 
@@ -2818,11 +2819,11 @@ describe("the program play (ADR 074)", () => {
         seg("s2", "c1", "700", "c1", "750"),
       ]);
       h.sequence.startProgramPlay("program", h.parts());
-      expect(c.element.currentTime).toBe(1);
+      expect(c.element.currentTime).toBe(aimed(1));
       // The seek ends with no frame: the display target of the seek stays set.
       c.landed();
       expect(h.playback.getState().seekTargetSeconds).toBe(1);
-      expect(h.playback.getState().approximateBrowserTimeSeconds).toBe(1);
+      expect(h.playback.getState().approximateBrowserTimeSeconds).toBe(aimed(1));
       await playHidden(h, c, 1.25, 26);
       expect(h.runState()).toEqual({ action: "program", part: 1, count: 2 });
       // The clock passes the Out at 26 s, and the store stops the playback.
@@ -2884,12 +2885,12 @@ describe("the program play (ADR 074)", () => {
         seg("s1", "c1", "50", "c1", "400"),
         seg("s2", "c1", "700", "c1", "750"),
       ]);
-      // The element stands at 2 s, the start of the part.
-      c.tick(2);
+      // The element stands at 2 s, where a seek to the start of the part goes.
+      c.tick(aimed(2));
       h.sequence.startProgramPlay("program", h.parts());
       // The seek lands where the clock stands: the store writes no clock.
       c.landed();
-      expect(h.playback.getState().approximateBrowserTimeSeconds).toBe(2);
+      expect(h.playback.getState().approximateBrowserTimeSeconds).toBe(aimed(2));
       await playHidden(h, c, 2.25, 16);
       h.clock.advance(100);
       c.tick(16.1);
@@ -3064,7 +3065,7 @@ describe("the program play (ADR 074)", () => {
       // The prime goes on, and the request runs as a seek to the start of the part.
       expect(b.element.paused).toBe(false);
       b.present("0");
-      expect(b.element.currentTime).toBe(1);
+      expect(b.element.currentTime).toBe(aimed(1));
       expect(b.element.paused).toBe(true);
       expect(h.playback.getState().playbackStop).toBeNull();
     });
@@ -3209,7 +3210,7 @@ describe("the program play (ADR 074)", () => {
       h.playback.getState().detach(b.key, b.element);
       const next = h.show(B);
       await settle();
-      expect(next.element.currentTime).toBe(1);
+      expect(next.element.currentTime).toBe(aimed(1));
       expect(next.element.paused).toBe(true);
       expect(h.playback.getState().isPlaying).toBe(false);
       expect(h.playback.getState().playbackStop).toBeNull();
@@ -3285,7 +3286,7 @@ describe("the program play (ADR 074)", () => {
       // The user loads the clip again: its request runs as a seek with no play.
       const again = h.show(B);
       await settle();
-      expect(again.element.currentTime).toBe(1);
+      expect(again.element.currentTime).toBe(aimed(1));
       expect(again.element.paused).toBe(true);
       expect(h.playback.getState().isPlaying).toBe(false);
       expect(h.playback.getState().playbackStop).toBeNull();

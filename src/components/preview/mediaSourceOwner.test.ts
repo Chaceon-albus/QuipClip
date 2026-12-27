@@ -8,6 +8,7 @@ import type {
   MseVideoElement,
 } from "@/features/playback/mse/controller";
 import type { PcmCue } from "@/features/playback/mse/pcmCue";
+import { aimed } from "@/features/playback/seekTestSupport";
 import type { Pts } from "@/types/project";
 import {
   createMediaSourceOwner,
@@ -699,8 +700,8 @@ describe("the seek over a gap, with the playback store", () => {
     controllers[0]?.onGap(0.08, 0);
     next.readyState = 1;
     store.getState().syncReady(key, next);
-    expect(next.currentTime).toBe(5);
+    expect(next.currentTime).toBe(aimed(5));
     await Promise.resolve();
-    expect(next.currentTime).toBe(5);
+    expect(next.currentTime).toBe(aimed(5));
   });
 });

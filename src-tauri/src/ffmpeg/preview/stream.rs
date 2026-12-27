@@ -929,7 +929,7 @@ mod tests {
         AudioMode, SeekContainer, PCM_SAMPLE_RATE,
     };
     use crate::ffmpeg::preview::boxes::boxes;
-    use crate::ffmpeg::preview::mp4::changes_picture;
+    use crate::ffmpeg::preview::mp4::read_facts;
     use crate::ffmpeg::preview::registry::Lane;
     use crate::ffmpeg::MediaProbe;
     use crate::flv::test_support::TestDirectory;
@@ -2570,8 +2570,9 @@ mod tests {
             ] {
                 let (path, probe) = mp4_copy(&ffmpeg, &make(&ffmpeg, &dir, &sizes));
                 let what = format!("form {form}, {sizes:?}");
-                let changes =
-                    |probe: &MediaProbe| changes_picture(&ffmpeg, &path, probe, HEADER_WAIT * 4);
+                let changes = |probe: &MediaProbe| {
+                    read_facts(&ffmpeg, &path, probe, HEADER_WAIT * 4).changes_picture
+                };
                 assert_eq!(changes(&probe), second.is_some(), "{what}");
                 // The page plays another codec or container as before, so it needs no answer.
                 let mut other = probe.clone();
@@ -2635,10 +2636,61 @@ mod tests {
         }
     }
 
+    /// FFmpeg cuts a copy at any time, also inside of a picture, and starts it at the keyframe in front.
+    #[test]
+    fn a_cut_mp4_gives_the_time_of_its_first_picture() {
+        let Some(ffmpeg) = ffmpeg() else {
+            return;
+        };
+        let dir = TestDirectory::new();
+        let run = |arguments: &[&str], output: &Path| {
+            let status = command_without_console(&ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-y"])
+                .args(arguments)
+                .arg(output)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        let recording = dir.path.join("recording.ts");
+        let video = "testsrc2=size=320x180:rate=30:duration=4";
+        let encoder = "-c:v libx264 -preset ultrafast -bf 2 -g 30";
+        let encoder: Vec<_> = encoder.split(' ').collect();
+        run(
+            &[&["-f", "lavfi", "-i", video][..], &encoder].concat(),
+            &recording,
+        );
+        let (whole, probe) = mp4_copy(&ffmpeg, &recording);
+        let first = |path: &Path, codec: &str| {
+            let mut probe = probe.clone();
+            probe.video_codec = codec.to_owned();
+            read_facts(&ffmpeg, path, &probe, HEADER_WAIT * 4).first_picture
+        };
+        assert_eq!(first(&whole, "h264"), None);
+        let path = dir.path.join("cut.mp4");
+        // The cut at 2 s is at a keyframe and hides nothing. The other ones lie in the pictures 45 and 69.
+        for (cut, codec, behind_cut) in [
+            ("1.51", "h264", Some(46.0 / 30.0 - 1.51)),
+            ("1.51", "hevc", Some(46.0 / 30.0 - 1.51)),
+            ("2.32", "h264", Some(70.0 / 30.0 - 2.32)),
+            ("2", "h264", None),
+        ] {
+            let input = whole.to_str().unwrap();
+            run(&["-ss", cut, "-i", input, "-c", "copy"], &path);
+            let found = first(&path, codec).map(Rational::to_f64);
+            let right = match (found, behind_cut) {
+                (Some(found), Some(behind_cut)) => (found - behind_cut).abs() < 1e-3,
+                (found, behind_cut) => found == behind_cut,
+            };
+            assert!(right, "{cut}, {codec}: {found:?}, not {behind_cut:?}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_check_of_an_mp4_that_takes_too_long_says_no_and_ends_its_process() {
         use crate::ffmpeg::capabilities::smoke::pid_child;
+        use crate::ffmpeg::preview::mp4::Facts;
         let Some(ffmpeg) = ffmpeg() else {
             return;
         };
@@ -2649,7 +2701,7 @@ mod tests {
         let program = hanging_program(&dir, &pid, "");
         let wait = Duration::from_secs(1);
         let began = Instant::now();
-        assert!(!changes_picture(&program, &path, &probe, wait));
+        assert_eq!(read_facts(&program, &path, &probe, wait), Facts::default());
         assert!(began.elapsed() >= wait);
         assert!(began.elapsed() < Duration::from_secs(10));
         assert_reaped_soon(pid_child::wait_for_pid(&pid));

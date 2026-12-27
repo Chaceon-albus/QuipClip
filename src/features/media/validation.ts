@@ -424,6 +424,12 @@ export function validateImportMediaResult(value: unknown): ImportMediaResult {
     );
   }
 
+  if (r.firstPictureTime !== undefined && !isNonNegativeRational(r.firstPictureTime)) {
+    throw new TypeError(
+      "Invalid media import result: firstPictureTime must be a non-negative rational",
+    );
+  }
+
   const result: ImportMediaResult = {
     ...(value as ImportMediaResult),
     probe: normalizedProbe,

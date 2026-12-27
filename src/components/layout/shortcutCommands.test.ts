@@ -11,6 +11,7 @@ import {
   type PlaybackMediaElement,
   type PlaybackSource,
 } from "@/features/playback";
+import { aimed } from "@/features/playback/seekTestSupport";
 import type { ImportMediaResult } from "@/features/media/types";
 import { buildProgramParts } from "@/features/sequence/programParts";
 import type { MediaBySource } from "@/features/sequence/virtualMedia";
@@ -3342,7 +3343,7 @@ describe("planShortcutCommand", () => {
         pts: "899999",
         options: EXTENT_END_SEEK_OPTIONS,
       });
-      expect(h.element.currentTime).toBeCloseTo(0.5 + 899_999 / 90_000, 9);
+      expect(h.element.currentTime).toBeCloseTo(aimed(0.5 + 899_999 / 90_000), 9);
       // The last frame starts at 9.967 s.
       h.presentSeekedFrame(0.5 + 897_030 / 90_000);
       expect(h.shownPts()).toBe("897030");
@@ -3804,7 +3805,7 @@ describe("planShortcutCommand", () => {
 
       h.anchor(0.5);
       expect(h.element.currentTimeSets).toBe(1);
-      expect(h.element.currentTime).toBeCloseTo(0.5 + 249 / 25, 9);
+      expect(h.element.currentTime).toBeCloseTo(aimed(0.5 + 249 / 25), 9);
       h.presentSeekedFrame();
       expect(h.shownPts()).toBe("249");
 
@@ -3860,7 +3861,7 @@ describe("planShortcutCommand", () => {
 
       h.anchor();
       expect(h.element.currentTimeSets).toBe(1);
-      expect(h.element.currentTime).toBeCloseTo(1, 9);
+      expect(h.element.currentTime).toBeCloseTo(aimed(1), 9);
       h.presentSeekedFrame();
       expect(h.shownPts()).toBe("25");
     });
@@ -3898,7 +3899,7 @@ describe("planShortcutCommand", () => {
           inPts: "50",
           outPts: "100",
         });
-        expect(h.element.currentTime).toBe(2);
+        expect(h.element.currentTime).toBe(aimed(2));
         expect(h.playback.getState().isPlaying).toBe(true);
         h.presentSeekedFrame();
         playTo(h, 51, 99);
@@ -3914,7 +3915,7 @@ describe("planShortcutCommand", () => {
 
         expect(h.press("playSegment")).toMatchObject({ kind: "playSegment" });
         expect(h.element.currentTimeSets).toBe(2);
-        expect(h.element.currentTime).toBe(2);
+        expect(h.element.currentTime).toBe(aimed(2));
         expect(h.playback.getState().playbackStop?.phase).toBe("playing");
       });
 

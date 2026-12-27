@@ -128,6 +128,7 @@ document summarizes them and shows how the parts fit together.
 | [`104-use-the-picture-size-of-the-marked-place.md`](../.agents/decisions/104-use-the-picture-size-of-the-marked-place.md)                                               | Export Frame and the export dialog use the picture size of the marked place                |
 | [`105-export-a-piece-across-a-change-of-the-colors.md`](../.agents/decisions/105-export-a-piece-across-a-change-of-the-colors.md)                                       | With FFmpeg 9.1, a piece across a change of only the colors has all its pictures           |
 | [`106-keep-an-flv-playing-where-its-audio-or-both-tracks-are-missing.md`](../.agents/decisions/106-keep-an-flv-playing-where-its-audio-or-both-tracks-are-missing.md)   | The preview of an FLV goes on where the recording has no audio, or no audio and no video   |
+| [`107-show-the-right-picture-in-a-cut-mp4-and-after-each-seek.md`](../.agents/decisions/107-show-the-right-picture-in-a-cut-mp4-and-after-each-seek.md)                 | A cut MP4 has the right marks, and a seek to a PTS shows the picture of that PTS           |
 
 ## Shape
 
@@ -288,7 +289,9 @@ browser-presented frame and its `mediaTime`. QuipClip infers source PTS through 
 calibrated mapping. RVFC does not report raw FFmpeg PTS. WKWebView presents no frame of a
 paused element before a seek or a play, so on macOS the store plays the element muted, at a
 quarter of the normal rate, until its first frame callback, and pauses it there
-(`primeFirstFrame`, ADR 003).
+(`primeFirstFrame`, ADR 003). An MP4 that was cut without a new encode can hide frames in
+front of its first one. The import on macOS then reads the media time of the first frame from the
+file. The store takes this time as the anchor, and it sends one seek in place of the play (ADR 107).
 
 Version 1 precise editing assumes a continuous, linear, slope-one mapping between the
 browser timeline and source PTS. It also assumes that separately editable presented frames

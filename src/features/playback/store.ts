@@ -74,7 +74,9 @@ export function getNominalFrameRate(
 
 /**
  * The media time of `videoStartPts` when the mapping of the source is known before its first
- * frame (ADR 046), or null for a source that the first frame callback anchors (ADR 003).
+ * frame, or null for a source that the first frame callback anchors (ADR 003). A source that plays
+ * through a MediaSource has a known anchor (ADR 046), and so has an MP4 that hides pictures in front
+ * of its first one, on macOS (ADR 107).
  */
 function knownAnchor(source: PlaybackSource | null): number | null {
   const anchor = source?.anchorMediaTime;
@@ -506,16 +508,44 @@ export const FIRST_FRAME_PRIMING_RATE = 0.25;
  * calibrated first frame when that lies later. The upper bound is the lower bound plus the
  * approximate duration, or the duration the element reports when that is smaller. At an edge
  * the clamp returns the bound itself, and the start position is that same bound read back from
- * the element or from the pending seek. The two values can differ only by the rounding of one
- * instant, and the rounding error of a double at the length of any real source is below one
- * nanosecond. The value is one microsecond, which is far above that error. It is also far below
- * one frame interval (about 1 ms at 1000 fps, 33 ms at 30 fps), so a step that moves one real
- * frame never falls inside it.
+ * the element or from the pending seek. The two values can differ by the aim of a seek to a PTS,
+ * at most 3 microseconds (SEEK_AIM_SECONDS), and by the rounding of the position that the element
+ * reports, 1 microsecond in Chromium. The value is 5 microseconds, which covers both. It is also
+ * far below one frame interval (about 1 ms at 1000 fps, 33 ms at 30 fps), so a step that moves one
+ * real frame never falls inside it.
  *
  * A start position outside the bounds needs no tolerance for a step further outward: a step
  * never moves against its direction, so its target is then the start position itself.
  */
-export const NOMINAL_STEP_EDGE_TOLERANCE_SECONDS = 1e-6;
+export const NOMINAL_STEP_EDGE_TOLERANCE_SECONDS = 5e-6;
+
+/**
+ * How far behind the start of the target tick a seek to a PTS sends the element, in seconds
+ * (seekAimSeconds, ADR 022).
+ *
+ * The PTS of a frame converts to a double, and the web view converts that double to its own time:
+ * WebKit to 1e-7 seconds, and Chromium to whole microseconds. On a time base such as 1/90000 or
+ * 1/15360 the result can lie just before the frame, and the web view then shows the frame before
+ * it. In Chromium the start of the frame and the calibrated first frame can each be 0.5 µs off,
+ * and the cut of the target takes up to 1 µs more, 2 µs in sum. The value lies above that sum.
+ */
+export const SEEK_AIM_SECONDS = 3e-6;
+
+/**
+ * The aim of a seek to a PTS on this time base: SEEK_AIM_SECONDS, and at most 0.4 ticks.
+ *
+ * The target of a seek is not always the start of a frame. The seek to the last frame before an
+ * Out goes to the tick before that Out, off the frame grid and across a join (ADR 026, ADR 052).
+ * So the aim stays inside the tick: no frame starts between two ticks, and the frame that holds
+ * the target tick is the frame that shows. Below half a tick, the target of the seek also rounds
+ * back to the same PTS, as when WebKit reports it as the media time of a frame (ADR 083).
+ *
+ * On a time base finer than 1/133333 the aim is shorter than SEEK_AIM_SECONDS. That is enough for
+ * WebKit. Chromium can still show the frame before the target there.
+ */
+function seekAimSeconds(timeBase: Rational): number {
+  return Math.min(SEEK_AIM_SECONDS, (0.4 * timeBase.n) / timeBase.d);
+}
 
 /**
  * The tolerance in seconds of the test that `seeked` makes on the frame that RVFC reported last
@@ -526,9 +556,26 @@ export const NOMINAL_STEP_EDGE_TOLERANCE_SECONDS = 1e-6;
  * 1 µs would then miss the own frame of a seek in a few percent of seeks and keep the target.
  *
  * The test needs a tick of the video time base longer than twice this value. A frame one tick
- * before or after the position then lies outside the tolerance.
+ * behind the target then lies outside the tolerance, because the aim of the seek is at most 0.4 ticks
+ * (seekAimSeconds).
  */
 const SEEKED_FRAME_TOLERANCE_SECONDS = 2e-6;
+
+/**
+ * How far the first frame callback can lie from the expected first frame (ADR 046, ADR 107).
+ *
+ * A MediaSource source allows half a frame. The known anchor of a native source is the start of its
+ * first picture. A time more than half a tick away gives another PTS, so it names another picture.
+ * On a clock finer than 1/250000 the rounding of the web view needs more than half a tick.
+ */
+function firstFrameToleranceSeconds(source: PlaybackSource): number {
+  return source.mediaSource === true
+    ? halfFrameSeconds(source)
+    : Math.max(
+        source.videoTimeBase.n / source.videoTimeBase.d / 2,
+        SEEKED_FRAME_TOLERANCE_SECONDS,
+      );
+}
 
 /**
  * Seconds from the start of nominal frame 0 to the middle of nominal frame `frameIndex`:
@@ -675,13 +722,17 @@ export function createPlaybackStore(
   // loads, is not recorded here; the position tests of the anchor guard cover it.
   let seekedBeforeCalibration = false;
   // The media time of the first frame that the first remux window of a MediaSource source
-  // presents (syncExpectedFirstFrame), and whether the first frame callback still has to be
-  // compared with it (ADR 046). Only a source with a known anchor runs the check.
+  // presents (syncExpectedFirstFrame), or the known anchor of a native source (ADR 107), and
+  // whether the first frame callback still has to be compared with it (ADR 046). Only a source
+  // with a known anchor runs the check.
   let expectedFirstFrame: number | null = null;
   let firstFrameCheckPending = false;
   // True when a seek of the store before that first frame callback makes the callback name
   // another frame, so the check is skipped.
   let movedBeforeFirstFrame = false;
+  // True when a playback started before that first frame callback, which can then name a later
+  // frame, so the check is skipped too.
+  let playedBeforeFirstFrame = false;
   // The navigation request that arrived while calibrationStatus was "calibrating", or null.
   // Issuing it would move the element away from the anchor baseline before the first frame
   // callback, and the attachment could then never calibrate (ADR 003). The store keeps the
@@ -1038,7 +1089,8 @@ export function createPlaybackStore(
       // and the page sets `timestampOffset` so that this media time is videoStartPts. The anchor
       // is therefore known now, and the calibration does not wait for a first frame. The first
       // frame of such a source need not be the frame of videoStartPts: FFmpeg and MSE drop the
-      // frames before the first keyframe.
+      // frames before the first keyframe. The import reads the anchor of an MP4 that hides
+      // pictures in front of its first one from the file (ADR 107).
       const anchor = knownAnchor(attachedSource);
       const anchorsNow =
         anchor !== null && calibratedMediaTime === null && status === "calibrating";
@@ -1292,6 +1344,19 @@ export function createPlaybackStore(
     };
 
     /**
+     * The seek to the first PTS of a native source with a known anchor, which is an MP4 that hides
+     * pictures in front of its first one (ADR 107). Null for each other source.
+     */
+    const firstPictureSeek = (
+      source: PlaybackSource,
+    ): { mediaTime: number; scrub: boolean } | null => {
+      const anchor = source.mediaSource === true ? null : knownAnchor(source);
+      return anchor === null
+        ? null
+        : { mediaTime: anchor + seekAimSeconds(source.videoTimeBase), scrub: false };
+    };
+
+    /**
      * True when a seek before the first frame callback still shows the expected first frame
      * (ADR 046): an exact seek into that frame, such as the seek over a start gap. The frame
      * starts at the expected time and lasts one nominal interval. The bounds lie a quarter of an
@@ -1299,6 +1364,10 @@ export function createPlaybackStore(
      * seeks of the store aim, so the rounding of the times never decides. A real frame of a
      * source on milliseconds can start before its nominal start, so a seek to the next frame
      * must fall outside. A scrub seek lands on a keyframe, so it shows another frame.
+     *
+     * The check of a native source allows for half a tick only, and its second frame can start one tick
+     * behind the first one, also when the two frame rates of the probe are equal. So only a seek to the
+     * first PTS keeps that check (ADR 107).
      */
     const seekShowsExpectedFrame = (entry: {
       mediaTime: number;
@@ -1306,6 +1375,10 @@ export function createPlaybackStore(
     }): boolean => {
       if (entry.scrub || expectedFirstFrame === null || attachedSource === null) {
         return false;
+      }
+      const first = firstPictureSeek(attachedSource);
+      if (first !== null) {
+        return entry.mediaTime === first.mediaTime;
       }
       const half = halfFrameSeconds(attachedSource);
       return (
@@ -1315,8 +1388,8 @@ export function createPlaybackStore(
     };
 
     /**
-     * Takes the known anchor of a MediaSource source (ADR 046): the calibration of ADR 003 with
-     * the anchor at `anchor`, which is also the origin of the browser media timeline.
+     * Takes the known anchor of a source (knownAnchor): the calibration of ADR 003 with the anchor
+     * at `anchor`, which is also the origin of the browser media timeline.
      */
     const takeKnownAnchor = (anchor: number): void => {
       calibratedMediaTime = anchor;
@@ -2587,7 +2660,7 @@ export function createPlaybackStore(
         gridOrigin !== null &&
         request.kind === "relative" &&
         direction < 0 &&
-        knownAnchor(source) === null &&
+        source.mediaSource !== true &&
         targetTime === unclampedTarget &&
         currentBrowserTime === stepStart &&
         Math.abs(targetTime - currentBrowserTime) <
@@ -3640,9 +3713,12 @@ export function createPlaybackStore(
         // the media timeline, so the origin waits for syncReady.
         browserTimelineOriginSeconds = 0;
         seekedBeforeCalibration = false;
-        expectedFirstFrame = null;
+        // A native source starts with the picture of its known anchor. The first remux window of a
+        // MediaSource source names its first frame later (syncExpectedFirstFrame).
+        expectedFirstFrame = source.mediaSource === true ? null : knownAnchor(source);
         firstFrameCheckPending = knownAnchor(source) !== null;
         movedBeforeFirstFrame = false;
+        playedBeforeFirstFrame = false;
         deferredNavigation = null;
         queuedSeek = null;
         lastAcceptedSeek = null;
@@ -3744,6 +3820,7 @@ export function createPlaybackStore(
         expectedFirstFrame = null;
         firstFrameCheckPending = false;
         movedBeforeFirstFrame = false;
+        playedBeforeFirstFrame = false;
         deferredNavigation = null;
         queuedSeek = null;
         lastAcceptedSeek = null;
@@ -3805,21 +3882,43 @@ export function createPlaybackStore(
         readMuted: () => boolean,
       ) => {
         const state = get();
-        // Only the open first-frame anchor of a native source waits for a frame. A play of the
-        // user, a seek before the anchor and a known anchor (ADR 046) each leave nothing to show.
         if (
           !attachedSource ||
           attachedElement !== element ||
           getSourceRevisionKey(attachedSource) !== sourceRevisionKey ||
-          priming !== null ||
           !state.isReady ||
           state.isPlaying ||
           isElementGone() ||
+          element.paused === false
+        ) {
+          return;
+        }
+
+        // A native source with a known anchor hides pictures in front of its first one (ADR 107).
+        // WebKit starts to play such a file at the next keyframe, so a paused seek shows the first
+        // picture. A request that already moves the element shows its own picture.
+        if (
+          attachedSource.mediaSource !== true &&
+          knownAnchor(attachedSource) !== null
+        ) {
+          if (
+            state.calibrationStatus === "ready" &&
+            state.seekTargetSeconds === null &&
+            attachedSource.videoStartPts !== null
+          ) {
+            get().seekToPts(attachedSource.videoStartPts);
+          }
+          return;
+        }
+
+        // Only the open first-frame anchor of a native source waits for a frame. A seek before the
+        // anchor and a known anchor (ADR 046) each leave nothing to show.
+        if (
+          priming !== null ||
           state.calibrationStatus !== "calibrating" ||
           calibratedMediaTime !== null ||
           seekedBeforeCalibration ||
           knownAnchor(attachedSource) !== null ||
-          element.paused === false ||
           typeof element.muted !== "boolean" ||
           typeof element.playbackRate !== "number"
         ) {
@@ -4138,11 +4237,16 @@ export function createPlaybackStore(
         // callback, so the first callback can name a later frame than the expected first frame
         // (ADR 046).
         if (firstFrameCheckPending) {
-          movedBeforeFirstFrame = true;
+          playedBeforeFirstFrame = true;
         }
 
+        // WebKit plays a new element of an MP4 with hidden pictures from its next keyframe, unless a
+        // seek came first (ADR 107). A request for the frame where the element stands sends no seek,
+        // such as a jump to the first frame of the next clip, so the play sends one.
         const pending =
-          queuedSeek ?? (lastAcceptedSeek?.scrub === true ? lastAcceptedSeek : null);
+          queuedSeek ??
+          (lastAcceptedSeek?.scrub === true ? lastAcceptedSeek : null) ??
+          (issuedTarget === null ? firstPictureSeek(attachedSource) : null);
         if (pending !== null) {
           const nextMediaTime = pending.mediaTime;
           queuedSeek = null;
@@ -4458,7 +4562,7 @@ export function createPlaybackStore(
         }
         dropWaitingNavigation();
 
-        const targetMediaTime =
+        const tickStart =
           calibratedMediaTime === null
             ? null
             : ptsToMediaTime(
@@ -4468,10 +4572,14 @@ export function createPlaybackStore(
                 attachedSource.videoTimeBase,
               );
 
-        if (targetMediaTime === null) {
+        if (tickStart === null) {
           failSeek();
           return;
         }
+        // The element gets the target with its aim, and reports it so. The display target further down
+        // stays the time of the PTS.
+        const targetMediaTime =
+          tickStart + seekAimSeconds(attachedSource.videoTimeBase);
 
         // End off the frame grid (ADR 026): the target is the last tick of the extent. The frame
         // that holds every position from that tick to the end of the element is the last frame,
@@ -4491,9 +4599,7 @@ export function createPlaybackStore(
           const position = repairedPosition(attachedElement);
           const runtimeDuration = state.runtimeBrowserDurationSeconds;
           const reachable =
-            runtimeDuration === null
-              ? targetMediaTime
-              : Math.min(targetMediaTime, runtimeDuration);
+            runtimeDuration === null ? tickStart : Math.min(tickStart, runtimeDuration);
           if (
             !state.isPlaying &&
             state.presentedFrame !== null &&
@@ -4894,7 +5000,7 @@ export function createPlaybackStore(
           return;
         }
 
-        // ADR 046: a source with a known anchor takes it at the first callback too, if that
+        // A source with a known anchor (ADR 046, ADR 107) takes it at the first callback too, if that
         // callback comes before the metadata granted it, and then infers this frame as every
         // later one.
         const anchor = knownAnchor(attachedSource);
@@ -4907,15 +5013,18 @@ export function createPlaybackStore(
         }
 
         // The self-check of a known anchor: the first frame callback reports the frame that the
-        // first window presents first, whose media time the page read from its first moof. A
-        // seek before that callback can make it name another frame, and the check is then
-        // skipped (movedBeforeFirstFrame).
+        // first window presents first, whose media time the page read from its first moof. In a
+        // native source it reports the picture of the anchor (primeFirstFrame). A play, or a seek to
+        // another frame, before that callback can make it name another time, and the check is then
+        // skipped (playedBeforeFirstFrame, movedBeforeFirstFrame).
         if (anchor !== null && firstFrameCheckPending) {
           firstFrameCheckPending = false;
           if (
             !movedBeforeFirstFrame &&
+            !playedBeforeFirstFrame &&
             expectedFirstFrame !== null &&
-            Math.abs(mediaTime - expectedFirstFrame) > halfFrameSeconds(attachedSource)
+            Math.abs(mediaTime - expectedFirstFrame) >
+              firstFrameToleranceSeconds(attachedSource)
           ) {
             // The calibration becomes unavailable for this attachment only. A reload after a
             // decode stall checks the first frame of its new element again. The mismatch is
@@ -4927,6 +5036,15 @@ export function createPlaybackStore(
             lastPresentedMediaTime = null;
             lastInferredPts = null;
             markUnavailable(true);
+            return;
+          }
+          // Behind a play that starts during the first seek, WebKit can report the position of the
+          // clock of a native source in place of a frame (ADR 107). So this callback gives no PTS. The
+          // next one names its frame.
+          if (playedBeforeFirstFrame && attachedSource.mediaSource !== true) {
+            if (settled && get().seekTargetSeconds !== null) {
+              set({ seekTargetSeconds: null });
+            }
             return;
           }
         }
@@ -5501,7 +5619,7 @@ export function createPlaybackStore(
         // A play that the store did not start, such as from a media key, can also make the first
         // frame callback name a later frame (ADR 046).
         if (firstFrameCheckPending) {
-          movedBeforeFirstFrame = true;
+          playedBeforeFirstFrame = true;
         }
 
         // A stalled element does not play again, so a late `play` event changes nothing
@@ -5686,6 +5804,7 @@ export function createPlaybackStore(
         expectedFirstFrame = null;
         firstFrameCheckPending = false;
         movedBeforeFirstFrame = false;
+        playedBeforeFirstFrame = false;
         deferredNavigation = null;
         queuedSeek = null;
         lastAcceptedSeek = null;

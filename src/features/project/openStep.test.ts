@@ -497,13 +497,18 @@ describe("the open step", () => {
     ]);
   });
 
-  it("keeps the mark of an MP4 whose picture changes, and not in the project (ADR 103)", async () => {
-    const marked = { ...mediaForEntry(A, A.path), changesPicture: true };
+  it("keeps what the import read from an MP4, and not in the project (ADR 103, ADR 107)", async () => {
+    const marked = {
+      ...mediaForEntry(A, A.path),
+      changesPicture: true,
+      firstPictureTime: { n: 2, d: 125 },
+    };
     const h = harness({ disk: { ...diskOf(A, B), [A.path]: marked } });
     await h.step.open(PROJECT_PATH);
     expect(h.media.getState().media).toEqual(marked);
     expect(h.media.getState().sources[getGeneratedSourceId(marked)!]).toEqual(marked);
     expect(h.project.getState().savedContent).not.toContain("changesPicture");
+    expect(h.project.getState().savedContent).not.toContain("firstPictureTime");
   });
 
   it("shows the progress of the check of each source", async () => {

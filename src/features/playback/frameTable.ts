@@ -51,11 +51,12 @@ function countAtOrBefore(starts: readonly number[], time: number): number {
 /**
  * The distance at which a target still names a frame that starts after it. A target on a frame
  * start and that start come from the same timestamp through two conversions, which round
- * differently, as 64.16 against 64.16000000000008. One tick of a source is far longer: 11 µs on
- * the 90 kHz clock of MPEG-TS, where a target one tick before a frame start, such as the last
- * frame before an exclusive Out, must stay in the frame before.
+ * differently, as 64.16 against 64.16000000000008. A target one tick before a frame start, such as
+ * the last frame before an exclusive Out, must stay in the frame before. A seek aims up to 0.4 ticks
+ * behind its tick (ADR 022), so 0.6 ticks are left: 7 µs on the 90 kHz clock of MPEG-TS, and 0.8 µs
+ * on a clock of 1/720000.
  */
-const TARGET_ROUNDING_SECONDS = 1e-6;
+const TARGET_ROUNDING_SECONDS = 1e-7;
 
 /**
  * True when a move from `from` to `to` stays in the frame that holds `from`, by the frame starts

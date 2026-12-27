@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ImportMediaResult } from "@/features/media/types";
 import { getSourceRevisionKey } from "@/features/media/sourceIdentity";
 import { createPlaybackStore, type PlaybackSource } from "@/features/playback";
+import { aimed } from "@/features/playback/seekTestSupport";
 import { createSequencePlayback } from "@/features/sequence/playback";
 import { createTimelineStore } from "@/features/timeline/store";
 import type { SequenceSource } from "@/features/timeline/sequence";
@@ -105,7 +106,7 @@ function playingOnFirstClip({ segment = false }: { segment?: boolean } = {}) {
   };
   if (segment) {
     sequence.store.getState().playSegment(virtual("a1", "200"), virtual("b1", "50"));
-    expect(element.currentTime).toBe(8);
+    expect(element.currentTime).toBe(aimed(8));
   } else {
     playback.getState().play();
   }
