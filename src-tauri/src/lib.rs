@@ -142,6 +142,8 @@ pub fn run() {
         // The one slot of the measurements of loudness (ADR 061), apart from the slot of the
         // envelope. The job threads share it with the commands, so the managed value is the `Arc`.
         .manage(Arc::new(ffmpeg::loudness::registry::LoudnessJobs::default()))
+        // The reads of the output size for the export dialog (ADR 104). One counts at a time.
+        .manage(Arc::new(commands::output_size::OutputSizeReads::default()))
         // The one slot of the install of ffmpeg (ADR 059). The job thread shares it with the
         // commands, so the managed value is the `Arc`.
         .manage(Arc::new(ffmpeg::install::registry::InstallJobs::default()))
@@ -225,6 +227,13 @@ pub fn run() {
                 {
                     jobs.cancel_all(floor);
                 }
+                // And its read of the output size (ADR 104).
+                if let Some(reads) = webview
+                    .app_handle()
+                    .try_state::<Arc<commands::output_size::OutputSizeReads>>()
+                {
+                    reads.stop_below(floor);
+                }
                 // And the recognition of speech of the old page (ADR 085).
                 if let Some(jobs) = webview
                     .app_handle()
@@ -274,6 +283,7 @@ pub fn run() {
                 stop_preview_windows(window.app_handle());
                 stop_waveform_jobs(window.app_handle());
                 stop_loudness_jobs(window.app_handle());
+                stop_output_size_reads(window.app_handle());
                 stop_speech_recognition(window.app_handle());
                 if let Some(settings) = window
                     .app_handle()
@@ -386,6 +396,8 @@ pub fn run() {
             commands::subtitles::save_subtitles,
             commands::subtitles::open::open_subtitle_file,
             commands::export_piece_starts::export_piece_starts,
+            commands::output_size::read_output_size,
+            commands::output_size::stop_output_size,
             commands::subtitles_window::open_subtitles_window,
             commands::subtitles_window::update_subtitles_window,
             commands::subtitles_window::set_current_subtitle,
@@ -441,6 +453,7 @@ pub fn run() {
             stop_preview_windows(handle);
             stop_waveform_jobs(handle);
             stop_loudness_jobs(handle);
+            stop_output_size_reads(handle);
             stop_speech_recognition(handle);
             stop_ffmpeg_install(handle);
             stop_speech_model_install(handle);
@@ -455,6 +468,7 @@ pub fn run() {
             stop_preview_windows(handle);
             stop_waveform_jobs(handle);
             stop_loudness_jobs(handle);
+            stop_output_size_reads(handle);
             stop_speech_recognition(handle);
             stop_ffmpeg_install(handle);
             stop_speech_model_install(handle);
@@ -514,6 +528,14 @@ fn stop_waveform_jobs(handle: &tauri::AppHandle) {
 fn stop_loudness_jobs(handle: &tauri::AppHandle) {
     if let Some(jobs) = handle.try_state::<Arc<ffmpeg::loudness::registry::LoudnessJobs>>() {
         jobs.close_for_exit();
+    }
+}
+
+/// Stop the read of the output size and refuse new ones (ADR 104). It writes what a measurement of
+/// loudness writes, so the exit waits for nothing more here either.
+fn stop_output_size_reads(handle: &tauri::AppHandle) {
+    if let Some(reads) = handle.try_state::<Arc<commands::output_size::OutputSizeReads>>() {
+        reads.close_for_exit();
     }
 }
 
@@ -1422,6 +1444,9 @@ mod tests {
         // The starts of the pieces for the times of the edited video
         // (`features/speech/pieceStarts/client.ts`, ADR 091). No other window holds it.
         "export_piece_starts",
+        // The output size in the export setup (`features/export/outputSize.ts`, ADR 104).
+        "read_output_size",
+        "stop_output_size",
         // The open of the subtitle window, its later lists and its current row
         // (`features/speech/subtitlesWindow/client.ts`, ADR 091). No other window holds them.
         "open_subtitles_window",

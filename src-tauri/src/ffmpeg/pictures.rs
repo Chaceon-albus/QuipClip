@@ -134,6 +134,10 @@ pub struct FileRead<'a> {
     pub ranges: &'a [PictureRange],
     /// The time behind the last Out point of a range that its read goes on.
     pub behind: Rational,
+    /// True for the Export Frame command (ADR 104). Each size is then the one that the stream shows
+    /// ([`decoder_options`]). A range shows the first keyframe behind its last Out point only when it
+    /// holds no other one.
+    pub for_frame: bool,
     pub time: ReadTime,
 }
 
@@ -174,7 +178,7 @@ impl FileRead<'_> {
 /// a picture there, and a gap of a reconnect can lie in front of it. When no keyframe comes in the
 /// time [`FileRead::behind`], a short second read looks from that Out point on. A group of pictures
 /// that is longer than that time gives no keyframe there either, and then the format does not
-/// change.
+/// change. With [`FileRead::for_frame`], only a range with no keyframe gets that second read.
 ///
 /// This reads an MPEG-TS and an MP4 in chunks of [`CHUNK_SECONDS`] at the same time ([`chunks_of`]).
 /// A seek in an MPEG-TS needs no index, and an MP4 always has one. In another file, a seek can read
@@ -204,7 +208,7 @@ pub fn probe_file_pictures(
     }
     let input = read.source.as_os_str();
     let stream_index = read.probe.video_stream_index;
-    let options = decoder_options(&read.probe.video_codec);
+    let options = decoder_options(&read.probe.video_codec, read.for_frame);
     let changes = AtomicUsize::new(0);
     let run_all = |intervals: &[String]| {
         let jobs: Vec<_> = intervals.iter().map(|text| (input, &**text)).collect();
@@ -232,7 +236,7 @@ pub fn probe_file_pictures(
             Some(last) => Some(pts_seconds(last, time_base).ok_or_else(unwritable)?),
             None => None,
         };
-        if last.is_none_or(|last| last < out) {
+        if last.is_none_or(|last| !read.for_frame && last < out) {
             let out = format_seconds(out, 6).ok_or_else(unwritable)?;
             open.push(index);
             looks.push(format!("{out}%+#{LOOK_BEHIND_PACKETS}"));
@@ -266,6 +270,7 @@ pub fn probe_input_pictures(
     ffprobe_path: &Path,
     inputs: &[(OsString, Rational)],
     stream_index: u32,
+    for_frame: bool,
     time: ReadTime,
     cancel: &AtomicBool,
 ) -> Result<Vec<PictureRun>, ProbeError> {
@@ -280,8 +285,8 @@ pub fn probe_input_pictures(
         .map(|((input, _), interval)| (input.as_os_str(), &**interval))
         .collect();
     let changes = AtomicUsize::new(0);
-    // No codec that an FLV mostly has needs the options of `decoder_options`.
-    let options = ONLY_KEYFRAMES;
+    // No codec that an FLV mostly has needs the options that `decoder_options` gives for a codec.
+    let options = decoder_options("", for_frame);
     let found = run_jobs(
         ffprobe_path,
         &jobs,
@@ -435,16 +440,26 @@ fn packets_hold_sets(
 /// What a decode of keyframes gave.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Keyframes {
-    /// The changes of the format. Those of one run of ffprobe are in the order of time.
+    /// The changes of the format, in the order in which ffprobe gives the pictures.
     runs: Vec<PictureRun>,
     /// The last keyframe.
     last: Option<Pts>,
+    /// The last keyframe in front of the last part.
+    before: Option<Pts>,
+    /// True while the times of the last part went down from its first picture on.
+    falls: bool,
 }
 
 impl Keyframes {
     /// Add the keyframe that one line of ffprobe describes. The fields are `<name>=<value>` with a
-    /// `|` between them, and their order does not count. FFprobe 4.4 gives a decoded picture no
-    /// other time than the best one that it knows.
+    /// `|` between them, and their order does not count.
+    ///
+    /// The time is `pts`. With only the keyframes of H.264 with open groups, the decoder can give the
+    /// first pictures of a part from the latest one to the earliest one, and `best_effort_timestamp` is
+    /// then the time of another picture (ADR 104). So the start of a part goes down with these times.
+    /// It does not follow a time that falls later, or down to a picture in front of the part: that is
+    /// a recording whose times start again. FFprobe 4.4 gives a decoded picture no other time than
+    /// `best_effort_timestamp`.
     fn push_line(&mut self, line: &str) -> Result<(), ProbeParseError> {
         let field = |wanted: &str| {
             line.split('|')
@@ -458,8 +473,9 @@ impl Keyframes {
                 .filter(|side| *side > 0)
                 .ok_or_else(|| invalid_frames("a frame has no picture size"))
         };
-        let start = field("best_effort_timestamp")
-            .and_then(|value| value.parse().ok())
+        let time = |name: &str| field(name).and_then(|value| value.parse().ok());
+        let start = time("pts")
+            .or_else(|| time("best_effort_timestamp"))
             .map(Pts::new)
             .ok_or_else(|| invalid_frames("a frame has no time"))?;
         let format = PictureFormat {
@@ -469,14 +485,22 @@ impl Keyframes {
                 "sample_aspect_ratio",
             ))),
         };
-        self.last = self.last.max(Some(start));
-        if self.runs.last().is_none_or(|last| last.format != format) {
-            // The first run is no change.
-            if self.runs.len() > MOST_PICTURE_RUNS {
-                return Err(too_many_changes());
+        let before = self.last;
+        self.last = before.max(Some(start));
+        if let Some(run) = self.runs.last_mut().filter(|run| run.format == format) {
+            self.falls &= start < run.start && self.before < Some(start);
+            if self.falls {
+                run.start = start;
             }
-            self.runs.push(PictureRun { start, format });
+            return Ok(());
         }
+        // The first run is no change.
+        if self.runs.len() > MOST_PICTURE_RUNS {
+            return Err(too_many_changes());
+        }
+        self.runs.push(PictureRun { start, format });
+        self.before = before;
+        self.falls = true;
         Ok(())
     }
 
@@ -487,9 +511,6 @@ impl Keyframes {
     }
 }
 
-/// The options of ffprobe that decode only the keyframes.
-const ONLY_KEYFRAMES: &[&str] = &["-skip_frame", "nokey"];
-
 /// The options of ffprobe with which the decoder of `codec` shows each format of the pictures.
 ///
 /// The decoders of MPEG-1, MPEG-2 and MPEG-4 with B-frames hold each picture back until the next one
@@ -498,10 +519,16 @@ const ONLY_KEYFRAMES: &[&str] = &["-skip_frame", "nokey"];
 ///
 /// A keyframe of MPEG-2 can have two fields, and the second one can be a P-field. Without it, the
 /// decoder shows no picture. So for these codecs, the read skips only the B-frames.
-fn decoder_options(codec: &str) -> &'static [&'static str] {
+///
+/// A parameter set can crop the pictures on the left. ffprobe can then give some columns more than the
+/// stream shows, such as 712 for 704. With the flag `unaligned`, it gives the width that the stream
+/// shows. The filter graph of ffmpeg gets that width without a flag. So the read of an image has the
+/// flag (`for_frame`). The read of an export has none, as before ADR 104.
+fn decoder_options(codec: &str, for_frame: bool) -> &'static [&'static str] {
     match codec {
         "mpeg1video" | "mpeg2video" | "mpeg4" => &["-skip_frame", "bidir", "-flags", "low_delay"],
-        _ => ONLY_KEYFRAMES,
+        _ if for_frame => &["-skip_frame", "nokey", "-flags", "unaligned"],
+        _ => &["-skip_frame", "nokey"],
     }
 }
 
@@ -524,7 +551,7 @@ fn run_jobs(
             .map(OsStr::new)
             .to_vec();
         arguments.extend(options.iter().map(OsStr::new));
-        let entries = "frame=best_effort_timestamp,width,height,sample_aspect_ratio";
+        let entries = "frame=pts,best_effort_timestamp,width,height,sample_aspect_ratio";
         arguments.extend(["-show_entries", entries].map(OsStr::new));
         arguments.extend(["-read_intervals", interval].map(OsStr::new));
         arguments.extend(["-of", "compact=p=0", "-i"].map(OsStr::new));

@@ -4,7 +4,7 @@
 - Date: 2026-12-25
 - Deciders: capric98
 - Amends: ADR 014, ADR 046, ADR 053, ADR 055, ADR 096, ADR 098, ADR 100
-- Amended by: ADR 102, ADR 103
+- Amended by: ADR 102, ADR 103, ADR 104
 
 ## Context
 
@@ -143,7 +143,9 @@ to 7 had 720 pictures at 30 fps, in three parts of 8 s.
 An export with video reads how the pictures of each source change. This record calls it the **read of the
 pictures**. It comes behind the reads of the audio gaps, because the file is then often in memory. For an FLV with
 slices, it comes in front of them, because it can decide that the source keeps the input seek. A measurement of the
-loudness, a recognition and Export Frame have no such read.
+loudness, a recognition and Export Frame have no such read. (Changed on 2026-12-26, ADR 104: Export Frame reads the
+pictures at its position, and the export dialog reads them for the size of the output. The read takes `pts` as the time
+of a keyframe.)
 
 A **picture format** is the coded width and height and the SAR of a picture. An unknown SAR counts as 1. The pixel
 format and the colors do not belong to it, because an export must not keep its graph for them (measurement 15).
@@ -253,7 +255,8 @@ one wins a tie. Another source gives the size of the probe.
 An export has two checks of its slices, and a scan of the configurations between them (ADR 046, ADR 098). The second
 check no longer compares the size of the first picture with the probe. After the scan, the head holds the configuration
 in force at the slice, so its size is right. Export Frame has no scan, and it makes its picture at the size of the
-probe. So it still compares the size.
+probe. So it still compares the size. (Changed on 2026-12-26, ADR 104: when the first check refuses the slice, Export
+Frame walks the tags too. With a proof of the head, it takes a picture of each size.)
 
 The first check still needs the size of the probe. Without the scan, the reader can know one change and not a later one.
 The pictures can then decode with no error at the size of the known change. Two sizes can differ only in the rows that
@@ -396,9 +399,10 @@ So it could refuse a command with many paths in Chinese that Windows accepts, an
   file, and the pictures are right.
 - An export from an FLV with a change waits for the walk of all tags in front of its last slice. This took 0.2 s for one
   hour of 1080p60 with 2.8 GB in memory, and 35 s when the file was not in memory.
-- The export dialog still shows the size at the start of the file. The output can have another size.
+- The export dialog still shows the size at the start of the file. The output can have another size. (Changed on
+  2026-12-26: ADR 104 changes this.)
 - Export Frame gives a picture behind a change the display size of the probe. So it stretches a picture with another
-  aspect ratio. This record does not change that.
+  aspect ratio. This record does not change that. (Changed on 2026-12-26: ADR 104 changes this.)
 - The preview does not change. On macOS, a window of an MPEG-TS stops at a change (measurement 13). A window of an FLV
   ends in front of the change (ADR 046), so the preview goes on there. (Changed on 2026-12-26, ADR 103: the preview of
   an MPEG-TS and of a Matroska file goes on too.)

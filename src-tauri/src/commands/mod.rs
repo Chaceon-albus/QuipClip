@@ -15,6 +15,7 @@ pub mod ffmpeg_install;
 pub mod frame_export;
 pub mod loudness;
 pub mod media;
+pub mod output_size;
 mod page_window;
 pub mod preferences;
 pub mod preset_test;

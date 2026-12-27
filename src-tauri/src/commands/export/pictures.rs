@@ -19,6 +19,7 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The most different picture sizes of one source that an export fits. The chain of a piece can
 /// hold two terms for each size.
@@ -26,15 +27,17 @@ const MOST_PICTURE_SIZES: usize = 64;
 
 /// The plain data that [`read_pictures`] needs.
 #[derive(Clone, Copy)]
-pub(super) struct PictureReadRequest<'a> {
-    pub(super) executables: &'a FfmpegPaths,
-    pub(super) source: &'a Path,
-    pub(super) probe: &'a MediaProbe,
+pub(in crate::commands) struct PictureReadRequest<'a> {
+    pub(in crate::commands) executables: &'a FfmpegPaths,
+    pub(in crate::commands) source: &'a Path,
+    pub(in crate::commands) probe: &'a MediaProbe,
     /// The pieces of each input of the source, in the order of the inputs.
-    pub(super) inputs: &'a [Vec<SegmentBoundary>],
-    pub(super) cancel: &'a AtomicBool,
-    /// The cell whose clock times the read.
-    pub(super) stage: &'a PreparationStageCell,
+    pub(in crate::commands) inputs: &'a [Vec<SegmentBoundary>],
+    /// True for the Export Frame command, whose one piece holds one picture.
+    pub(in crate::commands) for_frame: bool,
+    pub(in crate::commands) cancel: &'a AtomicBool,
+    /// The cell whose clock times the read, and which records a read that failed.
+    pub(in crate::commands) stage: &'a PreparationStageCell,
 }
 
 /// What [`fit_flv_pictures`] needs beside the input.
@@ -47,8 +50,14 @@ pub(super) struct FlvPictures<'a> {
     pub(super) inputs: &'a [Vec<SegmentBoundary>],
     /// True when a slice was accepted whose first picture has another size than the probe.
     pub(super) has_other_size: bool,
+    /// True when a slice did not pass its first check, so the scan wrote the heads again.
+    pub(super) scanned: bool,
+    /// True for the Export Frame command ([`super::FlvPlace::proves_heads`]).
+    pub(super) for_frame: bool,
+    /// How long the read can take.
+    pub(super) limit: Duration,
     pub(super) cancel: &'a AtomicBool,
-    /// The cell whose clock times the read.
+    /// The cell whose clock times the read, and which records a read that failed.
     pub(super) stage: &'a PreparationStageCell,
 }
 
@@ -60,14 +69,15 @@ pub(super) struct FlvPictures<'a> {
 ///
 /// - The probe reports a rotation. FFmpeg then puts a `transpose` in front of the chain, which
 ///   cannot take another size.
-/// - The source is an FLV, which then keeps the input seek.
+/// - The source is an FLV, which then keeps the input seek. Its pictures are then not known.
 ///
 /// A failure of the read does not fail the export. Its reason goes to the log, and the export runs
-/// as for a source without a change. A cancel ends the run as canceled.
+/// as for a source without a change. The cell of the preparation records it
+/// ([`PreparationStageCell::has_unknown_pictures`]). A cancel ends the run as canceled.
 ///
 /// The read can need a whole file, so its limit grows with the size of the file. The limit of
 /// preparation does not count its time (`LongReadClock`).
-pub(super) fn read_pictures(
+pub(in crate::commands) fn read_pictures(
     request: PictureReadRequest<'_>,
     size_of: impl FnOnce(&Path) -> Option<u64>,
 ) -> Result<Vec<PictureRun>, ExportCommandError> {
@@ -78,7 +88,11 @@ pub(super) fn read_pictures(
         stage,
         ..
     } = request;
-    if probe.rotation != 0 || probe.format_names.iter().any(|name| name == "flv") {
+    if probe.rotation != 0 {
+        return Ok(Vec::new());
+    }
+    if probe.format_names.iter().any(|name| name == "flv") {
+        stage.record_unknown_pictures();
         return Ok(Vec::new());
     }
     let size = size_of(source);
@@ -90,16 +104,17 @@ pub(super) fn read_pictures(
         let running = stage.start_picture_read(stage.long_read_limit(size));
         pictures_of_file(request, ReadTime::starting(running.limit))
     };
-    usable_runs(found, probe, cancel)
+    Ok(usable_runs(found, probe, cancel, stage)?.unwrap_or_default())
 }
 
-/// The changes among the parts in `found`, or nothing when the export cannot use them. The reason
-/// then goes to the log.
+/// The changes among the parts in `found`, or `None` when the export cannot use them. The reason
+/// then goes to the log, and `stage` records it.
 fn usable_runs(
     found: Result<Vec<PictureRun>, NoPictures>,
     probe: &MediaProbe,
     cancel: &AtomicBool,
-) -> Result<Vec<PictureRun>, ExportCommandError> {
+    stage: &PreparationStageCell,
+) -> Result<Option<Vec<PictureRun>>, ExportCommandError> {
     let canceled = || ExportCommandError::new(ExportErrorCode::Canceled);
     let reason = match found {
         Ok(runs) => {
@@ -109,7 +124,7 @@ fn usable_runs(
                 .map(|run| (run.format.width, run.format.height))
                 .collect();
             if sizes.len() <= MOST_PICTURE_SIZES {
-                return Ok(runs);
+                return Ok(Some(runs));
             }
             format!("they have {} different sizes", sizes.len())
         }
@@ -119,7 +134,8 @@ fn usable_runs(
         Err(NoPictures::Unknown(reason)) => reason,
     };
     eprintln!("export: the pictures of a source are not known: {reason}");
-    Ok(Vec::new())
+    stage.record_unknown_pictures();
+    Ok(None)
 }
 
 /// The FLV input `located` with its [`LocatedFlvInput::pictures`] (ADR 101), or `None` when the
@@ -136,6 +152,13 @@ fn usable_runs(
 /// When a step gives no answer or finds no change, the export runs as if there were no such read. The
 /// slices then get their first heads again, and the source keeps the input seek when a slice has
 /// another size than the probe.
+///
+/// With [`FlvPictures::for_frame`], there is no step 2 (ADR 104). The FFmpeg process of the image
+/// decodes the slice with the head that passed its check, so step 3 decodes with that head too. It
+/// then finds the size that this process gives, and [`can_keep_a_size`] does not count. When step 3
+/// gives no answer, the size of the image is not known, and the source keeps the input seek.
+/// After a scan, step 1 does not end the read: the table of the reader does not know what the proof
+/// found, so the walk can miss the change.
 pub(super) fn fit_flv_pictures(
     mut located: LocatedFlvInput,
     read: FlvPictures<'_>,
@@ -147,13 +170,16 @@ pub(super) fn fit_flv_pictures(
     let mut wrote_heads = false;
     if probe.rotation == 0 {
         let found = {
-            let stage = read.stage;
-            let limit = stage.long_read_limit(Some(located.revision_size()));
-            let running = stage.start_picture_read(limit);
+            let running = read.stage.start_picture_read(read.limit);
             let time = ReadTime::starting(running.limit);
             pictures_of_slices(&mut located, read, time, &mut wrote_heads)
         };
-        located.pictures = usable_runs(found, probe, read.cancel)?;
+        let found = usable_runs(found, probe, read.cancel, read.stage)?;
+        if read.for_frame {
+            // The second check can see a wider picture than this read ([`FileRead::for_frame`]).
+            needs_pictures = found.is_none();
+        }
+        located.pictures = found.unwrap_or_default();
     }
     if located.pictures.is_empty() && wrote_heads {
         match write_heads(&mut located, read, first_heads) {
@@ -199,6 +225,17 @@ fn margin() -> Rational {
         .expect("FORMAT_MARGIN_SECONDS/1 always reduces to a valid Rational")
 }
 
+/// The time behind the last Out point that the read takes. An image needs no picture there, so one
+/// second is enough (ADR 104). With less, an Out point that a rounded time cuts could hide the
+/// keyframe at the position.
+fn margin_behind(for_frame: bool) -> Rational {
+    if for_frame {
+        Rational::new(1, 1).expect("1/1 is a valid Rational")
+    } else {
+        margin()
+    }
+}
+
 /// The last Out point of `pieces` in seconds.
 fn last_out(pieces: &[SegmentBoundary], probe: &MediaProbe) -> Option<Rational> {
     let out = pieces.iter().map(|piece| piece.out_pts).max()?;
@@ -219,6 +256,7 @@ fn pictures_of_file(
         source,
         probe,
         inputs,
+        for_frame,
         cancel,
         ..
     } = request;
@@ -242,7 +280,8 @@ fn pictures_of_file(
         source,
         probe,
         ranges: &ranges.ok_or_else(out_of_range)?,
-        behind: margin(),
+        behind: margin_behind(for_frame),
+        for_frame,
         time,
     };
     let is_mpegts = probe.format_names.iter().any(|name| name == "mpegts");
@@ -287,24 +326,27 @@ fn pictures_of_slices(
     let FlvInputRequest { source, probe, .. } = *request;
     let milliseconds = Rational::new(1000, 1).ok_or_else(out_of_range)?;
     let goal_of = |pieces: &Vec<SegmentBoundary>| {
-        let goal = last_out(pieces, probe)?.add(margin())?.mul(milliseconds)?;
+        let goal = last_out(pieces, probe)?.add(margin_behind(read.for_frame))?;
+        let goal = goal.mul(milliseconds)?;
         goal.num().div_euclid(goal.den()).checked_add(1)
     };
     let goals = inputs.iter().map(goal_of).collect::<Option<Vec<i64>>>();
     let goals = goals.ok_or_else(out_of_range)?;
     let walk = within(cancel, time, |stop| located.video_walk(&goals, stop))?;
-    if walk.steady {
+    if walk.steady && !(read.for_frame && read.scanned) {
         return Ok(Vec::new());
     }
-    let Some(heads) = within(cancel, time, |stop| located.proven_heads(stop))? else {
-        let reason = "the tags do not prove that each slice decodes as in the whole file";
-        return Err(NoPictures::Unknown(reason.to_owned()));
-    };
-    *wrote_heads = true;
-    write_heads(located, read, heads).map_err(|reason| match reason {
-        FlvInputFallback::Canceled => NoPictures::Canceled,
-        reason => NoPictures::Unknown(format!("{reason:?}")),
-    })?;
+    if !read.for_frame {
+        let Some(heads) = within(cancel, time, |stop| located.proven_heads(stop))? else {
+            let reason = "the tags do not prove that each slice decodes as in the whole file";
+            return Err(NoPictures::Unknown(reason.to_owned()));
+        };
+        *wrote_heads = true;
+        write_heads(located, read, heads).map_err(|reason| match reason {
+            FlvInputFallback::Canceled => NoPictures::Canceled,
+            reason => NoPictures::Unknown(format!("{reason:?}")),
+        })?;
+    }
     let flv = &located.input;
     let work_directory = request.work_directory.path();
     let slices = flv.slices.iter().zip(goals.iter().zip(&walk.ends));
@@ -318,9 +360,10 @@ fn pictures_of_slices(
         .collect::<Option<Vec<_>>>()
         .ok_or_else(out_of_range)?;
     let index = probe.video_stream_index;
-    let runs = probe_input_pictures(ffprobe, &inputs, index, time, cancel)?;
+    let runs = probe_input_pictures(ffprobe, &inputs, index, read.for_frame, time, cancel)?;
     let starts_later = |slice: &InputSlice| slice.offset != flv.first_frame_offset;
-    if flv.slices.iter().any(starts_later) && can_keep_a_size(&runs, probe) {
+    let starts_later = !read.for_frame && flv.slices.iter().any(starts_later);
+    if starts_later && can_keep_a_size(&runs, probe) {
         let reason = "a decoder that starts at a slice can keep the size of its first picture";
         return Err(NoPictures::Unknown(reason.to_owned()));
     }

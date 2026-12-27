@@ -5064,6 +5064,7 @@ pub(super) mod tests {
             source: PathBuf::from(source),
             video_stream_index: 1,
             pts: crate::time::Pts::new(123_456),
+            near: 0,
             width: 1280,
             height: 720,
             input,

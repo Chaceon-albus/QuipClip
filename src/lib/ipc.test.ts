@@ -93,6 +93,14 @@ describe("Backend command parity", () => {
     expect(readRustRegisteredCommands()).toContain("export_piece_starts");
   });
 
+  it("names the commands of the output size (ADR 104)", () => {
+    expect(BACKEND_COMMANDS.READ_OUTPUT_SIZE).toBe("read_output_size");
+    expect(BACKEND_COMMANDS.STOP_OUTPUT_SIZE).toBe("stop_output_size");
+    const registered = readRustRegisteredCommands();
+    expect(registered).toContain("read_output_size");
+    expect(registered).toContain("stop_output_size");
+  });
+
   it("names the eight commands of the subtitle window (ADR 091)", () => {
     expect([
       BACKEND_COMMANDS.OPEN_SUBTITLES_WINDOW,

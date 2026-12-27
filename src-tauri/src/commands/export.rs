@@ -120,11 +120,13 @@ use tauri::{Emitter, Manager};
 
 mod pictures;
 
-use self::pictures::{fit_flv_pictures, read_pictures, FlvPictures, PictureReadRequest};
+use self::pictures::{fit_flv_pictures, FlvPictures};
+pub(super) use self::pictures::{read_pictures, PictureReadRequest};
 use super::export_journal::{ExportJournal, RunFacts, SequencedEvent};
 use super::export_output::PublishedExports;
 use super::media::{map_probe_error, ImportMediaErrorCode};
 use super::next_run_id;
+use super::output_size::{submit_run, OutputSizeReads};
 
 /// The Tauri event every export run reports through.
 const EVENT_NAME: &str = "export:progress";
@@ -708,6 +710,7 @@ pub async fn start_export(
     app: tauri::AppHandle,
     registry: tauri::State<'_, Arc<ExportRegistry>>,
     preview_windows: tauri::State<'_, Arc<PreviewWindows>>,
+    size_reads: tauri::State<'_, Arc<OutputSizeReads>>,
     journal: tauri::State<'_, ExportJournal>,
     request: ExportRequestWire,
 ) -> Result<ExportSubmission, ExportCommandError> {
@@ -746,7 +749,7 @@ pub async fn start_export(
     journal.record_submission(&run_id, facts);
     // One run holds the slot at a time (ADR 016). A run that comes while another holds it
     // waits, and the registry starts it when the runs before it have released the slot.
-    match registry.submit(&run_id, waiting) {
+    match submit_run(&registry, &size_reads, &run_id, waiting) {
         Submission::Started => Ok(ExportSubmission {
             run_id,
             queued: false,
@@ -872,6 +875,10 @@ pub(super) struct PlanPreparation<'a> {
     /// `None` for a request that writes no file, such as the measurement of ADR 061. The plan
     /// then skips those checks.
     pub(super) destination: Option<&'a Path>,
+    /// True when the plan of a request with video needs the sizes of the pictures ([`read_pictures`],
+    /// ADR 101): for an export, and for the read of its output size (ADR 104). A measurement of the
+    /// loudness and a recognition write no picture, so they do not wait for that read.
+    pub(super) reads_pictures: bool,
     pub(super) app_data_directory: &'a Path,
     pub(super) cache_directory: &'a Path,
     pub(super) cancel: &'a AtomicBool,
@@ -914,8 +921,8 @@ pub(super) struct PreparedPlan {
 ///    (ADR 097).
 /// 6. A third pass over the sources: the read of [`read_audio_gaps`], which reads an FLV source
 ///    through the slices of its FLV input.
-/// 7. For an export that writes video, a fourth pass over the sources: the read of
-///    [`read_pictures`] (ADR 101).
+/// 7. For an export that writes video and for a read of its size, a fourth pass over the sources: the
+///    read of [`read_pictures`] (ADR 101, ADR 104).
 /// 8. The plan, and the FLV input of each source attached to it.
 ///
 /// [`prepare_export_with`] runs this function with the destination of its request. A request with
@@ -967,6 +974,7 @@ where
     let PlanPreparation {
         scope,
         destination,
+        reads_pictures,
         app_data_directory,
         cache_directory,
         cancel,
@@ -1026,9 +1034,7 @@ where
         .map(|index| pieces_of_inputs(&inputs, &resolved.pieces, index))
         .collect();
 
-    // A measurement of the loudness and a recognition have no destination. They write no picture, so
-    // they do not wait for a read of the pictures.
-    let writes_pictures = destination.is_some() && scope.streams.writes_video();
+    let writes_pictures = reads_pictures && scope.streams.writes_video();
 
     // The second pass.
     let mut flv_inputs: Vec<Option<LocatedFlvInput>> = Vec::with_capacity(resolved.sources.len());
@@ -1065,6 +1071,7 @@ where
                 strict_revision: false,
                 scan_clock: Some(stage),
                 fits_pictures: writes_pictures,
+                proves_heads: false,
             },
             preview_windows,
             cancel,
@@ -1141,6 +1148,7 @@ where
                         source,
                         probe,
                         inputs: &source_inputs[index],
+                        for_frame: false,
                         cancel,
                         stage,
                     },
@@ -1795,6 +1803,7 @@ where
         PlanPreparation {
             scope: request.plan_scope(),
             destination: Some(&destination),
+            reads_pictures: true,
             app_data_directory,
             cache_directory,
             cancel,
@@ -2307,7 +2316,8 @@ where
 /// 2. When a slice fails, the reader scans the tag headers in front of all slices, and the heads
 ///    are written again ([`scan_flv_heads`]). Without [`FlvPlace::scan_clock`], or without time for
 ///    the second check, the source keeps the input seek instead. It also keeps it when the check
-///    gave no answer or the scan did not end.
+///    gave no answer or the scan did not end. With [`FlvPlace::proves_heads`], a walk that proves
+///    the heads takes the place of the scan (ADR 104).
 /// 3. ffprobe looks at the slices that the first check did not accept, and at those whose head
 ///    changed ([`SliceChecks::second`]). When one of them fails, the source keeps the input seek.
 /// 4. With [`FlvPlace::fits_pictures`], the reader looks for a change of the picture format near the
@@ -2324,8 +2334,12 @@ pub(super) fn flv_input_for(
 ) -> Result<Option<LocatedFlvInput>, ExportCommandError> {
     let scan = place.scan_clock.map(|stage| {
         move |located: &mut LocatedFlvInput, request: &FlvInputRequest<'_>| {
-            let limit = flv_scan_limit(stage, located);
-            scan_flv_heads(located, request, stage, limit, cancel)
+            let (limit, work) = if place.proves_heads {
+                (FRAME_PROOF_LIMIT, HeadWork::Proof)
+            } else {
+                (flv_scan_limit(stage, located), HeadWork::Scan)
+            };
+            scan_flv_heads(located, request, stage, limit, work, cancel)
         }
     });
     flv_input_with(
@@ -2456,6 +2470,7 @@ where
             Some((offset, scan))
         }
     };
+    let scanned = refusal.is_some();
     if let Some((refused, scan)) = refusal {
         let changed = match scan(&mut located, &request) {
             Ok(changed) => changed,
@@ -2475,20 +2490,28 @@ where
             }
         }
     }
-    match place.scan_clock.filter(|_| place.fits_pictures) {
-        Some(stage) => fit_flv_pictures(
-            located,
-            FlvPictures {
-                ffprobe,
-                request: &request,
-                inputs,
-                has_other_size: checks.has_other_size,
-                cancel,
-                stage,
-            },
-        ),
-        None => Ok(Some(located)),
-    }
+    let Some(stage) = place.scan_clock.filter(|_| place.fits_pictures) else {
+        return Ok(Some(located));
+    };
+    let limit = if place.proves_heads {
+        FRAME_PROOF_LIMIT
+    } else {
+        stage.long_read_limit(Some(located.revision_size()))
+    };
+    fit_flv_pictures(
+        located,
+        FlvPictures {
+            ffprobe,
+            request: &request,
+            inputs,
+            has_other_size: checks.has_other_size,
+            scanned,
+            for_frame: place.proves_heads,
+            limit,
+            cancel,
+            stage,
+        },
+    )
 }
 
 /// The limit of the scan of `located`: the one of a read of the audio gaps of a file with the size
@@ -2497,9 +2520,23 @@ fn flv_scan_limit(stage: &PreparationStageCell, located: &LocatedFlvInput) -> Du
     stage.long_read_limit(Some(located.revision_size()))
 }
 
+/// How long the walk that proves the head of the slice of Export Frame can take (ADR 104), and then
+/// the read of its pictures. It is the time that the command gives its FFmpeg process.
+const FRAME_PROOF_LIMIT: Duration = crate::ffmpeg::export::frame::FRAME_FFMPEG_LIMIT;
+
+/// How [`scan_flv_heads`] finds the heads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadWork {
+    /// From the last configurations that the reader knows in front of the slices (ADR 098).
+    Scan,
+    /// From all tags in front of the slices, which must prove the heads
+    /// ([`LocatedFlvInput::proven_heads`], ADR 101).
+    Proof,
+}
+
 /// Scan the tag headers in front of the slices of `located`, and write their heads again from the
-/// configurations that the reader then knows (ADR 098). The answer holds the offsets of the slices
-/// whose head changed.
+/// configurations that the reader then knows (ADR 098), or from those that the walk of
+/// [`HeadWork::Proof`] proves. The answer holds the offsets of the slices whose head changed.
 ///
 /// The scan can read the whole file, so it has `limit`, which is that of [`flv_scan_limit`] in an
 /// export. The clock of `stage` runs until the heads are written, so the limit of preparation does
@@ -2509,22 +2546,32 @@ fn flv_scan_limit(stage: &PreparationStageCell, located: &LocatedFlvInput) -> Du
 /// # Errors
 ///
 /// [`FlvInputFallback::Canceled`] when a Stop ended the scan, and
-/// [`FlvInputFallback::ScanTimedOut`] when the limit did. Each other failure is the one of the
-/// reader.
+/// [`FlvInputFallback::ScanTimedOut`] when the limit did. [`FlvInputFallback::HeadsNotProven`] when
+/// the walk of [`HeadWork::Proof`] proves nothing. Each other failure is the one of the reader.
 fn scan_flv_heads(
     located: &mut LocatedFlvInput,
     request: &FlvInputRequest<'_>,
     stage: &PreparationStageCell,
     limit: Duration,
+    work: HeadWork,
     cancel: &AtomicBool,
 ) -> Result<BTreeSet<u64>, FlvInputFallback> {
     let running = stage.start_flv_scan(limit);
     let (answer, late) = watch_flv_read(cancel, Some(running.limit), |stop| {
-        located.scan(stop)?;
-        located.make_heads_again(&FlvInputRequest {
+        let request = FlvInputRequest {
             cancel: Some(Arc::clone(stop)),
             ..request.clone()
-        })
+        };
+        match work {
+            HeadWork::Scan => {
+                located.scan(stop)?;
+                located.make_heads_again(&request)
+            }
+            HeadWork::Proof => {
+                let heads = located.proven_heads(stop)?;
+                located.write_heads(&request, heads.ok_or(FlvInputFallback::HeadsNotProven)?)
+            }
+        }
     });
     match answer {
         // The reader has one flag for the Stop and for the limit.
@@ -2536,7 +2583,7 @@ fn scan_flv_heads(
 /// Run `read`, which reads an FLV source, with a flag that stops it at its next block read. A
 /// watcher sets the flag when `cancel` is set, or when `read` runs for longer than `limit`. The
 /// answer is the one of `read`, and whether the limit was the first of the two.
-fn watch_flv_read<T>(
+pub(super) fn watch_flv_read<T>(
     cancel: &AtomicBool,
     limit: Option<Duration>,
     read: impl FnOnce(&Arc<AtomicBool>) -> T,
@@ -2608,13 +2655,15 @@ pub(super) struct FlvPlace<'a> {
     /// command sets it (ADR 069). A video export does not.
     pub(super) strict_revision: bool,
     /// The clock of the preparation, which times the scan of the source when a slice does not pass
-    /// its check, or `None` for a caller that scans no file. The Export Frame command never reads
-    /// that much of a file (ADR 069).
+    /// its check, or `None` for a caller that scans no file.
     pub(super) scan_clock: Option<&'a PreparationStageCell>,
     /// True for an export that writes video, which fits each picture of a source whose picture size
-    /// changes (ADR 101). It needs [`Self::scan_clock`]. The Export Frame command makes its picture
-    /// at the size of the probe.
+    /// changes (ADR 101), and for the Export Frame command. It needs [`Self::scan_clock`].
     pub(super) fits_pictures: bool,
+    /// True for the Export Frame command (ADR 104). When its slice does not pass the first check, the
+    /// scan must prove the head ([`HeadWork::Proof`]). The read of the pictures must give an answer. It
+    /// needs [`Self::fits_pictures`].
+    pub(super) proves_heads: bool,
 }
 
 /// Sets its flag when it drops, also during the unwind of a panic.
@@ -2701,7 +2750,7 @@ struct SliceChecks<'a> {
     /// The index of the audio stream when the job reads the audio of the source.
     audio: Option<u32>,
     /// True when the first picture of a slice can have another size than the probe in the second
-    /// check, because the export reads the sizes behind these checks ([`FlvPlace::fits_pictures`]).
+    /// check, because the caller reads the sizes behind these checks ([`FlvPlace::fits_pictures`]).
     any_size_after_scan: bool,
     /// True when the second check accepted a slice with another size.
     has_other_size: bool,
@@ -3395,6 +3444,8 @@ pub(super) struct PreparationStageCell {
     stage: AtomicUsize,
     long_reads: Mutex<LongReadClock>,
     check: OnceLock<Arc<AudioCheck>>,
+    /// See [`Self::has_unknown_pictures`].
+    unknown_pictures: AtomicBool,
     /// How many calls of [`Self::check_progress`] read their value. A test waits for the next ones.
     #[cfg(test)]
     looks: AtomicUsize,
@@ -3489,8 +3540,19 @@ impl PreparationStageCell {
     }
 
     /// The time that all long reads took up to now, which the limit of preparation does not count.
-    fn long_read_time(&self) -> Duration {
+    pub(super) fn long_read_time(&self) -> Duration {
         self.long_reads().time(Instant::now())
+    }
+
+    /// Record that the picture sizes of a source are not known.
+    fn record_unknown_pictures(&self) {
+        self.unknown_pictures.store(true, Ordering::SeqCst);
+    }
+
+    /// True when a read of the pictures failed, or when an FLV had no slices to read. The export then
+    /// runs as for a source without a change, but its plan is no proof of that (ADR 104).
+    pub(super) fn has_unknown_pictures(&self) -> bool {
+        self.unknown_pictures.load(Ordering::SeqCst)
     }
 
     /// Record the check of the audio of this preparation, before the first read of the audio gaps.
@@ -4428,7 +4490,7 @@ pub(crate) mod tests {
     use std::fs;
 
     mod changed_audio;
-    mod changed_size;
+    pub(in crate::commands) mod changed_size;
     mod first_audio_frame;
     mod front_graphs;
     mod old_ffmpeg;
@@ -4842,7 +4904,7 @@ pub(crate) mod tests {
         for refused in [
             first_check(checks(), &old),
             first_check(export(), &old),
-            // An Export Frame makes its picture at the size of the probe.
+            // A caller that reads no sizes needs a picture of the size of the probe.
             second_check(checks(), &old),
         ] {
             assert!(matches!(refused, Err(SliceCheck::Refused { .. })));
@@ -5083,6 +5145,7 @@ pub(crate) mod tests {
                     strict_revision: false,
                     scan_clock: None,
                     fits_pictures: false,
+                    proves_heads: false,
                 },
                 &windows,
                 cancel,
@@ -5174,6 +5237,7 @@ pub(crate) mod tests {
                 strict_revision: false,
                 scan_clock,
                 fits_pictures: false,
+                proves_heads: false,
             }
         }
 
@@ -5688,7 +5752,7 @@ pub(crate) mod tests {
     #[test]
     fn a_scan_that_reaches_its_limit_differs_from_a_scan_that_a_stop_ended() {
         let (bytes, _) = recording_with_an_unknown_change();
-        for (limit, stopped, expected) in [
+        let cases = [
             (
                 Duration::ZERO,
                 false,
@@ -5702,7 +5766,15 @@ pub(crate) mod tests {
                 Err(FlvInputFallback::Canceled),
             ),
             (Duration::from_secs(60), false, Ok(1)),
-        ] {
+        ];
+        let works =
+            [HeadWork::Scan, HeadWork::Proof].map(|work| cases.clone().map(|case| (work, case)));
+        for (work, (limit, stopped, expected)) in works.into_iter().flatten() {
+            // The frames of the recording are noise, so they prove no head.
+            let expected = match work {
+                HeadWork::Proof => expected.and(Err(FlvInputFallback::HeadsNotProven)),
+                HeadWork::Scan => expected,
+            };
             let run = FlvRun::new(&bytes);
             let ffprobe = FakeProbe::new(&run.directory.path, &[(1, FakeProbe::NO_PICTURE)]);
             let stage = PreparationStageCell::default();
@@ -5717,12 +5789,13 @@ pub(crate) mod tests {
                     let in_an_export = ffmpeg::PROBE_TIMEOUT + Duration::from_secs(1);
                     assert_eq!(flv_scan_limit(&stage, located), in_an_export);
                     run.cancel.store(stopped, Ordering::SeqCst);
-                    let changed = scan_flv_heads(located, request, &stage, limit, &run.cancel);
+                    let changed =
+                        scan_flv_heads(located, request, &stage, limit, work, &run.cancel);
                     answer.set(Some(changed.clone().map(|changed| changed.len())));
                     changed
                 },
             );
-            assert_eq!(answer.take(), Some(expected.clone()));
+            assert_eq!(answer.take(), Some(expected.clone()), "{work:?}");
             match expected {
                 Ok(_) => assert!(input.unwrap().is_some()),
                 Err(FlvInputFallback::Canceled) => {
@@ -6778,6 +6851,7 @@ pub(crate) mod tests {
             PlanPreparation {
                 scope: request.plan_scope(),
                 destination: None,
+                reads_pictures: false,
                 app_data_directory: &directory.path,
                 cache_directory: &cache,
                 cancel: &AtomicBool::new(false),

@@ -2,7 +2,8 @@
 //! PNG file.
 //!
 //! The frame is the first frame, of the video stream that an export reads, whose PTS is not before
-//! the PTS of the request. That PTS is normally the time of a picture. A segment that a Mark In there
+//! the PTS of the request. With a tick shorter than 1 µs, it can also lie some ticks in front of that
+//! PTS ([`near_ticks`]). That PTS is normally the time of a picture. A segment that a Mark In there
 //! starts normally has this frame first. But `fps` gives a segment the last picture whose time rounds
 //! to its first output frame or lies in front of it (ADR 100). That can be a later picture, such as at
 //! a slower rate, and between two pictures it can be the one in front. The command reads the source as
@@ -16,6 +17,7 @@
 
 use super::flv_input::FlvInput;
 use super::plan::{display_size, input_seek_seconds};
+use crate::ffmpeg::pictures::PictureRun;
 use crate::ffmpeg::probe::MediaProbe;
 use crate::time::{pts_seconds, Pts, Rational};
 use std::fs::File;
@@ -67,9 +69,11 @@ pub struct FramePlan {
     pub video_stream_index: u32,
     /// The PTS of the request, in the time base of that stream.
     pub pts: Pts,
-    /// The display width of the source (ADR 053).
+    /// How far the PTS of the picture can lie from `pts` ([`near_ticks`]).
+    pub near: i64,
+    /// The display width of the picture (ADR 053).
     pub width: u32,
-    /// The display height of the source (ADR 053).
+    /// The display height of the picture (ADR 053).
     pub height: u32,
     pub input: FrameInput,
 }
@@ -93,7 +97,8 @@ pub enum FramePlanError {
 ///
 /// The size of the picture is the display size of the source ([`display_size`]): the picture
 /// size with the sample aspect ratio and the rotation applied, as the plan of an export reads it
-/// before it fits a picture into a canvas (ADR 053).
+/// before it fits a picture into a canvas (ADR 053). The picture at `pts` can have another one
+/// ([`image_size`]).
 pub fn plan_frame(
     source: &Path,
     probe: &MediaProbe,
@@ -123,14 +128,49 @@ pub fn plan_frame(
         source: source.to_path_buf(),
         video_stream_index: probe.video_stream_index,
         pts,
+        near: near_ticks(probe.video_time_base),
         width,
         height,
         input,
     })
 }
 
+/// How many ticks of `time_base` the PTS of a picture can lie from the PTS of its request, on each side
+/// (ADR 104).
+///
+/// The page sends the time of a frame that a frame callback confirmed (ADR 003). A web view gives that
+/// time in whole microseconds, and it can round it up or down. So with a tick shorter than 1 µs, the
+/// picture of a request is the one less than 1 µs from it. With a tick of 1 µs or longer, this is 0.
+fn near_ticks(time_base: Rational) -> i64 {
+    (time_base.den() - 1) / time_base.num().saturating_mul(1_000_000)
+}
+
+/// The display size of the picture at `pts` of the source with `probe`, as `(width, height)` (ADR
+/// 104), or `None` when it is the one of the probe. `pictures` holds the parts of the source near
+/// `pts` when its picture format changes there, as an export reads them (ADR 101).
+///
+/// The picture has the format of the last part that starts at `pts` or in front of it, or else of the
+/// first part, as the start of a piece of an export has. A part that starts at most [`near_ticks`]
+/// behind `pts` counts too.
+///
+/// The rotation is the one of the source, and the rule for the size is that of [`display_size`].
+#[must_use]
+pub fn image_size(probe: &MediaProbe, pictures: &[PictureRun], pts: Pts) -> Option<(u32, u32)> {
+    let near = near_ticks(probe.video_time_base);
+    let last = Pts::new(pts.value().saturating_add(near));
+    let started = pictures.partition_point(|run| run.start <= last);
+    let format = pictures.get(started.saturating_sub(1))?.format;
+    display_size(&MediaProbe {
+        width: format.width,
+        height: format.height,
+        sample_aspect_ratio: Some(format.sample_aspect_ratio),
+        ..probe.clone()
+    })
+}
+
 /// The filter graph of the frame (ADR 069): the first frame whose PTS is not before the PTS of
-/// the plan, at the display size, with square pixels, as 8-bit RGB with no alpha.
+/// the plan less [`FramePlan::near`], at the display size, with square pixels, as 8-bit RGB with no
+/// alpha.
 ///
 /// `trim=start_pts` cuts on the PTS of the stream, as the chain of a segment of an export does
 /// (ADR 014). The module documentation says when a segment that a Mark In at that PTS starts has
@@ -141,7 +181,7 @@ pub fn frame_graph(plan: &FramePlan) -> String {
     format!(
         "[0:{}]trim=start_pts={},setpts=PTS-STARTPTS,scale={}:{},setsar=1,format=rgb24[v]",
         plan.video_stream_index,
-        plan.pts.value(),
+        plan.pts.value().saturating_sub(plan.near),
         plan.width,
         plan.height
     )
@@ -511,6 +551,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::{chunk, ihdr, png};
     use super::*;
+    use crate::ffmpeg::pictures::PictureFormat;
     use crate::ffmpeg::probe::AudioProbe;
 
     fn probe() -> MediaProbe {
@@ -632,12 +673,64 @@ mod tests {
     }
 
     #[test]
+    fn a_part_counts_when_a_request_in_whole_microseconds_can_mean_its_first_picture() {
+        for (clock, pts, start, counts) in [
+            (10_000_000, 20_333_330, 20_333_333, true),
+            (10_000_000, 20_333_324, 20_333_333, true),
+            // One microsecond.
+            (10_000_000, 20_333_323, 20_333_333, false),
+            // The request lies behind the first picture of the part.
+            (10_000_000, 20_333_336, 20_333_333, true),
+            // The request lies behind the last picture in front of the part.
+            (10_000_000, 19_666_670, 20_000_000, false),
+            // One tick.
+            (1_000_000, 2_033_332, 2_033_333, false),
+            (90_000, 182_999, 183_000, false),
+            (1_000, 2_032, 2_033, false),
+            (1_000, 2_033, 2_033, true),
+        ] {
+            let mut source = probe();
+            source.video_time_base = Rational::new(1, clock).unwrap();
+            let run = |start, width| PictureRun {
+                start: Pts::new(start),
+                format: PictureFormat {
+                    width,
+                    height: 180,
+                    sample_aspect_ratio: Rational::new(1, 1).unwrap(),
+                },
+            };
+            let size = image_size(&source, &[run(0, 240), run(start, 320)], Pts::new(pts));
+            let width = if counts { 320 } else { 240 };
+            assert_eq!(size, Some((width, 180)), "{pts} of {clock}");
+        }
+    }
+
+    #[test]
     fn the_graph_cuts_at_the_pts_and_writes_8_bit_rgb_at_the_display_size() {
         let plan = plan_frame(Path::new("/m/a.mp4"), &probe(), Pts::new(123_456), None).unwrap();
         assert_eq!(
             frame_graph(&plan),
             "[0:1]trim=start_pts=123456,setpts=PTS-STARTPTS,scale=1920:1080,setsar=1,format=rgb24[v]"
         );
+    }
+
+    /// A request in whole microseconds can lie behind its picture. The cut then comes in front of it.
+    #[test]
+    fn the_graph_cuts_less_than_one_microsecond_in_front_of_the_request() {
+        for (clock, pts, start) in [
+            (10_000_000, 19_666_670, "start_pts=19666661,"),
+            (10_000_000, 0, "start_pts=-9,"),
+            // A tick of 1 µs or longer: the PTS of the request itself.
+            (1_000_000, 1_966_667, "start_pts=1966667,"),
+            (90_000, 177_000, "start_pts=177000,"),
+            (1_000, 1_967, "start_pts=1967,"),
+        ] {
+            let mut source = probe();
+            source.video_time_base = Rational::new(1, clock).unwrap();
+            let plan = plan_frame(Path::new("/m/a.mp4"), &source, Pts::new(pts), None).unwrap();
+            let graph = frame_graph(&plan);
+            assert!(graph.contains(start), "{pts} of {clock}: {graph}");
+        }
     }
 
     #[test]

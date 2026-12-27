@@ -208,6 +208,8 @@ pub enum FlvInputFallback {
     ScanIncomplete(u64),
     /// The scan reached this limit.
     ScanTimedOut(Duration),
+    /// The tags in front of the slice do not prove its head ([`LocatedFlvInput::proven_heads`]).
+    HeadsNotProven,
     /// The cancel flag of the request was set.
     Canceled,
     /// The file no longer holds the revision of [`FlvInputRequest::expected`], and the request

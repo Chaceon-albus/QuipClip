@@ -55,6 +55,7 @@ import {
   type ExportRunTiming,
   type ExportState,
 } from "@/features/export";
+import { needsOutputSize } from "@/features/export/outputSize";
 import { quitGuard } from "@/components/layout/quitGuardController";
 import { openMediaFileDialog } from "@/features/media";
 import { useAttachedMediaStore } from "@/features/sequence/attachedMedia";
@@ -85,6 +86,7 @@ import { resolveExportDismissal } from "./exportCancelState";
 import { useExportSourceFacts } from "./useExportSourceFacts";
 import { presentGainField } from "./loudnessAdjustPresenter";
 import { useLoudnessAdjust, useMeasurementScope } from "./useLoudnessAdjust";
+import { useOutputSize } from "./useOutputSize";
 import {
   resolveExportDialogFocusOrder,
   resolveExportDialogFooter,
@@ -630,6 +632,16 @@ export function ExportDialog({
     scope: measuredScope,
     presetGainTenths: selectedPreset?.audioGainTenthsDb ?? 0,
   });
+  // The picture size that the export writes (ADR 104).
+  const outputSize = useOutputSize(
+    needsOutputSize({
+      showsSetup: open && step === "setup",
+      streams,
+      preset: blocker === null ? selectedPreset : null,
+      exportRunLive: frame.exportRunLive,
+    }),
+    measuredScope,
+  );
   // The step measures only while it can build the request. Otherwise the field shows the gain of
   // the preset, and the request carries the preset as it is.
   const adjustAvailable = loudnessAdjust.request !== null;
@@ -1259,6 +1271,7 @@ export function ExportDialog({
         <StepFade key="setup">
           <ExportSetup
             scope={setupScope}
+            outputSize={outputSize}
             selectedPresetId={effectivePresetId}
             selectedPreset={selectedPreset}
             blocker={blocker}

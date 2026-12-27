@@ -22,6 +22,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { withOutputSize, type OutputSize } from "@/features/export/outputSize";
 import { useExportStore } from "@/features/export/store";
 import { canCopyAudio, resolveExportAudioMode } from "@/features/export/audioCopy";
 import {
@@ -746,6 +747,8 @@ export interface ExportSetupProps {
    * the count, the total duration, the sources, the streams, the summary and the size estimate.
    */
   scope: ExportScope;
+  /** The picture size of the export, when Rust gave one (ADR 104). */
+  outputSize: OutputSize | null;
   /** Identifier of the currently chosen preset, or null if no preset is available. */
   selectedPresetId: string | null;
   /** Currently selected preset, or null if absent. */
@@ -849,6 +852,7 @@ export interface ExportSetupProps {
  */
 export function ExportSetup({
   scope,
+  outputSize,
   selectedPresetId,
   selectedPreset,
   blocker,
@@ -1079,7 +1083,12 @@ export function ExportSetup({
     : null;
   const summary = selectedPreset
     ? presentStreamSummary(
-        presentPresetSummary(selectedPreset, numberFormatter, outputSource, audioMode),
+        presentPresetSummary(
+          selectedPreset,
+          numberFormatter,
+          withOutputSize(outputSource, outputSize),
+          audioMode,
+        ),
         selectedPreset.container,
         streams,
       )

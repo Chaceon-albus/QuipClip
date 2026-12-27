@@ -125,6 +125,7 @@ document summarizes them and shows how the parts fit together.
 | [`101-export-a-source-whose-picture-size-changes.md`](../.agents/decisions/101-export-a-source-whose-picture-size-changes.md)                                           | A source can change its picture size, and an export fits each picture                      |
 | [`102-end-each-export-with-an-older-ffmpeg.md`](../.agents/decisions/102-end-each-export-with-an-older-ffmpeg.md)                                                       | An export ends also with the FFmpeg versions that wait for ever at two kinds of pieces     |
 | [`103-go-on-with-the-preview-across-a-change-of-the-picture-size.md`](../.agents/decisions/103-go-on-with-the-preview-across-a-change-of-the-picture-size.md)           | On macOS, the preview goes on where the picture size changes in the middle of a window     |
+| [`104-use-the-picture-size-of-the-marked-place.md`](../.agents/decisions/104-use-the-picture-size-of-the-marked-place.md)                                               | Export Frame and the export dialog use the picture size of the marked place                |
 
 ## Shape
 
@@ -496,7 +497,9 @@ each picture gets the fit for its own size. With the preset value `source`, the 
 size in the pieces. The slices of an FLV then also need a proof of their heads, from a walk of all tags in
 front of them. When the read or the proof fails, the export runs as for a source without a change. A
 change of only the pixel format or the colors does not count, so an export across it can still fail. A
-source with a rotation and an FLV without slices have no such read.
+source with a rotation and an FLV without slices have no such read. The setup step of the export dialog
+shows the size of the canvas. The command `read_output_size` runs the same preparation for it in the
+background, and the start of an export stops that read (ADR 104).
 
 Each command that writes the output file has `-map_chapters -1` (ADR 068). Without it, FFmpeg
 copies the chapters of a source into the output. From the encoder command they keep their
@@ -663,11 +666,12 @@ source edit points.
 
 The Export Frame action saves one frame of the source as a PNG file (ADR 069). Its key is
 `Cmd+Shift+S` or `Ctrl+Shift+S`. The frame is the picture that a Mark In at that moment would mark,
-at the display size of the source. The action is not a run of the
-export queue. A command of its own decodes the frame with one FFmpeg process. It renames the
-result onto the destination only when the result is one complete PNG picture of the planned
-size. An exit of the application cancels that command and waits for it within the budget of
-ADR 017.
+at the display size of that picture. The action is not a run of the export queue. A command of its own
+decodes the frame with one FFmpeg process, and ffprobe looks for a change of the picture size. When the
+picture has another size than the start of the file, a second process writes the image. For an FLV, the
+command knows the size first, so one process is enough (ADR 104). The command renames the result onto
+the destination only when the result is one complete PNG picture of the planned size. An exit of the
+application cancels that command and waits for it within the budget of ADR 017.
 
 A file can hold several audio streams (ADR 070). The probe lists them. For a source with two or
 more, the menu of a clip label has the submenu "Audio Track", and the choice of the user is the

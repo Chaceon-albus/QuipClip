@@ -22,21 +22,21 @@ const SAMPLE_RATE: u32 = 32_000;
 /// One part of a source: its size, and its start and its end in seconds of the source. Its length
 /// is a multiple of 4 s.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Part {
+pub(in crate::commands) struct Part {
     width: u32,
     height: u32,
     from: u32,
     to: u32,
     /// The quality of the encoder. Its number is in the picture parameter set.
-    pub(super) crf: u32,
+    pub(in crate::commands) crf: u32,
     /// The colors that the sequence parameter set names, as options of the filter `h264_metadata`.
-    pub(super) colors: &'static str,
+    pub(in crate::commands) colors: &'static str,
     pub(super) pixel_format: &'static str,
     /// More parameters of x264.
-    pub(super) x264: &'static str,
+    pub(in crate::commands) x264: &'static str,
 }
 
-pub(super) const fn part(width: u32, height: u32, from: u32, to: u32) -> Part {
+pub(in crate::commands) const fn part(width: u32, height: u32, from: u32, to: u32) -> Part {
     Part {
         width,
         height,
@@ -59,7 +59,7 @@ const PARTS: [Part; 3] = [
 /// The luma of a field of the picture `number`. The upper half of a picture has the field 0 on the
 /// left and the field 1 on the right, and the lower half has the field 2. Each field is one digit of
 /// the number to the base of 15.
-fn luma_of_field(number: u32, field: u32) -> u32 {
+pub(in crate::commands) fn luma_of_field(number: u32, field: u32) -> u32 {
     40 + 10 * (number / 15_u32.pow(field) % 15)
 }
 
@@ -70,7 +70,7 @@ fn tone_time(second: i64) -> i64 {
 
 /// How the parts come into one file.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum File {
+pub(in crate::commands) enum File {
     /// The bytes of one MPEG-TS for each part.
     Ts,
     /// The tags of one FLV for each part, each with its own configurations.
@@ -83,7 +83,12 @@ pub(super) enum File {
 }
 
 /// Write `parts` to one file in `directory`.
-pub(super) fn write_source(ffmpeg: &Path, directory: &Path, parts: &[Part], file: File) -> PathBuf {
+pub(in crate::commands) fn write_source(
+    ffmpeg: &Path,
+    directory: &Path,
+    parts: &[Part],
+    file: File,
+) -> PathBuf {
     let format = match file {
         File::Flv | File::Joined => "flv",
         File::Ts | File::CopiedTo(_) => "mpegts",
@@ -188,10 +193,10 @@ fn write_part(ffmpeg: &Path, part: &Part, format: &str, path: &Path) {
 }
 
 /// What an export wrote.
-pub(super) struct Output {
+pub(in crate::commands) struct Output {
     /// The canvas, and the luma of each picture.
-    width: usize,
-    height: usize,
+    pub(in crate::commands) width: usize,
+    pub(in crate::commands) height: usize,
     pictures: Vec<Vec<u8>>,
     tones: Vec<f64>,
 }
@@ -299,7 +304,7 @@ pub(super) fn request_for(
 
 /// Export `pieces` ([`prepared`]). The run itself fails when the count of pictures is not the one of
 /// the plan.
-fn export(
+pub(in crate::commands) fn export(
     tools: &(PathBuf, PathBuf),
     directory: &TestDirectory,
     source: &Path,
@@ -757,7 +762,7 @@ fn an_flv_that_ffmpeg_joined_exports_right() {
 
 /// Move the parameter sets of each video configuration in the FLV `path`, without the first `kept`
 /// ones, into the next keyframe. A decoder that starts behind that keyframe does not get them.
-fn move_configurations_into_keyframes(path: &Path, mut kept: u32) {
+pub(in crate::commands) fn move_configurations_into_keyframes(path: &Path, mut kept: u32) {
     let bytes = fs::read(path).unwrap();
     let mut moved = bytes[..13].to_vec();
     let mut sets = Vec::new();
@@ -936,6 +941,7 @@ fn answer_of(
         source: Path::new("/media/source.ts"),
         probe,
         inputs: &[vec![piece]],
+        for_frame: false,
         cancel,
         stage: &PreparationStageCell::default(),
     };
@@ -1014,6 +1020,7 @@ fn picture_reads_without_a_destination(
         PlanPreparation {
             scope: request.plan_scope(),
             destination: None,
+            reads_pictures: false,
             app_data_directory: &directory.path.join("app"),
             cache_directory: &directory.path.join("cache"),
             cancel: &AtomicBool::new(false),

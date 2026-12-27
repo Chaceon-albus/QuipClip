@@ -4,7 +4,8 @@
 //! revision, the inferred PTS of the confirmed frame in the time base of that source, and the
 //! paths of every source of the session. After the save dialog, it sends them with the output
 //! path. [`export_frame`] then writes the first frame, of the video stream that an export reads,
-//! whose PTS is not before that PTS, at the display size of the source.
+//! whose PTS is not before that PTS, at the display size of the picture there. With a tick shorter
+//! than 1 µs, that frame can also lie less than 1 µs in front of the PTS (ADR 104).
 //!
 //! The command reuses the parts of the export: the destination check of the plan
 //! ([`check_destination`]), the revision check ([`check_source_revision`]), the re-probe, the FLV
@@ -17,28 +18,36 @@
 //!    `.png`, it fails the destination check of an export, it is a source of the session by path
 //!    or by the identity of its file, the source is gone, or its revision changed.
 //! 2. The discovery of ffmpeg, and the probe of the source.
-//! 3. The FLV input, for an FLV. When the export would scan the file for its configurations (ADR
-//!    098) or fall back to the input seek, this command fails instead, so it never reads the whole
-//!    file.
-//! 4. The reservation of the temporary file beside the destination, and the one FFmpeg process,
-//!    killed after [`FRAME_FFMPEG_LIMIT`].
-//! 5. The check of the file: not empty, and one PNG picture of the planned size (ffprobe).
-//! 6. The cancel flag, which only the exit sets (ADR 017), and then the rename.
+//! 3. The FLV input, for an FLV. When the slice does not decode as at the start of the file, the
+//!    command walks the tag headers in front of it, which prove its head or not (ADR 104). When the
+//!    export would fall back to the input seek, this command fails instead, so FFmpeg never reads
+//!    the whole file. The input comes with the pictures of the slice when their format changes, so
+//!    the size of the image is known in front of the process.
+//! 4. The reservation of the temporary file beside the destination, and the FFmpeg process,
+//!    killed after [`FRAME_FFMPEG_LIMIT`]. For a source that is no FLV, it makes a picture of the
+//!    display size of the probe. Beside it, the read of the pictures of an export looks for a change
+//!    of the picture format near the PTS ([`read_pictures`]).
+//! 5. When the picture at the PTS has another display size, FFmpeg runs once more, for that size (ADR
+//!    104). So a source whose picture format does not change keeps its one command, and does not wait
+//!    for the read first.
+//! 6. The check of the file: not empty, and one PNG picture of the planned size.
+//! 7. The cancel flag, which only the exit sets (ADR 017), and then the rename.
 //!
 //! One command runs at a time ([`FrameExports`]), apart from the export queue. The exit cancels
 //! it and waits for its slot, in the budget of ADR 017 (`lib.rs`).
 
 use super::export::{
-    check_source_revision, discover_for_export, flv_input_for, prepare_on_helper,
-    ExpectedSourceRevisionWire, ExportCommandError, ExportSourceWire, FlvPlace, PreparationLimits,
-    PreparationStage, PreparationStageCell, SetOnDrop,
+    check_source_revision, discover_for_export, flv_input_for, prepare_on_helper, read_pictures,
+    watch_flv_read, ExpectedSourceRevisionWire, ExportCommandError, ExportSourceWire, FlvPlace,
+    PictureReadRequest, PreparationLimits, PreparationStage, PreparationStageCell, SetOnDrop,
 };
 use super::media::map_probe_error;
 use crate::app_cache;
 use crate::app_cache::work::{WorkDirectory, EXPORT_WORK_DIRECTORY};
+use crate::ffmpeg::export::flv_input::LocatedFlvInput;
 use crate::ffmpeg::export::frame::{
-    has_png_extension, plan_frame, verify_png_file, FrameExportRefusal, FrameExports, FramePlan,
-    FramePlanError, FRAME_FFMPEG_LIMIT, FRAME_PUBLISH_BUDGET,
+    has_png_extension, image_size, plan_frame, verify_png_file, FrameExportRefusal, FrameExports,
+    FramePlan, FramePlanError, FRAME_FFMPEG_LIMIT, FRAME_PUBLISH_BUDGET,
 };
 use crate::ffmpeg::export::plan::check_destination;
 use crate::ffmpeg::export::{
@@ -127,7 +136,7 @@ pub enum FrameExportErrorCode {
     FfmpegProcessFailed,
     /// FFmpeg ran for more than [`FRAME_FFMPEG_LIMIT`].
     FfmpegTimedOut,
-    /// FFmpeg wrote nothing: no frame has a PTS that is not before the PTS of the request.
+    /// FFmpeg wrote nothing: the request lies behind the last frame.
     NoFrame,
     /// The file is not one PNG picture of the planned size.
     ImageCheckFailed,
@@ -268,10 +277,11 @@ struct OwnedFramePreparation {
     preview_windows: Arc<PreviewWindows>,
 }
 
-/// What preparation gives to the run: the executables, the plan, the work directory of an FLV
-/// source, the reservation beside the destination, and the command.
+/// What preparation gives to the run: the executables, the probe of the source, the plan, the work
+/// directory of an FLV source, the reservation beside the destination, and the command.
 struct FramePrepared {
     executables: FfmpegPaths,
+    probe: MediaProbe,
     plan: FramePlan,
     /// The work directory of an FLV source (ADR 055). It removes itself when it drops.
     work: Option<WorkDirectory>,
@@ -294,12 +304,12 @@ fn export_frame_with<Discover, Probe, Process>(
     preparation: FramePreparation<'_>,
     discover: Discover,
     probe: Probe,
-    process: Process,
+    mut process: Process,
 ) -> Result<String, FrameExportError>
 where
     Discover: FnOnce(&Path) -> Result<FfmpegPaths, LocateError> + Send + 'static,
     Probe: FnOnce(&Path, &Path, &AtomicBool) -> Result<MediaProbe, ProbeError> + Send + 'static,
-    Process: FnOnce(ExportProcessRequest<'_>) -> io::Result<ExportProcessOutcome>,
+    Process: FnMut(ExportProcessRequest<'_>) -> io::Result<ExportProcessOutcome>,
 {
     let FramePreparation {
         request,
@@ -321,7 +331,8 @@ where
     };
     let FramePrepared {
         executables,
-        plan,
+        probe,
+        mut plan,
         work,
         pending,
         arguments,
@@ -335,42 +346,58 @@ where
     )
     .map_err(supervisor_error)??;
 
-    let (outcome, timed_out) = run_within_limit(
-        process,
-        &executables.ffmpeg,
-        &arguments,
-        work.as_ref().map(WorkDirectory::path),
-        cancel,
-        ffmpeg_limit,
-    );
-    // The process has ended and is reaped, so nothing holds the work directory any more.
+    let mut run = |arguments: &[String]| {
+        let work = work.as_ref().map(WorkDirectory::path);
+        let ffmpeg = &executables.ffmpeg;
+        let (outcome, timed_out) =
+            run_within_limit(&mut process, ffmpeg, arguments, work, cancel, ffmpeg_limit);
+        written(outcome, timed_out)
+    };
+    let inputs = [vec![piece_at(plan.pts)?]];
+    // The read takes the time of the process beside it, so a source whose picture format does not
+    // change does not wait for a read first (ADR 104).
+    let ((first, pictures), _) = watch_flv_read(cancel, None, |stop| {
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| {
+                let request = PictureReadRequest {
+                    executables: &executables,
+                    source: &plan.source,
+                    // An export skips the read for a source with a rotation, because it keeps one
+                    // graph for all sizes. Each process here has a graph of its own.
+                    probe: &MediaProbe {
+                        rotation: 0,
+                        ..probe.clone()
+                    },
+                    inputs: &inputs,
+                    for_frame: true,
+                    cancel: stop,
+                    stage: &PreparationStageCell::default(),
+                };
+                // Without the size of the file, the read has the shortest limit.
+                read_pictures(request, |_| None)
+            });
+            let first = run(&arguments);
+            if first.is_err() {
+                stop.store(true, Ordering::SeqCst);
+            }
+            (first, read.join())
+        })
+    });
+    let mut outcome = first?;
+    if canceled() {
+        return Err(cancel_error());
+    }
+    // A read that failed gives no parts, and its reason is in the log.
+    let pictures = pictures.ok().and_then(Result::ok).unwrap_or_default();
+    let size = image_size(&probe, &pictures, plan.pts);
+    if let Some((width, height)) = size.filter(|size| *size != (plan.width, plan.height)) {
+        plan.width = width;
+        plan.height = height;
+        outcome = run(&build_frame_arguments(&plan, pending.path()))?;
+    }
+    // Each process has ended and is reaped, so nothing holds the work directory any more.
     if let Some(work) = work {
         work.remove();
-    }
-    let outcome = outcome.map_err(|error| {
-        FrameExportError::with_detail(FrameExportErrorCode::FfmpegSpawnFailed, error.to_string())
-    })?;
-    // ADR 069: a process that has not ended at the limit fails the command, whatever exit status
-    // it gives later. `run_within_limit` decides it in one place.
-    if timed_out {
-        return Err(FrameExportError::with_optional_detail(
-            FrameExportErrorCode::FfmpegTimedOut,
-            outcome.stderr_detail(),
-        ));
-    }
-    match outcome.status {
-        ExportProcessStatus::Canceled => return Err(cancel_error()),
-        ExportProcessStatus::Exited {
-            success: false,
-            code,
-        } => {
-            return Err(FrameExportError {
-                detail: outcome.stderr_detail(),
-                exit_code: code,
-                ..FrameExportError::new(FrameExportErrorCode::FfmpegProcessFailed)
-            });
-        }
-        ExportProcessStatus::Exited { success: true, .. } => {}
     }
 
     // The reservation is empty until FFmpeg writes a picture. A trim that passes no frame, past
@@ -408,6 +435,37 @@ where
             None => FrameExportError::new(FrameExportErrorCode::OutputRenameFailed),
         })?;
     Ok(destination)
+}
+
+/// The outcome of an FFmpeg process that exited with 0 within its limit, or the error of the
+/// command.
+fn written(
+    outcome: io::Result<ExportProcessOutcome>,
+    timed_out: bool,
+) -> Result<ExportProcessOutcome, FrameExportError> {
+    let outcome = outcome.map_err(|error| {
+        FrameExportError::with_detail(FrameExportErrorCode::FfmpegSpawnFailed, error.to_string())
+    })?;
+    // ADR 069: a process that has not ended at the limit fails the command, whatever exit status
+    // it gives later. `run_within_limit` decides it in one place.
+    if timed_out {
+        return Err(FrameExportError::with_optional_detail(
+            FrameExportErrorCode::FfmpegTimedOut,
+            outcome.stderr_detail(),
+        ));
+    }
+    match outcome.status {
+        ExportProcessStatus::Canceled => Err(FrameExportError::new(FrameExportErrorCode::Canceled)),
+        ExportProcessStatus::Exited {
+            success: false,
+            code,
+        } => Err(FrameExportError {
+            detail: outcome.stderr_detail(),
+            exit_code: code,
+            ..FrameExportError::new(FrameExportErrorCode::FfmpegProcessFailed)
+        }),
+        ExportProcessStatus::Exited { success: true, .. } => Ok(outcome),
+    }
 }
 
 /// The error of the supervisor of preparation, in the codes of this command.
@@ -515,9 +573,9 @@ where
                     expected: Some((request.source_revision.size, request.source_revision.mtime)),
                     // The image must come from the recorded revision (ADR 069).
                     strict_revision: true,
-                    // The command does not read the whole file, so it runs no scan (ADR 098).
-                    scan_clock: None,
-                    fits_pictures: false,
+                    scan_clock: Some(stage),
+                    fits_pictures: true,
+                    proves_heads: true,
                 },
                 &owned.preview_windows,
                 stop,
@@ -526,8 +584,9 @@ where
         None => None,
     };
 
+    let (flv, pictures) = flv.map(|flv| (flv.input, flv.pictures)).unzip();
     stage.enter(PreparationStage::Plan);
-    let plan =
+    let mut plan =
         plan_frame(&source, &source_probe, request.pts, flv).map_err(|error| match error {
             FramePlanError::NoSlice => {
                 FrameExportError::new(FrameExportErrorCode::FlvInputUnavailable)
@@ -536,6 +595,11 @@ where
                 FrameExportError::new(FrameExportErrorCode::PositionInvalid)
             }
         })?;
+    let pictures = pictures.unwrap_or_default();
+    if let Some((width, height)) = image_size(&source_probe, &pictures, plan.pts) {
+        plan.width = width;
+        plan.height = height;
+    }
 
     // Before the reservation, the first step that writes beside the destination.
     if stopped() {
@@ -554,6 +618,7 @@ where
     })?;
     Ok(FramePrepared {
         executables,
+        probe: source_probe,
         plan,
         work,
         pending,
@@ -611,9 +676,9 @@ fn check_request(
 }
 
 /// The FLV input of the frame: the input of an export of one piece that starts at the PTS of the
-/// request (`commands::export::flv_input_for`), but without a scan of the file behind a check that
-/// fails (ADR 098). A source without that input, for which an export scans the file or keeps the
-/// input seek, fails here with `flvInputUnavailable`. So the command never reads the whole file
+/// request (`commands::export::flv_input_for`). When the slice does not pass its check, the tags in
+/// front of it must prove its head (ADR 104). A source without that input, for which an export keeps
+/// the input seek, fails here with `flvInputUnavailable`. So the command never reads the whole file
 /// (ADR 069). The log of `flv_input_for` names the reason.
 fn locate_frame_flv_input(
     request: &FrameExportRequestWire,
@@ -623,18 +688,8 @@ fn locate_frame_flv_input(
     place: FlvPlace<'_>,
     preview_windows: &PreviewWindows,
     cancel: &AtomicBool,
-) -> Result<crate::ffmpeg::export::flv_input::FlvInput, FrameExportError> {
-    let end = request
-        .pts
-        .value()
-        .checked_add(1)
-        .map(Pts::new)
-        .ok_or_else(|| FrameExportError::new(FrameExportErrorCode::PositionInvalid))?;
-    let piece = SegmentBoundary {
-        source: 0,
-        in_pts: request.pts,
-        out_pts: end,
-    };
+) -> Result<LocatedFlvInput, FrameExportError> {
+    let piece = piece_at(request.pts)?;
     let located = flv_input_for(
         ffprobe,
         source,
@@ -657,9 +712,17 @@ fn locate_frame_flv_input(
             error.detail,
         ),
     })?;
-    located
-        .map(|located| located.input)
-        .ok_or_else(|| FrameExportError::new(FrameExportErrorCode::FlvInputUnavailable))
+    located.ok_or_else(|| FrameExportError::new(FrameExportErrorCode::FlvInputUnavailable))
+}
+
+/// The piece of an export that holds the frame at `pts` alone.
+fn piece_at(pts: Pts) -> Result<SegmentBoundary, FrameExportError> {
+    let end = pts.value().checked_add(1).map(Pts::new);
+    Ok(SegmentBoundary {
+        source: 0,
+        in_pts: pts,
+        out_pts: end.ok_or_else(|| FrameExportError::new(FrameExportErrorCode::PositionInvalid))?,
+    })
 }
 
 /// Run `process` with a watch that stops it when the exit sets `cancel`, or when it runs for
@@ -721,6 +784,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::export::tests::changed_size::{
+        luma_of_field, move_configurations_into_keyframes, part, write_source, File,
+    };
     use crate::commands::export::tests::{real_tools, TestDirectory};
     use crate::ffmpeg::export::frame::test_support::rgb_png;
     use crate::ffmpeg::locate::ExecutableOrigin;
@@ -827,9 +893,9 @@ mod tests {
     /// A process that writes `bytes` into its output, the last argument, and exits zero.
     fn writing(
         bytes: Vec<u8>,
-    ) -> impl FnOnce(ExportProcessRequest<'_>) -> io::Result<ExportProcessOutcome> {
+    ) -> impl FnMut(ExportProcessRequest<'_>) -> io::Result<ExportProcessOutcome> {
         move |request| {
-            fs::write(request.arguments.last().unwrap(), bytes).unwrap();
+            fs::write(request.arguments.last().unwrap(), &bytes).unwrap();
             Ok(exited(true))
         }
     }
@@ -848,7 +914,7 @@ mod tests {
         request: &FrameExportRequestWire,
         cancel: &AtomicBool,
         limit: Duration,
-        process: impl FnOnce(ExportProcessRequest<'_>) -> io::Result<ExportProcessOutcome>,
+        process: impl FnMut(ExportProcessRequest<'_>) -> io::Result<ExportProcessOutcome>,
     ) -> Result<String, FrameExportError> {
         export_frame_with(
             FramePreparation {
@@ -1137,6 +1203,119 @@ mod tests {
             .windows(2)
             .any(|pair| pair[0] == "-i" && pair[1] == source));
         assert!(!seen.iter().any(|argument| argument == "-ss"));
+    }
+
+    /// Tools whose ffprobe, a script in `directory`, prints `script` runs.
+    #[cfg(unix)]
+    fn tools_with_ffprobe(directory: &TestDirectory, script: &str) -> FfmpegPaths {
+        use std::os::unix::fs::PermissionsExt;
+        let ffprobe = directory.path.join("ffprobe");
+        fs::write(&ffprobe, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&ffprobe, fs::Permissions::from_mode(0o755)).unwrap();
+        FfmpegPaths {
+            ffmpeg: directory.path.join("ffmpeg"),
+            ffprobe,
+            origin: ExecutableOrigin::Path,
+        }
+    }
+
+    /// The command on a source whose keyframes ffprobe describes with `lines`. Also the commands of
+    /// its processes, each of which writes a picture of the size that its command asks for.
+    #[cfg(unix)]
+    fn run_on_pictures(
+        fixture: &Fixture,
+        probe: MediaProbe,
+        lines: &str,
+    ) -> (Result<String, FrameExportError>, Vec<Vec<String>>) {
+        let script = format!(
+            "case \"$*\" in *skip_frame*) echo \"$*\" >> \"$0.reads\";; esac\n\
+             cat <<'LINES'\n{lines}\nLINES"
+        );
+        let tools = tools_with_ffprobe(&fixture.directory, &script);
+        let mut commands = Vec::new();
+        let written = export_frame_with(
+            FramePreparation {
+                request: &fixture.request,
+                app_data_directory: &fixture.directory.path,
+                cache_directory: &fixture.directory.path.join("cache"),
+                cancel: &AtomicBool::new(false),
+                preview_windows: &Arc::new(PreviewWindows::default()),
+                limits: LIMITS,
+                ffmpeg_limit: FRAME_FFMPEG_LIMIT,
+            },
+            move |_: &Path| Ok(tools),
+            move |_: &Path, _: &Path, _: &AtomicBool| Ok(probe),
+            |process| {
+                let command = process.arguments.to_vec();
+                let (width, height) = scaled_to(&command);
+                fs::write(command.last().unwrap(), rgb_png(width, height)).unwrap();
+                commands.push(command);
+                Ok(exited(true))
+            },
+        );
+        (written, commands)
+    }
+
+    /// The size that the graph of `command` scales the picture to.
+    fn scaled_to(command: &[String]) -> (u32, u32) {
+        let graph = command.iter().find(|text| text.contains("scale=")).unwrap();
+        let size = graph.split("scale=").nth(1).unwrap();
+        let mut sides = size
+            .split([':', ',', '['])
+            .map(|side| side.parse().unwrap());
+        (sides.next().unwrap(), sides.next().unwrap())
+    }
+
+    /// The frame of the fixture is at 1 s, the PTS 90000.
+    #[cfg(unix)]
+    #[test]
+    fn a_picture_with_another_display_size_gets_a_second_process_for_that_size() {
+        let line = |pts: i64, format: &str| format!("pts={pts}|{format}\n");
+        let (old, new) = (
+            "width=64|height=48|sample_aspect_ratio=1:1",
+            "width=80|height=60|sample_aspect_ratio=2:1",
+        );
+        for (lines, rotation, sizes) in [
+            // The part that starts at the frame, and one that starts behind it.
+            (
+                line(0, old) + &line(90_000, new),
+                0,
+                &[(64, 48), (160, 60)][..],
+            ),
+            (line(0, old) + &line(90_001, new), 0, &[(64, 48)]),
+            // The rotation of the source turns each picture.
+            (
+                line(0, old) + &line(90_000, new),
+                90,
+                &[(48, 64), (60, 160)],
+            ),
+            (line(0, old), 90, &[(48, 64)]),
+            // The first keyframe lies behind the frame.
+            (line(90_009, new), 0, &[(64, 48), (160, 60)]),
+            // The read gives no format, so the size of the probe stays.
+            (String::new(), 0, &[(64, 48)]),
+        ] {
+            let fixture = fixture();
+            let probe = MediaProbe {
+                rotation,
+                ..mp4_probe()
+            };
+            let (written, commands) = run_on_pictures(&fixture, probe, &lines);
+            let found: Vec<_> = commands.iter().map(|command| scaled_to(command)).collect();
+            assert_eq!(found, sizes, "{lines} {rotation}");
+            // The read ends one second behind the frame. Only without a keyframe, a second one looks on.
+            let reads = fs::read_to_string(fixture.directory.path.join("ffprobe.reads")).unwrap();
+            assert_eq!(reads.lines().count(), if lines.is_empty() { 2 } else { 1 });
+            assert!(reads.contains(" -read_intervals %2.000011 "), "{reads}");
+            let (width, height) = *sizes.last().unwrap();
+            let written = PathBuf::from(written.unwrap());
+            assert_eq!(verify_png_file(&written, width, height), Ok(()), "{lines}");
+            // Both processes write the same file, and only the size differs.
+            if let [first, second] = &commands[..] {
+                let different = first.iter().zip(second).filter(|(a, b)| a != b).count();
+                assert_eq!((first.len(), different), (second.len(), 1));
+            }
+        }
     }
 
     #[test]
@@ -1591,6 +1770,116 @@ mod tests {
         assert!(!directory.path.join("past.png").exists());
     }
 
+    /// The export does not read the pictures of a source that cannot change. Its image keeps the size
+    /// of the probe, also when a decoder gives another one.
+    #[cfg(unix)]
+    #[test]
+    fn a_source_that_cannot_change_keeps_the_size_of_the_probe() {
+        let fixture = fixture();
+        let probe = MediaProbe {
+            video_codec: "vp9".to_owned(),
+            ..mp4_probe()
+        };
+        let lines = "pts=0|width=72|height=48|sample_aspect_ratio=1:1";
+        let (written, commands) = run_on_pictures(&fixture, probe, lines);
+        let found: Vec<_> = commands.iter().map(|command| scaled_to(command)).collect();
+        assert_eq!(found, [(64, 48)]);
+        assert!(written.is_ok(), "{written:?}");
+    }
+
+    /// For a parameter set with a left crop, ffprobe can give some columns more than the stream shows.
+    /// The image has the size that the stream shows, in a source of one format and behind a change.
+    #[test]
+    fn a_real_image_of_a_cropped_picture_has_the_size_of_the_stream() {
+        let Some(tools) = real_tools() else {
+            return;
+        };
+        let directory = TestDirectory::new();
+        for (name, x264) in [
+            ("one.mp4", ""),
+            ("one.mkv", ""),
+            // The packets hold the parameter sets too, so the read decodes the keyframes.
+            ("repeat.mp4", ":repeat-headers=1"),
+            ("repeat.mkv", ":repeat-headers=1"),
+            ("one.ts", ""),
+            ("one.flv", ""),
+        ] {
+            let source = directory.path.join(name);
+            let path = source.to_string_lossy().into_owned();
+            let x264 = format!("crop-rect=8,0,8,0{x264}");
+            let arguments =
+                "-v error -y -f lavfi -i testsrc2=s=144x96:r=25:d=20 -c:v libx264 -preset \
+                             ultrafast -g 25 -pix_fmt yuv420p -x264-params";
+            let mut arguments: Vec<&str> = arguments.split_whitespace().collect();
+            arguments.extend([&*x264, &path]);
+            run_tool(&tools.0, &arguments);
+            let written = real_frame(&tools, &directory, &source, 19_000).unwrap();
+            assert_eq!(verify_png_file(&written, 128, 96), Ok(()), "{name}");
+        }
+
+        let mut cropped = part(336, 180, 5, 21);
+        cropped.x264 = "crop-rect=8,0,8,0";
+        for file in [
+            File::Ts,
+            File::Flv,
+            File::CopiedTo("mkv"),
+            File::CopiedTo("mp4"),
+        ] {
+            let directory = TestDirectory::new();
+            let parts = [part(160, 90, 1, 5), cropped];
+            let source = write_source(&tools.0, &directory.path, &parts, file);
+            for (milliseconds, width, height) in
+                [(4_000, 160, 90), (5_000, 320, 180), (20_000, 320, 180)]
+            {
+                let written = real_frame(&tools, &directory, &source, milliseconds).unwrap();
+                let checked = verify_png_file(&written, width, height);
+                assert_eq!(checked, Ok(()), "{file:?} at {milliseconds}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_fails_does_not_wait_for_the_read_beside_it() {
+        let fixture = fixture();
+        let tools = tools_with_ffprobe(&fixture.directory, "exec sleep 600");
+        let started = Instant::now();
+        let written = export_frame_with(
+            FramePreparation {
+                request: &fixture.request,
+                app_data_directory: &fixture.directory.path,
+                cache_directory: &fixture.directory.path.join("cache"),
+                cancel: &AtomicBool::new(false),
+                preview_windows: &Arc::new(PreviewWindows::default()),
+                limits: LIMITS,
+                ffmpeg_limit: FRAME_FFMPEG_LIMIT,
+            },
+            move |_: &Path| Ok(tools),
+            |_: &Path, _: &Path, _: &AtomicBool| Ok(mp4_probe()),
+            |_| Ok(exited(false)),
+        );
+        let code = written.unwrap_err().code;
+        assert_eq!(code, FrameExportErrorCode::FfmpegProcessFailed);
+        assert!(started.elapsed() < Duration::from_secs(9));
+    }
+
+    /// The decoder takes these two sizes for the same one (`can_keep_a_size`), so an export of this
+    /// source does not use its slices. An image does.
+    #[test]
+    fn a_real_frame_behind_a_change_of_some_rows_has_all_its_rows() {
+        let Some(tools) = real_tools() else {
+            return;
+        };
+        let parts = [part(160, 90, 1, 5), part(160, 96, 5, 21)];
+        let directory = TestDirectory::new();
+        let source = write_source(&tools.0, &directory.path, &parts, File::Flv);
+        for (milliseconds, height) in [(4_000, 90), (20_000, 96)] {
+            let written = real_frame(&tools, &directory, &source, milliseconds).unwrap();
+            let checked = verify_png_file(&written, 160, height);
+            assert_eq!(checked, Ok(()), "{milliseconds}");
+        }
+    }
+
     /// Writes a lossless H.264 FLV of 35 frames at 5 per second with a keyframe each second, each
     /// frame 6 steps of luma lighter than the one before. FLV counts in milliseconds, so frame n
     /// has the PTS 200 n.
@@ -1647,42 +1936,50 @@ mod tests {
         }
     }
 
-    /// The command on the frame at 19 s of a recording whose video changes at 6 s, with an ffprobe
-    /// whose first run refuses the slice when `refused`. Also the arguments of its process with the
-    /// head that it names, and the runs of that ffprobe.
+    /// The command on the frame at 19 s of `recording`, with an ffprobe whose first check refuses the
+    /// slice when `refused`, and which describes the keyframes of the slice with `keyframes`. It gives
+    /// none for the file itself, because that read starts at the start of the file. Also the input of
+    /// its process with the head that it names, and the number of checks.
     #[cfg(unix)]
-    fn run_on_changed_recording(
-        frame_len: usize,
+    fn run_on_recording(
+        recording: &[u8],
         refused: bool,
+        keyframes: &str,
     ) -> (
         Result<String, FrameExportError>,
         Option<(String, Vec<u8>)>,
         usize,
     ) {
-        use crate::flv::test_support::{changed_recording, Config, Place};
-        use std::os::unix::fs::PermissionsExt;
+        run_on_recording_at(19_000, recording, refused, keyframes)
+    }
+
+    /// [`run_on_recording`] for the frame at `pts`.
+    #[cfg(unix)]
+    fn run_on_recording_at(
+        pts: i64,
+        recording: &[u8],
+        refused: bool,
+        keyframes: &str,
+    ) -> (
+        Result<String, FrameExportError>,
+        Option<(String, Vec<u8>)>,
+        usize,
+    ) {
         let directory = TestDirectory::new();
         let source = directory.path.join("live.flv");
-        let change = [(3, Place::InFrontOfKey, Config::Video(1))];
-        fs::write(&source, changed_recording(frame_len, &change).0).unwrap();
-        let ffprobe = directory.path.join("ffprobe");
-        // Each run but a refused first one finds a good picture.
+        fs::write(&source, recording).unwrap();
+        // Each check but a refused first one finds a good picture.
         let script = format!(
-            "#!/bin/sh\necho run >> \"$0.runs\"\n\
+            "case \"$*\" in *skip_frame*concat:*) echo '{keyframes}'; exit;; *skip_frame*) exit;; esac\n\
+             echo run >> \"$0.runs\"\n\
              if {refused} && [ $(($(wc -l < \"$0.runs\"))) = 1 ]; then exit; fi\n\
-             echo video,0,2.0,64,48\n"
+             echo video,0,2.0,64,48"
         );
-        fs::write(&ffprobe, script).unwrap();
-        fs::set_permissions(&ffprobe, fs::Permissions::from_mode(0o755)).unwrap();
-        let tools = FfmpegPaths {
-            ffmpeg: directory.path.join("ffmpeg"),
-            ffprobe: ffprobe.clone(),
-            origin: ExecutableOrigin::Path,
-        };
+        let tools = tools_with_ffprobe(&directory, &script);
         let mut started = None;
         let written = export_frame_with(
             FramePreparation {
-                request: &request_for(&source, &directory.path, 19_000, "flv.png"),
+                request: &request_for(&source, &directory.path, pts, "flv.png"),
                 app_data_directory: &directory.path,
                 cache_directory: &directory.path.join("cache"),
                 cancel: &AtomicBool::new(false),
@@ -1707,38 +2004,240 @@ mod tests {
                 let head = input.strip_prefix("concat:").unwrap().split('|').next();
                 let head = process.working_directory.unwrap().join(head.unwrap());
                 started = Some((input.clone(), fs::read(head).unwrap()));
-                Ok(exited(false))
+                fs::write(process.arguments.last().unwrap(), good_png()).unwrap();
+                Ok(exited(true))
             },
         );
-        let runs = fs::read_to_string(directory.path.join("ffprobe.runs")).unwrap();
+        // A slice from the first frame needs no check.
+        let runs = fs::read_to_string(directory.path.join("ffprobe.runs")).unwrap_or_default();
         (written, started, runs.lines().count())
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_frame_of_an_flv_takes_the_head_at_its_slice_and_runs_no_scan() {
-        // The reader knows the change, and the head holds the video configuration behind it.
-        let (_, started, runs) = run_on_changed_recording(100, false);
-        let (input, head) = started.expect("ffmpeg starts");
-        assert!(
-            input.starts_with("concat:h0.flv|subfile,,start,"),
-            "{input}"
-        );
-        // The header of the file, and then the header and the data of the video configuration.
-        assert_eq!(
-            head[13 + 11..13 + 11 + 9],
-            [0x17, 0, 0, 0, 0, 1, 0x64, 0, 1]
-        );
-        assert_eq!(runs, 1);
-        // The reader does not know the change. A scan would find it, and the second run of ffprobe
-        // would then accept the slice.
-        let (written, started, runs) = run_on_changed_recording(3_000, true);
-        assert_eq!(
-            written.unwrap_err().code,
-            FrameExportErrorCode::FlvInputUnavailable
-        );
+    fn a_frame_of_an_flv_takes_the_head_at_its_slice_or_the_one_that_its_tags_prove() {
+        use crate::flv::tag::NamedColors;
+        use crate::flv::test_support::{avc_config_of, avc_sequence_set, sized_units, FlvBuilder};
+        let config = |columns: u32| {
+            let set = avc_sequence_set(0, columns, NamedColors::default());
+            avc_config_of(4, &[&set])
+        };
+        // 20 s with a keyframe in each 2 s. The video changes at 6 s. The keyframe at 2 s can hold a
+        // second parameter set.
+        let recording_with = |frame_len: usize, set: Option<Vec<u8>>| {
+            let mut builder = FlvBuilder::new(true, true);
+            builder.tag(9, 0, &config(4));
+            builder.aac_config(0);
+            let mut keys = Vec::new();
+            for frame in 0..600_u32 {
+                let (time, key) = (frame * 1_000 / 30, frame % 60 == 0);
+                if frame == 180 {
+                    builder.tag(9, time, &config(5));
+                }
+                let unit = vec![if key { 0x65 } else { 0x41 }; frame_len];
+                let set = set.as_ref().filter(|_| frame == 60);
+                let units: Vec<&[u8]> = set.into_iter().chain([&unit]).map(Vec::as_slice).collect();
+                let offset = builder.video_units(time, key, 0, &sized_units(4, &units));
+                if key {
+                    keys.push(offset);
+                }
+                builder.audio(time, 80);
+            }
+            (builder.finish(), keys)
+        };
+        let recording = |frame_len: usize| recording_with(frame_len, None);
+        let format = "pts=18000|width=64|height=48";
+        // The reader knows the change of the first recording. It does not know the one of the second,
+        // whose slice does not pass the first check, so the walk of the tags finds it.
+        for (frame_len, refused, checks) in [(100, false, 1), (3_000, true, 2)] {
+            let (written, started, runs) =
+                run_on_recording(&recording(frame_len).0, refused, format);
+            assert!(written.is_ok(), "{written:?}");
+            let (input, head) = started.expect("ffmpeg starts");
+            assert!(
+                input.starts_with("concat:h0.flv|subfile,,start,"),
+                "{input}"
+            );
+            let has = |config: Vec<u8>| head.windows(config.len()).any(|part| part == config);
+            assert_eq!((has(config(4)), has(config(5))), (false, true));
+            assert_eq!(runs, checks);
+        }
+
+        // A slice that passes the first check needs no proof of its head. This one has none, because the
+        // slice does not get the second set.
+        let set = avc_sequence_set(1, 4, NamedColors::default());
+        let (written, started, _) =
+            run_on_recording(&recording_with(100, Some(set)).0, false, format);
+        assert!(written.is_ok(), "{written:?}");
+        assert!(started.is_some());
+
+        // The walk behind this frame ends at the keyframe at 4 s, so it does not pass the change.
+        let (written, _, runs) = run_on_recording_at(2_500, &recording(100).0, false, "");
+        assert!(written.is_ok(), "{written:?}");
+        assert_eq!(runs, 0);
+
+        // Near a change, there is no image without the format of its picture.
+        let unavailable = |written: Result<String, FrameExportError>| {
+            assert_eq!(
+                written.unwrap_err().code,
+                FrameExportErrorCode::FlvInputUnavailable
+            );
+        };
+        let (written, started, _) = run_on_recording(&recording(100).0, false, "");
+        unavailable(written);
+        assert!(started.is_none());
+        let (written, started, _) = run_on_recording(&recording(3_000).0, true, "");
+        unavailable(written);
+        assert!(started.is_none());
+
+        // Behind a damaged tag, the walk proves nothing.
+        let (mut damaged, keys) = recording(3_000);
+        damaged[usize::try_from(keys[5]).unwrap()] = 0xEE;
+        let (written, started, runs) = run_on_recording(&damaged, true, format);
+        unavailable(written);
         assert!(started.is_none());
         assert_eq!(runs, 1);
+    }
+
+    /// The frame at `milliseconds` of `source` through the production path.
+    fn real_frame(
+        tools: &(PathBuf, PathBuf),
+        directory: &TestDirectory,
+        source: &Path,
+        milliseconds: i64,
+    ) -> Result<PathBuf, FrameExportError> {
+        let base = ffmpeg::probe_media(&tools.1, source)
+            .unwrap()
+            .video_time_base;
+        let pts = milliseconds * base.den() / base.num() / 1_000;
+        real_frame_at(tools, directory, source, pts)
+    }
+
+    /// The frame at `pts` of `source` through the production path.
+    fn real_frame_at(
+        (ffmpeg, ffprobe): &(PathBuf, PathBuf),
+        directory: &TestDirectory,
+        source: &Path,
+        pts: i64,
+    ) -> Result<PathBuf, FrameExportError> {
+        let tools = FfmpegPaths {
+            ffmpeg: ffmpeg.clone(),
+            ffprobe: ffprobe.clone(),
+            origin: ExecutableOrigin::Path,
+        };
+        export_frame_with(
+            FramePreparation {
+                request: &request_for(source, &directory.path, pts, &format!("{pts}.png")),
+                app_data_directory: &directory.path,
+                cache_directory: &directory.path.join("cache"),
+                cancel: &AtomicBool::new(false),
+                preview_windows: &Arc::new(PreviewWindows::default()),
+                limits: LIMITS,
+                ffmpeg_limit: FRAME_FFMPEG_LIMIT,
+            },
+            move |_: &Path| Ok(tools),
+            ffmpeg::probe_media_until_canceled,
+            |process| run_export_process(process, |_: &ProgressSnapshot| {}),
+        )
+        .map(PathBuf::from)
+    }
+
+    /// Checks that `image` shows the picture `number` of a source of [`write_source`].
+    fn assert_shows(ffmpeg: &Path, image: &Path, number: u32, name: &str) {
+        for (field, crop) in ["iw/4:ih/4", "iw*3/4:ih/4", "iw/2:ih*3/4"]
+            .into_iter()
+            .enumerate()
+        {
+            let crop = format!("crop=2:2:{crop}");
+            let [red, _, _] = first_pixel(ffmpeg, image, Some(&crop));
+            let luma = luma_of_field(number, u32::try_from(field).unwrap());
+            let wanted = (luma - 16) * 255 / 219;
+            assert!(
+                u32::from(red).abs_diff(wanted) <= 5,
+                "{name}: {red}, not {wanted}"
+            );
+        }
+    }
+
+    /// With a real ffmpeg: a tick of 0.1 µs, and requests that a web view rounded down or up to whole
+    /// microseconds. The image has the picture and the size of the PTS that the request means, on both
+    /// sides of a change.
+    #[test]
+    fn a_real_image_of_a_rounded_request_has_its_own_picture_and_size() {
+        let Some(tools) = real_tools() else {
+            return;
+        };
+        let directory = TestDirectory::new();
+        let parts = [part(160, 90, 1, 5), part(320, 180, 5, 9)];
+        let source = write_source(&tools.0, &directory.path, &parts, File::Ts);
+        let fine = directory.path.join("fine.mp4");
+        let (from, to) = (source.to_string_lossy(), fine.to_string_lossy());
+        let copy = ["-v", "error", "-y", "-copyts", "-i", &from, "-map", "0:v"];
+        let clock = ["-c", "copy", "-video_track_timescale", "10000000", &to];
+        run_tool(&tools.0, &[&copy[..], &clock[..]].concat());
+        for (number, width, height) in [(124, 160, 90), (125, 320, 180)] {
+            for rounded in [-3, 3] {
+                let pts = i64::from(number) * 400_000 + rounded;
+                let written = real_frame_at(&tools, &directory, &fine, pts).unwrap();
+                let checked = verify_png_file(&written, width, height);
+                assert_eq!(checked, Ok(()), "{pts}");
+                assert_shows(&tools.0, &written, number, &pts.to_string());
+            }
+        }
+    }
+
+    /// With a real ffmpeg: a source with parts of three sizes. Each image has the size of its own
+    /// picture, and it is the picture of its time. The samples of the last part are not square. A copy
+    /// in Matroska or MP4 has one aspect ratio for all parts, which FFmpeg takes in place of the one of
+    /// a picture.
+    #[test]
+    fn a_real_ffmpeg_writes_each_picture_at_its_own_display_size() {
+        let Some(tools) = real_tools() else {
+            return;
+        };
+        let mut wide = part(160, 120, 9, 21);
+        wide.colors = "sample_aspect_ratio=2/1";
+        let parts = [part(160, 90, 1, 5), part(320, 180, 5, 9), wide];
+        for (file, last_width) in [
+            (File::Ts, 320),
+            (File::Flv, 320),
+            (File::CopiedTo("mkv"), 160),
+            (File::CopiedTo("mp4"), 160),
+        ] {
+            let directory = TestDirectory::new();
+            let source = write_source(&tools.0, &directory.path, &parts, file);
+            for (milliseconds, width, height) in [
+                (4_000, 160, 90),
+                // The last picture of the first part, and the first ones of the others.
+                (4_960, 160, 90),
+                (5_000, 320, 180),
+                (9_000, last_width, 120),
+                // The read of the frame starts behind each change.
+                (20_000, last_width, 120),
+            ] {
+                let name = format!("{file:?} at {milliseconds}");
+                let written = real_frame(&tools, &directory, &source, milliseconds).unwrap();
+                assert_eq!(verify_png_file(&written, width, height), Ok(()), "{name}");
+                let number = u32::try_from(milliseconds / 40).unwrap();
+                assert_shows(&tools.0, &written, number, &name);
+            }
+        }
+    }
+
+    /// With a real ffmpeg: an FLV whose tags do not prove the head behind a change gives no image.
+    #[test]
+    fn a_real_frame_behind_a_change_without_proof_fails() {
+        let Some(tools) = real_tools() else {
+            return;
+        };
+        let mut last = part(320, 180, 9, 21);
+        last.crf = 40;
+        let parts = [part(160, 90, 1, 5), part(320, 180, 5, 9), last];
+        let directory = TestDirectory::new();
+        let source = write_source(&tools.0, &directory.path, &parts, File::Flv);
+        move_configurations_into_keyframes(&source, 2);
+        let error = real_frame(&tools, &directory, &source, 20_000).unwrap_err();
+        assert_eq!(error.code, FrameExportErrorCode::FlvInputUnavailable);
     }
 
     /// With a real ffmpeg: an FLV goes through the production path of ADR 046 with a cold

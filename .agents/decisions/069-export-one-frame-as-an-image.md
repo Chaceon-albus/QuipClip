@@ -4,7 +4,7 @@
 - Date: 2026-11-26
 - Deciders: capric98
 - Amends: ADR 017, ADR 026
-- Amended by: ADR 098, ADR 100
+- Amended by: ADR 098, ADR 100, ADR 104
 
 ## Context
 
@@ -87,7 +87,9 @@ The command probes the source and reads the video stream that an export reads. I
   own (ADR 055). When that input is not available, the command fails. It does not read the
   whole file. (Changed on 2026-12-23, ADR 098: a change of the configuration that the reader knows
   no longer makes this input unavailable. The command takes the configurations in force at its slice.
-  It runs no scan for a change that the reader does not know.)
+  It runs no scan for a change that the reader does not know.) (Changed on 2026-12-26, ADR 104:
+  when the check refuses the slice, the command walks the tag headers in front of it. It takes the
+  slice when the walk proves its head.)
 - For each other source, the file with `-copyts`. The input seek is the PTS in seconds, less the
   start time of the container, less 5 seconds. The command has no input seek when that value is
   not above zero (ADR 014).
@@ -105,10 +107,14 @@ pictures, the command takes the next picture, but a segment starts with the pict
 (ADR 100). The PTS of the request is normally the time of a picture. An export to a slower frame rate can
 also start with the picture behind it.
 
+(Changed on 2026-12-26, ADR 104.) A tick of the source can be shorter than 1 µs. The PTS of the request can
+then lie less than 1 µs behind its picture, so `trim` starts that much earlier.
+
 - The width and the height are the display size of the source: its picture size with the
   sample aspect ratio and the rotation applied, as the plan of an export computes it before it
   fits a picture into a canvas (ADR 053). FFmpeg rotates the picture by its default rule, as in
-  an export.
+  an export. (Changed on 2026-12-26, ADR 104: the size is the one of the picture in the image. When it
+  is not the size of the probe, a second FFmpeg process writes the image. An FLV needs only one.)
 - The picture has 8 bits for each of red, green and blue, and no alpha.
 
 The process writes a temporary file beside the destination. The command then reads that file
@@ -151,7 +157,7 @@ stays until the user closes it, or until the plan accepts the action again.
 ## Consequences
 
 - The image is the frame that a Mark In at that moment would mark, at the full display size of
-  the source. A preset has no effect on it.
+  the source. (Changed on 2026-12-26, ADR 104: of that picture.) A preset has no effect on it.
 - In the cases of ADR 003 in which a mark is not on the frame on screen, the image is not the
   frame on screen either. When no frame has a PTS that is not before the inferred PTS, the
   command fails.

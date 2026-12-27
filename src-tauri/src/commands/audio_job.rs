@@ -285,6 +285,7 @@ where
         PlanPreparation {
             scope,
             destination: None,
+            reads_pictures: false,
             app_data_directory,
             cache_directory,
             cancel,

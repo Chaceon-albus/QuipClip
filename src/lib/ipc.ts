@@ -85,6 +85,9 @@ export const BACKEND_COMMANDS = {
    * `src/features/speech/pieceStarts/client.ts`).
    */
   EXPORT_PIECE_STARTS: "export_piece_starts",
+  /** The picture size of an export (ADR 104, `src/features/export/outputSize.ts`). */
+  READ_OUTPUT_SIZE: "read_output_size",
+  STOP_OUTPUT_SIZE: "stop_output_size",
   /**
    * The subtitle window (ADR 091, `src/features/speech/subtitlesWindow/client.ts`). The main window
    * calls the first three, and the page of the subtitle window the other five.

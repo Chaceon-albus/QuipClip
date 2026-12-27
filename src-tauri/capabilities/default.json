@@ -54,6 +54,8 @@
     "allow-cancel-speech-recognition",
     "allow-save-subtitles",
     "allow-export-piece-starts",
+    "allow-read-output-size",
+    "allow-stop-output-size",
     "allow-open-subtitles-window",
     "allow-update-subtitles-window",
     "allow-set-current-subtitle",

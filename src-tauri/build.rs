@@ -71,6 +71,8 @@ const APP_COMMANDS: &[&str] = &[
     "save_subtitles",
     "open_subtitle_file",
     "export_piece_starts",
+    "read_output_size",
+    "stop_output_size",
     "open_subtitles_window",
     "update_subtitles_window",
     "set_current_subtitle",

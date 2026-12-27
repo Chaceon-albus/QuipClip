@@ -93,6 +93,58 @@ fn only_a_change_of_the_format_starts_a_run() {
     assert_eq!(keyframes("").unwrap(), Keyframes::default());
 }
 
+/// The keyframes of H.264 with open groups, as ffprobe 9.1 gives them when it decodes nothing else: in
+/// another order, and with a best time that is the one of another picture.
+#[test]
+fn a_part_starts_at_its_earliest_keyframe_by_pts() {
+    let line = |(pts, best, width): (i64, i64, u32)| {
+        format!("pts={pts}|best_effort_timestamp={best}|width={width}|height=48\n")
+    };
+    let pictures = [
+        (14, 14, 64),
+        (12, 17, 64),
+        (10, 19, 64),
+        (22, 21, 80),
+        (20, 20, 80),
+        (18, 18, 80),
+    ];
+    let found = keyframes(&pictures.map(line).concat()).unwrap();
+    assert_eq!(
+        found.runs,
+        [run(10, format(64, 48)), run(18, format(80, 48))]
+    );
+    assert_eq!(found.last, Some(Pts::new(22)));
+    // The times can also go up again behind the first pictures.
+    let pictures = [(5, 5, 64), (3, 5, 64), (1, 5, 64), (7, 7, 64), (9, 9, 64)];
+    let found = keyframes(&pictures.map(line).concat()).unwrap();
+    assert_eq!(found.runs, [run(1, format(64, 48))]);
+    // A picture without a time of its own.
+    let line = "pts=N/A|best_effort_timestamp=7|width=64|height=48";
+    assert_eq!(keyframes(line).unwrap().runs, [run(7, format(64, 48))]);
+}
+
+/// A recorder can start its times again. The part in front of that place must keep its start.
+#[test]
+fn a_time_that_starts_again_does_not_move_the_start_of_a_part() {
+    for (times, start) in [
+        (&[7, 8, 9, 2, 3][..], 7),
+        // The part has one keyframe in front of the new times.
+        (&[7, 2, 3], 7),
+        // The new times lie behind the part before.
+        (&[17, 18, 12], 17),
+    ] {
+        let picture = |time: i64, width: u32| format!("pts={time}|width={width}|height=48\n");
+        let old: String = (1..7).map(|time| picture(time, 64)).collect();
+        let new: String = times.iter().map(|&time| picture(time, 80)).collect();
+        let found = keyframes(&(old + &new)).unwrap();
+        assert_eq!(
+            found.runs,
+            [run(1, format(64, 48)), run(start, format(80, 48))],
+            "{times:?}"
+        );
+    }
+}
+
 #[test]
 fn an_answer_that_cannot_be_right_is_refused() {
     for line in [
@@ -302,7 +354,7 @@ fn a_line_that_cannot_be_read_ends_the_process_at_once() {
     let started = Instant::now();
     let inputs = [(OsString::from("input"), seconds(1))];
     let running = AtomicBool::new(false);
-    let error = probe_input_pictures(&program, &inputs, 0, soon(), &running).unwrap_err();
+    let error = probe_input_pictures(&program, &inputs, 0, false, soon(), &running).unwrap_err();
     assert!(matches!(error, ProbeError::Parse { .. }), "{error:?}");
     assert!(started.elapsed() < Duration::from_secs(10));
 }
@@ -320,7 +372,7 @@ fn an_input_without_a_picture_fails_the_read() {
             .iter()
             .map(|name| (OsString::from(name), seconds(1)))
             .collect();
-        probe_input_pictures(&program, &inputs, 0, soon(), &running)
+        probe_input_pictures(&program, &inputs, 0, false, soon(), &running)
     };
     assert_eq!(read(&["first", "second"]).unwrap().len(), 1);
     let error = read(&["first", "second-empty"]).unwrap_err();
@@ -336,14 +388,14 @@ fn a_read_ends_at_its_limit_and_at_a_cancel() {
     let limit = ReadTime::starting(Duration::from_millis(200));
     let running = AtomicBool::new(false);
     // The limit counts for all runs together, although only some of them work at the same time.
-    let error = probe_input_pictures(&program, &inputs, 0, limit, &running).unwrap_err();
+    let error = probe_input_pictures(&program, &inputs, 0, false, limit, &running).unwrap_err();
     assert!(matches!(error, ProbeError::TimedOut { .. }), "{error:?}");
     let error = std::thread::scope(|scope| {
         scope.spawn(|| {
             std::thread::sleep(Duration::from_millis(100));
             running.store(true, Ordering::SeqCst);
         });
-        probe_input_pictures(&program, &inputs, 0, soon(), &running).unwrap_err()
+        probe_input_pictures(&program, &inputs, 0, false, soon(), &running).unwrap_err()
     });
     assert!(matches!(error, ProbeError::Canceled), "{error:?}");
     assert!(started.elapsed() < Duration::from_secs(10));
@@ -362,6 +414,7 @@ fn the_pictures_of_another_codec_than_h264_and_hevc_count_as_unchanged() {
                 out: seconds(1),
             }],
             behind: seconds(1),
+            for_frame: false,
             time: soon(),
         };
         // A look starts one of these programs, which are not there.
@@ -445,6 +498,7 @@ fn sizes(ffprobe: &Path, path: &Path, ranges: &[(Option<i64>, i64)], behind: i64
         probe: &probe,
         ranges: &ranges,
         behind: seconds(behind),
+        for_frame: false,
         time: soon(),
     };
     let runs = probe_file_pictures(ffprobe, &read, &AtomicBool::new(false)).unwrap();
@@ -543,6 +597,68 @@ fn a_part_with_one_keyframe_is_in_the_answer_when_the_decoder_holds_pictures_bac
     }
 }
 
+/// The parameter set crops 8 columns on each side of 80. Without the flag `unaligned`, ffprobe gives some
+/// of the left ones too. The read of an export stays as it was before ADR 104.
+#[test]
+fn only_the_read_of_an_image_gives_the_width_that_a_cropped_stream_shows() {
+    let Some((ffmpeg, ffprobe)) = real_tools() else {
+        return;
+    };
+    let directory = TestDirectory::new();
+    let path = directory.path.join("cropped.ts");
+    let crop = "crop-rect=8,0,8,0:keyint=5";
+    let encoder = [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-x264-params",
+        crop,
+    ];
+    write_ts_with(&encoder, "5", &ffmpeg, &path, &[("80x48", 1, 5)]);
+    let probe = probe_media(&ffprobe, &path).unwrap();
+    let range = PictureRange {
+        start: None,
+        out: seconds(3),
+    };
+    let widths = [false, true].map(|for_frame| {
+        let read = FileRead {
+            source: &path,
+            probe: &probe,
+            ranges: &[range],
+            behind: seconds(1),
+            for_frame,
+            time: soon(),
+        };
+        let runs = probe_file_pictures(&ffprobe, &read, &AtomicBool::new(false)).unwrap();
+        runs[0].format.width
+    });
+    assert_eq!((widths, probe.width), ([72, 64], 64));
+}
+
+/// With only the keyframes of open groups, the decoder gives the last ones first, and only `pts` has
+/// their times ([`Keyframes::push_line`]).
+#[test]
+fn a_part_with_open_groups_starts_at_its_first_keyframe() {
+    let Some((ffmpeg, ffprobe)) = real_tools() else {
+        return;
+    };
+    let directory = TestDirectory::new();
+    let path = directory.path.join("open.ts");
+    let parts = [("64x48", 1, 9), ("80x48", 9, 17), ("64x48", 17, 25)];
+    let open = "keyint=25:min-keyint=25:scenecut=0:open-gop=1:b-adapt=0:b-pyramid=normal:bframes=3";
+    let encoder = ["-c:v", "libx264", "-preset", "ultrafast", "-x264-params"];
+    write_ts_with(
+        &[&encoder[..], &[open]].concat(),
+        "25",
+        &ffmpeg,
+        &path,
+        &parts,
+    );
+    let wanted = vec![(1.0, 64), (9.0, 80), (17.0, 64)];
+    assert_eq!(sizes(&ffprobe, &path, &[(None, 25)], 5), wanted);
+}
+
 #[test]
 fn a_part_of_a_time_lapse_at_the_limit_of_two_chunks_is_in_the_answer() {
     let Some((ffmpeg, ffprobe)) = real_tools() else {
@@ -597,6 +713,7 @@ fn a_copy_of_a_transport_stream_can_change_and_an_encoded_file_cannot() {
                 probe: &probe,
                 ranges: &ranges,
                 behind: seconds(1),
+                for_frame: false,
                 time: soon(),
             };
             let running = AtomicBool::new(false);
@@ -660,6 +777,7 @@ fn a_file_with_two_parameter_sets_in_its_header_can_change() {
                 out: seconds(8),
             }],
             behind: seconds(1),
+            for_frame: false,
             time: soon(),
         };
         let running = AtomicBool::new(false);
@@ -682,7 +800,7 @@ fn the_read_of_an_input_goes_from_its_start_to_its_end() {
         let inputs = ends.iter().map(|&end| (path.clone().into(), seconds(end)));
         let inputs: Vec<(OsString, Rational)> = inputs.collect();
         let running = AtomicBool::new(false);
-        let runs = probe_input_pictures(&ffprobe, &inputs, 0, soon(), &running).unwrap();
+        let runs = probe_input_pictures(&ffprobe, &inputs, 0, false, soon(), &running).unwrap();
         runs.iter().map(|run| run.format.width).collect()
     };
     assert_eq!(widths(&[4]), [64]);
