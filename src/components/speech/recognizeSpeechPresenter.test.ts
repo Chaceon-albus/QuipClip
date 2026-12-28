@@ -285,10 +285,10 @@ describe("the catalog keys of the dialog", () => {
     }
     // The message of the gaps that ADR 096 gives.
     expect(en.speechRecognitionError.audioGapTooLong).toBe(
-      "The audio of this video has too many long gaps. So QuipClip cannot recognize this video.",
+      "The audio of this file has too many long gaps. So QuipClip cannot recognize this file.",
     );
     expect(zhCN.speechRecognitionError.audioGapTooLong).toBe(
-      "此视频的音频中有过多较长的中断。因此 QuipClip 无法识别此视频。",
+      "此文件的音频中有过多较长的中断。因此 QuipClip 无法识别此文件。",
     );
     // The first FFmpeg that can filter audio whose format changes (ADR 098).
     for (const catalog of [en, zhCN]) {
@@ -323,15 +323,15 @@ describe("the catalog keys of the dialog", () => {
     const i18n = await createI18nInstance({ initialPreference: "en" });
     const noteOf = (count: number) => i18n.t(RECOGNITION_REPLACE_NOTE_KEY, { count });
     expect([0, 1, 12].map(noteOf)).toEqual([
-      "This video has a result with no subtitles. A new recognition replaces it.",
-      "This video already has 1 subtitle. A new recognition replaces it.",
-      "This video already has 12 subtitles. A new recognition replaces them.",
+      "This file has a result with no subtitles. A new recognition replaces it.",
+      "This file already has 1 subtitle. A new recognition replaces it.",
+      "This file already has 12 subtitles. A new recognition replaces them.",
     ]);
     await i18n.changeLanguage("zh-CN");
     expect([0, 1, 12].map(noteOf)).toEqual([
-      "此视频已有一份不含字幕的结果。重新识别会替换该结果。",
-      "此视频已有 1 条字幕。识别完成后会替换这些字幕。",
-      "此视频已有 12 条字幕。识别完成后会替换这些字幕。",
+      "此文件已有一份不含字幕的结果。重新识别会替换该结果。",
+      "此文件已有 1 条字幕。识别完成后会替换这些字幕。",
+      "此文件已有 12 条字幕。识别完成后会替换这些字幕。",
     ]);
   });
 

@@ -138,6 +138,9 @@ main window with two choices:
   once, in the order of their first clips. With more than one, the dialog has a list of them, and
   selects the first.
 
+(Changed on 2026-12-28, ADR 109.) The labels of the two choices are "Edited version" and "Original
+file", because a source can be an audio file. This record and the code keep the older names.
+
 Until the user selects a choice, the dialog selects Edited video when it is enabled, and Original
 video otherwise. So the end of the read of the settings can change the selection. When the choice
 of the user becomes disabled, the dialog selects by the same rule again. The button Save

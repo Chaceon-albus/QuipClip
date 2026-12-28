@@ -270,18 +270,18 @@ To save the subtitles as an SRT file, click **Export** in the subtitle window. Y
 **File** > **Save Subtitles…**. After a recognition, you can also click **Save Subtitles…** in the
 Recognize Speech dialog. The SRT file has one of these two contents:
 
-- **Edited video**: only the subtitles in the marked segments, with the times of the exported
+- **Edited version**: only the subtitles in the marked segments, with the times of the exported
   video.
-- **Original video**: all the subtitles of one video, with the times of that video.
+- **Original file**: all the subtitles of one video, with the times of that video.
 
-**Export** can also save **Original video** as a JSON file. That file has the same subtitles and the
+**Export** can also save **Original file** as a JSON file. That file has the same subtitles and the
 same times, for a script or for a later import.
 
 Keep `.srt` or `.json` at the end of the file name. If you remove it, QuipClip adds it again, and can
 then replace a file of that name without a question.
 
-The times of **Edited video** are for an export of all segments, with the video and the audio, and
-with the default preset. Another preset, an export of the audio only, or an export of some of the
+The times of **Edited version** are for an export of all segments, with the video and the audio,
+and with the default preset. Another preset, an export of the audio only, or an export of some of the
 segments can have other times. QuipClip does not check the subtitles against a file that you
 exported. If you change the segments, the export order or the default preset, save the subtitles
 again. When a segment starts or ends in the middle of a subtitle, the file has the complete text
@@ -291,7 +291,7 @@ of the subtitle are in the segment, the file does not have that subtitle there.
 To import subtitles, click **Import…** in the subtitle window. Then select an SRT file, or a JSON
 file that QuipClip saved. When the timeline has more than one video, first select the video in the
 menu. The file must be in UTF-8, or in UTF-16 with a byte order mark. Its times must be the times of
-that video, as in **Original video**. When the video already has subtitles, QuipClip asks before it
+that video, as in **Original file**. When the video already has subtitles, QuipClip asks before it
 replaces them.
 
 QuipClip keeps the subtitles of the last successful recognition or import for each audio track of
@@ -300,7 +300,7 @@ file does not hold them. If a video on the timeline has subtitles with changes t
 export, QuipClip asks before it drops the changes. When you clear the timeline, QuipClip also removes
 the subtitles, and **Undo** restores them.
 
-To use the subtitles again later, export each video with **Original Video (JSON)…**. After you open
+To use the subtitles again later, export each video with **Original File (JSON)…**. After you open
 the project, import each file. A file has only the subtitles of the audio track that the video uses
 at that time. To keep the subtitles of another audio track, select that track, and export again with
 a different file name. Before you import a file, select its audio track.

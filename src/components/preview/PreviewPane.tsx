@@ -519,8 +519,6 @@ function DecodeFailureReasonText({ reason }: { reason: DecodeFailureReason }) {
 const selectMediaSources = (state: MediaStoreState) => state.sources;
 const selectWaveformSources = (state: WaveformStoreState) => state.sources;
 const selectWaveformRunning = (state: WaveformStoreState) => state.runningSourceId;
-const selectHasWaveformNotice = (state: WaveformStoreState) =>
-  resolveWaveformNotices(state, () => "").length > 0;
 const selectFrameExportNotice = (state: FrameExportState) => state.notice;
 const selectHasFrameExportNotice = (state: FrameExportState) => state.notice !== null;
 
@@ -553,10 +551,7 @@ function WaveformNotices({ onReturnFocus }: { onReturnFocus: () => void }) {
   const mediaSources = useMediaStore(selectMediaSources);
   const sources = useWaveformStore(selectWaveformSources);
   const runningSourceId = useWaveformStore(selectWaveformRunning);
-  const notices = resolveWaveformNotices(
-    { sources, runningSourceId },
-    (sourceId) => mediaSources[sourceId]?.fileName ?? "",
-  );
+  const notices = resolveWaveformNotices({ sources, runningSourceId }, mediaSources);
   return notices.map((notice) => (
     <WaveformNoticeBanner
       key={`${notice.kind}-${notice.sourceId}`}
@@ -569,7 +564,10 @@ function WaveformNotices({ onReturnFocus }: { onReturnFocus: () => void }) {
 
 export function PreviewPane() {
   const { t } = useTranslation();
-  const hasWaveformNotice = useWaveformStore(selectHasWaveformNotice);
+  const mediaSources = useMediaStore(selectMediaSources);
+  const hasWaveformNotice = useWaveformStore(
+    (state) => resolveWaveformNotices(state, mediaSources).length > 0,
+  );
   const hasFrameExportNotice = useFrameExportStore(selectHasFrameExportNotice);
   // The media of the clip that the sequence attached (ADR 052). A switch of clip changes it, and
   // the element below mounts again for the new source: the cold switch.

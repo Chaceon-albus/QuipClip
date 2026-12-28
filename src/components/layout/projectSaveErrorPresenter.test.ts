@@ -143,7 +143,7 @@ describe("presentProjectSaveError", () => {
         title: "QuipClip could not save the project",
         invalidName: "The name of a project file must end in .qcproj.",
         clip: "QuipClip could not read the length of “clip.webm” from the file. A project file can hold such a video only when it is alone on the timeline, so QuipClip did not save the project.",
-        noClip: "The timeline has no video, so there is nothing to save.",
+        noClip: "The timeline has no clip, so there is nothing to save.",
         documentRefused:
           "A project file cannot hold the timeline in its current form, so QuipClip did not save the project.",
         filter: "QuipClip Projects",
@@ -152,7 +152,7 @@ describe("presentProjectSaveError", () => {
         title: "无法保存项目",
         invalidName: "项目文件的名称必须以 .qcproj 结尾。",
         clip: "无法从文件中读取“clip.webm”的时长。只有当时间轴上仅有这一段视频时，项目文件才能记录它，因此未保存项目。",
-        noClip: "时间轴上没有视频，因此没有可保存的内容。",
+        noClip: "时间轴上没有素材，因此没有可保存的内容。",
         documentRefused: "项目文件无法记录当前形式的时间轴，因此未保存项目。",
         filter: "QuipClip 项目",
       },

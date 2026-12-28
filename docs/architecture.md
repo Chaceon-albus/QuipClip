@@ -394,8 +394,9 @@ A seek or a change of the playback by the user, an edit of the program, a fault 
 playback, and a part that makes no progress for 10 seconds end the run.
 
 The timeline can show the audio envelope of a source, so the user can find where a person
-sings or speaks in a long recording. The menu of a clip label starts it, and it is off by
-default. One job at a time reads the whole file through FFmpeg. Rust folds the audio into
+sings or speaks in a long recording. For a video, it is off by default, and the menu of a clip
+label starts it. For an audio file, it starts by itself (`src/features/waveform/autoStart.ts`,
+ADR 109). One job at a time reads the whole file through FFmpeg. Rust folds the audio into
 buckets of 10 ms, each with a peak and an RMS level. It sends the buckets through a channel, so
 the envelope fills from left to right. An FLV goes to FFmpeg as runs of its audio tags. A direct
 read puts the audio at the wrong time after a changed AAC configuration, and it drops the
@@ -832,16 +833,16 @@ The results have three uses:
 
 - **The subtitle on the preview.** The preview takes the result of the source of the frame on
   screen, and shows the cue at the time of that frame.
-- **Save Subtitles.** The dialog of Save Subtitles… offers two forms. Edited video has the cues
+- **Save Subtitles.** The dialog of Save Subtitles… offers two forms. Edited version has the cues
   inside the segments, with the times of the export. The command `export_piece_starts` gives the
   start of each piece in that export, and the page moves the cues (`editedVideo/`). Original
-  video has all cues of one video, with the times of that video. The command `save_subtitles`
+  file has all cues of one source file, with the times of that file. The command `save_subtitles`
   then opens the save dialog from Rust and writes one SubRip file.
 - **The subtitle window.** The Subtitles button of the transport bar opens a native window that
   lists the subtitles of the timeline. A row goes to its time in the preview. The list marks the
   subtitle at the playhead and follows it. The user can change the text of a subtitle there, and delete
   a subtitle. The window also imports a subtitle file for a video, and exports the two forms of Save
-  Subtitles. It can export Original video as JSON.
+  Subtitles. It can export Original file as JSON.
 
 The subtitle window follows the rules of the Settings window (ADR 038), and ADR 091 lists the
 differences. It stays above the main window. On macOS, Rust sets its level from the focus. On

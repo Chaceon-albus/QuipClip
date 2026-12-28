@@ -116,7 +116,8 @@ export const en = {
     // boundary. `in` and `out` are the badge text, which shows in capital letters. Each other
     // message is one line of the tooltip of a badge, and a polite live region reads the lines
     // once when the badge shows. {{index}} is the segment number, as in `timeline.segment`. The
-    // Out point is the first frame after the segment, so that frame is not in the segment.
+    // Out point is the first frame after the segment, so that frame is not in the segment. `audio`
+    // has the messages for an audio file, which has no frames (ADR 109).
     boundaryBadge: {
       in: "In",
       out: "Out",
@@ -126,6 +127,14 @@ export const en = {
         "This frame is the pending In point. Mark an Out point to make a segment.",
       outOfSegment:
         "This frame is the Out point of segment {{index}}. It is the first frame after the segment. It is not in the segment.",
+      audio: {
+        inOfSegment:
+          "The playhead is at the In point of segment {{index}}. The segment starts here.",
+        inPending:
+          "The playhead is at the pending In point. Mark an Out point to make a segment.",
+        outOfSegment:
+          "The playhead is at the Out point of segment {{index}}. This point is not in the segment.",
+      },
     },
     // The accessible name of the preview area. The focus returns to it when a notice that
     // held the focus leaves.
@@ -138,7 +147,7 @@ export const en = {
     // "MKV". The noProfile, noPixelFormat, and codecOnly variants omit a value that ffprobe
     // did not state.
     decodeFailure: {
-      title: "QuipClip cannot preview this video",
+      title: "QuipClip cannot preview this file",
       // The element plays no picture: the system player does not decode the video stream.
       unsupportedCodec: {
         full: "The system player does not support <mono>{{codec}} {{profile}}</mono> (<mono>{{pixelFormat}}</mono>).",
@@ -160,13 +169,13 @@ export const en = {
       unsupportedContainer:
         "The system player cannot open <mono>{{container}}</mono> files.",
       readFailed: "QuipClip could not read the file.",
-      // A video that the system player cannot open plays through FFmpeg (ADR 046), which
-      // QuipClip could not find. `hint.installFfmpeg` names the Settings window and its FFmpeg
+      // An audio file (ADR 109) and a video that the system player cannot open (ADR 046) play through
+      // FFmpeg, which QuipClip could not find. `hint.installFfmpeg` names the Settings window and its FFmpeg
       // tab (`settings.title`, `settings.tab.ffmpeg`) and the `openAnother` button, without its
       // ellipsis. `details.show` and `details.hide` label the disclosure of the diagnostic text
       // of a failure, which is never translated. They match `importError.details`.
       ffmpegMissing:
-        "QuipClip could not find FFmpeg, which the preview of this video needs.",
+        "QuipClip could not find FFmpeg, which the preview of this file needs.",
       hint: {
         installHevc:
           "Install the HEVC Video Extensions from the Microsoft Store, then restart QuipClip and open the file again.",
@@ -237,7 +246,7 @@ export const en = {
         other: "The waveform of “{{name}}” could not be computed.",
       },
     },
-    // An import that failed. With no video open, the error takes the place of the empty
+    // An import that failed. With no file open, the error takes the place of the empty
     // state: `title`, then the `mediaError` message, then `ffmpegHint` for an error that the
     // FFmpeg settings can correct, then the actions. `ffmpegHint` names the Settings window
     // and its FFmpeg tab (`settings.title`, `settings.tab.ffmpeg`), and the button
@@ -247,9 +256,9 @@ export const en = {
     // is open. They match `export.details`. The Copy button and its feedback use
     // `common.diagnostic`.
     importError: {
-      title: "QuipClip could not open the video",
+      title: "QuipClip could not open the file",
       ffmpegHint:
-        "Install FFmpeg, or set its location in Settings > FFmpeg. Then choose the video again with Choose Another File.",
+        "Install FFmpeg, or set its location in Settings > FFmpeg. Then choose the file again with Choose Another File.",
       chooseAnother: "Choose Another File…",
       openSettings: "Open Settings…",
       details: {
@@ -303,7 +312,7 @@ export const en = {
       // of the save prompt.
       projectCloses: "Clear Timeline closes the project.",
       undoKeepsNoFile:
-        "Undo brings the videos and the segments back, but not the project file.",
+        "Undo brings the clips and the segments back, but not the project file.",
     },
     // {{name}} is the name of the project file, such as "interview.qcproj". `noFile` is for a
     // project that was never saved. `notAutosaved` follows `noFile` in the save prompt of a quit
@@ -338,17 +347,17 @@ export const en = {
     save: "Save",
     dontSave: "Don’t Save",
     loss: {
-      // The user corrected or deleted subtitles of {{count}} videos, and no exported file has these
+      // The user corrected or deleted subtitles of {{count}} files, and no exported file has these
       // changes (ADR 095). `subtitlesNotInProject` takes the place of `subtitles` in a prompt that
       // offers Save.
       subtitles_one:
-        "The subtitles of {{count}} video have changes that you did not export.",
+        "The subtitles of {{count}} file have changes that you did not export.",
       subtitles_other:
-        "The subtitles of {{count}} videos have changes that you did not export.",
+        "The subtitles of {{count}} files have changes that you did not export.",
       subtitlesNotInProject_one:
-        "The subtitles of {{count}} video have changes that you did not export. A project file does not hold subtitles.",
+        "The subtitles of {{count}} file have changes that you did not export. A project file does not hold subtitles.",
       subtitlesNotInProject_other:
-        "The subtitles of {{count}} videos have changes that you did not export. A project file does not hold subtitles.",
+        "The subtitles of {{count}} files have changes that you did not export. A project file does not hold subtitles.",
       export: "The export will stop.",
       // The exports that wait in the queue. The exit drops them before they start (ADR 049).
       queued_one: "{{count}} export in the queue will not start.",
@@ -400,6 +409,10 @@ export const en = {
       playJoinsHint: "Shift-click plays only the joins.",
       previousStep: "Step Back One Frame",
       nextStep: "Step Forward One Frame",
+      // The same two buttons for an audio file, which has no frames (ADR 109). A step is 10 ms in
+      // almost all files.
+      previousAudioStep: "Step Back",
+      nextAudioStep: "Step Forward",
       // A toggle. The name stays the same while it is on, and the button reports the state.
       // It silences the preview and the frame step sound, not the export.
       mute: "Mute Audio",
@@ -532,7 +545,7 @@ export const en = {
       // chooses, and QuipClip cannot control it.
       audioTrackPreviewNote:
         "The preview can play a different audio track from the one that the export uses.",
-      // The item after the items of the audio that opens the Recognize Speech dialog for the video
+      // The item after the items of the audio that opens the Recognize Speech dialog for the file
       // of the clip (ADR 091). macOS and Windows only. It has the ellipsis, because it always opens
       // a dialog.
       recognizeSpeech: "Recognize Speech…",
@@ -552,9 +565,9 @@ export const en = {
     segmentLabelNamed:
       "Segment {{index}}: {{name}}, In {{inTime}}, Out {{outTime}}, duration {{duration}}",
     segmentDescription:
-      "Export order: {{order}} of {{total}}. The Out point is the first frame after the segment.",
-    // `notIncluded` follows the Out time in the tooltip. The Out time is the first frame
-    // after the segment.
+      "Export order: {{order}} of {{total}}. The Out point is not in the segment.",
+    // `notIncluded` follows the Out time in the tooltip. The Out time is the time of the first
+    // frame after the segment. In an audio file, it is the time where the segment ends.
     segmentTooltip: {
       exportOrder: "Export order: {{order}} of {{total}}",
       in: "In",
@@ -682,8 +695,10 @@ export const en = {
     revisionMismatch: "The file changed after the project was saved.",
     commandExecutionFailed: "QuipClip could not run the media import command.",
     dialogFailed: "QuipClip could not open the file selection dialog.",
+    // The file has no length, or the timeline would have a time that QuipClip cannot count, as
+    // with some mixes of unusual sample rates (ADR 052, ADR 109).
     sourceExtentUnknown:
-      "QuipClip could not find the length of this video, so it cannot place the video next to another video on the timeline.",
+      "QuipClip cannot place this file next to another clip on the timeline. Either QuipClip could not find the length of the file, or one timeline cannot hold these files together.",
     // The Open action got a project file together with a video or another project file
     // (ADR 072).
     projectNotAlone:
@@ -1454,7 +1469,9 @@ export const en = {
     unknown: "An unknown error occurred while processing settings.",
   },
   export: {
-    title: "Export Video",
+    // The title of the export dialog, also for an export of only the audio, and the name of its
+    // progress bar.
+    title: "Export",
     setup: {
       // The first line of the setup step. {{fileName}} is the name of the open file with its
       // extension, shortened in the middle when it is long. {{duration}} is the total duration
@@ -1593,11 +1610,11 @@ export const en = {
       folder: "In {{folder}}",
       folderAndElapsed: "In {{folder}} · Took {{elapsed}}",
     },
-    // The title of the export dialog while it asks for a confirmation, because the video file
+    // The title of the export dialog while it asks for a confirmation, because the source file
     // on disk changed after it was opened. The dialog shows `exportError.sourceRevisionChanged`
     // below the title, and the buttons Re-import, Cancel, and Export Anyway.
     sourceChanged: {
-      title: "Export the changed video?",
+      title: "Export the changed file?",
     },
     action: {
       chooseDestination: "Export…",
@@ -1679,13 +1696,13 @@ export const en = {
     invalidSegmentCount: "The export request gives a wrong number of segments.",
     invalidSegment: "One or more export segments have invalid In or Out points.",
     sourcePathInvalid: "The source file path is invalid.",
-    sourceNotFound: "The source video file was not found.",
+    sourceNotFound: "The source file was not found.",
     sourceNotFile: "The selected source path is not a regular file.",
     sourceRevisionMismatch:
-      "The video file on disk changed after it was opened, so the export stopped. The marked segments may no longer name the same frames.",
+      "The source file on disk changed after it was opened, so the export stopped. The marked segments may no longer name the same parts of the file.",
     // ADR 070: the audio track that the user chose in the Audio Track menu of a clip.
     audioStreamChanged:
-      "The audio track that you chose for a video file is not in the file now, or it changed after the file was opened. So the export stopped. Re-import the file. If the menu of its clip then has Audio Track, choose the audio track again.",
+      "The audio track that you chose for a source file is not in the file now, or it changed after the file was opened. So the export stopped. Re-import the file. If the menu of its clip then has Audio Track, choose the audio track again.",
     // ADR 109: a file with only audio replaced a video file at the same path, or the other way round. A file
     // with another name is always a new source. With the old name, it can count as the old one (ADR 052).
     sourceKindChanged:
@@ -1700,16 +1717,17 @@ export const en = {
       "QuipClip could not determine the frame rate of the source video.",
     sourceAudioRateUnknown:
       "QuipClip could not determine the sample rate of the source audio, so it cannot cut the audio exactly.",
+    // The files have no audio track, or the audio tracks that the export uses have no audio.
     sourceHasNoAudio:
-      "The source video has no audio, so QuipClip cannot export its audio.",
+      "The marked segments have no audio, so QuipClip cannot export the audio.",
     // The export cuts each long gap of the audio that starts at an In point, and at most
     // MAX_AUDIO_CUTS other long gaps (the Rust export module). Rust gives the code when those cuts
     // are not enough.
     audioGapTooLong:
-      "The marked segments have too many long gaps in the source audio. Remove or shorten some segments, or export only the video.",
+      "The marked segments have too many long gaps in the source audio. Remove or shorten some segments. If the source has video, you can also export only the video.",
     encoderUnavailable: "The required encoder is not available on this system.",
     ffmpegSpawnFailed: "QuipClip could not start the FFmpeg process.",
-    ffmpegProcessFailed: "FFmpeg failed during video export.",
+    ffmpegProcessFailed: "FFmpeg failed during the export.",
     frameCountMismatch:
       "The frame count of the exported video was incorrect, so QuipClip did not save the output file.",
     audioDurationMismatch:
@@ -1717,7 +1735,7 @@ export const en = {
     outputStreamsMismatch:
       "The exported file did not contain the expected streams, so QuipClip did not save the output file.",
     outputRenameFailed:
-      "QuipClip could not save the finished video to the destination path.",
+      "QuipClip could not save the finished file to the destination path.",
     canceled: "The export was stopped.",
     commandExecutionFailed: "QuipClip could not run the export command.",
     exportQueueClosed: "QuipClip is quitting, so it did not start the export.",
@@ -1725,10 +1743,10 @@ export const en = {
       "QuipClip could not create the work folder of the export in the application cache folder.",
     graphFileUnsupported:
       "This FFmpeg build cannot read a filter graph from a file. Install another FFmpeg build.",
-    // The audio changes its sample rate, its channels or its sample format inside the video file.
+    // The audio changes its sample rate, its channels or its sample format inside the source file.
     // 7.1 is the first FFmpeg that can run the filters that such audio needs (ADR 098).
     audioFormatChangeUnsupported:
-      "The format of the audio changes in or near the marked segments. To export such audio, QuipClip needs FFmpeg 7.1 or later. Update FFmpeg in Settings, or export only the video.",
+      "The format of the audio changes in or near the marked segments. To export such audio, QuipClip needs FFmpeg 7.1 or later. Update FFmpeg in Settings. If the source has video, you can also export only the video.",
     // The pixel format, the colors or the size of the pictures change inside a video file, and the source has
     // a rotation or another size there. FFmpeg 7.0, 7.1 and 8.0 can then wait for ever for a segment
     // (ADR 102). An export of one segment in one clip does not have this fault.
@@ -1745,7 +1763,7 @@ export const en = {
       "This export uses too many source files. One export can use at most {{limit}} source files. Export the segments in two or more exports.",
     dialogFailed: "QuipClip could not open the export save dialog.",
     sourceRevisionChanged:
-      "The video file on disk changed after it was opened. The marked segments may no longer name the same frames.",
+      "The source file on disk changed after it was opened. The marked segments may no longer name the same parts of the file.",
     unknown: "An unknown error occurred during export.",
   },
   // The failures of the measurement of the audio of an export that are not failures of the
@@ -1771,7 +1789,7 @@ export const en = {
       "QuipClip could not prepare the measurement in time. A drive or a network share might not be answering.",
     // ADR 070: the audio track that the user chose in the Audio Track menu of a clip.
     audioStreamChanged:
-      "The audio track that you chose for a video file is not in the file now, or it changed after the file was opened. Re-import the file. If the menu of its clip then has Audio Track, choose the audio track again.",
+      "The audio track that you chose for a source file is not in the file now, or it changed after the file was opened. Re-import the file. If the menu of its clip then has Audio Track, choose the audio track again.",
     // ADR 109. The recognition of speech and the export of subtitles show this text too.
     sourceKindChanged:
       "A source file changed on disk after you opened it. It changed from video to audio only, or from audio only to video. A project cannot have both kinds of files. Put the original file back. To use the new file, give it another name. Then choose Clear Timeline, and import the file.",
@@ -1831,11 +1849,11 @@ export const en = {
       show: "Show Details",
       hide: "Hide Details",
     },
-    noClip: "The timeline has no video, so there is nothing to save.",
+    noClip: "The timeline has no clip, so there is nothing to save.",
     dialogFailed: "QuipClip could not open the save dialog.",
     invalidName: "The name of a project file must end in .qcproj.",
     missingSource:
-      "QuipClip has no information about a video file of the timeline, so it did not save the project.",
+      "QuipClip has no information about a source file of the timeline, so it did not save the project.",
     documentRefused:
       "A project file cannot hold the timeline in its current form, so QuipClip did not save the project.",
     // {{fileName}} is the name of the video file, such as "clip.mp4". The file gave no length,
@@ -1868,7 +1886,7 @@ export const en = {
     },
   },
   // The project dialog of the open of a project file (ADR 072). It shows the read of the file,
-  // the check of each video file, the list of the video files to locate, and the error of an
+  // the check of each source file, the list of the source files to locate, and the error of an
   // open that failed. {{name}} is the name of a file, such as "interview.qcproj" or "clip.mp4".
   // {{current}} counts the checked files from 1 to {{total}}. {{path}} is the full path of a
   // file. `checkingAgain` is the last check before the open, which reads each file again.
@@ -1903,8 +1921,8 @@ export const en = {
     // The line above the list: `locateIntro` while one or more rows are not found, and
     // `locateIntroAllFound` when each row is found.
     locateIntro:
-      "QuipClip did not find some video files of the project, or cannot use them. Locate each file, then click Open.",
-    locateIntroAllFound: "Each video file of the project is found. Click Open.",
+      "QuipClip did not find some source files of the project, or cannot use them. Locate each file, then click Open.",
+    locateIntroAllFound: "Each source file of the project is found. Click Open.",
     locate: "Locate…",
     open: "Open",
     details: {
@@ -1921,7 +1939,8 @@ export const en = {
     },
     // Why a row has no file. `unusable` is the first line when the file cannot be used. The
     // second line is then the message of its import error (`mediaError`) or one line of `fact`:
-    // the fact of the file that does not agree with the project. The project is the project file,
+    // the fact of the file that does not agree with the project. These facts are those of the video
+    // stream, or of the audio stream of an audio file (ADR 109). The project is the project file,
     // or the document of an autosave for Continue Autosave and the restore (ADR 089).
     reason: {
       absent: "The file was not found.",
@@ -1930,13 +1949,10 @@ export const en = {
       unusable: "QuipClip cannot use the file.",
       fact: {
         videoStreamIndex:
-          "The video stream of the file has another index than the project says.",
-        videoTimeBase:
-          "The video stream of the file has another time base than the project says.",
-        videoStartPts:
-          "The video of the file starts at another time than the project says.",
-        videoEndPts:
-          "The video of the file ends at another time than the project says.",
+          "The stream that the project uses has another index in the file.",
+        videoTimeBase: "The file has another time base than the project says.",
+        videoStartPts: "The file starts at another time than the project says.",
+        videoEndPts: "The file ends at another time than the project says.",
         audioStream: "The file does not have the audio track that the project uses.",
       },
     },
@@ -1965,15 +1981,15 @@ export const en = {
       },
       document: {
         duplicateSource:
-          "The project file names two video files with the same identifier.",
+          "The project file names two source files with the same identifier.",
         duplicateClip:
-          "The project file has two videos on the timeline with the same identifier.",
+          "The project file has two clips on the timeline with the same identifier.",
         unknownSource:
-          "A video on the timeline of the project file names a file that the project file does not list.",
+          "A clip on the timeline of the project file names a file that the project file does not list.",
         clipExtentUnknown:
-          "The project file has a video with no length next to another video, so QuipClip cannot place the videos on the timeline.",
+          "The project file has a clip with no length next to another clip, so QuipClip cannot place the clips on the timeline.",
         layoutFailed:
-          "QuipClip cannot place the videos of the project file on one timeline.",
+          "QuipClip cannot place the clips of the project file on one timeline.",
         duplicateSegment: "The project file has two segments with the same identifier.",
         invalidSegmentName:
           "The project file has a segment name that QuipClip does not accept.",
@@ -1982,14 +1998,14 @@ export const en = {
       },
       sequence: {
         clipExtentUnknown:
-          "QuipClip cannot read the length of a video file of the project now, so it cannot place the videos on the timeline.",
+          "QuipClip cannot read the length of a source file of the project now, so it cannot place the clips on the timeline.",
         layoutFailed:
-          "QuipClip cannot place the video files of the project on one timeline as they read now.",
+          "QuipClip cannot place the source files of the project on one timeline as they read now.",
         invalidSegment:
-          "A segment of the project does not fit the video files as they read now.",
+          "A segment of the project does not fit the source files as they read now.",
       },
       entriesDiffer:
-        "The project lists the same video file two times with different information, so QuipClip did not open it.",
+        "The project lists the same source file two times with different information, so QuipClip did not open it.",
       // The errors of the read of an autosave (ADR 089): the restore of an entry, and Continue
       // Autosave of the open of a project file. The other codes of that read use the messages of
       // `load`. `notOwner`: another QuipClip process owns the autosaves, or the data folder of
@@ -2019,7 +2035,7 @@ export const en = {
   matchPrompt: {
     title: "Continue earlier work?",
     intro:
-      "The autosaved work below uses one or more of the videos that you imported. Select the work to continue.",
+      "The autosaved work below uses one or more of the files that you imported. Select the work to continue.",
     list: "Autosaves",
     noFile: "Project with no file",
     savedAt: "Autosaved: {{time}}",
@@ -2052,8 +2068,8 @@ export const en = {
     savedAt: "Autosaved: {{time}}",
     segments_one: "{{count}} segment",
     segments_other: "{{count}} segments",
-    sources_one: "{{count}} video: {{names}}",
-    sources_other: "{{count}} videos: {{names}}",
+    sources_one: "{{count}} file: {{names}}",
+    sources_other: "{{count}} files: {{names}}",
     restore: "Restore",
     delete: "Delete",
     // The confirm of Delete. Cancel has the default focus. {{name}} is the name of the project
@@ -2068,14 +2084,16 @@ export const en = {
       confirm: "Delete",
     },
   },
-  // The Recognize Speech dialog (ADR 085, ADR 091). It recognizes the speech in the audio of one
-  // whole video. The engine names are `settings.speech.engine`.
+  // The Recognize Speech dialog (ADR 085, ADR 091). It recognizes the speech in the effective audio
+  // track of one whole clip (ADR 070). Another audio track of the file can be longer than the clip.
+  // The engine names are `settings.speech.engine`.
   speechRecognition: {
     title: "Recognize Speech",
-    description: "QuipClip recognizes the speech in the whole video.",
-    // The labels of the four lines of the dialog: the name of the file of the video, the engine,
-    // the duration of the video, and the language list.
-    video: "Video",
+    description:
+      "QuipClip recognizes the speech on the current audio track, from the start to the end of the clip.",
+    // The labels of the four lines of the dialog: the name of the file, the engine, the duration of
+    // the file, and the language list.
+    video: "File",
     engine: "Engine",
     duration: "Duration",
     language: "Language",
@@ -2089,14 +2107,14 @@ export const en = {
     // says what macOS does if the assets are still missing.
     downloadNote:
       "If the speech assets of this language are still missing, macOS downloads them first. This can take some time.",
-    // When the video has a result. {{count}} is the number of the subtitles of that result. It is 0
+    // When the file has a result. {{count}} is the number of the subtitles of that result. It is 0
     // when a recognition found none, and when the user deleted all of them (ADR 095).
     replaceNote_zero:
-      "This video has a result with no subtitles. A new recognition replaces it.",
+      "This file has a result with no subtitles. A new recognition replaces it.",
     replaceNote_one:
-      "This video already has {{count}} subtitle. A new recognition replaces it.",
+      "This file already has {{count}} subtitle. A new recognition replaces it.",
     replaceNote_other:
-      "This video already has {{count}} subtitles. A new recognition replaces them.",
+      "This file already has {{count}} subtitles. A new recognition replaces them.",
     // After `replaceNote`, when one of these subtitles or more has a change of the user that no
     // exported file has.
     replaceChangesNote: "The current subtitles have changes that you did not export.",
@@ -2143,7 +2161,7 @@ export const en = {
     block: {
       // The probe of the file gives no start or no end of the video.
       noLength:
-        "QuipClip cannot find the length of this video, so it cannot recognize the speech.",
+        "QuipClip cannot find the length of this file, so it cannot recognize the speech.",
       // With no engine on Windows (ADR 092): Fun-ASR-Nano is the only engine there, and its model
       // is not installed, or QuipClip could not verify it. "Speech" is `settings.tab.speech`. The
       // dialog shows the button `openSettings`.
@@ -2160,25 +2178,25 @@ export const en = {
     // The accessible name of the group of the two radio buttons, "Edited video" and "Original
     // video".
     forms: "Subtitles to save",
-    // The label of the name of the video, or of the list of the videos that have subtitles.
-    video: "Video",
+    // The label of the name of the file, or of the list of the files that have subtitles.
+    video: "File",
     // Under the forms, after a click on Save for the edited video, while QuipClip computes the
     // times of the marked segments in the exported video. The save dialog of the system opens
     // after it.
     preparing: "Preparing the subtitles…",
-    // The form of the file that has the subtitles in the marked segments, with the times of the
-    // video that an export of these segments gives.
+    // The form of the subtitle file that has the subtitles in the marked segments, with the times of
+    // the video or the audio that an export of these segments gives: the edited version.
     editedVideo: {
-      name: "Edited video",
+      name: "Edited version",
       description:
-        "Only the subtitles in the marked segments, with the times of the exported video.",
-      // A note under the description. {{count}} is the number of the videos that the marked
+        "Only the subtitles in the marked segments, with the times of the exported file.",
+      // A note under the description. {{count}} is the number of the source files that the marked
       // segments use and that have no subtitles: the user did not recognize the speech in them,
       // the recognition found none, or the user deleted them.
       videosWithoutSubtitles_one:
-        "{{count}} video in the marked segments has no subtitles.",
+        "{{count}} file in the marked segments has no subtitles.",
       videosWithoutSubtitles_other:
-        "{{count}} videos in the marked segments have no subtitles.",
+        "{{count}} files in the marked segments have no subtitles.",
       // Why the user cannot select this form. The reason is under the description.
       block: {
         noSegments: "No segments are marked for export.",
@@ -2190,30 +2208,31 @@ export const en = {
         // The setup step of the export uses the active preset, or the first preset when no
         // active preset is in the library. "Export Presets" is `settings.tab.presets`.
         noPreset:
-          "QuipClip has no export preset to use. QuipClip needs an export preset to compute the times of the exported video. Add a preset on the Export Presets tab of Settings.",
+          "QuipClip has no export preset to use. QuipClip needs an export preset to compute the times of the edited version. Add a preset on the Export Presets tab of Settings.",
         // The page cannot build the request of the export from the timeline and the files.
-        noScope: "QuipClip cannot compute the times of the exported video now.",
+        noScope: "QuipClip cannot compute the times of the edited version now.",
         noSubtitles: "The marked segments have no subtitles.",
       },
     },
-    // The form of the file that has all subtitles of one video, with the times of that video.
+    // The form of the subtitle file that has all subtitles of one source file, with the times of that
+    // file.
     originalVideo: {
-      name: "Original video",
-      description: "All subtitles of the video, with the times of the original video.",
+      name: "Original file",
+      description: "All subtitles of the file, with the times of the original file.",
     },
   },
-  // The text that tells a video apart from another video with the same file name, in the list of
+  // The text that tells a source file apart from another one with the same file name, in the list of
   // the Save Subtitles dialog (ADR 091). {{name}} is the file name, such as "interview.mp4", and
   // {{folder}} is the name of the folder that holds the file. {{number}} is the place of the first
-  // clip of the video on the timeline, from 1. `clip` is for videos whose folders also have the
+  // clip of the file on the timeline, from 1. `clip` is for files whose folders also have the
   // same name. Each text must start with {{name}}. The closed list has one line: it shortens the
   // name first, and it also shortens a long rest of the text. The open list shows the whole text.
   videoLabel: {
     folder: "{{name}} ({{folder}})",
     clip: "{{name}} (clip {{number}}, {{folder}})",
   },
-  // The subtitle window (ADR 091), a window of its own that lists the subtitles of the videos on the
-  // timeline. It can be 280 pixels wide.
+  // The subtitle window (ADR 091), a window of its own that lists the subtitles of the source files on
+  // the timeline. It can be 280 pixels wide.
   subtitlesWindow: {
     // The title of the window, and the accessible name of the list and of the menu of a subtitle.
     title: "Subtitles",
@@ -2233,23 +2252,23 @@ export const en = {
     // system, or a menu with the names of the videos. Export opens the menu of `exportMenu`.
     import: "Import…",
     export: "Export",
-    // The items of the menu of Export. The two forms are those of `saveSubtitles`: the edited video
+    // The items of the menu of Export. The two forms are those of `saveSubtitles`: the edited version
     // is what an export of the marked segments gives. SRT and JSON are the formats of the file.
     exportMenu: {
-      editedVideo: "Edited Video (SRT)…",
-      originalVideoSrt: "Original Video (SRT)…",
-      originalVideoJson: "Original Video (JSON)…",
+      editedVideo: "Edited Version (SRT)…",
+      originalVideoSrt: "Original File (SRT)…",
+      originalVideoJson: "Original File (JSON)…",
     },
-    // In place of the list. `noVideo`: the timeline has no video. `noSubtitles`: no video on the
+    // In place of the list. `noVideo`: the timeline has no clip. `noSubtitles`: no clip on the
     // timeline has a subtitle. It names the button `import` and the item Recognize Speech… of the
-    // menu of a video on the timeline (`timeline.clip.recognizeSpeech`).
+    // menu of a clip on the timeline (`timeline.clip.recognizeSpeech`).
     empty: {
       noVideo: "No video on the timeline. Open a video first.",
       noSubtitles:
-        "No subtitles. Import a file, or choose Recognize Speech… in the menu of a video on the timeline.",
+        "No subtitles. Import a file, or choose Recognize Speech… in the menu of a clip on the timeline.",
     },
-    // The question before an import replaces the subtitles of a video. {{name}} is the name of the
-    // video in `current`, and the name of the subtitle file in `incoming`.
+    // The question before an import replaces the subtitles of a source file. {{name}} is the name of
+    // the source file in `current`, and the name of the subtitle file in `incoming`.
     replace: {
       title: "Replace the subtitles?",
       current_one: "“{{name}}” has {{count}} subtitle.",
@@ -2265,11 +2284,12 @@ export const en = {
     notice: {
       imported_one: "Imported {{count}} subtitle.",
       imported_other: "Imported {{count}} subtitles.",
-      // After `imported`. The times in a file can start before the first frame of the video.
+      // After `imported`. The times in a subtitle file can start before the first frame of the video,
+      // or before the start of an audio file. A clip always starts there.
       leftOut_one:
-        "Left out {{count}} subtitle that ends at or before the first video frame.",
+        "Left out {{count}} subtitle that ends at or before the start of the clip.",
       leftOut_other:
-        "Left out {{count}} subtitles that end at or before the first video frame.",
+        "Left out {{count}} subtitles that end at or before the start of the clip.",
       // {{name}} is the name of the file.
       saved: "Saved the subtitles as “{{name}}”.",
       dismiss: "Dismiss",
@@ -2338,23 +2358,23 @@ export const en = {
     invalidResponse:
       "The command that reads the subtitle file gave a result that QuipClip does not recognize.",
     unknown: "An unknown error occurred while QuipClip read the subtitle file.",
-    // Why the main window refused the import. The subtitles of the video stay as they are.
+    // Why the main window refused the import. The subtitles of the source file stay as they are.
     block: {
       recognitionRuns:
-        "QuipClip is recognizing the speech of this video. Wait until it finishes, or cancel it.",
+        "QuipClip is recognizing the speech of this file. Wait until it finishes, or cancel it.",
       noStartPts:
         "QuipClip does not know when the picture of this video starts, so it cannot place the subtitles.",
       // An import first makes the subtitles of the file fit together. A subtitle can end earlier then
       // than in the file.
       noCueLeft:
-        "No subtitle is left to import. All of them end at or before the first video frame.",
+        "No subtitle is left to import. All of them end at or before the start of the clip.",
     },
   },
-  // Why an import or an export for one video is not possible any more (ADR 094). The subtitle window
-  // offered it, and the timeline or the subtitles changed after that.
+  // Why an import or an export for one source file is not possible any more (ADR 094). The subtitle
+  // window offered it, and the timeline or the subtitles changed after that.
   subtitleVideoBlock: {
-    notOnTimeline: "The video is no longer on the timeline.",
-    noSubtitles: "The video has no subtitles now.",
+    notOnTimeline: "The file is no longer on the timeline.",
+    noSubtitles: "The file has no subtitles now.",
   },
   // The failures of a request of the subtitle window to the main window (ADR 094, ADR 011), under
   // `subtitleImportError.unconfirmed`, `subtitleImportError.title` or `subtitleSaveError.title`.
@@ -2389,47 +2409,47 @@ export const en = {
     // also takes none with no dialog, for example while it saves the project before a quit.
     busy: "The main window cannot change a subtitle now. Close any open dialog or menu there, and try again.",
   },
-  // The failures of the step before the save of the edited video (ADR 091, ADR 011): QuipClip asks
-  // for the start of each marked segment in the exported video. They show under
+  // The failures of the step before the save of the subtitles of the edited version (ADR 091,
+  // ADR 011): QuipClip asks for the start of each marked segment in the export. They show under
   // `subtitleSaveError.title`. The failures with the same meaning in an export show their message
   // under `exportError`. The page makes the request itself. Some messages therefore tell of a fault
   // of the request that the user cannot correct.
   pieceStartsError: {
     // The request has the wrong form, or a setting of the export preset is not valid.
-    invalidRequest: "The request for the times of the exported video is not valid.",
+    invalidRequest: "The request for the times of the edited version is not valid.",
     // No marked segment has audio, or the audio streams of their videos are empty.
     noAudio:
       "The marked segments have no audio, so QuipClip cannot compute the times of the subtitles.",
     preparationTimedOut:
-      "QuipClip could not compute the times of the exported video in time. A drive or a network share might not be answering.",
+      "QuipClip could not compute the times of the edited version in time. A drive or a network share might not be answering.",
     // 256 is MAX_EXPORT_PIECES of the Rust export module (`MAX_EXPORT_PIECES` in
     // `sequenceRequest.ts`). A segment that crosses the end of a clip gives one part for each clip,
     // so one segment can give the code.
     tooManySegments:
       "The marked segments have more than 256 parts, and one export joins at most 256 parts. A segment over several clips has one part in each clip. Remove some of the segments, or make them shorter.",
     invalidSources:
-      "The request for the times of the exported video does not match its source files.",
+      "The request for the times of the edited version does not match its source files.",
     invalidSegmentCount:
-      "The request for the times of the exported video gives a wrong number of segments.",
+      "The request for the times of the edited version gives a wrong number of segments.",
     // Rust gives it when it cannot make the plan of the export: for example, when it cannot compute
     // the times of a segment.
     invalidSegment:
-      "QuipClip could not compute the times of the marked segments in the exported video.",
+      "QuipClip could not compute the times of the marked segments in the edited version.",
     // The command did not reach its end.
     commandExecutionFailed:
-      "QuipClip could not complete the command that computes the times of the exported video.",
+      "QuipClip could not complete the command that computes the times of the edited version.",
     // 83 is MAX_EXPORT_INPUTS of the Rust export module (`inputs.rs`, copied in
     // `sequenceRequest.ts`). In a group, each part comes after the part before it in the same
-    // source file. One segment over many clips of one video can give the code.
+    // source file. One segment over many clips of one file can give the code.
     piecesOutOfOrder:
-      "The marked segments use the same part of a video too many times, or in an order that is too different from the order of the video. One export can read at most 83 groups of parts that follow the order of their source. Remove some of the segments, or make them shorter.",
+      "The marked segments use the same part of a source file too many times, or in an order that is too different from the order of the file. One export can read at most 83 groups of parts that follow the order of their source. Remove some of the segments, or make them shorter.",
     tooManySources: "The marked segments use too many source files.",
     invalidResponse:
-      "The command that computes the times of the exported video gave a result that QuipClip does not recognize.",
+      "The command that computes the times of the edited version gave a result that QuipClip does not recognize.",
   },
   // The failures of a recognition of speech (ADR 085, ADR 011) that are not failures of the
   // export preparation with the same meaning. Those show their message under `exportError` or
-  // `loudnessError`. A recognition reads one whole video (ADR 091), so no message names the marked
+  // `loudnessError`. A recognition reads one whole file (ADR 091), so no message names the marked
   // segments or an export preset. The page makes the request itself. Some messages therefore tell
   // of a fault of the request that the user cannot correct.
   speechRecognitionError: {
@@ -2457,28 +2477,28 @@ export const en = {
       "QuipClip could not prepare the recognition in time. A drive or a network share might not be answering.",
     // The file has another size or another modification time than at its import.
     sourceRevisionMismatch:
-      "The video file on disk changed after it was opened, so QuipClip did not recognize it.",
-    invalidSources: "The speech recognition request does not match its video file.",
-    noSegments: "The speech recognition request gives no part of the video.",
+      "The source file on disk changed after it was opened, so QuipClip did not recognize it.",
+    invalidSources: "The speech recognition request does not match its source file.",
+    noSegments: "The speech recognition request gives no part of the file.",
     invalidSegmentCount:
-      "The speech recognition request gives a wrong number of parts of the video.",
+      "The speech recognition request gives a wrong number of parts of the file.",
     // 256 is MAX_EXPORT_PIECES of the Rust export module (`MAX_EXPORT_PIECES` in
     // `sequenceRequest.ts`).
     tooManySegments:
-      "The speech recognition request divides the video into more than 256 parts.",
+      "The speech recognition request divides the file into more than 256 parts.",
     // Rust gives it when it cannot make the plan of the audio: for example, when it cannot compute
     // the times of the video, or when the size of the picture rounds to 0 (a sample aspect ratio
     // of 1:1000).
     invalidSegment:
-      "QuipClip could not prepare the audio of this video for the speech recognition.",
+      "QuipClip could not prepare the audio of this file for the speech recognition.",
     // The limit is that of `exportError.audioGapTooLong`: a cut in each long gap that starts at an
-    // In point, and at most MAX_AUDIO_CUTS other cuts. The user cannot remove a part of the video
+    // In point, and at most MAX_AUDIO_CUTS other cuts. The user cannot remove a part of the file
     // from the request, so the text offers no other action.
     audioGapTooLong:
-      "The audio of this video has too many long gaps. So QuipClip cannot recognize this video.",
+      "The audio of this file has too many long gaps. So QuipClip cannot recognize this file.",
     // The limit is that of `exportError.audioFormatChangeUnsupported`.
     audioFormatChangeUnsupported:
-      "The format of the audio of this video changes. To recognize such audio, QuipClip needs FFmpeg 7.1 or later. Update FFmpeg in Settings.",
+      "The format of the audio of this file changes. To recognize such audio, QuipClip needs FFmpeg 7.1 or later. Update FFmpeg in Settings.",
     ffmpegProcessFailed: "FFmpeg failed while QuipClip prepared the recognition.",
     // The command did not reach Rust, or Rust could not run it.
     commandExecutionFailed: "QuipClip could not run the speech recognition.",

@@ -244,6 +244,8 @@ export function TransportBar() {
   const hasProgramRun = programRun !== null;
 
   const hasNominalRate = hasNominalFrameRate(attachedProbe);
+  // The clips of a sequence are of one kind (ADR 109).
+  const isAudioSource = attachedProbe?.audioOnly === true;
 
   // Every segment action names this target instead of guessing from the playhead.
   const currentSegment = useMemo(
@@ -761,7 +763,11 @@ export function TransportBar() {
         <FrameStepButton
           delta={-1}
           disabled={isStepDisabled}
-          label={t("transport.action.previousStep")}
+          label={t(
+            isAudioSource
+              ? "transport.action.previousAudioStep"
+              : "transport.action.previousStep",
+          )}
           shortcut={previousStepShortcut}
           reason={reasonText(stepReason)}
         >
@@ -827,7 +833,11 @@ export function TransportBar() {
           <FrameStepButton
             delta={1}
             disabled={isStepDisabled}
-            label={t("transport.action.nextStep")}
+            label={t(
+              isAudioSource
+                ? "transport.action.nextAudioStep"
+                : "transport.action.nextStep",
+            )}
             shortcut={nextStepShortcut}
             reason={reasonText(stepReason)}
           >

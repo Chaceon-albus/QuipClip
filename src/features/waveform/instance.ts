@@ -1,15 +1,17 @@
 /**
  * The envelope controller of the page (ADR 056), on the media store of the page.
  *
- * A source can leave the media store, as at a clear of the timeline. Its job is then canceled
+ * A source can leave the media store, as at the open of another project. Its job is then canceled
  * and its envelope dropped, so no data of a source that the page no longer holds stays in
  * memory. A change of the effective audio stream of a source ends its job and drops its envelope
- * too (ADR 070).
+ * too (ADR 070). The envelopes of audio sources start by themselves (ADR 109).
  */
 
 import { audioOverrideStore } from "@/features/media/audioOverrideStore";
 import { sourcesWithChangedEffectiveStream } from "@/features/media/audioStream";
 import { mediaStore } from "@/features/media/store";
+import { timelineStore } from "@/features/timeline/store";
+import { startWaveformsOfAudioSources } from "./autoStart";
 import { createWaveformController } from "./controller";
 import { waveformData } from "./data";
 import { waveformStore } from "./store";
@@ -26,10 +28,7 @@ mediaStore.subscribe((state, previous) => {
   ]);
   for (const sourceId of known) {
     if (state.sources[sourceId] === undefined) {
-      // A running job ends canceled, which drops its data. A source that does not run drops
-      // its data at once.
-      waveformController.cancel(sourceId);
-      waveformController.hide(sourceId);
+      waveformController.discard(sourceId);
     }
   }
 });
@@ -52,6 +51,13 @@ audioOverrideStore.subscribe((state, previous) => {
     previous.overrides,
     state.overrides,
   )) {
-    waveformController.streamChanged(sourceId);
+    waveformController.discard(sourceId);
   }
+});
+
+startWaveformsOfAudioSources({
+  timeline: timelineStore,
+  media: mediaStore,
+  store: waveformStore,
+  controller: waveformController,
 });

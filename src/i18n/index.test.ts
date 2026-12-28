@@ -1405,6 +1405,8 @@ describe("application shell localization and status bar formatting", () => {
     expect(instance.t("transport.action.pause")).toBe("Pause");
     expect(instance.t("transport.action.previousStep")).toBe("Step Back One Frame");
     expect(instance.t("transport.action.nextStep")).toBe("Step Forward One Frame");
+    expect(instance.t("transport.action.previousAudioStep")).toBe("Step Back");
+    expect(instance.t("transport.action.nextAudioStep")).toBe("Step Forward");
     expect(instance.t("transport.disabledReason.markInFirst")).toBe(
       "Mark an In point first.",
     );
@@ -1605,6 +1607,8 @@ describe("application shell localization and status bar formatting", () => {
     expect(instance.t("transport.action.pause")).toBe("暂停");
     expect(instance.t("transport.action.previousStep")).toBe("后退一帧");
     expect(instance.t("transport.action.nextStep")).toBe("前进一帧");
+    expect(instance.t("transport.action.previousAudioStep")).toBe("后退一步");
+    expect(instance.t("transport.action.nextAudioStep")).toBe("前进一步");
     expect(instance.t("transport.disabledReason.markInFirst")).toBe("请先标记入点。");
     expect(instance.t("transport.disabledReason.noFrameRate")).toBe("源未报告帧率。");
     expect(instance.t("shortcut.key.space")).toBe("空格");

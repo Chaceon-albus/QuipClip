@@ -4,7 +4,7 @@
 - Date: 2026-12-23
 - Deciders: capric98
 - Amends: ADR 038, ADR 085, ADR 091
-- Amended by: ADR 095
+- Amended by: ADR 095, ADR 109
 
 ## Context
 
@@ -103,6 +103,9 @@ source stays:
    number.
 3. The command `save_subtitles` opens the save dialog of the system on the subtitle window, and
    writes the file. A change of the subtitles or of the segments after step 2 does not change it.
+
+(Changed on 2026-12-28, ADR 109.) The labels of the two forms are "Edited version" and "Original
+file".
 
 When the main window cannot make the cues, it answers with the reason. For Edited video, that is the
 reason that the Save Subtitles dialog shows, or the failure of `export_piece_starts`. For Original

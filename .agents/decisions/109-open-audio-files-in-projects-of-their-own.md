@@ -4,7 +4,7 @@
 - Date: 2026-12-27
 - Deciders: capric98
 - Amends: ADR 002, ADR 003, ADR 010, ADR 022, ADR 026, ADR 028, ADR 030, ADR 036, ADR 037, ADR 046,
-  ADR 052, ADR 056, ADR 062, ADR 069, ADR 070, ADR 072, ADR 085, ADR 087, ADR 091
+  ADR 052, ADR 056, ADR 062, ADR 069, ADR 070, ADR 072, ADR 085, ADR 087, ADR 091, ADR 094
 
 ## Context
 
@@ -364,6 +364,26 @@ job runs, the page looks for the first clip whose audio source has no waveform, 
 It does not start the job of a source again after the user hid the waveform or canceled the job, or after the job
 failed. The menu of the clip can still start it. A change of the audio track removes the waveform (ADR 070). The same
 rule then starts the job for the new track.
+
+The page keeps a choice of the user until QuipClip quits or the user starts the waveform from the menu. The choice also
+holds for another audio track of the source. A failure holds only for the audio track that failed, and only until a
+project opens or the user selects Clear Timeline. Then the page tries the file again. A Redo of a clear does not count.
+
+When no clip uses the audio source of a job any more, for example after Clear Timeline, no menu can cancel the job. So
+the page cancels it, and the next source has its turn. When an Undo brings the clip back, the waveform starts again.
+
+The warning that the preview can stutter while a job reads the file (ADR 056) does not show for an audio source. The
+player loads the audio some seconds before it plays it. A failure of the job still shows its notice.
+
+### The texts
+
+A text of the interface that applies to both kinds of source does not name a video. It says "file" for a source file and
+"clip" for a place on the timeline. So the two forms of Save Subtitles (ADR 091, ADR 094) have new labels: "Edited
+version" in place of "Edited video", and "Original file" in place of "Original video". The title of the export dialog
+is "Export".
+
+An audio source has texts of its own where the text for a video names a frame. These are the badges of the preview for a
+boundary at the playhead, and the names of the two step buttons.
 
 ## Rejected alternatives
 

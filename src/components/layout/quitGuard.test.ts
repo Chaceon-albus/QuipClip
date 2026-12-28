@@ -943,16 +943,16 @@ describe("quit guard catalog messages", () => {
     );
     // ADR 095: the subtitles with changes that no file has.
     expect(t("quitGuard.loss.subtitles", { count: 1 })).toBe(
-      "The subtitles of 1 video have changes that you did not export.",
+      "The subtitles of 1 file have changes that you did not export.",
     );
     expect(t("quitGuard.loss.subtitles", { count: 2 })).toBe(
-      "The subtitles of 2 videos have changes that you did not export.",
+      "The subtitles of 2 files have changes that you did not export.",
     );
     expect(t("quitGuard.loss.subtitlesNotInProject", { count: 1 })).toBe(
-      "The subtitles of 1 video have changes that you did not export. A project file does not hold subtitles.",
+      "The subtitles of 1 file have changes that you did not export. A project file does not hold subtitles.",
     );
     expect(t("quitGuard.loss.subtitlesNotInProject", { count: 2 })).toBe(
-      "The subtitles of 2 videos have changes that you did not export. A project file does not hold subtitles.",
+      "The subtitles of 2 files have changes that you did not export. A project file does not hold subtitles.",
     );
     expect(t("quitGuard.open.title")).toBe("Open another project?");
     expect(t("quitGuard.open.confirm")).toBe("Open");
@@ -992,7 +992,7 @@ describe("quit guard catalog messages", () => {
       "Clear Timeline closes the project.",
     );
     expect(t("quitGuard.clear.undoKeepsNoFile")).toBe(
-      "Undo brings the videos and the segments back, but not the project file.",
+      "Undo brings the clips and the segments back, but not the project file.",
     );
     expect(t("quitGuard.save")).toBe("Save");
     expect(t("quitGuard.dontSave")).toBe("Don’t Save");
@@ -1020,10 +1020,10 @@ describe("quit guard catalog messages", () => {
     );
     for (const count of [1, 2]) {
       expect(t("quitGuard.loss.subtitles", { count })).toBe(
-        `${count} 个视频的字幕有未导出的修改。`,
+        `${count} 个文件的字幕有未导出的修改。`,
       );
       expect(t("quitGuard.loss.subtitlesNotInProject", { count })).toBe(
-        `${count} 个视频的字幕有未导出的修改。项目文件不包含字幕。`,
+        `${count} 个文件的字幕有未导出的修改。项目文件不包含字幕。`,
       );
     }
     expect(t("quitGuard.open.title")).toBe("打开其他项目？");
@@ -1048,7 +1048,7 @@ describe("quit guard catalog messages", () => {
     expect(t("quitGuard.project.noFile")).toBe("项目没有文件，因此其片段尚未保存。");
     expect(t("quitGuard.clear.projectCloses")).toBe("清空时间轴会关闭项目。");
     expect(t("quitGuard.clear.undoKeepsNoFile")).toBe(
-      "撤销可以恢复视频和片段，但不能恢复项目文件。",
+      "撤销可以恢复素材和片段，但不能恢复项目文件。",
     );
     expect(t("quitGuard.save")).toBe("保存");
     expect(t("quitGuard.dontSave")).toBe("不保存");

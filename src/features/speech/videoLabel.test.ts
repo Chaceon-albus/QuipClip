@@ -137,7 +137,7 @@ describe("the text of a label", () => {
     expect(textsOf(zhCN, labels)).toEqual([
       "a.mp4",
       "a.mp4（day 1）",
-      "a.mp4（第 3 个视频，day 1）",
+      "a.mp4（第 3 个素材，day 1）",
     ]);
   });
 

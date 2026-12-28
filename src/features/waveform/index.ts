@@ -14,4 +14,5 @@ export * from "./geometry";
 export * from "./envelopeRender";
 export * from "./store";
 export * from "./controller";
+export * from "./autoStart";
 export * from "./menuAction";

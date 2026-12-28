@@ -590,28 +590,28 @@ describe("the catalog messages of the project dialog", () => {
     const projectTexts = [
       [
         "projectOpen.reason.fact.videoStreamIndex",
-        "The video stream of the file has another index than the project says.",
-        "该文件视频流的索引与项目记录的索引不同。",
+        "The stream that the project uses has another index in the file.",
+        "项目所用的流在该文件中的索引与项目记录的索引不同。",
       ],
       [
         "projectOpen.reason.fact.videoTimeBase",
-        "The video stream of the file has another time base than the project says.",
-        "该文件视频流的时间基与项目记录的时间基不同。",
+        "The file has another time base than the project says.",
+        "该文件的时间基与项目记录的时间基不同。",
       ],
       [
         "projectOpen.reason.fact.videoStartPts",
-        "The video of the file starts at another time than the project says.",
-        "该文件视频的开始时间与项目记录的开始时间不同。",
+        "The file starts at another time than the project says.",
+        "该文件的开始时间与项目记录的开始时间不同。",
       ],
       [
         "projectOpen.reason.fact.videoEndPts",
-        "The video of the file ends at another time than the project says.",
-        "该文件视频的结束时间与项目记录的结束时间不同。",
+        "The file ends at another time than the project says.",
+        "该文件的结束时间与项目记录的结束时间不同。",
       ],
       [
         "projectOpen.error.entriesDiffer",
-        "The project lists the same video file two times with different information, so QuipClip did not open it.",
-        "项目两次列出同一个视频文件，但两处信息不同，因此未打开项目。",
+        "The project lists the same source file two times with different information, so QuipClip did not open it.",
+        "项目两次列出同一个源文件，但两处信息不同，因此未打开项目。",
       ],
     ] as const;
     for (const [key, en, zh] of projectTexts) {

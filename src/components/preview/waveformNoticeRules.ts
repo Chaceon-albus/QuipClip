@@ -1,16 +1,21 @@
 /**
  * The notices of the audio envelope (ADR 056) in the notification area of the preview.
  *
- * - A job that reads the file shows a warning: the read competes with the reads of the preview,
- *   so the preview can stutter until the job ends. A cache hit reads no file, so it shows none,
- *   and the notice waits for the reply of the start, which says which of the two the job is.
+ * - A job that reads the file of a video shows a warning: the read competes with the reads of the
+ *   preview, so the preview can stutter until the job ends. A cache hit reads no file, so it shows
+ *   none, and the notice waits for the reply of the start, which says which of the two the job is.
+ *   The job of an audio source shows none, because its player reads seconds ahead (ADR 109).
  * - A job that failed shows an error. A refusal of the start is a failure too.
+ *
+ * A source shows no notice after it left the media store, as at the open of another project. Its job
+ * can still run until Rust sends the end.
  *
  * The user can close each notice. A new job of the source shows its notices again.
  *
  * The module has no React, DOM or store dependency, so the tests need no document.
  */
 
+import type { ImportMediaResult } from "@/features/media";
 import type { WaveformErrorCode, WaveformState } from "@/features/waveform";
 
 /** The catalog keys of the error notice. Each is a whole sentence (ADR 011). */
@@ -43,6 +48,16 @@ export type WaveformNotice =
       readonly detail: string | null;
     };
 
+/** What the notices read of the sources that the media store has, by source id. */
+export type WaveformNoticeSources = Readonly<
+  Record<
+    string,
+    Pick<ImportMediaResult, "fileName"> & {
+      readonly probe: Pick<ImportMediaResult["probe"], "audioOnly">;
+    }
+  >
+>;
+
 /** The message of the error notice for a code. */
 export function waveformErrorKey(code: WaveformErrorCode | null): WaveformErrorKey {
   switch (code) {
@@ -63,25 +78,26 @@ export function waveformErrorKey(code: WaveformErrorCode | null): WaveformErrorK
   }
 }
 
-/**
- * The notices to show, the running job first.
- *
- * @param fileName The file name of a source, for the message.
- */
+/** The notices to show, the running job first. `media` has the sources of the media store. */
 export function resolveWaveformNotices(
   state: WaveformState,
-  fileName: (sourceId: string) => string,
+  media: WaveformNoticeSources,
 ): WaveformNotice[] {
   const notices: WaveformNotice[] = [];
   for (const [sourceId, source] of Object.entries(state.sources)) {
-    if (source.noticeDismissed) {
+    const file = media[sourceId];
+    if (file === undefined || source.noticeDismissed) {
       continue;
     }
-    if (source.phase === "running" && source.cached === false) {
+    if (
+      source.phase === "running" &&
+      source.cached === false &&
+      file.probe.audioOnly !== true
+    ) {
       notices.unshift({
         kind: "waveform",
         sourceId,
-        name: fileName(sourceId),
+        name: file.fileName,
         percent:
           source.progress === null
             ? null
@@ -91,7 +107,7 @@ export function resolveWaveformNotices(
       notices.push({
         kind: "waveformError",
         sourceId,
-        name: fileName(sourceId),
+        name: file.fileName,
         messageKey: waveformErrorKey(source.errorCode),
         detail: source.errorDetail,
       });

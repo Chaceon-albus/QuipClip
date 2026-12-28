@@ -297,7 +297,10 @@ describe("the frame gate and the match together, as the badges run them", () => 
 describe("describeBoundaryBadges", () => {
   it("gives one line for each boundary, with the segment number", () => {
     expect(
-      describeBoundaryBadges({ outNumbers: [1], inNumbers: [2, 3], pendingIn: true }),
+      describeBoundaryBadges(
+        { outNumbers: [1], inNumbers: [2, 3], pendingIn: true },
+        false,
+      ),
     ).toStrictEqual({
       out: [{ key: "preview.boundaryBadge.outOfSegment", values: { index: 1 } }],
       in: [
@@ -308,10 +311,24 @@ describe("describeBoundaryBadges", () => {
     });
   });
 
-  it("gives no line to a badge that does not show", () => {
+  it("names no frame in an audio source (ADR 109)", () => {
     expect(
-      describeBoundaryBadges({ outNumbers: [4], inNumbers: [], pendingIn: false }).in,
-    ).toStrictEqual([]);
+      describeBoundaryBadges(
+        { outNumbers: [1], inNumbers: [2], pendingIn: true },
+        true,
+      ),
+    ).toStrictEqual({
+      out: [{ key: "preview.boundaryBadge.audio.outOfSegment", values: { index: 1 } }],
+      in: [
+        { key: "preview.boundaryBadge.audio.inOfSegment", values: { index: 2 } },
+        { key: "preview.boundaryBadge.audio.inPending" },
+      ],
+    });
+  });
+
+  it("gives no line to a badge that does not show", () => {
+    const badges = { outNumbers: [4], inNumbers: [], pendingIn: false };
+    expect(describeBoundaryBadges(badges, false).in).toStrictEqual([]);
   });
 });
 
@@ -322,6 +339,17 @@ describe("the catalog text of the badges", () => {
     expect(zhCN.preview.boundaryBadge.outOfSegment).toContain("{{index}}");
     expect(zhCN.preview.boundaryBadge.outOfSegment).toContain("不在片段内");
     expect(zhCN.preview.boundaryBadge.inOfSegment).toContain("{{index}}");
+  });
+
+  it("says the same of the Out point of an audio source, without a frame", () => {
+    expect(en.preview.boundaryBadge.audio.outOfSegment).toContain("not in the segment");
+    expect(zhCN.preview.boundaryBadge.audio.outOfSegment).toContain("不在片段内");
+    for (const text of Object.values(en.preview.boundaryBadge.audio)) {
+      expect(text).not.toMatch(/frame/i);
+    }
+    for (const text of Object.values(zhCN.preview.boundaryBadge.audio)) {
+      expect(text).not.toContain("帧");
+    }
   });
 
   it("uses the terms of the transport bar in Chinese", () => {

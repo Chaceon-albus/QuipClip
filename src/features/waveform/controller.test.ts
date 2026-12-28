@@ -471,7 +471,7 @@ describe("createWaveformController", () => {
       message(0, chunkBytes(0, [1, 2]));
       expect(data.get("s1")).toBeDefined();
 
-      controller.streamChanged("s1");
+      controller.discard("s1");
       await flush();
       // The envelope of the old stream goes, and Rust gets the cancel of the job.
       expect(data.get("s1")).toBeUndefined();
@@ -499,7 +499,7 @@ describe("createWaveformController", () => {
       controller.show("s1");
       // A cache hit can send its data before the reply of the start.
       message(0, chunkBytes(0, [1, 2]));
-      controller.streamChanged("s1");
+      controller.discard("s1");
       await flush();
       expect(data.get("s1")).toBeUndefined();
       // No job id yet: the client keeps the cancel until the reply names the job.
@@ -524,14 +524,14 @@ describe("createWaveformController", () => {
     it("shows no envelope and no failure for the end of a job of the old stream", () => {
       const { controller, data, job, source } = setup();
       controller.show("s1");
-      controller.streamChanged("s1");
+      controller.discard("s1");
       job(0).handlers.onChunk(chunk(0, [1, 2]));
       job(0).handlers.onEnd(end());
       expect(source().phase).toBe("idle");
       expect(data.get("s1")).toBeUndefined();
 
       controller.show("s2");
-      controller.streamChanged("s2");
+      controller.discard("s2");
       job(1).handlers.onEnd(end({ status: "failed", code: "decodeFailed" }));
       expect(source("s2").phase).toBe("idle");
       expect(source("s2").errorCode).toBeNull();
@@ -544,18 +544,18 @@ describe("createWaveformController", () => {
       job(0).handlers.onEnd(end());
       expect(source().phase).toBe("ready");
 
-      controller.streamChanged("s1");
+      controller.discard("s1");
       expect(source().phase).toBe("idle");
       expect(data.get("s1")).toBeUndefined();
       // A source with no envelope stays as it is.
-      controller.streamChanged("s2");
+      controller.discard("s2");
       expect(source("s2").phase).toBe("idle");
     });
 
     it("does not touch the job of another source", () => {
       const { controller, job, source } = setup();
       controller.show("s1");
-      controller.streamChanged("s2");
+      controller.discard("s2");
       expect(job(0).close).not.toHaveBeenCalled();
       expect(source().phase).toBe("running");
     });

@@ -239,19 +239,19 @@ describe("the text of the Autosaves dialog (ADR 089, ADR 011)", () => {
       expect(sources).toBeTruthy();
       return translate(sources?.key ?? "", sources?.values);
     };
-    expect(sourcesIn(en, "en", ["/v/a.mp4"])).toBe("1 video: a.mp4");
-    expect(sourcesIn(zh, "zh-CN", ["/v/a.mp4"])).toBe("1 个视频：a.mp4");
+    expect(sourcesIn(en, "en", ["/v/a.mp4"])).toBe("1 file: a.mp4");
+    expect(sourcesIn(zh, "zh-CN", ["/v/a.mp4"])).toBe("1 个文件：a.mp4");
     expect(sourcesIn(en, "en", ["/v/a.mp4", "C:\\v\\b.flv"])).toBe(
-      "2 videos: a.mp4 and b.flv",
+      "2 files: a.mp4 and b.flv",
     );
     expect(sourcesIn(zh, "zh-CN", ["/v/a.mp4", "C:\\v\\b.flv"])).toBe(
-      "2 个视频：a.mp4和b.flv",
+      "2 个文件：a.mp4和b.flv",
     );
     expect(sourcesIn(en, "en", ["/v/a.mp4", "/v/b.flv", "/v/c.mp4"])).toBe(
-      "3 videos: a.mp4, b.flv, and c.mp4",
+      "3 files: a.mp4, b.flv, and c.mp4",
     );
     expect(sourcesIn(zh, "zh-CN", ["/v/a.mp4", "/v/b.flv", "/v/c.mp4"])).toBe(
-      "3 个视频：a.mp4、b.flv和c.mp4",
+      "3 个文件：a.mp4、b.flv和c.mp4",
     );
 
     expect(en("autosaves.restore")).toBe("Restore");

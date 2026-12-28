@@ -88,10 +88,15 @@ export const zhCN: TranslationCatalog = {
       inOfSegment: "此帧是片段 {{index}} 的入点，即片段的第一帧。",
       inPending: "此帧是待定的入点。请标记出点以生成片段。",
       outOfSegment: "此帧是片段 {{index}} 的出点，即片段后的第一帧。此帧不在片段内。",
+      audio: {
+        inOfSegment: "播放头位于片段 {{index}} 的入点。片段从此处开始。",
+        inPending: "播放头位于待定的入点。请标记出点以生成片段。",
+        outOfSegment: "播放头位于片段 {{index}} 的出点。出点不在片段内。",
+      },
     },
     regionLabel: "预览",
     decodeFailure: {
-      title: "无法预览此视频",
+      title: "无法预览此文件",
       unsupportedCodec: {
         full: "系统播放器不支持 <mono>{{codec}} {{profile}}</mono>（<mono>{{pixelFormat}}</mono>）。",
         noProfile:
@@ -109,7 +114,7 @@ export const zhCN: TranslationCatalog = {
       },
       unsupportedContainer: "系统播放器无法打开 <mono>{{container}}</mono> 文件。",
       readFailed: "QuipClip 无法读取此文件。",
-      ffmpegMissing: "QuipClip 无法找到预览此视频所需的 FFmpeg。",
+      ffmpegMissing: "QuipClip 无法找到预览此文件所需的 FFmpeg。",
       hint: {
         installHevc:
           "从 Microsoft Store 安装“HEVC 视频扩展”，然后重新启动 QuipClip 并再次打开此文件。",
@@ -153,9 +158,9 @@ export const zhCN: TranslationCatalog = {
       },
     },
     importError: {
-      title: "无法打开此视频",
+      title: "无法打开此文件",
       ffmpegHint:
-        "请安装 FFmpeg，或在“设置 > FFmpeg”中设置其位置，然后点击“选择其他文件”重新选择该视频。",
+        "请安装 FFmpeg，或在“设置 > FFmpeg”中设置其位置，然后点击“选择其他文件”重新选择该文件。",
       chooseAnother: "选择其他文件…",
       openSettings: "打开设置…",
       details: {
@@ -187,7 +192,7 @@ export const zhCN: TranslationCatalog = {
       confirm: "清空",
       saveTitle: "是否在清空时间轴前保存项目？",
       projectCloses: "清空时间轴会关闭项目。",
-      undoKeepsNoFile: "撤销可以恢复视频和片段，但不能恢复项目文件。",
+      undoKeepsNoFile: "撤销可以恢复素材和片段，但不能恢复项目文件。",
     },
     project: {
       file: "“{{name}}”有未保存的更改。",
@@ -208,9 +213,9 @@ export const zhCN: TranslationCatalog = {
     dontSave: "不保存",
     loss: {
       // Chinese selects the `other` plural category for every count, so it has no `_one` form.
-      subtitles_other: "{{count}} 个视频的字幕有未导出的修改。",
+      subtitles_other: "{{count}} 个文件的字幕有未导出的修改。",
       subtitlesNotInProject_other:
-        "{{count}} 个视频的字幕有未导出的修改。项目文件不包含字幕。",
+        "{{count}} 个文件的字幕有未导出的修改。项目文件不包含字幕。",
       export: "导出将停止。",
       queued_other: "队列中的 {{count}} 个导出将不会开始。",
       preset: "对“{{name}}”的未保存更改将丢失。",
@@ -240,6 +245,8 @@ export const zhCN: TranslationCatalog = {
       playJoinsHint: "按住 Shift 点击只预览拼接处。",
       previousStep: "后退一帧",
       nextStep: "前进一帧",
+      previousAudioStep: "后退一步",
+      nextAudioStep: "前进一步",
       mute: "静音",
       volume: "预览音量",
       exportFrame: "导出帧",
@@ -298,7 +305,7 @@ export const zhCN: TranslationCatalog = {
     playhead: "播放头",
     seekSlider: "时间轴定位",
     clip: {
-      menu: "视频“{{name}}”",
+      menu: "素材“{{name}}”",
       showWaveform: "显示波形",
       cancelWaveform: "取消波形计算",
       hideWaveform: "隐藏波形",
@@ -310,9 +317,9 @@ export const zhCN: TranslationCatalog = {
       audioTrackUnknownCodec: "未知编解码器",
       audioTrackPreviewNote: "预览播放的音轨可能与导出使用的音轨不同。",
       recognizeSpeech: "识别语音…",
-      moveLeft: "左移该视频",
-      moveRight: "右移该视频",
-      remove: "移除该视频",
+      moveLeft: "左移该素材",
+      moveRight: "右移该素材",
+      remove: "移除该素材",
       clear: "清空时间轴",
     },
     segmentList: "时间轴片段",
@@ -322,8 +329,7 @@ export const zhCN: TranslationCatalog = {
     segmentNamed: "片段 {{index}}：{{name}}",
     segmentLabelNamed:
       "片段 {{index}}：{{name}}，入点 {{inTime}}，出点 {{outTime}}，时长 {{duration}}",
-    segmentDescription:
-      "导出顺序：第 {{order}} 个，共 {{total}} 个。出点是片段后的第一帧。",
+    segmentDescription: "导出顺序：第 {{order}} 个，共 {{total}} 个。出点不在片段内。",
     segmentTooltip: {
       exportOrder: "导出顺序：第 {{order}} 个，共 {{total}} 个",
       in: "入点",
@@ -401,7 +407,7 @@ export const zhCN: TranslationCatalog = {
     commandExecutionFailed: "无法运行媒体导入命令。",
     dialogFailed: "无法打开文件选择对话框。",
     sourceExtentUnknown:
-      "无法确定此视频的时长，因此不能把它放在时间轴上另一个视频的旁边。",
+      "无法把此文件放在时间轴上其他素材的旁边：无法确定此文件的时长，或者一条时间轴无法同时容纳这些文件。",
     projectNotAlone: "项目文件只能单独打开，因此未打开任何文件。",
     unknown: "导入媒体时发生未知错误。",
   },
@@ -1007,7 +1013,7 @@ export const zhCN: TranslationCatalog = {
     unknown: "处理设置时发生未知错误。",
   },
   export: {
-    title: "导出视频",
+    title: "导出",
     setup: {
       // Chinese selects the `other` plural category for every count, so it has no `_one` form.
       summary_other: "从 {{fileName}} 导出 {{count}} 个片段 · 总时长 {{duration}}",
@@ -1087,7 +1093,7 @@ export const zhCN: TranslationCatalog = {
       folderAndElapsed: "位于 {{folder}} · 用时 {{elapsed}}",
     },
     sourceChanged: {
-      title: "导出已更改的视频？",
+      title: "导出已更改的文件？",
     },
     action: {
       chooseDestination: "导出…",
@@ -1153,12 +1159,12 @@ export const zhCN: TranslationCatalog = {
     invalidSegmentCount: "导出请求给出的片段数量有误。",
     invalidSegment: "一个或多个导出片段的入点或出点无效。",
     sourcePathInvalid: "源文件路径无效。",
-    sourceNotFound: "未找到源视频文件。",
+    sourceNotFound: "未找到源文件。",
     sourceNotFile: "所选源路径不是常规文件。",
     sourceRevisionMismatch:
-      "打开之后，磁盘上的视频文件已更改，因此导出已停止。已标记的片段可能不再指向相同的帧。",
+      "打开之后，磁盘上的源文件已更改，因此导出已停止。已标记的片段可能不再对应相同的内容。",
     audioStreamChanged:
-      "为视频文件选择的音轨已不在该文件中，或在打开文件后已更改，因此导出已停止。请重新导入该文件。之后如果其视频的菜单中有“音轨”，请重新选择音轨。",
+      "为源文件选择的音轨已不在该文件中，或在打开文件后已更改，因此导出已停止。请重新导入该文件。之后如果其素材的菜单中有“音轨”，请重新选择音轨。",
     sourceKindChanged:
       "打开之后，磁盘上的一个源文件从视频文件变成了音频文件，或从音频文件变成了视频文件，因此导出已停止。一个项目不能同时包含这两种文件。请恢复原来的文件。如需使用新文件，请先将其重命名，再选择“清空时间轴”，然后导入该文件。",
     outputPathInvalid: "导出目标路径无效。",
@@ -1168,16 +1174,16 @@ export const zhCN: TranslationCatalog = {
     outputReadOnly: "目标文件为只读。请解除只读保护，或导出为其他文件名。",
     sourceFrameRateUnknown: "无法确定源视频的帧率。",
     sourceAudioRateUnknown: "无法确定源音频的采样率，因此无法精确剪切音频。",
-    sourceHasNoAudio: "源视频没有音频，因此无法导出其音频。",
+    sourceHasNoAudio: "标记的片段中没有音频，因此无法导出音频。",
     audioGapTooLong:
-      "标记的片段中，源音频有过多较长的中断。请移除或缩短一些片段，或只导出视频。",
+      "标记的片段中，源音频有过多较长的中断。请移除或缩短一些片段。如果源文件有视频，也可以只导出视频。",
     encoderUnavailable: "当前系统缺少所需的编码器。",
     ffmpegSpawnFailed: "无法启动 FFmpeg 进程。",
-    ffmpegProcessFailed: "FFmpeg 在视频导出期间失败。",
+    ffmpegProcessFailed: "FFmpeg 在导出期间失败。",
     frameCountMismatch: "导出的视频帧数不正确，因此未保存输出文件。",
     audioDurationMismatch: "导出的音频时长不正确，因此未保存输出文件。",
     outputStreamsMismatch: "导出的文件不包含预期的流，因此未保存输出文件。",
-    outputRenameFailed: "无法将完成的视频保存到目标路径。",
+    outputRenameFailed: "无法将完成的文件保存到目标路径。",
     canceled: "导出已停止。",
     commandExecutionFailed: "无法运行导出命令。",
     exportQueueClosed: "QuipClip 正在退出，因此未开始导出。",
@@ -1185,9 +1191,9 @@ export const zhCN: TranslationCatalog = {
     graphFileUnsupported:
       "此 FFmpeg 版本无法从文件读取滤镜图。请安装其他 FFmpeg 版本。",
     audioFormatChangeUnsupported:
-      "标记的片段内或附近的音频格式有变化。导出这样的音频需要 FFmpeg 7.1 或更高版本。请在“设置”中更新 FFmpeg，或只导出视频。",
+      "标记的片段内或附近的音频格式有变化。导出这样的音频需要 FFmpeg 7.1 或更高版本。请在“设置”中更新 FFmpeg。如果源文件有视频，也可以只导出视频。",
     pictureFormatChangeUnsupported:
-      "源视频中的画面格式或尺寸有变化。此 FFmpeg 版本合并已标记的片段时可能一直等待，因此 QuipClip 没有开始导出。请尝试逐个导出这些片段。如果某个片段跨越多个视频，请改为在每个视频中分别标记片段。",
+      "源视频中的画面格式或尺寸有变化。此 FFmpeg 版本合并已标记的片段时可能一直等待，因此 QuipClip 没有开始导出。请尝试逐个导出这些片段。如果某个片段跨越多个素材，请改为在每个素材中分别标记片段。",
     piecesOutOfOrder: "片段与其在源中的顺序相差太大。",
     piecesOutOfOrderLimit:
       "片段与其在源中的顺序相差太大。一次导出最多读取 {{limit}} 组按源内顺序排列的部分。请让片段更接近源内的顺序，或分成两次或更多次导出。",
@@ -1196,7 +1202,7 @@ export const zhCN: TranslationCatalog = {
       "此导出使用的源文件过多。一次导出最多使用 {{limit}} 个源文件。请将片段分成两次或更多次导出。",
     dialogFailed: "无法打开导出保存对话框。",
     sourceRevisionChanged:
-      "打开之后，磁盘上的视频文件已更改。已标记的片段可能不再指向相同的帧。",
+      "打开之后，磁盘上的源文件已更改。已标记的片段可能不再对应相同的内容。",
     unknown: "导出过程中发生未知错误。",
   },
   loudnessError: {
@@ -1214,7 +1220,7 @@ export const zhCN: TranslationCatalog = {
     preparationTimedOut:
       "无法在限定时间内完成测量准备。某个驱动器或共享位置可能没有响应。",
     audioStreamChanged:
-      "为视频文件选择的音轨已不在该文件中，或在打开文件后已更改。请重新导入该文件。之后如果其视频的菜单中有“音轨”，请重新选择音轨。",
+      "为源文件选择的音轨已不在该文件中，或在打开文件后已更改。请重新导入该文件。之后如果其素材的菜单中有“音轨”，请重新选择音轨。",
     sourceKindChanged:
       "打开之后，磁盘上的一个源文件从视频文件变成了音频文件，或从音频文件变成了视频文件。一个项目不能同时包含这两种文件。请恢复原来的文件。如需使用新文件，请先将其重命名，再选择“清空时间轴”，然后导入该文件。",
   },
@@ -1255,10 +1261,10 @@ export const zhCN: TranslationCatalog = {
       show: "显示详细信息",
       hide: "隐藏详细信息",
     },
-    noClip: "时间轴上没有视频，因此没有可保存的内容。",
+    noClip: "时间轴上没有素材，因此没有可保存的内容。",
     dialogFailed: "无法打开保存对话框。",
     invalidName: "项目文件的名称必须以 .qcproj 结尾。",
-    missingSource: "缺少时间轴上某个视频文件的信息，因此未保存项目。",
+    missingSource: "缺少时间轴上某个源文件的信息，因此未保存项目。",
     documentRefused: "项目文件无法记录当前形式的时间轴，因此未保存项目。",
     clipExtentUnknown:
       "无法从文件中读取“{{fileName}}”的时长。只有当时间轴上仅有这一段视频时，项目文件才能记录它，因此未保存项目。",
@@ -1297,8 +1303,8 @@ export const zhCN: TranslationCatalog = {
     checking: "正在检查第 {{current}} 个文件（共 {{total}} 个）：“{{name}}”",
     checkingAgain: "正在再次检查第 {{current}} 个文件（共 {{total}} 个）：“{{name}}”",
     locateIntro:
-      "项目中的部分视频文件未找到或无法使用。请逐个定位这些文件，然后点击“打开”。",
-    locateIntroAllFound: "项目的视频文件均已找到。请点击“打开”。",
+      "项目中的部分源文件未找到或无法使用。请逐个定位这些文件，然后点击“打开”。",
+    locateIntroAllFound: "项目的源文件均已找到。请点击“打开”。",
     locate: "定位…",
     open: "打开",
     details: {
@@ -1316,10 +1322,10 @@ export const zhCN: TranslationCatalog = {
       changed: "这不是项目保存时的那个文件：该文件已更改，或者是另一个文件。",
       unusable: "无法使用该文件。",
       fact: {
-        videoStreamIndex: "该文件视频流的索引与项目记录的索引不同。",
-        videoTimeBase: "该文件视频流的时间基与项目记录的时间基不同。",
-        videoStartPts: "该文件视频的开始时间与项目记录的开始时间不同。",
-        videoEndPts: "该文件视频的结束时间与项目记录的结束时间不同。",
+        videoStreamIndex: "项目所用的流在该文件中的索引与项目记录的索引不同。",
+        videoTimeBase: "该文件的时间基与项目记录的时间基不同。",
+        videoStartPts: "该文件的开始时间与项目记录的开始时间不同。",
+        videoEndPts: "该文件的结束时间与项目记录的结束时间不同。",
         audioStream: "该文件中没有项目所用的音轨。",
       },
     },
@@ -1336,23 +1342,23 @@ export const zhCN: TranslationCatalog = {
         unknown: "打开项目时发生未知错误。",
       },
       document: {
-        duplicateSource: "项目文件中有两个视频文件使用相同的标识符。",
-        duplicateClip: "项目文件中，时间轴上有两个视频使用相同的标识符。",
-        unknownSource: "项目文件中，时间轴上的某个视频引用了项目文件未列出的文件。",
+        duplicateSource: "项目文件中有两个源文件使用相同的标识符。",
+        duplicateClip: "项目文件中，时间轴上有两个素材使用相同的标识符。",
+        unknownSource: "项目文件中，时间轴上的某个素材引用了项目文件未列出的文件。",
         clipExtentUnknown:
-          "项目文件中有一个没有时长的视频与其他视频相邻，因此无法在时间轴上放置这些视频。",
-        layoutFailed: "无法将项目文件中的视频放置在同一条时间轴上。",
+          "项目文件中有一个没有时长的素材与其他素材相邻，因此无法在时间轴上放置这些素材。",
+        layoutFailed: "无法将项目文件中的素材放置在同一条时间轴上。",
         duplicateSegment: "项目文件中有两个片段使用相同的标识符。",
         invalidSegmentName: "项目文件中有 QuipClip 不接受的片段名称。",
         invalidSegment: "项目文件中有不符合时间轴规则的片段。",
       },
       sequence: {
         clipExtentUnknown:
-          "当前无法读取项目中某个视频文件的时长，因此无法在时间轴上放置这些视频。",
-        layoutFailed: "按当前的读取结果，无法将项目的视频文件放置在同一条时间轴上。",
-        invalidSegment: "按视频文件当前的读取结果，项目中的某个片段不再适用。",
+          "当前无法读取项目中某个源文件的时长，因此无法在时间轴上放置这些素材。",
+        layoutFailed: "按当前的读取结果，无法将项目的源文件放置在同一条时间轴上。",
+        invalidSegment: "按源文件当前的读取结果，项目中的某个片段不再适用。",
       },
-      entriesDiffer: "项目两次列出同一个视频文件，但两处信息不同，因此未打开项目。",
+      entriesDiffer: "项目两次列出同一个源文件，但两处信息不同，因此未打开项目。",
       autosave: {
         notFound: "未找到自动保存。",
         readFailed: "无法读取自动保存。",
@@ -1368,7 +1374,7 @@ export const zhCN: TranslationCatalog = {
   },
   matchPrompt: {
     title: "是否继续之前的工作？",
-    intro: "以下自动保存的工作使用了您导入的一个或多个视频。请选择要继续的工作。",
+    intro: "以下自动保存的工作使用了您导入的一个或多个文件。请选择要继续的工作。",
     list: "自动保存",
     noFile: "没有文件的项目",
     savedAt: "自动保存于：{{time}}",
@@ -1388,7 +1394,7 @@ export const zhCN: TranslationCatalog = {
     savedAt: "自动保存于：{{time}}",
     // Chinese selects the `other` plural category for every count, so it has no `_one` form.
     segments_other: "{{count}} 个片段",
-    sources_other: "{{count}} 个视频：{{names}}",
+    sources_other: "{{count}} 个文件：{{names}}",
     restore: "恢复",
     delete: "删除",
     deleteConfirm: {
@@ -1401,8 +1407,8 @@ export const zhCN: TranslationCatalog = {
   },
   speechRecognition: {
     title: "识别语音",
-    description: "QuipClip 识别整个视频中的语音。",
-    video: "视频",
+    description: "QuipClip 识别当前音轨中从素材开头到结尾的语音。",
+    video: "文件",
     engine: "引擎",
     duration: "时长",
     language: "语言",
@@ -1413,9 +1419,9 @@ export const zhCN: TranslationCatalog = {
     },
     downloadNote:
       "如果尚未安装此语言的语音资源，macOS 会先下载这些资源。这可能需要一些时间。",
-    replaceNote_zero: "此视频已有一份不含字幕的结果。重新识别会替换该结果。",
+    replaceNote_zero: "此文件已有一份不含字幕的结果。重新识别会替换该结果。",
     // Chinese selects the `other` plural category for every count, so it has no `_one` form.
-    replaceNote_other: "此视频已有 {{count}} 条字幕。识别完成后会替换这些字幕。",
+    replaceNote_other: "此文件已有 {{count}} 条字幕。识别完成后会替换这些字幕。",
     replaceChangesNote: "现有字幕有未导出的修改。",
     recognize: "识别",
     checkingAudio: "正在检查音频（{{percent}}）…",
@@ -1434,7 +1440,7 @@ export const zhCN: TranslationCatalog = {
       hide: "隐藏详细信息",
     },
     block: {
-      noLength: "QuipClip 无法确定此视频的长度，因此无法识别其中的语音。",
+      noLength: "QuipClip 无法确定此文件的长度，因此无法识别其中的语音。",
       noModel:
         "QuipClip 需要 Fun-ASR-Nano 模型才能识别语音。请在“设置”的“语音”标签页中下载该模型。",
     },
@@ -1443,31 +1449,31 @@ export const zhCN: TranslationCatalog = {
     title: "保存字幕",
     description: "QuipClip 将字幕保存为 SubRip（.srt）文件。",
     forms: "要保存的字幕",
-    video: "视频",
+    video: "文件",
     preparing: "正在准备字幕…",
     editedVideo: {
       name: "成片",
-      description: "只包含已标记片段中的字幕，时间对应导出的视频。",
+      description: "只包含已标记片段中的字幕，时间对应导出的成片。",
       // Chinese selects the `other` plural category for every count, so it has no `_one` form.
-      videosWithoutSubtitles_other: "已标记片段中有 {{count}} 个视频没有字幕。",
+      videosWithoutSubtitles_other: "已标记片段中有 {{count}} 个文件没有字幕。",
       block: {
         noSegments: "没有标记用于导出的片段。",
         loadingSettings: "正在读取设置…",
         settingsFailed: "无法读取设置文件。请打开“设置”修复或重置设置文件。",
         noPreset:
-          "QuipClip 没有可用的导出预设。计算导出视频的时间需要导出预设。请在“设置”的“导出预设”标签页中添加预设。",
-        noScope: "QuipClip 当前无法计算导出视频的时间。",
+          "QuipClip 没有可用的导出预设。计算成片的时间需要导出预设。请在“设置”的“导出预设”标签页中添加预设。",
+        noScope: "QuipClip 当前无法计算成片的时间。",
         noSubtitles: "已标记的片段中没有字幕。",
       },
     },
     originalVideo: {
-      name: "原视频",
-      description: "包含该视频的全部字幕，时间对应原视频。",
+      name: "原文件",
+      description: "包含该文件的全部字幕，时间对应原文件。",
     },
   },
   videoLabel: {
     folder: "{{name}}（{{folder}}）",
-    clip: "{{name}}（第 {{number}} 个视频，{{folder}}）",
+    clip: "{{name}}（第 {{number}} 个素材，{{folder}}）",
   },
   subtitlesWindow: {
     title: "字幕",
@@ -1480,24 +1486,24 @@ export const zhCN: TranslationCatalog = {
     export: "导出",
     exportMenu: {
       editedVideo: "成片（SRT）…",
-      originalVideoSrt: "原视频（SRT）…",
-      originalVideoJson: "原视频（JSON）…",
+      originalVideoSrt: "原文件（SRT）…",
+      originalVideoJson: "原文件（JSON）…",
     },
     empty: {
       noVideo: "时间轴上没有视频。请先打开视频。",
-      noSubtitles: "暂无字幕。请导入字幕文件，或在时间轴的视频菜单中选择“识别语音…”。",
+      noSubtitles: "暂无字幕。请导入字幕文件，或在时间轴的素材菜单中选择“识别语音…”。",
     },
     // Chinese selects the `other` plural category for every count, so it has no `_one` form.
     replace: {
       title: "替换字幕？",
       current_other: "“{{name}}”现有 {{count}} 条字幕。",
       changes: "这些字幕有未导出的修改。",
-      incoming: "导入文件“{{name}}”将替换该视频现有的全部字幕。此操作无法撤销。",
+      incoming: "导入文件“{{name}}”将替换现有的全部字幕。此操作无法撤销。",
       confirm: "替换",
     },
     notice: {
       imported_other: "已导入 {{count}} 条字幕。",
-      leftOut_other: "已略去 {{count}} 条结束时间不晚于视频首帧的字幕。",
+      leftOut_other: "已略去 {{count}} 条结束时间不晚于素材开头的字幕。",
       saved: "已将字幕保存为“{{name}}”。",
       dismiss: "关闭提示",
     },
@@ -1535,14 +1541,14 @@ export const zhCN: TranslationCatalog = {
     invalidResponse: "读取字幕文件的命令返回了无法识别的结果。",
     unknown: "读取字幕文件时发生未知错误。",
     block: {
-      recognitionRuns: "正在识别此视频的语音。请等待识别完成，或取消识别。",
+      recognitionRuns: "正在识别此文件的语音。请等待识别完成，或取消识别。",
       noStartPts: "QuipClip 无法确定此视频画面的开始时间，因此无法确定字幕的位置。",
-      noCueLeft: "没有可导入的字幕。所有字幕的结束时间都不晚于视频首帧。",
+      noCueLeft: "没有可导入的字幕。所有字幕的结束时间都不晚于素材开头。",
     },
   },
   subtitleVideoBlock: {
-    notOnTimeline: "该视频已不在时间轴上。",
-    noSubtitles: "该视频现在没有字幕。",
+    notOnTimeline: "该文件已不在时间轴上。",
+    noSubtitles: "该文件现在没有字幕。",
   },
   subtitleRequestError: {
     unsupportedTarget: "字幕窗口仅在 macOS 和 Windows 上可用。",
@@ -1563,20 +1569,20 @@ export const zhCN: TranslationCatalog = {
     busy: "主窗口现在无法修改字幕。请关闭其中打开的对话框或菜单，然后重试。",
   },
   pieceStartsError: {
-    invalidRequest: "计算导出视频时间的请求无效。",
+    invalidRequest: "计算成片时间的请求无效。",
     noAudio: "已标记的片段没有音频，因此无法计算字幕的时间。",
     preparationTimedOut:
-      "无法在限定时间内计算导出视频的时间。某个驱动器或共享位置可能没有响应。",
+      "无法在限定时间内计算成片的时间。某个驱动器或共享位置可能没有响应。",
     tooManySegments:
-      "已标记的片段共有超过 256 个部分，而一次导出最多拼接 256 个部分。跨越多个视频的片段在每个视频中各有一个部分。请移除或缩短一些片段。",
-    invalidSources: "计算导出视频时间的请求与其源文件不一致。",
-    invalidSegmentCount: "计算导出视频时间的请求给出的片段数量有误。",
-    invalidSegment: "无法计算已标记的片段在导出视频中的时间。",
-    commandExecutionFailed: "无法完成计算导出视频时间的命令。",
+      "已标记的片段共有超过 256 个部分，而一次导出最多拼接 256 个部分。跨越多个素材的片段在每个素材中各有一个部分。请移除或缩短一些片段。",
+    invalidSources: "计算成片时间的请求与其源文件不一致。",
+    invalidSegmentCount: "计算成片时间的请求给出的片段数量有误。",
+    invalidSegment: "无法计算已标记的片段在成片中的时间。",
+    commandExecutionFailed: "无法完成计算成片时间的命令。",
     piecesOutOfOrder:
-      "已标记的片段重复使用视频同一部分的次数过多，或其顺序与视频中的顺序相差太大。一次导出最多读取 83 组按源内顺序排列的部分。请移除或缩短一些片段。",
+      "已标记的片段重复使用源文件同一部分的次数过多，或其顺序与源文件中的顺序相差太大。一次导出最多读取 83 组按源内顺序排列的部分。请移除或缩短一些片段。",
     tooManySources: "已标记的片段使用的源文件过多。",
-    invalidResponse: "计算导出视频时间的命令返回了无法识别的结果。",
+    invalidResponse: "计算成片时间的命令返回了无法识别的结果。",
   },
   speechRecognitionError: {
     unsupportedTarget: "语音识别仅在 macOS 和 Windows 上可用。",
@@ -1589,15 +1595,15 @@ export const zhCN: TranslationCatalog = {
     preparationTimedOut:
       "无法在限定时间内完成识别准备。某个驱动器或共享位置可能没有响应。",
     sourceRevisionMismatch:
-      "打开之后，磁盘上的视频文件已更改，因此 QuipClip 未识别该视频。",
-    invalidSources: "语音识别请求与其视频文件不一致。",
-    noSegments: "语音识别请求未包含视频的任何部分。",
-    invalidSegmentCount: "语音识别请求给出的视频部分数量有误。",
-    tooManySegments: "语音识别请求将视频划分为超过 256 个部分。",
-    invalidSegment: "QuipClip 无法为语音识别准备此视频的音频。",
-    audioGapTooLong: "此视频的音频中有过多较长的中断。因此 QuipClip 无法识别此视频。",
+      "打开之后，磁盘上的源文件已更改，因此 QuipClip 未识别该文件。",
+    invalidSources: "语音识别请求与其源文件不一致。",
+    noSegments: "语音识别请求未包含文件的任何部分。",
+    invalidSegmentCount: "语音识别请求给出的文件部分数量有误。",
+    tooManySegments: "语音识别请求将文件划分为超过 256 个部分。",
+    invalidSegment: "QuipClip 无法为语音识别准备此文件的音频。",
+    audioGapTooLong: "此文件的音频中有过多较长的中断。因此 QuipClip 无法识别此文件。",
     audioFormatChangeUnsupported:
-      "此视频的音频格式有变化。识别这样的音频需要 FFmpeg 7.1 或更高版本。请在“设置”中更新 FFmpeg。",
+      "此文件的音频格式有变化。识别这样的音频需要 FFmpeg 7.1 或更高版本。请在“设置”中更新 FFmpeg。",
     ffmpegProcessFailed: "FFmpeg 在准备识别期间失败。",
     commandExecutionFailed: "QuipClip 无法运行语音识别。",
     workDirectoryUnavailable:

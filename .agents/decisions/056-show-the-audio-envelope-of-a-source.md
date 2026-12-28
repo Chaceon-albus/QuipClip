@@ -324,6 +324,8 @@ source (ADR 070). A change of that stream ends the job of the source, removes th
 that the timeline shows for it, and makes the page refuse each later message of that job. An
 FLV keeps its own mapping.
 
+(Changed on 2026-12-28.) The warning does not show for an audio source (ADR 109).
+
 ## Rejected alternatives
 
 - **A decode in the page.** The page cannot read the file, the web view cannot open FLV, and the

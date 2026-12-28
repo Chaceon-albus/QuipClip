@@ -290,19 +290,21 @@ impl Drop for Slot<'_> {
     }
 }
 
-/// Runs the job on the calling thread until it ends, sends its end message, and frees its slot
-/// in `jobs`.
+/// Runs the job on the calling thread until it ends, frees its slot in `jobs`, and then sends its
+/// end message: the page can start the next job as soon as it has that message (ADR 109).
 pub fn run(
     jobs: &WaveformJobs,
     handle: Arc<JobHandle>,
     request: JobRequest,
     sink: Arc<dyn WaveformSink>,
 ) {
-    let _slot = Slot {
-        jobs,
-        id: handle.id,
+    let message = {
+        let _slot = Slot {
+            jobs,
+            id: handle.id,
+        };
+        run_job(&handle, request, sink.as_ref())
     };
-    let message = run_job(&handle, request, sink.as_ref());
     sink.end(&message);
 }
 
@@ -1237,6 +1239,45 @@ mod tests {
         assert_eq!(recorder.end().status, EndStatus::Canceled);
         assert!(cache::read(&dir.path, &key(&path)).is_none());
         assert_eq!(jobs.running(), None);
+    }
+
+    /// Starts the next job when it gets the end of a job, as the page does (ADR 109).
+    struct NextStarter {
+        jobs: Arc<WaveformJobs>,
+        next: Mutex<Option<Result<u64, super::super::registry::Refusal>>>,
+    }
+
+    impl WaveformSink for NextStarter {
+        fn buckets(&self, _start: u64, _codes: &[u8]) -> bool {
+            true
+        }
+
+        fn progress(&self, _progress: &Progress) -> bool {
+            true
+        }
+
+        fn end(&self, _message: &EndMessage) {
+            *self.next.lock().unwrap() = Some(self.jobs.begin(2).map(|handle| handle.id));
+        }
+    }
+
+    #[test]
+    fn the_slot_is_free_when_the_page_gets_the_end() {
+        let dir = TestDirectory::new();
+        let path = dir.path.join("missing.mka");
+        std::fs::write(&path, b"x").unwrap();
+        let missing = dir.path.join("no-ffmpeg-here");
+        let jobs = Arc::new(WaveformJobs::default());
+        let handle = jobs.begin(1).unwrap();
+        let sink = Arc::new(NextStarter {
+            jobs: jobs.clone(),
+            next: Mutex::new(None),
+        });
+        let request = request(&missing, &path, false, &dir.path);
+        run(&jobs, handle, request, sink.clone());
+        let next = sink.next.lock().unwrap().take().expect("the job ended");
+        // The end of the first job does not free the slot of the next one.
+        assert_eq!(jobs.running(), Some(next.expect("the next job starts")));
     }
 
     #[test]

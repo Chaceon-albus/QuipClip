@@ -84,10 +84,10 @@ describe("presentMatchPrompt (ADR 089)", () => {
     expect(english.t("matchPrompt.title")).toBe("Continue earlier work?");
     expect(chinese.t("matchPrompt.title")).toBe("是否继续之前的工作？");
     expect(english.t("matchPrompt.intro")).toBe(
-      "The autosaved work below uses one or more of the videos that you imported. Select the work to continue.",
+      "The autosaved work below uses one or more of the files that you imported. Select the work to continue.",
     );
     expect(chinese.t("matchPrompt.intro")).toBe(
-      "以下自动保存的工作使用了您导入的一个或多个视频。请选择要继续的工作。",
+      "以下自动保存的工作使用了您导入的一个或多个文件。请选择要继续的工作。",
     );
     expect(english.t("matchPrompt.list")).toBe("Autosaves");
     expect(chinese.t("matchPrompt.list")).toBe("自动保存");

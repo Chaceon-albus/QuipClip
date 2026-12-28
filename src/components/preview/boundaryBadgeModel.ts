@@ -12,6 +12,9 @@
  * while that PTS names the frame on screen, that is, while the calibration is ready, a frame is
  * presented, no seek is pending, and playback is paused.
  *
+ * An audio source has steps in place of frames, and the player reports the PTS of the step on
+ * screen (ADR 109). So the test is the same, and the lines of the badges have a text of their own.
+ *
  * The functions return values and translation keys, and do not call the i18n runtime
  * (ADR 011).
  */
@@ -187,10 +190,17 @@ export function matchBoundaryBadges(
 export type BoundaryBadgeLine =
   | {
       readonly key:
-        "preview.boundaryBadge.inOfSegment" | "preview.boundaryBadge.outOfSegment";
+        | "preview.boundaryBadge.inOfSegment"
+        | "preview.boundaryBadge.outOfSegment"
+        | "preview.boundaryBadge.audio.inOfSegment"
+        | "preview.boundaryBadge.audio.outOfSegment";
       readonly values: { readonly index: number };
     }
-  | { readonly key: "preview.boundaryBadge.inPending"; readonly values?: undefined };
+  | {
+      readonly key:
+        "preview.boundaryBadge.inPending" | "preview.boundaryBadge.audio.inPending";
+      readonly values?: undefined;
+    };
 
 /** The description lines of the two badges. An empty list means that the badge does not show. */
 export interface BoundaryBadgeLines {
@@ -202,18 +212,32 @@ export interface BoundaryBadgeLines {
  * Returns the lines that describe each badge, for its tooltip and for assistive technology.
  * Each segment has one line, in export order. The pending In mark comes after the segments,
  * because it is not a segment yet.
+ *
+ * @param badges The boundaries from `matchBoundaryBadges`.
+ * @param isAudioSource True for a source with only audio (ADR 109).
  */
-export function describeBoundaryBadges(badges: BoundaryBadges): BoundaryBadgeLines {
+export function describeBoundaryBadges(
+  badges: BoundaryBadges,
+  isAudioSource: boolean,
+): BoundaryBadgeLines {
   const inLines: BoundaryBadgeLine[] = badges.inNumbers.map((number) => ({
-    key: "preview.boundaryBadge.inOfSegment",
+    key: isAudioSource
+      ? "preview.boundaryBadge.audio.inOfSegment"
+      : "preview.boundaryBadge.inOfSegment",
     values: { index: number },
   }));
   if (badges.pendingIn) {
-    inLines.push({ key: "preview.boundaryBadge.inPending" });
+    inLines.push({
+      key: isAudioSource
+        ? "preview.boundaryBadge.audio.inPending"
+        : "preview.boundaryBadge.inPending",
+    });
   }
   return {
     out: badges.outNumbers.map((number) => ({
-      key: "preview.boundaryBadge.outOfSegment",
+      key: isAudioSource
+        ? "preview.boundaryBadge.audio.outOfSegment"
+        : "preview.boundaryBadge.outOfSegment",
       values: { index: number },
     })),
     in: inLines,

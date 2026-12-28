@@ -20,6 +20,7 @@ import {
   type BoundaryBadgeLine,
 } from "./boundaryBadgeModel";
 import { useSequenceMediaStore, useSequencePlaybackStore } from "@/features/sequence";
+import { useAttachedMediaStore } from "@/features/sequence/attachedMedia";
 
 const selectHasMedia = (s: MediaStoreState) => s.media !== null;
 const selectSegments = (s: TimelineStoreState) => s.segments;
@@ -121,6 +122,9 @@ export function PreviewBoundaryBadges({
 }) {
   const { t } = useTranslation();
   const hasMedia = useSequenceMediaStore(selectHasMedia);
+  const isAudioSource = useAttachedMediaStore(
+    (state) => state.media?.probe.audioOnly === true,
+  );
   const segments = useTimelineStore(selectSegments);
   // A badge names a segment by its place in the export, as its bar does (ADR 066).
   const exportIds = useTimelineStore(selectExportSegmentIds);
@@ -141,11 +145,10 @@ export function PreviewBoundaryBadges({
     BOUNDARY_BADGE_DELAY_MS,
   );
 
-  const lines = visible && badges !== null ? describeBoundaryBadges(badges) : null;
+  const lines =
+    visible && badges !== null ? describeBoundaryBadges(badges, isAudioSource) : null;
   const lineText = (line: BoundaryBadgeLine) =>
-    line.key === "preview.boundaryBadge.inPending"
-      ? t(line.key)
-      : t(line.key, line.values);
+    line.values === undefined ? t(line.key) : t(line.key, line.values);
   const outLines = lines?.out.map(lineText) ?? [];
   const inLines = lines?.in.map(lineText) ?? [];
 
