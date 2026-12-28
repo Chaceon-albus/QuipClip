@@ -186,18 +186,138 @@ describe("startWaveformsOfAudioSources", () => {
   });
 
   it("leaves a video to the menu of its clip", async () => {
-    const { canceled, controller, end, giveClips, phase, place, settle, started } =
-      setup(["film"]);
+    const { canceled, controller, end, phase, place, started } = setup([
+      "film",
+      "other",
+    ]);
     await place("film");
     expect(started()).toEqual([]);
     controller.show("film");
-    // The user asked for this job, so it goes on when its clip goes.
-    giveClips();
-    await settle();
+    // The job goes on while a clip has the video.
+    await place("other", "film");
     expect(canceled()).toEqual([0]);
     await end();
     expect(phase("film")).toBe("ready");
     expect(started()).toEqual(["film:0"]);
+  });
+
+  it("ends the job of a video that no clip uses, and starts it again with the clip", async () => {
+    const { canceled, controller, end, giveClips, phase, place, settle, started } =
+      setup(["film"]);
+    await place("film");
+    controller.show("film");
+    giveClips();
+    await settle();
+    expect(canceled()).toEqual([1]);
+    await end({ status: "canceled" });
+    expect(phase("film")).toBe("idle");
+    expect(started()).toEqual(["film:0"]);
+    giveClips("film");
+    await settle();
+    expect(started()).toEqual(["film:0", "film:0"]);
+
+    // The clip can also come back before the job ended.
+    giveClips();
+    await settle();
+    giveClips("film");
+    await settle();
+    expect(canceled()).toEqual([1, 1]);
+    expect(started()).toHaveLength(2);
+    await end({ status: "canceled" });
+    expect(started()).toHaveLength(3);
+    await end();
+    expect(phase("film")).toBe("ready");
+
+    // From now on the video waits for the menu again, for example after a change of the stream.
+    controller.discard("film");
+    await settle();
+    expect(phase("film")).toBe("idle");
+    expect(started()).toHaveLength(3);
+  });
+
+  it("starts each video again whose job ended without its clip", async () => {
+    const { controller, end, giveClips, giveFiles, settle, started } = setup([
+      "film",
+      "other",
+    ]);
+    giveFiles("film", "other");
+    giveClips("film");
+    controller.show("film");
+    giveClips("other");
+    await settle();
+    await end({ status: "canceled" });
+    controller.show("other");
+    giveClips("film");
+    await settle();
+    await end({ status: "canceled" });
+    expect(started()).toEqual(["film:0", "other:0", "film:0"]);
+    // The other video waits for its clip, and then for the end of the job that runs.
+    giveClips("film", "other");
+    await settle();
+    expect(started()).toHaveLength(3);
+    await end();
+    expect(started()).toEqual(["film:0", "other:0", "film:0", "other:0"]);
+  });
+
+  it("does not start a video again after a cancel of the user", async () => {
+    const { controller, end, giveClips, phase, place, settle, started } = setup([
+      "film",
+    ]);
+    await place("film");
+    controller.show("film");
+    controller.cancel("film");
+    giveClips();
+    await settle();
+    giveClips("film");
+    await end({ status: "canceled" });
+    expect(started()).toHaveLength(1);
+    expect(phase("film")).toBe("idle");
+
+    // The clip is back, and the user cancels the job that still ends.
+    controller.show("film");
+    giveClips();
+    await settle();
+    giveClips("film");
+    await settle();
+    controller.cancel("film");
+    await end({ status: "canceled" });
+    expect(started()).toHaveLength(2);
+    expect(phase("film")).toBe("idle");
+  });
+
+  it("does not start a video again when its job ended for another reason", async () => {
+    const { controller, end, giveClips, phase, place, settle, started } = setup([
+      "film",
+    ]);
+    await place("film");
+    // A change of the stream ends the job, and then the clip goes and comes back.
+    controller.show("film");
+    controller.discard("film");
+    giveClips();
+    await settle();
+    giveClips("film");
+    await end({ status: "canceled" });
+    expect(started()).toHaveLength(1);
+    expect(phase("film")).toBe("idle");
+
+    // The stream changes while the job ends, and after its end.
+    for (const endsFirst of [false, true]) {
+      const count = started().length;
+      controller.show("film");
+      giveClips();
+      await settle();
+      if (endsFirst) {
+        await end({ status: "canceled" });
+      }
+      controller.discard("film");
+      giveClips("film");
+      await settle();
+      if (!endsFirst) {
+        await end({ status: "canceled" });
+      }
+      expect(started()).toHaveLength(count + 1);
+      expect(phase("film")).toBe("idle");
+    }
   });
 
   it("ends the job of an audio source that no clip uses, and takes the next one", async () => {

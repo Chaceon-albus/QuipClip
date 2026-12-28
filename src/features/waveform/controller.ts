@@ -13,7 +13,8 @@
  * source changes nothing, so a late end of an older job cannot end a newer one.
  *
  * The controller also keeps the choice of the user for the envelopes that start by themselves
- * (`isDeclined`, ADR 109).
+ * (`isDeclined`, ADR 109), and the sources whose job it ended because no clip used them
+ * (`isInterrupted`, ADR 056).
  */
 
 import type { StoreApi } from "zustand/vanilla";
@@ -66,9 +67,9 @@ export interface WaveformController {
   dismissNotice: (sourceId: string) => void;
   /**
    * Drops the envelope of a source, and not by a choice of the user: its effective audio stream
-   * changed (ADR 070), it left the media store, or it is an audio source and no clip uses it while
-   * its job runs, or a project opened after its job failed (ADR 109). A failure goes too, so an audio
-   * source then starts again by itself. A choice of the user stays (`isDeclined`).
+   * changed (ADR 070), it left the media store, or it is an audio source whose job failed, and a project
+   * opened or the user cleared the timeline (ADR 109). A failure goes too, so an audio source then starts
+   * again by itself. A choice of the user stays (`isDeclined`).
    *
    * The envelope that the timeline shows for the source goes at once, and the page refuses each later
    * message of its job. The job ends as a cancel of the user ends it: it holds the slot until Rust
@@ -76,6 +77,17 @@ export interface WaveformController {
    * the cache on disk stay under their keys.
    */
   discard: (sourceId: string) => void;
+  /**
+   * Ends the job of a source that no clip uses any more (ADR 056), as `discard` does. When the user had
+   * not canceled the job, its envelope can then start again by itself (`isInterrupted`). It does
+   * nothing for a source with no job, and for a job that `discard` or `interrupt` ended before.
+   */
+  interrupt: (sourceId: string) => void;
+  /**
+   * True after `interrupt` ended a job that the user had not canceled, until a new start for the source,
+   * a cancel of the user, or a `discard`.
+   */
+  isInterrupted: (sourceId: string) => boolean;
   /**
    * True after a cancel or a hide of the user, until a new start for the source. The envelope of
    * such a source does not start by itself (ADR 109). It is also true after a job that Rust canceled
@@ -161,6 +173,7 @@ export function createWaveformController(
     dependencies.audioOverrides ?? (() => audioOverrideStore.getState().overrides);
   const current = new Map<string, CurrentJob>();
   const declined = new Set<string>();
+  const interrupted = new Set<string>();
   let nextToken = 0;
 
   const isCurrent = (sourceId: string, token: number): boolean =>
@@ -209,6 +222,27 @@ export function createWaveformController(
     }
   };
 
+  const discard = (sourceId: string): void => {
+    interrupted.delete(sourceId);
+    const entry = current.get(sourceId);
+    if (entry === undefined) {
+      data.drop(sourceId);
+      store.getState().reset(sourceId);
+      return;
+    }
+    // Nobody needs the envelope of this job. It goes now, and the page refuses each later
+    // message of the job. As for a cancel of the user, the job stays the running job until its end
+    // message, because Rust holds the one slot until then. A job whose start reply has not come
+    // gets the cancel when the reply names it (`startWaveform`), or at once in `show` when the
+    // job object does not exist yet.
+    entry.stale = true;
+    data.drop(sourceId);
+    if (!entry.cancelRequested) {
+      entry.cancelRequested = true;
+      entry.job?.cancel();
+    }
+  };
+
   return {
     show: (sourceId) => {
       const state = store.getState();
@@ -235,6 +269,7 @@ export function createWaveformController(
       };
       current.set(sourceId, entry);
       declined.delete(sourceId);
+      interrupted.delete(sourceId);
       data.reset(sourceId);
       state.begin(sourceId);
 
@@ -308,6 +343,7 @@ export function createWaveformController(
       // Also for the job of an old audio stream that still ends: the user wants none for the new
       // stream.
       declined.add(sourceId);
+      interrupted.delete(sourceId);
       if (entry.cancelRequested) {
         return;
       }
@@ -330,24 +366,20 @@ export function createWaveformController(
 
     isDeclined: (sourceId) => declined.has(sourceId),
 
-    discard: (sourceId) => {
+    discard,
+
+    interrupt: (sourceId) => {
       const entry = current.get(sourceId);
-      if (entry === undefined) {
-        data.drop(sourceId);
-        store.getState().reset(sourceId);
+      if (entry === undefined || entry.stale) {
         return;
       }
-      // Nobody needs the envelope of this job. It goes now, and the page refuses each later
-      // message of the job. As for a cancel of the user, the job stays the running job until its end
-      // message, because Rust holds the one slot until then. A job whose start reply has not come
-      // gets the cancel when the reply names it (`startWaveform`), or at once in `show` when the
-      // job object does not exist yet.
-      entry.stale = true;
-      data.drop(sourceId);
-      if (!entry.cancelRequested) {
-        entry.cancelRequested = true;
-        entry.job?.cancel();
+      const isCanceledByUser = entry.cancelRequested;
+      discard(sourceId);
+      if (!isCanceledByUser) {
+        interrupted.add(sourceId);
       }
     },
+
+    isInterrupted: (sourceId) => interrupted.has(sourceId),
   };
 }

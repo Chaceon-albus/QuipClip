@@ -4,7 +4,8 @@
  * A source can leave the media store, as at the open of another project. Its job is then canceled
  * and its envelope dropped, so no data of a source that the page no longer holds stays in
  * memory. A change of the effective audio stream of a source ends its job and drops its envelope
- * too (ADR 070). The envelopes of audio sources start by themselves (ADR 109).
+ * too (ADR 070). The envelopes of audio sources start by themselves (ADR 109), and the job of a
+ * source that no clip has ends (ADR 056).
  */
 
 import { audioOverrideStore } from "@/features/media/audioOverrideStore";
@@ -13,7 +14,6 @@ import { mediaStore } from "@/features/media/store";
 import { timelineStore } from "@/features/timeline/store";
 import { startWaveformsOfAudioSources } from "./autoStart";
 import { createWaveformController } from "./controller";
-import { waveformData } from "./data";
 import { waveformStore } from "./store";
 
 export const waveformController = createWaveformController({ mediaStore });
@@ -22,11 +22,7 @@ mediaStore.subscribe((state, previous) => {
   if (state.sources === previous.sources) {
     return;
   }
-  const known = new Set([
-    ...waveformData.sourceIds(),
-    ...Object.keys(waveformStore.getState().sources),
-  ]);
-  for (const sourceId of known) {
+  for (const sourceId of Object.keys(previous.sources)) {
     if (state.sources[sourceId] === undefined) {
       waveformController.discard(sourceId);
     }

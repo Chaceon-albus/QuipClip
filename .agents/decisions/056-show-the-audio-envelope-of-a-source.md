@@ -201,6 +201,14 @@ A cancel sets the cancel flag of the job and kills its process. The reads of the
 helper thread, and the job polls every 50 ms, as in ADR 050. After a cancel, the job waits at
 most 2 s for that thread. Then it ends as `canceled` and frees the slot.
 
+(Added on 2026-12-28.) When no clip uses the source of a job any more, for example after Clear
+Timeline, no menu can cancel the job. Before this change, the job of a video then held the slot
+until its end, and no other job could start. Now the page cancels such a job, as for an audio
+source (ADR 109). The user asked for the waveform of the video and did not cancel it. So the page
+starts the job again when a clip uses the source again, for example after an Undo. It does not do
+so after a cancel by the user, after a change of the audio stream of the source (ADR 070), or after
+the source left the page, as at the open of a project without it.
+
 Each request carries a number: microseconds since the Unix epoch, as the requests of the preview
 windows (ADR 046). When a page load of the main window starts, Rust sets the floor to the time
 now and cancels the running job. Rust refuses each request below the floor. A late request of

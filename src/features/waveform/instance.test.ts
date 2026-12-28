@@ -71,8 +71,9 @@ const STREAMS: ListedAudioStream[] = [
 ];
 const SECOND = overrideOfStream(STREAMS[1]);
 
-/** An audio file. */
-function recording(path: string): ImportMediaResult {
+/** An audio file, or a video with the name `*.mkv`. */
+function fileOf(path: string): ImportMediaResult {
+  const isVideo = path.endsWith(".mkv");
   return {
     path,
     fileName: path,
@@ -81,13 +82,14 @@ function recording(path: string): ImportMediaResult {
     probe: {
       formatNames: ["matroska", "webm"],
       formatLongName: null,
-      videoCodec: "",
+      videoCodec: isVideo ? "h264" : "",
       videoProfile: null,
       pixelFormat: null,
       bitDepth: null,
-      width: 0,
-      height: 0,
-      videoStreamIndex: 0,
+      width: isVideo ? 1920 : 0,
+      height: isVideo ? 1080 : 0,
+      // The two audio streams come first.
+      videoStreamIndex: isVideo ? 2 : 0,
       videoTimeBase: { n: 1, d: 1000 },
       videoStartPts: "0" as Pts,
       videoDurationTicks: "100000" as TickCount,
@@ -100,7 +102,7 @@ function recording(path: string): ImportMediaResult {
       videoEndPts: "100000" as Pts,
       audio: overrideOfStream(STREAMS[0]),
       audioStreams: STREAMS,
-      audioOnly: true,
+      ...(isVideo ? {} : { audioOnly: true }),
     },
   };
 }
@@ -115,7 +117,7 @@ function sourceOf(file: ImportMediaResult): SequenceSource {
   return source;
 }
 
-const idOf = (path: string) => sourceOf(recording(path)).id;
+const idOf = (path: string) => sourceOf(fileOf(path)).id;
 
 /**
  * Opens a project with these files, one clip each, in one step, as `openStep.ts` does. `overrides`
@@ -125,7 +127,7 @@ async function open(
   paths: readonly string[],
   overrides: Readonly<Record<string, AudioStreamOverride>> = {},
 ): Promise<void> {
-  const files = paths.map(recording);
+  const files = paths.map(fileOf);
   const sources = files.map(sourceOf);
   mediaStore
     .getState()
@@ -295,5 +297,146 @@ describe("the envelopes of the page", () => {
     await settle();
     expect(started()).toEqual([`${a}:0`, `${a}:0`]);
     expect(phase(a)).toBe("running");
+  });
+
+  describe("the job of a video (ADR 056)", () => {
+    let film = "";
+    let other = "";
+
+    beforeEach(() => {
+      film = `/${count}/film.mkv`;
+      other = `/${count}/other.mkv`;
+    });
+
+    /** Adds one more clip of this file at the end. */
+    const addClip = async (path: string) => {
+      const source = sourceOf(fileOf(path));
+      const { clips, insertClips } = timelineStore.getState();
+      const clip = { id: `clip ${clips.length} of ${path}`, sourceId: source.id };
+      expect(insertClips(clips.length, [clip], [source])).toBe(true);
+      await settle();
+    };
+
+    it("ends with no clip, and starts again after an Undo", async () => {
+      await open([film]);
+      expect(started()).toEqual([]);
+      waveformController.show(idOf(film));
+      timelineStore.getState().clearTimeline();
+      await settle();
+      expect(jobs[0]?.cancel).toHaveBeenCalledTimes(1);
+      await end({ status: "canceled" });
+      expect(waveformStore.getState().runningSourceId).toBeNull();
+      expect(started()).toEqual([`${film}:0`]);
+      timelineStore.getState().undo();
+      await settle();
+      expect(started()).toEqual([`${film}:0`, `${film}:0`]);
+      expect(phase(film)).toBe("running");
+    });
+
+    it("goes on until the last clip of the video goes", async () => {
+      await open([film, other]);
+      await addClip(film);
+      waveformController.show(idOf(film));
+      timelineStore.getState().removeClip(0);
+      await settle();
+      expect(jobs[0]?.cancel).not.toHaveBeenCalled();
+      timelineStore.getState().removeClip(1);
+      await settle();
+      expect(jobs[0]?.cancel).toHaveBeenCalledTimes(1);
+      await end({ status: "canceled" });
+      // The slot is free for the video that stays.
+      expect(waveformController.show(idOf(other))).toBe(true);
+      await end();
+      expect(started()).toEqual([`${film}:0`, `${other}:0`]);
+      expect(phase(other)).toBe("ready");
+    });
+
+    it("goes on at the open of a project with the same stream, and ends with another", async () => {
+      await open([film]);
+      waveformController.show(idOf(film));
+      await open([other, film]);
+      expect(jobs[0]?.cancel).not.toHaveBeenCalled();
+      expect(phase(film)).toBe("running");
+      await open([film], { [film]: SECOND });
+      expect(jobs[0]?.cancel).toHaveBeenCalledTimes(1);
+      await end({ status: "canceled" });
+      expect(started()).toEqual([`${film}:0`]);
+      expect(phase(film)).toBe("idle");
+    });
+
+    it("starts again at the open of a project with the same stream, and not with another", async () => {
+      for (const chosen of [undefined, SECOND]) {
+        const already = started().length;
+        await open([film]);
+        waveformController.show(idOf(film));
+        timelineStore.getState().clearTimeline();
+        await settle();
+        await end({ status: "canceled" });
+        expect(started()).toHaveLength(already + 1);
+        await open([film], chosen === undefined ? {} : { [film]: chosen });
+        if (chosen === undefined) {
+          expect(started()).toHaveLength(already + 2);
+          await end();
+          waveformController.hide(idOf(film));
+        } else {
+          expect(started()).toHaveLength(already + 1);
+          expect(phase(film)).toBe("idle");
+        }
+      }
+    });
+
+    it("does not start again after a change of its stream", async () => {
+      await open([film, other]);
+      waveformController.show(idOf(film));
+      timelineStore.getState().removeClip(0);
+      await settle();
+      await end({ status: "canceled" });
+      waveformController.show(idOf(other));
+      timelineStore.getState().undo();
+      audioOverrideStore.getState().replaceOverrides({ [idOf(film)]: SECOND });
+      await settle();
+      await end();
+      expect(started()).toEqual([`${film}:0`, `${other}:0`]);
+      expect(phase(film)).toBe("idle");
+
+      // The stream changes first. Then the clip goes, and comes back before the end of the job.
+      waveformController.show(idOf(film));
+      audioOverrideStore.getState().replaceOverrides({});
+      timelineStore.getState().removeClip(0);
+      await settle();
+      timelineStore.getState().undo();
+      await end({ status: "canceled" });
+      expect(started()).toEqual([`${film}:0`, `${other}:0`, `${film}:1`]);
+      expect(phase(film)).toBe("idle");
+    });
+
+    it("does not start again after the video left the page", async () => {
+      for (const endsFirst of [false, true]) {
+        const already = started().length;
+        await open([film]);
+        waveformController.show(idOf(film));
+        if (endsFirst) {
+          timelineStore.getState().clearTimeline();
+          await settle();
+          await end({ status: "canceled" });
+        }
+        await open([other]);
+        // An import gives the file to the media store before the clip to the timeline.
+        const files = [other, film].map(fileOf);
+        mediaStore
+          .getState()
+          .replaceSources(
+            Object.fromEntries(files.map((file) => [sourceOf(file).id, file])),
+            files[1] ?? null,
+          );
+        await settle();
+        await addClip(film);
+        if (!endsFirst) {
+          await end({ status: "canceled" });
+        }
+        expect(started()).toHaveLength(already + 1);
+        expect(phase(film)).toBe("idle");
+      }
+    });
   });
 });

@@ -331,6 +331,50 @@ describe("createWaveformController", () => {
     expect(data.get("s1")).toBeDefined();
   });
 
+  it("remembers a job that ended without a clip, and no other end", () => {
+    const { controller, job, source, start } = setup();
+    // A source with no job stays as it is.
+    controller.interrupt("s1");
+    expect(controller.isInterrupted("s1")).toBe(false);
+
+    controller.show("s1");
+    controller.interrupt("s1");
+    expect(job(0).cancel).toHaveBeenCalledTimes(1);
+    expect(controller.isInterrupted("s1")).toBe(true);
+    // One more request before the end of the job changes nothing.
+    controller.interrupt("s1");
+    expect(job(0).cancel).toHaveBeenCalledTimes(1);
+    expect(controller.isInterrupted("s1")).toBe(true);
+    job(0).handlers.onEnd(end({ status: "canceled" }));
+    expect(source().phase).toBe("idle");
+    expect(controller.isInterrupted("s1")).toBe(true);
+    expect(controller.isInterrupted("s2")).toBe(false);
+
+    controller.show("s1");
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(controller.isInterrupted("s1")).toBe(false);
+
+    // The user canceled the job, or a discard ended it.
+    controller.cancel("s1");
+    controller.interrupt("s1");
+    expect(controller.isInterrupted("s1")).toBe(false);
+    job(1).handlers.onEnd(end({ status: "canceled" }));
+    controller.show("s1");
+    controller.discard("s1");
+    controller.interrupt("s1");
+    expect(controller.isInterrupted("s1")).toBe(false);
+    job(2).handlers.onEnd(end({ status: "canceled" }));
+
+    // Each of these comes after the interruption.
+    for (const change of [controller.cancel, controller.discard]) {
+      controller.show("s1");
+      controller.interrupt("s1");
+      change("s1");
+      expect(controller.isInterrupted("s1")).toBe(false);
+      job(start.mock.calls.length - 1).handlers.onEnd(end({ status: "canceled" }));
+    }
+  });
+
   it("closes the job of an end that came during the start call", () => {
     const store = createWaveformStore();
     const close = vi.fn();
