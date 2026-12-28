@@ -59,9 +59,16 @@ not measured.
    - An MP3 and a raw AAC changed their sample rate and their channels in the middle. The windows were right when a
      separate filter graph converted the format (ADR 098). In this form, some windows of other files moved by 1 sample.
      With one graph, the window had silence behind the change, and then late audio up to its end.
+   - An MPEG-TS with a change of its sample rate had many short silences behind the change. With the option of ADR 098
+     against calculated times, the window was right.
+   - No filter converted a stream of 9 channels that names no channel layout. The filters of an export did not do it
+     either.
    - Some windows had no audio. They lay in a gap of 60 s, or behind the end of a short audio stream. With one graph,
      FFmpeg ended without an error and without samples. With two graphs, it failed, because the second graph got no
      frame. It did not fail when the first graph added one sample of silence at its end.
+   - A track started 13 hours behind a window, and its sound was in that window. FFmpeg gives the graph the first frame
+     behind the window, and `aresample` did not write so much silence in front of it. The window was right when a filter
+     in front of `aresample` removed the audio from 0.1 s behind the window on.
 4. **A player of this PCM is exact.** A test page played the PCM of FFmpeg with Web Audio and read the clock of the
    `AudioContext`. In both engines, the content and the position at a pause agreed with the PTS within 0.1 ms.
 5. **The start and the end.** ffprobe gave no start for WAV and raw AAC, and the first packet of these files had the
@@ -223,11 +230,15 @@ of FFmpeg makes one window:
   request names the number of channels, because the conversion from mono to stereo lowers the level by 3 dB. When the
   probe does not know this number, the request names two channels. A mono stream then has this lower level.
 - A separate filter graph converts the format when the installed FFmpeg can feed one graph from another (ADR 098).
-  FFmpeg removes the audio in front of the time 0 between two graphs. So a window that starts in front of 0 has only
-  one graph.
+  FFmpeg removes the audio in front of the time 0 between two graphs. So this graph moves all times, and behind it each
+  window starts at 10 s.
+- For an MPEG-TS, the window has the option of ADR 098 against calculated times. The request says that the source is an
+  MPEG-TS.
 - A window can have no audio, for example in a long gap, or where an audio track ends before the time stream. This is
   no failure, and the window is silence. So that FFmpeg does not fail there, the graph that converts the format adds one
   sample of silence at its end (measurement 3).
+- FFmpeg also reads the first audio behind the window. The audio from 0.1 s behind the window on is removed before
+  `aresample` places the samples. Otherwise, a track that starts hours later can sound in the window (measurement 3).
 - The page blends the first 5 ms of a window with the samples that the window before it has behind its end. When the
   two are equal, the blend changes nothing. Otherwise, it makes the change at the join less sharp. It does not correct a
   difference of time.
@@ -325,12 +336,19 @@ rule then starts the job for the new track.
   In the export, a gap of more than 1 ms at the start of a piece becomes silence. Inside a piece, a gap leaves the
   sound behind it early. The export adds the missing silence only when the sound is more than 0.1 s early (ADR 014,
   ADR 091), as for a video.
+- FFmpeg calculates the times of a raw AAC from its first sample rate only. When such a file was joined from two files
+  with different rates, the times behind the join and the length of the source are wrong. With a higher second rate, the
+  preview has a silence of about 6 ms each 70 ms there. With a lower second rate, it drops a part of the sound there.
+  With half the rate, that is about half of the sound.
 - On macOS, the latency that the web view reports can be less than the delay of the device (measurement 6). The sound
   then comes later than the playhead by the difference. This is one part of the error of a mark that the user sets by
   ear during a playback. The step of 10 ms and the time between two reports of the player are other parts.
 - A read of the exact end that takes too long refuses the file. In a raw AAC, FFmpeg finds a time only when it reads the
   file from its start. So a long file of this kind on a slow share can be refused, and it can be opened from a local
   disk.
+- FFmpeg cannot mix a stream of more than 8 channels that names no channel layout, for example of 9 channels. The
+  preview of such an audio source shows the panel for a failure. An export fails too, as that of a video with this audio
+  does today.
 - An FFmpeg before version 7.1 cannot feed one graph from another. The preview is then wrong behind a change of the
   audio format, up to the end of that window. The export can refuse such a change (ADR 098).
 - An export of only audio keeps two kinds of extra audio, which an export with video removes. The calculated start of a

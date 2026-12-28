@@ -18,7 +18,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// The two lanes of a preview. The video lane carries the remux windows, and on FLV also the PCM
-/// of their audio. The audio lane carries the PCM windows of a container that FFmpeg seeks in.
+/// of their audio. For an audio source, it carries the PCM windows of the player (ADR 109). The audio
+/// lane carries the PCM windows of the scrub cue, from a container that FFmpeg seeks in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Lane {

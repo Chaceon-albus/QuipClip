@@ -14,7 +14,7 @@ use std::path::Path;
 /// fragment waits for the next keyframe, so a long GOP would hold back the first picture
 /// (ADR 046 measurement 10).
 pub const FRAGMENT_DURATION_US: u32 = 500_000;
-/// The sample rate of the PCM of the scrub cue.
+/// The sample rate of the PCM of the scrub cue, and of the player of an audio source.
 pub const PCM_SAMPLE_RATE: u32 = 48_000;
 
 /// The flags of every remux window: fragmented MP4 that keeps the absolute decode time of each
@@ -68,7 +68,7 @@ const VIDEO_MAP: &str = "0:v:0";
 const FLV_AUDIO_MAP: &str = "0:a:0";
 
 /// The map of the stream with the absolute index `index` (ADR 070, ADR 014).
-fn stream_map(index: u32) -> String {
+pub(super) fn stream_map(index: u32) -> String {
     format!("0:{index}")
 }
 
@@ -200,7 +200,7 @@ pub fn header_arguments(hevc: bool) -> Vec<String> {
     ])
 }
 
-fn push_seek(arguments: &mut Vec<String>, seek: Option<f64>, length: f64, path: &Path) {
+pub(super) fn push_seek(arguments: &mut Vec<String>, seek: Option<f64>, length: f64, path: &Path) {
     if let Some(seek) = seek.filter(|seek| *seek > 0.0) {
         arguments.extend(["-ss".to_owned(), seconds(seek)]);
     }

@@ -16,7 +16,7 @@
 //! page that does not append stops the whole chain down to the reads of the share.
 //!
 //! The video output goes through a [`HeaderFilter`], which adds a header where the size of the
-//! pictures changes (ADR 103).
+//! pictures changes (ADR 103). The PCM of an audio source (ADR 109) does not.
 
 use super::arguments::header_arguments;
 use super::headers::HeaderFilter;
@@ -375,10 +375,37 @@ fn wait_for_writer(
     receiver.try_recv().ok()
 }
 
-/// Start a window of a container that FFmpeg seeks in: one process and one sink.
+/// Start a window of a container that FFmpeg seeks in: one process and one sink. The output of a
+/// window of the video lane is an MP4 with pictures.
 pub fn start_seek_window(
     ffmpeg: &Path,
     arguments: &[String],
+    handle: Arc<WindowHandle>,
+    sink: Arc<dyn WindowSink>,
+    on_finish: Box<dyn FnOnce() + Send>,
+) -> io::Result<()> {
+    let pictures = handle.lane == Lane::Video;
+    start_process_window(ffmpeg, arguments, pictures, handle, sink, on_finish)
+}
+
+/// Start a window of the player of an audio source (ADR 109): one process, whose output is PCM, and one
+/// sink.
+pub fn start_audio_window(
+    ffmpeg: &Path,
+    arguments: &[String],
+    handle: Arc<WindowHandle>,
+    sink: Arc<dyn WindowSink>,
+    on_finish: Box<dyn FnOnce() + Send>,
+) -> io::Result<()> {
+    start_process_window(ffmpeg, arguments, false, handle, sink, on_finish)
+}
+
+/// Start a window of one process and one sink. `pictures` says that the output is an MP4 with pictures,
+/// which goes through a [`HeaderFilter`].
+fn start_process_window(
+    ffmpeg: &Path,
+    arguments: &[String],
+    pictures: bool,
     handle: Arc<WindowHandle>,
     sink: Arc<dyn WindowSink>,
     on_finish: Box<dyn FnOnce() + Send>,
@@ -388,13 +415,12 @@ pub fn start_seek_window(
     let reader_handle = handle.clone();
     let ffmpeg = ffmpeg.to_path_buf();
     start_window_thread(&handle, "preview-seek", move || {
-        let video = reader_handle.lane == Lane::Video;
         drain(
             spawned.stdout,
             &*sink,
             Some(&reader_handle.credit),
             &reader_handle,
-            video.then(|| header_filter(&ffmpeg, &reader_handle)),
+            pictures.then(|| header_filter(&ffmpeg, &reader_handle)),
         );
         let message = finish_process(spawned.child, spawned.stderr, &reader_handle, None);
         if reader_handle.lane == Lane::Audio {
@@ -1185,6 +1211,29 @@ mod tests {
         assert!(error.to_string().contains("preview-seek"), "{error}");
         assert!(handle.is_canceled());
         assert_reaped(&pid, "the refused seek reader");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_window_of_an_audio_source_passes_its_bytes_as_they_are() {
+        // These bytes are no MP4, and the lane is the one of the video windows.
+        let handle = handle();
+        assert_eq!(handle.lane, Lane::Video);
+        let sink = Recorder::new();
+        *sink.handle.lock().unwrap() = Some(handle.clone());
+        let print = ["-c", "printf 'not an mp4, only samples'"].map(str::to_owned);
+
+        start_audio_window(
+            Path::new("/bin/sh"),
+            &print,
+            handle,
+            sink.clone(),
+            Box::new(|| {}),
+        )
+        .unwrap();
+
+        assert_eq!(sink.wait_end().status, EndStatus::Complete);
+        assert_eq!(*sink.bytes.lock().unwrap(), b"not an mp4, only samples");
     }
 
     #[cfg(unix)]

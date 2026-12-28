@@ -101,7 +101,7 @@ impl GraphFileProbeError {
 }
 
 /// The identity of one `ffmpeg` binary: its path, size and modification time.
-pub(super) type BinaryKey = (PathBuf, u64, SystemTime);
+pub(crate) type BinaryKey = (PathBuf, u64, SystemTime);
 
 /// The successful answers of the probe in this process, one for each binary.
 static PROBE_MEMO: Mutex<Vec<(BinaryKey, GraphFileOption)>> = Mutex::new(Vec::new());
@@ -190,7 +190,7 @@ fn probe_arguments(option: GraphFileOption) -> Vec<String> {
 
 /// The identity of the binary at `ffmpeg`, or `None` when it has no metadata. A binary without
 /// one is probed at each export.
-pub(super) fn binary_key(ffmpeg: &Path) -> Option<BinaryKey> {
+pub(crate) fn binary_key(ffmpeg: &Path) -> Option<BinaryKey> {
     let metadata = std::fs::metadata(ffmpeg).ok()?;
     Some((
         ffmpeg.to_path_buf(),

@@ -9,11 +9,12 @@
 use crate::commands::media::validate_media;
 use crate::ffmpeg::preview::arguments::{
     flv_pcm_arguments, flv_remux_arguments, seek_pcm_arguments, seek_remux_arguments, AudioMode,
-    SeekContainer,
+    SeekContainer, PCM_SAMPLE_RATE,
 };
+use crate::ffmpeg::preview::audio::{self, AudioWindow};
 use crate::ffmpeg::preview::registry::{Lane, PreviewWindows, Ticket, WindowHandle};
 use crate::ffmpeg::preview::stream::{
-    start_flv_window, start_seek_window, EndMessage, FlvSlice, WindowSink,
+    start_audio_window, start_flv_window, start_seek_window, EndMessage, FlvSlice, WindowSink,
 };
 use crate::ffmpeg::{self, SEEK_MARGIN_SECONDS};
 use crate::flv::cache::Revision;
@@ -23,6 +24,7 @@ use crate::flv::{self as flv_reader, FlvError};
 use crate::settings;
 use crate::time::Rational;
 use serde::{Deserialize, Serialize};
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -59,8 +61,11 @@ pub enum ContainerHint {
     /// An H.264 MP4 whose picture changes, which the web view of macOS cannot play itself (ADR 103).
     Mp4,
     /// A source that the web view plays itself, such as another MP4. It has no video windows. On
-    /// macOS its scrub cue reads PCM windows of the audio lane (ADR 062).
+    /// macOS its scrub cue reads PCM windows of the audio lane (ADR 062). The scrub cue of an audio
+    /// source reads such windows too.
     Native,
+    /// The PCM for the player of an audio source, in the video lane (ADR 109).
+    Audio,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -103,6 +108,13 @@ pub struct OpenPreviewWindowRequest {
     /// channel.
     #[serde(default)]
     pub pcm: bool,
+    /// The number of channels of the PCM of an audio source: 1 or 2. The page takes it from the probe,
+    /// because the conversion of a mono stream to stereo makes it quieter by 3 dB.
+    #[serde(default)]
+    pub pcm_channels: Option<u8>,
+    /// True for an audio source in an MPEG-TS. FFmpeg calculates most of its times (ADR 098).
+    #[serde(default)]
+    pub mpeg_ts: bool,
     /// Scan for decoder configurations before the window, after a window failed to decode.
     #[serde(default)]
     pub rescan_config: bool,
@@ -338,6 +350,9 @@ fn open_window(
         | ContainerHint::Native => {
             open_seek(windows, request, &media.path, &ffmpeg, ticket, handle, sink)
         }
+        ContainerHint::Audio => {
+            open_audio(windows, request, &media.path, &ffmpeg, ticket, handle, sink)
+        }
     }
 }
 
@@ -373,6 +388,8 @@ fn check_request(request: &OpenPreviewWindowRequest) -> Result<(), PreviewWindow
     let names_video = request.video_stream_index.is_some()
         || request.lane == Lane::Audio
         || request.container != ContainerHint::Mp4;
+    let audio_player =
+        request.container != ContainerHint::Audio || audio_request(request).is_some();
     if finite
         && margin
         && resume_on_flv
@@ -380,11 +397,30 @@ fn check_request(request: &OpenPreviewWindowRequest) -> Result<(), PreviewWindow
         && not_native_video
         && names_stream
         && names_video
+        && audio_player
     {
         Ok(())
     } else {
         Err(error(PreviewWindowErrorCode::InvalidRequest))
     }
+}
+
+/// The window that a request for the player of an audio source names (ADR 109), or `None` for a request
+/// that such a window cannot serve. The cue of this source takes the audio lane at the same time, so the
+/// player has the video lane.
+fn audio_request(request: &OpenPreviewWindowRequest) -> Option<AudioWindow> {
+    let WindowStart::Time { seconds } = request.start else {
+        return None;
+    };
+    let channels = request
+        .pcm_channels
+        .filter(|channels| matches!(channels, 1 | 2) && request.lane == Lane::Video)?;
+    Some(AudioWindow {
+        first: audio::sample_of(seconds)?,
+        audio_stream: request.audio_stream_index?,
+        channels,
+        is_mpeg_ts: request.mpeg_ts,
+    })
 }
 
 /// True when the request reads the audio of a source that FFmpeg seeks in: a PCM window, or a
@@ -614,21 +650,9 @@ fn open_seek(
             )
         }
     };
-    if !windows.is_current(&ticket) {
-        return Err(error(PreviewWindowErrorCode::Superseded));
-    }
-    let id = handle.id;
-    let on_finish = {
-        let windows = windows.clone();
-        Box::new(move || windows.finish(id))
-    };
-    windows
-        .activate(&ticket, handle.clone())
-        .map_err(|_| error(PreviewWindowErrorCode::Superseded))?;
-    if let Err(failure) = start_seek_window(ffmpeg, &arguments, handle, sink, on_finish) {
-        windows.close(id);
-        return Err(error_with(PreviewWindowErrorCode::SpawnFailed, failure));
-    }
+    let id = activate_window(windows, &ticket, handle, |handle, on_finish| {
+        start_seek_window(ffmpeg, &arguments, handle, sink, on_finish)
+    })?;
     Ok(OpenPreviewWindowResult {
         window_id: id,
         method: None,
@@ -637,6 +661,61 @@ fn open_seek(
         pcm_start_seconds,
         seek_seconds: seek,
     })
+}
+
+/// A window of PCM for the player of an audio source (ADR 109).
+fn open_audio(
+    windows: &Arc<PreviewWindows>,
+    request: &OpenPreviewWindowRequest,
+    path: &Path,
+    ffmpeg: &Path,
+    ticket: Ticket,
+    handle: Arc<WindowHandle>,
+    sink: Arc<dyn WindowSink>,
+) -> Result<OpenPreviewWindowResult, PreviewWindowError> {
+    // `check_request` refused a request without one of these.
+    let window =
+        audio_request(request).ok_or_else(|| error(PreviewWindowErrorCode::InvalidRequest))?;
+    let container_start = request.format_start_time.map_or(0.0, Rational::to_f64);
+    let two_graphs = audio::feeds_graph_from_graph(ffmpeg, &ticket.cancel);
+    let arguments = audio::window_arguments(path, window, container_start, two_graphs);
+    let id = activate_window(windows, &ticket, handle, |handle, on_finish| {
+        start_audio_window(ffmpeg, &arguments, handle, sink, on_finish)
+    })?;
+    Ok(OpenPreviewWindowResult {
+        window_id: id,
+        method: None,
+        non_monotonic: false,
+        first_keyframe_pts_ms: None,
+        pcm_start_seconds: Some(window.first as f64 / f64::from(PCM_SAMPLE_RATE)),
+        seek_seconds: None,
+    })
+}
+
+/// Make `handle` the window of its lane, unless a newer request took the lane, and start its process
+/// with `start`. Returns the id of the window.
+fn activate_window(
+    windows: &Arc<PreviewWindows>,
+    ticket: &Ticket,
+    handle: Arc<WindowHandle>,
+    start: impl FnOnce(Arc<WindowHandle>, Box<dyn FnOnce() + Send>) -> io::Result<()>,
+) -> Result<u64, PreviewWindowError> {
+    if !windows.is_current(ticket) {
+        return Err(error(PreviewWindowErrorCode::Superseded));
+    }
+    let id = handle.id;
+    let on_finish = {
+        let windows = windows.clone();
+        Box::new(move || windows.finish(id))
+    };
+    windows
+        .activate(ticket, handle.clone())
+        .map_err(|_| error(PreviewWindowErrorCode::Superseded))?;
+    if let Err(failure) = start(handle, on_finish) {
+        windows.close(id);
+        return Err(error_with(PreviewWindowErrorCode::SpawnFailed, failure));
+    }
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -738,6 +817,64 @@ mod tests {
             ..parsed
         };
         assert!(check_request(&resume).is_err());
+    }
+
+    #[test]
+    fn the_player_of_an_audio_source_names_its_start_its_stream_and_its_channels() {
+        let parsed = request(serde_json::json!({
+            "path": "/media/a.m4a", "size": 10, "mtime": 1, "lane": "video", "sequence": 1,
+            "container": "audio", "audio": "omit", "audioStreamIndex": 1, "pcmChannels": 2,
+            "start": {"kind": "time", "seconds": -0.5}
+        }))
+        .unwrap();
+        assert_eq!(parsed.container, ContainerHint::Audio);
+        let window = AudioWindow {
+            first: -24_000,
+            audio_stream: 1,
+            channels: 2,
+            is_mpeg_ts: false,
+        };
+        assert_eq!(audio_request(&parsed), Some(window));
+        assert!(check_request(&parsed).is_ok());
+        let mpeg_ts = OpenPreviewWindowRequest {
+            mpeg_ts: true,
+            ..parsed.clone()
+        };
+        assert!(audio_request(&mpeg_ts).unwrap().is_mpeg_ts);
+        let refused = [
+            // The lane of the scrub cue, which plays at the same time.
+            OpenPreviewWindowRequest {
+                lane: Lane::Audio,
+                ..parsed.clone()
+            },
+            OpenPreviewWindowRequest {
+                start: WindowStart::FileStart,
+                ..parsed.clone()
+            },
+            OpenPreviewWindowRequest {
+                start: WindowStart::Time { seconds: f64::NAN },
+                ..parsed.clone()
+            },
+            OpenPreviewWindowRequest {
+                start: WindowStart::Time { seconds: 1e20 },
+                ..parsed.clone()
+            },
+            OpenPreviewWindowRequest {
+                audio_stream_index: None,
+                ..parsed.clone()
+            },
+            OpenPreviewWindowRequest {
+                pcm_channels: None,
+                ..parsed.clone()
+            },
+            OpenPreviewWindowRequest {
+                pcm_channels: Some(6),
+                ..parsed
+            },
+        ];
+        for request in refused {
+            assert!(check_request(&request).is_err(), "{request:?}");
+        }
     }
 
     #[test]
@@ -868,6 +1005,7 @@ mod tests {
             ContainerHint::Matroska,
             ContainerHint::Mp4,
             ContainerHint::Native,
+            ContainerHint::Audio,
         ] {
             assert!(serves_revision(Verdict::Same, container));
             assert!(!serves_revision(Verdict::Changed, container));
