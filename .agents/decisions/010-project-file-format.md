@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-08-31
 - Deciders: capric98
-- Amended by: ADR 052, ADR 058, ADR 065, ADR 070, ADR 072
+- Amended by: ADR 052, ADR 058, ADR 065, ADR 070, ADR 072, ADR 109
 
 ## Context
 
@@ -93,6 +93,9 @@ strings, and half-open segment ranges. `activeSourceId` must reference a persist
 A segment source must have a positive `videoTimeBase` and a non-null `videoStartPts`.
 `videoDurationTicks` and `approximateDurationSeconds` can be null and are not segment
 prerequisites.
+
+(Changed on 2026-12-27.) The fields with `video` in their names can describe the audio stream of an
+audio source (ADR 109). The two frame rates are then null. The structure of the file does not change.
 
 The application does not detect the old frame-grid version 1 shape specially. Such a file
 fails normal JSON structure validation. The application provides no migration, adapter,

@@ -5,7 +5,7 @@
 - Deciders: capric98
 - Amends: ADR 021
 - Amended by: ADR 035, ADR 037, ADR 038, ADR 039, ADR 046, ADR 052, ADR 065, ADR 066, ADR 067,
-  ADR 069, ADR 072, ADR 074, ADR 085, ADR 091, ADR 107
+  ADR 069, ADR 072, ADR 074, ADR 085, ADR 091, ADR 107, ADR 109
 
 ## Context
 
@@ -225,7 +225,9 @@ The actions behave as follows:
 - Undo and redo act on the edit history. They do nothing inside a text field, because the
   layer does nothing there, and the field keeps its own undo.
 - (Added on 2026-09-24.) Play Segment (`/`, the Play Selection of Final Cut Pro) plays one
-  segment and stops on its last frame, the frame before `outPts`.
+  segment and stops on its last frame, the frame before `outPts`. (Added on 2026-12-27: an
+  audio source stops when its position is at `outPts`, and not at the callback of its last
+  step, ADR 109.)
   - The segment is the current segment. With no current segment, it is the segment of the
     active source that holds the PTS of the frame on screen, half open (ADR 002). The key
     does nothing when no segment holds that PTS, when more than one segment holds it (ADR 007
@@ -329,8 +331,8 @@ Windows.
 
 (Changed on 2026-11-26.) The key table gains Save on `primary` with `S`, and Save As with no
 binding (ADR 072). The Open action takes videos and project files, and its menu items have the
-label "Open…". Undo and Redo are available while the sequence has no clip, when the history
-has an entry for them.
+label "Open…". (Changed on 2026-12-27: it takes audio files too, ADR 109.) Undo and Redo are
+available while the sequence has no clip, when the history has an entry for them.
 
 (Changed on 2026-11-27.) The key table gains Play Program on `P` and Play Joins on `Shift`
 with `P` (ADR 074). A repeated key press of each is taken and does nothing. While a program

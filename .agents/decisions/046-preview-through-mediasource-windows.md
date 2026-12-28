@@ -6,7 +6,7 @@
 - Amends: ADR 002, ADR 003, ADR 014, ADR 017, ADR 019, ADR 022, ADR 026, ADR 028, ADR 039,
   ADR 043
 - Amended by: ADR 048, ADR 055, ADR 056, ADR 057, ADR 058, ADR 062, ADR 064, ADR 070, ADR 079,
-  ADR 096, ADR 098, ADR 101, ADR 103, ADR 106, ADR 107
+  ADR 096, ADR 098, ADR 101, ADR 103, ADR 106, ADR 107, ADR 109
 
 ## Context
 
@@ -355,6 +355,9 @@ whose audio codec the web view rejects takes the path with its audio transcoded 
 window").
 (Changed on 2026-12-26, ADR 103: on macOS, most H.264 MP4 files whose picture size changes take
 the path too.)
+
+(Added on 2026-12-27.) An audio source takes neither path. Its player has windows of its own in the
+video lane, with the container value `audio` (ADR 109).
 
 ### The window
 

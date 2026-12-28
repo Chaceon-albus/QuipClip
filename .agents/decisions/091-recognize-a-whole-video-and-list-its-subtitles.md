@@ -4,7 +4,7 @@
 - Date: 2026-12-21
 - Deciders: capric98
 - Amends: ADR 002, ADR 026, ADR 038, ADR 052, ADR 074, ADR 082, ADR 084, ADR 085
-- Amended by: ADR 092, ADR 094, ADR 095, ADR 096
+- Amended by: ADR 092, ADR 094, ADR 095, ADR 096, ADR 109
 
 ## Context
 
@@ -152,7 +152,8 @@ It makes the plan with the checks and the probes of a recognition, and leaves ou
 do not change a start: the read of the gaps in the audio, the graph file and the run of FFmpeg. So
 a gap inside the audio does not fail it. It returns the start of each piece by the rule "The start
 of each piece" of ADR 085. The times are those of an export with video and audio, also when the
-preset starts with one stream only. The page then makes the cues:
+preset starts with one stream only. (Changed on 2026-12-27: for audio sources, they are those of an
+export with only audio, ADR 109.) The page then makes the cues:
 
 1. For each piece in the order of the export, take the result of its source, and each cue that
    overlaps the piece. The In and the Out of the piece count from the start PTS of the video. Cut

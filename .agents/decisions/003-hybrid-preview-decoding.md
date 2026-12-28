@@ -3,7 +3,8 @@
 - Status: Accepted
 - Date: 2026-08-31
 - Deciders: capric98
-- Amended by: ADR 039, ADR 046, ADR 052, ADR 063, ADR 074, ADR 075, ADR 083, ADR 107, ADR 108
+- Amended by: ADR 039, ADR 046, ADR 052, ADR 063, ADR 074, ADR 075, ADR 083, ADR 107, ADR 108,
+  ADR 109
 
 ## Context
 
@@ -56,6 +57,10 @@ handler of the application. The URLs, the CSP, the configuration and the scope a
 change. A single bounded range gets all of its bytes, up to 64 MiB. The handler of
 Tauri sends at most 1000 KiB for each range. WKWebView fails an MP4 when it gets less than a
 whole sample table.
+
+(Changed on 2026-12-27.) An audio source has no frames, and it does not play in a media element (ADR
+109). Its player plays the PCM of FFmpeg and reports steps of 10 ms in place of frames. The
+calibration anchor is known.
 
 ### Decode check
 

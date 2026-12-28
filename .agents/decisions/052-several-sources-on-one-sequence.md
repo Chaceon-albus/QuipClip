@@ -5,7 +5,7 @@
 - Deciders: capric98
 - Amends: ADR 002, ADR 003, ADR 007, ADR 010, ADR 022, ADR 024, ADR 026, ADR 027, ADR 028,
   ADR 030, ADR 037, ADR 045, ADR 048
-- Amended by: ADR 056, ADR 063, ADR 072, ADR 074, ADR 078, ADR 091, ADR 095
+- Amended by: ADR 056, ADR 063, ADR 072, ADR 074, ADR 078, ADR 091, ADR 095, ADR 109
 
 ## Context
 
@@ -73,6 +73,9 @@ applies to the PTS: it is exact, it is in the source time base, and it is never 
 with a PTS of another source. Only the owner of the boundary changes, from the source to the
 clip.
 
+(Changed on 2026-12-27.) All clips of a sequence have videos, or all of them have audio sources (ADR
+109). An edit point of an audio source is a PTS of its audio stream.
+
 An edit point names a clip for two reasons:
 
 - A sequence time depends on the extent of every clip before it. That extent can be
@@ -109,7 +112,9 @@ segment can cross it.
 source. It is exact as a frame boundary: it includes the last frame and nothing after it. When
 the probe used the nominal interval, it is not exact as a time, and it can be wrong by a part
 of one frame. The extent of the clip, the layout and the export use it as the end of the clip.
-It is the first end boundary of a source that can be an Out.
+It is the first end boundary of a source that can be an Out. (Added on 2026-12-27: for an audio
+source, it is the end of the last decoded sample, and the import refuses such a source without
+it, ADR 109.)
 
 Only `clipRange` reads the range of a source for a clip. Only `layoutSequence` computes the
 extent of each clip and where it starts on the sequence. Other code converts between sequence
@@ -249,7 +254,8 @@ chooses the clip.
   The end is the `ended` event of the media element, not the end of an extent that can be
   approximate. Play Segment continues across a junction in the same way.
 - A frame step past the last frame of a clip goes to the first frame of the next clip. A step
-  back from the first frame goes to the last frame of the previous clip.
+  back from the first frame goes to the last frame of the previous clip. (Added on 2026-12-27:
+  the last step of an audio source can be shorter than the others, ADR 109.)
 - Each switch is a cold start. It loads and calibrates the next source, so the preview pauses
   briefly at a junction. The user accepted this for the first version.
 - (Added on 2026-11-25.) A switch stays in progress while the store replaces the element of
@@ -315,6 +321,8 @@ after the sequence gets its first clip.
     rate, within one tick of its time base. So each clip starts on a frame of the sequence
     count. A millisecond time base at 29.97 fps passes, because its frames are within one
     tick of the nominal grid.
+
+  (Added on 2026-12-27.) A sequence of several audio clips has no such common rate (ADR 109).
 - The zoom limit uses the highest nominal frame rate of the clips. The frame band of ADR 028
   uses the frame grid of each clip.
 

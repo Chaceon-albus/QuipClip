@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-08-31
 - Deciders: capric98
-- Amended by: ADR 028, ADR 046, ADR 052, ADR 091
+- Amended by: ADR 028, ADR 046, ADR 052, ADR 091, ADR 109
 
 ## Context
 
@@ -70,6 +70,9 @@ browser value for seeks, so the rule above still holds.
 (Changed on 2026-12-21.) `approximateDurationSeconds` can also give the end of the range that a
 recognition of speech reads, when the probe gives no exact end (ADR 091). That range is not an
 edit boundary, and no project state comes from it.
+
+(Changed on 2026-12-27.) A source can have audio and no pictures (ADR 109). Its fields with `video` in
+their names then describe its preferred audio stream, and its edit points are PTS of that stream.
 
 (Changed on 2026-10-28.) The interval rules below, `inPts < outPts` and the duration formula,
 apply to a segment on one clip (ADR 052). A segment that crosses a junction has an In and an

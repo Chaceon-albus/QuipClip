@@ -4,7 +4,7 @@
 - Date: 2026-12-18
 - Deciders: capric98
 - Amends: ADR 017, ADR 018, ADR 026, ADR 038, ADR 057, ADR 061, ADR 074
-- Amended by: ADR 091, ADR 092, ADR 094, ADR 095, ADR 097
+- Amended by: ADR 091, ADR 092, ADR 094, ADR 095, ADR 097, ADR 109
 
 ## Context
 
@@ -482,7 +482,8 @@ The request has the fields of a request of the loudness measurement:
   the request of the measurement sends it (ADR 070). The page keeps the effective streams for
   the key of the result, and does not send them.
 - The preset that the setup step of the export would use.
-- The streams `videoAndAudio`, also for a source with no audio.
+- The streams `videoAndAudio`, also for a source with no audio. (Changed on 2026-12-27: `audioOnly`
+  for audio sources, ADR 109.)
 
 The job runs the preparation of the measurement. It passes the preset with no change, and the
 gain override 0 that the measurement passes to the plan (`adjusted_audio_gain_tenths_db`). The
@@ -523,6 +524,9 @@ the longer of these two:
   source with no audio stream, it is the length of its silence, divided by the output rate.
 - Its video: its frame count of the plan divided by the output frame rate, when the count is 2
   or more. It is 0 when the count is 1 or 0.
+
+(Changed on 2026-12-27.) A plan of audio sources has no video. The length of a piece is then the
+length of its audio, and its bound has a rule of its own (ADR 109).
 
 The start of a piece is the sum of the lengths of the pieces before it. The end of a piece is
 the start of the next piece. The end of the last piece is the end of the audio that the job

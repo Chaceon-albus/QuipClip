@@ -4,7 +4,8 @@
 - Date: 2026-09-22
 - Deciders: capric98
 - Amends: ADR 019
-- Amended by: ADR 035, ADR 039, ADR 046, ADR 052, ADR 063, ADR 074, ADR 078, ADR 107, ADR 108
+- Amended by: ADR 035, ADR 039, ADR 046, ADR 052, ADR 063, ADR 074, ADR 078, ADR 107, ADR 108,
+  ADR 109
 
 ## Context
 
@@ -177,7 +178,9 @@ about 70% at 23.976 and 59.94 fps.
 - **When the grid applies.** All three conditions must hold:
   - The calibration is ready, so the first video frame is known.
   - The rate is constant: the average and the real frame rate agree, by the test that ADR
-    028 uses. On a variable-rate source the nominal grid does not follow the frames.
+    028 uses. On a variable-rate source the nominal grid does not follow the frames. (Added on
+    2026-12-27: a step of an audio source is 10 ms, and the grid treats it as a frame at 100 frames
+    per second, ADR 109.)
   - The grid is exact for the time base: the margin of ADR 028 is one tick or 1 µs, not a
     quarter of the interval. On a coarse time base, such as 1/24 at 23.976 fps, a real frame
     start can lie most of a frame away from its nominal start.
@@ -440,8 +443,10 @@ A segment cannot play in these cases:
 - When the probe gives the extent in ticks, its In lies at or after
   `videoStartPts + videoDurationTicks`, on the grid or off it.
 
-**When the stop is reached.** The store tests each frame callback that arrives while no seek
-runs or waits. This is the condition under which a frame callback clears the display target,
+**When the stop is reached.** (Changed on 2026-12-27: the tests of this part and of "A window
+that presents no frames" are for a video. The player of an audio source finds its Out itself, and
+the store then makes the stop, ADR 109.) The store tests each frame callback that arrives while no
+seek runs or waits. This is the condition under which a frame callback clears the display target,
 so a frame from before the seek to `inPts` is never tested. The `seeked` event does not test
 the stop: a frame that arrives while the seek to `inPts` runs is not tested, and the next
 frame of the playback is. The stop is reached at the first frame that meets one

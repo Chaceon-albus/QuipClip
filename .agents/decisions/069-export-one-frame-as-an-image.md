@@ -4,7 +4,7 @@
 - Date: 2026-11-26
 - Deciders: capric98
 - Amends: ADR 017, ADR 026
-- Amended by: ADR 098, ADR 100, ADR 104
+- Amended by: ADR 098, ADR 100, ADR 104, ADR 109
 
 ## Context
 
@@ -162,6 +162,7 @@ stays until the user closes it, or until the plan accepts the action again.
   frame on screen either. When no frame has a PTS that is not before the inferred PTS, the
   command fails.
 - While the calibration is not ready, the action is not available, as the mark actions are not.
+- (Added on 2026-12-27.) The action is not available for an audio source (ADR 109).
 - For a file with several video streams, the image comes from the stream that an export reads.
   A `MediaSource` preview shows the first video stream of the file (ADR 046).
 - A picture with more than 8 bits for each colour is written with 8 bits. A picture in a wide

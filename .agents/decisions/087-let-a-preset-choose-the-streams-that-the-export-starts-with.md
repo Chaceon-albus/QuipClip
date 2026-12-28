@@ -4,6 +4,7 @@
 - Date: 2026-12-19
 - Deciders: capric98
 - Amends: ADR 013, ADR 036, ADR 040, ADR 080
+- Amended by: ADR 109
 
 ## Context
 
@@ -122,8 +123,11 @@ These rules of ADR 036, ADR 048 and ADR 053 do not change:
   both switches are locked (ADR 036, ADR 053). A preset with `audioOnly` therefore exports the
   video of such sources, with the video settings of the preset. The locked switches show the
   reason.
+- (Added on 2026-12-27.) An export of audio sources writes the audio only, and both switches are
+  locked, whatever the default of the preset is (ADR 109).
 - The backend still refuses an audio-only export of a source whose audio stream holds no packets
-  (ADR 036). The user then turns the video on.
+  (ADR 036). The user then turns the video on. (Added on 2026-12-27: for an audio source, the user
+  chooses another audio track, ADR 109.)
 - The Container row, the size estimate, the blocker and the marks of the encoders of the summary
   follow the effective choice.
 - The Copy switch keeps its choice across a change of the preset (ADR 048), unless an Adjust

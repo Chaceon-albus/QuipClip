@@ -4,7 +4,7 @@
 - Date: 2026-11-24
 - Deciders: capric98
 - Amends: ADR 019, ADR 046
-- Amended by: ADR 064, ADR 070, ADR 078
+- Amended by: ADR 064, ADR 070, ADR 078, ADR 109
 
 ## Context
 
@@ -53,6 +53,9 @@ Each window is an FFmpeg process with an input `-ss` that decodes 20 s of audio.
 
 On macOS, a native source with an audio stream plays its frame step cue through the PCM cue of
 ADR 046. Windows keeps the hidden element of ADR 019.
+
+(Added on 2026-12-27.) An audio source plays its cue through this cue on macOS and on Windows, with
+the PCM windows of a native source (ADR 109).
 
 ### The cue
 

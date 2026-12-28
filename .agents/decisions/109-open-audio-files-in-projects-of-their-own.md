@@ -1,0 +1,335 @@
+# 109. Open audio files in projects of their own
+
+- Status: Accepted
+- Date: 2026-12-27
+- Deciders: capric98
+- Amends: ADR 002, ADR 003, ADR 010, ADR 022, ADR 026, ADR 028, ADR 036, ADR 046, ADR 052, ADR 056,
+  ADR 062, ADR 069, ADR 070, ADR 072, ADR 085, ADR 087, ADR 091
+
+## Context
+
+The import refuses a file that has no pictures. The user asked for the import of audio files, such as `.m4a`, and
+chose this scope on 2026-12-27:
+
+- A project can have only audio files.
+- A project cannot have audio files and videos together for now.
+
+An audio project needs the accuracy of a video project. An edit point is an integer PTS (ADR 002), and the export cuts
+at that PTS (ADR 014). Only an export with Copy audio cuts at whole packets (ADR 048). But three parts of QuipClip need
+pictures:
+
+- The probe takes the times of a source from its video stream.
+- The preview learns the PTS of the playhead from the callback of a presented frame (ADR 003).
+- A step, a mark and a trim move by one video frame (ADR 022, ADR 028, ADR 030).
+
+## Measurements
+
+All measurements are of 2026-12-27 with FFmpeg 9.1 on macOS 27.3.1. The test files had a signal that shows its own
+time. So a script could compare the content that played with the position that the test asked for. AVPlayer is the
+media engine of WKWebView. A hidden WKWebView repeated some of its seeks. Headless Chrome replaced WebView2, which was
+not measured.
+
+1. **The media engines are not exact.** The table gives the error of the content after a seek, in files of 20 minutes.
+
+   | Format                      | macOS         | Chrome                                          |
+   | --------------------------- | ------------- | ----------------------------------------------- |
+   | M4A from FFmpeg, WAV        | None          | None                                            |
+   | MP3 with a constant bitrate | 13 ms         | 13 to 75 ms                                     |
+   | MP3 with a variable bitrate | 0.1 to 15.2 s | 1.6 to 8.4 s                                    |
+   | Raw AAC, FLAC, Opus         | 9 to 108 s    | Less than 24 ms, but some seeks took 1 s to 5 s |
+
+   For M4A from an Apple encoder, the two engines played content that differed by about 48 ms.
+
+2. **No frame callback.** No engine called `requestVideoFrameCallback` for a file with no pictures.
+3. **PCM windows of FFmpeg are exact.** Each window had 20 s of PCM. FFmpeg decoded from 1 s in front of it, and
+   `aresample` with `first_pts` cut the output at its start. A script compared the windows with a decode of the whole
+   file, for AAC, HE-AAC, ALAC, MP3, PCM, FLAC, Opus, Vorbis, WMA and AC-3. The files were also in MP4, Matroska, WebM
+   and MPEG-TS, and 6 of them had 20 minutes.
+   - In a file with a time base of 1 ms (Matroska, WebM, WMA), some windows were up to 1 ms early or late.
+   - In the other files, no window was early or late. The samples were equal in most files. HE-AAC differed by 0.4 % of
+     the level. In two AAC files, some windows differed by up to 9 % of the level. The cause was the noise substitution
+     of the encoder. A file with the same sound and without this substitution had no such difference.
+   - Some files had timestamps that did not agree with their samples. `aresample` had a limit of 5 ms, as for the step
+     cue (ADR 079). Behind a gap or an overlap of 40 ms, each sound was then within 0.4 ms of its timestamp. With the
+     default limit of 100 ms, it was 40 ms from its timestamp up to the end of the window. With the limit of 5 ms, a
+     gap of 4 ms and a slow drift moved a sound by up to 5 ms from its timestamp.
+   - Without the 1 s in front, the first samples of AAC and MP3 differed by up to 7 % of the level.
+   - The first samples came after 36 to 57 ms. In an MP3 of 5 hours with a variable bitrate, this time grew with the
+     position. It was 30 ms at 1 minute and 140 ms near the end.
+   - An MP3 and a raw AAC changed their sample rate and their channels in the middle. The windows were right when a
+     separate filter graph converted the format (ADR 098). In this form, some windows of other files moved by 1 sample.
+     With one graph, the window had silence behind the change, and then late audio up to its end.
+   - Some windows had no audio. They lay in a gap of 60 s, or behind the end of a short audio stream. With one graph,
+     FFmpeg ended without an error and without samples. With two graphs, it failed, because the second graph got no
+     frame. It did not fail when the first graph added one sample of silence at its end.
+4. **A player of this PCM is exact.** A test page played the PCM of FFmpeg with Web Audio and read the clock of the
+   `AudioContext`. In both engines, the content and the position at a pause agreed with the PTS within 0.1 ms.
+5. **The start and the end.** ffprobe gave no start for WAV and raw AAC, and the first packet of these files had the
+   PTS 0. An MP3 started at 25.1 ms, and an M4A from an Apple encoder at 47.9 ms. The length that ffprobe gave for raw
+   AAC was up to two times the real one. The end of the last packet (ADR 052) was up to 44 ms behind the last decoded
+   sample. An encoder fills its last packet, and the decoder removes that part. In a WMA, the end of the last packet
+   was 47 ms in front of the last sample. ffprobe can also decode the last seconds of a file. A script compared the end
+   of this audio with a decode of the whole file, for 97 files.
+   - With a time base of one sample or finer, the end was right, to one sample.
+   - Matroska, WebM and WMA have timestamps in whole milliseconds. The end of the last frame alone was up to 1 ms
+     wrong. An Opus file of 20 s in a WebM ended at 20.001 s. The end that agreed with the timestamps of all decoded
+     frames was right when the sound ended at a whole millisecond. In the other files, it was less than 1 ms from the
+     end of the sound.
+6. **The delay of the output.** In Chrome, the clock of the `AudioContext` was 11 to 16 ms ahead of the output
+   position from `getOutputTimestamp`. The sum of `baseLatency` and `outputLatency` was 13.3 ms. In WebKit, this sum
+   was 3 ms, on a device whose buffer has 4096 frames (85 ms).
+7. **The start of a piece in an export of only audio.** The graph of the export joined 40 pieces in front of a marker,
+   for 7 pairs of sample rates. The marker was compared with the sum of the lengths of the pieces. With pieces of 5 ms,
+   10 ms and 100 ms, the error was less than one output sample for each piece. At some pairs of rates, pieces of 1 ms
+   lost all their samples, and pieces of 3 ms lost a part of them. A second test measured the length of one piece, for
+   111 pairs of a source rate from 2000 Hz to 192000 Hz and an output rate from 8000 Hz to 192000 Hz. A piece with 64
+   samples or more at both rates had an error of less than one output sample. Some pieces with fewer than 30 samples at
+   one of the rates lost samples, or all of them.
+
+The measurements did not include a playback of hours, a change of the output device, or a sleep of the computer.
+
+## Decision
+
+### An audio source
+
+A source is an **audio source** when its file has an audio stream and no pictures. A cover image (`attached_pic`) does
+not count as pictures. The streams decide the kind, and the extension does not. So an MP4 or a Matroska file with only
+audio is an audio source too. Each other source is a **video source**, and its rules do not change.
+
+An FLV with no video stays refused, because its reader finds each place at a video keyframe (ADR 046). A file with no
+audio and no pictures stays refused too.
+
+Each file dialog that takes a video also takes these extensions: `m4a`, `mp3`, `wav`, `flac`, `aac`, `ogg`, `opus`,
+`wma`, `mka`, `aiff` and `aif`. These dialogs are Open, Locate, and Re-import in the export dialog (ADR 072). A drop
+takes the extensions too.
+
+### The probe
+
+The **time stream** of a source gives its times. For a video source, it is the video stream. For an audio source, it
+is the preferred audio stream (ADR 070). The choice of another audio stream does not change the time stream, so each
+mark keeps its place.
+
+`MediaProbe` gets the field `audioOnly`, which only an audio source has. For an audio source:
+
+- `videoStreamIndex`, `videoTimeBase`, `videoStartPts`, `videoDurationTicks`, `videoEndPts` and
+  `approximateDurationSeconds` describe the time stream. The names stay, because the project file and the requests to
+  the backend use them.
+- When ffprobe gives no start, the start is the PTS of the first packet of the time stream.
+- The exact end is the end of the last sample that FFmpeg decodes (measurement 5). The import first reads the last
+  packets, as for a video (ADR 052). When ffprobe gives no length, as for a WebM from a web page, the import reads the
+  packets from the start of the file. Then ffprobe decodes the last 10 s in front of the end of the last packet.
+- A container rounds a timestamp to its time base, so one timestamp alone does not give the end. But frames with no gap
+  between them share one count of samples. The exact end must agree with the timestamp of each of these frames. When a
+  whole tick agrees, it is the exact end. Otherwise, the exact end is the last tick in front of the end.
+- `videoDurationTicks` and `approximateDurationSeconds` are the length from the start to the exact end. The length from
+  ffprobe can be wrong (measurement 5).
+- When a read gives no start or no exact end, the import refuses the file. So the ruler, the player and the export know
+  the end of each audio source.
+- The video codec is empty, the size is 0 × 0, and the other facts of the pictures and the frame rates are absent. To
+  know the kind of a source, code reads `audioOnly` and not these values.
+
+### The step of 10 ms
+
+A step of an audio source is 10 ms, counted from its start PTS. For the page, a step is a frame at a constant rate of
+100 frames per second. The import on the page writes 100/1 into the two frame rates of the source. So the rules of the
+frame grid (ADR 022, ADR 028) also hold for an audio source. They apply to the step keys, the jumps, the marks, the
+trim, the typed time and the zoom limit. A mark has the PTS that is nearest to its step.
+
+- **The step of a position.** The rule of ADR 028 gives the step that holds a position. Where 10 ms is not a whole
+  number of ticks, the PTS of a step is rounded. That rule then has a margin of one tick. So a seek to a mark shows the
+  step of that mark.
+- **A typed time.** It goes to the last tick whose timecode equals the typed value (ADR 028). The preview then shows the
+  start of the step that holds this tick. So a typed time of 1.005 s shows the step at 1.000 s.
+- **The last step.** The last step of a source is the last frame of the grid (ADR 022). It starts in front of the exact
+  end by more than the margin of ADR 028, and it can be shorter than 10 ms. The margin is 1 µs, or one tick where 10 ms
+  is not a whole number of ticks, for example at 22050 Hz. There, a rest of one tick at the end is no step. It has less
+  than 0.15 ms, and it belongs to the step in front of it. So the playback and an Out at the end of a clip include it.
+- **No later step.** No position of a source has a step behind the last one. The end of the source belongs to the last
+  step. A position directly in front of the end does too, where the margin of ADR 028 reaches over the end.
+- **The next clip.** A step key goes to the next clip only from the last step of a clip. From the first step of a clip,
+  it goes back to the last step of the clip in front. A video keeps its own test, which has a tolerance of half a frame.
+- **Several clips.** The steps of each clip count from its own start. The length of an audio file is rarely a whole
+  number of steps. So a sequence of several audio clips never has the common rate of ADR 052. A jump, a typed time and
+  End go to a tick, and the preview shows the step that holds it. A trim uses the steps of the clip that has the edge,
+  and the edge stays in that clip (ADR 052).
+
+This rate is a rule of the page, and not a fact of the file:
+
+- The probe in the backend gives no rate. The page writes no rate into the project file.
+- The timecode shows milliseconds, `HH:MM:SS.mmm` (ADR 028), and no frame number.
+- The status bar and the export dialog show no frame rate for an audio source.
+
+### One kind of source in a project
+
+The clips of a sequence have audio sources or video sources, but not both. When the import would put a source of the
+other kind into the sequence, it refuses that file with an error of its own. The other files of the request still
+import. The test runs when the clip goes into the sequence, and it reads the clips of that moment. A sequence with no
+clip accepts a file of either kind.
+
+The open of a project refuses a document whose clips have sources of both kinds. The test is one more rule of the
+sequence in step 7 of ADR 072, because only the new probes know the kinds.
+
+The format of the project file does not change. An earlier version of QuipClip cannot import an audio file. So it
+shows the sources of an audio project as files to locate (ADR 072), and it does not change the project file.
+
+### The player
+
+The preview plays an audio source with a player of its own, and not with a media element (measurement 1). FFmpeg
+decodes the audio, the backend sends the PCM to the page, and the page plays it with Web Audio. The player has the
+properties, the methods and the events of a media element that the playback store reads (`PlaybackMediaElement`). So
+the store, the playback of the sequence and the transport controls work as for a video. These rules are its own:
+
+- **Calibration.** The media time 0 of the player is the start PTS of the source. So the anchor of ADR 003 is known
+  before a playback, as for the sources of ADR 046.
+- **Presented frames.** In place of a frame callback, the player reports the start of the step that holds its
+  position. It reports when it loads, after each seek, at each animation frame with a new step, and when it stops.
+- **Position.** During a playback, the position is the one that leaves the output. The player reads the clock of the
+  `AudioContext` and subtracts the latency that the web view reports (measurement 6).
+- **Seek.** A seek needs no picture, so it ends with no wait for data.
+- **Wait.** A playback starts when the player has the PCM of the next 0.5 s. Less is enough when the Out or the end
+  comes before that. When the PCM of the position is missing during a playback, the position stands still, and the
+  preview shows its sign for buffering.
+- **Out.** The player reads the Out of a segment playback (ADR 026) before it gives samples to Web Audio. It plays each
+  sample in front of the Out, and no sample at or after it. When its position is at the Out, it tells the store. The
+  store then makes the stop of ADR 026: it pauses the player, and the last step of the segment stays on the playhead.
+  The store makes this stop once, and it completes the segment for Play Program (ADR 074). A report of the last step
+  during the playback is no stop, because the rest of that step must still sound. A video stops at the first callback
+  of its last frame.
+- **End.** The end of the player is the exact end of the source. There, the player pauses and reports the end, as a
+  media element does. An Out at the exact end takes this rule and not the rule before it.
+- **Hidden window.** A hidden window gets no animation frames, so the player does not report each new step there. It
+  still makes each other report, also the one when it stops. The playback goes on. The player still loads the next PCM
+  window, tells the store about the Out, and reports the end.
+- **Another audio track.** A change of the audio track replaces the player, as it replaces the element of a
+  `MediaSource` source (ADR 070). The new player reads the index and the number of channels of the new stream, and no
+  PCM of the old stream stays. It goes to the destination of a seek that runs, or else to the position of the playhead.
+  The playback does not start again.
+- **Failure.** When a window fails, the preview does what it does for a failed window of ADR 046. When the player
+  already got PCM of the source, the preview stops with a notice, and the next seek loads the player again (ADR 039).
+  Otherwise, it shows the panel for a failure.
+
+### The PCM windows of the player
+
+The player gets its PCM in preview windows (ADR 046) of the video lane, with the new container value `audio`. A window
+has 20 s, and its place is fixed. Window `k` has the time from `20 k` s to `20 (k + 1)` s behind the start PTS. One run
+of FFmpeg makes one window:
+
+- FFmpeg reads from 1 s in front of the window to 0.5 s behind it. `aresample` cuts the output at the start of the
+  window. When the timestamps differ by more than 5 ms from the samples, it writes silence or removes samples, as for
+  the step cue (ADR 079). A smaller difference stays (measurement 3).
+- The samples are `f32le` at 48000 Hz. A stream of one channel stays mono, and each other stream becomes stereo. The
+  request names the number of channels, because the conversion from mono to stereo lowers the level by 3 dB. When the
+  probe does not know this number, the request names two channels. A mono stream then has this lower level.
+- A separate filter graph converts the format when the installed FFmpeg can feed one graph from another (ADR 098).
+  FFmpeg removes the audio in front of the time 0 between two graphs. So a window that starts in front of 0 has only
+  one graph.
+- A window can have no audio, for example in a long gap, or where an audio track ends before the time stream. This is
+  no failure, and the window is silence. So that FFmpeg does not fail there, the graph that converts the format adds one
+  sample of silence at its end (measurement 3).
+- The page blends the first 5 ms of a window with the samples that the window before it has behind its end. When the
+  two are equal, the blend changes nothing. Otherwise, it makes the change at the join less sharp. It does not correct a
+  difference of time.
+- When FFmpeg completed a window and it has fewer samples, the rest of it is silence. In a window that still runs, the
+  missing samples are not silence, and the player waits for them. The page drops all samples of a window that it
+  canceled or that failed. It requests such a window again when the player needs it.
+
+The page acknowledges the bytes of a window when they arrive (ADR 046), as for the step cue. So the process of a window
+does not wait for the playback. A window with one graph can be too long behind a change of the format (measurement 3).
+The page drops all samples behind the 0.5 s that follow a window.
+
+The player loads the window of its position, and then the next window when less than 10 s are ahead. When a paused
+player rests at a position for 0.3 s, it loads the PCM that a start there needs. So a later play can often start at
+once. The page keeps the window of the position, the one before it and the one after it.
+
+### The step cue
+
+A step and a scrub play the PCM cue of ADR 062, on macOS and on Windows. Its windows are those of a native source. A
+new cue needs 50 ms of PCM behind its start. So a step in the last 50 ms of an audio track has no sound of its own. A
+cue that a quick step or a held key extends can play a part of these 50 ms. An audio track can be longer than the time
+stream. A cue near the end can then play sound from behind the end of the source.
+
+### The preview
+
+In place of the picture, the preview shows a sign for audio and the name of the file. It shows subtitles as on a video.
+Export Frame (ADR 069) is not available.
+
+### The export and the loudness measurement
+
+An export of audio sources writes only audio (`audioOnly`, ADR 036), whatever stream the preset starts with (ADR 087).
+The switches of the streams are locked, as for a source with no audio. The dialog shows no settings and no facts of
+the video. The output is an `.m4a` or an `.mka` file, as before. The backend refuses a request that writes video from
+an audio source. The loudness measurement (ADR 061) reads the same plan.
+
+Copy audio keeps the rules of ADR 048. It takes AAC, MP3, AC-3 and Opus from an MP4, a MOV, a Matroska, an MPEG-TS or an
+FLV file. So it is not available for a raw MP3 or AAC file, or for a WAV, a FLAC or an Ogg file.
+
+### The recognition and the subtitles
+
+A recognition of an audio source (ADR 085, ADR 091) and `export_piece_starts` use the plan of an export of only audio.
+Such a plan has no stand-in video, so the rule for the start of each piece has two changes:
+
+- The length of a piece is the length of its audio.
+- A piece can have 64 samples or more at its source rate and also at the output rate. Its bound is then one output
+  sample plus 2.25 µs. A piece of 10 ms has them when both rates are 6400 Hz or more. The bound of each other piece is
+  its whole audio.
+
+QuipClip takes the limit of 64 samples from the pairs of rates of measurement 7. The bound is for the resampler and the
+rounding. It is not for the extra audio that the consequences name.
+
+### The waveform
+
+The waveform of an audio source (ADR 056) starts by itself, because no picture helps the user to find a place. When no
+job runs, the page looks for the first clip whose audio source has no waveform, and it starts the job of that source.
+It does not start the job of a source again after the user hid the waveform or canceled the job, or after the job
+failed. The menu of the clip can still start it. A change of the audio track removes the waveform (ADR 070). The same
+rule then starts the job for the new track.
+
+## Rejected alternatives
+
+- **A media element for M4A and WAV.** The other formats still need the player of this record. Then QuipClip has two
+  paths for one task. For M4A files from Apple encoders, the two engines also differ by 48 ms (measurement 1).
+- **A copy of each file in a format that plays right.** A copy takes time and space before the first playback. A WAV
+  of 5 hours has 3.5 GB.
+- **One run of FFmpeg from the position to the end of the file.** It has no joins. But its filters hold the silence of
+  a long gap in memory (ADR 096). Its process also waits while the playback is ahead or pauses. With an FFmpeg that
+  cannot feed one graph from another, all audio behind a change of the format would be late.
+- **The rate of 100 frames per second in the probe.** The backend and the project file would then have a rate that
+  the file does not have.
+- **A test of the kind in each reader of the frame rate.** More than ten places read the rate, and one of them makes
+  the common rate of all clips. A place without the test would have no step.
+- **New names for the fields of the time stream, or a new version of the project format.** An earlier version of
+  QuipClip deletes an autosave whose format it does not know (ADR 089). With the present format, it asks for the
+  files.
+
+## Consequences
+
+- The marks of an audio source lie on steps of 10 ms from its start. An Out at the end of a clip (ADR 052) can lie
+  between two steps. The cut is exact at the PTS of the mark, except in an export with Copy audio (ADR 048).
+- As for a video, no edit action writes an Out at the end of the last clip (ADR 052). So the last step of the last clip
+  is not in a segment. It has about 10 ms or less. The one exception is an Out that was there before a Remove or a Move
+  made this clip the last one.
+- At the junction of two clips, the preview is silent until the next player has its PCM. The export has no such silence
+  (ADR 052).
+- In a file with a time base of 1 ms, the preview and the export can differ by 1 ms. When the sound does not end at a
+  whole millisecond, the exact end is less than 1 ms from the end of the sound. An export can then have silence of less
+  than 1 ms there, or lose this rest of the sound.
+- Timestamps can disagree with the samples of a file. A sound of the preview can then be about 5 ms from its timestamp.
+  In the export, a gap of more than 1 ms at the start of a piece becomes silence. Inside a piece, a gap leaves the
+  sound behind it early. The export adds the missing silence only when the sound is more than 0.1 s early (ADR 014,
+  ADR 091), as for a video.
+- On macOS, the latency that the web view reports can be less than the delay of the device (measurement 6). The sound
+  then comes later than the playhead by the difference. This is one part of the error of a mark that the user sets by
+  ear during a playback. The step of 10 ms and the time between two reports of the player are other parts.
+- A read of the exact end that takes too long refuses the file. In a raw AAC, FFmpeg finds a time only when it reads the
+  file from its start. So a long file of this kind on a slow share can be refused, and it can be opened from a local
+  disk.
+- An FFmpeg before version 7.1 cannot feed one graph from another. The preview is then wrong behind a change of the
+  audio format, up to the end of that window. The export can refuse such a change (ADR 098).
+- An export of only audio keeps two kinds of extra audio, which an export with video removes. The calculated start of a
+  later piece is then early by the sum of the extra audio in the pieces before it. The error of a subtitle there also
+  depends on the time of its cue, because the recognition of the whole file can have the same extra audio.
+  - A file that was joined without a new encode can have audio that overlaps by less than 0.1 s (ADR 096).
+  - In MP2 and MP3, the first frame behind a rise of the sample rate lasts too long. In an MP3, that was 27 ms from
+    22050 Hz to 44100 Hz (ADR 098).
+- A project with videos and audio files needs a later record. It must say what the preview and the export show for an
+  audio clip.

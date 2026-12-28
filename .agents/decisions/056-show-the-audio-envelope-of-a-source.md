@@ -4,7 +4,7 @@
 - Date: 2026-10-28
 - Deciders: capric98
 - Amends: ADR 007, ADR 017, ADR 038, ADR 046, ADR 052
-- Amended by: ADR 057, ADR 058, ADR 070
+- Amended by: ADR 057, ADR 058, ADR 070, ADR 109
 
 ## Context
 
@@ -28,6 +28,7 @@ takes minutes.
 The user chose these points:
 
 - The feature is off by default. The menu of a clip label starts it for the source of that clip.
+  (Changed on 2026-12-27: the envelope of an audio source starts by itself, ADR 109.)
 - The envelope fills from left to right while FFmpeg reads the file.
 - One envelope job runs at a time in the application.
 - While the job runs, the same menu item cancels it.

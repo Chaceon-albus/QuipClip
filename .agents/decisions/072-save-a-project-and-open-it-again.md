@@ -4,7 +4,7 @@
 - Date: 2026-11-26
 - Deciders: capric98
 - Amends: ADR 010, ADR 020, ADR 024, ADR 026, ADR 027, ADR 038, ADR 052, ADR 058, ADR 070
-- Amended by: ADR 073, ADR 089, ADR 095
+- Amended by: ADR 073, ADR 089, ADR 095, ADR 109
 
 ## Context
 
@@ -173,6 +173,10 @@ and its label is "Open…". A file whose name ends in `.qcproj` is a project fil
 ignores the letter case. The dialog that adds a video from the export dialog (ADR 024) still
 lists only videos.
 
+(Changed on 2026-12-27.) The rules of this section for a video are also those for an audio file. Both
+dialogs list audio files too. All clips of a sequence have videos, or all of them have audio files
+(ADR 109).
+
 The action first gets the files: from the file dialog of the system, or from a drop. Only
 then does it decide what it does:
 
@@ -224,6 +228,7 @@ The step starts when the action has the path of one project file.
    have in this session, by the rules of step 4. When that test fails, the step does not
    change the session, and the dialog shows the error. A new probe can give another length
    than the entry has, and the layout of the sequence reads that length (ADR 052).
+   (Added on 2026-12-27: the test also fails for clips with videos and audio files, ADR 109.)
 8. The step changes the session (see "What the open changes").
 
 Until step 8, the step changes nothing of the sequence, of the project and of the title.
@@ -303,8 +308,9 @@ For the sources that are not found, the project dialog shows a list. Each row ha
 the file, the path that the document has, and the reason: the file is absent, the file
 changed, or the file cannot be used, with its error.
 
-- "Locate…" in a row opens the file dialog of the system for one file. The step checks that
-  file as a candidate of the row. Each row has this action, whatever its reason is.
+- "Locate…" in a row opens the file dialog of the system for one file. (Added on 2026-12-27: it
+  lists audio files too, ADR 109.) The step checks that file as a candidate of the row. Each row
+  has this action, whatever its reason is.
 - When the file holds, the row is found. The step then tries, for each other row that is not
   found, the file with the name of that row in the directory of the located file.
 - When the file does not hold, the row stays, and it shows the result of that file.

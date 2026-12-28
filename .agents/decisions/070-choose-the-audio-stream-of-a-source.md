@@ -4,7 +4,7 @@
 - Date: 2026-11-26
 - Deciders: capric98
 - Amends: ADR 010, ADR 019, ADR 024, ADR 046, ADR 056, ADR 061, ADR 062
-- Amended by: ADR 072
+- Amended by: ADR 072, ADR 109
 
 ## Context
 
@@ -51,6 +51,8 @@ audio stream of a source is its override, or its preferred stream when it has no
   one revision of a file (ADR 007), so a file that changed is a new source with no override. Two
   clips of one source have one override.
 - The override is not an edit of the timeline, and Undo does not change it.
+- (Added on 2026-12-27.) The PTS of an audio source are those of its preferred stream, also when it
+  has an override (ADR 109).
 - The override records the absolute index of the stream, and its codec, its sample rate and its
   channel count from the probe of the import.
 - The persisted source of the project document gets the optional field `audioStreamIndex`

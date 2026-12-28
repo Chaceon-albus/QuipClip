@@ -4,7 +4,7 @@
 - Date: 2026-10-02
 - Deciders: capric98
 - Amends: ADR 014, ADR 016, ADR 023, ADR 024, ADR 025
-- Amended by: ADR 043, ADR 048, ADR 061, ADR 087, ADR 096, ADR 097
+- Amended by: ADR 043, ADR 048, ADR 061, ADR 087, ADR 096, ADR 097, ADR 109
 
 ## Context
 
@@ -60,6 +60,8 @@ the same three values, and a test compares them with the Rust names.
   change, the plan refused a stream without packets and without a sample rate, as in MPEG-TS,
   with `sourceAudioRateUnknown`. `videoAndAudio` writes silence for a stream without packets when
   the stream has a sample rate.
+- (Added on 2026-12-27.) The export dialog sends `audioOnly` for audio sources, and the plan refuses
+  another value for them (ADR 109).
 - (Added on 2026-10-03.) `videoAndAudio` with audio that its chains read from the stream runs two
   processes (ADR 043). `videoOnly` and `audioOnly` stay one process.
 

@@ -4,7 +4,7 @@
 - Date: 2026-09-23
 - Deciders: capric98
 - Amends: ADR 002
-- Amended by: ADR 046, ADR 052
+- Amended by: ADR 046, ADR 052, ADR 109
 
 ## Context
 
@@ -73,6 +73,9 @@ The millisecond format is used when the source has no nominal frame rate. It is 
 when the average frame rate and the real frame rate differ, because the source then has a
 variable frame rate and `FF` would not name a frame.
 
+(Changed on 2026-12-27.) An audio source has the millisecond format too (ADR 109). Its steps of 10 ms
+are not frames.
+
 (Changed on 2026-10-28.) On a sequence of several clips (ADR 052), the frame format needs one
 nominal rate for every clip. The whole sequence uses the millisecond format in each of these
 cases:
@@ -135,7 +138,8 @@ The seek follows the rules of ADR 022:
   frame, with no cue.
 - Any other absolute time seeks to the last tick whose timecode equals the typed value, so
   the display then shows exactly the typed value. Without a calibration, it seeks on the
-  approximate clock.
+  approximate clock. (Added on 2026-12-27: for an audio source, the display then shows the start
+  of the step of 10 ms that holds this tick, ADR 109.)
 - An entry that names the frame on screen, with no seek pending and no playback, does
   nothing. During playback it seeks only when the element has already left that frame.
 

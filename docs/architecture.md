@@ -130,6 +130,7 @@ document summarizes them and shows how the parts fit together.
 | [`106-keep-an-flv-playing-where-its-audio-or-both-tracks-are-missing.md`](../.agents/decisions/106-keep-an-flv-playing-where-its-audio-or-both-tracks-are-missing.md)   | The preview of an FLV goes on where the recording has no audio, or no audio and no video   |
 | [`107-show-the-right-picture-in-a-cut-mp4-and-after-each-seek.md`](../.agents/decisions/107-show-the-right-picture-in-a-cut-mp4-and-after-each-seek.md)                 | A cut MP4 has the right marks, and a seek to a PTS shows the picture of that PTS           |
 | [`108-show-the-right-pts-at-the-first-seek-behind-a-playback.md`](../.agents/decisions/108-show-the-right-pts-at-the-first-seek-behind-a-playback.md)                   | On macOS, the first seek behind a playback of an MP4 gives the right mark                  |
+| [`109-open-audio-files-in-projects-of-their-own.md`](../.agents/decisions/109-open-audio-files-in-projects-of-their-own.md)                                             | A project can have audio files in place of videos, with steps of 10 ms and its own player  |
 
 ## Shape
 
