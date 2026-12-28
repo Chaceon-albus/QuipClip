@@ -23,11 +23,14 @@ import type { SnapBoundary } from "./scrubSnap";
 import {
   calculateTrimPreviewLayout,
   clampTrimPts,
+  collectTrimSnapBoundaries,
   isTrimCurrent,
+  keepOutAtEnd,
   resolveTrimTarget,
   TRIM_FRAME_WAIT_MS,
   type SegmentTrimProbe,
   type TrimSequence,
+  type TrimTarget,
 } from "./segmentTrim";
 import {
   createSegmentTrimSession,
@@ -636,6 +639,7 @@ describe("segmentTrimSession: an audio source (ADR 109)", () => {
         const request = { kind: "pts", pts: pts(String(place)) } as const;
         const target = resolveTrimTarget(trim, request, null, {
           boundaries: [],
+          storedPts: new Set(),
           exactPts: new Set(),
         });
         h.session.scrub(target);
@@ -1360,6 +1364,7 @@ describe("segmentTrimSession: a trim across a cold switch (ADR 030 note of 2026-
     };
     return {
       a,
+      A,
       B,
       playback,
       timeline,
@@ -1406,6 +1411,85 @@ describe("segmentTrimSession: a trim across a cold switch (ADR 030 note of 2026-
     expect(h.segment().outPts).toBe("270");
     expect(h.session.getNoticeCount()).toBe(0);
     expect(h.session.getView()).toBeNull();
+  });
+
+  /**
+   * Moves the Out of the segment to the end of a1, and then starts a trim of that Out on the last frame of
+   * a1. With `isOnly`, the user removes b1 between these two steps. Returns the target of a sample that comes
+   * back to that frame, on a lane of 60 px for each second.
+   */
+  function beginAtEndOfA(
+    h: ReturnType<typeof createSequenceHarness>,
+    isOnly = false,
+  ): TrimTarget | null {
+    h.timeline.getState().trimSegmentEdge(h.segment().id, "out", pts("250"));
+    if (isOnly) {
+      h.timeline.getState().removeClip(1);
+    }
+    h.playback.getState().syncPresentedFrame(h.a.key, 249 / 25, 2, h.a.video);
+    const { segments, virtual } = h.timeline.getState();
+    const totalDurationSeconds = isOnly ? 10 : 20;
+    h.session.begin({
+      segmentId: h.segment().id,
+      edge: "out",
+      hasActiveSource: true,
+      totalDurationSeconds,
+      probe: isOnly ? h.A.media.probe : h.laneProbe,
+      sequence:
+        isOnly || virtual === null
+          ? null
+          : { virtual, sources: {}, attachedClipId: "a1" },
+    });
+    const trim = h.session.getDraggingTrim();
+    if (trim === null) {
+      throw new Error("no trim");
+    }
+    const snaps = collectTrimSnapBoundaries({ trim, segments, totalDurationSeconds });
+    const snap = snaps.boundaries.find((boundary) => boundary.pts === "249") ?? null;
+    const request = { kind: "pts", pts: pts("249") } as const;
+    return keepOutAtEnd({
+      trim,
+      target: resolveTrimTarget(trim, request, snap, snaps),
+      snap,
+      snaps,
+      laneWidthPx: totalDurationSeconds * 60,
+      totalDurationSeconds,
+    });
+  }
+
+  it.each([
+    ["a place in the same clip", "230", false, "240"],
+    ["a place in the next clip", "260", false, "240"],
+    ["a place in the only clip", "230", true, "250"],
+  ])(
+    "leaves an Out at the end of its clip when the drag comes back from %s",
+    (_, away, isOnly, undoneOut) => {
+      const h = createSequenceHarness();
+      const back = beginAtEndOfA(h, isOnly);
+      const before = h.timeline.getState().sequenceSegments;
+      expect(before[0]).toMatchObject({ outClipId: "a1", outPts: "250" });
+      h.session.scrub({ pts: pts(away), snap: null, writesAtOnce: false });
+      h.session.scrub(back);
+      h.session.release(back);
+      expect(h.timeline.getState().attachedClipId).toBe("a1");
+      expect(h.timeline.getState().sequenceSegments).toBe(before);
+      expect(h.session.getView()).toBeNull();
+      expect(h.session.getNoticeCount()).toBe(0);
+      // The trim made no undo step, so Undo takes back the edit in front of it.
+      h.timeline.getState().undo();
+      expect(h.timeline.getState().clips).toHaveLength(2);
+      expect(h.timeline.getState().sequenceSegments[0]?.outPts).toBe(undoneOut);
+    },
+  );
+
+  it("draws the preview to the end of the clip while the drag keeps the Out there", () => {
+    const h = createSequenceHarness();
+    const back = beginAtEndOfA(h);
+    expect(h.session.getView()?.targetPts).toBeNull();
+    h.session.scrub(back);
+    expect(h.session.getView()?.targetPts).toBe("250");
+    h.session.scrub({ pts: pts("230"), snap: null, writesAtOnce: false });
+    expect(h.session.getView()?.targetPts).toBeNull();
   });
 
   it("keeps the drag and the release while the new element has no metadata yet", () => {

@@ -19,6 +19,7 @@
  * - The PTS of a presented frame that rounds to the nominal frame of the release target.
  * - The PTS of the step that holds the release target, in an audio source (ADR 109). The rule of the
  *   steps gives it, and the player reports the same PTS, so the write waits for no report.
+ * - The stored Out, unchanged, when a drag brings it back to the end of its clip (`keepOutAtEnd`).
  *
  * A pixel position only chooses a seek target. The browser chooses the frame, and the rule of the steps
  * chooses the step of an audio source.
@@ -73,7 +74,11 @@ import {
 } from "@/lib/timecode";
 import type { Pts, Rational, Segment, TickCount } from "@/types/project";
 import type { ScrubSeekRequest } from "./scrubSeekPlan";
-import { buildSnapBoundaries, type SnapBoundary } from "./scrubSnap";
+import {
+  buildSnapBoundaries,
+  SCRUB_SNAP_THRESHOLD_PX,
+  type SnapBoundary,
+} from "./scrubSnap";
 import type { SegmentEdge } from "./segmentEdges";
 
 /**
@@ -90,6 +95,8 @@ export const TRIM_FRAME_WAIT_MS = 3000;
 export interface SegmentTrimProbe {
   readonly videoStartPts: Pts | null | undefined;
   readonly videoTimeBase: Rational | null | undefined;
+  /** The exact end of the one clip, when it is known. A trim on a sequence of several clips does not read it. */
+  readonly videoEndPts?: Pts | null;
   readonly videoDurationTicks?: TickCount | null;
   readonly avgFrameRate?: Rational | null;
   readonly rFrameRate?: Rational | null;
@@ -136,7 +143,7 @@ export interface TrimClipGrid {
 
 /**
  * The sequence facts that a trim on the grid of a clip reads: the virtual axis, and the probe of
- * each source by source ID.
+ * each source by source ID. A trim on a shared grid reads only the axis (`startsAtClipEnd`).
  */
 export interface TrimSequence {
   readonly virtual: VirtualTimeline;
@@ -231,11 +238,16 @@ export interface SegmentTrim {
    */
   readonly startPlayheadPts: Pts | null;
   /**
-   * True when `startPlayheadPts` is the PTS of the frame on screen. A release on it then writes
-   * it at once, because the browser presented that frame. A drawn position that is not a frame
-   * is only a seek target, and a release on it commits a frame as any other target does.
+   * True when `startPlayheadPts` is the PTS of the frame on screen. A snap to it is then exact
+   * (`TrimSnapSet.exactPts`). False in each other case, for example during a pending seek.
    */
   readonly startPlayheadIsFrame: boolean;
+  /**
+   * True when the trim starts at the end of a clip: the Out is at the exact end, and the playhead is on
+   * the last frame, by the rule of `startsAtClipEnd`, or on the last step of an audio source. A snap to
+   * that playhead can then leave the Out where it is (`keepOutAtEnd`). Absent means false.
+   */
+  readonly startsAtEnd?: boolean;
 }
 
 /** The inputs of `planSegmentTrimStart`. */
@@ -255,7 +267,8 @@ export interface SegmentTrimStartInput {
   readonly totalDurationSeconds: number | null;
   /**
    * The sequence, while it has several clips. When its probe has no exact frame grid, the trim
-   * uses the grid of the clip of the moving edge (`TrimClipGrid`). Absent or null otherwise.
+   * uses the grid of the clip of the moving edge (`TrimClipGrid`). A trim on a shared grid finds the
+   * end of the clip in it (`startsAtClipEnd`). Absent or null otherwise.
    */
   readonly sequence?: TrimSequence | null;
 }
@@ -695,7 +708,61 @@ export function planSegmentTrimStart(input: SegmentTrimStartInput): SegmentTrim 
     maxPts,
     startPlayheadPts: start.pts,
     startPlayheadIsFrame: start.isFrame,
+    ...(startsAtClipEnd(place, probe, input.sequence, gridRate, start)
+      ? { startsAtEnd: true }
+      : {}),
   };
+}
+
+/**
+ * True when the trim of a video starts at the end of a clip (`SegmentTrim.startsAtEnd`): the Out is at the
+ * exact end of the clip, and the playhead is on the last frame of the clip.
+ *
+ * Only the frame on screen counts. While a seek is pending, the frame that it brings is not known yet. The
+ * frame counts as the last one when it is in the clip and starts less than one and a half nominal frames in
+ * front of the end. A last frame of the nominal length starts one nominal frame in front of the end, within
+ * the rounding to ticks. Where the frames at the end are irregular, a frame in front of the last one can
+ * count too, and a last frame of one and a half nominal frames or more does not count.
+ *
+ * @param probe The probe of the one clip. On a sequence of several clips, this function reads the end of the
+ *   clip from the sequence, and not from the probe.
+ * @param gridRate The nominal frame rate of the grid of the trim.
+ */
+function startsAtClipEnd(
+  { segment, edge, laneStartPts, laneTimeBase }: TrimPlace,
+  probe: SegmentTrimProbe,
+  sequence: TrimSequence | null | undefined,
+  gridRate: Rational,
+  playhead: TrimStartPlayhead,
+): boolean {
+  if (edge !== "out" || !playhead.isFrame || playhead.pts === null) {
+    return false;
+  }
+  let start = ptsToBigInt(laneStartPts);
+  let end: bigint;
+  if (sequence == null) {
+    if (!isPtsString(probe.videoEndPts)) {
+      return false;
+    }
+    end = ptsToBigInt(probe.videoEndPts);
+  } else {
+    const clip = edgeClipOf(sequence.virtual, segment, edge);
+    if (clip === null || clip.durationTicks === null || !clip.exactDuration) {
+      return false;
+    }
+    start += clip.startTicks;
+    end = start + clip.durationTicks;
+  }
+  const frame = ptsToBigInt(playhead.pts);
+  const distance = end - frame;
+  return (
+    ptsToBigInt(segment.outPts) === end &&
+    frame >= start &&
+    distance > 0n &&
+    // distance * timeBase < 3 / (2 * rate), as the exact products.
+    2n * distance * BigInt(laneTimeBase.n) * BigInt(gridRate.n) <
+      3n * BigInt(laneTimeBase.d) * BigInt(gridRate.d)
+  );
 }
 
 /** The edge of a trim and its lane, for `planClipTrimStart` and `planAudioTrimStart`. */
@@ -802,6 +869,16 @@ function planAudioTrimStart(
     return null;
   }
   const playhead = resolveTrimStartPlayhead(place.playback, laneStartPts, laneTimeBase);
+  // A pending seek counts too, because its step is known before it ends (ADR 109). The rule of the steps
+  // also gives a step to a place outside the source, so the range comes first.
+  const start = playhead.pts === null ? null : ptsToBigInt(playhead.pts);
+  const startsAtEnd =
+    edge === "out" &&
+    segment.outPts === endPts &&
+    start !== null &&
+    start >= ptsToBigInt(steps.originPts) &&
+    start < ptsToBigInt(endPts) &&
+    audioStepOf(steps, start) === last;
   return {
     segmentId: segment.id,
     edge,
@@ -821,6 +898,7 @@ function planAudioTrimStart(
     lastFrameIndex: last,
     startPlayheadPts: playhead.pts,
     startPlayheadIsFrame: playhead.isFrame,
+    ...(startsAtEnd ? { startsAtEnd } : {}),
   };
 }
 
@@ -993,6 +1071,9 @@ function planClipTrimStart(
     maxPts,
     startPlayheadPts: playhead.pts,
     startPlayheadIsFrame: playhead.isFrame,
+    ...(startsAtClipEnd(place, probe, sequence, gridRate, playhead)
+      ? { startsAtEnd: true }
+      : {}),
   };
 }
 
@@ -1194,8 +1275,13 @@ export interface TrimSnapSet {
   /** The boundaries that the drag can snap to, for `planScrubSeek`. */
   readonly boundaries: readonly SnapBoundary[];
   /**
-   * The PTS values of the boundaries whose release writes the PTS at once: the stored
-   * boundaries, and the playhead at the start when it was the frame on screen.
+   * The PTS values of the stored boundaries, and for an Out in an audio source also the exact end of
+   * that source.
+   */
+  readonly storedPts: ReadonlySet<string>;
+  /**
+   * The values of `storedPts`, and the PTS of the playhead at the start when it was the frame on screen. A
+   * snap to one of them gives a target with that PTS, and a release there waits for no frame.
    */
   readonly exactPts: ReadonlySet<string>;
 }
@@ -1206,12 +1292,10 @@ export interface TrimSnapSet {
  * - The other boundaries of the active source: the In and the Out of each valid segment of
  *   the source, except the edge that the trim moves. A PTS that another boundary shares, such
  *   as the Out of a neighbour after a split, stays. A release on one writes its stored PTS.
- * - The playhead where it was drawn at the start. A release on it writes its PTS at once only
- *   when it was the frame on screen. A drawn position that was a pending display target is only
- *   a seek target, and the release commits a frame of it as of any other target.
+ * - The playhead at the start, as `resolveTrimStartPlayhead` gives it (`SegmentTrim.startPlayheadPts`).
  * - The exact end of an audio source, for an Out that was there at the start. The last step can start
- *   less than the snap distance in front of it. So with a playhead on that step and no snap at the end,
- *   a drag to the right would move the Out back.
+ *   less than the snap distance in front of it. So with a stored boundary on that step and no snap at the
+ *   end, a drag to the right would move the Out back.
  *
  * The pending In of the scrub snap (ADR 022) is not a target: the press selects the segment,
  * and a selection clears the pending In (ADR 007). A boundary outside the range of the trim is
@@ -1222,7 +1306,7 @@ export function collectTrimSnapBoundaries(source: TrimSnapSource): TrimSnapSet {
   const { trim } = source;
   const total = source.totalDurationSeconds;
   if (typeof total !== "number") {
-    return { boundaries: [], exactPts: new Set() };
+    return { boundaries: [], storedPts: new Set(), exactPts: new Set() };
   }
 
   const stored: Pts[] = [];
@@ -1247,6 +1331,7 @@ export function collectTrimSnapBoundaries(source: TrimSnapSource): TrimSnapSet {
     // The range below leaves the end out for an Out that was not there.
     stored.push(trim.endPts);
   }
+  const storedPts = new Set<string>(stored);
   const exactPts = new Set<string>(stored);
   const candidates = [...stored];
   if (trim.startPlayheadPts !== null) {
@@ -1261,7 +1346,7 @@ export function collectTrimSnapBoundaries(source: TrimSnapSource): TrimSnapSet {
     trim.videoTimeBase,
     total,
   ).filter((boundary) => isWithinTrimLimit(trim, boundary.pts));
-  return { boundaries, exactPts };
+  return { boundaries, storedPts, exactPts };
 }
 
 /**
@@ -1271,7 +1356,11 @@ export function collectTrimSnapBoundaries(source: TrimSnapSource): TrimSnapSet {
  */
 export function createTrimSnapBoundaryCache(): (source: TrimSnapSource) => TrimSnapSet {
   let lastSource: TrimSnapSource | null = null;
-  let lastSnaps: TrimSnapSet = { boundaries: [], exactPts: new Set() };
+  let lastSnaps: TrimSnapSet = {
+    boundaries: [],
+    storedPts: new Set(),
+    exactPts: new Set(),
+  };
   return (source) => {
     if (
       lastSource === null ||
@@ -1289,8 +1378,9 @@ export function createTrimSnapBoundaryCache(): (source: TrimSnapSource) => TrimS
 /** The target of one sample of a trim. */
 export interface TrimTarget {
   /**
-   * The place of the edge. The seek of the sample goes there too, except at the end of a clip or of an
-   * audio source: there it goes to the tick in front of the end (`trimScrubPts`).
+   * The place of the edge, unless `keepsOut` is true. The seek of the sample goes there too, except at the
+   * end of the clip of a clip grid or of an audio source: there it goes to the tick in front of the end
+   * (`trimScrubPts`).
    */
   readonly pts: Pts;
   /**
@@ -1299,14 +1389,20 @@ export interface TrimTarget {
    */
   readonly snap: SnapBoundary | null;
   /**
-   * True when a release on this target writes its PTS at once. This holds for:
+   * True when a release on this target writes at once, and waits for no frame. It writes the PTS of the
+   * target, or with `keepsOut` the stored Out. This holds for:
    *
    * - a snap to a stored boundary, or to the frame that was on screen at the start
    *   (`TrimSnapSet.exactPts`);
-   * - the junction at the end of a clip, and the exact end of an audio source;
+   * - the end of the clip of a clip grid, and the exact end of an audio source;
    * - each step of an audio source (ADR 109).
    */
   readonly writesAtOnce: boolean;
+  /**
+   * True when a release on this target leaves the Out where it was at the start, and not at `pts`
+   * (`keepOutAtEnd`). Absent means false.
+   */
+  readonly keepsOut?: boolean;
 }
 
 /**
@@ -1360,6 +1456,65 @@ export function resolveTrimTarget(
     snap: snap !== null && snap.pts === stepPts ? snap : null,
     writesAtOnce: true,
   };
+}
+
+/** The inputs of `keepOutAtEnd`. */
+export interface KeepOutAtEndInput {
+  readonly trim: SegmentTrim;
+  /** The target of the sample (`resolveTrimTarget`). */
+  readonly target: TrimTarget | null;
+  /** The boundary that the sample snapped to, or null (`planScrubSeek`). */
+  readonly snap: SnapBoundary | null;
+  readonly snaps: TrimSnapSet;
+  readonly laneWidthPx: number;
+  readonly totalDurationSeconds: number | null;
+}
+
+/**
+ * How much larger than the snap distance the distance in `keepOutAtEnd` can be, in pixels. It covers the
+ * rounding of the calculation, so a distance of exactly the snap distance is always small enough.
+ */
+const KEEP_OUT_ROUNDING_PX = 1e-6;
+
+/**
+ * The target of a sample, with `keepsOut` when the drag brings the Out back to the end of its clip (ADR 030).
+ *
+ * Play Segment usually rests on the last frame of the segment. When the segment ends with its clip, that
+ * is the last frame of the clip, and the playhead there can be a snap target of the next trim. When the lane
+ * shows the whole of a long video, one frame is much narrower than one pixel. So a release on that playhead
+ * would cut the last frame, and the user could not see it. The release leaves the Out where it is when all
+ * of these are true:
+ *
+ * - The trim started at the end of the clip (`SegmentTrim.startsAtEnd`).
+ * - The sample snapped to the playhead of that start (`SegmentTrim.startPlayheadPts`), and no stored boundary
+ *   has this PTS.
+ * - The distance from this PTS to the end is not larger than the snap distance plus `KEEP_OUT_ROUNDING_PX`.
+ *   The width of the lane and the duration of the ruler convert it to pixels. When it is larger, the release
+ *   is the one of each other snap.
+ *
+ * `keepsOut` changes the boundary that the release writes, and the edge of the preview. The snap, its
+ * indicator and each seek stay those of a snap to the playhead.
+ */
+export function keepOutAtEnd(input: KeepOutAtEndInput): TrimTarget | null {
+  const { trim, target, snap, snaps, laneWidthPx, totalDurationSeconds } = input;
+  if (
+    target === null ||
+    snap === null ||
+    totalDurationSeconds === null ||
+    trim.startsAtEnd !== true ||
+    snap.pts !== trim.startPlayheadPts ||
+    snaps.storedPts.has(snap.pts)
+  ) {
+    return target;
+  }
+  const seconds = ptsElapsedSeconds(trim.originalPts, snap.pts, trim.videoTimeBase);
+  if (seconds === null) {
+    return target;
+  }
+  const distancePx = (seconds / totalDurationSeconds) * laneWidthPx;
+  return distancePx <= SCRUB_SNAP_THRESHOLD_PX + KEEP_OUT_ROUNDING_PX
+    ? { ...target, keepsOut: true }
+    : target;
 }
 
 /**
@@ -1482,6 +1637,8 @@ function isFrameOnScreen(
  *   at once. The release seeks to its frame with `seekToFrameIndex`, unless that frame is
  *   already on screen with no seek pending. In an audio source, every target writes its PTS at once.
  *   The seek goes to that PTS, and for the exact end to the last tick.
+ * - A target that keeps the Out (`keepOutAtEnd`) takes the same seek, but the release writes the stored Out
+ *   again, which changes nothing.
  * - Otherwise the target names nominal frame J, the frame that contains it (ADR 028), kept
  *   inside the range of the trim. When the frame on screen rounds to J, its PTS is written at
  *   once. A pending seek, such as the scrub seek of the drag, still gets the seek to frame J, so
@@ -1525,7 +1682,11 @@ export function planTrimRelease(
         ? null
         : { kind: "frame", frameIndex };
     }
-    return { kind: "write", pts, seek };
+    return {
+      kind: "write",
+      pts: target.keepsOut === true ? trim.originalPts : pts,
+      seek,
+    };
   }
   const frameIndex = releaseFrameIndex(trim, target.pts);
   if (frameIndex === null || frameIndex < 0n) {
@@ -1788,8 +1949,9 @@ export interface TrimPreviewEdges {
   /** The stored boundary of the other edge, which the preview holds still. */
   readonly fixedPts: Pts;
   /**
-   * The boundary that a release at the last sample writes, in an audio source (ADR 109). Null for a
-   * video, whose release can write another frame than the target (`planTrimRelease`).
+   * The boundary that a release at the last sample writes, in an audio source (ADR 109), and for a target
+   * that keeps the Out (`keepOutAtEnd`). Null for each other target of a video, whose release can write
+   * another frame than the target (`planTrimRelease`).
    */
   readonly targetPts: Pts | null;
 }
@@ -1798,16 +1960,15 @@ export interface TrimPreviewEdges {
  * The box of the preview of a trimmed segment: from the fixed edge to the moving edge. It is display
  * only, and it never becomes an edit value.
  *
- * - For a video, the moving edge is the displayed playhead position, which follows the display target
- *   of the seek (ADR 022, ADR 030). It uses the clamp and the expression of `calculatePlayheadLayout`,
- *   so it lies under the playhead.
- * - For an audio source, the moving edge is the target of the trim, at each place of the playhead. The
- *   playhead can leave the target while the pointer rests: a step key moves it, and so does a failed
- *   window of the player. At the exact end, it is one tick in front of the target.
+ * - Without `targetPts`, the moving edge is the displayed playhead position, which follows the display
+ *   target of the seek (ADR 022, ADR 030). It uses the clamp and the expression of
+ *   `calculatePlayheadLayout`, so it lies under the playhead.
+ * - With `targetPts`, the moving edge is this PTS, and the place of the playhead does not count. The scrub of
+ *   a drag that keeps the Out seeks to a place in front of that Out, and a step key or a failed window of the
+ *   player can move the playhead while the pointer rests.
  *
- * The targets of the trim stay inside its range, so the moving edge does too: the Out edge of a video
- * that is one clip stops at the start of the last frame. Returns null when the time axis is not usable,
- * or when the box has no width.
+ * Each edge stops at the ends of the ruler. Returns null when the time axis is not usable, or when the box
+ * has no width.
  */
 export function calculateTrimPreviewLayout(
   { edge, fixedPts, targetPts }: TrimPreviewEdges,

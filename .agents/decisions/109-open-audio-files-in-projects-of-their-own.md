@@ -198,8 +198,12 @@ trim, the typed time and the zoom limit. A mark has the PTS that is nearest to i
   030). The rule of the steps gives this PTS, and the player reports the same PTS for the step. So the trim waits for no
   report. The In can go to each step in front of the Out, and the Out to each step behind the In. An Out that is at the
   exact end of its source when the drag starts can stay there. For this target, the player goes to the last tick. No
-  other Out can go there. The preview of the trim shows the PTS that a release writes, and not the playhead (ADR 030).
-  So it shows the exact end. It also stays at its place when a key moves the playhead during the drag.
+  other Out can go there. (Added on 2026-12-28.) When the drag starts with the playhead on the last step, also during a
+  seek to that step, a snap to this playhead leaves such an Out at the exact end too (ADR 030). Then the player goes to
+  the last step. The conditions of ADR 030 for a stored boundary and for the distance use the PTS of this snap target.
+  During a seek on a sequence of several audio clips, this PTS is the start of the step that holds the target of the
+  seek. The preview of the trim shows the PTS that a release writes, and not the playhead (ADR 030). So it shows the
+  exact end. It also stays at its place when a key moves the playhead during the drag.
 - **The samples of a drag.** The store drops a scrub request at the time of the last request (ADR 022). For an audio
   source, it does this only when the last request was a scrub request too. When an exact seek ends, the display goes to
   the start of the step, which can be in front of the target. A playback can also go on from an exact seek and pause

@@ -89,6 +89,7 @@ import { SegmentSummary } from "./SegmentSummary";
 import {
   createTrimSnapBoundaryCache,
   isTrimCurrent,
+  keepOutAtEnd,
   resolveTrimEdgeSpan,
   resolveTrimGridRate,
   resolveTrimTarget,
@@ -816,8 +817,8 @@ export function TimelinePanel({
    * - It seeks only with a PTS, so it needs the calibration gate. A trim whose calibration or
    *   source stops holding is dropped with no change and with the notice of TrimNotice, and the
    *   rest of the drag is a scrub of the playhead, which ends with the exact seek of ADR 022.
-   * - It snaps to the boundaries of `collectTrimSnapBoundaries`: those of the scrub without the
-   *   edge that it moves, plus the playhead at the start of the trim.
+   * - It snaps to the boundaries of `collectTrimSnapBoundaries`. A snap to the playhead of the start can
+   *   leave the Out at the end of its clip (`keepOutAtEnd`).
    * - The seek target stops at the limit of the trim (`resolveTrimTarget`): one nominal frame
    *   from the other edge, and in an audio source the step next to it (`audioTrimRange`).
    *
@@ -871,7 +872,14 @@ export function TimelinePanel({
     dragLaneXRef.current = plan.laneX;
     dragDirectionRef.current = plan.direction;
 
-    const target = resolveTrimTarget(trim, plan.request, plan.snap, snaps);
+    const target = keepOutAtEnd({
+      trim,
+      target: resolveTrimTarget(trim, plan.request, plan.snap, snaps),
+      snap: plan.snap,
+      snaps,
+      laneWidthPx: laneRect.width,
+      totalDurationSeconds,
+    });
     if (phase === "scrub") {
       segmentTrimSession.scrub(target);
     } else if (isPointerReleaseRef.current) {

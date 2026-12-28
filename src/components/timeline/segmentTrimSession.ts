@@ -268,6 +268,20 @@ export function createSegmentTrimSession(
     notify();
   };
 
+  /**
+   * The boundary that the preview shows for the last sample, or null when the preview follows the
+   * playhead (`TrimPreviewEdges.targetPts`).
+   */
+  const previewPtsOf = (
+    current: SegmentTrim,
+    target: TrimTarget | null,
+  ): Pts | null => {
+    if (target?.keepsOut === true) {
+      return current.originalPts;
+    }
+    return current.steps === undefined ? null : (target?.pts ?? current.originalPts);
+  };
+
   /** The view of a trim with the target of its last sample. The edge stays without one. */
   const viewOf = (
     current: SegmentTrim,
@@ -277,8 +291,7 @@ export function createSegmentTrimSession(
     segmentId: current.segmentId,
     edge: current.edge,
     fixedPts: current.fixedPts,
-    targetPts:
-      current.steps === undefined ? null : (target?.pts ?? current.originalPts),
+    targetPts: previewPtsOf(current, target),
     phase,
   });
 
@@ -497,7 +510,8 @@ export function createSegmentTrimSession(
         return;
       }
       const next = viewOf(dragging, "dragging", target);
-      // The view of a video has no target, so it stays the same during the drag.
+      // The view of a video has a target only while the drag keeps the Out, so most samples change
+      // nothing in it.
       if (next.targetPts !== view?.targetPts) {
         setView(next);
       }
@@ -524,9 +538,10 @@ export function createSegmentTrimSession(
         if (releasePlan.seek !== null) {
           runSeek(releasePlan.seek, released);
         } else {
-          // The written frame is on screen. A scrub of the drag that still waits for another clip
-          // must not move the playhead away from it. The drop also comes before the write, so the
-          // write names the clip on screen and not the clip that the scrub waits for.
+          // The release needs no seek (`planTrimRelease`). A scrub of the drag that still waits for
+          // another clip must not move the playhead away from the picture on screen. The drop comes
+          // before the write, so `pointOnScreen` reads the PTS on the clip on screen. The store then
+          // applies the boundary rules of ADR 052.
           stores.dropNavigation?.();
         }
         commit(released, releasePlan.pts);

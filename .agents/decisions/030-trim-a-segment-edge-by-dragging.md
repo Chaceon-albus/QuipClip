@@ -128,6 +128,30 @@ release commits the frame that the browser presents at the end of the drag.
   PTS, and the release seeks with `seekToFrameIndex` to the frame of that boundary. The start
   playhead is the frame on screen only when no seek was pending; it then writes its PTS. When
   a seek was pending, it is only a seek target, and the trim commits its frame `J` as above.
+- (Added on 2026-12-28.) **An Out that comes back to the end of its clip.** Play Segment usually
+  rests on the last frame of the segment (ADR 026). When the segment ends with its clip, a drag
+  of the Out back to that end can snap to this playhead. The release wrote the PTS of that frame,
+  so the segment lost its last frame. When the lane shows the whole of a long video, one frame is
+  much narrower than one pixel, so the user could not see it. Now the release leaves the Out
+  where it is when all of these conditions are true:
+  - At the start of the drag, the Out was at the exact end of its clip, the `videoEndPts` of
+    ADR 052.
+  - At the start of the drag, the last frame of that clip was on screen, with no pending seek. A
+    frame counts as the last one when it starts less than one and a half nominal frames in front
+    of the end.
+  - The pointer snapped to that playhead, and no stored boundary has the PTS of that frame.
+  - The distance from the PTS of that frame to the end is not larger than the snap distance (ADR
+    022). The width of the lane and the duration of the ruler convert it to pixels. A millionth of
+    a pixel more is allowed, because the code calculates with rounded numbers.
+
+  The preview of the trim then shows the Out at the end. The snap and each seek are the same as
+  before. To cut the last frame, use Mark Out on that frame. When the distance is larger, nothing
+  changed: a drag to the playhead can cut that frame too. ADR 109 gives the rule for an audio
+  source.
+
+  The list of the snap targets at the start of this decision also names each junction. For a
+  video, the code snaps to a junction only when another boundary or the start playhead is there.
+  This change does not alter that.
 - **Escape** returns through `seekToFrameIndex` to the frame of the start playhead.
 - (Added on 2026-09-24.) **A secondary press** on an edge, and a Control press on macOS,
   opens the context menu of the segment (ADR 007) and never starts a trim.

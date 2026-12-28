@@ -5,13 +5,17 @@ import {
   lastAudioStep,
   nominalFrameAt,
 } from "@/features/media/audioSource";
+import type { ImportMediaResult } from "@/features/media/types";
 import type { PresentedFrame } from "@/features/playback";
 import {
   audioSequence,
   playAudioSequence,
   wav,
 } from "@/features/sequence/audioTestSupport";
+import { virtualMediaOf } from "@/features/sequence/virtualMedia";
 import { TIMELINE_GUTTER_WIDTH_PX } from "@/features/timeline";
+import type { SequenceSource } from "@/features/timeline/sequence";
+import { createTimelineStore } from "@/features/timeline/store";
 import type { VirtualClip } from "@/features/timeline/virtualTime";
 import type { Pts, Rational, Segment, TickCount } from "@/types/project";
 import { planScrubSeek } from "./scrubSeekPlan";
@@ -28,6 +32,7 @@ import {
   createTrimSnapBoundaryCache,
   isTrimCurrent,
   isWithinTrimLimit,
+  keepOutAtEnd,
   planSegmentTrimStart,
   planTrimCancel,
   planTrimRelease,
@@ -168,6 +173,70 @@ function waitPlan(plan: TrimReleasePlan): Extract<TrimReleasePlan, { kind: "wait
 
 function snapsOf(trim: SegmentTrim): TrimSnapSet {
   return collectTrimSnapBoundaries({ trim, segments, totalDurationSeconds: TOTAL });
+}
+
+const NO_SNAPS: TrimSnapSet = {
+  boundaries: [],
+  storedPts: new Set(),
+  exactPts: new Set(),
+};
+
+/** The lane of one sample, and what it can snap to (`sampleAt`). */
+interface SampleLane {
+  readonly laneWidthPx: number;
+  readonly totalDurationSeconds: number;
+  readonly segments?: readonly Segment[];
+  readonly isSnapSuppressed?: boolean;
+}
+
+/** The target of a sample `laneX` px from the start of a lane, with the calls of the timeline panel. */
+function sampleAt(trim: SegmentTrim, laneX: number, lane: SampleLane): TrimTarget {
+  const { laneWidthPx, totalDurationSeconds } = lane;
+  const snaps = collectTrimSnapBoundaries({
+    trim,
+    segments: lane.segments ?? [],
+    totalDurationSeconds,
+  });
+  const plan = planScrubSeek({
+    pointerX: TIMELINE_GUTTER_WIDTH_PX + laneX,
+    phase: "final",
+    isDragSample: true,
+    canSeek: true,
+    canSeekExactly: true,
+    canSeekApproximately: false,
+    lane: { left: TIMELINE_GUTTER_WIDTH_PX, width: laneWidthPx },
+    container: { left: 0, right: TIMELINE_GUTTER_WIDTH_PX + laneWidthPx },
+    totalDurationSeconds,
+    videoStartPts: trim.videoStartPts,
+    videoTimeBase: trim.videoTimeBase,
+    videoDurationTicks: null,
+    boundaries: snaps.boundaries,
+    isSnapSuppressed: lane.isSnapSuppressed ?? false,
+    previousLaneX: null,
+    previousDirection: 0,
+  });
+  const target = keepOutAtEnd({
+    trim,
+    target: resolveTrimTarget(trim, plan.request, plan.snap, snaps),
+    snap: plan.snap,
+    snaps,
+    laneWidthPx,
+    totalDurationSeconds,
+  });
+  if (target === null) {
+    throw new Error("no target");
+  }
+  return target;
+}
+
+/** The PTS that a release on this target writes at once, or null when it writes none at once. */
+function writtenPts(
+  trim: SegmentTrim,
+  target: TrimTarget,
+  now: SegmentTrimPlayback,
+): Pts | null {
+  const plan = planTrimRelease(trim, target, now);
+  return plan.kind === "write" ? plan.pts : null;
 }
 
 describe("calculateTrimLimitPts", () => {
@@ -1440,12 +1509,11 @@ describe("a trim on the grid of a clip (ADR 052)", () => {
     // The stored Out is the junction, so the cap is the junction, and a drag does not pull it
     // back to the last frame.
     expect(trim.maxPts).toBe(String(JUNCTION));
-    const snaps: TrimSnapSet = { boundaries: [], exactPts: new Set() };
     const target = resolveTrimTarget(
       trim,
       { kind: "pts", pts: pts("950000") },
       null,
-      snaps,
+      NO_SNAPS,
     );
     expect(target).toEqual({ pts: String(JUNCTION), snap: null, writesAtOnce: true });
     if (target === null) {
@@ -1553,6 +1621,281 @@ describe("a trim on the grid of a clip (ADR 052)", () => {
   });
 });
 
+describe("an Out that a drag brings back to the end of its clip (ADR 030)", () => {
+  interface VideoFile {
+    readonly timeBase: Rational;
+    readonly rate: Rational;
+    readonly ticks: number;
+    /** False for a file whose probe gives no `videoEndPts`. */
+    readonly hasEnd?: boolean;
+  }
+  const ms: Rational = { n: 1, d: 1000 };
+  const fps30: Rational = { n: 30, d: 1 };
+  /** 250 frames in 10 s. */
+  const at25: VideoFile = { timeBase: tb90k, rate: fps25, ticks: 900_000 };
+  /** 300 frames in 10 s. */
+  const at30: VideoFile = { timeBase: tb90k, rate: fps30, ticks: 900_000 };
+  /** 60 px for each second. A frame at 25 fps has 2.4 px. */
+  const PX_PER_SECOND = 60;
+
+  /** The lane of a timeline with one clip of each file. */
+  function laneOf(...files: readonly VideoFile[]) {
+    const media: Record<string, ImportMediaResult> = {};
+    const facts: SequenceSource[] = [];
+    const clips = files.map(({ timeBase, rate, ticks, hasEnd = true }, index) => {
+      const id = `/${index}.mp4`;
+      const probe = {
+        videoTimeBase: timeBase,
+        videoStartPts: pts("0"),
+        videoEndPts: hasEnd ? pts(String(ticks)) : null,
+        videoDurationTicks: String(ticks) as TickCount,
+        approximateDurationSeconds: (ticks * timeBase.n) / timeBase.d,
+      };
+      media[id] = {
+        probe: { ...probe, avgFrameRate: rate, rFrameRate: rate },
+      } as unknown as ImportMediaResult;
+      facts.push({ id, ...probe });
+      return { id: `clip ${index}`, sourceId: id };
+    });
+    const store = createTimelineStore();
+    store.getState().insertClips(0, clips, facts);
+    const timeline = store.getState();
+    const { virtual } = timeline;
+    const probe = virtualMediaOf(timeline, media)?.probe;
+    if (virtual === null || probe === undefined) {
+      throw new Error("the timeline has no axis");
+    }
+    const { n, d } = virtual.timeBase;
+    const secondsOf = (value: string) => (Number(value) * n) / d;
+    /** The PTS on the lane of a tick of a clip. */
+    const at = (index: number, tick: number): string => {
+      const { startTicks, scale } = virtual.clips[index];
+      return String(BigInt(virtual.originPts) + startTicks + BigInt(tick) * scale);
+    };
+    const totalDurationSeconds = secondsOf(String(virtual.totalTicks));
+    return {
+      at,
+      endOf: (index: number) => at(index, files[index].ticks),
+      secondsOf,
+      /** The playback with the frame at `value` on screen. */
+      show: (value: string) =>
+        playback({ presentedFrame: frame(secondsOf(value), value) }),
+      view: { laneWidthPx: totalDurationSeconds * PX_PER_SECOND, totalDurationSeconds },
+      /** A trim of an edge of the segment `[inPts, outPts)`. The clip `index` is on screen. */
+      trim: (
+        index: number,
+        [inPts, outPts]: readonly [string, string],
+        start: SegmentTrimPlayback,
+        edge: "in" | "out" = "out",
+      ) =>
+        startTrim({
+          segmentId: "s",
+          edge,
+          segments: [segment("s", inPts, outPts)],
+          playback: start,
+          probe,
+          totalDurationSeconds,
+          sequence:
+            files.length > 1
+              ? { virtual, sources: media, attachedClipId: `clip ${index}` }
+              : null,
+        }),
+    };
+  }
+  type Lane = ReturnType<typeof laneOf>;
+
+  /**
+   * What the release writes at once when the trim of the Out of the clip `index` starts on the frame at
+   * `value`, and the drag comes back to that frame.
+   */
+  function comeBack(lane: Lane, index: number, value: string): Pts | null {
+    const start = lane.show(value);
+    const trim = lane.trim(index, [lane.at(index, 0), lane.endOf(index)], start);
+    const target = sampleAt(trim, lane.secondsOf(value) * PX_PER_SECOND, lane.view);
+    expect(target.snap?.pts).toBe(value);
+    return writtenPts(trim, target, start);
+  }
+
+  it.each<[string, Lane, number]>([
+    ["the first of two clips on one frame grid", laneOf(at25, at25), 0],
+    ["the last clip on one frame grid", laneOf(at25, at25), 1],
+    ["the first of two clips with two frame rates", laneOf(at25, at30), 0],
+    ["the last clip with two frame rates", laneOf(at30, at25), 1],
+    ["the only clip", laneOf(at25), 0],
+  ])("stays there when the drag snaps to the last frame: %s", (_, lane, index) => {
+    const last = lane.at(index, 249 * FRAME);
+    const end = lane.endOf(index);
+    const trim = lane.trim(index, [lane.at(index, 0), end], lane.show(last));
+    const lastX = lane.secondsOf(last) * PX_PER_SECOND;
+    const frameIndex = trimNearestFrameIndexOf(trim, pts(last));
+    for (const offsetPx of [-6, -3, 0, 2.4, 6]) {
+      const target = sampleAt(trim, lastX + offsetPx, lane.view);
+      const onScreen = { kind: "write", pts: end, seek: null };
+      expect(planTrimRelease(trim, target, lane.show(last))).toEqual(onScreen);
+      // The snap and each seek are those of a snap to the playhead.
+      expect(target.snap?.pts).toBe(last);
+      expect(trimScrubPts(trim, target)).toBe(last);
+      expect(trimScrubLeadSeconds(trim, target)).toBe(0);
+      for (const now of [
+        lane.show(lane.at(index, 0)),
+        { ...lane.show(last), seekTargetSeconds: lane.secondsOf(last) },
+      ]) {
+        expect(planTrimRelease(trim, target, now)).toEqual({
+          kind: "write",
+          pts: end,
+          seek: { kind: "frame", frameIndex },
+        });
+      }
+    }
+    // More than 6 px from the playhead, the pointer gives the place.
+    const inside = sampleAt(trim, lastX - 7, lane.view);
+    expect(inside.snap).toBeNull();
+    expect(writtenPts(trim, inside, lane.show(last))).toBeNull();
+    // With Alt, the drag does not snap, so the frame under the pointer counts.
+    const free = sampleAt(trim, lastX + 1, { ...lane.view, isSnapSuppressed: true });
+    expect(writtenPts(trim, free, lane.show(last))).toBe(last);
+  });
+
+  it("cuts the last frame with the end 6.01 px away, and not with 5.99 px", () => {
+    const lane = laneOf(at25, at25);
+    const last = lane.at(0, 249 * FRAME);
+    const trim = lane.trim(0, ["0", lane.endOf(0)], lane.show(last));
+    /** The release on the playhead, on a lane where a frame has `framePx`. */
+    const release = (framePx: number) => {
+      const laneWidthPx = lane.view.totalDurationSeconds * 25 * framePx;
+      const target = sampleAt(trim, 249 * framePx, { ...lane.view, laneWidthPx });
+      return writtenPts(trim, target, lane.show(last));
+    };
+    expect(release(5.99)).toBe(lane.endOf(0));
+    expect(release(6.01)).toBe(last);
+  });
+
+  it("allows a millionth of a pixel more than the snap distance", () => {
+    /** True when the Out stays, on a lane of 2550 px. The next clip has this number of microseconds. */
+    const staysThere = (ticks: number) => {
+      const us: Rational = { n: 1, d: 1_000_000 };
+      const lane = laneOf(at25, { timeBase: us, rate: fps25, ticks });
+      const last = lane.at(0, 249 * FRAME);
+      const trim = lane.trim(0, ["0", lane.endOf(0)], lane.show(last));
+      const laneWidthPx = 2550;
+      const laneX =
+        (lane.secondsOf(last) / lane.view.totalDurationSeconds) * laneWidthPx;
+      const target = sampleAt(trim, laneX, { ...lane.view, laneWidthPx });
+      const written = writtenPts(trim, target, lane.show(last));
+      expect([last, lane.endOf(0)]).toContain(written);
+      return written === lane.endOf(0);
+    };
+    // The end is 6 px away. As a product of doubles, it is 6.000000000000001 px.
+    expect(staysThere(7_000_000)).toBe(true);
+    // 6.0000007 px and 6.0000011 px.
+    expect(staysThere(6_999_998)).toBe(true);
+    expect(staysThere(6_999_997)).toBe(false);
+  });
+
+  it("goes to a boundary of another segment on the last frame, or beside it", () => {
+    const lane = laneOf(at25, at25);
+    const last = lane.at(0, 249 * FRAME);
+    const trim = lane.trim(0, ["0", lane.endOf(0)], lane.show(last));
+    for (const other of [last, lane.at(0, 248 * FRAME)]) {
+      const target = sampleAt(trim, lane.secondsOf(other) * PX_PER_SECOND, {
+        ...lane.view,
+        segments: [segment("t", "0", other)],
+      });
+      expect(writtenPts(trim, target, lane.show(last))).toBe(other);
+    }
+  });
+
+  it.each<[string, VideoFile, number]>([
+    ["25 fps, in ticks of 1/90000 s", at25, 5399],
+    ["30 fps, in ticks of 1 ms", { timeBase: ms, rate: fps30, ticks: 10_000 }, 49],
+    [
+      "29.97 fps, in ticks of 1/90000 s",
+      { timeBase: tb90k, rate: { n: 30_000, d: 1001 }, ticks: 900_900 },
+      4504,
+    ],
+    [
+      "one tick for each frame",
+      { timeBase: { n: 1, d: 25 }, rate: fps25, ticks: 250 },
+      1,
+    ],
+  ])(
+    "takes a frame less than one and a half frames in front of the end: %s",
+    (_, file, most) => {
+      for (const lane of [laneOf(file, file), laneOf(file)]) {
+        const end = lane.endOf(0);
+        const inFront = (ticks: number) => String(Number(end) - ticks);
+        expect(comeBack(lane, 0, inFront(1))).toBe(end);
+        expect(comeBack(lane, 0, inFront(most))).toBe(end);
+        expect(comeBack(lane, 0, inFront(most + 1))).toBe(inFront(most + 1));
+      }
+    },
+  );
+
+  it("takes only a frame of the clip that ends there", () => {
+    // Clips of 10 s, of one frame and of 10 s. The last frame of the first clip starts 16 ms in front of
+    // its end, and 49 ms in front of the end of the short clip.
+    const long: VideoFile = { timeBase: ms, rate: fps30, ticks: 10_000 };
+    const lane = laneOf(long, { ...long, ticks: 33 }, long);
+    const release = (index: number, value: string) => {
+      const start = lane.show(value);
+      const trim = lane.trim(index, ["9000", "10033"], start);
+      const target = sampleAt(trim, lane.secondsOf(value) * PX_PER_SECOND, lane.view);
+      expect(target.snap?.pts).toBe(value);
+      return writtenPts(trim, target, start);
+    };
+    expect(release(0, "9984")).toBe("9984");
+    expect(release(1, "10000")).toBe("10033");
+    // A frame of the clip behind it.
+    expect(release(2, "10034")).toBe("10034");
+  });
+
+  it("waits for the frame of a seek that was pending at the start", () => {
+    const lane = laneOf(at25, at25);
+    const last = lane.at(0, 249 * FRAME);
+    const start = {
+      ...lane.show(lane.at(0, 248 * FRAME)),
+      seekTargetSeconds: lane.secondsOf(last),
+    };
+    const trim = lane.trim(0, ["0", lane.endOf(0)], start);
+    const target = sampleAt(trim, lane.secondsOf(last) * PX_PER_SECOND, lane.view);
+    expect(target.snap?.pts).toBe(last);
+    // The release can still write another PTS, so the preview does not show the end.
+    expect(target.keepsOut).not.toBe(true);
+    expect(planTrimRelease(trim, target, start)).toEqual({
+      kind: "wait",
+      frameIndex: 249n,
+    });
+  });
+
+  it("changes no trim of an In, or of an Out beside the end", () => {
+    const lane = laneOf(at25, at25);
+    const last = lane.at(0, 249 * FRAME);
+    const release = (edge: "in" | "out", inPts: string, outPts: string) => {
+      const trim = lane.trim(0, [inPts, outPts], lane.show(last), edge);
+      const target = sampleAt(trim, lane.secondsOf(last) * PX_PER_SECOND, lane.view);
+      return writtenPts(trim, target, lane.show(last));
+    };
+    expect(release("out", "0", "900000")).toBe("900000");
+    expect(release("out", "0", "899999")).toBe(last);
+    expect(release("out", "0", "900001")).toBe(last);
+    // The In of a segment that ends with this clip, and the In at the start of the next clip.
+    expect(release("in", "0", "900000")).toBe(last);
+    expect(release("in", "900000", "990000")).toBe(last);
+  });
+
+  it("changes no trim of an Out at an end that is an estimate", () => {
+    const estimate: VideoFile = { ...at25, hasEnd: false };
+    for (const [lane, index] of [
+      [laneOf(at25, estimate), 1],
+      [laneOf(estimate, at30), 0],
+      [laneOf(estimate), 0],
+    ] as const) {
+      const last = lane.at(index, 249 * FRAME);
+      expect(comeBack(lane, index, last)).toBe(last);
+    }
+  });
+});
+
 describe("the trim of an audio source (ADR 109)", () => {
   const tb44k: Rational = { n: 1, d: 44_100 };
   /** One step of 10 ms. */
@@ -1582,7 +1925,7 @@ describe("the trim of an audio source (ADR 109)", () => {
       trim,
       { kind: "pts", pts: pts(String(value)) },
       null,
-      { boundaries: [], exactPts: new Set() },
+      NO_SNAPS,
     );
     if (target === null) {
       throw new Error("no target");
@@ -1640,42 +1983,113 @@ describe("the trim of an audio source (ADR 109)", () => {
     );
   });
 
-  it("keeps an Out at the exact end when a drag goes to the right end of the lane", () => {
-    // The last step is on screen, 1 px in front of the end.
-    const trim = outTrim(END, {
-      playback: playback({ presentedFrame: frame(10, LAST_STEP_PTS) }),
-    });
-    const snaps = collectTrimSnapBoundaries({
-      trim,
-      segments: [segment("a", "44100", String(END))],
-      totalDurationSeconds: END / 44_100,
-    });
-    const release = (laneX: number) => {
-      const plan = planScrubSeek({
-        pointerX: TIMELINE_GUTTER_WIDTH_PX + laneX,
-        phase: "final",
-        isDragSample: true,
-        canSeek: true,
-        canSeekExactly: true,
-        canSeekApproximately: true,
-        lane: { left: TIMELINE_GUTTER_WIDTH_PX, width: 1400 },
-        container: { left: 0, right: TIMELINE_GUTTER_WIDTH_PX + 1400 },
-        totalDurationSeconds: END / 44_100,
-        videoStartPts: trim.videoStartPts,
-        videoTimeBase: trim.videoTimeBase,
-        videoDurationTicks: audioProbe.videoDurationTicks,
-        boundaries: snaps.boundaries,
-        isSnapSuppressed: false,
-        previousLaneX: 1390,
-        previousDirection: 1,
+  /** A lane of 1400 px. A step has about 1.4 px, and the last step a little less than 1 px. */
+  const lane = { laneWidthPx: 1400, totalDurationSeconds: END / 44_100 };
+
+  it.each<[string, SegmentTrimPlayback]>([
+    ["the last step on screen", playback({ presentedFrame: frame(10, LAST_STEP_PTS) })],
+    [
+      "a seek to the last tick",
+      playback({ presentedFrame: null, seekTargetSeconds: (END - 1) / 44_100 }),
+    ],
+  ])(
+    "keeps an Out at the exact end when a drag comes back to it, with %s",
+    (_, start) => {
+      const trim = outTrim(END, { playback: start });
+      const release = (laneX: number) =>
+        writtenPts(trim, sampleAt(trim, laneX, lane), playback());
+      for (const laneX of [1500, 1400, 1399, 1398, 1394]) {
+        expect(release(laneX)).toBe(String(END));
+      }
+      expect(release(1200)).toBe(String(Math.floor((END * 1200) / 1400 / STEP) * STEP));
+      // The seek is the one of a snap to the last step.
+      const target = sampleAt(trim, 1398, lane);
+      expect(trimScrubPts(trim, target)).toBe(LAST_STEP_PTS);
+      expect(trimScrubLeadSeconds(trim, target)).toBe(0);
+      expect(planTrimRelease(trim, target, playback())).toEqual({
+        kind: "write",
+        pts: String(END),
+        seek: { kind: "pts", pts: LAST_STEP_PTS },
       });
-      return resolveTrimTarget(trim, plan.request, plan.snap, snaps)?.pts;
+      // At the right end of the lane, the drag snaps to the exact end.
+      for (const laneX of [1500, 1400]) {
+        const atEnd = sampleAt(trim, laneX, lane);
+        expect(atEnd.snap?.pts).toBe(String(END));
+        expect(trimScrubPts(trim, atEnd)).toBe(String(END - 1));
+      }
+    },
+  );
+
+  it("cuts the last step with the end 6.005 px away, and not with 6 px", () => {
+    // A source of 2 s. The last step starts at 1.99 s.
+    const start = playback({ presentedFrame: frame(1.99, "87759") });
+    const trim = outTrim(88_200, {
+      probe: { ...audioProbe, videoDurationTicks: "88200" as TickCount },
+      totalDurationSeconds: 2,
+      playback: start,
+    });
+    const release = (laneWidthPx: number) => {
+      const laneX = (1.99 / 2) * laneWidthPx;
+      const target = sampleAt(trim, laneX, { laneWidthPx, totalDurationSeconds: 2 });
+      return writtenPts(trim, target, start);
     };
-    expect(release(1500)).toBe(String(END));
-    expect(release(1400)).toBe(String(END));
-    // The step on screen is nearer.
-    expect(release(1399)).toBe(LAST_STEP_PTS);
-    expect(release(1200)).toBe(String(Math.floor((END * 1200) / 1400 / STEP) * STEP));
+    expect(release(1200)).toBe("88200");
+    expect(release(1201)).toBe("87759");
+  });
+
+  it("keeps an Out at the exact end behind a seek to the tick in front of the last step", () => {
+    // Step 1001 starts at tick 220720.5, so its PTS is 220721. The tick in front of that PTS belongs to the
+    // step too, by the margin of ADR 028.
+    const release = (tick: number) => {
+      const start = playback({
+        presentedFrame: null,
+        seekTargetSeconds: tick / 22_050,
+      });
+      const trim = outTrim(220_900, {
+        segments: [segment("a", "22050", "220900")],
+        probe: {
+          ...audioProbe,
+          videoTimeBase: { n: 1, d: 22_050 },
+          videoDurationTicks: "220900" as TickCount,
+        },
+        totalDurationSeconds: 220_900 / 22_050,
+        playback: start,
+      });
+      const view = { laneWidthPx: 1400, totalDurationSeconds: 220_900 / 22_050 };
+      return writtenPts(trim, sampleAt(trim, (tick / 220_900) * 1400, view), start);
+    };
+    expect(release(220_721)).toBe("220900");
+    expect(release(220_720)).toBe("220900");
+    // Step 1000.
+    expect(release(220_719)).toBe("220500");
+  });
+
+  it("moves an Out to the playhead on another step, or from a step in front of it", () => {
+    const release = (outPts: number, step: number) => {
+      const value = String(step * STEP);
+      const start = playback({ presentedFrame: frame(10, value) });
+      const trim = outTrim(outPts, { playback: start });
+      const laneX = (Number(value) / END) * 1400;
+      return writtenPts(trim, sampleAt(trim, laneX, lane), start);
+    };
+    expect(release(END, 1000)).toBe(String(END));
+    expect(release(END, 999)).toBe(String(999 * STEP));
+    expect(release(999 * STEP, 1000)).toBe(LAST_STEP_PTS);
+  });
+
+  it("moves the In to the playhead on the last step", () => {
+    const start = playback({ presentedFrame: frame(10, LAST_STEP_PTS) });
+    const trim = outTrim(END, { edge: "in", playback: start });
+    expect(writtenPts(trim, sampleAt(trim, 1398, lane), start)).toBe(LAST_STEP_PTS);
+  });
+
+  it("moves an Out at the exact end to a boundary of another segment on the last step", () => {
+    const start = playback({ presentedFrame: frame(10, LAST_STEP_PTS) });
+    const trim = outTrim(END, { playback: start });
+    const segments = [segment("b", "0", LAST_STEP_PTS)];
+    expect(writtenPts(trim, sampleAt(trim, 1398, { ...lane, segments }), start)).toBe(
+      LAST_STEP_PTS,
+    );
   });
 
   it("keeps an In in the last step in front of an Out at the exact end", () => {
@@ -1832,6 +2246,13 @@ describe("the trim of an audio source (ADR 109)", () => {
       pts: String(2 * END),
       writesAtOnce: true,
     });
+    // The playhead on the last step of this clip, about 1 px in front of the end.
+    const start = playback({
+      presentedFrame: frame(20, String(END + 1000 * STEP)),
+    });
+    const back = outTrim(2 * END, { ...overrides, playback: start });
+    const view = { laneWidthPx: 2800, totalDurationSeconds: (2 * END) / 44_100 };
+    expect(writtenPts(back, sampleAt(back, 2798, view), start)).toBe(String(2 * END));
   });
 
   it("keeps an Out at the end of a sequence whose ticks no double names", () => {
@@ -1871,10 +2292,7 @@ describe("the trim of an audio source (ADR 109)", () => {
         previousLaneX: 1190,
         previousDirection: 1,
       });
-      const target = resolveTrimTarget(trim, plan.request, plan.snap, {
-        boundaries: [],
-        exactPts: new Set(),
-      });
+      const target = resolveTrimTarget(trim, plan.request, plan.snap, NO_SNAPS);
       return target === null ? null : planTrimRelease(trim, target, playback());
     };
     for (const laneX of [1200, 1300]) {
