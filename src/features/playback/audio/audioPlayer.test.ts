@@ -98,6 +98,7 @@ class Page {
       },
       onFailure: (failure) => {
         this.failures.push(failure);
+        this.log.push("failure");
       },
     });
     for (const type of EVENTS) {
@@ -908,6 +909,35 @@ describe("createAudioPlayer", () => {
     ]);
   });
 
+  it("reports the step of its position in front of a failure", async () => {
+    /** Plays up to a place in step 50, and no animation frame comes there. */
+    const inStep50 = async () => {
+      const page = await ready();
+      void page.player.play();
+      await settle();
+      page.send(RATE);
+      page.sound.advance(RUN_LEAD_FRAMES + RATE / 2 + 200);
+      page.takeLog();
+      return page;
+    };
+    const page = await inStep50();
+    page.fake.last().end({ status: "failed" });
+    expect(page.log).toEqual(["step 0.5", "failure"]);
+
+    // The step of a seek comes behind its events.
+    const seeking = await inStep50();
+    seeking.player.currentTime = 3;
+    seeking.fake.last().end({ status: "failed" });
+    expect(seeking.log).toEqual(["failure"]);
+
+    const destroyed = await inStep50();
+    destroyed.onStep = () => {
+      destroyed.player.destroy();
+    };
+    destroyed.fake.last().end({ status: "failed" });
+    expect(destroyed.log).toEqual(["step 0.5"]);
+  });
+
   it("rejects a play when the web view gives no output", async () => {
     const page = await ready({ hasNoOutput: true });
     await expect(page.player.play()).rejects.toThrow("no device");
@@ -1013,6 +1043,31 @@ describe("createAudioPlayer", () => {
       expect(page.player.currentTime).toBe(out / RATE);
     },
   );
+
+  it("goes on to an Out that a listener moves by less than one sample", async () => {
+    // At 96000 Hz, the Outs 9601 and 9602 have the same sample. Step 10 starts between them.
+    const page = await playing({
+      timeBase: { n: 1, d: 96_000 },
+      startPts: "1",
+      ticks: "960000",
+    });
+    page.out = "9601" as Pts;
+    page.onStep = () => {
+      if (page.player.currentTime === 0.1 && page.out === "9601") {
+        expect(page.lastStep()).toBe(0.09);
+        page.out = "9602" as Pts;
+      }
+    };
+    page.sound.advance(RATE);
+    await settle();
+    expect(page.outs).toBe(0);
+    page.sound.advance(RATE);
+    await settle();
+    expect(page.outs).toBe(1);
+    expect(page.lastStep()).toBe(0.1);
+    expect(page.player.currentTime).toBe(9601 / 96_000);
+    expect(page.player.paused).toBe(true);
+  });
 
   it.each([
     ["a seek", 3],

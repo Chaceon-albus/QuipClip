@@ -4,7 +4,8 @@
  * See ADR 002, ADR 003, ADR 007, and ADR 010.
  * Presentation timestamps (PTS) and tick counts are represented as branded canonical decimal strings.
  * Internal calculations use exact BigInt and rational arithmetic. Conversions between browser
- * floating-point numbers and ticks are checked to prevent precision loss and invalid state.
+ * floating-point numbers and ticks are checked to prevent precision loss and invalid state. A place
+ * that the interface only draws has the precision of a double (`ptsElapsedSeconds`).
  */
 
 import type { FrameCount, Pts, Rational, TickCount } from "@/types/project";
@@ -38,6 +39,12 @@ export function gcd(a: number, b: number): number {
     y = t;
   }
   return x;
+}
+
+/** `numerator / denominator` for a positive denominator, rounded as ADR 002 says. */
+export function roundedQuotient(numerator: bigint, denominator: bigint): bigint {
+  const half = numerator < 0n ? -denominator : denominator;
+  return (2n * numerator + half) / (2n * denominator);
 }
 
 /**
@@ -392,8 +399,13 @@ export function ptsToMediaTime(
 }
 
 /**
- * Converts a source PTS to elapsed seconds from the source start with checked arithmetic.
- * Returns null when the PTS delta cannot be represented safely at a browser or UI boundary.
+ * Converts a source PTS to elapsed seconds from the source start. Subtracts the source start with
+ * BigInt first.
+ *
+ * The seconds are a place, for example of a segment on the ruler, and no code makes an edit point of
+ * them. So a delta above the safe-integer range is no error, and its seconds have the precision of a
+ * double too. A sequence of audio files with unusual sample rates can have a common time base whose
+ * ticks are so short that this range ends after less than two minutes (ADR 002, ADR 109).
  */
 export function ptsElapsedSeconds(
   pts: Pts,
@@ -410,9 +422,6 @@ export function ptsElapsedSeconds(
   }
 
   const deltaTicks = ptsToBigInt(pts) - ptsToBigInt(videoStartPts);
-  if (deltaTicks < MIN_SAFE || deltaTicks > MAX_SAFE) {
-    return null;
-  }
   const seconds = (Number(deltaTicks) * videoTimeBase.n) / videoTimeBase.d;
   return Number.isFinite(seconds) ? seconds : null;
 }
@@ -430,8 +439,8 @@ export function elapsedSecondsToPts(
 }
 
 /**
- * Checked conversion of a TickCount to seconds.
- * Rejects values exceeding Number.MAX_SAFE_INTEGER or non-finite results.
+ * Converts a TickCount to seconds, with the rule of `ptsElapsedSeconds` for a count above the
+ * safe-integer range.
  */
 export function ticksToSeconds(ticks: TickCount, timeBase: Rational): number | null {
   try {
@@ -444,12 +453,7 @@ export function ticksToSeconds(ticks: TickCount, timeBase: Rational): number | n
     return null;
   }
 
-  const ticksBig = tickCountToBigInt(ticks);
-  if (ticksBig > MAX_SAFE) {
-    return null;
-  }
-
-  const sec = (Number(ticksBig) * timeBase.n) / timeBase.d;
+  const sec = (Number(tickCountToBigInt(ticks)) * timeBase.n) / timeBase.d;
   if (!Number.isFinite(sec) || sec < 0) {
     return null;
   }

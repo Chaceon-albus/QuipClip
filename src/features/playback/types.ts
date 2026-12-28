@@ -100,7 +100,9 @@ export interface PlaybackMediaElement {
  * The stop point of a segment playback (Play Segment, ADR 026): the store plays the half-open
  * segment `[inPts, outPts)` (ADR 002) and stops on its last frame, the frame before `outPts`.
  *
- * - `playing`: the playback runs toward the stop. Each presented frame is tested against it.
+ * - `playing`: the playback runs toward the stop. Each presented frame is tested against it. The
+ *   player of an audio source does not need that test. It tells the store when it is at the Out
+ *   (`syncStopReached`, ADR 109).
  * - `stopped`: the store stopped the playback with a pause alone, on the frame at `restPts`. A
  *   settled frame that the browser presents after that pause is tested once more:
  *   - The frame of the stop shown again keeps the stop: on the frame grid a frame with the index
@@ -135,7 +137,8 @@ export type PlaybackStop =
        * The end of the seek-back window, in seconds from `videoStartPts`: the Out plus 0.1 s, or
        * plus one nominal interval when that is longer. When the element paused after the Out and
        * that is later, it is the position where the element paused plus the same distance. Null
-       * when the Out has no safe elapsed time, and there is no window.
+       * when the Out has no safe elapsed time, and there is no window. Null for an audio source too,
+       * because its player never passes the Out.
        */
       readonly windowEndSeconds: number | null;
     };
@@ -148,10 +151,11 @@ export type PlaybackStop =
  * - `reached` is false when the store accepts the playback. It becomes true one time, when the
  *   store itself ends that playback because of its stop point: the pause on the last frame, the
  *   seek back from a frame after the last frame, the stop of the clock for a playback that
- *   presents no frame, or the end of the media inside the playback. The store writes it as the
- *   last step of the handler that made the stop, after that handler paused the element and
- *   started its seek back or left it out. A handler whose seek back did not start writes
- *   nothing: the stop point goes with `reached` still false.
+ *   presents no frame, the Out that the player of an audio source tells (ADR 109), or the end of
+ *   the media inside the playback. The store writes it as the last step of the handler that made
+ *   the stop, after that handler paused the element and started its seek back or left it out. A
+ *   handler whose seek back did not start writes nothing: the stop point goes with `reached` still
+ *   false.
  *
  * After a seek, the first frame that leads the position of the element by more than a small
  * distance can come from before the seek to the In. It is in doubt, and it does not stop the
@@ -556,8 +560,9 @@ export interface PlaybackActions {
    *
    * The store pauses the element, stops the cue, and drops the queued seek, a deferred
    * navigation and the stop point of a segment playback. `presentedFrame` becomes null and
-   * `isPlaying` false, and the approximate clock takes the position of the element. The store
-   * stays attached and ready. A second call for the same stall changes nothing.
+   * `isPlaying` false, and the approximate clock takes the position of the element, or the start of
+   * the step on screen of an audio source (ADR 109). The store stays attached and ready. A second
+   * call for the same stall changes nothing.
    *
    * Returns true when the store holds a stall of the element after the call. Returns false, and
    * changes nothing, when the element or the source is not the attached one, or the store does
@@ -716,6 +721,9 @@ export interface PlaybackActions {
    * ends the playback at the end of the media, and a `timeupdate` far past the Out stops a
    * playback that presents no frames, as a hidden window does.
    *
+   * An audio source plays each sample in front of the Out. Its player reads the Out before it plays,
+   * and the store pauses when the player tells that it is there (`syncStopReached`, ADR 109).
+   *
    * It needs an attached, ready element, a ready calibration, no decode stall, and a segment
    * that holds a frame (canPlaySegment): on the frame grid, a last frame at or after the frame
    * of the In. Otherwise it does nothing. When the seek to `inPts` fails, it does not play.
@@ -774,6 +782,10 @@ export interface PlaybackActions {
    * or the frame of a pending exact seek) does nothing. During playback it only pauses while the
    * element is still inside that frame, and it seeks back to the frame once the element has left
    * it. It is a jump, not a step, so it stops the cue and requests none (ADR 019).
+   *
+   * For an audio source, the frames are its steps, and the action is `seekToPts` of the start of the
+   * step, or of the last step for a later one (ADR 109). It seeks also to the step on screen, and the
+   * rules below are those of a video.
    *
    * It acts only where the grid applies: a nominal rate, a constant rate and an exact grid
    * (hasExactFrameGrid), and a ready calibration. While the calibration is "calibrating", the

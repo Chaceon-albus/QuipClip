@@ -12,7 +12,8 @@
  * - A snap needs a precise seek: the calibration gate of the panel. It then requests the stored
  *   PTS of the boundary. Without a precise seek the request is in seconds on the approximate
  *   clock, and nothing snaps (ADR 003).
- * - The pixel path requests the PTS nearest to the pixel, as before the snap existed.
+ * - The pixel path requests the PTS nearest to the pixel, as before the snap existed. With an extent
+ *   in ticks, the right end of the lane is the exact end (`calculatePtsFromClientX`).
  * - The seek at pointer down keeps a running playback (`keepPlaying`), so a click during
  *   playback plays on from the new position, as a media player does. The samples of a drag do
  *   not keep it: the picture of a drag follows the pointer.
@@ -25,7 +26,7 @@ import {
   calculatePtsFromClientX,
   calculateTimelineSecondsFromClientX,
 } from "@/features/timeline";
-import type { Pts, Rational } from "@/types/project";
+import type { Pts, Rational, TickCount } from "@/types/project";
 import {
   calculateScrubClampRange,
   calculateVisibleLane,
@@ -67,6 +68,8 @@ export interface ScrubSeekPlanInput {
   readonly totalDurationSeconds: number | null;
   readonly videoStartPts: Pts | null | undefined;
   readonly videoTimeBase: Rational | null | undefined;
+  /** The extent of the lane in ticks, or null when `totalDurationSeconds` does not come from ticks. */
+  readonly videoDurationTicks: TickCount | null | undefined;
   /** The boundaries that the drag can snap to (`collectSnapBoundaries`). */
   readonly boundaries: readonly SnapBoundary[];
   /** True while Alt, or Option on macOS, is held. */
@@ -174,6 +177,7 @@ export function planScrubSeek(input: ScrubSeekPlanInput): ScrubSeekPlan {
       total,
       input.videoStartPts,
       input.videoTimeBase,
+      input.videoDurationTicks,
     );
     return {
       request: pts === null ? null : { kind: "pts", pts },
@@ -204,23 +208,36 @@ export function planScrubSeek(input: ScrubSeekPlanInput): ScrubSeekPlan {
   };
 }
 
+/** Two positions with a smaller distance are drawn at the same place: 1 µs. */
+const DRAWN_TOLERANCE_SECONDS = 1e-6;
+
 /**
  * The position of the snap indicator, as a ratio of the source extent, or null to hide it.
  *
  * The indicator shows only while the playhead is drawn on the boundary. The caller passes the
- * drawn position after the seek (`getDisplayedElapsedSeconds`). Three cases decide:
+ * drawn position after the seek (`getDisplayedElapsedSeconds`). On a sequence, that position is a sum
+ * of two doubles, so it can differ from the boundary in its last digits. Three cases decide:
  *
  * - An accepted seek sets the seek target to the elapsed time of the boundary.
  * - A refused seek clears the target, and the playhead is drawn somewhere else.
- * - The store drops a scrub seek that repeats the time of the last request (ADR 022). The
- *   drawn position is then the one before the sample. It is on the boundary when the last
- *   request went there, also after that seek settled and the presented frame is the boundary.
+ * - The store drops a scrub seek that repeats the time of the last request (ADR 022), and for an
+ *   audio source only when that request was a scrub seek too (ADR 109). The drawn position is then
+ *   the one before the sample. It is on the boundary when the last request went there, also after
+ *   that seek settled and the presented frame is the boundary.
+ *
+ * `leadSeconds` is how far in front of the boundary the seek of the sample draws the playhead. A trim in
+ * an audio source shows the last tick for the exact end of that source (`trimScrubLeadSeconds`).
  */
 export function resolveSnapIndicatorRatio(
   snap: SnapBoundary | null,
   displayedElapsedSeconds: number,
+  leadSeconds = 0,
 ): number | null {
-  return snap !== null && displayedElapsedSeconds === snap.elapsedSeconds
+  if (snap === null) {
+    return null;
+  }
+  const drawnAt = snap.elapsedSeconds - leadSeconds;
+  return Math.abs(displayedElapsedSeconds - drawnAt) < DRAWN_TOLERANCE_SECONDS
     ? snap.ratio
     : null;
 }

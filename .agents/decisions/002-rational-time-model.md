@@ -110,6 +110,20 @@ integer result. A tick-to-number conversion subtracts the source origin with `Bi
 before it checks the safe-integer range. It also rejects a result that is not a valid media
 element time. An approximate conversion cannot create project state.
 
+(Changed on 2026-12-28.) The interface draws a PTS or a count of ticks as a place on the lane. The
+two conversions to the seconds of such a place do not test the safe-integer range. A sequence of
+audio files with unusual sample rates can have a common time base whose ticks are so short that this
+range ends after less than two minutes (ADR 109). Above the range, the seconds have the precision of
+a double, and their error is much less than one pixel. This error does not reach an edit point:
+
+- The place of the pointer is an exact fraction of the extent in ticks. It rounds to the nearest
+  tick. So the right end of the lane is the exact end of the extent.
+- In a sequence of audio clips, the target of a seek also exists in the seconds of its own source,
+  and there a double names each tick. The playback finds the step of the target there. The jumps,
+  the trim and the frame band read the PTS of that step (ADR 109).
+
+The conversions from seconds to a PTS keep the test, and the conversions with a calibration too.
+
 The project keeps output frame rate in `renderSettings.frameRate`. This rate is a render
 setting. It does not define edit positions.
 

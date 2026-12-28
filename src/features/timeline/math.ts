@@ -10,10 +10,16 @@
 import {
   assertPositiveTimeBase,
   elapsedSecondsToPts,
+  I64_MAX,
   isPtsString,
+  isTickCountString,
   isValidSegmentRange,
   ptsElapsedSeconds,
+  ptsFromBigInt,
+  ptsToBigInt,
+  roundedQuotient,
   segmentDurationTicks,
+  tickCountToBigInt,
   ticksToSeconds,
 } from "@/lib/time";
 import type { Pts, Rational, Segment, TickCount } from "@/types/project";
@@ -963,8 +969,26 @@ export function calculateTimelineSecondsFromClientX(
   return Number.isFinite(seconds) && seconds >= 0 ? seconds : null;
 }
 
+/** A finite double that is not negative, as the exact quotient of two integers. */
+function exactQuotientOf(value: number): BigIntRational {
+  let n = value;
+  let d = 1n;
+  while (!Number.isInteger(n)) {
+    n *= 2;
+    d *= 2n;
+  }
+  return { n: BigInt(n), d };
+}
+
 /**
  * Maps a click/scrub clientX coordinate along a timeline track to a target PTS.
+ *
+ * With an extent in ticks, the place is an exact quotient, and it rounds to the nearest tick with a tie
+ * away from zero (ADR 002). So the right end of the track is the exact end of the extent. Without one, the
+ * place goes through its time in seconds.
+ *
+ * @param videoDurationTicks The extent that `totalDurationSeconds` comes from, when it is in ticks
+ *   (`getTimelineDurationSeconds`).
  */
 export function calculatePtsFromClientX(
   clientX: number,
@@ -973,6 +997,7 @@ export function calculatePtsFromClientX(
   totalDurationSeconds: number,
   videoStartPts: Pts,
   videoTimeBase: Rational,
+  videoDurationTicks: TickCount | null = null,
 ): Pts | null {
   if (
     typeof clientX !== "number" ||
@@ -993,6 +1018,17 @@ export function calculatePtsFromClientX(
     assertPositiveTimeBase(videoTimeBase);
   } catch {
     return null;
+  }
+
+  const extent = isTickCountString(videoDurationTicks)
+    ? tickCountToBigInt(videoDurationTicks)
+    : 0n;
+  if (extent > 0n) {
+    const x = exactQuotientOf(Math.max(0, Math.min(rectWidth, clientX - rectLeft)));
+    const width = exactQuotientOf(rectWidth);
+    const ticks = roundedQuotient(x.n * width.d * extent, x.d * width.n);
+    const target = ptsToBigInt(videoStartPts) + ticks;
+    return target > I64_MAX ? null : ptsFromBigInt(target);
   }
 
   const targetSeconds = calculateTimelineSecondsFromClientX(

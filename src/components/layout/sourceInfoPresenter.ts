@@ -2,8 +2,9 @@
  * Pure presenter for the status bar item that describes the open source.
  *
  * Version 1 has no project format of its own, so the item states the coded frame size and the
- * nominal frame rate that ffprobe reported for the source. Returns translation keys and values
- * without calling the i18n runtime (ADR 011).
+ * nominal frame rate that ffprobe reported for the source. For an audio source, it states the
+ * sample rate, and no frame rate (ADR 109). Returns translation keys and values without calling the
+ * i18n runtime (ADR 011).
  */
 
 import type { MediaProbe } from "@/features/media";
@@ -12,17 +13,23 @@ import { getNominalFrameRate } from "@/features/playback";
 /** Exactly the probe fields that the item reads. */
 export type SourceInfoProbe = Pick<
   MediaProbe,
-  "width" | "height" | "avgFrameRate" | "rFrameRate"
+  "width" | "height" | "avgFrameRate" | "rFrameRate" | "audioOnly" | "audio"
 >;
 
 export type SourceInfoLineKey =
-  "statusBar.source.summary" | "statusBar.source.summaryNoRate";
+  | "statusBar.source.summary"
+  | "statusBar.source.summaryNoRate"
+  | "statusBar.source.summaryAudio"
+  | "statusBar.source.summaryAudioNoRate";
 
 export type SourceInfoDetailKey =
   | "statusBar.source.resolution"
   | "statusBar.source.rateAverage"
   | "statusBar.source.rateReal"
-  | "statusBar.source.rateUnavailable";
+  | "statusBar.source.rateUnavailable"
+  | "statusBar.source.audioCodec"
+  | "statusBar.source.sampleRate"
+  | "statusBar.source.channels";
 
 export interface SourceInfoDetailEntry {
   readonly key: SourceInfoDetailKey;
@@ -35,6 +42,38 @@ export interface SourceInfoView {
   readonly lineValues: Readonly<Record<string, string>>;
   /** The tooltip lines. They name each value and the ffprobe field of the rate. */
   readonly detail: readonly SourceInfoDetailEntry[];
+}
+
+/** The item of an audio source: the facts of its preferred audio stream that the probe has. */
+function presentAudioInfo(
+  audio: SourceInfoProbe["audio"],
+  number: Intl.NumberFormat,
+): SourceInfoView {
+  const detail: SourceInfoDetailEntry[] = [];
+  if (audio?.codec) {
+    detail.push({ key: "statusBar.source.audioCodec", values: { codec: audio.codec } });
+  }
+  const sampleRate = audio?.sampleRate ?? null;
+  if (sampleRate !== null) {
+    detail.push({
+      key: "statusBar.source.sampleRate",
+      values: { rate: number.format(sampleRate) },
+    });
+  }
+  const channels = audio?.channels ?? null;
+  if (channels !== null) {
+    detail.push({
+      key: "statusBar.source.channels",
+      values: { channels: number.format(channels) },
+    });
+  }
+  return sampleRate === null
+    ? { lineKey: "statusBar.source.summaryAudioNoRate", lineValues: {}, detail }
+    : {
+        lineKey: "statusBar.source.summaryAudio",
+        lineValues: { rate: number.format(sampleRate / 1000) },
+        detail,
+      };
 }
 
 /**
@@ -53,6 +92,9 @@ export function presentSourceInfo(
 ): SourceInfoView | null {
   if (probe === null) {
     return null;
+  }
+  if (probe.audioOnly === true) {
+    return presentAudioInfo(probe.audio, number);
   }
 
   // A frame size is a technical identifier, not a counted quantity, so it keeps its defined

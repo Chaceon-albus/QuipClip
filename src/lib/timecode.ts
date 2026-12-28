@@ -831,7 +831,8 @@ export function elapsedGridIndex(
  * millisecond can round down there, as 15015 ticks of 1/30000 s, 0.5005 s, show `.500`. The
  * result follows the display, so it moves by that one tick. Otherwise a frame that starts on
  * such a tick, as frame 15 at 29.97 fps does, would show `.500` and a typed `.500` would go to
- * the frame before it.
+ * the frame before it. Above the safe-integer range, one double stands for several ticks, and
+ * the result then moves by as many ticks as the display does (ADR 109).
  *
  * Returns null for a negative index, an invalid time base, or a frame display with an invalid
  * rate.
@@ -874,17 +875,43 @@ export function lastTickOfGridIndex(
   if (last < 0n) {
     last = 0n;
   }
-  if (display.format === "milliseconds") {
-    // The display decides a tick at an exact half millisecond (see above).
-    const next = elapsedGridIndex(last + 1n, timeBase, display);
-    const atLast = elapsedGridIndex(last, timeBase, display);
-    if (next !== null && next <= index) {
-      last += 1n;
-    } else if (atLast !== null && atLast > index && last > 0n) {
-      last -= 1n;
+  if (
+    display.format === "frames" ||
+    elapsedGridIndex(last, timeBase, display) === null
+  ) {
+    return last;
+  }
+  // The display decides the ticks near a half millisecond (see above).
+  return lastShownTick(last, (ticks) => {
+    const shown = elapsedGridIndex(ticks, timeBase, display);
+    return shown !== null && shown <= index;
+  });
+}
+
+/**
+ * The last tick count that `isShown` accepts, from a guess that is near it. `isShown` accepts 0 and
+ * every count up to the result, and it refuses every count after the result.
+ */
+function lastShownTick(guess: bigint, isShown: (ticks: bigint) => boolean): bigint {
+  let shown = guess;
+  let hidden = guess + 1n;
+  for (let step = 1n; shown > 0n && !isShown(shown); step *= 2n) {
+    hidden = shown;
+    shown = shown > step ? shown - step : 0n;
+  }
+  for (let step = 1n; isShown(hidden); step *= 2n) {
+    shown = hidden;
+    hidden += step;
+  }
+  while (hidden - shown > 1n) {
+    const middle = (shown + hidden) / 2n;
+    if (isShown(middle)) {
+      shown = middle;
+    } else {
+      hidden = middle;
     }
   }
-  return last;
+  return shown;
 }
 
 /**

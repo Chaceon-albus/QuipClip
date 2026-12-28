@@ -53,6 +53,8 @@ export function attachedMediaOf(
  * The one nominal rate of the sequence for the frame timecode (ADR 052, ADR 028), or null when the
  * sequence must show milliseconds:
  *
+ * - it has no audio clip, unless that clip is the only one. The steps of each audio clip count from its
+ *   own start, and its length is rarely a whole number of steps (`sequenceAudioSteps`, ADR 109);
  * - every clip has an average rate equal to its real rate (a variable rate shows milliseconds);
  * - every clip has the same rate;
  * - every clip before the last has an exact extent that is a whole number of frames at that rate,
@@ -75,7 +77,8 @@ export function sequenceNominalRate(
       probe === undefined ||
       average === null ||
       real === null ||
-      !rationalsEqual(average, real)
+      !rationalsEqual(average, real) ||
+      (probe.audioOnly === true && timeline.clips.length > 1)
     ) {
       return null;
     }

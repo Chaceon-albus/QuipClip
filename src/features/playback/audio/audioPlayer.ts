@@ -290,7 +290,8 @@ export function createAudioPlayer(options: AudioPlayerOptions): AudioPlayer {
     if (isDestroyed || isSeeking) {
       return;
     }
-    if (limitNow().sample === limit.sample) {
+    // Two Outs can have the same sample and not the same last step, so this compares their times.
+    if (limitNow().mediaTime === limit.mediaTime) {
       options.onOut();
     }
     // The store has another stop now, or none. The playback goes on.
@@ -453,7 +454,16 @@ export function createAudioPlayer(options: AudioPlayerOptions): AudioPlayer {
       pump();
       loadRest();
     },
-    onFailure: options.onFailure,
+    onFailure: (failure) => {
+      // The page stays at the step on screen when the preview stops, so that step must be the one of the
+      // position. A listener of the report can destroy the player.
+      if (!isSeeking) {
+        report(false);
+      }
+      if (!isDestroyed) {
+        options.onFailure(failure);
+      }
+    },
   });
 
   later(() => {

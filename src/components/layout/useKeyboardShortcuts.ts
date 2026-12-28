@@ -61,7 +61,7 @@ export function readShortcutSnapshot(): ShortcutSnapshot {
     frameExport: readFrameExportSnapshot(),
     // The fact that a file drop reads (`useFileDropOpen`).
     isImporting: mediaStore.getState().status === "loading",
-    // The probes of the sources of the parts of a program play (ADR 074).
+    // The probes of the parts of a program play (ADR 074), and of audio clips (ADR 109).
     media: mediaBySourceOf(mediaStore.getState()),
   };
 }

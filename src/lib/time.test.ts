@@ -25,6 +25,7 @@ import {
   ptsToMediaTime,
   rationalsEqual,
   rationalToNumber,
+  roundedQuotient,
   secondsToTicks,
   segmentDurationSeconds,
   segmentDurationTicks,
@@ -317,6 +318,21 @@ describe("time helpers and PTS arithmetic", () => {
     });
   });
 
+  it("rounds a quotient to the nearest integer, and a tie away from zero (ADR 002)", () => {
+    const quotients: [bigint, bigint, bigint][] = [
+      [0n, 3n, 0n],
+      [4n, 3n, 1n],
+      [5n, 3n, 2n],
+      [13_229n, 2n, 6_615n],
+      [-4n, 3n, -1n],
+      [-5n, 3n, -2n],
+      [-1n, 2n, -1n],
+    ];
+    for (const [numerator, denominator, result] of quotients) {
+      expect(roundedQuotient(numerator, denominator)).toBe(result);
+    }
+  });
+
   describe("checked source elapsed conversion", () => {
     it("subtracts large absolute PTS values before converting to number", () => {
       expect(
@@ -328,15 +344,30 @@ describe("time helpers and PTS arithmetic", () => {
       ).toBe(0.001);
     });
 
-    it("rejects unsafe deltas and invalid time bases", () => {
+    it("rejects an invalid time base", () => {
+      expect(ptsElapsedSeconds("1" as Pts, "0" as Pts, { n: 0, d: 1 })).toBeNull();
+    });
+
+    it("gives the seconds of a place whose ticks are above the safe-integer range", () => {
+      // The common time base of audio files at 44100, 44101 and 48001 Hz. The safe-integer range ends at
+      // about 96 s.
+      const timeBase = { n: 1, d: 93_354_941_654_100 };
+      const place = 11_109_238_056_837_900n;
+      const start = "-7" as Pts;
+      expect(place > BigInt(Number.MAX_SAFE_INTEGER)).toBe(true);
+      expect(ptsElapsedSeconds((place - 7n).toString() as Pts, start, timeBase)).toBe(
+        119,
+      );
+      expect(ticksToSeconds(place.toString() as TickCount, timeBase)).toBe(119);
       expect(
         ptsElapsedSeconds(
           I64_MAX.toString() as Pts,
           I64_MIN.toString() as Pts,
           TIMEBASE_90K,
         ),
-      ).toBeNull();
-      expect(ptsElapsedSeconds("1" as Pts, "0" as Pts, { n: 0, d: 1 })).toBeNull();
+      ).toBe(2 ** 64 / 90_000);
+      // The seconds do not give one of these ticks again.
+      expect(elapsedSecondsToPts(119, start, timeBase)).toBeNull();
     });
 
     it("converts checked elapsed seconds back to source PTS", () => {
@@ -358,12 +389,6 @@ describe("time helpers and PTS arithmetic", () => {
       const ticks0 = "0" as TickCount;
       expect(ticksToSeconds(ticks0, TIMEBASE_90K)).toBe(0);
       expect(secondsToTicks(0, TIMEBASE_90K)).toBe("0");
-    });
-
-    it("rejects unsafe BigInt-to-number tick values in ticksToSeconds", () => {
-      // Tick value exceeding Number.MAX_SAFE_INTEGER
-      const hugeTicks = "9007199254740992" as TickCount;
-      expect(ticksToSeconds(hugeTicks, TIMEBASE_90K)).toBeNull();
     });
 
     it("rejects non-finite and negative seconds in secondsToTicks", () => {

@@ -92,6 +92,7 @@ import {
   resolveTrimEdgeSpan,
   resolveTrimGridRate,
   resolveTrimTarget,
+  trimScrubLeadSeconds,
   type TrimSequence,
 } from "./segmentTrim";
 import { SegmentTrimPreview } from "./SegmentTrimPreview";
@@ -209,7 +210,8 @@ function readVisibleLane(scrollEl: HTMLElement): ClientRange {
  * starts the gesture in the trim mode, and the ruler lane captures the pointer, as it does for
  * a scrub. Past the drag threshold the trim starts (`segmentTrimSession`), each sample seeks
  * with the snap and the auto-scroll above, and the release commits the frame that the browser
- * presents. A release before the threshold is the click of the edge (ADR 007).
+ * presents, or the step of an audio source (ADR 109). A release before the threshold is the click of
+ * the edge (ADR 007).
  */
 export function TimelinePanel({
   runtimeBrowserDurationSeconds = null,
@@ -613,11 +615,13 @@ export function TimelinePanel({
   // one frame is at least FRAME_BAND_MIN_WIDTH_PX wide, and an empty list hides both. On a
   // sequence of several clips each clip has its own grid (ADR 052). The list changes with the
   // zoom and the sequence, and not per presented frame. It is memoized for the segment layer.
+  const probe = media?.probe;
   const frameBandGrids = useMemo(
     () =>
       resolveFrameBandGrids({
         virtual,
         sources,
+        probe: probe ?? null,
         gridRate: exactGridRate,
         canUsePreciseSeek,
         totalDurationSeconds,
@@ -626,6 +630,7 @@ export function TimelinePanel({
     [
       virtual,
       sources,
+      probe,
       exactGridRate,
       canUsePreciseSeek,
       totalDurationSeconds,
@@ -636,7 +641,6 @@ export function TimelinePanel({
   // The ruler labels follow the timecode format of the source, as the preview does
   // (ADR 028).
   const timecodePreference = useTimecodePreference(selectTimecodeFormat);
-  const probe = media?.probe;
   const timecodeDisplay = useMemo(
     () => resolveTimecodeDisplay(timecodePreference, probe),
     [timecodePreference, probe],
@@ -672,6 +676,7 @@ export function TimelinePanel({
 
   const videoStartPts = media?.probe.videoStartPts;
   const videoTimeBase = media?.probe.videoTimeBase;
+  const videoDurationTicks = media?.probe.videoDurationTicks;
 
   // The element sets of the two aids. The refs are read at the time of the write, so an
   // element that mounts again is found.
@@ -710,7 +715,8 @@ export function TimelinePanel({
    * Passes `{ scrub: phase === "scrub" }` so playhead drag moves use fastSeek and audio bursts,
    * while pointer down, pointer release, and a cancelled drag perform exact seeks. A snapped
    * sample follows the same rule, and the store drops a scrub sample that repeats the time of
-   * the last request, so a pointer that rests on a snap sends no new seek.
+   * the last scrub sample, so a pointer that rests on a snap sends no new seek. For a video, it also
+   * drops one that repeats the time of an exact seek (ADR 022, ADR 109).
    *
    * The seek at pointer down also passes `keepPlaying`, so a click during playback plays on from
    * the new position. A scrub sample pauses the playback, and the release of the drag resumes it
@@ -761,6 +767,7 @@ export function TimelinePanel({
       totalDurationSeconds,
       videoStartPts,
       videoTimeBase,
+      videoDurationTicks,
       boundaries,
       isSnapSuppressed: isSnapSuppressedRef.current,
       previousLaneX: dragLaneXRef.current,
@@ -811,8 +818,8 @@ export function TimelinePanel({
    *   rest of the drag is a scrub of the playhead, which ends with the exact seek of ADR 022.
    * - It snaps to the boundaries of `collectTrimSnapBoundaries`: those of the scrub without the
    *   edge that it moves, plus the playhead at the start of the trim.
-   * - The seek target stops at the limit of the trim (`resolveTrimTarget`), one nominal frame
-   *   from the other edge.
+   * - The seek target stops at the limit of the trim (`resolveTrimTarget`): one nominal frame
+   *   from the other edge, and in an audio source the step next to it (`audioTrimRange`).
    *
    * A scrub sample sends a scrub seek. The final sample of a release commits
    * (`segmentTrimSession.release`), and the final sample of any other end of the gesture makes
@@ -855,6 +862,7 @@ export function TimelinePanel({
       totalDurationSeconds,
       videoStartPts,
       videoTimeBase,
+      videoDurationTicks,
       boundaries: snaps.boundaries,
       isSnapSuppressed: isSnapSuppressedRef.current,
       previousLaneX: dragLaneXRef.current,
@@ -877,6 +885,7 @@ export function TimelinePanel({
     const snapRatio = resolveSnapIndicatorRatio(
       target?.snap ?? null,
       getDisplayedElapsedSeconds(state, videoStartPts, videoTimeBase),
+      trimScrubLeadSeconds(trim, target),
     );
     if (snapRatio === null) {
       hideSnapIndicator(snapElements());
@@ -1090,7 +1099,7 @@ export function TimelinePanel({
   // The snap of a sample depends on the boundaries and on the calibration gate. Either can
   // change while the pointer rests: an edit from a key, an undo, or a calibration that stops
   // holding. The drag then samples again at once, so the seek and the indicator do not stay on
-  // a boundary that no longer applies. A sample that repeats the last request sends no seek.
+  // a boundary that no longer applies. A sample that repeats the last sample sends no seek.
   useEffect(() => {
     return timelineStore.subscribe((state, previous) => {
       if (

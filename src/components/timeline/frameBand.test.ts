@@ -273,6 +273,25 @@ describe("calculatePlayheadFrameBand", () => {
     expect(band?.width).toBe(`${band?.widthPercent}%`);
   });
 
+  it("goes when nothing is on screen, for one audio source and for several (ADR 109)", () => {
+    // Behind a failure of the player, only the approximate clock has the position.
+    const fps100: Rational = { n: 100, d: 1 };
+    const band = (playback: FrameBandPlayback) =>
+      calculatePlayheadFrameBand(
+        { ...playback, displayedStepPts: pts("90000") },
+        pts("0"),
+        tb90k,
+        fps100,
+        3,
+      );
+    expect(band(ready("90000"))).not.toBeNull();
+    expect(band(ready(null, 1))).not.toBeNull();
+    expect(band(ready(null))).toBeNull();
+    expect(
+      calculatePlayheadFrameBand(ready(null), pts("0"), tb90k, fps100, 3),
+    ).toBeNull();
+  });
+
   it("starts at the nominal start when the frame PTS lies after it", () => {
     // Frame 1 at 29.97 fps starts at 33.37 ms, and a millisecond PTS of 34 lies after it.
     const band = calculatePlayheadFrameBand(ready("34"), pts("0"), tbMs, fps2997, 1);

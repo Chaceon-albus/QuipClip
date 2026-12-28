@@ -9,8 +9,10 @@ import { usePlayheadTimecode } from "./playheadTimecode";
 import { selectSelectedFillCanBeUnderPlayhead } from "./playheadRing";
 import { useDisplayedPlaybackPosition } from "./useDisplayedPlaybackPosition";
 import { useSequencePlaybackStore } from "@/features/sequence";
+import type { SequencePlaybackState } from "@/features/sequence/playback";
 
 const selectSeekTargetSeconds = (state: PlaybackStoreState) => state.seekTargetSeconds;
+const selectDisplayedStepPts = (state: SequencePlaybackState) => state.displayedStepPts;
 const selectPresentedFrame = (state: PlaybackStoreState) => state.presentedFrame;
 const selectCalibrationStatus = (state: PlaybackStoreState) => state.calibrationStatus;
 
@@ -217,9 +219,10 @@ export function TrackFrameBand({
   const seekTargetSeconds = useSequencePlaybackStore(selectSeekTargetSeconds);
   const presentedFrame = useSequencePlaybackStore(selectPresentedFrame);
   const calibrationStatus = useSequencePlaybackStore(selectCalibrationStatus);
+  const displayedStepPts = useSequencePlaybackStore(selectDisplayedStepPts);
   const hasRing = useTimelineStore(selectSelectedFillCanBeUnderPlayhead);
   const band = calculatePlayheadFrameBandOnGrids(
-    { seekTargetSeconds, presentedFrame, calibrationStatus },
+    { seekTargetSeconds, presentedFrame, calibrationStatus, displayedStepPts },
     videoStartPts,
     videoTimeBase,
     grids,

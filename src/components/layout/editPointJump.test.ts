@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import type { Pts, Segment } from "@/types/project";
+import {
+  audioSequence,
+  playAudioSequence,
+  wav,
+} from "@/features/sequence/audioTestSupport";
+import type { Pts, Segment, TickCount } from "@/types/project";
 import {
   collectEditPoints,
   findEditPoint,
@@ -25,6 +30,7 @@ type Probe = NonNullable<EditPointSnapshot["probe"]>;
 const GRID_PROBE: Probe = {
   videoStartPts: pts("0"),
   videoTimeBase: { n: 1, d: 90_000 },
+  videoDurationTicks: null,
   avgFrameRate: { n: 30, d: 1 },
   rFrameRate: { n: 30, d: 1 },
 };
@@ -33,6 +39,7 @@ interface Overrides {
   readonly probe?: Probe | null;
   readonly playback?: Partial<EditPointSnapshot["playback"]>;
   readonly timeline?: Partial<EditPointSnapshot["timeline"]>;
+  readonly steps?: EditPointSnapshot["steps"];
 }
 
 /**
@@ -47,6 +54,7 @@ function createSnapshot(overrides: Overrides = {}): EditPointSnapshot {
       presentedFrame: { mediaTime: 2, inferredSourcePts: pts("180000") },
       seekTargetSeconds: null,
       approximateBrowserTimeSeconds: 2,
+      displayedStepPts: null,
       ...overrides.playback,
     },
     timeline: {
@@ -55,6 +63,7 @@ function createSnapshot(overrides: Overrides = {}): EditPointSnapshot {
       pendingInPts: null,
       ...overrides.timeline,
     },
+    steps: overrides.steps,
   };
 }
 
@@ -196,6 +205,7 @@ describe("findEditPoint", () => {
     const ntsc: Probe = {
       videoStartPts: pts("0"),
       videoTimeBase: { n: 1, d: 1000 },
+      videoDurationTicks: null,
       avgFrameRate: { n: 30_000, d: 1001 },
       rFrameRate: { n: 30_000, d: 1001 },
     };
@@ -224,6 +234,112 @@ describe("findEditPoint", () => {
     });
     expect(findEditPoint("previous", pending)).toBe("180000");
     expect(findEditPoint("next", pending)).toBe("270000");
+  });
+
+  it("takes an Out at the end of an audio source as a point in its last step", () => {
+    // 10 s at 44100 Hz. Step 999 is the last one, and the end belongs to it (ADR 109).
+    const audio: Probe = {
+      videoStartPts: pts("0"),
+      videoTimeBase: { n: 1, d: 44_100 },
+      videoDurationTicks: "441000" as TickCount,
+      avgFrameRate: { n: 100, d: 1 },
+      rFrameRate: { n: 100, d: 1 },
+      audioOnly: true,
+    };
+    const timeline = { segments: [segment("a", "44100", "441000")] };
+    for (const playback of [
+      { presentedFrame: { mediaTime: 9.99, inferredSourcePts: pts("440559") } },
+      { presentedFrame: null, seekTargetSeconds: 10 },
+    ]) {
+      const atEnd = createSnapshot({ probe: audio, playback, timeline });
+      expect(findEditPoint("next", atEnd)).toBeNull();
+      expect(findEditPoint("previous", atEnd)).toBe("44100");
+    }
+    const before = createSnapshot({
+      probe: audio,
+      playback: {
+        presentedFrame: { mediaTime: 9.98, inferredSourcePts: pts("440118") },
+      },
+      timeline,
+    });
+    expect(findEditPoint("next", before)).toBe("441000");
+  });
+
+  it("compares the steps of a sequence of audio clips", () => {
+    // The Out is at the end of the sequence. The last step is step 98 of the second clip, at 43659.
+    const sequence = audioSequence(wav(22_050, 22_050), wav(22_050, 21_800));
+    const { probe, steps } = sequence;
+    const player = playAudioSequence(sequence);
+    const points = (tick: number) => {
+      const timeline = { segments: [segment("a", "33075", "43850")] };
+      const find = (playback: EditPointSnapshot["playback"]) => {
+        const snapshot = createSnapshot({ probe, steps, timeline, playback });
+        return [findEditPoint("previous", snapshot), findEditPoint("next", snapshot)];
+      };
+      const running = find(player.seek(BigInt(tick)));
+      // The step on screen gives the same points as the seek to it.
+      expect(find(player.present())).toEqual(running);
+      return running;
+    };
+    // 43658 is the place directly in front of the last step, and the player has it in that step too.
+    for (const tick of [43_658, 43_659, 43_700, 43_850]) {
+      expect(points(tick)).toEqual(["33075", null]);
+    }
+    expect(points(43_657)).toEqual(["33075", "43850"]);
+    // The In is a step of the second clip, which counts from 22050.
+    expect(points(33_076)).toEqual([null, "43850"]);
+  });
+
+  it("goes past the point of a pending seek when a double cannot name each tick", () => {
+    // Clips of 60 s. 2 ** 53 ticks of the common time base are about 96 s.
+    const sequence = audioSequence(
+      wav(44_100, 2_646_000),
+      wav(44_101, 2_646_060),
+      wav(48_001, 1_920_040),
+    );
+    const { at, probe, steps } = sequence;
+    const player = playAudioSequence(sequence);
+    // The steps 0, 1, 3 and 3999 of the third clip.
+    const [a, b, c, e] = [0, 480, 1440, 1_919_560].map((tick) =>
+      at(2, tick).toString(),
+    );
+    const pending = (tick: number) =>
+      createSnapshot({
+        probe,
+        steps,
+        playback: player.seek(at(2, tick)),
+        timeline: { segments: [segment("x", a, b), segment("y", c, e)] },
+      });
+    expect(findEditPoint("next", pending(0))).toBe(b);
+    expect(findEditPoint("previous", pending(0))).toBeNull();
+    expect(findEditPoint("next", pending(480))).toBe(c);
+    expect(findEditPoint("previous", pending(480))).toBe(a);
+    expect(findEditPoint("next", pending(1440))).toBe(e);
+    expect(findEditPoint("previous", pending(1440))).toBe(b);
+    expect(findEditPoint("next", pending(1_919_560))).toBeNull();
+    expect(findEditPoint("previous", pending(1_919_560))).toBe(c);
+    // The next step is behind the point.
+    expect(findEditPoint("previous", pending(1920))).toBe(c);
+    expect(findEditPoint("next", pending(960))).toBe(c);
+  });
+
+  it("finds the step of a scrub in an audio source as the player does", () => {
+    // At 22050 Hz, step 14 has the tick 3087, and the tick 3086 is in that step too (ADR 028).
+    const audio: Probe = {
+      videoStartPts: pts("0"),
+      videoTimeBase: { n: 1, d: 22_050 },
+      videoDurationTicks: "30860" as TickCount,
+      avgFrameRate: { n: 100, d: 1 },
+      rFrameRate: { n: 100, d: 1 },
+      audioOnly: true,
+    };
+    const scrub = createSnapshot({
+      probe: audio,
+      playback: { presentedFrame: null, seekTargetSeconds: 3086 / 22_050 },
+      timeline: { segments: [segment("a", "3087", "4410")] },
+    });
+    expect(findEditPoint("next", scrub)).toBe("4410");
+    expect(findEditPoint("previous", scrub)).toBeNull();
   });
 
   it("reads the approximate clock while no frame is on screen", () => {

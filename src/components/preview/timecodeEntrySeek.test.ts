@@ -6,6 +6,12 @@ import {
 } from "@/components/layout/shortcutCommands";
 import { resolveTimecodeDisplay } from "@/features/playback";
 import {
+  audioSequence,
+  playAudioSequence,
+  wav,
+} from "@/features/sequence/audioTestSupport";
+import {
+  formatSourceRelativeTime,
   lastTickOfGridIndex,
   MILLISECONDS_TIMECODE_DISPLAY,
   type TimecodeDisplay,
@@ -70,6 +76,7 @@ const readyPlayback: Playback = {
   runtimeBrowserDurationSeconds: 10,
   approximateBrowserTimeSeconds: 0,
   isPlaying: false,
+  displayedStepPts: null,
 };
 
 function snapshot(
@@ -484,6 +491,160 @@ describe("planTimecodeEntrySeek", () => {
           snapshot(gridProbe, { presentedFrame: presentedAt(gridProbe, 5480) }, ms),
         ),
       ).toEqual({ ok: true, command: null });
+    });
+
+    it("goes to the start of a step in an audio source, and not behind the last one (ADR 109)", () => {
+      // 1 s and one sample. A step has 220.5 ticks. The last step is step 99, and the last sample is in it.
+      const videoStartPts = "7" as Pts;
+      const audio = {
+        videoStartPts,
+        videoTimeBase: { n: 1, d: 22_050 },
+        videoDurationTicks: "22051" as TickCount,
+        approximateDurationSeconds: 22_051 / 22_050,
+        avgFrameRate: { n: 100, d: 1 },
+        rFrameRate: { n: 100, d: 1 },
+        audioOnly: true,
+      };
+      // The seek runs also for the step on screen, because the player can be behind its start.
+      for (const [value, step] of [
+        [0, 0],
+        [15, 1],
+        [989, 98],
+        [990, 99],
+        [1000, 99],
+        // A time behind the end goes where End goes.
+        [1001, 99],
+      ]) {
+        for (const ticks of [0, 221, 21_609, 21_830]) {
+          expect(
+            planTimecodeEntrySeek(
+              millisecond(value),
+              snapshot(
+                audio,
+                { presentedFrame: presentedAt(audio, ticks) },
+                MILLISECONDS_TIMECODE_DISPLAY,
+              ),
+            ),
+          ).toEqual({
+            ok: true,
+            command: { kind: "seekToFrameIndex", frameIndex: step },
+          });
+        }
+      }
+    });
+
+    it("goes to one step of a sequence of audio clips from each place (ADR 109)", () => {
+      // Each clip has 100 steps and 20 samples. At the join, 1.000 names step 100 of the first clip, and
+      // step 0 of the second clip, which has the last tick of that timecode.
+      const { probe, steps } = audioSequence(wav(44_100, 44_120), wav(44_100, 44_120));
+      const typedAt = (value: number, ticks: number) => {
+        const { videoStartPts, videoTimeBase } = probe;
+        const presentedFrame = presentedAt({ ...probe, videoStartPts }, ticks);
+        expect(videoTimeBase).toEqual({ n: 1, d: 44_100 });
+        return planTimecodeEntrySeek(millisecond(value), {
+          ...snapshot(probe, { presentedFrame }, MILLISECONDS_TIMECODE_DISPLAY),
+          steps,
+        });
+      };
+      const goesTo = (ticks: number) => ({
+        ok: true,
+        command: { kind: "seekToPts", pts: String(ticks) },
+      });
+      expect(typedAt(1000, 43_659)).toEqual(goesTo(44_120));
+      expect(typedAt(1000, 44_100)).toEqual(goesTo(44_120));
+      expect(typedAt(1000, 0)).toEqual(goesTo(44_120));
+      // The step on screen gets a seek too.
+      expect(typedAt(1000, 44_120)).toEqual(goesTo(44_120));
+      expect(typedAt(1005, 44_120)).toEqual(goesTo(44_120));
+      expect(typedAt(995, 43_659)).toEqual(goesTo(43_659));
+      expect(typedAt(1011, 44_120)).toEqual(goesTo(44_561));
+    });
+
+    it("goes to the first step for the time 0, also in front of the start (ADR 109)", () => {
+      // The first clip has 0.42 ms. So the timecode 0 also names the first ticks of the second clip.
+      const { probe, steps } = audioSequence(wav(48_000, 20), wav(48_000, 48_000));
+      const start = { ...probe, videoStartPts: "0" as Pts };
+      const typedAt = (entry: TimecodeEntry, ticks: number) =>
+        planTimecodeEntrySeek(entry, {
+          ...snapshot(
+            probe,
+            { presentedFrame: presentedAt(start, ticks) },
+            MILLISECONDS_TIMECODE_DISPLAY,
+          ),
+          steps,
+        });
+      const goesTo = (ticks: number) => ({
+        ok: true,
+        command: { kind: "seekToPts", pts: String(ticks) },
+      });
+      for (const ticks of [0, 20, 500]) {
+        expect(typedAt(millisecond(0), ticks)).toEqual(goesTo(0));
+        expect(typedAt(millisecondStep(-90), ticks)).toEqual(goesTo(0));
+        expect(typedAt(millisecond(1), ticks)).toEqual(goesTo(20));
+      }
+    });
+
+    it("goes to the last step of a sequence of audio clips, and not behind it (ADR 109)", () => {
+      // The last step has 10 samples. Its start rounds to 2.001, which is behind the end at 2.000833 s.
+      const sequence = audioSequence(wav(48_000, 48_030), wav(48_000, 48_010));
+      const { at, probe, ptsOf, steps } = sequence;
+      const last = at(1, 48_000);
+      const player = playAudioSequence(sequence);
+      const typedAt = (value: number, place: bigint) => {
+        player.seek(place);
+        const playback = player.present();
+        return planTimecodeEntrySeek(millisecond(value), {
+          ...snapshot(probe, playback, MILLISECONDS_TIMECODE_DISPLAY),
+          steps,
+        });
+      };
+      expect(
+        formatSourceRelativeTime(ptsOf(last), "0" as Pts, probe.videoTimeBase),
+      ).toBe("00:00:02.001");
+      for (const value of [2001, 90_000]) {
+        for (const place of [0n, last]) {
+          expect(typedAt(value, place)).toEqual({
+            ok: true,
+            command: { kind: "seekToPts", pts: ptsOf(last) },
+          });
+        }
+      }
+    });
+
+    it("stays at the step whose timecode is typed, where a double names several ticks (ADR 109)", () => {
+      // The fourth clip starts 2 ticks, about 2.3 fs, behind the middle between 2:08.000 and 2:08.001. No
+      // double has that distance, so the display shows 2:08.000.
+      const sequence = audioSequence(
+        wav(96_000, 96_046),
+        wav(96_001, 96_002),
+        wav(95_999, 12_095_875),
+        wav(96_000, 96_000),
+      );
+      const { at, probe, steps } = sequence;
+      const player = playAudioSequence(sequence);
+      player.seek(at(3, 0));
+      const playback = player.present();
+      const start = "0" as Pts;
+      expect(probe.videoStartPts).toBe(start);
+      expect(
+        formatSourceRelativeTime(
+          playback.presentedFrame?.inferredSourcePts ?? start,
+          start,
+          probe.videoTimeBase,
+        ),
+      ).toBe("00:02:08.000");
+      const typed = (value: number) =>
+        planTimecodeEntrySeek(millisecond(value), {
+          ...snapshot(probe, playback, MILLISECONDS_TIMECODE_DISPLAY),
+          steps,
+        });
+      const goesTo = (place: bigint) => ({
+        ok: true,
+        command: { kind: "seekToPts", pts: place.toString() },
+      });
+      expect(typed(128_000)).toEqual(goesTo(at(3, 0)));
+      // One millisecond less is in the clip in front.
+      expect(typed(127_999)).toEqual(goesTo(steps.stepAt(at(3, 0) - 1n)));
     });
 
     it("does nothing on the grid for a time inside the frame on screen", () => {

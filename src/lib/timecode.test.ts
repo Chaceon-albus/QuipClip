@@ -1534,6 +1534,26 @@ describe("lastTickOfGridIndex", () => {
     },
   );
 
+  it.each<Rational>([
+    // The common time bases of audio files with unusual sample rates (ADR 109).
+    { n: 1, d: 93_354_941_654_100 },
+    { n: 1, d: 884_735_990_784_000 },
+    { n: 1, d: 9_007_199_254_740_881 },
+    { n: 1, d: 1_000_000_000 },
+  ])(
+    "inverts the display where a double names several ticks, with ticks of 1/$d s",
+    (timeBase) => {
+      const display = MILLISECONDS_TIMECODE_DISPLAY;
+      for (const start of [0n, 95_990n, 128_000n, 1_000_000n]) {
+        for (let index = start; index < start + 300n; index++) {
+          const last = lastTickOfGridIndex(index, timeBase, display) ?? -1n;
+          expect(elapsedGridIndex(last, timeBase, display)).toBe(index);
+          expect(elapsedGridIndex(last + 1n, timeBase, display)).toBe(index + 1n);
+        }
+      }
+    },
+  );
+
   it("gives the last tick of a frame on a whole-tick grid", () => {
     const display: TimecodeDisplay = {
       format: "frames",

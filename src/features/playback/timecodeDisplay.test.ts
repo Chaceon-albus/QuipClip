@@ -44,6 +44,13 @@ describe("resolveTimecodeDisplay", () => {
     ).toEqual({ format: "milliseconds" });
   });
 
+  it("uses milliseconds for an audio source, whose rate is that of its steps (ADR 109)", () => {
+    const steps: Rational = { n: 100, d: 1 };
+    expect(
+      resolveTimecodeDisplay("frames", { ...source(steps, steps), audioOnly: true }),
+    ).toEqual({ format: "milliseconds" });
+  });
+
   it("uses frames at the average rate when both rates agree", () => {
     const avg: Rational = { n: 30000, d: 1001 };
     const display = resolveTimecodeDisplay(

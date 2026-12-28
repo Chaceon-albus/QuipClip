@@ -14,6 +14,7 @@ function source(
   endPts: string | null,
   rate: Rational | null,
   realRate: Rational | null = rate,
+  audioOnly = false,
 ): { media: ImportMediaResult; facts: SequenceSource } {
   const probe = {
     videoTimeBase: timeBase,
@@ -37,6 +38,7 @@ function source(
       sampleAspectRatio: null,
       rotation: 0,
       audio: null,
+      ...(audioOnly ? { audioOnly } : {}),
     },
   } as unknown as ImportMediaResult;
   return { media, facts: { id, ...probe } };
@@ -106,5 +108,17 @@ describe("virtual media", () => {
       .getState()
       .insertClips(0, [a1, { id: "d1", sourceId: "D" }], [A.facts, D.facts]);
     expect(sequenceNominalRate(store.getState(), { ...media, D: D.media })).toBeNull();
+  });
+
+  it("has the steps of the one audio clip, and no common rate for several (ADR 109)", () => {
+    const steps = { n: 100, d: 1 };
+    // 10 s: a whole number of steps.
+    const E = source("E", { n: 1, d: 44_100 }, "441000", steps, steps, true);
+    const all = { ...media, E: E.media };
+    const store = createTimelineStore();
+    store.getState().insertClips(0, [{ id: "e1", sourceId: "E" }], [E.facts]);
+    expect(sequenceNominalRate(store.getState(), all)).toEqual(steps);
+    store.getState().insertClips(1, [{ id: "e2", sourceId: "E" }], [E.facts]);
+    expect(sequenceNominalRate(store.getState(), all)).toBeNull();
   });
 });

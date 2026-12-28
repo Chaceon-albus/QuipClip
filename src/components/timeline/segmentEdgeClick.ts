@@ -27,12 +27,14 @@ import { sequenceMediaStore, sequencePlayback } from "@/features/sequence";
 export function seekToSegmentEdge(segment: Segment, edge: SegmentEdge): void {
   sequencePlayback.endProgramPlay();
   const playback = sequencePlayback.store.getState();
-  const hasActiveSource = isSourceActive(
-    sequenceMediaStore.getState().media !== null,
-    playback.isAttached,
-    playback.isReady,
+  const { media } = sequenceMediaStore.getState();
+  const target = planSegmentEdgeSeek(
+    edge,
+    segment,
+    playback,
+    isSourceActive(media !== null, playback.isAttached, playback.isReady),
+    media?.probe ?? null,
   );
-  const target = planSegmentEdgeSeek(edge, segment, playback, hasActiveSource);
   if (target !== null) {
     playback.seekToPts(target);
   }

@@ -13,8 +13,13 @@ import {
 } from "@/features/playback";
 import { aimed } from "@/features/playback/seekTestSupport";
 import type { ImportMediaResult } from "@/features/media/types";
+import {
+  audioSequence,
+  playAudioSequence,
+  wav,
+} from "@/features/sequence/audioTestSupport";
 import { buildProgramParts } from "@/features/sequence/programParts";
-import type { MediaBySource } from "@/features/sequence/virtualMedia";
+import { virtualMediaOf, type MediaBySource } from "@/features/sequence/virtualMedia";
 import { createTimelineViewportStore } from "@/features/timeline";
 import { createTimelineStore } from "@/features/timeline/store";
 import type { SequenceSource } from "@/features/timeline/sequence";
@@ -44,7 +49,11 @@ import {
   type ShortcutProbe,
   type ShortcutSnapshot,
 } from "./shortcutCommands";
-import { TIME_JUMP_SECONDS, type TimeJumpAction } from "./timeJump";
+import {
+  TIME_JUMP_SECONDS,
+  TIME_JUMP_SEEK_OPTIONS,
+  type TimeJumpAction,
+} from "./timeJump";
 import type { FrameExportSnapshot } from "./frameExportPlan";
 
 const pts = (value: string): Pts => value as Pts;
@@ -125,6 +134,7 @@ function createSnapshot(overrides: SnapshotOverrides = {}): ShortcutSnapshot {
       seekTargetSeconds: null,
       runtimeBrowserDurationSeconds: 10.02,
       approximateBrowserTimeSeconds: 1,
+      displayedStepPts: null,
       ...overrides.playback,
     },
     timeline: {
@@ -297,7 +307,7 @@ function createStoreHarness({
 
   const snapshot = (): ShortcutSnapshot => ({
     probe,
-    playback: playback.getState(),
+    playback: { ...playback.getState(), displayedStepPts: null },
     timeline: timeline.getState(),
     viewport: { zoom: 1, maxZoom: 1 },
   });
@@ -1009,6 +1019,165 @@ describe("planShortcutCommand", () => {
       });
       expect(planShortcutCommand("goToNextEditPoint", other)).toBeNull();
     });
+
+    it("takes the end of a sequence of audio clips as a point in its last step (ADR 109)", () => {
+      // Clips of 1 s at 44100 Hz. The Out of the segment is at the start of the third clip.
+      const facts = {
+        videoTimeBase: { n: 1, d: 44_100 },
+        videoStartPts: pts("0"),
+        videoEndPts: pts("44100"),
+        videoDurationTicks: ticks("44100"),
+        approximateDurationSeconds: 1,
+      };
+      const steps = { n: 100, d: 1 };
+      const media = {
+        "/a.wav": {
+          path: "/a.wav",
+          probe: { ...facts, avgFrameRate: steps, rFrameRate: steps, audioOnly: true },
+        } as unknown as ImportMediaResult,
+      };
+      const store = createTimelineStore();
+      store.getState().loadSequence(
+        ["a", "b", "c"].map((id) => ({ id, sourceId: "/a.wav" })),
+        [{ id: "/a.wav", ...facts }],
+        [
+          {
+            id: "s",
+            inClipId: "b",
+            inPts: pts("22050"),
+            outClipId: "b",
+            outPts: pts("44100"),
+          },
+        ],
+      );
+      store.getState().setAttachedClip("b");
+      const press = (action: "goToNextEditPoint" | "goToPreviousEditPoint") => {
+        const timeline = store.getState();
+        return planShortcutCommand(action, {
+          ...createSnapshot({
+            probe: virtualMediaOf(timeline, media)?.probe,
+            playback: {
+              // The last step of the second clip.
+              presentedFrame: { mediaTime: 0.99, inferredSourcePts: pts("87759") },
+            },
+          }),
+          timeline,
+          media,
+        });
+      };
+      // The Out is the first step of the third clip.
+      expect(press("goToNextEditPoint")).toEqual({ kind: "seekToPts", pts: "88200" });
+      store.getState().removeClip(2);
+      expect(store.getState().segments).toMatchObject([
+        { inPts: "66150", outPts: "88200" },
+      ]);
+      expect(press("goToNextEditPoint")).toBeNull();
+      expect(press("goToPreviousEditPoint")).toEqual({
+        kind: "seekToPts",
+        pts: "66150",
+      });
+    });
+
+    it("jumps from step to step in a sequence of audio clips (ADR 109)", () => {
+      const sequence = audioSequence(
+        wav(44_101, 2_646_060),
+        wav(48_001, 2_880_060),
+        wav(44_100, 2_646_000),
+      );
+      const { at, media, probe, store } = sequence;
+      const player = playAudioSequence(sequence);
+      const press = (action: ShortcutAction, place: bigint) => {
+        player.seek(place);
+        return planShortcutCommand(action, {
+          ...createSnapshot({ probe, playback: player.present() }),
+          timeline: store.getState(),
+          media,
+        });
+      };
+      const from = at(2, 3001 * 441);
+      const to = at(2, 3101 * 441);
+      const options = TIME_JUMP_SEEK_OPTIONS;
+      expect(press("jumpForwardOneSecond", from)).toEqual({
+        kind: "seekToPts",
+        pts: to.toString(),
+        options,
+      });
+      expect(press("jumpBackOneSecond", to)).toEqual({
+        kind: "seekToPts",
+        pts: from.toString(),
+        options,
+      });
+      expect(press("jumpBackOneSecond", 0n)).toEqual({
+        kind: "seekToPts",
+        pts: "0",
+        options,
+      });
+      // Past the end: the seek of End, to the last step.
+      const last = at(2, 5999 * 441);
+      expect(press("jumpForwardThirtySeconds", from)).toEqual({
+        kind: "seekToPts",
+        pts: last.toString(),
+        options,
+      });
+      for (const place of [from, last]) {
+        expect(press("goToEnd", place)).toEqual({
+          kind: "seekToPts",
+          pts: last.toString(),
+        });
+      }
+      expect(press("jumpForwardOneSecond", last)).toBeNull();
+    });
+  });
+
+  describe("a target that is on screen (ADR 109)", () => {
+    const at = (probe: ShortcutProbe, target: string) =>
+      createSnapshot({
+        probe,
+        playback: {
+          presentedFrame: {
+            mediaTime: Number(target) / probe.videoTimeBase.d,
+            inferredSourcePts: pts(target),
+          },
+        },
+        timeline: {
+          segments: [segment("s", "45000", "90000")],
+          currentSegmentId: "s",
+        },
+      });
+    const video = createProbe({ videoDurationTicks: ticks("180000") });
+    const audio = createProbe({
+      ...video,
+      avgFrameRate: { n: 100, d: 1 },
+      rFrameRate: { n: 100, d: 1 },
+      audioOnly: true,
+    });
+    const options = TIME_JUMP_SEEK_OPTIONS;
+
+    it.each<[ShortcutAction, string, object]>([
+      ["goToStart", "0", {}],
+      ["jumpBackOneSecond", "0", { options }],
+      ["goToSegmentIn", "45000", {}],
+      ["goToSegmentOut", "90000", {}],
+    ])("%s seeks there only in an audio source", (action, target, more) => {
+      expect(planShortcutCommand(action, at(audio, target))).toEqual({
+        kind: "seekToPts",
+        pts: target,
+        ...more,
+      });
+      expect(planShortcutCommand(action, at(video, target))).toBeNull();
+    });
+
+    it("End seeks there only in an audio source, and a jump past the end does not", () => {
+      const lastStep = at(audio, String(199 * 900));
+      expect(planShortcutCommand("goToEnd", lastStep)).toEqual({
+        kind: "seekToFrameIndex",
+        frameIndex: 199,
+      });
+      expect(planShortcutCommand("jumpForwardOneSecond", lastStep)).toBeNull();
+      const lastFrame = at(video, String(59 * 3000));
+      expect(planShortcutCommand("goToEnd", lastFrame)).toBeNull();
+      expect(planShortcutCommand("jumpForwardOneSecond", lastFrame)).toBeNull();
+    });
   });
 
   describe("Home and End", () => {
@@ -1059,6 +1228,25 @@ describe("planShortcutCommand", () => {
       });
       // The frame step keeps the looser condition of the step buttons (ADR 021).
       expect(planShortcutCommand("stepForwardOneFrame", calibrating)).not.toBeNull();
+    });
+
+    it("goes to step 0 of an audio file that is shorter than one step (ADR 109)", () => {
+      // One sample at 22050 Hz, which the margin of ADR 028 covers.
+      const probe = createProbe({
+        videoTimeBase: { n: 1, d: 22_050 },
+        videoDurationTicks: ticks("1"),
+        approximateDurationSeconds: 1 / 22_050,
+        avgFrameRate: { n: 100, d: 1 },
+        rFrameRate: { n: 100, d: 1 },
+        audioOnly: true,
+      });
+      const presentedFrame = { mediaTime: 0, inferredSourcePts: pts("0") };
+      expect(
+        planShortcutCommand(
+          "goToEnd",
+          createSnapshot({ probe, playback: { presentedFrame } }),
+        ),
+      ).toEqual({ kind: "seekToFrameIndex", frameIndex: 0 });
     });
 
     it("does nothing on Home when the first frame is already on screen", () => {

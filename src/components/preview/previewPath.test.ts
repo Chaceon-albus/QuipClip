@@ -209,20 +209,14 @@ describe("choosePreviewPath", () => {
         videoStartPts: "0" as Pts,
         videoDurationTicks: "441000" as TickCount,
       };
-      const choose = (input: PreviewPathProbe) =>
-        choosePreviewPath({
-          probe: input,
-          audioStream: AAC,
-          fileName: "voice.m4a",
-          platform,
-          isTypeSupported,
-        });
-      const path = choose(probe);
-      expect(path.kind === "audio" && path.timeline.durationSeconds).toBe(10);
-      // No source of the page is like this.
-      expect(choose({ ...probe, videoDurationTicks: null })).toEqual({
-        kind: "native",
+      const path = choosePreviewPath({
+        probe,
+        audioStream: AAC,
+        fileName: "voice.m4a",
+        platform,
+        isTypeSupported,
       });
+      expect(path.kind === "audio" && path.timeline.durationSeconds).toBe(10);
     },
   );
 

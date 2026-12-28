@@ -702,6 +702,15 @@ export const en = {
       rateAverage: "Nominal frame rate: {{fps}} fps (avg_frame_rate)",
       rateReal: "Nominal frame rate: {{fps}} fps (r_frame_rate)",
       rateUnavailable: "Nominal frame rate: not reported by the source",
+      // The same item for a file with only audio (ADR 109). {{rate}} is a number in the format of
+      // the language: in `summaryAudio` the sample rate in kHz, such as "44.1", and in `sampleRate`
+      // the sample rate in Hz, such as "44,100". {{codec}} is the name that FFmpeg gives the codec,
+      // such as "aac".
+      summaryAudio: "Audio · {{rate}} kHz",
+      summaryAudioNoRate: "Audio",
+      audioCodec: "Audio codec: {{codec}}",
+      sampleRate: "Sample rate: {{rate}} Hz",
+      channels: "Channels: {{channels}}",
     },
     ffmpeg: {
       settingsHint: "Click to open FFmpeg settings.",

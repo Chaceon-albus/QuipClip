@@ -21,8 +21,9 @@ import { resolveTrimGridRate } from "./segmentTrim";
 /** The probe facts of a clip that the grids read. */
 export type ClipGridProbe = Pick<
   MediaProbe,
-  "videoStartPts" | "videoTimeBase" | "avgFrameRate" | "rFrameRate"
->;
+  "videoStartPts" | "videoTimeBase" | "avgFrameRate" | "rFrameRate" | "audioOnly"
+> &
+  Partial<Pick<MediaProbe, "videoDurationTicks">>;
 
 /** The probe of each source of the sequence, by source ID. */
 export type ClipGridProbes = Readonly<
@@ -88,6 +89,7 @@ function secondsOf(ticks: bigint, timeBase: Rational): number {
  *
  * The fields:
  *
+ * - `probe`: the probe of the one source, or null. A sequence of several clips does not read it.
  * - `gridRate`: the rate of the exact frame grid of the one source while a precise seek is
  *   possible, or null. A sequence of several clips does not read it.
  * - `canUsePreciseSeek`: true while a precise seek is possible. On a sequence of several clips it
@@ -98,6 +100,7 @@ function secondsOf(ticks: bigint, timeBase: Rational): number {
 export function resolveFrameBandGrids({
   virtual,
   sources,
+  probe,
   gridRate,
   canUsePreciseSeek,
   totalDurationSeconds,
@@ -105,6 +108,7 @@ export function resolveFrameBandGrids({
 }: {
   readonly virtual: VirtualTimeline | null;
   readonly sources: ClipGridProbes;
+  readonly probe: ClipGridProbe | null;
   readonly gridRate: Rational | null;
   readonly canUsePreciseSeek: boolean;
   readonly totalDurationSeconds: number | null;
@@ -112,7 +116,9 @@ export function resolveFrameBandGrids({
 }): readonly FrameBandGrid[] {
   if (!isSequence(virtual)) {
     const rate = resolveFrameBandRate(gridRate, totalDurationSeconds, laneWidthPx);
-    return rate === null ? NO_GRIDS : [{ rate }];
+    return rate === null
+      ? NO_GRIDS
+      : [{ rate, ...(probe?.audioOnly === true ? { audio: probe } : {}) }];
   }
   if (!canUsePreciseSeek) {
     return NO_GRIDS;
@@ -120,15 +126,15 @@ export function resolveFrameBandGrids({
   const laneTimeBase = virtual.timeBase;
   const grids: FrameBandGrid[] = [];
   for (const clip of virtual.clips) {
-    const probe = sources[clip.sourceId]?.probe;
-    if (probe === undefined || clip.rangeStart === null) {
+    const source = sources[clip.sourceId]?.probe;
+    if (source === undefined || clip.rangeStart === null) {
       continue;
     }
-    const rate = resolveTrimGridRate(probe);
-    const startPts = probe.videoStartPts;
+    const rate = resolveTrimGridRate(source);
+    const startPts = source.videoStartPts;
     if (
       rate === null ||
-      !probe.videoTimeBase ||
+      !source.videoTimeBase ||
       startPts === null ||
       !isPtsString(startPts) ||
       resolveFrameBandRate(rate, totalDurationSeconds, laneWidthPx) === null
@@ -140,7 +146,7 @@ export function resolveFrameBandGrids({
       clip: {
         originTicks:
           clip.startTicks + (BigInt(startPts) - clip.rangeStart) * clip.scale,
-        videoTimeBase: probe.videoTimeBase,
+        videoTimeBase: source.videoTimeBase,
         startSeconds: secondsOf(clip.startTicks, laneTimeBase),
         endSeconds:
           clip.durationTicks === null

@@ -48,16 +48,14 @@ import {
   type TrimSequence,
   type TrimAwait,
   type TrimAwaitDecision,
+  type TrimPreviewEdges,
   type TrimSeek,
   type TrimTarget,
 } from "./segmentTrim";
 
 /** What the interface shows of the trim that runs. */
-export interface SegmentTrimView {
+export interface SegmentTrimView extends TrimPreviewEdges {
   readonly segmentId: string;
-  readonly edge: SegmentEdge;
-  /** The stored boundary of the other edge, which the preview holds still. */
-  readonly fixedPts: Pts;
   readonly phase: "dragging" | "committing";
 }
 
@@ -270,10 +268,17 @@ export function createSegmentTrimSession(
     notify();
   };
 
-  const viewOf = (current: SegmentTrim, phase: SegmentTrimView["phase"]) => ({
+  /** The view of a trim with the target of its last sample. The edge stays without one. */
+  const viewOf = (
+    current: SegmentTrim,
+    phase: SegmentTrimView["phase"],
+    target: TrimTarget | null,
+  ): SegmentTrimView => ({
     segmentId: current.segmentId,
     edge: current.edge,
     fixedPts: current.fixedPts,
+    targetPts:
+      current.steps === undefined ? null : (target?.pts ?? current.originalPts),
     phase,
   });
 
@@ -479,7 +484,7 @@ export function createSegmentTrimSession(
         drop();
       }
       trim = next;
-      setView(viewOf(next, "dragging"));
+      setView(viewOf(next, "dragging", null));
       // The press selects the segment (ADR 030). Selection is not an edit, so it adds no
       // history entry, and it clears a pending In mark (ADR 007).
       timeline.getState().selectSegment(next.segmentId);
@@ -490,6 +495,11 @@ export function createSegmentTrimSession(
       const dragging = draggingTrim();
       if (dragging === null || target === null) {
         return;
+      }
+      const next = viewOf(dragging, "dragging", target);
+      // The view of a video has no target, so it stays the same during the drag.
+      if (next.targetPts !== view?.targetPts) {
+        setView(next);
       }
       // The scrub of a clip grid stays inside its clip (`trimScrubPts`).
       playback.getState().seekToPts(trimScrubPts(dragging, target), { scrub: true });
@@ -503,7 +513,7 @@ export function createSegmentTrimSession(
       releaseCount += 1;
       // The phase changes before any seek or write, so a sample that one of them causes finds
       // no dragging trim and sends no scrub seek after the release.
-      setView(viewOf(released, "committing"));
+      setView(viewOf(released, "committing", target));
       const before = playback.getState();
       const releasePlan = planTrimRelease(released, target, before);
       if (releasePlan.kind === "drop") {

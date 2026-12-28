@@ -18,40 +18,56 @@
  *   A point in the frame on screen is then at the position, also when its PTS lies a tick before
  *   the PTS of that frame, as two PTS values that a container rounded can. Off the grid they
  *   compare by ticks.
+ * - On a sequence of several audio clips, they compare by the step of the clip that holds them (ADR
+ *   109). As in one audio source, an Out at the exact end is thus at the position when the last step is
+ *   on screen.
  *
  * The module has no React, DOM or store dependency.
  */
 
 import type { MediaProbe } from "@/features/media";
+import { capAudioStep, nominalFrameAt } from "@/features/media/audioSource";
 import {
   getDisplayedElapsedSeconds,
   getNominalFrameRate,
   hasExactFrameGrid,
-  type PlaybackState,
 } from "@/features/playback";
+import type { SequenceAudioSteps } from "@/features/sequence/audioSteps";
+import type { SequencePlaybackState } from "@/features/sequence/playback";
 import type { TimelineState } from "@/features/timeline";
 import { isPtsString, isValidSegmentRange, secondsToTicks } from "@/lib/time";
-import { frameBoundaryMarginSeconds, frameIndexOfTicks } from "@/lib/timecode";
+import { frameIndexOfTicks } from "@/lib/timecode";
 import type { Pts, Rational } from "@/types/project";
 
 /** The direction of the edit point to find. */
 export type EditPointDirection = "previous" | "next";
 
+/** The probe facts that the search reads. */
+export type EditPointProbe = Pick<
+  MediaProbe,
+  | "videoStartPts"
+  | "videoTimeBase"
+  | "videoDurationTicks"
+  | "avgFrameRate"
+  | "rFrameRate"
+  | "audioOnly"
+>;
+
 /** One read of the state that the search needs. The store states satisfy it as they are. */
 export interface EditPointSnapshot {
   /** The probe of the open media, or null while no media is open. */
-  readonly probe: Pick<
-    MediaProbe,
-    "videoStartPts" | "videoTimeBase" | "avgFrameRate" | "rFrameRate"
-  > | null;
+  readonly probe: EditPointProbe | null;
   readonly playback: Pick<
-    PlaybackState,
+    SequencePlaybackState,
     | "calibrationStatus"
     | "presentedFrame"
     | "seekTargetSeconds"
     | "approximateBrowserTimeSeconds"
+    | "displayedStepPts"
   >;
   readonly timeline: Pick<TimelineState, "sourceId" | "segments" | "pendingInPts">;
+  /** The steps of a sequence of several audio clips. Null or absent for every other timeline. */
+  readonly steps?: SequenceAudioSteps | null;
 }
 
 /**
@@ -90,8 +106,9 @@ export function collectEditPoints(timeline: EditPointSnapshot["timeline"]): Pts[
 }
 
 /**
- * The rule that orders a point against the position: the ADR 028 frame index on the frame grid,
- * and the ticks from the start of the source off it. Both rise with the ticks.
+ * The rule that orders a point against the position: the ADR 028 frame index on the frame grid, the
+ * step on a sequence of several audio clips, and the ticks from the start of the source off both. All
+ * rise with the ticks.
  */
 interface PositionScale {
   /** The order value of a point, `ticks` from the start of the source. */
@@ -100,19 +117,29 @@ interface PositionScale {
   readonly ofSeconds: (seconds: number) => bigint | null;
 }
 
-function gridScale(rate: Rational, timeBase: Rational): PositionScale {
-  const margin = frameBoundaryMarginSeconds(rate, timeBase);
+function gridScale(rate: Rational, probe: EditPointProbe): PositionScale {
+  const timeBase = probe.videoTimeBase;
   return {
     // A point before the first frame lies before every frame of the grid.
-    ofTicks: (ticks) =>
-      ticks < 0n ? -1n : frameIndexOfTicks(ticks, timeBase, rate, timeBase),
+    ofTicks: (ticks) => {
+      if (ticks < 0n) {
+        return -1n;
+      }
+      const index = frameIndexOfTicks(ticks, timeBase, rate, timeBase);
+      return index === null ? null : capAudioStep(index, probe);
+    },
     // The rule of the timecode and of the frame step of the store: the position plus the margin,
     // times the rate, rounded down (ADR 028).
     ofSeconds: (seconds) => {
-      const index = Math.floor(((seconds + margin) * rate.n) / rate.d);
+      const index = nominalFrameAt(probe, seconds, rate);
       return Number.isSafeInteger(index) ? BigInt(index) : null;
     },
   };
+}
+
+function stepScale(steps: SequenceAudioSteps): PositionScale {
+  // The sequence playback gives each position as a PTS (`positionOf`). Seconds cannot name a step here.
+  return { ofTicks: steps.stepAt, ofSeconds: () => null };
 }
 
 function tickScale(timeBase: Rational): PositionScale {
@@ -128,7 +155,8 @@ function tickScale(timeBase: Rational): PositionScale {
 
 /**
  * The order value of the position on the scale: the frame on screen, or the target of a pending
- * seek, or the approximate clock when no frame is on screen (`getDisplayedElapsedSeconds`).
+ * seek, or the approximate clock when no frame is on screen (`getDisplayedElapsedSeconds`). On a
+ * sequence of several audio clips, the playback gives the PTS of the step there in each case.
  */
 function positionOf(
   snapshot: EditPointSnapshot,
@@ -136,15 +164,14 @@ function positionOf(
   scale: PositionScale,
 ): bigint | null {
   const { playback, probe } = snapshot;
-  const frame = playback.presentedFrame;
-  if (
-    playback.seekTargetSeconds === null &&
-    playback.calibrationStatus === "ready" &&
-    frame !== null &&
-    isPtsString(frame.inferredSourcePts)
-  ) {
-    // The exact PTS of the frame that the browser confirmed (ADR 003).
-    return scale.ofTicks(BigInt(frame.inferredSourcePts) - BigInt(start));
+  // Without a step, the exact PTS of the frame that the browser confirmed (ADR 003).
+  const shown =
+    playback.displayedStepPts ??
+    (playback.seekTargetSeconds === null && playback.calibrationStatus === "ready"
+      ? playback.presentedFrame?.inferredSourcePts
+      : null);
+  if (shown != null && isPtsString(shown)) {
+    return scale.ofTicks(BigInt(shown) - BigInt(start));
   }
   const seconds = getDisplayedElapsedSeconds(playback, start, probe?.videoTimeBase);
   return Number.isFinite(seconds) ? scale.ofSeconds(seconds) : null;
@@ -176,10 +203,13 @@ export function findEditPoint(
   }
   // The grid needs a ready calibration, as the frame step of the store does (ADR 022).
   const rate = getNominalFrameRate(probe);
+  const { steps } = snapshot;
   const scale =
     playback.calibrationStatus === "ready" && rate !== null && hasExactFrameGrid(probe)
-      ? gridScale(rate, probe.videoTimeBase)
-      : tickScale(probe.videoTimeBase);
+      ? gridScale(rate, probe)
+      : steps != null
+        ? stepScale(steps)
+        : tickScale(probe.videoTimeBase);
   const position = positionOf(snapshot, start, scale);
   if (position === null) {
     return null;

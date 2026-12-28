@@ -1,4 +1,11 @@
 import { describe, expect, it } from "vitest";
+import {
+  audioSequence,
+  playAudioSequence,
+  wav,
+  type AudioFile,
+} from "@/features/sequence/audioTestSupport";
+import { calculatePtsFromClientX } from "@/features/timeline";
 import type { Pts, Rational, TickCount } from "@/types/project";
 import {
   PLAYING_ARROW_JUMP_SECONDS,
@@ -44,6 +51,7 @@ function createSnapshot(overrides: Overrides = {}): TimeJumpSnapshot {
       seekTargetSeconds: null,
       approximateBrowserTimeSeconds: 1,
       runtimeBrowserDurationSeconds: 10.02,
+      displayedStepPts: null,
       ...overrides.playback,
     },
   };
@@ -81,6 +89,137 @@ describe("TIME_JUMP_SECONDS", () => {
 });
 
 describe("planTimeJump", () => {
+  describe("on a sequence of audio clips (ADR 109)", () => {
+    const jumpOn = (...files: AudioFile[]) => {
+      const sequence = audioSequence(...files);
+      const { at, probe, steps } = sequence;
+      const player = playAudioSequence(sequence);
+      return {
+        /** The plan of a jump from the step of a tick of a clip, which is on screen. */
+        jump: (
+          seconds: number,
+          [index, tick]: readonly [number, number],
+          overrides: Partial<TimeJumpSnapshot["playback"]> = {},
+        ) => {
+          player.seek(at(index, tick));
+          const playback = { ...player.present(), ...overrides };
+          return planTimeJump(seconds, { probe, playback, steps });
+        },
+        /** The same plan while the seek to the tick runs. */
+        jumpFromTarget: (seconds: number, [index, tick]: readonly [number, number]) => {
+          player.seek(at(index, tick));
+          player.present();
+          // The seek of a scrub runs also for the step on screen.
+          const playback = player.seek(at(index, tick));
+          return planTimeJump(seconds, { probe, playback, steps });
+        },
+        /** The seek to a tick of a clip. */
+        seekTo: (index: number, tick: number) => ({
+          kind: "seekToPts",
+          pts: at(index, tick).toString(),
+          options: KEEP_PLAYING,
+        }),
+      };
+    };
+
+    it("moves a whole number of steps in a clip, back and forward", () => {
+      // AAC in an AVI: a step is a tick of 16 ms, and 1 s is 62.5 of them.
+      const aac: AudioFile = [{ n: 2, d: 125 }, 200];
+      const { jump, jumpFromTarget, seekTo } = jumpOn(aac, aac);
+      for (const plan of [jump, jumpFromTarget]) {
+        expect(plan(1, [0, 22])).toStrictEqual(seekTo(0, 85));
+        expect(plan(-1, [0, 85])).toStrictEqual(seekTo(0, 22));
+        expect(plan(1, [1, 22])).toStrictEqual(seekTo(1, 85));
+      }
+    });
+
+    it("goes to the step of the time in another clip, also with ticks that no double names", () => {
+      // Clips of 60 s. 2 ** 53 ticks of the common time base are about 96 s.
+      const { jump, jumpFromTarget, seekTo } = jumpOn(
+        wav(44_101, 2_646_060),
+        wav(48_001, 2_880_060),
+        wav(44_100, 2_646_000),
+      );
+      for (const plan of [jump, jumpFromTarget]) {
+        // From 2:03.010 to 2:04.010.
+        expect(plan(1, [2, 301 * 441])).toStrictEqual(seekTo(2, 401 * 441));
+        // From 1:59.010 to 2:00.010, and back. Step 5901 of the second clip has the PTS 2832539.
+        expect(plan(1, [1, 2_832_539])).toStrictEqual(seekTo(2, 441));
+        expect(plan(-1, [2, 441])).toStrictEqual(seekTo(1, 2_832_539));
+      }
+    });
+
+    it("counts from the step of a drag, which the sum of two times in seconds does not give", () => {
+      const files = Array.from({ length: 100 }, () => wav(8_000, 672_000_000));
+      const last: AudioFile = [{ n: 1, d: 1_000_000_000 }, 5_381_195_937_500];
+      const { at, probe } = audioSequence(...files, last);
+      // The place is exactly at the margin of step 3 (ADR 028).
+      expect(
+        calculatePtsFromClientX(
+          1561,
+          0,
+          1562,
+          probe.approximateDurationSeconds ?? 0,
+          probe.videoStartPts ?? pts("0"),
+          probe.videoTimeBase,
+          probe.videoDurationTicks,
+        ),
+      ).toBe(at(100, 29_999_000).toString());
+      const { jump, jumpFromTarget, seekTo } = jumpOn(...files, last);
+      for (const plan of [jump, jumpFromTarget]) {
+        expect(plan(1, [100, 29_999_000])).toStrictEqual(seekTo(100, 1_030_000_000));
+        expect(plan(1, [100, 29_998_999])).toStrictEqual(seekTo(100, 1_020_000_000));
+      }
+    });
+
+    it("goes to the start and to the end", () => {
+      const { jump, jumpFromTarget, seekTo } = jumpOn(
+        wav(44_100, 44_100),
+        wav(44_100, 44_100),
+      );
+      for (const plan of [jump, jumpFromTarget]) {
+        expect(plan(-1, [0, 43_659])).toStrictEqual({ kind: "start" });
+        expect(plan(1, [1, 0])).toStrictEqual({ kind: "end" });
+        expect(plan(-30, [1, 0])).toStrictEqual({ kind: "start" });
+      }
+      // The target can be the end of the sequence, which is in the last step.
+      expect(jumpFromTarget(-1, [1, 44_100])).toStrictEqual(seekTo(0, 43_659));
+    });
+
+    it("goes to the last step, and does nothing from there", () => {
+      // 1 s from the start of the second clip is its last step, which has 88 samples.
+      const { jump, jumpFromTarget, seekTo } = jumpOn(
+        wav(44_100, 44_100),
+        wav(44_100, 44_188),
+      );
+      // A last step that is also the first one of its clip.
+      const short = jumpOn(wav(44_100, 44_100), wav(44_100, 100));
+      for (const isPlaying of [false, true]) {
+        expect(jump(1, [1, 0], { isPlaying })).toStrictEqual(seekTo(1, 44_100));
+        expect(jump(1, [1, 43_659], { isPlaying })).toStrictEqual({ kind: "end" });
+        expect(jump(1, [1, 44_100], { isPlaying })).toBeNull();
+        expect(short.jump(1, [1, 0], { isPlaying })).toBeNull();
+        expect(short.jump(-1, [1, 0], { isPlaying })).toStrictEqual(short.seekTo(0, 0));
+      }
+      expect(jumpFromTarget(1, [1, 44_100])).toBeNull();
+    });
+
+    it("jumps on the approximate clock without a calibration", () => {
+      const { jump } = jumpOn(wav(44_100, 44_100), wav(44_100, 44_100));
+      expect(
+        jump(1, [0, 0], {
+          calibrationStatus: "unavailable",
+          presentedFrame: null,
+          approximateBrowserTimeSeconds: 0.5,
+        }),
+      ).toStrictEqual({
+        kind: "seekApproximate",
+        seconds: 1.5,
+        options: KEEP_PLAYING,
+      });
+    });
+  });
+
   describe("the conditions", () => {
     it("does nothing without an active source", () => {
       for (const snapshot of [
@@ -328,6 +467,63 @@ describe("planTimeJump", () => {
       });
     });
 
+    it("counts from the last step for a target at the end of an audio source", () => {
+      // 10 s at 44100 Hz. Step 999 is the last one, and the end belongs to it (ADR 109).
+      const audio = createProbe({
+        videoTimeBase: { n: 1, d: 44_100 },
+        videoDurationTicks: ticks("441000"),
+        approximateDurationSeconds: 10,
+        avgFrameRate: { n: 100, d: 1 },
+        rFrameRate: { n: 100, d: 1 },
+        audioOnly: true,
+      });
+      expect(planTimeJump(-1, pendingAt(1000, 100, 1, audio))).toStrictEqual({
+        kind: "seekToFrameIndex",
+        frameIndex: 899,
+        options: KEEP_PLAYING,
+      });
+      // At 22050 Hz, step 14 has the tick 3087, and the tick 3086 is in that step too (ADR 028).
+      const slow = createProbe({
+        ...audio,
+        videoTimeBase: { n: 1, d: 22_050 },
+        videoDurationTicks: ticks("220500"),
+      });
+      expect(planTimeJump(1, pendingAt(3086, 22_050, 1, slow))).toStrictEqual({
+        kind: "seekToFrameIndex",
+        frameIndex: 114,
+        options: KEEP_PLAYING,
+      });
+      // From the last step, a jump forward does nothing, also during a playback.
+      const playing = (step: number): TimeJumpSnapshot => {
+        const snapshot = pendingAt(step, 100, 1, audio);
+        return { ...snapshot, playback: { ...snapshot.playback, isPlaying: true } };
+      };
+      expect(planTimeJump(1, playing(999))).toBeNull();
+      expect(planTimeJump(1, playing(998))).toStrictEqual({ kind: "end" });
+    });
+
+    it("seeks to the step on screen of an audio source for a jump of less than half a step", () => {
+      // Two ticks of 3 s. Behind a playback, the player is at 6 s, and the last step is on screen.
+      const audio = createProbe({
+        videoTimeBase: { n: 3, d: 1 },
+        videoDurationTicks: ticks("2"),
+        approximateDurationSeconds: 6,
+        avgFrameRate: { n: 1, d: 3 },
+        rFrameRate: { n: 1, d: 3 },
+        audioOnly: true,
+      });
+      const last = createSnapshot({
+        probe: audio,
+        playback: { presentedFrame: { mediaTime: 3, inferredSourcePts: pts("1") } },
+      });
+      expect(planTimeJump(-1, last)).toStrictEqual({
+        kind: "seekToFrameIndex",
+        frameIndex: 1,
+        options: KEEP_PLAYING,
+      });
+      expect(planTimeJump(1, last)).toBeNull();
+    });
+
     it("goes to the end for a frame after the last frame of the extent", () => {
       // 25 fps on 1/25: the margin is 1 µs, the extent ends at 10 s, and frame 249 is the last.
       const probe = createProbe({
@@ -339,6 +535,10 @@ describe("planTimeJump", () => {
       });
       // From frame 125, 5 s is frame 250, which does not exist.
       expect(planTimeJump(5, pendingAt(125, 25, 1, probe))).toStrictEqual({
+        kind: "end",
+      });
+      // From the last frame too: the store finds out whether the element is still in it.
+      expect(planTimeJump(5, pendingAt(249, 25, 1, probe))).toStrictEqual({
         kind: "end",
       });
       // From frame 124 it is frame 249, the last frame.

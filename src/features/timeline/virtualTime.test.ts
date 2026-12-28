@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Clip, Pts, TickCount } from "@/types/project";
 import type { SequenceSource, SequenceSources } from "./sequence";
+import { createTimelineStore } from "./store";
 import {
   buildVirtualTimeline,
   clipAtVirtualPts,
@@ -105,6 +106,82 @@ describe("buildVirtualTimeline", () => {
     expect(timeline?.timeBase).toEqual({ n: 1, d: 125000 });
     expect(timeline?.clips[1]?.startTicks).toBe(265432n);
     expect(timeline?.exact).toBe(false);
+  });
+
+  it("refuses audio clips whose exact end is no PTS (ADR 109)", () => {
+    // One hour at each rate. The common time base has 8.8e14 ticks a second, and 3 hours of them are more
+    // than 2 ** 63.
+    const hour = (rate: number, audioOnly = true): SequenceSource => {
+      const end = String(3600 * rate);
+      return {
+        id: String(rate),
+        videoTimeBase: { n: 1, d: rate },
+        videoStartPts: pts("0"),
+        videoEndPts: pts(end),
+        videoDurationTicks: ticks(end),
+        approximateDurationSeconds: 3600,
+        ...(audioOnly ? { audioOnly } : {}),
+      };
+    };
+    const files = [hour(96_001), hour(95_999), hour(96_000)];
+    const all = (sourcesOfClips: SequenceSource[]): SequenceSources =>
+      new Map(sourcesOfClips.map((file) => [file.id, file]));
+    const clips = files.map(({ id }) => ({ id, sourceId: id }));
+    const two = buildVirtualTimeline(clips.slice(0, 2), all(files));
+    expect(two?.totalTicks).toBe(7200n * 96_001n * 95_999n);
+    expect(buildVirtualTimeline(clips, all(files))).toBeNull();
+    // The timeline refuses the third clip, and keeps the two that it has.
+    const store = createTimelineStore();
+    expect(store.getState().insertClips(0, clips.slice(0, 2), files)).toBe(true);
+    expect(store.getState().insertClips(2, clips.slice(2), files)).toBe(false);
+    expect(store.getState().clips).toHaveLength(2);
+    // With a negative start, the end can be a PTS while the length is too large.
+    const second = (rate: number, seconds = 1, start = 0): SequenceSource => ({
+      ...hour(rate),
+      id: `${rate} from ${start}`,
+      videoStartPts: pts(String(start)),
+      videoEndPts: pts(String(start + rate * seconds)),
+      videoDurationTicks: ticks(String(rate * seconds)),
+      approximateDurationSeconds: seconds,
+    });
+    const long = [
+      second(1000, 1, -100),
+      second(95_999),
+      second(96_001),
+      second(96_000, 10_422),
+    ];
+    const longClips = long.map(({ id }) => ({ id, sourceId: id }));
+    expect(buildVirtualTimeline(longClips, all(long))).toBeNull();
+    expect(buildVirtualTimeline(longClips.slice(0, 3), all(long))).not.toBeNull();
+    // Videos keep the axis, without the end.
+    const videos = all([hour(96_001, false), hour(95_999, false), hour(96_000, false)]);
+    expect(buildVirtualTimeline(clips, videos)).toMatchObject({ totalTicks: null });
+  });
+
+  it("keeps the length of videos whose end is a PTS, also when the length is none", () => {
+    // One second has 884735999904000 ticks. The sequence starts at -0.1 s, and its length is 10425 s.
+    const video = (id: string, d: number, start: number, seconds: number) => ({
+      id,
+      videoTimeBase: { n: 1, d },
+      videoStartPts: pts(String(start)),
+      videoEndPts: pts(String(start + seconds * d)),
+      videoDurationTicks: ticks(String(seconds * d)),
+      approximateDurationSeconds: seconds,
+    });
+    const files: SequenceSource[] = [
+      video("a", 1000, -100, 1),
+      video("b", 95_999, 0, 1),
+      video("c", 96_001, 0, 1),
+      video("d", 96_000, 0, 10_422),
+    ];
+    const timeline = buildVirtualTimeline(
+      files.map(({ id }) => ({ id, sourceId: id })),
+      new Map(files.map((file) => [file.id, file])),
+    );
+    const total = timeline?.totalTicks ?? 0n;
+    expect(total).toBe(10_425n * 884_735_999_904_000n);
+    expect(total).toBeGreaterThan(2n ** 63n - 1n);
+    expect(BigInt(timeline?.originPts ?? "0") + total).toBeLessThan(2n ** 63n);
   });
 
   it("refuses an empty sequence and an unknown source", () => {

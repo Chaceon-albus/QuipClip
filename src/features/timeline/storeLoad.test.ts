@@ -154,6 +154,14 @@ describe("loadSequence", () => {
     expect(state.sequenceSegments[0]?.outPts).toBe("200");
   });
 
+  it("keeps the kind of an audio source, and gives a video none (ADR 109)", () => {
+    const store = createTimelineStore();
+    for (const given of [source("a", { audioOnly: true }), source("a")]) {
+      store.getState().loadSequence([{ id: "n1", sourceId: "a" }], [given], []);
+      expect(store.getState().sequenceSources).toStrictEqual({ a: given });
+    }
+  });
+
   it("is a new sequence also when the same file and the same identifiers were there", () => {
     const store = createTimelineStore();
     const clips: Clip[] = [{ id: "n1", sourceId: "a" }];

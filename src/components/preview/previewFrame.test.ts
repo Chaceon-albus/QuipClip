@@ -65,8 +65,7 @@ describe("Preview Frame Helpers & ADR 003 Math", () => {
       ).toBe("00:00:00:00");
     });
 
-    it("formats a PTS delta above the safe-integer range in frames", () => {
-      // The millisecond format cannot convert this delta; the exact frame format can.
+    it("formats a PTS delta above the safe-integer range", () => {
       expect(
         formatSourceRelativeTime(
           "9007199254740993" as Pts,
@@ -74,7 +73,7 @@ describe("Preview Frame Helpers & ADR 003 Math", () => {
           tb90k,
           frames25,
         ),
-      ).toMatch(/^\d+:\d{2}:\d{2}:\d{2}$/);
+      ).toBe("27799997:41:59:08");
       expect(
         formatSourceRelativeTime(
           "9007199254740993" as Pts,
@@ -82,7 +81,7 @@ describe("Preview Frame Helpers & ADR 003 Math", () => {
           tb90k,
           milliseconds,
         ),
-      ).toBe("00:00:00.000");
+      ).toBe("27799997:41:59.344");
     });
 
     it("formats the approximate clock in frames", () => {

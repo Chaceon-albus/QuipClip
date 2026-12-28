@@ -31,10 +31,12 @@
  *   which is all the Out band of one source reads too.
  */
 
+import { nominalFrameAt, type AudioExtentSource } from "@/features/media/audioSource";
 import type { PlaybackState } from "@/features/playback";
+import type { SequencePlaybackState } from "@/features/sequence/playback";
 import { FRAME_BAND_MIN_WIDTH_PX } from "@/features/timeline";
 import { isPtsString, isValidSegmentRange, ptsElapsedSeconds } from "@/lib/time";
-import { frameBoundaryMarginSeconds, frameIndexOfTicks } from "@/lib/timecode";
+import { frameIndexOfTicks } from "@/lib/timecode";
 import type { Pts, Rational, Segment } from "@/types/project";
 
 /**
@@ -56,7 +58,8 @@ export interface FrameBandLayout {
 export type FrameBandPlayback = Pick<
   PlaybackState,
   "seekTargetSeconds" | "presentedFrame" | "calibrationStatus"
->;
+> &
+  Partial<Pick<SequencePlaybackState, "displayedStepPts">>;
 
 /**
  * The frame grid of one clip of a sequence, on the axis of the lane (ADR 052). Frame 0 of the
@@ -82,6 +85,11 @@ export interface FrameBandGrid {
   readonly rate: Rational;
   /** The clip of the grid on a sequence of several clips, or absent for the one source. */
   readonly clip?: FrameBandClipGrid;
+  /**
+   * The one audio source, whose steps are the frames (ADR 109). Absent for a video. Absent on a sequence of
+   * several clips too, because the playback names the step there (`displayedStepPts`).
+   */
+  readonly audio?: AudioExtentSource;
 }
 
 /** The seconds from the start of the lane to frame 0 of the grid. */
@@ -217,13 +225,38 @@ function frameIndexOfPts(
   );
 }
 
+/** The displayed position: the seconds of a pending seek target, or the PTS of a frame. */
+type DisplayedPosition =
+  | { readonly kind: "seconds"; readonly seconds: number }
+  | { readonly kind: "frame"; readonly pts: Pts };
+
 /**
- * Returns the frame index `J` that the preview timecode names for the displayed position, with
- * the order of `formatPreviewCurrentTime` (ADR 022, ADR 028):
+ * The displayed position that the playhead band reads, or null when there is none, such as behind a
+ * failure of the player. A sequence of audio clips names the step there, also for a pending seek target
+ * (ADR 109). Otherwise, it has the order of `formatPreviewCurrentTime`: the seek target first, then the
+ * presented frame.
+ */
+function displayedPositionOf(playback: FrameBandPlayback): DisplayedPosition | null {
+  const { displayedStepPts, presentedFrame, seekTargetSeconds: target } = playback;
+  if (displayedStepPts != null && (target !== null || presentedFrame !== null)) {
+    return { kind: "frame", pts: displayedStepPts };
+  }
+  if (typeof target === "number" && Number.isFinite(target) && target >= 0) {
+    return { kind: "seconds", seconds: target };
+  }
+  return presentedFrame === null
+    ? null
+    : { kind: "frame", pts: presentedFrame.inferredSourcePts };
+}
+
+/**
+ * Returns the frame index `J` that the preview timecode names for the displayed position
+ * (`displayedPositionOf`), as `formatPreviewCurrentTime` does (ADR 022, ADR 028):
  *
  * 1. A pending seek target: `floor((target + margin) * rate)`, the rule of `formatFrameTimecode`
- *    for seconds.
- * 2. The presented frame: `frameIndexOfTicks` of its tick delta from the first frame, the rule of
+ *    for seconds. In the one audio source, it is the step that the player reports for that target
+ *    (`nominalFrameAt`).
+ * 2. A frame: `frameIndexOfTicks` of its tick delta from the first frame, the rule of
  *    `formatSourceRelativeTime`.
  *
  * With a clip grid, both count from frame 0 of that grid: the target loses the seconds of the
@@ -238,6 +271,7 @@ function frameIndexOfPts(
  * @param videoTimeBase The video time base of the source: the time base of the lane.
  * @param rate The nominal frame rate of the exact frame grid.
  * @param clip The grid of the clip under the position, on a sequence of several clips.
+ * @param audio The audio source under the position, or absent for a video.
  */
 export function resolveDisplayedFrameIndex(
   playback: FrameBandPlayback,
@@ -245,6 +279,7 @@ export function resolveDisplayedFrameIndex(
   videoTimeBase: Rational | null | undefined,
   rate: Rational,
   clip?: FrameBandClipGrid,
+  audio?: AudioExtentSource,
 ): bigint | null {
   if (
     playback.calibrationStatus !== "ready" ||
@@ -254,25 +289,19 @@ export function resolveDisplayedFrameIndex(
   ) {
     return null;
   }
-  const target = playback.seekTargetSeconds;
-  if (typeof target === "number" && Number.isFinite(target) && target >= 0) {
-    const shifted =
-      target -
-      gridOriginSeconds(clip, videoTimeBase) +
-      frameBoundaryMarginSeconds(rate, clip?.videoTimeBase ?? videoTimeBase);
-    const frame = Math.floor((shifted * rate.n) / rate.d);
-    return Number.isSafeInteger(frame) && frame >= 0 ? BigInt(frame) : null;
-  }
-  if (playback.presentedFrame === null) {
+  const position = displayedPositionOf(playback);
+  if (position === null) {
     return null;
   }
-  return frameIndexOfPts(
-    playback.presentedFrame.inferredSourcePts,
-    videoStartPts,
-    videoTimeBase,
-    rate,
-    clip,
-  );
+  if (position.kind === "seconds") {
+    const frame = nominalFrameAt(
+      audio ?? { videoTimeBase: clip?.videoTimeBase ?? videoTimeBase },
+      position.seconds - gridOriginSeconds(clip, videoTimeBase),
+      rate,
+    );
+    return Number.isSafeInteger(frame) && frame >= 0 ? BigInt(frame) : null;
+  }
+  return frameIndexOfPts(position.pts, videoStartPts, videoTimeBase, rate, clip);
 }
 
 /**
@@ -287,6 +316,7 @@ export function resolveDisplayedFrameIndex(
  * @param totalDurationSeconds The source extent of the ruler (ADR 007).
  * @param clip The grid of the clip under the position, on a sequence of several clips. The band
  *   then also stays inside that clip.
+ * @param audio The audio source under the position, or absent for a video.
  */
 export function calculatePlayheadFrameBand(
   playback: FrameBandPlayback,
@@ -295,6 +325,7 @@ export function calculatePlayheadFrameBand(
   rate: Rational,
   totalDurationSeconds: number | null,
   clip?: FrameBandClipGrid,
+  audio?: AudioExtentSource,
 ): FrameBandLayout | null {
   if (!isPositiveFinite(totalDurationSeconds) || !isValidRate(videoTimeBase)) {
     return null;
@@ -305,6 +336,7 @@ export function calculatePlayheadFrameBand(
     videoTimeBase,
     rate,
     clip,
+    audio,
   );
   if (frame === null) {
     return null;
@@ -380,8 +412,7 @@ export function calculateOutFrameBand(
 
 /**
  * The band of the frame on screen at the playhead, on the grid that holds the displayed position
- * (`frameBandGridAt`): the seek target first, then the presented frame, as
- * `resolveDisplayedFrameIndex` orders them. Returns null when no grid holds that position.
+ * (`frameBandGridAt`, `displayedPositionOf`). Returns null when no grid holds that position.
  *
  * @param grids The grids of the bands (`resolveFrameBandGrids`).
  */
@@ -395,17 +426,11 @@ export function calculatePlayheadFrameBandOnGrids(
   if (!isValidRate(videoTimeBase) || !videoStartPts) {
     return null;
   }
-  const target = playback.seekTargetSeconds;
+  const position = displayedPositionOf(playback);
   const seconds =
-    typeof target === "number" && Number.isFinite(target) && target >= 0
-      ? target
-      : playback.presentedFrame === null
-        ? null
-        : ptsElapsedSeconds(
-            playback.presentedFrame.inferredSourcePts,
-            videoStartPts,
-            videoTimeBase,
-          );
+    position?.kind === "frame"
+      ? ptsElapsedSeconds(position.pts, videoStartPts, videoTimeBase)
+      : (position?.seconds ?? null);
   const grid = frameBandGridAt(grids, seconds);
   return grid === null
     ? null
@@ -416,6 +441,7 @@ export function calculatePlayheadFrameBandOnGrids(
         grid.rate,
         totalDurationSeconds,
         grid.clip,
+        grid.audio,
       );
 }
 

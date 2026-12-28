@@ -4,7 +4,7 @@
 - Date: 2026-09-24
 - Deciders: capric98
 - Amends: ADR 007
-- Amended by: ADR 045, ADR 052
+- Amended by: ADR 045, ADR 052, ADR 109
 
 ## Context
 
@@ -145,11 +145,15 @@ release commits the frame that the browser presents at the end of the drag.
   (`primary` with `A`) also does nothing, because it would change the selection from the
   segment of the trim (ADR 045). A press with the primary modifier on an edge never starts a
   trim. Its click adds the segment to the selection or removes it.
+- (Added on 2026-12-28.) **An audio source.** The rule of ADR 109 gives the PTS of each step, and
+  the player reports the same PTS. So the release writes the PTS of the step that holds the target
+  at once, and it waits for no report. The preview of the edge shows this PTS, and not the playhead.
 
 ## Consequences
 
 - A boundary always comes from a presented frame or from a stored boundary, never from a
-  pixel position.
+  pixel position. (Changed on 2026-12-28: in an audio source, it can also be the PTS of a step, ADR
+  109.)
 - The commit of a trim can wait for one decoder answer after the release. The preview of the
   edge shows the target in the meantime.
 - The edge area gets the resize cursor again.

@@ -64,7 +64,13 @@ describe("isSegmentTrimBusy (ADR 030)", () => {
       getView: () =>
         phase === null
           ? null
-          : { segmentId: "s1", edge: "in" as const, fixedPts: "0" as Pts, phase },
+          : {
+              segmentId: "s1",
+              edge: "in" as const,
+              fixedPts: "0" as Pts,
+              targetPts: null,
+              phase,
+            },
     };
   }
 
@@ -214,6 +220,7 @@ describe("whenTrimSettled (ADR 030, ADR 072)", () => {
               segmentId: "s1",
               edge: "out" as const,
               fixedPts: "0" as Pts,
+              targetPts: null,
               phase: current,
             },
       subscribe: (listener: () => void) => {

@@ -14,18 +14,20 @@ export interface SegmentTrimPreviewProps {
  * The preview of a segment that a trim moves (ADR 030): the new extent of the segment, from its
  * fixed edge to the displayed playhead position. The playhead follows the display target of the
  * seek (ADR 022), so the moving edge of the preview follows it too, during the drag and while
- * the release waits for its frame. The stored segment does not change until the commit, and the
- * segment layer fades it while the trim runs.
+ * the release waits for its frame. For an audio source, the moving edge is the target of the trim
+ * and not the playhead (`calculateTrimPreviewLayout`, ADR 109). The stored segment does not
+ * change until the commit, and the segment layer fades it while the trim runs.
  *
  * The preview is display only. Its moving edge never becomes an edit value: the commit writes
- * the PTS of the presented frame, or the stored PTS of a snap (`planTrimRelease`).
+ * the PTS of the presented frame, the stored PTS of a snap, or the PTS of a target in an audio source
+ * (`planTrimRelease`).
  *
- * This layer subscribes to the trim only, which changes at the start and the end of a trim. The
- * box, which follows the playhead, is a child that mounts only while a trim runs, so no part of
- * the preview renders per frame at other times. The box has the look of the selected segment,
- * because the trim selects its segment. It is z-20, above the segment layer (z-10) and under
- * the playhead (z-30). It is aria-hidden and takes no pointer event, as the pending In trail
- * does.
+ * This layer subscribes to the trim only, which changes at the start and the end of a trim, and
+ * at each new target in an audio source. The box, which follows the playhead, is a child that
+ * mounts only while a trim runs, so no part of the preview renders per frame at other times. The
+ * box has the look of the selected segment, because the trim selects its segment. It is z-20,
+ * above the segment layer (z-10) and under the playhead (z-30). It is aria-hidden and takes no
+ * pointer event, as the pending In trail does.
  */
 export const SegmentTrimPreview = memo(function SegmentTrimPreview({
   videoStartPts,
@@ -62,8 +64,7 @@ function SegmentTrimPreviewBox({
 }: SegmentTrimPreviewBoxProps) {
   const { elapsedSeconds } = useDisplayedPlaybackPosition(videoStartPts, videoTimeBase);
   const layout = calculateTrimPreviewLayout(
-    view.edge,
-    view.fixedPts,
+    view,
     elapsedSeconds,
     videoStartPts,
     videoTimeBase,

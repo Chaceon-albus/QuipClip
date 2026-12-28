@@ -2,14 +2,14 @@
  * The rules of an audio source on the page (ADR 109): a source whose file has audio and no pictures.
  */
 
-import { isTickCountString } from "@/lib/time";
+import { isTickCountString, ptsToBigInt, roundedQuotient } from "@/lib/time";
 import {
   frameBoundaryMarginSeconds,
   frameIndexOfTicks,
   isFrameGridExact,
   lastFrameIndexOfExtent,
 } from "@/lib/timecode";
-import type { Rational, TickCount } from "@/types/project";
+import type { Pts, Rational, TickCount } from "@/types/project";
 
 /** One step is 10 ms. */
 const STEP_RATE: Rational = Object.freeze({ n: 100, d: 1 });
@@ -26,12 +26,6 @@ export function audioStepRate(timeBase: Rational): Rational {
   return isFrameGridExact(STEP_RATE, timeBase)
     ? STEP_RATE
     : { n: timeBase.d, d: timeBase.n };
-}
-
-/** `numerator / denominator` for a positive denominator, rounded as ADR 002 says. */
-export function roundedQuotient(numerator: bigint, denominator: bigint): bigint {
-  const half = numerator < 0n ? -denominator : denominator;
-  return (2n * numerator + half) / (2n * denominator);
 }
 
 /**
@@ -121,6 +115,62 @@ export function lastAudioStep(source: AudioExtentSource): bigint | null {
       audioStepRate(videoTimeBase),
     ) ?? 0n
   );
+}
+
+/** The facts of a source that give the PTS of a step. The probe of the source has them. */
+export type AudioStepSource = AudioExtentSource & {
+  readonly videoStartPts: Pts | null;
+};
+
+/**
+ * The PTS of a step of an audio source: the value that a mark on the step has. A step behind the last one
+ * gives the last one. Null for a video source.
+ */
+export function audioStepPts(source: AudioStepSource, step: bigint): bigint | null {
+  const last = lastAudioStep(source);
+  if (last === null || source.videoStartPts === null) {
+    return null;
+  }
+  const ticks = audioStepTicks(step > last ? last : step, source.videoTimeBase);
+  return ptsToBigInt(source.videoStartPts) + ticks;
+}
+
+/** The PTS of the last step of an audio source, or null for a video source (`lastAudioStep`). */
+export function lastAudioStepPts(source: AudioStepSource): bigint | null {
+  const last = lastAudioStep(source);
+  return last === null ? null : audioStepPts(source, last);
+}
+
+/**
+ * The PTS of the step that the player reports for a place in an audio source, `seconds` behind its start.
+ * Null for a video source, and for a value that is no place.
+ */
+export function audioStepPtsAt(
+  source: AudioStepSource,
+  seconds: number,
+): bigint | null {
+  return Number.isFinite(seconds)
+    ? audioStepPts(
+        source,
+        BigInt(Math.max(0, audioStepAt(seconds, source.videoTimeBase))),
+      )
+    : null;
+}
+
+/**
+ * The step that holds a tick of an audio source, `ticks` behind its start PTS (ADR 028). A tick in front of
+ * the start has step 0, and no tick has a step behind `last` (`lastAudioStep`).
+ */
+export function audioStepOfTicks(
+  ticks: bigint,
+  timeBase: Rational,
+  last: bigint,
+): bigint {
+  const step =
+    ticks > 0n
+      ? (frameIndexOfTicks(ticks, timeBase, audioStepRate(timeBase), timeBase) ?? 0n)
+      : 0n;
+  return step > last ? last : step;
 }
 
 /** The step of a place in a source, `index` by the rule of ADR 028, with the limit of `lastAudioStep`. */

@@ -14,7 +14,7 @@ import type { PlaybackSource } from "./types";
 /** Exactly the probe fields that the choice reads. */
 export type TimecodeRateSource = Pick<
   PlaybackSource,
-  "avgFrameRate" | "rFrameRate" | "videoTimeBase"
+  "avgFrameRate" | "rFrameRate" | "videoTimeBase" | "audioOnly"
 >;
 
 /**
@@ -22,10 +22,11 @@ export type TimecodeRateSource = Pick<
  * counts and the video time base that sets the frame boundary margin when that format is
  * frames.
  *
- * The millisecond format applies in three cases:
+ * The millisecond format applies in four cases:
  *
  * - The preference is milliseconds.
  * - No source is open, or the source has no nominal frame rate.
+ * - The source is an audio source. Its rate is that of the steps of the page (ADR 109).
  * - The source reports a valid average frame rate and a valid real frame rate, and the two
  *   differ. The source then has a variable frame rate, and `FF` would not name a frame.
  *
@@ -40,7 +41,7 @@ export function resolveTimecodeDisplay(
   preference: TimecodeFormat,
   source: TimecodeRateSource | null | undefined,
 ): TimecodeDisplay {
-  if (preference === "milliseconds" || !source) {
+  if (preference === "milliseconds" || !source || source.audioOnly === true) {
     return MILLISECONDS_TIMECODE_DISPLAY;
   }
   const rate = getNominalFrameRate(source);

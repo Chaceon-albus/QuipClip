@@ -504,10 +504,10 @@ describe("totalExportSegments", () => {
     ).toBeNull();
   });
 
-  it("counts a placed segment from its pieces when the display cannot count its virtual PTS", () => {
+  it("counts a segment behind 2^53 virtual ticks as from its pieces", () => {
     // Clip B, 0.75 s long, dropped before A. Both segments keep a valid virtual PTS, so the
-    // derived timeline places them, but the later one is more than 2^53 virtual ticks after the
-    // origin, which the millisecond display cannot count.
+    // derived timeline places them. The later one is more than 2^53 virtual ticks after the
+    // origin.
     const shortStart: SequenceSource = {
       ...lateStart,
       videoStartPts: "0" as Pts,
@@ -533,10 +533,9 @@ describe("totalExportSegments", () => {
     expect(state.segments.map((segment) => segment.id)).toEqual(["first", "second"]);
     const probe = sequenceProbe(store);
     const display = MILLISECONDS_TIMECODE_DISPLAY;
-    // The virtual axis alone gives no total.
     expect(
       totalActiveSourceSegments(state.segments, state.sourceId, probe, display),
-    ).toBeNull();
+    ).toBe(200n);
     const facts = {
       clips: state.clips,
       sources: new Map(Object.entries(state.sequenceSources)),
@@ -552,6 +551,9 @@ describe("totalExportSegments", () => {
         exportSegmentGridLength(placed.get(id), anchoredById.get(id), facts),
       ),
     ).toEqual([100n, 100n]);
+    expect(exportSegmentGridLength(undefined, anchoredById.get("second"), facts)).toBe(
+      100n,
+    );
     expect(totalExportSegments(state, probe, display)).toBe(200n);
   });
 });

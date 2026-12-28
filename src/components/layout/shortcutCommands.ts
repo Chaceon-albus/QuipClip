@@ -37,12 +37,20 @@ import {
   type TimelineViewportState,
 } from "@/features/timeline";
 import type { FrameExportFacts } from "@/features/frameExport/controller";
-import type { ProgramRunState } from "@/features/sequence/playback";
+import { lastAudioStep } from "@/features/media/audioSource";
+import type {
+  ProgramRunState,
+  SequencePlaybackState,
+} from "@/features/sequence/playback";
 import {
   buildProgramParts,
   type ProgramAction,
   type ProgramPart,
 } from "@/features/sequence/programParts";
+import {
+  sequenceAudioSteps,
+  type SequenceAudioSteps,
+} from "@/features/sequence/audioSteps";
 import type { MediaBySource } from "@/features/sequence/virtualMedia";
 import type { ExportSegmentsInput } from "@/features/timeline/exportSegments";
 import { I64_MAX, isPtsString, isTickCountString } from "@/lib/time";
@@ -106,6 +114,7 @@ export type ShortcutProbe = Pick<
   | "approximateDurationSeconds"
   | "avgFrameRate"
   | "rFrameRate"
+  | "audioOnly"
 >;
 
 /** One read of the state that the plans need. The store states satisfy it as they are. */
@@ -130,6 +139,11 @@ export interface ShortcutSnapshot {
     | "approximateBrowserTimeSeconds"
     | "isPlaying"
   > & {
+    /**
+     * The PTS of the step at the displayed position, on a sequence of several audio clips (ADR 109). The
+     * jumps in time and to an edit point need it there. Null for every other timeline.
+     */
+    readonly displayedStepPts: SequencePlaybackState["displayedStepPts"];
     /** The stop point of a segment playback (ADR 026). Absent means none. */
     readonly playbackStop?: PlaybackState["playbackStop"];
     /**
@@ -162,6 +176,11 @@ export interface ShortcutSnapshot {
      * decode stall (`programPlayStallOf`). Absent means none.
      */
     readonly attachedClipId?: TimelineState["attachedClipId"];
+    /**
+     * The virtual axis of the sequence (ADR 052). The jumps in time and to an edit point read it for
+     * the steps of several audio clips (`stepsOf`). Absent means none.
+     */
+    readonly virtual?: TimelineState["virtual"];
   };
   /** The zoom of the timeline (ADR 007), which is view state and not timeline state. */
   readonly viewport: Pick<TimelineViewportState, "zoom" | "maxZoom">;
@@ -196,8 +215,8 @@ export interface ShortcutSnapshot {
   readonly isImporting?: boolean;
   /**
    * The media of every source of the session, by source ID. Play Program and Play Joins read
-   * the probe of the source of each part (ADR 074). Absent means none, and the two actions then
-   * do nothing.
+   * the probe of the source of each part (ADR 074), and the jumps in time and to an edit point read the
+   * probes of audio clips (`stepsOf`). Absent means none, and the two play actions then do nothing.
    */
   readonly media?: MediaBySource;
 }
@@ -291,8 +310,8 @@ export type ShortcutCommand =
       readonly kind: "seekToPts";
       readonly pts: Pts;
       /**
-       * Only End at the last tick passes options (EXTENT_END_SEEK_OPTIONS): off the frame grid,
-       * or on it when the grid gives no index.
+       * End at the last tick passes options (EXTENT_END_SEEK_OPTIONS): off the frame grid, or on it
+       * when the grid gives no index. A time jump passes its options too.
        */
       readonly options?: SeekOptions;
     }
@@ -422,6 +441,20 @@ export function isTargetOnScreen(playback: BoundarySeekPlayback, target: Pts): b
 }
 
 /**
+ * True when a key press needs no seek to `target`, because the target is on screen (`isTargetOnScreen`).
+ *
+ * An audio source needs the seek, because its player can be behind the start of the step on screen (ADR
+ * 109). The player reports each seek, so the marks stay enabled.
+ */
+function isAlreadyThere(
+  playback: BoundarySeekPlayback,
+  target: Pts,
+  probe: Pick<ShortcutProbe, "audioOnly"> | null,
+): boolean {
+  return probe?.audioOnly !== true && isTargetOnScreen(playback, target);
+}
+
+/**
  * True when the element already stands at the End target of the approximate clock on a
  * calibrated source, with a frame on screen, no seek pending and no playback.
  *
@@ -476,7 +509,8 @@ function isElementAtEnd(
  * the store defers the seek until the first frame callback takes the anchor, and then runs it
  * on the calibrated mapping (ADR 022), so the plan asks for it then too. The latest request
  * then wins, also over the frame steps before it. A target that is already on screen gives no
- * seek (`isTargetOnScreen`); while the calibration is open no frame is on screen yet.
+ * seek, except in an audio source (`isAlreadyThere`). While the calibration is open no frame is on
+ * screen yet.
  *
  * Go to In, Go to Out and a click on the edge of a timeline segment use this one rule, so the
  * key and the edge seek under the same condition (ADR 026).
@@ -484,11 +518,13 @@ function isElementAtEnd(
  * @param playback The playback state of the snapshot.
  * @param hasActiveSource True while media is open and its element is attached and ready.
  * @param target The stored boundary PTS, or null when there is none.
+ * @param probe The probe of the open media, or null while no media is open.
  */
 export function planBoundarySeek(
   playback: BoundarySeekPlayback,
   hasActiveSource: boolean,
   target: Pts | null,
+  probe: Pick<ShortcutProbe, "audioOnly"> | null,
 ): ShortcutCommand | null {
   if (!hasActiveSource || playback.calibrationStatus === "unavailable") {
     return null;
@@ -497,7 +533,7 @@ export function planBoundarySeek(
     return null;
   }
   // Already there: I then Shift+I, or O then Shift+O, moves nothing and keeps the frame.
-  if (isTargetOnScreen(playback, target)) {
+  if (isAlreadyThere(playback, target, probe)) {
     return null;
   }
   return { kind: "seekToPts", pts: target };
@@ -519,16 +555,23 @@ export function sourceEndSeconds(
   });
 }
 
-/** The last video frame of the extent, the target of End on a calibrated source (ADR 026). */
+/**
+ * The last video frame of the extent, the target of End on a calibrated source (ADR 026), or the last step
+ * of an audio source or of a sequence of several audio clips (ADR 109).
+ */
 interface LastFrameTarget {
-  /** Ticks from videoStartPts to the last tick of the extent: videoDurationTicks - 1. */
+  /**
+   * Ticks from videoStartPts to the last tick of the extent: videoDurationTicks - 1. On a sequence of
+   * several audio clips, the ticks to the start of the last step.
+   */
   readonly ticks: bigint;
-  /** The last tick of the extent, videoStartPts + videoDurationTicks - 1. */
+  /** The PTS that `ticks` gives. */
   readonly pts: Pts;
   /**
    * The ADR 028 index of the last nominal frame of the extent on the frame grid
-   * (`hasExactFrameGrid`, `lastFrameIndexOfExtent`). Null off the grid, for an extent no longer
-   * than the frame boundary margin, or for an index past the safe integers.
+   * (`hasExactFrameGrid`, `lastFrameIndexOfExtent`), or the last step of one audio source
+   * (`lastAudioStep`). Null off the grid, for the extent of a video no longer than the frame boundary
+   * margin, or for an index past the safe integers.
    */
   readonly frameIndex: bigint | null;
 }
@@ -546,8 +589,13 @@ interface LastFrameTarget {
  * arrives then name one frame (ADR 022, ADR 028). The frame that holds the last tick by the frame
  * boundary margin can be one frame too late: a container rounds the end of the extent as it
  * rounds each PTS.
+ *
+ * @param steps The steps of a sequence of several audio clips, or null for every other timeline.
  */
-function lastFrameTarget(probe: ShortcutProbe): LastFrameTarget | null {
+function lastFrameTarget(
+  probe: ShortcutProbe,
+  steps: SequenceAudioSteps | null,
+): LastFrameTarget | null {
   const { videoStartPts, videoDurationTicks, videoTimeBase } = probe;
   if (
     !isPtsString(videoStartPts) ||
@@ -557,7 +605,7 @@ function lastFrameTarget(probe: ShortcutProbe): LastFrameTarget | null {
     return null;
   }
   const duration = BigInt(videoDurationTicks);
-  const ticks = duration - 1n;
+  const ticks = steps?.last ?? duration - 1n;
   const pts = BigInt(videoStartPts) + ticks;
   if (ticks < 0n || pts > I64_MAX) {
     return null;
@@ -565,7 +613,7 @@ function lastFrameTarget(probe: ShortcutProbe): LastFrameTarget | null {
   const rate = getNominalFrameRate(probe);
   const index =
     rate !== null && hasExactFrameGrid(probe)
-      ? lastFrameIndexOfExtent(duration, videoTimeBase, rate)
+      ? (lastAudioStep(probe) ?? lastFrameIndexOfExtent(duration, videoTimeBase, rate))
       : null;
   // An index past the safe integers cannot reach seekToFrameIndex, so the tick goes by PTS.
   const frameIndex =
@@ -589,7 +637,8 @@ function lastFrameTarget(probe: ShortcutProbe): LastFrameTarget | null {
  *
  * During playback the rule does not apply: the frame on screen changes before the seek could
  * run, and the seek of End also stops the playback. On the grid the store then only pauses while
- * the element is still inside the last frame (`seekToFrameIndex`).
+ * the element is still inside the last frame (`seekToFrameIndex`). In an audio source, End always
+ * seeks (`isAlreadyThere`).
  */
 function isLastFrameOnScreen(
   playback: ShortcutSnapshot["playback"],
@@ -598,6 +647,7 @@ function isLastFrameOnScreen(
 ): boolean {
   const frame = playback.presentedFrame;
   if (
+    probe.audioOnly === true ||
     playback.calibrationStatus !== "ready" ||
     frame === null ||
     playback.seekTargetSeconds !== null ||
@@ -637,6 +687,8 @@ export type EndSeekCommand = Extract<
  * - Off the grid, or on it when the grid gives no index (`LastFrameTarget.frameIndex`),
  *   `seekToPts` of the last tick, which the browser shows as the frame that holds it, with
  *   `extentEnd` for the no-op that only the store can test.
+ * - In an audio source, a seek to the PTS of the last step (ADR 109): `seekToFrameIndex` for one source,
+ *   and `seekToPts` for a sequence of several clips.
  *
  * Both count from the calibrated first frame, so an audio track that starts before the video
  * does not move the target. While the calibration is open, the store defers the call until the
@@ -656,17 +708,19 @@ export type EndSeekCommand = Extract<
  * @param playback The playback state of the snapshot.
  * @param hasActiveSource True while media is open and its element is attached and ready.
  * @param probe The probe of the open media, or null while no media is open.
+ * @param steps The steps of a sequence of several audio clips, or null for every other timeline.
  */
 export function planEndSeek(
   playback: ShortcutSnapshot["playback"],
   hasActiveSource: boolean,
   probe: ShortcutProbe | null,
+  steps: SequenceAudioSteps | null,
 ): EndSeekCommand | null {
   if (!hasActiveSource || probe === null) {
     return null;
   }
   const last =
-    playback.calibrationStatus === "unavailable" ? null : lastFrameTarget(probe);
+    playback.calibrationStatus === "unavailable" ? null : lastFrameTarget(probe, steps);
   if (last !== null) {
     // Already there: End, End moves nothing and keeps the frame for Mark Out.
     if (isLastFrameOnScreen(playback, probe, last)) {
@@ -674,7 +728,9 @@ export function planEndSeek(
     }
     return last.frameIndex !== null
       ? { kind: "seekToFrameIndex", frameIndex: Number(last.frameIndex) }
-      : { kind: "seekToPts", pts: last.pts, options: EXTENT_END_SEEK_OPTIONS };
+      : steps === null
+        ? { kind: "seekToPts", pts: last.pts, options: EXTENT_END_SEEK_OPTIONS }
+        : { kind: "seekToPts", pts: last.pts };
   }
   const endSeconds = sourceEndSeconds(playback, probe);
   if (endSeconds === null) {
@@ -716,7 +772,7 @@ export function planStartSeek(
     isPtsString(probe.videoStartPts)
   ) {
     // Already there: Home, Home moves nothing and keeps the frame for Mark In.
-    if (isTargetOnScreen(playback, probe.videoStartPts)) {
+    if (isAlreadyThere(playback, probe.videoStartPts, probe)) {
       return null;
     }
     return { kind: "seekToPts", pts: probe.videoStartPts };
@@ -746,6 +802,11 @@ function keepPlayingOf(command: ShortcutCommand | null): ShortcutCommand | null 
   }
 }
 
+/** The steps of a sequence of several audio clips, or null for every other timeline (ADR 109). */
+function stepsOf({ timeline, media }: ShortcutSnapshot): SequenceAudioSteps | null {
+  return sequenceAudioSteps(timeline.virtual, media ?? {});
+}
+
 /**
  * The call of a time jump of `seconds` (`planTimeJump`), or null when it must not act. A target
  * before the start goes where Home goes, and a target at or after the end goes where End goes,
@@ -756,7 +817,8 @@ function planTimeJumpCommand(
   snapshot: ShortcutSnapshot,
   hasActiveSource: boolean,
 ): ShortcutCommand | null {
-  const plan = planTimeJump(seconds, snapshot);
+  const steps = stepsOf(snapshot);
+  const plan = planTimeJump(seconds, { ...snapshot, steps });
   switch (plan?.kind) {
     case undefined:
       return null;
@@ -766,7 +828,7 @@ function planTimeJumpCommand(
       );
     case "end":
       return keepPlayingOf(
-        planEndSeek(snapshot.playback, hasActiveSource, snapshot.probe),
+        planEndSeek(snapshot.playback, hasActiveSource, snapshot.probe, steps),
       );
     default:
       return plan;
@@ -792,7 +854,7 @@ function planSegmentBoundarySeek(
   } else {
     target = boundary === "inPts" ? snapshot.timeline.pendingInPts : null;
   }
-  return planBoundarySeek(snapshot.playback, hasActiveSource, target);
+  return planBoundarySeek(snapshot.playback, hasActiveSource, target, snapshot.probe);
 }
 
 /**
@@ -1121,17 +1183,18 @@ export function planShortcutCommand(
       return planBoundarySeek(
         playback,
         hasActiveSource,
-        findEditPoint(
-          action === "goToPreviousEditPoint" ? "previous" : "next",
-          snapshot,
-        ),
+        findEditPoint(action === "goToPreviousEditPoint" ? "previous" : "next", {
+          ...snapshot,
+          steps: stepsOf(snapshot),
+        }),
+        probe,
       );
 
     case "goToStart":
       return planStartSeek(playback, hasActiveSource, probe);
 
     case "goToEnd":
-      return planEndSeek(playback, hasActiveSource, probe);
+      return planEndSeek(playback, hasActiveSource, probe, stepsOf(snapshot));
 
     case "markIn": {
       // The same predicate as the Mark In button, and the same PTS: the frame that the browser

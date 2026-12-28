@@ -1,7 +1,20 @@
 import { describe, expect, it } from "vitest";
+import {
+  audioStepRate,
+  audioStepTicks,
+  lastAudioStep,
+  nominalFrameAt,
+} from "@/features/media/audioSource";
 import type { PresentedFrame } from "@/features/playback";
+import {
+  audioSequence,
+  playAudioSequence,
+  wav,
+} from "@/features/sequence/audioTestSupport";
+import { TIMELINE_GUTTER_WIDTH_PX } from "@/features/timeline";
 import type { VirtualClip } from "@/features/timeline/virtualTime";
 import type { Pts, Rational, Segment, TickCount } from "@/types/project";
+import { planScrubSeek } from "./scrubSeekPlan";
 import type { SnapBoundary } from "./scrubSnap";
 import {
   beginTrimAwait,
@@ -26,12 +39,14 @@ import {
   resolveTrimTarget,
   trimFrameIndexOf,
   trimNearestFrameIndexOf,
+  trimScrubLeadSeconds,
   trimScrubPts,
   type SegmentTrim,
   type SegmentTrimPlayback,
   type SegmentTrimProbe,
   type SegmentTrimStartInput,
   type TrimAwait,
+  type TrimPreviewEdges,
   type TrimReleasePlan,
   type TrimSequence,
   type TrimSnapSet,
@@ -1066,9 +1081,16 @@ describe("planTrimCancel", () => {
 });
 
 describe("calculateTrimPreviewLayout", () => {
+  /** The edges of the trim of a video. */
+  const edges = (edge: "in" | "out", fixedPts: string): TrimPreviewEdges => ({
+    edge,
+    fixedPts: pts(fixedPts),
+    targetPts: null,
+  });
+
   it("spans from the fixed edge to the displayed position", () => {
     expect(
-      calculateTrimPreviewLayout("out", pts("90000"), 3, pts("0"), tb90k, TOTAL),
+      calculateTrimPreviewLayout(edges("out", "90000"), 3, pts("0"), tb90k, TOTAL),
     ).toEqual({
       leftPercent: 10,
       widthPercent: 20,
@@ -1076,8 +1098,21 @@ describe("calculateTrimPreviewLayout", () => {
       width: "20%",
     });
     expect(
-      calculateTrimPreviewLayout("in", pts("180000"), 0.5, pts("0"), tb90k, TOTAL),
+      calculateTrimPreviewLayout(edges("in", "180000"), 0.5, pts("0"), tb90k, TOTAL),
     ).toEqual({ leftPercent: 5, widthPercent: 15, left: "5%", width: "15%" });
+  });
+
+  it("spans to the target of an audio source, at each place of the playhead (ADR 109)", () => {
+    const out = { ...edges("out", "90000"), targetPts: pts("270000") };
+    const start = { ...edges("in", "180000"), targetPts: pts("45000") };
+    for (const displayed of [0, 0.5, 3, 9]) {
+      expect(
+        calculateTrimPreviewLayout(out, displayed, pts("0"), tb90k, TOTAL),
+      ).toMatchObject({ leftPercent: 10, widthPercent: 20 });
+      expect(
+        calculateTrimPreviewLayout(start, displayed, pts("0"), tb90k, TOTAL),
+      ).toMatchObject({ leftPercent: 5, widthPercent: 15 });
+    }
   });
 
   it("ends an Out edge at the end of the source on the start of the last frame", () => {
@@ -1085,8 +1120,7 @@ describe("calculateTrimPreviewLayout", () => {
     const trim = startTrim();
     const end = clampTrimPts(trim, pts("900000"));
     const layout = calculateTrimPreviewLayout(
-      "out",
-      trim.fixedPts,
+      edges("out", trim.fixedPts),
       Number(end) / 90_000,
       pts("0"),
       tb90k,
@@ -1098,13 +1132,19 @@ describe("calculateTrimPreviewLayout", () => {
 
   it("draws nothing for a box of no width or without a time axis", () => {
     const at = (seconds: number, total: number) =>
-      calculateTrimPreviewLayout("out", pts("90000"), seconds, pts("0"), tb90k, total);
+      calculateTrimPreviewLayout(
+        edges("out", "90000"),
+        seconds,
+        pts("0"),
+        tb90k,
+        total,
+      );
     expect(at(0.5, TOTAL)).toBeNull();
     expect(at(1, TOTAL)).toBeNull();
     expect(at(3, 0)).toBeNull();
     expect(at(Number.NaN, TOTAL)).toBeNull();
     expect(
-      calculateTrimPreviewLayout("out", pts("90000"), 3, null, tb90k, TOTAL),
+      calculateTrimPreviewLayout(edges("out", "90000"), 3, null, tb90k, TOTAL),
     ).toBeNull();
   });
 });
@@ -1426,6 +1466,8 @@ describe("a trim on the grid of a clip (ADR 052)", () => {
     expect(trimScrubPts(trim, target)).toBe(String(JUNCTION - 1));
     const inside: TrimTarget = { pts: pts("880000"), snap: null, writesAtOnce: false };
     expect(trimScrubPts(trim, inside)).toBe("880000");
+    // The snap indicator of a video compares the playhead with the boundary itself.
+    expect(trimScrubLeadSeconds(trim, target)).toBe(0);
   });
 
   it("shows the resize cursor on every edge of the lane grid, and on none during a stall", () => {
@@ -1508,5 +1550,435 @@ describe("a trim on the grid of a clip (ADR 052)", () => {
     expect(trim.limitPts).toBe(String(JUNCTION + 15 * B_FRAME - FRAME));
     expect(trim.maxPts).toBe("900000");
     expect(clampTrimPts(trim, pts("940000"))).toBe("900000");
+  });
+});
+
+describe("the trim of an audio source (ADR 109)", () => {
+  const tb44k: Rational = { n: 1, d: 44_100 };
+  /** One step of 10 ms. */
+  const STEP = 441;
+  /** 10 s and 300 samples. Step 1000 is the last one, and it has about 7 ms. */
+  const END = 441_300;
+  const LAST_STEP_PTS = String(1000 * STEP);
+  const audioProbe: SegmentTrimProbe = {
+    videoStartPts: pts("0"),
+    videoTimeBase: tb44k,
+    videoDurationTicks: String(END) as TickCount,
+    avgFrameRate: { n: 100, d: 1 },
+    rFrameRate: { n: 100, d: 1 },
+    audioOnly: true,
+  };
+
+  const outTrim = (outPts: number, overrides: Partial<SegmentTrimStartInput> = {}) =>
+    startTrim({
+      segments: [segment("a", "44100", String(outPts))],
+      probe: audioProbe,
+      totalDurationSeconds: END / 44_100,
+      ...overrides,
+    });
+
+  function dragTo(trim: SegmentTrim, value: number): TrimTarget {
+    const target = resolveTrimTarget(
+      trim,
+      { kind: "pts", pts: pts(String(value)) },
+      null,
+      { boundaries: [], exactPts: new Set() },
+    );
+    if (target === null) {
+      throw new Error("no target");
+    }
+    return target;
+  }
+
+  /** A target at the PTS of a step. */
+  const onStep = (value: number): TrimTarget => ({
+    pts: pts(String(value)),
+    snap: null,
+    writesAtOnce: true,
+  });
+
+  /** A release that writes the PTS of a step, and seeks there. */
+  const writesStep = (value: number): TrimReleasePlan => ({
+    kind: "write",
+    pts: pts(String(value)),
+    seek: { kind: "pts", pts: pts(String(value)) },
+  });
+
+  it("moves an Out to the last step, and not behind it", () => {
+    const trim = outTrim(220_500);
+    expect(trim.lastFrameIndex).toBe(1000n);
+    const target = dragTo(trim, END);
+    expect(target).toEqual(onStep(1000 * STEP));
+    // The player reports the PTS of the step, so the write waits for no report.
+    expect(planTrimRelease(trim, target, playback())).toEqual(writesStep(1000 * STEP));
+  });
+
+  it("keeps an Out at the exact end there, until the drag moves it back", () => {
+    const trim = outTrim(END);
+    // The end is nearer to step 1001, but no such step exists.
+    expect(trim.lastFrameIndex).toBe(1000n);
+    const atEnd = dragTo(trim, END + 500);
+    expect(atEnd).toEqual({ pts: String(END), snap: null, writesAtOnce: true });
+    // The end has no step of its own, so the player goes to the last tick.
+    expect(trimScrubPts(trim, atEnd)).toBe(String(END - 1));
+    expect(trimScrubLeadSeconds(trim, atEnd)).toBe(1 / 44_100);
+    expect(trimScrubLeadSeconds(trim, onStep(900 * STEP))).toBe(0);
+    expect(trimScrubLeadSeconds(trim, null)).toBe(0);
+    expect(planTrimRelease(trim, atEnd, playback())).toEqual({
+      kind: "write",
+      pts: String(END),
+      seek: { kind: "pts", pts: String(END - 1) },
+    });
+    const onLastStep = playback({ presentedFrame: frame(10, LAST_STEP_PTS) });
+    expect(planTrimRelease(trim, atEnd, onLastStep)).toEqual({
+      kind: "write",
+      pts: String(END),
+      seek: null,
+    });
+    expect(planTrimRelease(trim, dragTo(trim, 900 * STEP + 5), onLastStep)).toEqual(
+      writesStep(900 * STEP),
+    );
+  });
+
+  it("keeps an Out at the exact end when a drag goes to the right end of the lane", () => {
+    // The last step is on screen, 1 px in front of the end.
+    const trim = outTrim(END, {
+      playback: playback({ presentedFrame: frame(10, LAST_STEP_PTS) }),
+    });
+    const snaps = collectTrimSnapBoundaries({
+      trim,
+      segments: [segment("a", "44100", String(END))],
+      totalDurationSeconds: END / 44_100,
+    });
+    const release = (laneX: number) => {
+      const plan = planScrubSeek({
+        pointerX: TIMELINE_GUTTER_WIDTH_PX + laneX,
+        phase: "final",
+        isDragSample: true,
+        canSeek: true,
+        canSeekExactly: true,
+        canSeekApproximately: true,
+        lane: { left: TIMELINE_GUTTER_WIDTH_PX, width: 1400 },
+        container: { left: 0, right: TIMELINE_GUTTER_WIDTH_PX + 1400 },
+        totalDurationSeconds: END / 44_100,
+        videoStartPts: trim.videoStartPts,
+        videoTimeBase: trim.videoTimeBase,
+        videoDurationTicks: audioProbe.videoDurationTicks,
+        boundaries: snaps.boundaries,
+        isSnapSuppressed: false,
+        previousLaneX: 1390,
+        previousDirection: 1,
+      });
+      return resolveTrimTarget(trim, plan.request, plan.snap, snaps)?.pts;
+    };
+    expect(release(1500)).toBe(String(END));
+    expect(release(1400)).toBe(String(END));
+    // The step on screen is nearer.
+    expect(release(1399)).toBe(LAST_STEP_PTS);
+    expect(release(1200)).toBe(String(Math.floor((END * 1200) / 1400 / STEP) * STEP));
+  });
+
+  it("keeps an In in the last step in front of an Out at the exact end", () => {
+    // The last step starts at 4410 and has 88 samples.
+    const probe = { ...audioProbe, videoDurationTicks: "4498" as TickCount };
+    const trim = startTrim({
+      edge: "in",
+      segments: [segment("a", "4410", "4498")],
+      probe,
+      totalDurationSeconds: 4498 / 44_100,
+    });
+    for (const value of [4410, 4450, 4498]) {
+      expect(dragTo(trim, value)).toEqual(onStep(4410));
+    }
+    expect(dragTo(trim, 4409)).toEqual(onStep(3969));
+    expect(dragTo(trim, -5)).toEqual(onStep(0));
+    // The Out of an In in the last step has no place but the end.
+    const out = startTrim({
+      segments: [segment("a", "4410", "4498")],
+      probe,
+      totalDurationSeconds: 4498 / 44_100,
+    });
+    expect(dragTo(out, 0).pts).toBe("4498");
+  });
+
+  it("keeps an edge at its place where two steps do not have the same number of ticks", () => {
+    // Steps of 2.2 ticks start at the ticks 0, 2, 4, 7, 9 and 11.
+    const slow = (edge: "in" | "out", inPts: string, outPts: string) =>
+      startTrim({
+        edge,
+        segments: [segment("a", inPts, outPts)],
+        probe: {
+          ...audioProbe,
+          videoTimeBase: { n: 1, d: 220 },
+          videoDurationTicks: "110" as TickCount,
+        },
+        totalDurationSeconds: 0.5,
+      });
+    expect(dragTo(slow("out", "7", "9"), 0)).toEqual(onStep(9));
+    expect(dragTo(slow("out", "4", "7"), 0)).toEqual(onStep(7));
+    expect(dragTo(slow("in", "7", "9"), 109)).toEqual(onStep(7));
+    expect(dragTo(slow("in", "2", "4"), 109)).toEqual(onStep(2));
+  });
+
+  it.each([190, 220, 1000, 8000, 11_025, 22_050, 44_100, 14_112_000])(
+    "goes to the place that the player reports, with ticks of 1/%i s",
+    (d) => {
+      const videoTimeBase = { n: 1, d };
+      const rate = audioStepRate(videoTimeBase);
+      const end = Math.floor(0.3 * d) + 1;
+      const source = {
+        audioOnly: true,
+        videoTimeBase,
+        videoDurationTicks: String(end) as TickCount,
+      };
+      const steps = Array.from(
+        { length: Number(lastAudioStep(source)) + 1 },
+        (_, step) => Number(audioStepTicks(BigInt(step), videoTimeBase)),
+      );
+      const trimOf = (edge: "in" | "out") =>
+        startTrim({
+          edge,
+          segments: [segment("a", "0", String(end))],
+          probe: {
+            ...source,
+            videoStartPts: pts("0"),
+            avgFrameRate: rate,
+            rFrameRate: rate,
+          },
+          totalDurationSeconds: end / d,
+        });
+      const trims = { in: trimOf("in"), out: trimOf("out") };
+      for (const start of steps) {
+        for (const value of [start - 2, start - 1, start, start + 1, start + 2]) {
+          if (value < 0 || value > end) {
+            continue;
+          }
+          const shown = Number(
+            audioStepTicks(
+              BigInt(nominalFrameAt(source, value / d, rate)),
+              videoTimeBase,
+            ),
+          );
+          expect(dragTo(trims.in, value)).toEqual(onStep(shown));
+          const out = value === end ? end : Math.max(steps[1], shown);
+          expect(dragTo(trims.out, value)).toEqual(onStep(out));
+          // The target of a target is that target.
+          expect(dragTo(trims.in, shown)).toEqual(onStep(shown));
+          expect(dragTo(trims.out, out)).toEqual(onStep(out));
+        }
+      }
+    },
+  );
+
+  it("seeks back to the step that was on screen", () => {
+    // Step 73 of a source at 22050 Hz: 16096.5 ticks, so its PTS is 16097.
+    const trim = startTrim({
+      segments: [segment("a", "2205", "22050")],
+      probe: {
+        ...audioProbe,
+        videoTimeBase: { n: 1, d: 22_050 },
+        videoDurationTicks: "44100" as TickCount,
+      },
+      totalDurationSeconds: 2,
+      playback: playback({ presentedFrame: frame(16_097 / 22_050, "16097") }),
+    });
+    expect(
+      planTrimCancel(trim, playback({ presentedFrame: frame(1, "22050") })),
+    ).toEqual({ kind: "frame", frameIndex: 73n });
+    expect(
+      planTrimCancel(
+        trim,
+        playback({ presentedFrame: frame(16_097 / 22_050, "16097") }),
+      ),
+    ).toBeNull();
+  });
+
+  it("uses the steps of the clip that has the edge, and keeps its Out at the end", () => {
+    const clip = (clipId: string, index: number): VirtualClip => ({
+      clipId,
+      sourceId: "A",
+      index,
+      startTicks: BigInt(index * END),
+      durationTicks: BigInt(END),
+      scale: 1n,
+      rangeStart: 0n,
+      exactDuration: true,
+    });
+    const overrides = {
+      probe: { ...audioProbe, avgFrameRate: null, rFrameRate: null },
+      totalDurationSeconds: (2 * END) / 44_100,
+      sequence: {
+        attachedClipId: "b1",
+        virtual: {
+          timeBase: tb44k,
+          originPts: pts("0"),
+          clips: [clip("a1", 0), clip("b1", 1)],
+          totalTicks: BigInt(2 * END),
+          exact: true,
+        },
+        sources: { A: { probe: audioProbe } },
+      },
+    };
+    const trim = outTrim(END + 10 * STEP, overrides);
+    expect(trim.clip?.clipId).toBe("b1");
+    expect(dragTo(trim, 2 * END)).toEqual(onStep(END + 1000 * STEP));
+    expect(
+      planTrimRelease(trim, dragTo(trim, END + 20 * STEP + 5), playback()),
+    ).toEqual(writesStep(END + 20 * STEP));
+    // The In is in the clip in front, so the Out can go to the start of this clip.
+    expect(dragTo(trim, 0)).toEqual(onStep(END));
+    const last = outTrim(2 * END, overrides);
+    expect(dragTo(last, 2 * END)).toMatchObject({
+      pts: String(2 * END),
+      writesAtOnce: true,
+    });
+  });
+
+  it("keeps an Out at the end of a sequence whose ticks no double names", () => {
+    // 60 s at 44101 and 48001 Hz, and 4.07 s at 44100 Hz. 2 ** 53 ticks of the common time base are about
+    // 96 s. The Out is at the end, as behind a Remove of the clip that followed.
+    const { at, media, probe, virtual } = audioSequence(
+      wav(44_101, 2_646_060),
+      wav(48_001, 2_880_060),
+      wav(44_100, 179_487),
+    );
+    expect(virtual.totalTicks).toBeGreaterThan(BigInt(Number.MAX_SAFE_INTEGER));
+    const totalDurationSeconds = probe.approximateDurationSeconds;
+    const place = (tick: number) => at(2, tick).toString();
+    const trim = startTrim({
+      segments: [segment("a", place(44_100), place(179_487))],
+      probe,
+      totalDurationSeconds,
+      sequence: { virtual, sources: media, attachedClipId: "clip 2" },
+    });
+    const release = (laneX: number) => {
+      // With Alt, the drag does not snap.
+      const plan = planScrubSeek({
+        pointerX: TIMELINE_GUTTER_WIDTH_PX + laneX,
+        phase: "final",
+        isDragSample: true,
+        canSeek: true,
+        canSeekExactly: true,
+        canSeekApproximately: true,
+        lane: { left: TIMELINE_GUTTER_WIDTH_PX, width: 1200 },
+        container: { left: 0, right: TIMELINE_GUTTER_WIDTH_PX + 1200 },
+        totalDurationSeconds,
+        videoStartPts: trim.videoStartPts,
+        videoTimeBase: trim.videoTimeBase,
+        videoDurationTicks: probe.videoDurationTicks,
+        boundaries: [],
+        isSnapSuppressed: true,
+        previousLaneX: 1190,
+        previousDirection: 1,
+      });
+      const target = resolveTrimTarget(trim, plan.request, plan.snap, {
+        boundaries: [],
+        exactPts: new Set(),
+      });
+      return target === null ? null : planTrimRelease(trim, target, playback());
+    };
+    for (const laneX of [1200, 1300]) {
+      expect(release(laneX)).toMatchObject({ kind: "write", pts: place(179_487) });
+    }
+    // 1180 of 1200 px: 122.0022 s, in step 200 of the third clip.
+    expect(release(1180)).toMatchObject({ kind: "write", pts: place(200 * STEP) });
+  });
+
+  it("goes back to the step of a running seek, also when no double names its PTS", () => {
+    // Clips of 60 s. 2 ** 53 ticks of the common time base are about 96 s.
+    const sequence = audioSequence(
+      wav(44_100, 2_646_000),
+      wav(44_101, 2_646_060),
+      wav(48_001, 1_920_040),
+    );
+    const { at, media, probe, virtual } = sequence;
+    const player = playAudioSequence(sequence);
+    player.seek(at(2, 1_000_000));
+    player.present();
+    for (const [tick, step] of [
+      [7, 0],
+      [480, 480],
+      // Step 2000 has 960020 ticks in front of it. The last one is at the margin of that step (ADR 028).
+      [960_018, 959_540],
+      [960_019, 960_020],
+    ]) {
+      const trim = startTrim({
+        segments: [segment("a", at(2, 0).toString(), at(2, 48_001).toString())],
+        probe,
+        totalDurationSeconds: 160,
+        sequence: { virtual, sources: media, attachedClipId: "clip 2" },
+        playback: player.seek(at(2, tick)),
+      });
+      expect(trim).toMatchObject({
+        startPlayheadPts: at(2, step).toString(),
+        startPlayheadIsFrame: false,
+      });
+      // The step is step 0 of the clip, or 1, 1999 or 2000.
+      const moved = {
+        ...playback(),
+        attachedSourceRevisionKey: trim.sourceRevisionKey,
+      };
+      expect(planTrimCancel(trim, moved)).toEqual({
+        kind: "frame",
+        frameIndex: BigInt(Math.round((step * 100) / 48_001)),
+      });
+    }
+  });
+
+  it("goes to the place that the player has in a clip with longer ticks", () => {
+    // 1 s at 22050 Hz, then 1 s at 44100 Hz. One tick of the first clip is two ticks of the lane.
+    const slow = {
+      ...audioProbe,
+      videoTimeBase: { n: 1, d: 22_050 },
+      videoDurationTicks: "22050" as TickCount,
+    };
+    const fast = { ...audioProbe, videoDurationTicks: "44100" as TickCount };
+    const clip = {
+      durationTicks: 44_100n,
+      rangeStart: 0n,
+      exactDuration: true,
+    };
+    const trim = outTrim(35_280, {
+      segments: [segment("a", "8820", "35280")],
+      probe: { ...audioProbe, avgFrameRate: null, rFrameRate: null },
+      totalDurationSeconds: 2,
+      sequence: {
+        attachedClipId: "a1",
+        virtual: {
+          timeBase: tb44k,
+          originPts: pts("0"),
+          clips: [
+            {
+              ...clip,
+              clipId: "a1",
+              sourceId: "A",
+              index: 0,
+              startTicks: 0n,
+              scale: 2n,
+            },
+            {
+              ...clip,
+              clipId: "b1",
+              sourceId: "B",
+              index: 1,
+              startTicks: 44_100n,
+              scale: 1n,
+            },
+          ],
+          totalTicks: 88_200n,
+          exact: true,
+        },
+        sources: { A: { probe: slow }, B: { probe: fast } },
+      },
+    });
+    // One tick of the source, and not one of the lane.
+    const atEnd: TrimTarget = { pts: pts("44100"), snap: null, writesAtOnce: true };
+    expect(trimScrubLeadSeconds(trim, atEnd)).toBe(1 / 22_050);
+    // The pointer is in the tick 16095 of the clip, which is in step 72. Step 73 starts at the tick 16097.
+    expect(dragTo(trim, 32_191)).toEqual(onStep(31_752));
+    expect(dragTo(trim, 32_192)).toEqual(onStep(32_194));
+    expect(planTrimRelease(trim, dragTo(trim, 32_191), playback())).toEqual(
+      writesStep(31_752),
+    );
   });
 });

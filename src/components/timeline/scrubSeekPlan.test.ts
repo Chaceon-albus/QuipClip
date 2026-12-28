@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { getDisplayedElapsedSeconds } from "@/features/playback/presentation";
 import { TIMELINE_GUTTER_WIDTH_PX } from "@/features/timeline";
-import type { Pts, Rational, Segment } from "@/types/project";
+import type { Pts, Rational, Segment, TickCount } from "@/types/project";
 import {
   planScrubSeek,
   resolveSnapIndicatorRatio,
@@ -41,6 +41,7 @@ function input(overrides: Partial<ScrubSeekPlanInput> = {}): ScrubSeekPlanInput 
     totalDurationSeconds: 10,
     videoStartPts: pts("0"),
     videoTimeBase: timeBase,
+    videoDurationTicks: "10000" as TickCount,
     boundaries,
     isSnapSuppressed: false,
     previousLaneX: null,
@@ -63,6 +64,20 @@ describe("planScrubSeek", () => {
     // The PTS nearest to the pixel, 3 px before the boundary: 30 ms at 100 px per second.
     expect(plan.request).toEqual({ kind: "pts", pts: "1970" });
     expect(plan.scrub).toBe(false);
+  });
+
+  it("rounds the place of the pointer to a tick, with a tie away from zero", () => {
+    // 13229 samples at 44100 Hz: the middle of the lane is at 6614.5 ticks.
+    const plan = planScrubSeek(
+      input({
+        pointerX: TIMELINE_GUTTER_WIDTH_PX + 500,
+        totalDurationSeconds: 13_229 / 44_100,
+        videoTimeBase: { n: 1, d: 44_100 },
+        videoDurationTicks: "13229" as TickCount,
+        boundaries: [],
+      }),
+    );
+    expect(plan.request).toEqual({ kind: "pts", pts: "6615" });
   });
 
   it("snaps the release of a drag, as an exact seek", () => {
@@ -233,6 +248,25 @@ describe("resolveSnapIndicatorRatio", () => {
     expect(resolveSnapIndicatorRatio(inBoundary, drawn({ seekTargetSeconds: 2 }))).toBe(
       0.2,
     );
+  });
+
+  it("shows the indicator for a position that is the sum of two times", () => {
+    const boundary = { ...inBoundary, elapsedSeconds: 1.14 };
+    expect(1 + 0.14).not.toBe(1.14);
+    expect(resolveSnapIndicatorRatio(boundary, 1 + 0.14)).toBe(boundary.ratio);
+    expect(resolveSnapIndicatorRatio(boundary, 1.14001)).toBeNull();
+  });
+
+  it("shows the indicator while the playhead is one tick in front of the end of an audio source", () => {
+    const tick = 1 / 1000;
+    for (const [drawnAt, lead, ratio] of [
+      [2 - tick, tick, 0.2],
+      [2 - tick, 0, null],
+      [2, tick, null],
+      [1.5, tick, null],
+    ] as const) {
+      expect(resolveSnapIndicatorRatio(inBoundary, drawnAt, lead)).toBe(ratio);
+    }
   });
 
   it("hides the indicator when the seek was refused", () => {

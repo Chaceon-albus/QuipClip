@@ -26,6 +26,9 @@
  *   frame before frame 0 is the start, and a frame after the last frame of the extent is the end.
  *   A jump to the frame that holds the target time would move 149 or 150 frames for 5 s at
  *   29.97 fps, by the rounding of the position, and back and forward would differ.
+ * - On a sequence of several audio clips, each clip has a grid of its own steps, and the jump goes to
+ *   the PTS of a step (`SequenceAudioSteps.jump`, ADR 109). Inside a clip, it is a whole number of
+ *   steps.
  * - Off the grid, the jump seeks to the tick nearest the target with `seekToPts`, and the browser
  *   shows the frame that holds it. Without a calibration, it seeks on the approximate clock.
  * - Every jump keeps the playback running (`keepPlaying`, SeekOptions), and the caller gives the
@@ -34,26 +37,32 @@
  * - A jump to the frame on screen does nothing while the video is paused and no seek is pending,
  *   because a seek onto that frame may bring no frame callback (ADR 022, ADR 026). During
  *   playback the store applies its own rule (`seekToFrameIndex`).
+ * - In audio sources, a jump to the step on screen seeks in each case, because the player can be behind
+ *   the start of that step (ADR 109). But a jump forward from the last step does nothing, also during
+ *   playback. So a held key at the end does not play that step again and again.
  * - While the calibration is open, the store defers the seek until the anchor (ADR 022): a frame
  *   index as a seek to the first frame and that many steps, and a PTS as the same seek.
  */
 
 import type { MediaProbe } from "@/features/media";
+import { lastAudioStep, nominalFrameAt } from "@/features/media/audioSource";
 import {
   getDisplayedElapsedSeconds,
   getNominalFrameRate,
   hasExactFrameGrid,
   type FrameIndexSeekOptions,
-  type PlaybackState,
   type SeekOptions,
 } from "@/features/playback";
+import type { SequenceAudioSteps } from "@/features/sequence/audioSteps";
+import type { SequencePlaybackState } from "@/features/sequence/playback";
 import { getTimelineDurationSeconds } from "@/features/timeline";
-import { elapsedSecondsToPts, isPtsString, isTickCountString } from "@/lib/time";
 import {
-  frameBoundaryMarginSeconds,
-  frameIndexOfTicks,
-  lastFrameIndexOfExtent,
-} from "@/lib/timecode";
+  elapsedSecondsToPts,
+  isPtsString,
+  isTickCountString,
+  ptsFromBigInt,
+} from "@/lib/time";
+import { frameIndexOfTicks, lastFrameIndexOfExtent } from "@/lib/timecode";
 import type { Pts, Rational } from "@/types/project";
 import { isSourceActive } from "./actionConditions";
 import type { ShortcutAction } from "./shortcutBindings";
@@ -91,6 +100,7 @@ export type TimeJumpProbe = Pick<
   | "approximateDurationSeconds"
   | "avgFrameRate"
   | "rFrameRate"
+  | "audioOnly"
 >;
 
 /** One read of the state that a jump needs. The store states satisfy it as they are. */
@@ -98,7 +108,7 @@ export interface TimeJumpSnapshot {
   /** The probe of the open media, or null while no media is open. */
   readonly probe: TimeJumpProbe | null;
   readonly playback: Pick<
-    PlaybackState,
+    SequencePlaybackState,
     | "isAttached"
     | "isReady"
     | "isPlaying"
@@ -107,7 +117,10 @@ export interface TimeJumpSnapshot {
     | "seekTargetSeconds"
     | "approximateBrowserTimeSeconds"
     | "runtimeBrowserDurationSeconds"
+    | "displayedStepPts"
   >;
+  /** The steps of a sequence of several audio clips. Null or absent for every other timeline. */
+  readonly steps?: SequenceAudioSteps | null;
 }
 
 /**
@@ -168,17 +181,18 @@ function pausedFrameTicks(
 }
 
 /**
- * The ADR 028 index of the last frame of the extent in ticks (`lastFrameIndexOfExtent`), the
- * frame that End goes to on the grid, or null when the probe gives no extent in ticks.
+ * The ADR 028 index of the last frame of the extent in ticks (`lastFrameIndexOfExtent`,
+ * `lastAudioStep`), the frame that End goes to on the grid, or null when the probe gives no extent in
+ * ticks.
  */
 function lastFrameIndex(probe: TimeJumpProbe, rate: Rational): bigint | null {
-  return isTickCountString(probe.videoDurationTicks)
-    ? lastFrameIndexOfExtent(
-        BigInt(probe.videoDurationTicks),
-        probe.videoTimeBase,
-        rate,
-      )
-    : null;
+  if (!isTickCountString(probe.videoDurationTicks)) {
+    return null;
+  }
+  const ticks = BigInt(probe.videoDurationTicks);
+  return (
+    lastAudioStep(probe) ?? lastFrameIndexOfExtent(ticks, probe.videoTimeBase, rate)
+  );
 }
 
 /**
@@ -210,7 +224,8 @@ export function timeJumpFrames(jumpSeconds: number, rate: Rational): bigint | nu
  *   that position plus the frame boundary margin, times the rate, rounded down. This is the rule
  *   of the timecode and of the frame step of the store. The display target of an earlier jump is
  *   the nominal start of its frame, and the margin keeps the rounding on that frame, so a held
- *   key counts from the frame that the earlier repeat named.
+ *   key counts from the frame that the earlier repeat named. A target at the end of an audio
+ *   source counts from the last step (`nominalFrameAt`).
  */
 function startFrameIndex(
   playback: TimeJumpSnapshot["playback"],
@@ -230,8 +245,7 @@ function startFrameIndex(
     return ticks <= 0n ? 0n : frameIndexOfTicks(ticks, timeBase, rate, timeBase);
   }
   const seconds = getDisplayedElapsedSeconds(playback, probe.videoStartPts, timeBase);
-  const margin = frameBoundaryMarginSeconds(rate, timeBase);
-  const index = Math.floor(((seconds + margin) * rate.n) / rate.d);
+  const index = nominalFrameAt(probe, seconds, rate);
   return Number.isSafeInteger(index) ? BigInt(Math.max(0, index)) : null;
 }
 
@@ -258,6 +272,9 @@ function planGridJump(
     return START;
   }
   const last = lastFrameIndex(probe, rate);
+  if (probe.audioOnly === true && jumpSeconds > 0 && start === last) {
+    return null;
+  }
   const isSafe = target <= BigInt(Number.MAX_SAFE_INTEGER);
   const pastEnd =
     last !== null
@@ -270,8 +287,9 @@ function planGridJump(
     return null;
   }
   // A jump of less than half a frame, such as 1 s below 0.5 fps, moves no frame, so its target
-  // is the frame on screen.
-  const onScreen = pausedFrameTicks(snapshot.playback, probe);
+  // is the frame on screen. An audio source gets a seek to that step too (ADR 109).
+  const onScreen =
+    probe.audioOnly === true ? null : pausedFrameTicks(snapshot.playback, probe);
   if (
     onScreen !== null &&
     frameIndexOfTicks(onScreen, probe.videoTimeBase, rate, probe.videoTimeBase) ===
@@ -282,6 +300,36 @@ function planGridJump(
   return {
     kind: "seekToFrameIndex",
     frameIndex: Number(target),
+    options: TIME_JUMP_SEEK_OPTIONS,
+  };
+}
+
+/**
+ * The jump on a sequence of several audio clips: from the step of the displayed position to the step that
+ * `SequenceAudioSteps.jump` gives. A target outside the sequence is the start or the end.
+ */
+function planStepJump(
+  jumpSeconds: number,
+  steps: SequenceAudioSteps,
+  { playback }: TimeJumpSnapshot,
+  probe: TimeJumpProbe,
+): TimeJumpPlan | null {
+  const start = probe.videoStartPts;
+  const from = playback.displayedStepPts;
+  if (from === null || !isPtsString(start)) {
+    return null;
+  }
+  const step = BigInt(from) - BigInt(start);
+  if (jumpSeconds > 0 && step === steps.last) {
+    return null;
+  }
+  const target = steps.jump(step, jumpSeconds);
+  if (target === null) {
+    return jumpSeconds < 0 ? START : END;
+  }
+  return {
+    kind: "seekToPts",
+    pts: ptsFromBigInt(BigInt(start) + target),
     options: TIME_JUMP_SEEK_OPTIONS,
   };
 }
@@ -316,7 +364,7 @@ function planTickJump(
  * Returns what a jump of `jumpSeconds` does now, or null when it does nothing. See the module
  * comment for the rules.
  *
- * @param jumpSeconds The seconds of the jump: negative back, positive forward.
+ * @param jumpSeconds The whole seconds of the jump: negative back, positive forward.
  * @param snapshot One read of the media and playback state.
  */
 export function planTimeJump(
@@ -346,6 +394,9 @@ export function planTimeJump(
     hasExactFrameGrid(probe)
   ) {
     return planGridJump(jumpSeconds, rate, endSeconds, snapshot, probe);
+  }
+  if (playback.calibrationStatus !== "unavailable" && snapshot.steps != null) {
+    return planStepJump(jumpSeconds, snapshot.steps, snapshot, probe);
   }
   const targetSeconds =
     getDisplayedElapsedSeconds(playback, probe.videoStartPts, probe.videoTimeBase) +

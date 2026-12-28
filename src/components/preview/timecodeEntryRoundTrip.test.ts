@@ -157,7 +157,7 @@ function typeValue(
 ): boolean {
   const outcome = resolveTimecodeEntry(text, {
     probe: sim.probe,
-    playback: store.getState(),
+    playback: { ...store.getState(), displayedStepPts: null },
     display,
   });
   expect(outcome.kind, text).toBe("run");

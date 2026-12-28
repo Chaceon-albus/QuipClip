@@ -585,6 +585,7 @@ function sequenceSourceOf(id: string, media: ImportMediaResult): SequenceSource 
     videoEndPts: media.probe.videoEndPts,
     videoDurationTicks: media.probe.videoDurationTicks,
     approximateDurationSeconds: media.probe.approximateDurationSeconds,
+    ...(media.probe.audioOnly === true ? { audioOnly: true } : {}),
   };
 }
 

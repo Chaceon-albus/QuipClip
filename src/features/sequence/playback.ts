@@ -24,6 +24,7 @@
 
 import { useStore } from "zustand";
 import { createStore, type StoreApi } from "zustand/vanilla";
+import { audioStepPtsAt, lastAudioStepPts } from "@/features/media/audioSource";
 import { mediaStore } from "@/features/media/store";
 import { getSourceRevisionKey } from "@/features/media/sourceIdentity";
 import { getNominalFrameRate, playbackStore } from "@/features/playback/store";
@@ -184,15 +185,27 @@ export interface ProgramRunState {
   readonly count: number;
 }
 
-/**
- * The state of the sequence playback: the state of the playback store on the virtual axis,
- * `switching`, true during a cold switch (`SequencePlayback.isSwitching`), and `programRun`, the
- * program play that runs, or null with no run (ADR 074).
- */
-export type SequencePlaybackState = PlaybackStoreState & {
-  readonly switching: boolean;
-  readonly programRun: ProgramRunState | null;
+/** What `mapState` gives: the state of the playback store on the virtual axis. */
+type MappedState = PlaybackState & {
+  readonly displayedStepPts: Pts | null;
 };
+
+/**
+ * The state of the sequence playback: the state of the playback store on the virtual axis, and these
+ * fields:
+ *
+ * - `displayedStepPts`: on a sequence of several audio clips, the PTS of the step at the displayed
+ *   position. It is the step on screen, or the step that the running seek shows (ADR 109). Null for each
+ *   other timeline. The seconds of a position in a sequence cannot give the step in each case, because
+ *   they are the sum of two doubles.
+ * - `switching`: true during a cold switch (`SequencePlayback.isSwitching`).
+ * - `programRun`: the program play that runs, or null with no run (ADR 074).
+ */
+export type SequencePlaybackState = PlaybackStoreState &
+  MappedState & {
+    readonly switching: boolean;
+    readonly programRun: ProgramRunState | null;
+  };
 
 /** The store of the sequence playback, and the hook of the end of the media element. */
 export interface SequencePlayback {
@@ -484,6 +497,12 @@ export function createSequencePlayback(
     return denominator === 0n ? null : (numerator + denominator / 2n) / denominator;
   };
 
+  /** The PTS of the last step of an audio clip in its own ticks, or null for a video (ADR 109). */
+  const lastStepPtsOf = (clipId: string): bigint | null => {
+    const probe = mediaOfClip(clipId)?.probe;
+    return probe === undefined ? null : lastAudioStepPts(probe);
+  };
+
   const mappingOf = (state: TimelineState): ClipMapping | null => {
     if (!isSequence(state) || state.virtual === null) {
       return null;
@@ -510,6 +529,24 @@ export function createSequencePlayback(
 
   const toVirtual = (mapping: ClipMapping, pts: Pts): Pts | null =>
     toVirtualPts(mapping.timeline, { clipId: mapping.clipId, pts });
+
+  /** `SequencePlaybackState.displayedStepPts` for the clip on screen. */
+  const displayedStepPtsOf = (
+    mapping: ClipMapping,
+    { seekTargetSeconds, presentedFrame, approximateBrowserTimeSeconds }: PlaybackState,
+  ): Pts | null => {
+    const probe = mediaOfClip(mapping.clipId)?.probe;
+    if (probe?.audioOnly !== true) {
+      return null;
+    }
+    if (seekTargetSeconds === null && presentedFrame !== null) {
+      return toVirtual(mapping, presentedFrame.inferredSourcePts);
+    }
+    // The seconds from the start of the source of the clip find each PTS again (`audioTicksAt`).
+    const seconds = seekTargetSeconds ?? approximateBrowserTimeSeconds;
+    const step = seconds === null ? null : audioStepPtsAt(probe, seconds);
+    return step === null ? null : toVirtual(mapping, ptsFromBigInt(step));
+  };
 
   const mapStop = (
     mapping: ClipMapping,
@@ -560,11 +597,11 @@ export function createSequencePlayback(
   } | null = null;
 
   /** The state of the playback store on the virtual axis. */
-  const mapState = (real: PlaybackState, state: TimelineState): PlaybackState => {
+  const mapState = (real: PlaybackState, state: TimelineState): MappedState => {
     const mapping = mappingOf(state);
     if (mapping === null) {
       if (!isSequence(state)) {
-        return real;
+        return { ...real, displayedStepPts: null };
       }
       // A sequence whose clip on screen is not known yet, before the first attach of a clip or
       // after the attached clip left: a source position would read as a virtual one, so no
@@ -576,6 +613,7 @@ export function createSequencePlayback(
         approximateBrowserTimeSeconds: null,
         playbackStop: null,
         attachedSourceRevisionKey: real.isAttached ? state.sourceRevisionKey : null,
+        displayedStepPts: null,
       };
     }
     // The mapping of a clip changes when the clip, its place, or the axis changes.
@@ -649,6 +687,7 @@ export function createSequencePlayback(
           ? state.sourceRevisionKey
           : null,
       decodeStall: stallMemo.mapped,
+      displayedStepPts: displayedStepPtsOf(mapping, real),
     };
   };
 
@@ -1081,12 +1120,17 @@ export function createSequencePlayback(
           // exact extent names that end. An estimate can lie before or after the last frame, so
           // the step of such a clip goes to the playback store, and the clip ends where that store
           // cannot step on (below).
+          //
+          // The last step of an audio clip can be much shorter than 10 ms, so it can start less than
+          // one and a half intervals before the end with a whole step in front of it. Its player
+          // reports the exact PTS of each step, so no slack is needed (ADR 109).
+          const lastStep = lastStepPtsOf(mapping.clipId);
           if (
             deltaFrames > 0 &&
             mapping.clip.exactDuration &&
             next?.rangeStart != null &&
             end !== null &&
-            pts * 2n >= end * 2n - interval * 3n
+            (lastStep === null ? pts * 2n >= end * 2n - interval * 3n : pts >= lastStep)
           ) {
             navigate({
               kind: "pts",
@@ -1103,13 +1147,14 @@ export function createSequencePlayback(
             deltaFrames < 0 &&
             previous !== undefined &&
             previousEnd !== null &&
-            pts * 2n <= range * 2n + interval
+            (lastStep === null ? pts * 2n <= range * 2n + interval : pts <= range)
           ) {
-            // One tick before the end lies in the last frame, and the seek shows that frame.
+            // One tick before the end lies in the last frame, and the seek shows that frame. A seek
+            // of an audio clip goes to the start of the step, so a play from there has all of it.
             navigate({
               kind: "pts",
               clipId: previous.clipId,
-              pts: ptsFromBigInt(previousEnd - 1n),
+              pts: ptsFromBigInt(lastStepPtsOf(previous.clipId) ?? previousEnd - 1n),
               options: stepCue,
             });
             return "stepped";

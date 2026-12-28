@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
+import {
+  audioSequence,
+  playAudioSequence,
+  wav,
+  type AudioFile,
+} from "@/features/sequence/audioTestSupport";
+import { calculatePtsFromClientX } from "@/features/timeline";
 import type { VirtualClip, VirtualTimeline } from "@/features/timeline/virtualTime";
-import type { Pts, Rational } from "@/types/project";
+import type { Pts, Rational, TickCount } from "@/types/project";
 import {
   resolveFrameBandGrids,
   resolveZoomCeilingRate,
@@ -77,6 +84,7 @@ function gridsOf(overrides: Partial<Parameters<typeof resolveFrameBandGrids>[0]>
   return resolveFrameBandGrids({
     virtual: TWO_CLIPS,
     sources: SOURCES,
+    probe: null,
     gridRate: null,
     canUsePreciseSeek: true,
     totalDurationSeconds: TOTAL_SECONDS,
@@ -217,6 +225,129 @@ describe("resolveFrameBandGrids", () => {
     );
     const left = Number(origin) / 90000 + (6 * 1001) / 30000;
     expect(band?.leftPercent).toBeCloseTo((left / TOTAL_SECONDS) * 100, 9);
+  });
+});
+
+describe("the band of an audio source (ADR 109)", () => {
+  // 1 s at 22050 Hz. A step has 220.5 ticks, and the margin of ADR 028 is one tick.
+  const tb22k: Rational = { n: 1, d: 22_050 };
+  const steps: Rational = { n: 100, d: 1 };
+  const audio = probe(steps, {
+    videoTimeBase: tb22k,
+    videoDurationTicks: "22050" as TickCount,
+    audioOnly: true,
+  });
+  const one = gridsOf({
+    virtual: null,
+    probe: audio.probe,
+    gridRate: steps,
+    totalDurationSeconds: 1,
+    laneWidthPx: 1222,
+  });
+  const leftOf = (seconds: number) =>
+    calculatePlayheadFrameBandOnGrids(ready(null, seconds), pts("0"), tb22k, one, 1)
+      ?.leftPercent;
+
+  it("shows the step of a scrub that the player reports", () => {
+    // Step 14 starts at the tick 3087, and the tick 3086 is exactly at its margin.
+    expect(leftOf(3086 / 22_050)).toBeCloseTo(14, 9);
+    expect(leftOf(3085 / 22_050)).toBeCloseTo(13, 9);
+    // The end belongs to the last step.
+    expect(leftOf(1)).toBeCloseTo(99, 9);
+  });
+
+  /** The bands of a sequence of audio clips. The lane has 1222 px for one second. */
+  const bandsOf = (...files: AudioFile[]) => {
+    const sequence = audioSequence(...files);
+    const { media, probe: facts, virtual } = sequence;
+    const { videoStartPts, videoTimeBase } = facts;
+    const seconds = facts.approximateDurationSeconds ?? 0;
+    const grids = gridsOf({
+      virtual,
+      sources: media,
+      totalDurationSeconds: seconds,
+      laneWidthPx: 1222 * seconds,
+    });
+    const player = playAudioSequence(sequence);
+    return {
+      ...sequence,
+      /** The band while a seek to a place runs. The band of the step on screen is the same. */
+      bandAt: (place: bigint) => {
+        const band = (state: FrameBandPlayback) =>
+          calculatePlayheadFrameBandOnGrids(
+            state,
+            videoStartPts,
+            videoTimeBase,
+            grids,
+            seconds,
+          );
+        const running = band(player.seek(place));
+        expect(running).not.toBeNull();
+        expect(band(player.present())).toEqual(running);
+        return running;
+      },
+      outBandAt: (place: bigint) =>
+        calculateOutFrameBandOnGrids(
+          { inPts: pts("0"), outPts: pts(place.toString()) },
+          videoStartPts,
+          videoTimeBase,
+          grids,
+          seconds,
+        ),
+    };
+  };
+
+  it("does so in each clip of a sequence", () => {
+    const { at, bandAt, outBandAt } = bandsOf(wav(44_100, 44_100), wav(22_050, 22_050));
+    for (const [place, step] of [
+      [at(0, 6174), 14],
+      [at(1, 4409), 120],
+      [at(1, 4408), 119],
+      // The end belongs to the last step.
+      [at(1, 22_050), 199],
+    ] as const) {
+      const band = bandAt(place);
+      expect(band?.leftPercent).toBeCloseTo(step / 2, 9);
+      expect(band?.widthPercent).toBeCloseTo(0.5, 2);
+    }
+    // An Out at the end has no step behind it.
+    expect(outBandAt(at(1, 22_050))).toBeNull();
+  });
+
+  it("does so where the ticks of a sequence are above the safe-integer range", () => {
+    // Clips of 60 s, 60 s and 40 s. 2 ** 53 ticks of the common time base are about 96 s.
+    const { at, bandAt, outBandAt, virtual } = bandsOf(
+      wav(44_100, 2_646_000),
+      wav(44_101, 2_646_060),
+      wav(48_001, 1_920_040),
+    );
+    expect(virtual.clips[2].startTicks > BigInt(Number.MAX_SAFE_INTEGER)).toBe(true);
+    expect(bandAt(at(2, 480))?.leftPercent).toBeCloseTo(12_001 / 160, 9);
+    expect(bandAt(at(2, 478))?.leftPercent).toBeCloseTo(12_000 / 160, 9);
+    expect(outBandAt(at(2, 480))?.leftPercent).toBeCloseTo(12_001 / 160, 6);
+  });
+
+  it("does so where the seconds of a place in a sequence are not exact", () => {
+    const {
+      at,
+      bandAt,
+      probe: facts,
+    } = bandsOf(wav(999_900, 999_900), wav(999_900, 1_019_896));
+    const seconds = facts.approximateDurationSeconds ?? 0;
+    // The pointer is in the middle of a lane of 2000 px. That is one sample in front of the margin of step 1
+    // of the second clip.
+    const middle = calculatePtsFromClientX(
+      1000,
+      0,
+      2000,
+      seconds,
+      facts.videoStartPts ?? pts("0"),
+      facts.videoTimeBase,
+      facts.videoDurationTicks,
+    );
+    expect(middle).toBe(at(1, 9998).toString());
+    expect(bandAt(at(1, 9998))?.leftPercent).toBeCloseTo(100 / seconds, 9);
+    expect(bandAt(at(1, 9999))?.leftPercent).toBeCloseTo(101 / seconds, 9);
   });
 });
 

@@ -417,6 +417,11 @@ export const zhCN: TranslationCatalog = {
       rateAverage: "标称帧率：{{fps}} fps（avg_frame_rate）",
       rateReal: "标称帧率：{{fps}} fps（r_frame_rate）",
       rateUnavailable: "标称帧率：源未报告",
+      summaryAudio: "音频 · {{rate}} kHz",
+      summaryAudioNoRate: "音频",
+      audioCodec: "音频编解码器：{{codec}}",
+      sampleRate: "采样率：{{rate}} Hz",
+      channels: "声道数：{{channels}}",
     },
     ffmpeg: {
       settingsHint: "点击打开 FFmpeg 设置。",

@@ -269,17 +269,21 @@ describe("planSegmentEdgeSeek", () => {
   const seg = segment("180000", "270000");
 
   it("seeks to the stored In PTS for the In edge", () => {
-    expect(planSegmentEdgeSeek("in", seg, ready, true)).toBe("180000");
+    expect(planSegmentEdgeSeek("in", seg, ready, true, null)).toBe("180000");
   });
 
   it("seeks to the stored Out PTS, the first frame after the segment, for the Out edge", () => {
-    expect(planSegmentEdgeSeek("out", seg, ready, true)).toBe("270000");
+    expect(planSegmentEdgeSeek("out", seg, ready, true, null)).toBe("270000");
   });
 
   it("keeps the exact PTS of a boundary that a number cannot hold", () => {
     const large = segment("9007199254740993", "9007199254740995");
-    expect(planSegmentEdgeSeek("in", large, ready, true)).toBe("9007199254740993");
-    expect(planSegmentEdgeSeek("out", large, ready, true)).toBe("9007199254740995");
+    expect(planSegmentEdgeSeek("in", large, ready, true, null)).toBe(
+      "9007199254740993",
+    );
+    expect(planSegmentEdgeSeek("out", large, ready, true, null)).toBe(
+      "9007199254740995",
+    );
   });
 
   it("does not seek when the boundary is the frame already on screen", () => {
@@ -287,8 +291,19 @@ describe("planSegmentEdgeSeek", () => {
       ...ready,
       presentedFrame: { mediaTime: 2, inferredSourcePts: pts("180000") },
     };
-    expect(planSegmentEdgeSeek("in", seg, atIn, true)).toBeNull();
-    expect(planSegmentEdgeSeek("out", seg, atIn, true)).toBe("270000");
+    expect(planSegmentEdgeSeek("in", seg, atIn, true, null)).toBeNull();
+    expect(planSegmentEdgeSeek("out", seg, atIn, true, null)).toBe("270000");
+  });
+
+  it("seeks to the step on screen of an audio source (ADR 109)", () => {
+    const atIn: BoundarySeekPlayback = {
+      ...ready,
+      presentedFrame: { mediaTime: 2, inferredSourcePts: pts("180000") },
+    };
+    expect(planSegmentEdgeSeek("in", seg, atIn, true, { audioOnly: true })).toBe(
+      "180000",
+    );
+    expect(planSegmentEdgeSeek("in", seg, atIn, true, {})).toBeNull();
   });
 
   it("seeks while another seek is pending, also to the frame on screen", () => {
@@ -297,17 +312,18 @@ describe("planSegmentEdgeSeek", () => {
       presentedFrame: { mediaTime: 2, inferredSourcePts: pts("180000") },
       seekTargetSeconds: 5,
     };
-    expect(planSegmentEdgeSeek("in", seg, pending, true)).toBe("180000");
+    expect(planSegmentEdgeSeek("in", seg, pending, true, null)).toBe("180000");
   });
 
   it("does not seek without an active source or on a source that cannot calibrate", () => {
-    expect(planSegmentEdgeSeek("in", seg, ready, false)).toBeNull();
+    expect(planSegmentEdgeSeek("in", seg, ready, false, null)).toBeNull();
     expect(
       planSegmentEdgeSeek(
         "out",
         seg,
         { ...ready, calibrationStatus: "unavailable" },
         true,
+        null,
       ),
     ).toBeNull();
   });
@@ -321,12 +337,14 @@ describe("planSegmentEdgeSeek", () => {
       presentedFrame: null,
       seekTargetSeconds: null,
     };
-    expect(planSegmentEdgeSeek("in", seg, calibrating, true)).toBe("180000");
-    expect(planSegmentEdgeSeek("out", seg, calibrating, true)).toBe("270000");
+    expect(planSegmentEdgeSeek("in", seg, calibrating, true, null)).toBe("180000");
+    expect(planSegmentEdgeSeek("out", seg, calibrating, true, null)).toBe("270000");
   });
 
   it("does not seek to a malformed boundary", () => {
-    expect(planSegmentEdgeSeek("in", segment("1.5", "270000"), ready, true)).toBeNull();
+    expect(
+      planSegmentEdgeSeek("in", segment("1.5", "270000"), ready, true, null),
+    ).toBeNull();
   });
 });
 

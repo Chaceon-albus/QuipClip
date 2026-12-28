@@ -532,6 +532,80 @@ describe("single-source ruler layout", () => {
     ).toBeNull();
   });
 
+  it("gives a pointer the tick nearest to it, and a tie away from zero", () => {
+    // 13229 samples at 44100 Hz: the middle of the lane is at 6614.5 ticks. In seconds, it is a little less.
+    const at44k = { n: 1, d: 44_100 };
+    const at = (clientX: number, left = 0, width = 1400) =>
+      calculatePtsFromClientX(
+        clientX,
+        left,
+        width,
+        13_229 / 44_100,
+        pts("-10"),
+        at44k,
+        ticks("13229"),
+      );
+    expect(at(700)).toBe("6605");
+    expect(at(0)).toBe("-10");
+    expect(at(1400)).toBe("13219");
+    // Outside the lane.
+    expect(at(-3)).toBe("-10");
+    expect(at(1500)).toBe("13219");
+    // A zoomed lane has a fraction of a pixel. 100.125 / 0.75 px of 13229 / 1000.5 ticks.
+    expect(at(-899.875, -1000, 1000.5)).toBe("1314");
+  });
+
+  it("gives the right end of the lane the exact end", () => {
+    // 30 s at 44101 and 48001 Hz, and 179487 samples at 44100 Hz (ADR 109). In seconds, the end is a few
+    // ticks early.
+    const d = 93_354_941_654_100;
+    const end = 60n * BigInt(d) + 179_487n * (BigInt(d) / 44_100n);
+    const total = ticks(end.toString());
+    const lane = { n: 1, d };
+    const seconds = Number(end) / d;
+    const at = (clientX: number) =>
+      calculatePtsFromClientX(clientX, 96, 1200, seconds, pts("0"), lane, total);
+    expect(at(1296)).toBe(total);
+    expect(at(1400)).toBe(total);
+    expect(at(696)).toBe(((end + 1n) / 2n).toString());
+  });
+
+  it("goes through the seconds of the lane without an extent in ticks", () => {
+    for (const extent of [null, undefined, ticks("0")]) {
+      expect(calculatePtsFromClientX(50, 0, 100, 2, pts("-7"), timeBase, extent)).toBe(
+        "993",
+      );
+    }
+  });
+
+  it("refuses a pointer behind the last PTS", () => {
+    const last = pts("9223372036854775000");
+    expect(calculatePtsFromClientX(80, 0, 100, 1, last, timeBase, ticks("1000"))).toBe(
+      "9223372036854775800",
+    );
+    expect(
+      calculatePtsFromClientX(100, 0, 100, 1, last, timeBase, ticks("1000")),
+    ).toBeNull();
+  });
+
+  it("places the points of a lane whose ticks are shorter than a double can name", () => {
+    // Audio clips of 40 s at 44100, 44101 and 48001 Hz (ADR 109): 2 ** 53 ticks are about 96 s.
+    const d = 93_354_941_654_100;
+    const lane = { n: 1, d };
+    const at = (seconds: bigint) => pts((seconds * BigInt(d) - 5n).toString());
+    const segment: Segment = {
+      id: "segment",
+      sourceId: "source",
+      inPts: at(102n),
+      outPts: at(108n),
+    };
+    expect(calculateSegmentLayout(segment, pts("-5"), lane, 120)).toMatchObject({
+      leftPercent: 85,
+      widthPercent: 5,
+    });
+    expect(calculatePercentFromPts(at(114n), pts("-5"), lane, 120)).toBe(95);
+  });
+
   it("clamps the playhead to the finite UI extent", () => {
     expect(calculatePlayheadLayout(1, 2)).toEqual({ percent: 50, left: "50%" });
     expect(calculatePlayheadLayout(3, 2)).toEqual({ percent: 100, left: "100%" });

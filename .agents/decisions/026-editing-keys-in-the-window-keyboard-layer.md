@@ -215,7 +215,8 @@ The actions behave as follows:
     start. An Out edge that a drag trims to the end (ADR 030) gets the same frame.
   - Off the grid, End calls `seekToPts` with the last tick of the extent,
     `videoStartPts + videoDurationTicks − 1`, and the option `extentEnd`. The browser shows
-    the frame that holds that tick.
+    the frame that holds that tick. (Changed on 2026-12-28: on a sequence of several audio
+    clips, it calls `seekToPts` with the PTS of the last step, ADR 109.)
   - In all other cases, End seeks to the end of the ruler on the approximate clock, with
     `keepBrowserTimeline`.
 

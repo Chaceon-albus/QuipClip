@@ -112,6 +112,7 @@ function createHarness(extraSegments: readonly OneSourceSegment[] = []) {
       seekTargetSeconds: null,
       runtimeBrowserDurationSeconds: 10.02,
       approximateBrowserTimeSeconds: 5,
+      displayedStepPts: null,
     },
   };
   const readSnapshot = (): ShortcutSnapshot => ({

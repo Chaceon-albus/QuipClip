@@ -930,6 +930,26 @@ describe("the open step", () => {
     await opening;
   });
 
+  it("tells the timeline the kind of an audio source (ADR 109)", async () => {
+    const kindsOf = async (audioOnly: boolean) => {
+      const probe = audioOnly ? { audioOnly } : {};
+      const h = harness({
+        disk: {
+          [A.path]: mediaForEntry(A, A.path, probe),
+          [B.path]: mediaForEntry(B, B.path, probe),
+        },
+      });
+      await expect(h.step.open(PROJECT_PATH)).resolves.toMatchObject({
+        status: "opened",
+      });
+      return Object.values(h.timeline.getState().sequenceSources).map(
+        (source) => source.audioOnly,
+      );
+    };
+    expect(await kindsOf(true)).toEqual([true, true]);
+    expect(await kindsOf(false)).toEqual([undefined, undefined]);
+  });
+
   it("takes the audio choice of an entry, and refuses a file whose stream is gone", async () => {
     const chosen = entryOf("e1", "/old/two.mkv", { audioStreamIndex: 2 });
     const h = harness({

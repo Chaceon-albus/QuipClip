@@ -26,6 +26,7 @@ function snapshotOf(playback: Partial<ShortcutSnapshot["playback"]> = {}) {
       seekTargetSeconds: null,
       runtimeBrowserDurationSeconds: 10,
       approximateBrowserTimeSeconds: 1,
+      displayedStepPts: null,
       ...playback,
     },
     timeline: {

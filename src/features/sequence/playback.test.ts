@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cueStartOf } from "@/components/speech/subtitleCueStart";
+import { audioStepTicks, lastAudioStep } from "@/features/media/audioSource";
 import type { ImportMediaResult } from "@/features/media/types";
 import { getSourceRevisionKey } from "@/features/media/sourceIdentity";
 import {
@@ -12,6 +13,12 @@ import { createTimelineStore } from "@/features/timeline/store";
 import type { SequenceSource } from "@/features/timeline/sequence";
 import { toVirtualPts } from "@/features/timeline/virtualTime";
 import type { Clip, Pts, SequenceSegment, TickCount } from "@/types/project";
+import {
+  audioSequence,
+  playAudioSequence,
+  wav,
+  type AudioFile,
+} from "./audioTestSupport";
 import {
   createSequencePlayback,
   PROGRAM_PART_TIMEOUT_MS,
@@ -27,16 +34,22 @@ const pts = (value: string) => value as Pts;
 const ticks = (value: string) => value as TickCount;
 
 /**
- * A 25 fps source of 10 s whose PTS counts frames, at a path of its own. `extent` replaces the
- * facts of its extent, such as a probe that could not read the last packets.
+ * A 25 fps source of 10 s whose PTS counts frames, at a path of its own. `other` replaces some of
+ * its facts, such as the extent of a probe that could not read the last packets.
  */
 function source(
   path: string,
-  extent: {
-    readonly videoEndPts?: Pts | null;
-    readonly videoDurationTicks?: TickCount | null;
-    readonly approximateDurationSeconds?: number;
-  } = {},
+  other: Partial<
+    Pick<
+      PlaybackSource,
+      | "videoTimeBase"
+      | "videoDurationTicks"
+      | "approximateDurationSeconds"
+      | "avgFrameRate"
+      | "rFrameRate"
+      | "audioOnly"
+    >
+  > & { readonly videoEndPts?: Pts | null } = {},
 ): {
   media: ImportMediaResult;
   playback: PlaybackSource;
@@ -51,7 +64,7 @@ function source(
     avgFrameRate: { n: 25, d: 1 },
     rFrameRate: { n: 25, d: 1 },
     reportedFrameCount: null,
-    ...extent,
+    ...other,
   };
   const media = {
     path,
@@ -144,23 +157,23 @@ function fakeTimer(keepCancelled = false) {
 }
 
 /**
- * The sequence of `clips` over the sources `a` (for `/a.mp4`) and `B`, with a fake timer
- * (`fakeTimer`).
+ * The sequence of `clips` over the sources `a` (for `/a.mp4`) and `b` (for `/b.mp4`), with a fake
+ * timer (`fakeTimer`).
  */
-function harness(clips: readonly Clip[], a: typeof A = A) {
+function harness(clips: readonly Clip[], a: typeof A = A, b: typeof B = B) {
   const playback = createPlaybackStore();
   const timeline = createTimelineStore();
   timeline.getState().insertClips(
     0,
     clips,
-    clips.map((clip) => (clip.sourceId === "/a.mp4" ? a.facts : B.facts)),
+    clips.map((clip) => (clip.sourceId === "/a.mp4" ? a.facts : b.facts)),
   );
   timeline.getState().setAttachedClip(clips[0]?.id ?? null);
   const clock = fakeTimer();
   const sequence = createSequencePlayback({
     playback,
     timeline,
-    media: () => ({ "/a.mp4": a.media, "/b.mp4": B.media }),
+    media: () => ({ "/a.mp4": a.media, "/b.mp4": b.media }),
     timer: clock.timer,
   });
   const virtual = (clipId: string, value: string): Pts => {
@@ -896,6 +909,181 @@ describe("sequence playback", () => {
       attach(h.playback, A);
       expect(h.timeline.getState().attachedClipId).toBe("a1");
       expect(request).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("a step key with audio clips (ADR 109)", () => {
+    /** 9 s and 88 samples at 44100 Hz. Step 900 is the last one, and it has only 2 ms. */
+    const audio = (path: string) =>
+      source(path, {
+        videoTimeBase: { n: 1, d: 44_100 },
+        videoEndPts: pts("396988"),
+        videoDurationTicks: ticks("396988"),
+        approximateDurationSeconds: 396_988 / 44_100,
+        avgFrameRate: { n: 100, d: 1 },
+        rFrameRate: { n: 100, d: 1 },
+        audioOnly: true,
+      });
+    const first = audio("/a.mp4");
+    const second = audio("/b.mp4");
+
+    it("goes to the next clip only from the last step", () => {
+      const h = harness([a1, b1], first, second);
+      const { element, key } = attach(h.playback, first);
+      // The start of step 899 is less than one and a half steps in front of the end.
+      h.playback.getState().syncPresentedFrame(key, 8.99, 2, element);
+      expect(h.sequence.store.getState().seekNominal(1)).toBe("stepped");
+      expect(h.timeline.getState().attachedClipId).toBe("a1");
+      expect(element.currentTime).toBe(9);
+      element.seeking = false;
+      h.playback.getState().syncPresentedFrame(key, 9, 3, element);
+      expect(h.sequence.store.getState().seekNominal(1)).toBe("stepped");
+      expect(h.timeline.getState().attachedClipId).toBe("b1");
+      expect(attach(h.playback, second).element.currentTime).toBe(0);
+    });
+
+    it("goes back to the start of the last step of the clip in front", () => {
+      const h = harness([a1, b1], first, second);
+      h.timeline.getState().setAttachedClip("b1");
+      const { element, key } = attach(h.playback, second);
+      h.playback.getState().syncPresentedFrame(key, 0.01, 2, element);
+      expect(h.sequence.store.getState().seekNominal(-1)).toBe("stepped");
+      expect(h.timeline.getState().attachedClipId).toBe("b1");
+      element.seeking = false;
+      h.playback.getState().syncPresentedFrame(key, 0, 3, element);
+      expect(h.sequence.store.getState().seekNominal(-1)).toBe("stepped");
+      expect(h.timeline.getState().attachedClipId).toBe("a1");
+      expect(attach(h.playback, first).element.currentTime).toBe(9);
+    });
+  });
+
+  describe("the step at the displayed position (ADR 109)", () => {
+    /** The places of a sequence that are near the start of a step, in its first and last two clips. */
+    function placesNearSteps({ media, virtual }: ReturnType<typeof audioSequence>) {
+      const places: bigint[] = [];
+      const end = virtual.totalTicks ?? 0n;
+      const { clips } = virtual;
+      for (const { index, scale, sourceId, startTicks } of clips) {
+        if (index > 1 && index < clips.length - 2) {
+          continue;
+        }
+        const { probe } = media[sourceId];
+        const last = lastAudioStep(probe) ?? 0n;
+        for (const step of [0n, 1n, 2n, 3n, last / 2n, last - 1n, last, last + 1n]) {
+          const start = startTicks + audioStepTicks(step, probe.videoTimeBase) * scale;
+          for (const distance of [
+            -scale - 1n,
+            -scale,
+            -1n,
+            0n,
+            1n,
+            scale - 1n,
+            scale,
+          ]) {
+            places.push(start + distance);
+          }
+        }
+      }
+      return [...places, end].filter((place) => place >= 0n && place <= end);
+    }
+
+    it.each<[string, AudioFile[]]>([
+      // 2 ** 53 ticks of the common time base are about 96 s.
+      [
+        "more ticks than a double can name",
+        [wav(44_100, 2_646_007), wav(44_101, 2_646_065), wav(48_001, 2_880_061)],
+      ],
+      ["a tick of about 1 µs", [wav(999_900, 999_900), wav(999_900, 1_019_896)]],
+      [
+        "a long way to a clip with a tick of 1 ns",
+        [
+          ...Array.from({ length: 100 }, () => wav(8_000, 672_000_000)),
+          [{ n: 1, d: 1_000_000_000 }, 5_381_195_937_500],
+        ],
+      ],
+      [
+        "steps that are no whole number of ticks",
+        [wav(22_050, 22_071), wav(11_025, 11_031)],
+      ],
+      ["ticks that are steps", [[{ n: 1152, d: 44_100 }, 400], wav(44_100, 44_100)]],
+      [
+        "start times that are not 0",
+        [
+          [{ n: 1, d: 1000 }, 1007, -100],
+          [{ n: 1, d: 48_000 }, 48_123, 312],
+        ],
+      ],
+    ])("is the step that the player reports for a running seek: %s", (_, files) => {
+      const sequence = audioSequence(...files);
+      const { ptsOf, steps, virtual } = sequence;
+      const player = playAudioSequence(sequence);
+      const places = placesNearSteps(sequence);
+      expect(places.length).toBeGreaterThan(50);
+      for (const place of places) {
+        // Another step of the clip is on screen first, so the seek runs. An element starts at step 0 of its
+        // clip, and a seek there would end with the load.
+        const clip = virtual.clips
+          .filter(({ startTicks }) => startTicks <= place)
+          .pop();
+        const start = clip?.startTicks ?? 0n;
+        player.seek(
+          steps.stepAt(place) === start
+            ? start + (clip?.durationTicks ?? 0n) - 1n
+            : start,
+        );
+        player.present();
+        const running = player.seek(place);
+        expect(running.seekTargetSeconds).not.toBeNull();
+        expect(running.displayedStepPts).toBe(ptsOf(steps.stepAt(place)));
+        const shown = player.present();
+        expect(shown.seekTargetSeconds).toBeNull();
+        expect(shown.presentedFrame?.inferredSourcePts).toBe(running.displayedStepPts);
+        expect(shown.displayedStepPts).toBe(running.displayedStepPts);
+      }
+    });
+
+    it("follows a step key, whose target is no PTS", () => {
+      // A step has 220.5 ticks.
+      const sequence = audioSequence(wav(22_050, 22_050), wav(22_050, 22_050));
+      const player = playAudioSequence(sequence);
+      for (const tick of [221, 441, 662, 882]) {
+        expect(player.state().seekNominal(1)).toBe("stepped");
+        expect(player.state().seekTargetSeconds).not.toBeNull();
+        expect(player.state().displayedStepPts).toBe(String(tick));
+        expect(player.present().displayedStepPts).toBe(String(tick));
+      }
+    });
+
+    it("stays at the position where the decoder failed", () => {
+      const sequence = audioSequence(wav(44_100, 44_100), wav(44_100, 44_100));
+      const player = playAudioSequence(sequence);
+      player.seek(sequence.at(1, 1000));
+      player.present();
+      const stalled = player.stall();
+      expect(stalled).toMatchObject({ presentedFrame: null, seekTargetSeconds: null });
+      expect(stalled.displayedStepPts).toBe(sequence.at(1, 882).toString());
+    });
+
+    it("is null for a video, and for one audio clip", () => {
+      const audio = source("/a.mp4", {
+        videoTimeBase: { n: 1, d: 44_100 },
+        videoEndPts: pts("441000"),
+        videoDurationTicks: ticks("441000"),
+        avgFrameRate: { n: 100, d: 1 },
+        rFrameRate: { n: 100, d: 1 },
+        audioOnly: true,
+      });
+      for (const [h, first] of [
+        [harness([a1, b1]), A],
+        [harness([a1], audio), audio],
+      ] as const) {
+        attach(h.playback, first);
+        expect(h.sequence.store.getState().presentedFrame).not.toBeNull();
+        expect(h.sequence.store.getState().displayedStepPts).toBeNull();
+        h.sequence.store.getState().seekToPts(h.virtual("a1", "75"));
+        expect(h.sequence.store.getState().seekTargetSeconds).not.toBeNull();
+        expect(h.sequence.store.getState().displayedStepPts).toBeNull();
+      }
     });
   });
 

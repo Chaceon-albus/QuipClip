@@ -25,7 +25,7 @@ import {
   isFrameGridExact,
 } from "@/lib/timecode";
 import type { Pts, Rational, TickCount } from "@/types/project";
-import { setScrubCue } from "./cue";
+import { scrubCue, setScrubCue } from "./cue";
 import { getDisplayedElapsedSeconds } from "./presentation";
 import { scrubAudioController } from "./scrubAudio";
 import {
@@ -3842,7 +3842,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       expect(store.getState().seekTargetSeconds).toBe(2.0);
       // While the target stays, Go to In would seek onto the frame on screen, which can bring no
       // frame callback and leave presentedFrame null (ADR 026).
-      expect(planBoundarySeek(store.getState(), true, "50" as Pts)).toEqual({
+      expect(planBoundarySeek(store.getState(), true, "50" as Pts, null)).toEqual({
         kind: "seekToPts",
         pts: "50",
       });
@@ -3857,7 +3857,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
           sourceA.videoTimeBase,
         ),
       ).toBe(2.0);
-      expect(planBoundarySeek(store.getState(), true, "50" as Pts)).toBeNull();
+      expect(planBoundarySeek(store.getState(), true, "50" as Pts, null)).toBeNull();
       expect(canMarkIn("ready", store.getState().presentedFrame, true)).toBe(true);
     });
 
@@ -3931,7 +3931,8 @@ describe("Playback Store & PTS Presentation Engine", () => {
       expect(store.getState().seekTargetSeconds).toBeNull();
       expect(store.getState().presentedFrame?.inferredSourcePts).toBe("249");
 
-      expect(planEndSeek(store.getState(), true, probeOf(gridExtentSource))).toBeNull();
+      const shown = { ...store.getState(), displayedStepPts: null };
+      expect(planEndSeek(shown, true, probeOf(gridExtentSource), null)).toBeNull();
       const sets = video.currentTimeSets;
       store.getState().seekNominal(1);
       expect(video.currentTimeSets).toBe(sets);
@@ -4134,7 +4135,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       fireSeeked(store, key, video);
       expect(store.getState().seekTargetSeconds).toBeNull();
       expect(store.getState().presentedFrame?.inferredSourcePts).toBe("93000");
-      expect(planBoundarySeek(store.getState(), true, "93000" as Pts)).toBeNull();
+      expect(planBoundarySeek(store.getState(), true, "93000" as Pts, null)).toBeNull();
     });
 
     it("off the frame grid, the late callback of the frame before a seek to the PTS of a frame keeps the target", () => {
@@ -4147,7 +4148,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
       frame(1);
       fireSeeked(store, key, video);
       expect(store.getState().seekTargetSeconds).toBeCloseTo(93000 / 90000, 9);
-      expect(planBoundarySeek(store.getState(), true, "90000" as Pts)).toEqual({
+      expect(planBoundarySeek(store.getState(), true, "90000" as Pts, null)).toEqual({
         kind: "seekToPts",
         pts: "90000",
       });
@@ -4737,6 +4738,23 @@ describe("Playback Store & PTS Presentation Engine", () => {
       // Must not be dropped: assigns currentTime!
       expect(video.currentTimeSets).toBe(1);
       expect(video.currentTime).toBe(2.5);
+    });
+
+    it("drops a scrub request at the time of the last exact seek in a video, so its exact frame stays", () => {
+      const store = createPlaybackStore();
+      const video = createFakeVideo({ fastSeek: true });
+      store.getState().attach(sourceA, video);
+      video.readyState = 1;
+      store.getState().syncReady(identityA, video);
+      store.getState().syncPresentedFrame(identityA, 0.0, 1, video);
+
+      store.getState().seekToPts("50" as Pts);
+      fireSeeked(store, identityA, video);
+      store.getState().syncPresentedFrame(identityA, 2.0, 2, video);
+      // The scrub seek could go to a keyframe. An audio source takes the request (ADR 109).
+      store.getState().seekToPts("50" as Pts, { scrub: true });
+      expect(video.fastSeek).not.toHaveBeenCalled();
+      expect(store.getState().presentedFrame?.inferredSourcePts).toBe("50");
     });
 
     it("drag release: scrub seek issued (fastSeek), then an exact seekToPts while seeking (queued), then fireSeeked flushes it: currentTime assigned once more and fastSeek not called again", () => {
@@ -6813,7 +6831,7 @@ describe("Playback Store & PTS Presentation Engine", () => {
           expect(presentFrameAtPosition(store, sim, video)).toBe(k);
           fireSeeked(store, sim.identity, video);
           expect(store.getState().seekTargetSeconds).toBeNull();
-          expect(planBoundarySeek(store.getState(), true, pts)).toBeNull();
+          expect(planBoundarySeek(store.getState(), true, pts, null)).toBeNull();
         }
         // Control: for many frames the next real start lies less than one interval later.
         expect(shortGaps).toBeGreaterThan(frameCount / 4);
@@ -7666,6 +7684,19 @@ describe("Playback Store & PTS Presentation Engine", () => {
         expect(presentedIndex(sim.startSeconds, video.currentTime)).toBe(40);
         expect(displayedLabel(store, sim)).toBe(frameLabel(fps2997, 40));
         expect(settleOnTarget(store, sim, video)).toBe(40);
+      });
+
+      it("seeks to the frame behind the one on screen, also when the element is in it", () => {
+        const { sim, store, video } = playFromFrame40To(
+          (source) => source.startSeconds[41] + 0.001,
+        );
+        const setsBefore = video.currentTimeSets;
+
+        store.getState().seekToFrameIndex(41);
+        // The browser did not report frame 41, so only a seek shows it for sure.
+        expect(store.getState().isPlaying).toBe(false);
+        expect(video.currentTimeSets).toBe(setsBefore + 1);
+        expect(settleOnTarget(store, sim, video)).toBe(41);
       });
 
       it("keeps the edge rule for a relative step during playback", () => {
@@ -16955,6 +16986,95 @@ describe("The player of an audio source (ADR 109)", () => {
     expect(click.player.currentTime).toBe(0.01);
   });
 
+  it("seeks to the start of a step by its number, also to the step on screen", () => {
+    // Behind a segment, the player stands at the Out, and the last step of the segment is on screen.
+    const { player, seeks, store } = standing({}, 1, 0.99);
+    store.getState().seekToFrameIndex(99);
+    expect(seeks()).toBe(1);
+    expect(player.currentTime).toBe(0.99);
+    expect(store.getState().seekTargetSeconds).toBe(0.99);
+    // No step is behind the last one.
+    store.getState().seekToFrameIndex(1000);
+    fireSeeked(store, key, player);
+    expect(player.currentTime).toBe(9.99);
+  });
+
+  it("takes a scrub request at the time of an exact seek with no sound, and drops the repeat of a scrub request", () => {
+    const request = vi.spyOn(scrubCue, "request").mockImplementation(() => {});
+    type Player = ReturnType<typeof createFakeVideo>;
+    /** The player ends its seek at `step`. */
+    const settle = (store: PlaybackStore, player: Player, step: number) => {
+      store.getState().syncPresentedFrame(key, step, undefined, player);
+      fireSeeked(store, key, player);
+    };
+    // The end of the source is behind the start of its last step, which the player reports.
+    const end = 440_999;
+    const cases: readonly [
+      name: string,
+      ticks: number,
+      step: number,
+      run: (store: PlaybackStore, player: Player) => void,
+    ][] = [
+      ["a settled seek", end, 9.99, (store, player) => settle(store, player, 9.99)],
+      ["a seek that runs", end, 9.99, () => {}],
+      [
+        "a seek that kept a playback running, which paused later",
+        2 * 44_100,
+        2,
+        (store, player) => {
+          store.getState().play();
+          store.getState().seekToPts(ptsAt(2), { keepPlaying: true });
+          fireSeeked(store, key, player);
+          fireSeeked(store, key, player);
+          // The playback goes on to 2.504 s.
+          player.currentTime = 2.504;
+          player.seeking = false;
+          store.getState().syncPresentedFrame(key, 2.5, undefined, player);
+          store.getState().pause();
+        },
+      ],
+    ];
+    for (const [name, ticks, step, run] of cases) {
+      const { store, player } = standing({}, 1, 0.99);
+      const place = String(2112 + ticks) as Pts;
+      store.getState().seekToPts(place);
+      run(store, player);
+      expect(store.getState().isPlaying, name).toBe(false);
+      store.getState().seekToPts(place, { scrub: true });
+      while (player.seeking) {
+        settle(store, player, step);
+      }
+      // The display keeps the target until the exact seek at the release.
+      expect(store.getState().seekTargetSeconds, name).toBe(ticks / 44_100);
+      expect(player.currentTime, name).toBe(ticks / 44_100);
+      const { currentTimeSets } = player;
+      store.getState().seekToPts(place, { scrub: true });
+      expect(player.currentTimeSets, name).toBe(currentTimeSets);
+      expect(store.getState().seekTargetSeconds, name).toBe(ticks / 44_100);
+      // The sample did not move away from the exact seek (ADR 022).
+      expect(request, name).not.toHaveBeenCalled();
+    }
+    request.mockRestore();
+  });
+
+  it("stays at the step on screen when its player fails", () => {
+    // The player is inside the step, or at an Out, which is the start of the next one.
+    for (const position of [0.994, 1]) {
+      const { store, player } = standing({}, position, 0.99);
+      expect(store.getState().syncDecodeStall(key, player)).toBe(true);
+      expect(store.getState()).toMatchObject({
+        decodeStall: { atSeconds: 0.99 },
+        approximateBrowserTimeSeconds: 0.99,
+        presentedFrame: null,
+      });
+    }
+    // During a seek, the player is at its target, and no step is on screen.
+    const seeking = standing({}, 1, 0.99);
+    seeking.store.getState().seekToPts(ptsAt(3));
+    seeking.store.getState().syncDecodeStall(key, seeking.player);
+    expect(seeking.store.getState().decodeStall).toEqual({ atSeconds: 3 });
+  });
+
   it("does not move at the first and at the last step", () => {
     // The last step can be short: here it has 1 ms.
     for (const [ticks, last] of [
@@ -16970,7 +17090,6 @@ describe("The player of an audio source (ADR 109)", () => {
       for (const position of [last, seconds]) {
         const end = standing(facts, position, last);
         expect(end.store.getState().seekNominal(1)).toBe("edge");
-        end.store.getState().seekToFrameIndex(Math.round(last * 100) + 5);
         expect(end.seeks()).toBe(0);
         expect(end.store.getState().seekNominal(-1)).toBe("stepped");
         expect(end.player.currentTime).toBeCloseTo(last - 0.01, 12);
@@ -17140,6 +17259,24 @@ describe("The player of an audio source (ADR 109)", () => {
     expect(store.getState()).toMatchObject({
       isPlaying: true,
       playbackStop: { phase: "playing", inPts: ptsAt(4) },
+      segmentPlayback: { reached: false },
+    });
+  });
+
+  it("does not reach the Out when a listener of the stop seeks", () => {
+    const { store, player, report } = attached({ segment: true });
+    report(1.99);
+    const end = store.subscribe(({ playbackStop }) => {
+      if (playbackStop?.phase === "stopped") {
+        end();
+        store.getState().seekToPts(ptsAt(4));
+      }
+    });
+    store.getState().syncStopReached(key, player);
+    expect(player.currentTime).toBe(4);
+    expect(store.getState()).toMatchObject({
+      isPlaying: false,
+      playbackStop: null,
       segmentPlayback: { reached: false },
     });
   });

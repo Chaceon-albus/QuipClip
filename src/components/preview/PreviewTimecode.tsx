@@ -12,7 +12,8 @@ import {
   toPromptFocusTarget,
 } from "@/components/common/focusTarget";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import type { MediaProbe } from "@/features/media";
+import { mediaStore, type MediaProbe } from "@/features/media";
+import { timelineStore } from "@/features/timeline";
 import type { TimecodeDisplay } from "@/lib/timecode";
 import type { ApproximatePositionView } from "@/components/layout/playbackHintPresenter";
 import { cn } from "@/lib/utils";
@@ -25,7 +26,9 @@ import {
   type TimecodeEntryErrorCode,
 } from "./timecodeEntrySeek";
 import {
+  mediaBySourceOf,
   recalibratePreview,
+  sequenceAudioSteps,
   sequencePlayback,
   useSequencePlaybackStore,
 } from "@/features/sequence";
@@ -278,6 +281,10 @@ export function PreviewTimecode({
         probe,
         playback: sequencePlayback.store.getState(),
         display,
+        steps: sequenceAudioSteps(
+          timelineStore.getState().virtual,
+          mediaBySourceOf(mediaStore.getState()),
+        ),
       }),
     });
     if (outcome.kind === "error") {

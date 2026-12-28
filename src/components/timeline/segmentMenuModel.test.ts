@@ -159,6 +159,7 @@ function snapshot(overrides: SnapshotOverrides = {}): ShortcutSnapshot {
       seekTargetSeconds: null,
       runtimeBrowserDurationSeconds: 10.02,
       approximateBrowserTimeSeconds: 5,
+      displayedStepPts: null,
       ...overrides.playback,
     },
     timeline: withSelection({

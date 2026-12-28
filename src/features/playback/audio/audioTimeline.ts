@@ -19,10 +19,14 @@ import {
   audioStepSeconds,
   audioTicksAt,
   PLACE_TOLERANCE_SECONDS,
-  roundedQuotient,
 } from "@/features/media/audioSource";
 import { PCM_SAMPLE_RATE } from "@/features/playback/mse/pcmCue";
-import { isPtsString, isTickCountString, ptsToBigInt } from "@/lib/time";
+import {
+  isPtsString,
+  isTickCountString,
+  ptsToBigInt,
+  roundedQuotient,
+} from "@/lib/time";
 import { frameIndexOfTicks, lastFrameIndexOfExtent } from "@/lib/timecode";
 import type { Pts, Rational } from "@/types/project";
 

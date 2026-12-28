@@ -6,10 +6,12 @@ import {
 import { getSourceRevisionKey } from "@/features/media";
 import {
   createPlaybackStore,
+  getDisplayedElapsedSeconds,
   type PlaybackMediaElement,
   type PlaybackSource,
   type PlaybackStore,
 } from "@/features/playback";
+import { scrubCue } from "@/features/playback/cue";
 import { aimed } from "@/features/playback/seekTestSupport";
 import type { ImportMediaResult } from "@/features/media/types";
 import { createSequencePlayback } from "@/features/sequence";
@@ -19,8 +21,10 @@ import { createTimelineStore } from "@/features/timeline/store";
 import type { Clip, Pts, Rational, TickCount } from "@/types/project";
 import type { SnapBoundary } from "./scrubSnap";
 import {
+  calculateTrimPreviewLayout,
   clampTrimPts,
   isTrimCurrent,
+  resolveTrimTarget,
   TRIM_FRAME_WAIT_MS,
   type SegmentTrimProbe,
   type TrimSequence,
@@ -67,10 +71,35 @@ const coarseSource: PlaybackSource = {
   rFrameRate: { n: 24000, d: 1001 },
 };
 
+/** A WAV file of 3 s (ADR 109). One step has 480 samples. */
+const wavSource: PlaybackSource = {
+  ...gridSource,
+  path: "/media/clip.wav",
+  videoTimeBase: { n: 1, d: 48_000 },
+  videoDurationTicks: "144000" as TickCount,
+  avgFrameRate: { n: 100, d: 1 },
+  rFrameRate: { n: 100, d: 1 },
+  approximateDurationSeconds: 3,
+  audioOnly: true,
+};
+
+/** An MP3 in an AVI, with 40 ticks of about 26 ms. Each tick is a step (ADR 109). */
+const aviSource: PlaybackSource = {
+  ...wavSource,
+  path: "/media/clip.avi",
+  videoTimeBase: { n: 1152, d: 44_100 },
+  videoDurationTicks: "40" as TickCount,
+  avgFrameRate: { n: 44_100, d: 1152 },
+  rFrameRate: { n: 44_100, d: 1152 },
+  approximateDurationSeconds: (40 * 1152) / 44_100,
+};
+
 /** A media element that records each assignment of `currentTime` and starts a seek. */
 interface FakeVideo extends PlaybackMediaElement {
   seeking: boolean;
   readonly seeks: number[];
+  /** Moves the element as a playback does, with no seek. */
+  playOnTo: (seconds: number) => void;
 }
 
 function createFakeVideo(): FakeVideo {
@@ -88,6 +117,9 @@ function createFakeVideo(): FakeVideo {
       time = value;
       seeks.push(value);
       this.seeking = true;
+    },
+    playOnTo: (seconds) => {
+      time = seconds;
     },
     play: () => Promise.resolve(),
     pause: () => {},
@@ -214,6 +246,7 @@ function createHarness(
     videoDurationTicks: source.videoDurationTicks,
     avgFrameRate: source.avgFrameRate,
     rFrameRate: source.rFrameRate,
+    audioOnly: source.audioOnly,
   };
   return {
     playback,
@@ -266,12 +299,16 @@ describe("segmentTrimSession: the start", () => {
       segmentId: "a",
       edge: "out",
       fixedPts: "90000",
+      targetPts: null,
       phase: "dragging",
     });
     expect(h.session.isDragging()).toBe(true);
 
+    const view = h.session.getView();
     h.session.scrub({ pts: pts("270000"), snap: null, writesAtOnce: false });
     expect(h.playback.getState().seekTargetSeconds).toBe(3);
+    // The preview of a video follows the playhead, so a sample does not change the view.
+    expect(h.session.getView()).toBe(view);
     h.present(3);
     h.session.scrub({ pts: pts("315000"), snap: null, writesAtOnce: false });
     expect(h.segmentA()).toEqual({ inPts: "90000", outPts: "180000" });
@@ -557,6 +594,145 @@ describe("segmentTrimSession: the release", () => {
     const seeks = h.video.seeks.length;
     h.session.scrub({ pts: pts("300000"), snap: null, writesAtOnce: false });
     expect(h.video.seeks.length).toBe(seeks);
+  });
+});
+
+describe("segmentTrimSession: an audio source (ADR 109)", () => {
+  /** The harness for one segment of an audio file. */
+  function createAudioHarness(source: PlaybackSource, inPts: string, outPts: string) {
+    const total = source.approximateDurationSeconds ?? 0;
+    const h = createHarness({ source, segmentA: [inPts, outPts], total });
+    const { videoStartPts, videoTimeBase } = source;
+    /** The place of the playhead, in seconds. */
+    const shown = () =>
+      getDisplayedElapsedSeconds(h.playback.getState(), videoStartPts, videoTimeBase);
+    return {
+      ...h,
+      shown,
+      /** The edge of the preview of the trim that moves, in percent of the source, or null for no box. */
+      previewEnd: () => {
+        const view = h.session.getView();
+        if (view === null) {
+          throw new Error("no trim");
+        }
+        const layout = calculateTrimPreviewLayout(
+          view,
+          shown(),
+          videoStartPts,
+          videoTimeBase,
+          total,
+        );
+        return layout === null ? null : layout.leftPercent + layout.widthPercent;
+      },
+      /** Drags the Out to a place of the pointer, and returns the target. */
+      dragTo: (place: number) => {
+        if (!h.session.isDragging()) {
+          beginOut(h);
+        }
+        const trim = h.session.getDraggingTrim();
+        if (trim === null) {
+          throw new Error("no trim");
+        }
+        const request = { kind: "pts", pts: pts(String(place)) } as const;
+        const target = resolveTrimTarget(trim, request, null, {
+          boundaries: [],
+          exactPts: new Set(),
+        });
+        h.session.scrub(target);
+        return target;
+      },
+      /** The player ends its seeks and reports the step of its position. */
+      report: () => {
+        h.finishSeeks();
+        h.present(Math.floor((h.video.currentTime + 1e-9) * 100) / 100);
+      },
+    };
+  }
+
+  it("shows the step that the release writes, also behind a jump during a playback", () => {
+    const request = vi.spyOn(scrubCue, "request").mockImplementation(() => {});
+    const h = createAudioHarness(wavSource, "0", "96480");
+    h.playback.getState().play();
+    h.video.playOnTo(1);
+    h.report();
+    // A jump to 2 s, which plays on to 2.5 s.
+    h.playback.getState().seekToPts(pts("96000"), { keepPlaying: true });
+    h.report();
+    h.video.playOnTo(2.5);
+    h.report();
+    h.playback.getState().pause();
+    expect(h.shown()).toBe(2.5);
+
+    // The pointer is at 2.002 s.
+    const target = h.dragTo(96_096);
+    expect(h.shown()).toBe(2);
+    h.report();
+    expect(h.shown()).toBe(2);
+    // The drag did not move away from the jump, so it makes no sound (ADR 022).
+    expect(request).not.toHaveBeenCalled();
+    h.dragTo(98_880);
+    expect(request.mock.calls).toEqual([[2.06, 1, "drag"]]);
+    h.dragTo(96_096);
+    h.report();
+    h.session.release(target);
+    expect(h.segmentA()).toEqual({ inPts: "0", outPts: "96000" });
+    request.mockRestore();
+  });
+
+  it("shows the exact end each time that a drag goes there", () => {
+    const h = createAudioHarness(wavSource, "0", "144000");
+    for (const place of [144_000, 144_000]) {
+      const target = h.dragTo(place);
+      // The playhead is at the last tick, and not at the start of the last step.
+      expect(h.shown()).toBe(143_999 / 48_000);
+      h.report();
+      expect(h.shown()).toBe(143_999 / 48_000);
+      expect(h.previewEnd()).toBe(100);
+      h.session.release(target);
+      h.report();
+      expect(h.shown()).toBe(2.99);
+      expect(h.segmentA()).toEqual({ inPts: "0", outPts: "144000" });
+    }
+  });
+
+  it("shows an Out in front of the last step and one behind it at two places", () => {
+    // The last step has 26 ms, and both targets put the player at its start.
+    const h = createAudioHarness(aviSource, "30", "40");
+    for (const place of [40, 39, 40]) {
+      expect(h.dragTo(place)?.pts).toBe(String(place));
+      expect(h.shown()).toBe((39 * 1152) / 44_100);
+      expect(h.previewEnd()).toBeCloseTo((100 * place) / 40, 9);
+    }
+    h.dragTo(35);
+    expect(h.previewEnd()).toBeCloseTo((100 * 35) / 40, 9);
+
+    // A segment of the last step alone has a box.
+    const last = createAudioHarness(aviSource, "39", "40");
+    last.dragTo(40);
+    expect(last.previewEnd()).toBeCloseTo(100, 9);
+  });
+
+  it("shows the target of the trim when the playhead leaves it", () => {
+    for (const [place, percent] of [
+      [144_000, 100],
+      [96_096, (100 * 96_000) / 144_000],
+    ]) {
+      const h = createAudioHarness(wavSource, "0", "144000");
+      // The edge stays at its place until the first sample.
+      beginOut(h);
+      expect(h.previewEnd()).toBe(100);
+      const target = h.dragTo(place);
+      h.report();
+      // A key moves the playhead back by 1 s while the pointer rests (ADR 037). A window of the player
+      // that fails moves it too.
+      h.playback.getState().seekToPts(pts("48000"));
+      expect(h.shown()).toBe(1);
+      expect(h.previewEnd()).toBeCloseTo(percent, 9);
+      h.report();
+      expect(h.previewEnd()).toBeCloseTo(percent, 9);
+      h.session.release(target);
+      expect(h.segmentA()).toEqual({ inPts: "0", outPts: String(target?.pts) });
+    }
   });
 });
 

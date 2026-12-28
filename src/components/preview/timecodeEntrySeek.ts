@@ -29,6 +29,11 @@
  * - A seek to the frame on screen does nothing (ADR 022, ADR 026): a seek that lands on the frame
  *   already on screen may bring no frame callback. The `seeked` event restores that frame in
  *   most cases, and in the others Mark In would stay disabled.
+ * - In an audio source, a step is a frame of the grid (ADR 109). The time goes to the step that holds the
+ *   last tick of its timecode, so it never goes behind the last step. The time 0 goes to the first step,
+ *   and so does a relative time in front of the start. A sequence of several audio clips has no common
+ *   grid, so the time goes to the PTS of the step there. The time seeks also to the step on screen,
+ *   because the player can be behind the start of that step.
  */
 
 import { isSourceActive } from "@/components/layout/actionConditions";
@@ -46,6 +51,8 @@ import {
   type PlaybackActions,
   type SeekOptions,
 } from "@/features/playback";
+import { audioStepOfTicks, lastAudioStep } from "@/features/media/audioSource";
+import type { SequenceAudioSteps } from "@/features/sequence/audioSteps";
 import { I64_MAX, I64_MIN, isPtsString } from "@/lib/time";
 import {
   elapsedGridIndex,
@@ -77,6 +84,8 @@ export interface TimecodeEntrySnapshot {
   readonly playback: ShortcutSnapshot["playback"];
   /** The timecode format of the source, in which the entry was parsed (ADR 028). */
   readonly display: TimecodeDisplay;
+  /** The steps of a sequence of several audio clips. Null or absent for every other timeline. */
+  readonly steps?: SequenceAudioSteps | null;
 }
 
 /** The playback store call of a typed time. */
@@ -160,7 +169,7 @@ function planPastEnd(
   if (endSeconds === null || targetSeconds < endSeconds) {
     return undefined;
   }
-  const end = planEndSeek(snapshot.playback, true, probe);
+  const end = planEndSeek(snapshot.playback, true, probe, snapshot.steps ?? null);
   if (end === null) {
     return NOTHING;
   }
@@ -238,6 +247,36 @@ function planFrame(
   });
 }
 
+/**
+ * The plan of an absolute time of `milliseconds` whole milliseconds in an audio source (ADR 109). Null for
+ * a video, and without a calibration.
+ */
+function planAudioMillisecond(
+  milliseconds: bigint,
+  { playback, steps }: TimecodeEntrySnapshot,
+  probe: ShortcutProbe,
+): TimecodeEntryPlan | null {
+  const tb = probe.videoTimeBase;
+  const last = lastAudioStep(probe);
+  if (last === null || playback.calibrationStatus === "unavailable") {
+    return null;
+  }
+  // The last tick with the timecode 0 can be in the second clip, when the first one is that short.
+  const ticks =
+    milliseconds === 0n
+      ? 0n
+      : lastTickOfGridIndex(milliseconds, tb, MILLISECONDS_TIMECODE_DISPLAY);
+  if (ticks === null) {
+    return null;
+  }
+  if (steps == null) {
+    const step = audioStepOfTicks(ticks, tb, last);
+    return command({ kind: "seekToFrameIndex", frameIndex: Number(step) });
+  }
+  const pts = ptsFromStart(probe, steps.stepAt(ticks));
+  return pts === null ? null : command({ kind: "seekToPts", pts });
+}
+
 /** The plan of an absolute time of `milliseconds` whole milliseconds. */
 function planMillisecond(
   milliseconds: bigint,
@@ -254,6 +293,10 @@ function planMillisecond(
     return { ok: false, error: "tooLarge" };
   }
 
+  const audio = planAudioMillisecond(milliseconds, snapshot, probe);
+  if (audio !== null) {
+    return audio;
+  }
   const tb = probe.videoTimeBase;
   const onScreen = screenTicks(snapshot.playback, probe);
   if (

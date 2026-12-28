@@ -47,6 +47,7 @@ function createSnapshot(
       seekTargetSeconds: null,
       runtimeBrowserDurationSeconds: probe === null ? null : 10.02,
       approximateBrowserTimeSeconds: probe === null ? null : 1,
+      displayedStepPts: null,
       ...playback,
     },
     timeline: {

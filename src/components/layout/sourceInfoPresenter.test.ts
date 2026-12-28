@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { en } from "@/i18n/locales/en";
+import type { AudioProbe } from "@/features/media";
 import { presentSourceInfo, type SourceInfoProbe } from "./sourceInfoPresenter";
 
 /**
@@ -21,6 +22,7 @@ function createProbe(overrides: Partial<SourceInfoProbe> = {}): SourceInfoProbe 
     height: 1080,
     avgFrameRate: { n: 30000, d: 1001 },
     rFrameRate: { n: 30000, d: 1001 },
+    audio: null,
     ...overrides,
   };
 }
@@ -105,6 +107,51 @@ describe("presentSourceInfo", () => {
     });
   });
 
+  describe("for an audio source (ADR 109)", () => {
+    // The import on the page writes the rate of the steps into both rates.
+    const steps = { n: 100, d: 1 };
+    const audioSource = (audio: Partial<AudioProbe> | null) =>
+      createProbe({
+        width: 0,
+        height: 0,
+        avgFrameRate: steps,
+        rFrameRate: steps,
+        audioOnly: true,
+        audio:
+          audio === null
+            ? null
+            : {
+                index: 0,
+                codec: "aac",
+                sampleRate: 44_100,
+                channels: 2,
+                ...audio,
+              },
+      });
+
+    it("presents the audio stream, and no frame size or frame rate", () => {
+      expect(presentSourceInfo(audioSource({}), number)).toStrictEqual({
+        lineKey: "statusBar.source.summaryAudio",
+        lineValues: { rate: "44.1" },
+        detail: [
+          { key: "statusBar.source.audioCodec", values: { codec: "aac" } },
+          { key: "statusBar.source.sampleRate", values: { rate: "44,100" } },
+          { key: "statusBar.source.channels", values: { channels: "2" } },
+        ],
+      });
+    });
+
+    it("leaves out each fact that the probe does not know", () => {
+      for (const audio of [null, { codec: "", sampleRate: null, channels: null }]) {
+        expect(presentSourceInfo(audioSource(audio), number)).toStrictEqual({
+          lineKey: "statusBar.source.summaryAudioNoRate",
+          lineValues: {},
+          detail: [],
+        });
+      }
+    });
+  });
+
   // Every key this presenter can emit must resolve to a non-empty string in the English
   // catalog, so a renamed or deleted message fails here instead of rendering a raw key.
   describe("catalog coverage", () => {
@@ -115,6 +162,11 @@ describe("presentSourceInfo", () => {
       "statusBar.source.rateAverage",
       "statusBar.source.rateReal",
       "statusBar.source.rateUnavailable",
+      "statusBar.source.summaryAudio",
+      "statusBar.source.summaryAudioNoRate",
+      "statusBar.source.audioCodec",
+      "statusBar.source.sampleRate",
+      "statusBar.source.channels",
     ];
 
     it.each(emittedKeys)(

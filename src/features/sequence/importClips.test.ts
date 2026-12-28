@@ -70,6 +70,18 @@ describe("importClips", () => {
     expect(h.timeline.getState().attachedClipId).toBe("clip-1");
   });
 
+  it("tells the timeline the kind of an audio source (ADR 109)", async () => {
+    const video = imported("/a");
+    const audio = { ...video, probe: { ...video.probe, audioOnly: true } };
+    const factsOf = async (file: ImportMediaResult) => {
+      const h = harness({ "/a": file });
+      const [clip] = await importClips(["/a"], null, h.deps);
+      return h.timeline.getState().sequenceSources[clip.sourceId];
+    };
+    expect(await factsOf(audio)).toMatchObject({ audioOnly: true });
+    expect(await factsOf(video)).not.toHaveProperty("audioOnly");
+  });
+
   it("goes on after a file that fails, and reports the error", async () => {
     const h = harness({ "/a": imported("/a"), "/c": imported("/c") });
     const added = await importClips(["/a", "/broken", "/c"], null, h.deps);

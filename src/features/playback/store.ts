@@ -9,6 +9,7 @@ import { useStore } from "zustand";
 import { createStore, type StoreApi } from "zustand/vanilla";
 import { getSourceRevisionKey, isPositiveRational } from "@/features/media";
 import {
+  audioStepPts,
   audioStepSeconds,
   capAudioStep,
   lastAudioStep,
@@ -22,6 +23,7 @@ import {
   isTickCountString,
   mediaTimeToPts,
   ptsElapsedSeconds,
+  ptsFromBigInt,
   ptsToMediaTime,
   rationalsEqual,
 } from "@/lib/time";
@@ -1625,21 +1627,28 @@ export function createPlaybackStore(
       // paused element that stands at the last request, but after a seek that kept playing
       // (SeekOptions.keepPlaying) the element plays on from it. The first scrub sample of a drag
       // must pause that playback and bring the picture back to the pointer.
+      //
+      // In an audio source, a scrub request is dropped only when the last accepted request was a scrub
+      // request too (ADR 109). Behind an exact seek, the display goes to the start of the step, which
+      // can be in front of the target, and a playback can go on from it and pause later. The player has
+      // no keyframes, so a second seek to one place does no harm. Behind a scrub request, the display
+      // keeps the target, and only play goes on from it.
+      const repeats =
+        scrub && lastAcceptedSeek?.mediaTime === mediaTime && !get().isPlaying;
       if (
-        scrub &&
-        lastAcceptedSeek !== null &&
-        lastAcceptedSeek.mediaTime === mediaTime &&
-        !get().isPlaying
+        repeats &&
+        (lastAcceptedSeek?.scrub === true || attachedSource?.audioOnly !== true)
       ) {
         return false;
       }
 
       lastAcceptedSeek = { mediaTime, scrub };
       pendingSeekDestination = mediaTime;
-      if (!scrub) {
+      if (!scrub || repeats) {
         // Exact seeks record their mediaTime as the baseline for scrub audio, so the first
         // scrub after pointer down measures its direction from pointer-down time and a zero
-        // move makes no sound (ADR 022).
+        // move makes no sound (ADR 022). An accepted repeat of an exact seek is such a move, and a
+        // pause can have removed the baseline of that seek.
         lastScrubAudioTarget = mediaTime;
       }
 
@@ -2517,7 +2526,8 @@ export function createPlaybackStore(
      * An audio source is always on the grid, with its steps as the frames (ADR 109). Its first and
      * its last step are exact. So its clamps and its edge compare steps, and no position of the
      * element. After a segment, the player stands at the Out, which can be the start of the step
-     * behind the one on screen. A step forward goes there, though the position does not change.
+     * behind the one on screen. A step forward goes there, though the position does not change. An
+     * absolute request does not come here: `seekToFrameIndex` seeks to the PTS of the step.
      *
      * An absolute request with `keepPlaying`, while the store plays, never pauses: its seek plays
      * on, and its edge no-op does nothing at all (seekKeepsPlaying). A relative step always
@@ -4151,8 +4161,10 @@ export function createPlaybackStore(
 
         // The position where the element stopped, on the axis of the approximate clock, which
         // the playhead then shows. An element that reports no position keeps the last reading
-        // of that clock.
-        const time = element.currentTime;
+        // of that clock. An audio source stops at the step on screen. Its player can be behind the
+        // start of that step, and at an Out it is in the next one (ADR 109).
+        const step = attachedSource.audioOnly === true ? get().presentedFrame : null;
+        const time = step?.mediaTime ?? element.currentTime;
         const atSeconds =
           typeof time === "number" && Number.isFinite(time) && time >= 0
             ? Math.max(0, time - browserTimelineOriginSeconds)
@@ -4524,12 +4536,15 @@ export function createPlaybackStore(
             : state.runtimeBrowserDurationSeconds;
         // play on an element at its end seeks to the start of the media in WebKit and in
         // Chromium, so the playback would start again from the first frame. The playback stays
-        // paused at the end instead.
+        // paused at the end instead. The player of an audio source has exact positions, and the last
+        // step can be shorter than the tolerance (ADR 109).
+        const tolerance =
+          attachedSource.audioOnly === true ? 0 : NOMINAL_STEP_EDGE_TOLERANCE_SECONDS;
         if (
           duration !== null &&
           typeof start === "number" &&
           Number.isFinite(start) &&
-          start >= duration - NOMINAL_STEP_EDGE_TOLERANCE_SECONDS
+          start >= duration - tolerance
         ) {
           return;
         }
@@ -4843,6 +4858,14 @@ export function createPlaybackStore(
 
         const state = get();
         if (!attachedSource || !attachedElement || !state.isReady) {
+          return;
+        }
+        // The player of an audio source reports each seek, also one to the step on screen. So none
+        // of the rules below is necessary there: the request is a seek to the PTS of the step (ADR
+        // 109).
+        const stepPts = audioStepPts(attachedSource, BigInt(frameIndex));
+        if (stepPts !== null) {
+          get().seekToPts(ptsFromBigInt(stepPts), options);
           return;
         }
         const fps = getNominalFrameRate(attachedSource);
@@ -5304,20 +5327,20 @@ export function createPlaybackStore(
           if (get().playbackStop !== stop) {
             return false;
           }
-          set({
-            playbackStop:
-              lastInferredPts === null
-                ? null
-                : {
-                    phase: "stopped",
-                    inPts: stop.inPts,
-                    outPts: stop.outPts,
-                    restPts: lastInferredPts,
-                    // The player never passes the Out, so no frame needs a seek back.
-                    windowEndSeconds: null,
-                  },
-          });
-          return true;
+          const stopped: PlaybackStop | null =
+            lastInferredPts === null
+              ? null
+              : {
+                  phase: "stopped",
+                  inPts: stop.inPts,
+                  outPts: stop.outPts,
+                  restPts: lastInferredPts,
+                  // The player never passes the Out, so no frame needs a seek back.
+                  windowEndSeconds: null,
+                };
+          set({ playbackStop: stopped });
+          // A listener of this write can have replaced or dropped the stop point too (ADR 074).
+          return get().playbackStop === stopped;
         });
       },
 

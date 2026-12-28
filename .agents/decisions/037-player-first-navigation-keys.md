@@ -4,7 +4,7 @@
 - Date: 2026-10-02
 - Deciders: capric98
 - Amends: ADR 021, ADR 026, ADR 035
-- Amended by: ADR 044, ADR 052
+- Amended by: ADR 044, ADR 052, ADR 109
 
 ## Context
 
@@ -96,7 +96,8 @@ still runs one seek at a time.
   30 s move 30, 150 and 899 frames. A jump by the ADR 028 rule from the time alone would move 149
   frames for 5 s at that rate, and the error would grow with each repeat.
 - Off the grid, the jump seeks to the nearest tick of the target with `seekToPts`. Without a
-  calibration, it uses `seekApproximate`.
+  calibration, it uses `seekApproximate`. (Changed on 2026-12-28: a sequence of several audio clips
+  has no common grid, but the jump goes to a step there, ADR 109.)
 - A target before the first frame takes the plan of Home. A target after the last frame of the
   extent takes the plan of End.
 - Every jump carries `keepPlaying` (ADR 035), also when it takes the plan of Home or End. A jump
@@ -112,8 +113,9 @@ The edit points are the In and the Out of every segment of the active source, an
 each one once. `↑` goes to the latest point strictly before the position, and `↓` goes to the
 earliest point strictly after it. The position is the pending target, or the frame on screen, or
 the approximate clock. On the grid, the points compare by ADR 028 frame index. Off the grid they
-compare by ticks. A point at the position is skipped. The seek is the seek of Go to In and Go to
-Out: it needs a ready calibration, and it pauses.
+compare by ticks. (Changed on 2026-12-28: on a sequence of several audio clips, they compare by the
+steps of their clips, ADR 109.) A point at the position is skipped. The seek is the seek of Go to In
+and Go to Out: it needs a ready calibration, and it pauses.
 
 ### Who keeps `ArrowUp` and `ArrowDown`
 

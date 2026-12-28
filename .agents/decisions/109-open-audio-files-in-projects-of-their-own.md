@@ -3,8 +3,8 @@
 - Status: Accepted
 - Date: 2026-12-27
 - Deciders: capric98
-- Amends: ADR 002, ADR 003, ADR 010, ADR 022, ADR 026, ADR 028, ADR 036, ADR 046, ADR 052, ADR 056,
-  ADR 062, ADR 069, ADR 070, ADR 072, ADR 085, ADR 087, ADR 091
+- Amends: ADR 002, ADR 003, ADR 010, ADR 022, ADR 026, ADR 028, ADR 030, ADR 036, ADR 037, ADR 046,
+  ADR 052, ADR 056, ADR 062, ADR 069, ADR 070, ADR 072, ADR 085, ADR 087, ADR 091
 
 ## Context
 
@@ -145,25 +145,54 @@ frame grid (ADR 022, ADR 028) also hold for an audio source. They apply to the s
 trim, the typed time and the zoom limit. A mark has the PTS that is nearest to its step.
 
 - **The step of a position.** The rule of ADR 028 gives the step that holds a position. Where 10 ms is not a whole
-  number of ticks, the PTS of a step is rounded. That rule then has a margin of one tick. So a seek to a mark shows the
-  step of that mark.
-- **A typed time.** It goes to the last tick whose timecode equals the typed value (ADR 028). The preview then shows the
-  start of the step that holds this tick. So a typed time of 1.005 s shows the step at 1.000 s.
+  number of ticks, the PTS of a step is rounded. That rule then has a margin of one tick, and at least 1 µs. So a seek
+  to a mark shows the step of that mark.
+- **The step on the screen.** A video needs no seek to a target that is on the screen (ADR 026). The player of an audio
+  source can be behind the start of the step on the screen. This occurs at the Out of a segment. It also occurs during a
+  playback, because the player reports a step only once for each animation frame. So these actions seek in each case:
+  Home, End, Go to In, Go to Out, a click on the edge of a segment, a typed time, and a jump in time (ADR 037). One jump
+  does not: a jump forward from the last step does nothing, so a held key does not play this step again and again. A
+  step key and a jump count from the step on the screen.
+- **A typed time.** It goes to the start of the step that holds the last tick with the typed timecode (ADR 028). So a
+  typed time of 1.005 s goes to the step at 1.000 s, and no typed time goes behind the last step. The time 0 goes to the
+  first step, and so does a relative time in front of the start. Without this rule, the time 0 would go to the second
+  clip when the first one is shorter than half a millisecond.
 - **The last step.** The last step of a source is the last frame of the grid (ADR 022). It starts in front of the exact
-  end by more than the margin of ADR 028, and it can be shorter than 10 ms. The margin is 1 µs, or one tick where 10 ms
-  is not a whole number of ticks, for example at 22050 Hz. There, a rest of one tick at the end is no step. It has less
-  than 0.15 ms, and it belongs to the step in front of it. So the playback and an Out at the end of a clip include it.
+  end by more than the margin of ADR 028, and it can be shorter than 10 ms. A source that is not longer than the margin
+  has step 0 only. The margin is 1 µs. Where 10 ms is not a whole number of ticks, for example at 22050 Hz, it is one
+  tick, and at least 1 µs. There, a rest of one tick at the end is no step. It belongs to the step in front of it. So
+  the playback and an Out at the end of a clip include it. When each sample has a tick, this rest has less than 0.15 ms
+  at 7350 Hz or more.
 - **No later step.** No position of a source has a step behind the last one. The end of the source belongs to the last
-  step. A position directly in front of the end does too, where the margin of ADR 028 reaches over the end.
+  step. A position directly in front of the end does too, where the margin of ADR 028 reaches over the end. In a
+  sequence, the end of the last clip belongs to the last step of that clip.
 - **The next clip.** A step key goes to the next clip only from the last step of a clip. From the first step of a clip,
   it goes back to the last step of the clip in front. A video keeps its own test, which has a tolerance of half a frame.
 - **A long tick.** An MP3 in an AVI has a tick of about 26 ms, so most steps of 10 ms have no tick of their own there.
   When a tick is about 5 ms or longer and 10 ms is not a whole number of ticks, each tick is a step. The rate is then
   the number of ticks in one second.
 - **Several clips.** The steps of each clip count from its own start. The length of an audio file is rarely a whole
-  number of steps. So a sequence of several audio clips never has the common rate of ADR 052. A jump, a typed time and
-  End go to a tick, and the preview shows the step that holds it. A trim uses the steps of the clip that has the edge,
-  and the edge stays in that clip (ADR 052).
+  number of steps. So a sequence of several audio clips never has the common rate of ADR 052. It has these rules:
+  - End goes to the last step of the last clip. A typed time behind the end and a jump over the end go there too.
+  - The target time of a jump (ADR 037) decides the clip. It counts from the exact start of the first step, and not
+    from its rounded PTS. Inside the clip of the first step, the jump is a whole number of steps. It stops at the first
+    and at the last step of that clip. So a jump and the same jump back return to the first step, if neither stopped
+    there. In another clip, the jump goes to the step that a click at the target time shows.
+  - The search for the previous and the next edit point (ADR 037) compares the steps of the points with the step of the
+    playhead.
+  - A trim uses the steps of the clip that has the edge, and the edge stays in that clip (ADR 052).
+  - The length of the sequence in ticks and the PTS of its end must each be in the range of a PTS (ADR 002). Otherwise,
+    the sequence does not take the new clip. This can occur for files of some hours with unusual sample rates.
+- **A trim.** The release of a drag writes the PTS of the step that holds the target, and it writes it at once (ADR
+  030). The rule of the steps gives this PTS, and the player reports the same PTS for the step. So the trim waits for no
+  report. The In can go to each step in front of the Out, and the Out to each step behind the In. An Out that is at the
+  exact end of its source when the drag starts can stay there. For this target, the player goes to the last tick. No
+  other Out can go there. The preview of the trim shows the PTS that a release writes, and not the playhead (ADR 030).
+  So it shows the exact end. It also stays at its place when a key moves the playhead during the drag.
+- **The samples of a drag.** The store drops a scrub request at the time of the last request (ADR 022). For an audio
+  source, it does this only when the last request was a scrub request too. When an exact seek ends, the display goes to
+  the start of the step, which can be in front of the target. A playback can also go on from an exact seek and pause
+  later. In both cases, the drag must show its target again. This repeat is a move of zero length, so it makes no sound.
 
 This rate is a rule of the page, and not a fact of the file:
 
@@ -221,7 +250,8 @@ the store, the playback of the sequence and the transport controls work as for a
   The playback does not start again.
 - **Failure.** When a window fails, the preview does what it does for a failed window of ADR 046. When a player
   already got PCM of the source, the preview stops with a notice, and the next seek loads the player again (ADR 039).
-  Otherwise, it shows the panel for a failure.
+  The playhead then stays at the start of the step on the screen, and not at the position of the player. Otherwise, the
+  preview shows the panel for a failure.
 
 ### The PCM windows of the player
 
@@ -333,6 +363,9 @@ rule then starts the job for the new track.
   made this clip the last one.
 - At the junction of two clips, the preview is silent until the next player has its PCM. The export has no such silence
   (ADR 052).
+- Two clips of one file share the player. The rules of the scrub sound (ADR 022) compare times of that file, and not
+  places in the sequence. So when a drag goes from one of these clips to the other, one sample can have the sound of
+  the wrong direction. It has no sound when the two times are equal. This also occurs for a video.
 - In a file with a time base of 1 ms, the preview and the export can differ by 1 ms. The exact end can be up to 1 ms
   from the end of the sound, when the sound does not end at a whole millisecond or when two whole milliseconds agree
   with the timestamps. An export can then have silence of up to 1 ms there, or lose this rest of the sound.

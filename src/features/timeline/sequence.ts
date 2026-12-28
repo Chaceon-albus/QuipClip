@@ -45,6 +45,11 @@ export type SequenceSource = {
   readonly videoEndPts: Pts | null;
   readonly videoDurationTicks: TickCount | null;
   readonly approximateDurationSeconds: number | null;
+  /**
+   * True for an audio source, and absent for a video (ADR 109). A project file does not have the kind, so
+   * it is also absent in the facts of a persisted source.
+   */
+  readonly audioOnly?: boolean;
 };
 
 /** The sources of a sequence, by source ID. */

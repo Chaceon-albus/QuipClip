@@ -93,7 +93,8 @@ function fitsI64(value: bigint): boolean {
 /**
  * Build the virtual axis of a sequence. Null for an empty sequence, for a sequence that
  * `layoutSequence` refuses, for a time base that is not a safe positive rational, and when a
- * virtual value would leave the signed 64-bit range of a PTS (ADR 002).
+ * virtual value would leave the signed 64-bit range of a PTS (ADR 002). Only the end of a video as the
+ * last clip can leave that range.
  *
  * The extent of a clip before the last one sets the start of the next clip. When such an extent
  * is an estimate in microseconds, the time base divides one microsecond too. The extent of the
@@ -196,6 +197,16 @@ export function buildVirtualTimeline(
   // The extent of the last clip only sizes the end of the axis. An estimate too large for a PTS
   // leaves the total unknown and keeps the axis, so a file with a wrong estimate stays editable.
   const totalTicks = lastEnd !== null && fitsI64(origin + lastEnd) ? lastEnd : null;
+  // An audio clip needs its exact end, for its last step and for End (ADR 109). The common time base of
+  // audio files with unusual sample rates can be so fine that this end is no PTS. With a negative start,
+  // the end can be a PTS while the length is too large.
+  if (
+    last !== undefined &&
+    sources.get(last.sourceId)?.audioOnly === true &&
+    (totalTicks === null || !fitsI64(totalTicks))
+  ) {
+    return null;
+  }
   // The time base crosses the interface as a `Rational` of JavaScript numbers.
   const timeBase = { n: Number(unit.n), d: Number(unit.d) };
   if (!Number.isSafeInteger(timeBase.n) || !Number.isSafeInteger(timeBase.d)) {

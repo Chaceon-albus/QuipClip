@@ -1184,6 +1184,7 @@ function copySource(source: SequenceSource): SequenceSource {
     videoEndPts: source.videoEndPts,
     videoDurationTicks: source.videoDurationTicks,
     approximateDurationSeconds: source.approximateDurationSeconds,
+    ...(source.audioOnly === true ? { audioOnly: true } : {}),
   };
 }
 
