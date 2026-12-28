@@ -780,7 +780,7 @@ fn all_answers<T>(
 
 /// Run `program` with `arguments`, and fold the lines of its answer into `found`. The process ends
 /// at once when a line cannot be read or when one of the flags `stops` is set.
-fn read_lines<T: Send + 'static>(
+pub(super) fn read_lines<T: Send + 'static>(
     program: &Path,
     arguments: &[&OsStr],
     time: ReadTime,

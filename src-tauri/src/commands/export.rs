@@ -4621,6 +4621,7 @@ pub(crate) mod tests {
             format_long_name: Some("QuickTime / MOV".to_owned()),
             format_start_time: None,
             format_end_time: None,
+            audio_only: false,
             video_codec: "h264".to_owned(),
             video_profile: Some("High".to_owned()),
             pixel_format: Some("yuv420p".to_owned()),

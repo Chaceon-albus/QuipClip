@@ -114,13 +114,15 @@ mark keeps its place.
 - `videoStreamIndex`, `videoTimeBase`, `videoStartPts`, `videoDurationTicks`, `videoEndPts` and
   `approximateDurationSeconds` describe the time stream. The names stay, because the project file and the requests to
   the backend use them.
-- When ffprobe gives no start, the start is the PTS of the first packet of the time stream.
+- The start is the one that ffprobe gives. For a stream that starts late in a Matroska or an MPEG-TS, ffprobe can give
+  the start of the container (ADR 014). So when the first packet of the time stream has a later PTS, that PTS is the
+  start. It is also the start when ffprobe gives none.
 - The exact end is the end of the last sample that FFmpeg decodes (measurement 5). The import first reads the last
   packets, as for a video (ADR 052). When ffprobe gives no length, as for a WebM from a web page, the import reads the
   packets from the start of the file. Then ffprobe decodes the last 10 s in front of the end of the last packet.
 - A container rounds a timestamp to its time base, so one timestamp alone does not give the end. But frames with no gap
-  between them share one count of samples. The exact end must agree with the timestamp of each of these frames. When a
-  whole tick agrees, it is the exact end. Otherwise, the exact end is the last tick in front of the end.
+  between them share one count of samples. The exact end must agree with the timestamp of each of these frames. The
+  first whole tick that agrees is the exact end. When none agrees, the exact end is the last tick in front of the end.
 - `videoDurationTicks` and `approximateDurationSeconds` are the length from the start to the exact end. The length from
   ffprobe can be wrong (measurement 5).
 - When a read gives no start or no exact end, the import refuses the file. So the ruler, the player and the export know
@@ -260,6 +262,9 @@ The switches of the streams are locked, as for a source with no audio. The dialo
 the video. The output is an `.m4a` or an `.mka` file, as before. The backend refuses a request that writes video from
 an audio source. The loudness measurement (ADR 061) reads the same plan.
 
+A marked place is a PTS in the time base of the time stream. So the export also refuses a source whose file changed to
+the other kind after its import, also after "Export anyway" (ADR 024).
+
 Copy audio keeps the rules of ADR 048. It takes AAC, MP3, AC-3 and Opus from an MP4, a MOV, a Matroska, an MPEG-TS or an
 FLV file. So it is not available for a raw MP3 or AAC file, or for a WAV, a FLAC or an Ogg file.
 
@@ -310,9 +315,12 @@ rule then starts the job for the new track.
   made this clip the last one.
 - At the junction of two clips, the preview is silent until the next player has its PCM. The export has no such silence
   (ADR 052).
-- In a file with a time base of 1 ms, the preview and the export can differ by 1 ms. When the sound does not end at a
-  whole millisecond, the exact end is less than 1 ms from the end of the sound. An export can then have silence of less
-  than 1 ms there, or lose this rest of the sound.
+- In a file with a time base of 1 ms, the preview and the export can differ by 1 ms. The exact end can be up to 1 ms
+  from the end of the sound, when the sound does not end at a whole millisecond or when two whole milliseconds agree
+  with the timestamps. An export can then have silence of up to 1 ms there, or lose this rest of the sound.
+- The exact end counts each frame at the sample rate from the probe, because ffprobe does not give the rate of a
+  frame. A file that was joined from two files can have another rate at its end. The exact end can then be wrong by
+  about 0.1 s or less.
 - Timestamps can disagree with the samples of a file. A sound of the preview can then be about 5 ms from its timestamp.
   In the export, a gap of more than 1 ms at the start of a piece becomes silence. Inside a piece, a gap leaves the
   sound behind it early. The export adds the missing silence only when the sound is more than 0.1 s early (ADR 014,

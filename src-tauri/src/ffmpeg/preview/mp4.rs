@@ -71,9 +71,10 @@ pub struct Facts {
 }
 
 /// The facts about the MP4 or MOV at `path`. A file that takes longer than `wait` gives none. The log
-/// gets one line when the check for a change of the pictures fails.
+/// gets one line when the check for a change of the pictures fails. An audio source has no pictures
+/// and gives none (ADR 109).
 pub fn read_facts(ffmpeg: &Path, path: &Path, probe: &MediaProbe, wait: Duration) -> Facts {
-    if !probe.format_names.iter().any(|name| name == "mov") {
+    if probe.audio_only || !probe.format_names.iter().any(|name| name == "mov") {
         return Facts::default();
     }
     let checks_change = probe.video_codec == "h264" && suits_windows(probe);

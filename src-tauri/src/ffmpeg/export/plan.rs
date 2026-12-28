@@ -1799,6 +1799,7 @@ pub(crate) mod tests {
             format_long_name: None,
             format_start_time: None,
             format_end_time: None,
+            audio_only: false,
             video_codec: "h264".to_owned(),
             video_profile: None,
             pixel_format: None,

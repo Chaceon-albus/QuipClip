@@ -2,6 +2,7 @@
 
 pub mod audio_check;
 pub mod audio_formats;
+mod audio_source;
 pub mod capabilities;
 pub mod export;
 pub mod install;

@@ -233,6 +233,12 @@ where
     // reports is the length of the revision, also while a recorder still writes the file
     // (ADR 058).
     let probe = probe(&executables.ffprobe, &media.path, size).map_err(map_probe_error)?;
+    // The interface does not know an audio source yet (ADR 109), so such a file fails as before.
+    if probe.audio_only {
+        return Err(ImportMediaError::new(
+            ImportMediaErrorCode::FfprobeParseFailed,
+        ));
+    }
     let is_flv = probe.format_names.iter().any(|name| name == "flv");
     // Only an FLV can hold a fingerprint, so a revision with one names an FLV (ADR 072).
     if must_be_flv && !is_flv {
@@ -653,6 +659,29 @@ mod tests {
             serde_json::json!({ "n": 30, "d": 1 })
         );
         assert!(value.get("file_name").is_none());
+    }
+
+    #[test]
+    fn an_audio_source_is_refused_for_now_and_gets_no_grant() {
+        let directory = TestDirectory::new();
+        let media_path = directory.file("song.mp3", b"media");
+        let error = import_media_with(
+            media_path.to_str().unwrap(),
+            None,
+            &directory.path,
+            |_| None,
+            |_, _| Ok(fake_executables(&directory.path)),
+            |_, _, _| {
+                Ok(MediaProbe {
+                    audio_only: true,
+                    ..fake_probe()
+                })
+            },
+            |_| unreachable!(),
+            |_, _, _| unreachable!(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ImportMediaErrorCode::FfprobeParseFailed);
     }
 
     #[test]
@@ -1701,6 +1730,7 @@ mod tests {
             format_long_name: Some("QuickTime / MOV".to_owned()),
             format_start_time: None,
             format_end_time: None,
+            audio_only: false,
             video_codec: "h264".to_owned(),
             video_profile: Some("High".to_owned()),
             pixel_format: Some("yuv420p".to_owned()),

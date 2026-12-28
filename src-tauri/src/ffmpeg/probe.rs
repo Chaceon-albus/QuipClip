@@ -5,6 +5,7 @@ use crate::ffmpeg::audio_check::{RunCheck, SourceCheck};
 use crate::ffmpeg::audio_formats::{
     check_length, FormatFold, FormatFrame, FrameTime, RangeFormats,
 };
+use crate::ffmpeg::audio_source;
 use crate::ffmpeg::capabilities::smoke::{kill_and_reap, read_capped, start_drain};
 use crate::ffmpeg::export::flv_input::{FlvInput, InputSlice};
 use crate::procutil::{self, command_without_console};
@@ -111,6 +112,15 @@ pub struct MediaProbe {
     /// [`Self::audio_end`] reads it, and it is not on the import wire.
     #[serde(skip)]
     pub format_end_time: Option<Rational>,
+    /// True for an audio source (ADR 109): a file with an audio stream and no pictures. A cover image
+    /// does not count as pictures.
+    ///
+    /// Its preferred audio stream then gives the times of the source. So `video_stream_index`,
+    /// `video_time_base`, `video_start_pts`, `video_duration_ticks`, `video_end_pts` and
+    /// `approximate_duration_seconds` describe that stream. The codec is empty, the size is 0 x 0, and
+    /// each other fact of the pictures is absent. The import wire has this field only when it is true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audio_only: bool,
     pub video_codec: String,
     pub video_profile: Option<String>,
     pub pixel_format: Option<String>,
@@ -150,6 +160,9 @@ pub struct MediaProbe {
     /// ([`probe_media_until_canceled`]) leaves it `None` for every file, FLV included, so no
     /// export code reads an end that only some files carry; the export takes the end from the
     /// project.
+    ///
+    /// For an audio source, it is the end of the last sample that the decoder gives
+    /// ([`super::audio_source`]).
     pub video_end_pts: Option<Pts>,
     pub audio: Option<AudioProbe>,
     /// Every audio stream of the file, in the order of the file (ADR 070). `audio` is one of
@@ -429,6 +442,9 @@ pub enum ProbeParseError {
 /// Invalid or incomplete ffprobe data required for source identification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeDataError {
+    /// The file has no pictures. It is no audio source either (ADR 109), because it has no audio stream or
+    /// because it is an FLV. The probe of an export also gives this error for an audio source, as long as
+    /// no project has one ([`probe_media_until_canceled`]).
     MissingVideo,
     MissingField {
         field: &'static str,
@@ -533,13 +549,16 @@ impl From<ProbeDataError> for ProbeParseError {
 }
 
 /// Run the resolved ffprobe executable and normalize its JSON output, within
-/// [`PROBE_TIMEOUT`], and read the end of the video. The import uses this form.
+/// [`PROBE_TIMEOUT`], and read the end of the source. The import uses this form.
 ///
 /// The end of an FLV whose tags the reader can read comes from its tags already
-/// ([`correct_flv_probe`]). Any other file, and an FLV that the tags gave no end, takes it from a
+/// ([`correct_flv_probe`]). Any other video, and an FLV that the tags gave no end, takes it from a
 /// second run that reads the last packets of the video ([`probe_video_end`]). A failure of that
 /// run leaves the end `None` and does not fail the import, as a failed read of an audio start
 /// does not fail an export (ADR 014).
+///
+/// An audio source takes its start, its end and its length from reads of its own
+/// ([`audio_source::take_times`], ADR 109). It needs all of them, so a failure there fails the import.
 pub fn probe_media(ffprobe_path: &Path, media_path: &Path) -> Result<MediaProbe, ProbeError> {
     probe_media_up_to(ffprobe_path, media_path, u64::MAX)
 }
@@ -555,6 +574,10 @@ pub fn probe_media_up_to(
 ) -> Result<MediaProbe, ProbeError> {
     let (mut probe, extent) =
         probe_media_and_flv_extent(ffprobe_path, media_path, PROBE_TIMEOUT, None, size)?;
+    if probe.audio_only {
+        audio_source::take_times(ffprobe_path, media_path, &mut probe)?;
+        return Ok(probe);
+    }
     probe.video_end_pts = extent
         .and_then(|extent| extent.last_video_pts)
         .and_then(|last_ms| flv_video_end(&probe, last_ms))
@@ -568,12 +591,22 @@ pub fn probe_media_up_to(
 /// The re-probe of an export uses this form. The export holds the single export slot while it
 /// prepares, and a cancel must not wait for the whole deadline on a share that stopped
 /// answering.
+///
+/// No project has an audio source yet (ADR 109). So an audio file here replaced a video, and the marks of
+/// the project count the time base of that video. The file fails, as before.
 pub fn probe_media_until_canceled(
     ffprobe_path: &Path,
     media_path: &Path,
     cancel: &AtomicBool,
 ) -> Result<MediaProbe, ProbeError> {
-    probe_media_with(ffprobe_path, media_path, PROBE_TIMEOUT, Some(cancel))
+    let probe = probe_media_with(ffprobe_path, media_path, PROBE_TIMEOUT, Some(cancel))?;
+    if probe.audio_only {
+        return Err(ProbeError::Parse {
+            source: ProbeParseError::Invalid(ProbeDataError::MissingVideo),
+            stderr: Vec::new(),
+        });
+    }
+    Ok(probe)
 }
 
 /// [`probe_media`] with an explicit deadline.
@@ -666,8 +699,8 @@ pub(super) struct ProbeExit {
 
 /// What ffprobe reports about the finished file of an export that writes no video.
 ///
-/// [`MediaProbe`] cannot describe that file: it requires a video stream, and refuses a file
-/// without one as [`ProbeDataError::MissingVideo`]. This type holds only the three facts the
+/// [`MediaProbe`] describes a source. It refuses a file without a usable stream as
+/// [`ProbeDataError::MissingVideo`]. This type holds only the three facts the
 /// success check of `ffmpeg::export::verify` reads, and it requires nothing, so an output with
 /// the wrong streams is reported by that check rather than as a parse failure here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1077,7 +1110,7 @@ fn read_video_tail(
 
 /// The interval of [`read_video_tail`] for `-read_intervals`: from `start` seconds, with the length
 /// [`VIDEO_TAIL_LENGTH_SECONDS`]. `None` when `start` cannot be written as a decimal.
-fn video_tail_interval(start: Rational) -> Option<String> {
+pub(super) fn video_tail_interval(start: Rational) -> Option<String> {
     let start = format_seconds(start, 6)?;
     Some(format!("{start}%+{VIDEO_TAIL_LENGTH_SECONDS}"))
 }
@@ -1099,7 +1132,7 @@ fn video_start_seconds(probe: &MediaProbe) -> Option<Rational> {
 /// packet. This is a seek target, not a timestamp of the edit, so the float of the approximate
 /// duration may decide it: only its whole seconds enter, and the rest of the arithmetic is exact.
 /// `None` when the approximate duration is unknown.
-fn video_tail_start(
+pub(super) fn video_tail_start(
     format_start_time: Option<Rational>,
     video_start: Option<Rational>,
     approximate_duration_seconds: Option<f64>,
@@ -1119,7 +1152,7 @@ fn video_tail_start(
 
 /// The start of the second read of [`probe_video_end`]: the container start, else the exact
 /// start of the video, else 0, and not below 0.
-fn video_tail_restart(
+pub(super) fn video_tail_restart(
     format_start_time: Option<Rational>,
     video_start: Option<Rational>,
 ) -> Option<Rational> {
@@ -2850,52 +2883,59 @@ struct RawFormat {
 
 fn normalize(raw: RawProbe) -> Result<MediaProbe, ProbeDataError> {
     let format = raw.format.as_ref();
-    let video = preferred_stream(&raw.streams, "video", |stream| {
-        stream.disposition.attached_pic == 0
-    })
-    .ok_or(ProbeDataError::MissingVideo)?;
-    let audio = preferred_stream(&raw.streams, "audio", |_| true);
-
-    let format_name = required_text(
-        format.and_then(|value| value.format_name.as_deref()),
-        "format.format_name",
-    )?;
-    let video_codec =
-        required_text(video.codec_name.as_deref(), "streams.video.codec_name")?.to_owned();
-    let width = required_json_integer(video.width.as_ref(), "streams.video.width")?;
-    let height = required_json_integer(video.height.as_ref(), "streams.video.height")?;
-    if width <= 0 || height <= 0 || width > i128::from(u32::MAX) || height > i128::from(u32::MAX) {
-        return Err(ProbeDataError::InvalidDimensions { width, height });
-    }
-
-    let stream_index = required_json_integer(video.index.as_ref(), "streams.video.index")?;
-    let video_stream_index =
-        u32::try_from(stream_index).map_err(|_| ProbeDataError::InvalidInteger {
-            field: "streams.video.index",
-            value: stream_index.to_string(),
-        })?;
-    let time_base_text = required_text(video.time_base.as_deref(), "streams.video.time_base")?;
-    let video_time_base = Rational::from_ffprobe(time_base_text)
-        .filter(|value| value.num() > 0)
-        .ok_or_else(|| ProbeDataError::InvalidTimeBase {
-            value: time_base_text.to_owned(),
-        })?;
-
-    let format_names: Vec<String> = format_name
+    let format_names: Vec<String> = format
+        .and_then(|value| value.format_name.as_deref())
+        .unwrap_or_default()
         .split(',')
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .collect();
     let has_format = |wanted: &str| format_names.iter().any(|name| name == wanted);
+
+    let video = preferred_stream(&raw.streams, "video", |stream| {
+        stream.disposition.attached_pic == 0
+    });
+    let audio = preferred_stream(&raw.streams, "audio", |_| true);
+    // The stream that gives the times of the source: the video, or the preferred audio stream of a
+    // file with no pictures (ADR 109). The reader of an FLV finds each place at a video keyframe (ADR
+    // 046), so an FLV needs a video. An error names the fields of the video in each case.
+    let times = video
+        .or_else(|| audio.filter(|_| !has_format("flv")))
+        .ok_or(ProbeDataError::MissingVideo)?;
+    required_text(
+        format.and_then(|value| value.format_name.as_deref()),
+        "format.format_name",
+    )?;
+    let mut pictures = video
+        .map(normalize_pictures)
+        .transpose()?
+        .unwrap_or_default();
+    if has_format("flv") {
+        pictures.avg_frame_rate = flv_average_rate(pictures.avg_frame_rate, pictures.r_frame_rate);
+    }
+
+    let stream_index = required_json_integer(times.index.as_ref(), "streams.video.index")?;
+    let video_stream_index =
+        u32::try_from(stream_index).map_err(|_| ProbeDataError::InvalidInteger {
+            field: "streams.video.index",
+            value: stream_index.to_string(),
+        })?;
+    let time_base_text = required_text(times.time_base.as_deref(), "streams.video.time_base")?;
+    let video_time_base = Rational::from_ffprobe(time_base_text)
+        .filter(|value| value.num() > 0)
+        .ok_or_else(|| ProbeDataError::InvalidTimeBase {
+            value: time_base_text.to_owned(),
+        })?;
+
     let video_start_pts =
-        parse_optional_i64_value(video.start_pts.as_ref(), "streams.video.start_pts")?
+        parse_optional_i64_value(times.start_pts.as_ref(), "streams.video.start_pts")?
             .map(Pts::new);
     let video_start = video_start_pts
         .and_then(|pts| pts_seconds(pts, video_time_base))
         .map(Rational::to_f64)
         .or_else(|| {
-            video
+            times
                 .start_time
                 .as_deref()
                 .and_then(|text| text.trim().parse::<f64>().ok())
@@ -2906,40 +2946,80 @@ fn normalize(raw: RawProbe) -> Result<MediaProbe, ProbeDataError> {
     let format_end_time = parse_decimal_seconds(format.and_then(|value| value.duration.as_deref()))
         .and_then(|length| length.add(format_start_time.unwrap_or_else(zero_seconds)));
     let approximate_duration_seconds = approximate_duration(
-        video.duration.as_deref(),
+        times.duration.as_deref(),
         format.and_then(|value| value.duration.as_deref()),
         video_start,
         format_start_time.map(Rational::to_f64),
         has_format("matroska") || has_format("flv"),
     );
-    let r_frame_rate = optional_positive_rational(video.r_frame_rate.as_deref());
-    let mut avg_frame_rate = optional_positive_rational(video.avg_frame_rate.as_deref());
-    if has_format("flv") {
-        avg_frame_rate = flv_average_rate(avg_frame_rate, r_frame_rate);
-    }
+    let video_duration_ticks =
+        parse_optional_i64_value(times.duration_ts.as_ref(), "streams.video.duration_ts")?
+            .and_then(TickCount::new);
 
     Ok(MediaProbe {
         format_names,
         format_long_name: format.and_then(|value| value.format_long_name.clone()),
         format_start_time,
         format_end_time,
-        video_codec,
-        video_profile: video.profile.clone(),
+        audio_only: video.is_none(),
+        video_codec: pictures.codec,
+        video_profile: pictures.profile,
+        pixel_format: pictures.pixel_format,
+        bit_depth: pictures.bit_depth,
+        width: pictures.width,
+        height: pictures.height,
+        video_stream_index,
+        video_time_base,
+        video_start_pts,
+        video_duration_ticks,
+        approximate_duration_seconds,
+        avg_frame_rate: pictures.avg_frame_rate,
+        r_frame_rate: pictures.r_frame_rate,
+        reported_frame_count: pictures.reported_frame_count,
+        sample_aspect_ratio: pictures.sample_aspect_ratio,
+        rotation: pictures.rotation,
+        has_display_matrix: pictures.has_display_matrix,
+        // The first run reads no packet at the end. `probe_media` and the FLV correction set it.
+        video_end_pts: None,
+        audio: audio.map(normalize_audio).transpose()?,
+        audio_streams: list_audio_streams(&raw.streams),
+        audio_stream_probes: probe_audio_streams(&raw.streams),
+    })
+}
+
+/// What a video stream tells about its pictures. An audio source has the default values (ADR 109).
+#[derive(Default)]
+struct Pictures {
+    codec: String,
+    profile: Option<String>,
+    pixel_format: Option<String>,
+    bit_depth: Option<u32>,
+    width: u32,
+    height: u32,
+    avg_frame_rate: Option<Rational>,
+    r_frame_rate: Option<Rational>,
+    reported_frame_count: Option<FrameCount>,
+    sample_aspect_ratio: Option<Rational>,
+    rotation: u16,
+    has_display_matrix: bool,
+}
+
+fn normalize_pictures(video: &RawStream) -> Result<Pictures, ProbeDataError> {
+    let codec = required_text(video.codec_name.as_deref(), "streams.video.codec_name")?.to_owned();
+    let width = required_json_integer(video.width.as_ref(), "streams.video.width")?;
+    let height = required_json_integer(video.height.as_ref(), "streams.video.height")?;
+    if width <= 0 || height <= 0 || width > i128::from(u32::MAX) || height > i128::from(u32::MAX) {
+        return Err(ProbeDataError::InvalidDimensions { width, height });
+    }
+    Ok(Pictures {
+        codec,
+        profile: video.profile.clone(),
         pixel_format: video.pix_fmt.clone(),
         bit_depth: parse_bit_depth(video)?,
         width: width as u32,
         height: height as u32,
-        video_stream_index,
-        video_time_base,
-        video_start_pts,
-        video_duration_ticks: parse_optional_i64_value(
-            video.duration_ts.as_ref(),
-            "streams.video.duration_ts",
-        )?
-        .and_then(TickCount::new),
-        approximate_duration_seconds,
-        avg_frame_rate,
-        r_frame_rate,
+        avg_frame_rate: optional_positive_rational(video.avg_frame_rate.as_deref()),
+        r_frame_rate: optional_positive_rational(video.r_frame_rate.as_deref()),
         reported_frame_count: parse_optional_text_i64(
             video.nb_frames.as_deref(),
             "streams.video.nb_frames",
@@ -2948,11 +3028,6 @@ fn normalize(raw: RawProbe) -> Result<MediaProbe, ProbeDataError> {
         sample_aspect_ratio: parse_sample_aspect_ratio(video.sample_aspect_ratio.as_deref()),
         rotation: display_rotation(video),
         has_display_matrix: has_display_matrix(video),
-        // The first run reads no packet at the end. `probe_media` and the FLV correction set it.
-        video_end_pts: None,
-        audio: audio.map(normalize_audio).transpose()?,
-        audio_streams: list_audio_streams(&raw.streams),
-        audio_stream_probes: probe_audio_streams(&raw.streams),
     })
 }
 
@@ -3991,6 +4066,84 @@ mod tests {
         let probe = parse_value(value).unwrap();
         assert_eq!(probe.video_stream_index, 2);
         assert_eq!(probe.audio.as_ref().unwrap().sample_rate, Some(48_000));
+    }
+
+    /// The answer of ffprobe for a file with a cover image and two audio tracks. The preferred one is an
+    /// MP3.
+    fn audio_source() -> Value {
+        serde_json::json!({
+            "streams": [
+                {
+                    "index": 0, "codec_type": "video", "codec_name": "mjpeg", "width": 600,
+                    "height": 600, "time_base": "1/90000", "start_pts": 0, "avg_frame_rate": "0/0",
+                    "r_frame_rate": "90000/1", "disposition": {"default": 0, "attached_pic": 1}
+                },
+                {
+                    "index": 1, "codec_type": "audio", "codec_name": "aac", "sample_rate": "48000",
+                    "channels": 1, "time_base": "1/48000", "start_pts": 0, "duration_ts": 96000,
+                    "duration": "2.000000", "disposition": {"default": 0, "attached_pic": 0}
+                },
+                {
+                    "index": 2, "codec_type": "audio", "codec_name": "mp3", "sample_rate": "44100",
+                    "channels": 2, "time_base": "1/14112000", "start_pts": 353600,
+                    "start_time": "0.025057", "duration_ts": 28224000, "duration": "2.000000",
+                    "nb_frames": "78", "disposition": {"default": 1, "attached_pic": 0}
+                }
+            ],
+            "format": {"format_name": "matroska,webm", "start_time": "0.000000", "duration": "2.1"}
+        })
+    }
+
+    #[test]
+    fn an_audio_source_has_the_times_of_its_preferred_audio_stream_and_no_pictures() {
+        let probe = parse_value(audio_source()).unwrap();
+        assert!(probe.audio_only);
+        assert_eq!(probe.video_stream_index, 2);
+        assert_eq!(probe.video_time_base, Rational::new(1, 14_112_000).unwrap());
+        assert_eq!(probe.video_start_pts, Some(Pts::new(353_600)));
+        assert_eq!(probe.video_duration_ticks, TickCount::new(28_224_000));
+        assert_eq!(probe.approximate_duration_seconds, Some(2.0));
+        assert_eq!(probe.audio.as_ref().unwrap().index, 2);
+        assert_eq!(probe.audio_streams.len(), 2);
+        // The cover image gives nothing, and the packets of the audio are not frames.
+        assert_eq!((probe.width, probe.height), (0, 0));
+        assert_eq!(probe.video_codec, "");
+        assert_eq!((probe.avg_frame_rate, probe.r_frame_rate), (None, None));
+        assert_eq!(probe.reported_frame_count, None);
+        // The field is on the wire only for an audio source.
+        let wire = serde_json::to_value(&probe).unwrap();
+        assert_eq!(wire["audioOnly"], true);
+        let video = serde_json::to_value(parse_value(base_probe()).unwrap()).unwrap();
+        assert!(video.get("audioOnly").is_none());
+        assert!(!parse_value(base_probe()).unwrap().audio_only);
+    }
+
+    #[test]
+    fn a_file_with_no_pictures_needs_an_audio_stream_and_a_container_other_than_flv() {
+        let refused = |value: Value| {
+            matches!(
+                parse_value(value),
+                Err(ProbeParseError::Invalid(ProbeDataError::MissingVideo))
+            )
+        };
+        let mut flv = audio_source();
+        flv["format"]["format_name"] = serde_json::json!("flv");
+        assert!(refused(flv));
+        let mut cover_alone = audio_source();
+        cover_alone["streams"].as_array_mut().unwrap().truncate(1);
+        assert!(refused(cover_alone));
+        let mut without_streams = audio_source();
+        without_streams["streams"] = serde_json::json!([]);
+        assert!(refused(without_streams));
+        // The time stream of an audio source needs a time base too.
+        let mut without_time_base = audio_source();
+        without_time_base["streams"][2]["time_base"] = serde_json::json!("0/1");
+        assert!(matches!(
+            parse_value(without_time_base),
+            Err(ProbeParseError::Invalid(
+                ProbeDataError::InvalidTimeBase { .. }
+            ))
+        ));
     }
 
     #[test]
@@ -7615,6 +7768,276 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let reprobe = probe_media_until_canceled(&ffprobe, &path, &cancel).unwrap();
         assert_eq!(reprobe.video_end_pts, None);
+    }
+
+    /// What a fake ffprobe answers for the audio source of [`audio_source`].
+    #[cfg(unix)]
+    struct AudioAnswers {
+        /// The start PTS that the first run gives.
+        start: Option<i64>,
+        /// The first packet, as JSON.
+        first: &'static str,
+        /// The packets from the place that the estimate of the length gives.
+        near: &'static str,
+        /// The packets from the start of the file.
+        all: &'static str,
+        /// The decoded frames.
+        frames: &'static str,
+        /// The length that ffprobe estimates, in seconds.
+        length: Option<&'static str>,
+    }
+
+    #[cfg(unix)]
+    impl Default for AudioAnswers {
+        fn default() -> Self {
+            Self {
+                start: None,
+                first: r#"{"packets":[{"pts":1105}],"streams":[{"time_base":"1/14112000"}]}"#,
+                near: "pts=282240000|duration=368640",
+                all: "pts=1105|duration=368640\npts=282240000|duration=368640",
+                frames: "pts=282240000|best_effort_timestamp=282240000|nb_samples=441",
+                length: Some("40.0"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl AudioAnswers {
+        /// The answer of the import probe, and the value of `-read_intervals` of each read after the
+        /// first run.
+        fn probe(&self) -> (Result<MediaProbe, ProbeError>, Vec<String>) {
+            let mut answer = audio_source();
+            let stream = answer["streams"][2].as_object_mut().unwrap();
+            stream.insert("start_pts".into(), serde_json::json!(self.start));
+            stream.remove("duration_ts");
+            stream.remove("duration");
+            let format = answer["format"].as_object_mut().unwrap();
+            format.insert("duration".into(), serde_json::json!(self.length));
+            let Self {
+                first,
+                near,
+                all,
+                frames,
+                ..
+            } = self;
+            let (directory, program) = fake_ffprobe(&format!(
+                "#!/bin/sh\n\
+                 while [ \"$#\" -gt 0 ]; do\n\
+                 [ \"$1\" = -read_intervals ] && interval=$2\n\
+                 [ \"$1\" = -show_entries ] && entries=$2\n\
+                 shift\n\
+                 done\n\
+                 [ -n \"$interval\" ] && echo \"$interval\" >> \"$0.log\"\n\
+                 case \"$interval $entries\" in\n\
+                 '%+#1 '*) answer='{first}' ;;\n\
+                 '0.000000%+'*' packet='*) answer='{all}' ;;\n\
+                 *' packet='*) answer='{near}' ;;\n\
+                 *' frame='*) answer='{frames}' ;;\n\
+                 *) answer='{answer}' ;;\n\
+                 esac\n\
+                 [ \"$answer\" = fail ] && exit 1\n\
+                 printf '%s\\n' \"$answer\"\n"
+            ));
+            let probe = probe_media(&program, &directory.path.join("source.mka"));
+            let log = std::fs::read_to_string(directory.path.join("fake-ffprobe.log")).unwrap();
+            (probe, log.lines().map(str::to_owned).collect())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_audio_source_takes_its_start_and_its_exact_end_from_reads_of_its_own() {
+        let end = 282_240_000 + 441 * 320;
+        let has_the_times = |probe: &MediaProbe| {
+            assert_eq!(probe.video_start_pts, Some(Pts::new(1105)));
+            assert_eq!(probe.video_end_pts, Some(Pts::new(end)));
+            // The length is the one up to the exact end, and not the one that ffprobe reported.
+            assert_eq!(probe.video_duration_ticks, TickCount::new(end - 1105));
+            let seconds = probe.approximate_duration_seconds.unwrap();
+            assert!((seconds - (end - 1105) as f64 / 14_112_000.0).abs() < 1e-12);
+        };
+        // The estimate of the end is 40 s, and the length from the start less than that. The end of the
+        // last packet is 20.026122 s. The decode starts 10 s in front of it.
+        let (probe, reads) = AudioAnswers::default().probe();
+        has_the_times(&probe.unwrap());
+        let to_the_end = "%+1000000000";
+        assert_eq!(
+            reads,
+            [
+                "%+#1".to_owned(),
+                format!("29.000000{to_the_end}"),
+                format!("10.026122{to_the_end}"),
+            ]
+        );
+
+        // The estimate lies behind the end of the file, and ffprobe lists no packet there.
+        let (probe, reads) = AudioAnswers {
+            near: "",
+            ..AudioAnswers::default()
+        }
+        .probe();
+        has_the_times(&probe.unwrap());
+        assert_eq!(reads[2], format!("0.000000{to_the_end}"));
+
+        // ffprobe gives no length.
+        let (probe, reads) = AudioAnswers {
+            length: None,
+            ..AudioAnswers::default()
+        }
+        .probe();
+        has_the_times(&probe.unwrap());
+        assert_eq!(reads[1], format!("0.000000{to_the_end}"));
+
+        // The first run gives the start of the container for a stream that starts later.
+        let (probe, _) = AudioAnswers {
+            start: Some(0),
+            ..AudioAnswers::default()
+        }
+        .probe();
+        has_the_times(&probe.unwrap());
+        // It leaves out the samples that the encoder added in front of the sound, and the first packet has
+        // them.
+        let (probe, _) = AudioAnswers {
+            start: Some(353_600),
+            ..AudioAnswers::default()
+        }
+        .probe();
+        assert_eq!(probe.unwrap().video_start_pts, Some(Pts::new(353_600)));
+
+        // A file that is shorter than 10 s decodes from its start.
+        let (probe, reads) = AudioAnswers {
+            all: "pts=14112000|duration=368640",
+            frames: "pts=14112000|nb_samples=1152",
+            length: Some("1.02"),
+            ..AudioAnswers::default()
+        }
+        .probe();
+        assert_eq!(probe.unwrap().video_end_pts, Some(Pts::new(14_480_640)));
+        assert_eq!(reads.last().unwrap(), &format!("0.000000{to_the_end}"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_audio_source_without_a_start_or_an_exact_end_is_refused() {
+        let missing = |answers: AudioAnswers| match answers.probe().0 {
+            Err(ProbeError::Parse {
+                source: ProbeParseError::Invalid(ProbeDataError::MissingField { field }),
+                ..
+            }) => field,
+            other => panic!("{other:?}"),
+        };
+        for first in [
+            r#"{"packets":[{"pts":"N/A"}],"streams":[{"time_base":"1/14112000"}]}"#,
+            r#"{"packets":[],"streams":[{"time_base":"1/14112000"}]}"#,
+        ] {
+            let answers = AudioAnswers {
+                first,
+                ..AudioAnswers::default()
+            };
+            assert_eq!(missing(answers), "streams.audio.start_pts");
+        }
+        for answers in [
+            AudioAnswers {
+                near: "",
+                all: "",
+                ..AudioAnswers::default()
+            },
+            // The decoder gives no frame, or the last one lies in front of the start.
+            AudioAnswers {
+                frames: "",
+                ..AudioAnswers::default()
+            },
+            AudioAnswers {
+                frames: "pts=0|nb_samples=1",
+                ..AudioAnswers::default()
+            },
+        ] {
+            assert_eq!(missing(answers), "streams.audio.end_pts");
+        }
+        // A read that fails is not an unknown end, as it is for a video.
+        for answers in [
+            AudioAnswers {
+                near: "fail",
+                ..AudioAnswers::default()
+            },
+            AudioAnswers {
+                frames: "fail",
+                ..AudioAnswers::default()
+            },
+        ] {
+            assert!(matches!(
+                answers.probe().0,
+                Err(ProbeError::ProcessFailed { code: Some(1), .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn the_import_probe_reads_the_start_and_the_end_of_real_audio_files() {
+        let Some((ffmpeg, ffprobe)) = real_tools() else {
+            return;
+        };
+        let dir = crate::flv::test_support::TestDirectory::new();
+        let sound = |name: &str, seconds: u32, arguments: &[&str]| {
+            let source = format!("anoisesrc=r=48000:d={seconds}:a=0.5:seed=1");
+            let path = dir.path.join(name);
+            let input = ["-f", "lavfi", "-i", &source];
+            run_real_ffmpeg(&ffmpeg, &[&input[..], arguments].concat(), &path);
+            path
+        };
+        // ffprobe estimates the length of a raw AAC file from the bitrate of its first packets.
+        let mut raw = std::fs::read(sound("low.aac", 5, &["-b:a", "32k"])).unwrap();
+        raw.extend(std::fs::read(sound("high.aac", 20, &["-b:a", "128k"])).unwrap());
+        let joined = dir.path.join("sound.aac");
+        std::fs::write(&joined, raw).unwrap();
+        let estimate = probe_media_within(&ffprobe, &joined, PROBE_TIMEOUT).unwrap();
+        assert!(estimate.approximate_duration_seconds.unwrap() > 50.0);
+
+        let aac = ["-c:a", "aac"];
+        let shifted = [&aac[..], &["-output_ts_offset", "1000"]].concat();
+        // The file has no length, like one that a web page recorded.
+        let live = [&aac[..], &["-live", "1"]].concat();
+        // The second track is the preferred one, and it starts 12 s behind the first one. ffprobe gives
+        // the start of the file for it.
+        let late = ["-itsoffset", "12", "-f", "lavfi", "-i"];
+        let tracks = ["-map", "0:a", "-map", "1:a", "-c:a", "flac"];
+        let preferred = ["-disposition:a:0", "0", "-disposition:a:1", "default"];
+        let late = [&late[..], &["anoisesrc=r=48000:d=5"], &tracks, &preferred].concat();
+        // Each other file has 25 s of sound. The encoder of AAC adds 1024 samples in front of it, and it
+        // fills the last packet. An MP4 and a Matroska file tell the decoder to remove both parts, but a
+        // raw file and an MPEG-TS do not. The muxer of the MPEG-TS sets the start of the sound to 1.4 s.
+        let ts = 90_000 * 10_014 / 10 - 1920;
+        for (path, rate, start, end) in [
+            (joined, 28_224_000, 0, (236 + 939) * 1024 * 588),
+            (sound("sound.wav", 25, &[]), 48_000, 0, 1_200_000),
+            (sound("sound.m4a", 25, &aac), 48_000, 0, 1_200_000),
+            (sound("sound.mka", 25, &live), 1000, 0, 25_000),
+            (
+                sound("sound.ts", 25, &shifted),
+                90_000,
+                ts,
+                ts + 1173 * 1920,
+            ),
+            (sound("late.mka", 17, &late), 1000, 12_000, 17_000),
+        ] {
+            let probe = probe_media(&ffprobe, &path).unwrap();
+            assert!(probe.audio_only, "{path:?}");
+            assert_eq!(probe.video_time_base, Rational::new(1, rate).unwrap());
+            assert_eq!(probe.video_start_pts, Some(Pts::new(start)), "{path:?}");
+            assert_eq!(probe.video_end_pts, Some(Pts::new(end)), "{path:?}");
+            assert_eq!(probe.video_duration_ticks, TickCount::new(end - start));
+            let seconds = probe.approximate_duration_seconds.unwrap();
+            assert!((seconds - (end - start) as f64 / rate as f64).abs() < 1e-9);
+            // No project has an audio source yet, so the probe of an export refuses it.
+            let cancel = AtomicBool::new(false);
+            assert!(matches!(
+                probe_media_until_canceled(&ffprobe, &path, &cancel),
+                Err(ProbeError::Parse {
+                    source: ProbeParseError::Invalid(ProbeDataError::MissingVideo),
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]
