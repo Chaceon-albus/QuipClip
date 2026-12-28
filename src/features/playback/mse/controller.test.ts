@@ -2132,6 +2132,79 @@ describe("createMseController", () => {
       expect(controller.frameStarts()).toHaveLength(50);
     });
 
+    describe("the last frame of the file", () => {
+      /** Pictures 1000 to 1004. The last one in decode order is 1003. */
+      const END_PICTURES = pictures(998, [1000, 1004, 1002, 1001, 1003], true);
+
+      it("is known from the end of the last window until a seek drops the data", () => {
+        const { last, buffer, controller, element, windows } = playing(
+          0,
+          40,
+          {},
+          { gop: 10 },
+        );
+        last().send(END_PICTURES);
+        last().end({ reachedEnd: true });
+        // The append of the last pictures still runs.
+        expect(controller.lastFrameStart()).toBeNull();
+        buffer().drain();
+        expect(controller.lastFrameStart()).toBeCloseTo(1004 / 25, 9);
+        // A remove behind the position and a seek into the data keep it.
+        element.play(39);
+        buffer().drain();
+        expect(buffer().removed).toEqual([[0, 10]]);
+        element.seek(39.9);
+        expect(controller.lastFrameStart()).toBeCloseTo(1004 / 25, 9);
+
+        element.seek(5);
+        expect(windows).toHaveLength(2);
+        expect(controller.lastFrameStart()).toBeNull();
+        last().send(concat(init(), media(0, 40, { gop: 10 }), END_PICTURES));
+        buffer().drain();
+        expect(controller.lastFrameStart()).toBeNull();
+        last().end({ reachedEnd: true });
+        buffer().drain();
+        expect(controller.lastFrameStart()).toBeCloseTo(1004 / 25, 9);
+      });
+
+      it("is known when the audio ends 10 s before the video, where the frame list ends early", () => {
+        const { last, buffer, controller } = playing(0, 40);
+        last().send(media(40, 10, { audio: false }));
+        last().end({ reachedEnd: true });
+        buffer().drain();
+        const starts = controller.frameStarts();
+        expect(starts[starts.length - 1]).toBeLessThan(42);
+        expect(controller.lastFrameStart()).toBeCloseTo(49.96, 9);
+      });
+
+      it.each([
+        ["in front of a keyframe", { next: { offset: 9, ptsMs: 40200 } }],
+        ["with no report of its writer", {}],
+      ])("is not known at the end of an FLV window %s", (_name, end) => {
+        const { last, buffer, controller } = playing(0, 40);
+        last().send(END_PICTURES);
+        last().end(end);
+        buffer().drain();
+        expect(controller.lastFrameStart()).toBeNull();
+      });
+
+      it.each([
+        ["a fragment did not parse", damagedFragment(), {}],
+        ["the timestamps decrease", new Uint8Array(), { nonMonotonic: true }],
+      ])("is not known when %s", (_name, damage, end) => {
+        const { last, buffer, controller, element, windows } = playing(0, 30);
+        last().send(damage);
+        last().end({ next: { offset: 9, ptsMs: 40000 }, ...end });
+        buffer().drain();
+        element.play(15);
+        expect(windows).toHaveLength(2);
+        last().send(concat(init(), media(30, 2)));
+        last().end({ reachedEnd: true });
+        buffer().drain();
+        expect(controller.lastFrameStart()).toBeNull();
+      });
+    });
+
     it("forgets the frames of the data that the browser removed on its own", () => {
       const { buffer, last, element, controller } = playing(0, 30);
       element.play(25);
@@ -2581,7 +2654,7 @@ describe("createMseController", () => {
     });
 
     it("ends the stream when a window ends early near the end of the file", async () => {
-      const { mediaSource, buffer, last } = setup({
+      const { mediaSource, buffer, last, controller } = setup({
         source: { container: "matroska", durationSeconds: 42 },
       });
       mediaSource.open();
@@ -2591,10 +2664,11 @@ describe("createMseController", () => {
       last().end();
       buffer().drain();
       expect(mediaSource.ends).toBe(1);
+      expect(controller.lastFrameStart()).toBeCloseTo(41.96, 9);
     });
 
     it("goes on after an early end in the middle of the file", async () => {
-      const { mediaSource, buffer, last, windows, element } = setup({
+      const { mediaSource, buffer, last, windows, element, controller } = setup({
         source: { container: "matroska" },
       });
       mediaSource.open();
@@ -2604,6 +2678,7 @@ describe("createMseController", () => {
       last().end();
       buffer().drain();
       expect(mediaSource.ends).toBe(0);
+      expect(controller.lastFrameStart()).toBeNull();
       element.play(20);
       expect(windows[1]?.request.start).toEqual({ kind: "time", seconds: 52 });
     });

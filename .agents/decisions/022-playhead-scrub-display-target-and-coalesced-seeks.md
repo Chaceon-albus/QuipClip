@@ -96,6 +96,21 @@ The store clears the field when the seek settles:
   less than one interval after a frame start, so the late callback of the frame before a
   stored PTS would clear the field.
 
+  (Added on 2026-12-28.) The last frame of the file also holds each later position, on the grid
+  or off it, because no frame follows it. The store knows that frame only for a source that
+  plays through a `MediaSource` (ADR 046). There, the controller appends the frames. When the
+  appended data reaches the end of the file, the controller knows the start of the last frame
+  (`lastFrameStart`). It forgets this start when a seek drops the data. It does not know it when
+  it does not know the frames, as after a `moof` that did not parse. The rule needs this start,
+  and the time of the frame must equal it to within 2 µs. The end of the video from the import
+  (`videoEndPts`, ADR 052) is not enough. A frame before the last one can start less than one
+  nominal interval in front of that end. The rule still needs a nominal rate and a tick of more
+  than 4 µs. Before this change, Mark In and Mark Out could stay disabled there when the seek
+  brought no frame callback. A test page in WKWebView showed this on an FLV with no audio, for a
+  frame step and for End from the last frame. Other parts of this decision and of ADR 026 say
+  that a target stays inside the last frame or behind it, or that this frame does not come back.
+  A last frame that the store knows is the exception.
+
   (Added on 2026-10-02.) The `seeked` event can also restore the frame on screen. A seek
   that lands on the frame on screen may bring no frame callback, and every seek sets
   `presentedFrame` to null. Mark In, Mark Out and Split then stayed disabled until the next
@@ -332,7 +347,8 @@ These parts stay on the grid, for a later decision:
   grid, the test needs a position less than one tick after the frame start, so it fails. When
   the frame callback arrives during the seek, the display target can then stay set until the
   next callback. Mark In and Mark Out read the frame on screen, so they stay available. Go to In,
-  Go to Out and End can then seek again onto the frame on screen.
+  Go to Out and End can then seek again onto the frame on screen. (Added on 2026-12-28.) The last
+  frame of the file is the exception (the `seeked` rule above).
 - A video `traf` with no `tfhd` or no `tfdt` gives no fragment and no frame times. A step can
   then pass over its frames. The windows of FFmpeg always hold both boxes.
 

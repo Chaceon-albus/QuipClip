@@ -126,7 +126,7 @@ function setup(repairsLateSeeks = true) {
     createController: (element, source, events) => {
       const destroy = vi.fn();
       controllers.push({ element, source, events, destroy });
-      return { destroy, frameStarts: () => [1, 1.05] };
+      return { destroy, frameStarts: () => [1, 1.05], lastFrameStart: () => 1.05 };
     },
     createCue: (source, gain) => {
       void source;
@@ -207,10 +207,11 @@ describe("createMediaSourceOwner", () => {
     const [key, given, table] = store.syncFrameTable.mock.calls[0] as [
       string,
       HTMLVideoElement,
-      { frameStarts: () => readonly number[] },
+      { frameStarts: () => readonly number[]; lastFrameStart: () => number | null },
     ];
     expect([key, given]).toEqual(["live", element]);
     expect(table.frameStarts()).toEqual([1, 1.05]);
+    expect(table.lastFrameStart()).toBe(1.05);
 
     owner.detach(element);
     expect(store.syncFrameTable).toHaveBeenLastCalledWith("live", element, null);
@@ -624,7 +625,7 @@ describe("the seek over a gap, with the playback store", () => {
     const owner = createMediaSourceOwner({
       createController: (_element, _source, events) => {
         controllers.push(events);
-        return { destroy: vi.fn(), frameStarts: () => [] };
+        return { destroy: vi.fn(), frameStarts: () => [], lastFrameStart: () => null };
       },
       createCue: () => fakeCue(),
       setScrubCue: vi.fn(),

@@ -1,11 +1,43 @@
 import { describe, expect, it } from "vitest";
-import { mergeFrameStarts, realFrameStep, staysInFrame } from "./frameTable";
+import {
+  isLastFrame,
+  mergeFrameStarts,
+  realFrameStep,
+  staysInFrame,
+} from "./frameTable";
 
 /** Half a frame interval at 30 fps, the bound of a target in its frame. */
 const HALF_30 = 1 / 60;
 
 /** Frames of 50 ms, as in a stretch of 20 fps in a recording probed at 30 fps. */
 const TWENTY_FPS = [10, 10.05, 10.1, 10.15, 10.2];
+
+describe("isLastFrame", () => {
+  const table = (start: number | null) => ({
+    frameStarts: () => [11.933, 11.967],
+    lastFrameStart: () => start,
+  });
+
+  it("names the last frame, also when the frame callback rounds its time", () => {
+    expect(isLastFrame(table(11.967), 11.967, 2e-6)).toBe(true);
+    expect(isLastFrame(table(11.967), 11.967001, 2e-6)).toBe(true);
+    expect(isLastFrame(table(11.967), 11.966999, 2e-6)).toBe(true);
+  });
+
+  it("does not name a frame one tick of 1/90000 s before or after it", () => {
+    const start = 178_300 / 90_000;
+    expect(isLastFrame(table(start), 178_300 / 90_000, 2e-6)).toBe(true);
+    expect(isLastFrame(table(start), 178_299 / 90_000, 2e-6)).toBe(false);
+    expect(isLastFrame(table(start), 178_301 / 90_000, 2e-6)).toBe(false);
+  });
+
+  it("names no frame while the table does not know the last one", () => {
+    expect(isLastFrame(null, 11.967, 2e-6)).toBe(false);
+    expect(isLastFrame({ frameStarts: () => [11.967] }, 11.967, 2e-6)).toBe(false);
+    expect(isLastFrame(table(null), 11.967, 2e-6)).toBe(false);
+    expect(isLastFrame(table(null), 0, 2e-6)).toBe(false);
+  });
+});
 
 describe("realFrameStep", () => {
   it("reaches the next and the previous real frame from the frame on screen", () => {

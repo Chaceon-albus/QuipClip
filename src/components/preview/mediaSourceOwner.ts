@@ -509,6 +509,7 @@ export function createMediaSourceOwner(
       // The frame step of the store moves by the frames that the controller appended (ADR 022).
       dependencies.store.syncFrameTable(key, element, {
         frameStarts: controller.frameStarts,
+        lastFrameStart: controller.lastFrameStart,
       });
       if (cue !== null) {
         dependencies.setScrubCue(cue);

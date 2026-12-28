@@ -16,6 +16,24 @@ export interface FrameTable {
    * duplicates. The answer is valid until the next append or remove of the element.
    */
   readonly frameStarts: () => readonly number[];
+  /**
+   * The media time at which the last frame starts, once the element got the data up to the end of the
+   * file. It is absent or null while the table does not know this.
+   */
+  readonly lastFrameStart?: () => number | null;
+}
+
+/**
+ * True when `mediaTime`, the time of a frame callback, is the start of the last frame of the file, to within
+ * `tolerance` seconds.
+ */
+export function isLastFrame(
+  table: FrameTable | null,
+  mediaTime: number,
+  tolerance: number,
+): boolean {
+  const start = table?.lastFrameStart?.() ?? null;
+  return start !== null && Math.abs(mediaTime - start) <= tolerance;
 }
 
 /** A step of real frames. */

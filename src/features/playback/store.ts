@@ -35,7 +35,12 @@ import {
 } from "@/lib/timecode";
 import type { Pts, Rational } from "@/types/project";
 import { scrubCue } from "./cue";
-import { realFrameStep, staysInFrame, type FrameTable } from "./frameTable";
+import {
+  isLastFrame,
+  realFrameStep,
+  staysInFrame,
+  type FrameTable,
+} from "./frameTable";
 import { isAtMediaEnd } from "./mediaEnd";
 import type {
   CalibrationStatus,
@@ -3645,7 +3650,8 @@ export function createPlaybackStore(
      * last tick before a frame, as the seek back of a segment playback to `outPts - 1` makes
      * (ADR 026), would take the late callback of that frame. Otherwise the frame must not start
      * after the position by more than the tolerance, so a frame one tick or more after the
-     * position does not count. Then:
+     * position does not count. The last frame of the file, when the frame table knows it
+     * (isLastFrame), then holds the position, because no frame follows it. For every other frame:
      *
      * - On the frame grid, the ADR 028 index of the frame is the index of the position, by the
      *   rule of the frame step (stepToFrame), with the tolerance added to the position for its
@@ -3701,6 +3707,9 @@ export function createPlaybackStore(
         frame.mediaTime > position + tolerance
       ) {
         return false;
+      }
+      if (isLastFrame(frameTable, frame.mediaTime, tolerance)) {
+        return true;
       }
       if (!hasExactFrameGrid(source)) {
         return position - frame.mediaTime < tickSeconds - tolerance;

@@ -305,6 +305,12 @@ export interface MseController {
    * append or remove.
    */
   readonly frameStarts: () => readonly number[];
+  /**
+   * The media time at which the last frame of the file starts, once the windows appended the file up to its
+   * end, or null. It is null again from a seek that drops this data until a window reaches the end of the
+   * file again. It stays null while the controller does not know the frames (`frameStarts`).
+   */
+  readonly lastFrameStart: () => number | null;
 }
 
 /** One window, from its request to the processing of its end. */
@@ -571,6 +577,8 @@ export function createMseController(
   const provenHoles: VideoSpan[] = [];
   /** The latest start of a frame before the next fragment, when that fragment follows it. */
   let latestFrame: number | null = null;
+  /** The answer of `lastFrameStart`. */
+  let lastFrame: number | null = null;
 
   /**
    * Notes the holes in front of the frames of the next fragment and between them. The buffered
@@ -1858,6 +1866,8 @@ export function createMseController(
   const markTail = (): void => {
     settleLastFrames();
     tailBuffered = true;
+    // `frames` can lack this frame: the buffered range ends with the audio, which can end earlier.
+    lastFrame = framesKnown ? latestFrame : null;
     resume = null;
   };
 
@@ -1960,6 +1970,7 @@ export function createMseController(
     dropOperationsOf(null);
     quotaBlocked = false;
     tailBuffered = false;
+    lastFrame = null;
     resume = null;
     lastTimeResume = null;
     noProgressAt = null;
@@ -2145,5 +2156,6 @@ export function createMseController(
       environment.revokeObjectUrl(url);
     },
     frameStarts: () => (framesKnown ? frames : NO_FRAMES),
+    lastFrameStart: () => lastFrame,
   };
 }

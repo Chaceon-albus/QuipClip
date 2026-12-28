@@ -4363,6 +4363,148 @@ describe("Playback Store & PTS Presentation Engine", () => {
         expect(markInEnabled(store)).toBe(true);
       });
 
+      describe("with no length in ticks and a frame table", () => {
+        // The last frame starts at 11967. The frame before it starts at 11933, or at 11947 with uneven
+        // times. The element ends at 12.6 s, with the audio.
+        const onGrid: PlaybackSource = {
+          ...sourceA,
+          path: "/media/live.flv",
+          videoTimeBase: { n: 1, d: 1000 },
+          approximateDurationSeconds: 12.6,
+          avgFrameRate: { n: 30, d: 1 },
+          rFrameRate: { n: 30, d: 1 },
+        };
+        const uneven: PlaybackSource = { ...onGrid, avgFrameRate: { n: 2497, d: 100 } };
+
+        function settledWithTable(
+          source: PlaybackSource,
+          pts: string,
+          lastFrameStart: number | null = 11.967,
+        ) {
+          const settled = settledOn(source, pts, 12.6);
+          const frameStarts = [source === uneven ? 11.947 : 11.933, 11.967];
+          settled.store.getState().syncFrameTable(settled.key, settled.video, {
+            frameStarts: () => frameStarts,
+            lastFrameStart: () => lastFrameStart,
+          });
+          return settled;
+        }
+
+        // The import adds one nominal interval to the start of the last frame, rounded up to a tick.
+        describe.each([
+          { file: "on the frame grid", source: onGrid, end: 12001 },
+          { file: "off the frame grid", source: uneven, end: 12008 },
+        ])("$file", ({ source, end }) => {
+          it.each<[string, (store: PlaybackStore) => void]>([
+            ["to the end", (store) => store.getState().seekToPts(String(end) as Pts)],
+            [
+              "to the last tick",
+              (store) => store.getState().seekToPts(String(end - 1) as Pts),
+            ],
+            ["of one frame step", (store) => void store.getState().seekNominal(1)],
+            [
+              "to the end of the audio",
+              (store) => store.getState().seekApproximate(12.6),
+            ],
+          ])("a seek %s from the last frame restores that frame", (_, seek) => {
+            const { store, video, key } = settledWithTable(source, "11967");
+            seek(store);
+            expect(video.seeking).toBe(true);
+            expect(markInEnabled(store)).toBe(false);
+
+            fireSeeked(store, key, video);
+            expect(store.getState().presentedFrame).toEqual({
+              mediaTime: 11.967,
+              inferredSourcePts: "11967",
+            });
+            expect(store.getState().seekTargetSeconds).toBeNull();
+            expect(markInEnabled(store)).toBe(true);
+          });
+
+          it("clears the target of a seek to the end when the callback of the last frame ran during the seek", () => {
+            const { store, video, key, frame } = settledWithTable(source, "11967");
+            store.getState().seekToPts(String(end) as Pts);
+            frame(11.967);
+            expect(store.getState().seekTargetSeconds).toBeCloseTo(end / 1000, 9);
+            fireSeeked(store, key, video);
+            expect(store.getState().seekTargetSeconds).toBeNull();
+            expect(store.getState().presentedFrame?.inferredSourcePts).toBe("11967");
+          });
+
+          it("a step to the last frame waits for its frame callback", () => {
+            const before = source === uneven ? "11947" : "11933";
+            const { store, video, key, frame } = settledWithTable(source, before);
+            store.getState().seekNominal(1);
+            fireSeeked(store, key, video);
+            expect(store.getState().presentedFrame).toBeNull();
+            expect(markInEnabled(store)).toBe(false);
+
+            frame(11.967);
+            expect(store.getState().presentedFrame?.inferredSourcePts).toBe("11967");
+            expect(store.getState().seekTargetSeconds).toBeNull();
+            expect(markInEnabled(store)).toBe(true);
+          });
+
+          it("a step back from the last frame waits for its frame callback", () => {
+            const { store, video, key, frame } = settledWithTable(source, "11967");
+            store.getState().seekNominal(-1);
+            fireSeeked(store, key, video);
+            expect(store.getState().presentedFrame).toBeNull();
+            expect(markInEnabled(store)).toBe(false);
+
+            frame(source === uneven ? 11.947 : 11.933);
+            expect(markInEnabled(store)).toBe(true);
+          });
+
+          it("a seek to the end waits for a frame callback while the table does not know the last frame", () => {
+            const { store, video, key, frame } = settledWithTable(
+              source,
+              "11967",
+              null,
+            );
+            store.getState().seekToPts(String(end) as Pts);
+            fireSeeked(store, key, video);
+            expect(store.getState().presentedFrame).toBeNull();
+            expect(store.getState().seekTargetSeconds).toBeCloseTo(end / 1000, 9);
+            expect(markInEnabled(store)).toBe(false);
+
+            frame(11.967);
+            expect(store.getState().seekTargetSeconds).toBeNull();
+            expect(markInEnabled(store)).toBe(true);
+          });
+        });
+
+        it.each([
+          ["on", { n: 50, d: 1 }],
+          ["off", { n: 4_490_000, d: 90_003 }],
+        ])(
+          "%s the frame grid, a seek to the end from a frame one tick in front of the last one waits for a frame callback",
+          (_, avgFrameRate) => {
+            // An MPEG-TS that joins two recordings can end like this.
+            const joined: PlaybackSource = {
+              ...onGrid,
+              path: "/media/joined.ts",
+              videoTimeBase: { n: 1, d: 90_000 },
+              avgFrameRate,
+              rFrameRate: { n: 50, d: 1 },
+            };
+            const { store, video, key, frame } = settledOn(joined, "178299", 2.1);
+            store.getState().syncFrameTable(key, video, {
+              frameStarts: () => [178_299 / 90_000],
+              lastFrameStart: () => 178_300 / 90_000,
+            });
+            store.getState().seekToPts("180100" as Pts);
+            fireSeeked(store, key, video);
+            expect(store.getState().presentedFrame).toBeNull();
+            expect(markInEnabled(store)).toBe(false);
+
+            frame(178_300 / 90_000);
+            expect(store.getState().presentedFrame?.inferredSourcePts).toBe("178300");
+            expect(markInEnabled(store)).toBe(true);
+          },
+        );
+      });
+
       it("on the frame grid, a seek past the index after the extent does not restore its last frame", () => {
         // The extent can leave out frames of the source, and a seek past it can show one of
         // them, so the last frame of the extent does not hold that position.
