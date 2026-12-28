@@ -54,14 +54,16 @@ export function audioStepSeconds(step: number, timeBase: Rational): number {
 
 /**
  * A place that is nearer than 1 ns to the start of a sample or of a step is at that start. The error of a
- * double is less.
+ * double is less in a source of up to 30 days.
  */
 export const PLACE_TOLERANCE_SECONDS = 1e-9;
 
 /**
  * The ticks from the start PTS of an audio source to a place, `seconds` behind the start, or null for a
  * place that is not the time of a PTS. The page keeps the time of a PTS as a double, and this finds the
- * PTS again. A tick can be 1 ns, so only the last digits of the double can differ.
+ * PTS again. A tick can be 1 ns, so only the last digits of the double can differ. With such ticks, the
+ * start of a sample can be as near as that to the next PTS. It then counts as that PTS, which gives the
+ * next sample.
  */
 export function audioTicksAt(seconds: number, timeBase: Rational): bigint | null {
   const ticks = Math.round((seconds * timeBase.d) / timeBase.n);

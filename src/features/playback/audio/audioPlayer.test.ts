@@ -50,6 +50,7 @@ class Page {
   readonly failures: MseFailure[] = [];
   out: Pts | null = null;
   outs = 0;
+  onStep: () => void = () => undefined;
   /** What the store does at the Out. */
   onOut: () => void = () => {
     this.player.pause();
@@ -93,6 +94,7 @@ class Page {
       onStep: (mediaTime) => {
         this.steps.push(mediaTime);
         this.log.push(`step ${mediaTime}`);
+        this.onStep();
       },
       onFailure: (failure) => {
         this.failures.push(failure);
@@ -119,6 +121,9 @@ class Page {
   }
   count(entry: string): number {
     return this.log.filter((found) => found === entry).length;
+  }
+  waitsForFrame(): boolean {
+    return this.frames.length > 0;
   }
   /** Runs one animation frame. A hidden window runs none. */
   draw(): void {
@@ -499,13 +504,14 @@ describe("createAudioPlayer", () => {
     late.sound.busy = START_SAMPLES;
     late.send(RATE);
     late.sound.busy = 0;
-    expect(late.sound.voices).toHaveLength(1);
     late.sound.advance(1);
-    const again = late.sound.voices[1].at;
     late.sound.advance(2 * RATE);
     expectSound(late, first, 0, START_SAMPLES);
-    expectSilence(late, first + START_SAMPLES, again - first - START_SAMPLES);
-    expectSound(late, again, START_SAMPLES, RATE);
+    // No sample is lost. The sound stops, and it goes on with the next one.
+    const stop = first + START_SAMPLES;
+    const silence = late.sound.heard(stop, RATE).findIndex((value) => value !== 0);
+    expect(silence).toBeGreaterThan(0);
+    expectSound(late, stop + silence, START_SAMPLES, RATE);
   });
 
   it("starts again behind the last sample when new PCM comes too late", async () => {
@@ -518,10 +524,10 @@ describe("createAudioPlayer", () => {
     page.sound.advance(RUN_LEAD_FRAMES + START_SAMPLES - 432);
     page.takeLog();
     page.send(RATE);
-    expect(page.sound.voices).toHaveLength(1);
     page.sound.advance(432);
     expect(page.takeLog()).toEqual(["timeupdate", "step 0.5", "playing"]);
     expectSound(page, start, 0, START_SAMPLES);
+    expectSilence(page, page.sound.frame, RUN_LEAD_FRAMES);
     expectSound(page, page.sound.frame + RUN_LEAD_FRAMES, START_SAMPLES, RATE);
   });
 
@@ -922,6 +928,91 @@ describe("createAudioPlayer", () => {
     page.player.setGain(0);
     expect(sound.gain).toBe(0);
   });
+
+  it.each(["loadedmetadata", "seeking", "seeked", "playing", "step"] as const)(
+    "gives nothing more when a listener of %s destroys it",
+    async (type) => {
+      const page = new Page();
+      let calls = 0;
+      const destroy = () => {
+        calls++;
+        page.player.destroy();
+        page.takeLog();
+      };
+      if (type === "loadedmetadata") {
+        page.player.addEventListener(type, destroy);
+      }
+      await settle();
+      if (type === "seeking" || type === "seeked") {
+        page.player.addEventListener(type, destroy);
+      }
+      page.player.currentTime = 1;
+      await settle();
+      if (type === "playing") {
+        page.player.addEventListener(type, destroy);
+      }
+      page.player.play().catch(() => undefined);
+      await settle();
+      if (type === "playing" || type === "step") {
+        page.fill();
+      }
+      if (type === "step") {
+        page.onStep = destroy;
+        page.sound.advance(RATE);
+        page.draw();
+      }
+      await settle();
+      expect(calls).toBe(1);
+      expect(page.log).toEqual([]);
+      expect(page.waitsForFrame()).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it("tells no Out when a listener of the last step destroys it", async () => {
+    const page = await playing();
+    page.out = String(RATE / 2) as Pts;
+    page.onStep = () => {
+      if (page.player.currentTime === 0.5) {
+        page.player.destroy();
+      }
+    };
+    page.sound.advance(RATE);
+    await settle();
+    page.draw();
+    await settle();
+    await expect(page.player.play()).rejects.toMatchObject({ name: "AbortError" });
+    expect(page.outs).toBe(0);
+  });
+
+  it.each([
+    ["starts another segment", 2, 3 * RATE],
+    ["moves the Out", 0.5, 1.5 * RATE],
+  ])(
+    "tells no Out when a listener of the last step %s",
+    async (_, start, out: number) => {
+      const page = await playing();
+      page.out = String(RATE / 2) as Pts;
+      page.onStep = () => {
+        if (page.player.currentTime === 0.5) {
+          page.onStep = () => undefined;
+          page.out = String(out) as Pts;
+          if (start !== 0.5) {
+            page.player.currentTime = start;
+          }
+        }
+      };
+      page.sound.advance(RUN_LEAD_FRAMES + RATE / 2 + 128);
+      await settle();
+      expect(page.outs).toBe(0);
+      const from = page.sound.frame + RUN_LEAD_FRAMES;
+      page.sound.advance(2 * RATE);
+      expectSound(page, from, start * RATE, RATE);
+      expectSilence(page, from + RATE, RATE / 2);
+      expect(page.outs).toBe(1);
+      expect(page.player.currentTime).toBe(out / RATE);
+    },
+  );
 
   it.each([
     ["a seek", 3],

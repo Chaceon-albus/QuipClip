@@ -54,6 +54,8 @@ export interface AudioTimeline {
   readonly sampleAt: (mediaTime: number) => number;
   /** The media time of the start of a sample, and 0 for one in front of the start PTS. */
   readonly mediaTimeOf: (sample: number) => number;
+  /** The absolute source time of the media time 0, which is the time of the start PTS. */
+  readonly originSeconds: number;
   /** The absolute source time of a sample, for the request of a window. */
   readonly sourceSecondsOf: (sample: number) => number;
   /** The step that holds a media time (ADR 028). The caller applies the last step. */
@@ -80,8 +82,8 @@ function ceiledQuotient(numerator: bigint, denominator: bigint): bigint {
 }
 
 /**
- * Returns the times of a source, or null for values that the import does not give: no length, or a
- * time that is not a safe number.
+ * Returns the times of a source, or null when the player cannot count them: no length, or a time that is
+ * too large. The page does not import such a source (`isMediaProbe`).
  */
 export function createAudioTimeline(source: AudioTimelineSource): AudioTimeline | null {
   const {
@@ -146,6 +148,7 @@ export function createAudioTimeline(source: AudioTimelineSource): AudioTimeline 
         : sampleOfTicks(ticks);
     },
     mediaTimeOf: (sample) => Math.max(0, (sample - phase) / PCM_SAMPLE_RATE),
+    originSeconds: (Number(origin) + phase) / PCM_SAMPLE_RATE,
     sourceSecondsOf: (sample) => (Number(origin) + sample) / PCM_SAMPLE_RATE,
     stepAt: (mediaTime) => audioStepAt(mediaTime, timeBase),
     stepOfSample: (sample) => {

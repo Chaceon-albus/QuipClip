@@ -54,6 +54,16 @@ describe("audioStreamChangeEffect (ADR 070)", () => {
     expect(audioStreamChangeEffect(ATTACHED)).toBe("reloadElement");
   });
 
+  it("replaces the player of an audio source, and starts it again behind a failure (ADR 109)", () => {
+    expect(audioStreamChangeEffect({ ...ATTACHED, path: "audio" })).toBe(
+      "reloadElement",
+    );
+    expect(audioStreamChangeEffect({ ...FAILED, path: "audio" })).toBe("retryFailed");
+    expect(
+      audioStreamChangeEffect({ ...ATTACHED, path: "audio", effectiveStreamIndex: 1 }),
+    ).toBe("none");
+  });
+
   it("replaces the PCM cue of a native element, and leaves the element", () => {
     expect(audioStreamChangeEffect({ ...ATTACHED, path: "native" })).toBe("replaceCue");
   });

@@ -134,7 +134,9 @@ class FakeVoice implements AudioVoice {
 
 /** An output whose clock a test moves. */
 export class FakeOutput implements AudioOutput {
-  frame = 100_000;
+  /** The frame of the clock at the start. */
+  readonly opened = 100_000;
+  frame = this.opened;
   delay = 0;
   /** The frames that pass while the page copies one sound. */
   busy = 0;

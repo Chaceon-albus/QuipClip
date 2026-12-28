@@ -14,6 +14,7 @@ import {
 } from "@/features/media/audioStream";
 import type { NativeAudioTrackRecord } from "@/features/media/nativeAudioTrackStore";
 import type { ListedAudioStream, MediaProbe } from "@/features/media/types";
+import type { PreviewPath } from "@/components/preview/previewPath";
 
 /** One item of the submenu: one audio stream of the file. */
 export interface AudioTrackItem {
@@ -41,12 +42,6 @@ export interface AudioTrackMenu {
 }
 
 /**
- * How the preview plays a source (`PreviewPath.kind`, ADR 046): the web view opens the file
- * itself, or a MediaSource plays remux windows of it.
- */
-export type AudioTrackPreviewKind = "native" | "mediaSource";
-
-/**
  * The submenu of a source with the probe `probe` and the override `override`, or null when the
  * source has fewer than two audio streams, or is an FLV: such a source has no submenu, and nothing
  * else changes for it. An FLV has one audio stream for QuipClip, however many ffprobe lists
@@ -57,7 +52,7 @@ export type AudioTrackPreviewKind = "native" | "mediaSource";
 export function presentAudioTrackMenu(
   probe: Pick<MediaProbe, "audio" | "audioStreams" | "formatNames"> | undefined,
   override: AudioStreamOverride | undefined,
-  previewKind: AudioTrackPreviewKind,
+  previewKind: PreviewPath["kind"],
   nativeTrack: NativeAudioTrackRecord | undefined,
 ): AudioTrackMenu | null {
   const streams = probe?.audioStreams ?? [];
@@ -79,9 +74,9 @@ export function presentAudioTrackMenu(
     // showed the element playing the stream that has the mark now. It shows with no record, as on
     // Windows or before the preview checked the source, with a record of `follows: false`, as for
     // a file whose tracks do not match, and with a record of another stream, as after a choice in
-    // the menu of a clip that the preview does not show. The windows of a MediaSource source map
-    // the effective stream, so its preview plays the track that the export uses, and it gets no
-    // note (ADR 070).
+    // the menu of a clip that the preview does not show. The windows of a MediaSource source and of
+    // an audio source map the effective stream, so the preview plays the track that the export
+    // uses, and there is no note (ADR 070, ADR 109).
     showsPreviewNote:
       previewKind === "native" &&
       !(nativeTrack?.follows === true && nativeTrack.streamIndex === checkedIndex),

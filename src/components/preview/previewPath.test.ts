@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { previewAudioStreamOf } from "@/features/media";
-import type { Pts } from "@/types/project";
+import type { Pts, TickCount } from "@/types/project";
 import {
   choosePreviewPath,
   previewPathOfMedia,
@@ -13,6 +13,7 @@ const FLV: PreviewPathProbe = {
   approximateDurationSeconds: 240.04,
   videoStartPts: "1234567" as Pts,
   videoTimeBase: { n: 1, d: 1000 },
+  videoDurationTicks: "240040" as TickCount,
 };
 
 /** The audio stream of the FLV that the windows read. */
@@ -192,6 +193,38 @@ describe("choosePreviewPath", () => {
       }),
     ).toMatchObject({ kind: "mediaSource", audio: "copy" });
   });
+
+  it.each([
+    ["macos", webKit],
+    ["windows", null],
+  ] as const)(
+    "plays an audio source with its own player on %s (ADR 109)",
+    (platform, isTypeSupported) => {
+      const probe: PreviewPathProbe = {
+        ...FLV,
+        audioOnly: true,
+        formatNames: ["mov", "mp4", "m4a"],
+        videoCodec: "",
+        videoTimeBase: { n: 1, d: 44_100 },
+        videoStartPts: "0" as Pts,
+        videoDurationTicks: "441000" as TickCount,
+      };
+      const choose = (input: PreviewPathProbe) =>
+        choosePreviewPath({
+          probe: input,
+          audioStream: AAC,
+          fileName: "voice.m4a",
+          platform,
+          isTypeSupported,
+        });
+      const path = choose(probe);
+      expect(path.kind === "audio" && path.timeline.durationSeconds).toBe(10);
+      // No source of the page is like this.
+      expect(choose({ ...probe, videoDurationTicks: null })).toEqual({
+        kind: "native",
+      });
+    },
+  );
 
   it("takes HEVC where the web view accepts it", () => {
     expect(

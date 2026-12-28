@@ -1,20 +1,21 @@
 /**
  * What a change of the effective audio stream of a source does to the preview (ADR 070).
  *
- * The windows of a MediaSource element and the PCM windows of the cue of a native element read
- * the effective stream of their source (`previewAudioStreamOf`). Each one reads it when it starts,
- * so a change must replace the reader that runs:
+ * The windows of a MediaSource element, those of the audio player, and the PCM windows of the cue of
+ * a native element read the effective stream of their source (`previewAudioStreamOf`). Each one reads
+ * it when it starts, so a change must replace the reader that runs:
  *
  * - The controller of a MediaSource element keeps one MediaSource for the life of its element,
  *   and the track count of a SourceBuffer cannot change. The element is replaced through the
  *   reload of ADR 039, with no stall, as a recalibration replaces it (ADR 063,
  *   `replacePreviewElement`). The new element gets a new MediaSource and new windows.
+ * - The audio player of an audio source is replaced in the same way, with its cue (ADR 109).
  * - The PCM cue of a native element (ADR 062) is replaced, with its PCM and its windows. The
  *   element and its calibration stay: the element plays the track that the web view chooses.
- * - A MediaSource source whose preview failed shows the decode failure panel, and no element is
- *   in the tree. The failure can come from the stream, such as a window that copies an AC-3
- *   stream with no packet, so the pane clears the failure, and the element mounts again with a
- *   new controller that reads the new stream.
+ * - A MediaSource source or an audio source whose preview failed shows the decode failure panel, and
+ *   nothing plays it. The failure can come from the stream, such as a window that copies an AC-3
+ *   stream with no packet, so the pane clears the failure, and the element or the player starts
+ *   again and reads the new stream.
  *
  * A source with no reader that runs changes nothing now. The next reader of that source reads its
  * effective stream when it starts.
@@ -31,9 +32,9 @@ export interface HeldAudioStream {
 /**
  * What the preview does for a change of the effective audio stream:
  *
- * - `reloadElement`: replace the MediaSource element (`replacePreviewElement`).
+ * - `reloadElement`: replace the MediaSource element or the audio player (`replacePreviewElement`).
  * - `replaceCue`: replace the PCM cue of the native element.
- * - `retryFailed`: clear the decode failure of a MediaSource source, so its element mounts again.
+ * - `retryFailed`: clear the decode failure of such a source, so its element mounts again.
  * - `none`: nothing now.
  */
 export type AudioStreamChangeEffect =
@@ -41,7 +42,7 @@ export type AudioStreamChangeEffect =
 
 export interface AudioStreamChangeInput {
   /** How the preview plays the source of the attached clip (`PreviewPath.kind`). */
-  readonly path: "native" | "mediaSource";
+  readonly path: "native" | "mediaSource" | "audio";
   /** The revision key of the source of the attached clip. */
   readonly sourceRevisionKey: string;
   /** The absolute index of the effective stream of that source before the change. */
@@ -51,10 +52,10 @@ export interface AudioStreamChangeInput {
   /** True while the pane shows the decode failure panel for that source. */
   readonly showsFailure: boolean;
   /**
-   * What the reader of the path reads now: the controller of the MediaSource element, or the PCM
-   * cue of the native element. Null when no such reader runs, as for a native source with no PCM
-   * cue, while the failure panel shows, or between the detach of an element and the attach of
-   * the next one.
+   * What the reader of the path reads now: the controller of the MediaSource element, the audio
+   * player, or the PCM cue of the native element. Null when no such reader runs, as for a native
+   * source with no PCM cue, while the failure panel shows, or between the detach of an element and
+   * the attach of the next one.
    */
   readonly held: HeldAudioStream | null;
   /**
@@ -83,10 +84,10 @@ export interface AudioStreamChangeInput {
  * new attachments: a reload of the old element would keep its position, and the new element would
  * take it. The failure panel goes for a new sequence too, so no retry is needed.
  *
- * While the failure panel of a MediaSource source shows, no reader holds a stream, so the change
- * itself decides: a new effective stream of that source retries the preview once. A change that
- * leaves the effective stream of the source as it was, such as an override of another source or
- * an override of the preferred stream, retries nothing. A native source never retries: its
+ * While the failure panel of a MediaSource source or an audio source shows, no reader holds a stream,
+ * so the change itself decides: a new effective stream of that source retries the preview once. A
+ * change that leaves the effective stream of the source as it was, such as an override of another
+ * source or an override of the preferred stream, retries nothing. A native source never retries: its
  * element does not read the effective stream. A retry that fails shows the panel again by the
  * ordinary path, and only a later change retries again, so no loop starts by itself.
  */
@@ -96,7 +97,7 @@ export function audioStreamChangeEffect(
   if (input.isNewSequence) {
     return "none";
   }
-  if (input.path === "mediaSource" && input.showsFailure) {
+  if (input.path !== "native" && input.showsFailure) {
     return input.previousStreamIndex === input.effectiveStreamIndex
       ? "none"
       : "retryFailed";
@@ -109,5 +110,5 @@ export function audioStreamChangeEffect(
   ) {
     return "none";
   }
-  return input.path === "mediaSource" ? "reloadElement" : "replaceCue";
+  return input.path === "native" ? "replaceCue" : "reloadElement";
 }

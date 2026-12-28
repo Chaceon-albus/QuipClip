@@ -8,6 +8,12 @@ import {
   PREVIEW_BUFFERING_DELAY_MS,
 } from "./bufferingIndicator";
 
+/** The part of the video element, or of the audio player (ADR 109), that the spinner uses. */
+export interface BufferingElement {
+  readonly addEventListener: (type: string, listener: () => void) => void;
+  readonly removeEventListener: (type: string, listener: () => void) => void;
+}
+
 /**
  * A small spinner in the bottom-right corner of the preview frame while the video element
  * waits for data during playback (see `bufferingIndicator.ts`).
@@ -18,34 +24,34 @@ import {
  *
  * The caller keys the component on the source, so a source change starts it again with no
  * spinner, and it renders the component only while the element is in the tree. The listeners
- * go on the element that `videoRef` holds when the component mounts.
+ * go on the element that `elementRef` holds when the component mounts.
  */
 export function PreviewBufferingIndicator({
-  videoRef,
+  elementRef,
 }: {
-  videoRef: RefObject<HTMLVideoElement | null>;
+  elementRef: RefObject<BufferingElement | null>;
 }) {
   const { t } = useTranslation();
   const [phase, dispatch] = useDelayedIndicatorPhase(PREVIEW_BUFFERING_DELAY_MS);
 
   useEffect(() => {
-    const video = videoRef.current;
-    if (video === null) {
+    const element = elementRef.current;
+    if (element === null) {
       return;
     }
     const listeners = BUFFERING_ELEMENT_EVENTS.map((type) => {
       const listener = () => {
         dispatch(bufferingIndicatorEvent(type));
       };
-      video.addEventListener(type, listener);
+      element.addEventListener(type, listener);
       return { type, listener };
     });
     return () => {
       for (const { type, listener } of listeners) {
-        video.removeEventListener(type, listener);
+        element.removeEventListener(type, listener);
       }
     };
-  }, [videoRef, dispatch]);
+  }, [elementRef, dispatch]);
 
   const visible = phase === "visible";
   return (

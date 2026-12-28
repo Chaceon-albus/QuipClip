@@ -116,7 +116,8 @@ describe("the Audio Track submenu (ADR 070)", () => {
 
   it("shows the note of the preview only for a native source, for each effective stream", () => {
     // The element of a native source plays the track that the web view chooses, also when the
-    // effective stream is the preferred one. A MediaSource preview plays the effective stream.
+    // effective stream is the preferred one. A MediaSource preview and the player of an audio source
+    // play the effective stream.
     const probe = { audio: PREFERRED, audioStreams: STREAMS, formatNames: MKV };
     const fourth = { index: 4, codec: null, sampleRate: 48000, channels: null };
     expect(
@@ -125,13 +126,14 @@ describe("the Audio Track submenu (ADR 070)", () => {
     expect(
       presentAudioTrackMenu(probe, fourth, "native", undefined)?.showsPreviewNote,
     ).toBe(true);
-    expect(
-      presentAudioTrackMenu(probe, undefined, "mediaSource", undefined)
-        ?.showsPreviewNote,
-    ).toBe(false);
-    expect(
-      presentAudioTrackMenu(probe, fourth, "mediaSource", undefined)?.showsPreviewNote,
-    ).toBe(false);
+    for (const kind of ["mediaSource", "audio"] as const) {
+      expect(
+        presentAudioTrackMenu(probe, undefined, kind, undefined)?.showsPreviewNote,
+      ).toBe(false);
+      expect(
+        presentAudioTrackMenu(probe, fourth, kind, undefined)?.showsPreviewNote,
+      ).toBe(false);
+    }
     // A source with one audio stream has no submenu, so no note, on either path.
     const single = { audio: PREFERRED, audioStreams: [listed(3)], formatNames: MKV };
     expect(presentAudioTrackMenu(single, undefined, "native", undefined)).toBeNull();

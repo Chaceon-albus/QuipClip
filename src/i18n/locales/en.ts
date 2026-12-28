@@ -81,6 +81,8 @@ export const en = {
     // shows: during playback, the video waited for data for more than a short time.
     buffering: "Buffering",
     videoPlayerLabel: "Video preview for {{fileName}}",
+    // The label of the sign that the preview shows for an audio file, which has no picture.
+    audioLabel: "Audio preview for {{fileName}}",
     // The current time under the video is a button. It becomes a text field where the user
     // types a time to go to (ADR 028). `currentTime` is screen reader text before the value on
     // the button, and `openHint` describes the button. `fieldLabel` names the field, and

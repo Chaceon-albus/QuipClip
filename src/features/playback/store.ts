@@ -3411,6 +3411,12 @@ export function createPlaybackStore(
         return;
       }
 
+      // The rest of the last step must still sound in an audio source, so its player tells when the
+      // position is at the Out (syncStopReached, ADR 109).
+      if (attachedSource.audioOnly === true) {
+        return;
+      }
+
       // Something else paused the element away from the end of the media. That is no stop, and
       // its `pause` event drops the stop point (syncPause, ADR 074).
       if (isPausedFromOutside(attachedElement)) {
@@ -3823,7 +3829,9 @@ export function createPlaybackStore(
         // A native source starts with the picture of its known anchor. The first remux window of a
         // MediaSource source names its first frame later (syncExpectedFirstFrame).
         expectedFirstFrame = source.mediaSource === true ? null : knownAnchor(source);
-        firstFrameCheckPending = knownAnchor(source) !== null;
+        // The player of an audio source knows its position, so its first report needs no check.
+        firstFrameCheckPending =
+          source.audioOnly !== true && knownAnchor(source) !== null;
         movedBeforeFirstFrame = false;
         playedBeforeFirstFrame = false;
         deferredNavigation = null;
@@ -5277,6 +5285,40 @@ export function createPlaybackStore(
         if (settled) {
           applyPlaybackStop(inferredPts, mediaTime);
         }
+      },
+
+      syncStopReached: (sourceRevisionKey: string, element: PlaybackMediaElement) => {
+        const stop = get().playbackStop;
+        if (
+          stop?.phase !== "playing" ||
+          !attachedSource ||
+          attachedElement !== element ||
+          getSourceRevisionKey(attachedSource) !== sourceRevisionKey
+        ) {
+          return;
+        }
+        stopAtStopPoint(() => {
+          pauseElement();
+          // A listener of the write of the pause can have replaced the stop point, as in
+          // applyPlaybackStop.
+          if (get().playbackStop !== stop) {
+            return false;
+          }
+          set({
+            playbackStop:
+              lastInferredPts === null
+                ? null
+                : {
+                    phase: "stopped",
+                    inPts: stop.inPts,
+                    outPts: stop.outPts,
+                    restPts: lastInferredPts,
+                    // The player never passes the Out, so no frame needs a seek back.
+                    windowEndSeconds: null,
+                  },
+          });
+          return true;
+        });
       },
 
       syncPresentationUnavailable: (

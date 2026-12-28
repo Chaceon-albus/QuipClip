@@ -72,6 +72,29 @@ function createValidProbe(): ImportMediaResult["probe"] {
   };
 }
 
+/** The probe of an M4A file, as the backend sends it. */
+function createAudioSourceProbe(): ImportMediaResult["probe"] {
+  return {
+    ...createValidProbe(),
+    audioOnly: true,
+    videoCodec: "",
+    videoProfile: null,
+    pixelFormat: null,
+    bitDepth: null,
+    width: 0,
+    height: 0,
+    videoTimeBase: { n: 1, d: 44_100 },
+    videoStartPts: "0" as Pts,
+    videoDurationTicks: "441000" as TickCount,
+    videoEndPts: "441000" as Pts,
+    avgFrameRate: null,
+    rFrameRate: null,
+    reportedFrameCount: null,
+    sampleAspectRatio: null,
+    rotation: 0,
+  };
+}
+
 function createValidImportResult(
   overrides: Partial<ImportMediaResult> = {},
 ): ImportMediaResult {
@@ -637,11 +660,68 @@ describe("Media Validation & Normalization", () => {
       expect(withRange("9223372036854775806", "9223372036854775807")).toBe(true);
     });
 
+    it("accepts an audio source only with audio, no picture and exact times (ADR 109)", () => {
+      const probe = createAudioSourceProbe();
+      expect(isMediaProbe(probe)).toBe(true);
+      expect(isMediaProbe({ ...probe, audioOnly: false })).toBe(false);
+      expect(isMediaProbe({ ...createValidProbe(), audioOnly: false })).toBe(true);
+      for (const wrong of [
+        { audioOnly: "true" },
+        { audioOnly: null },
+        { width: 1920, height: 1080 },
+        { height: 1 },
+        { audio: null, audioStreams: [] },
+        { videoStartPts: null },
+        { videoEndPts: null },
+        { videoDurationTicks: null },
+        { videoDurationTicks: "0" },
+        { videoDurationTicks: "440999" },
+        { videoStartPts: "-1" },
+        // The player cannot count to a sample that is 2^51 samples from the time 0.
+        {
+          videoTimeBase: { n: 1, d: 1000 },
+          videoStartPts: "50000000000000",
+          videoEndPts: "50000000000100",
+          videoDurationTicks: "100",
+        },
+        // It also cannot count 2^49 ticks.
+        { videoEndPts: String(2 ** 49), videoDurationTicks: String(2 ** 49) },
+      ]) {
+        expect(isMediaProbe({ ...probe, ...wrong }), JSON.stringify(wrong)).toBe(false);
+      }
+    });
+
     it("returns false for non-objects or malformed structures", () => {
       expect(isMediaProbe(null)).toBe(false);
       expect(isMediaProbe(undefined)).toBe(false);
       expect(isMediaProbe("string")).toBe(false);
       expect(isMediaProbe({})).toBe(false);
+    });
+  });
+
+  describe("validateImportMediaResult with an audio source (ADR 109)", () => {
+    it("gives the source its steps, which the backend does not send", () => {
+      const probe = createAudioSourceProbe();
+      const result = validateImportMediaResult(createValidImportResult({ probe }));
+      expect(result.probe).toEqual({
+        ...probe,
+        avgFrameRate: { n: 100, d: 1 },
+        rFrameRate: { n: 100, d: 1 },
+      });
+      // An MP3 in an AVI: each tick is a step.
+      const timeBase = { n: 1152, d: 44_100 };
+      const slow = { ...probe, videoTimeBase: timeBase };
+      expect(
+        validateImportMediaResult(createValidImportResult({ probe: slow })).probe
+          .avgFrameRate,
+      ).toEqual({ n: 44_100, d: 1152 });
+    });
+
+    it("leaves the rates of a video source alone", () => {
+      const probe = { ...createValidProbe(), avgFrameRate: null, rFrameRate: null };
+      const result = validateImportMediaResult(createValidImportResult({ probe }));
+      expect(result.probe.avgFrameRate).toBeNull();
+      expect(result.probe.rFrameRate).toBeNull();
     });
   });
 

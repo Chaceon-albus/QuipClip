@@ -9,7 +9,9 @@ import {
   isValidApproximateDuration,
   validateApproximateDuration,
 } from "@/lib/time";
+import { createAudioTimeline } from "@/features/playback/audio/audioTimeline";
 import { isSourceFingerprint, type Rational } from "@/types/project";
+import { audioStepRate } from "./audioSource";
 import type { MediaSourceRevisionDescriptor } from "./sourceIdentity";
 import {
   BACKEND_IMPORT_MEDIA_ERROR_CODES,
@@ -266,7 +268,18 @@ export function isMediaProbe(value: unknown): value is MediaProbe {
   if (p.bitDepth !== null && !isPositiveU32(p.bitDepth)) {
     return false;
   }
-  if (!isPositiveU32(p.width) || !isPositiveU32(p.height)) {
+  if (p.audioOnly !== undefined && typeof p.audioOnly !== "boolean") {
+    return false;
+  }
+  const isAudioOnly = p.audioOnly === true;
+  if (
+    isAudioOnly
+      ? p.width !== 0 || p.height !== 0
+      : !isPositiveU32(p.width) || !isPositiveU32(p.height)
+  ) {
+    return false;
+  }
+  if (isAudioOnly && p.audio === null) {
     return false;
   }
   if (!isNonNegativeU32(p.videoStreamIndex)) {
@@ -315,6 +328,24 @@ export function isMediaProbe(value: unknown): value is MediaProbe {
   ) {
     return false;
   }
+  // The import refuses an audio file without these times. The player counts from the start PTS over the
+  // duration, and the page names the end (ADR 109). No other player can take a source whose times are too
+  // large for it.
+  if (
+    isAudioOnly &&
+    (p.videoStartPts === null ||
+      p.videoEndPts === null ||
+      p.videoDurationTicks === null ||
+      BigInt(p.videoEndPts) - BigInt(p.videoStartPts) !==
+        BigInt(p.videoDurationTicks) ||
+      createAudioTimeline({
+        videoStartPts: p.videoStartPts,
+        videoTimeBase: p.videoTimeBase,
+        videoDurationTicks: p.videoDurationTicks,
+      }) === null)
+  ) {
+    return false;
+  }
   if (p.audio !== null && !isAudioProbe(p.audio)) {
     return false;
   }
@@ -353,6 +384,12 @@ export function validateSourceRevision(value: unknown): MediaSourceRevisionDescr
   }
 
   return { path: r.path, size: r.size, mtime: r.mtime };
+}
+
+/** The probe of an audio source with its steps, a rule of the page that the backend does not send (ADR 109). */
+function withSteps(probe: MediaProbe): MediaProbe {
+  const rate = audioStepRate(probe.videoTimeBase);
+  return { ...probe, avgFrameRate: rate, rFrameRate: rate };
 }
 
 /**
@@ -432,7 +469,8 @@ export function validateImportMediaResult(value: unknown): ImportMediaResult {
 
   const result: ImportMediaResult = {
     ...(value as ImportMediaResult),
-    probe: normalizedProbe,
+    probe:
+      normalizedProbe.audioOnly === true ? withSteps(normalizedProbe) : normalizedProbe,
   };
   // A copy, so the result holds no object of the payload.
   if (isSourceFingerprint(r.fingerprint, r.size)) {

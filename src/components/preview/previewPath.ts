@@ -1,9 +1,13 @@
 /**
- * How the preview plays a source (ADR 046): the web view opens the file itself, or a
- * MediaSource plays remux windows of it.
+ * How the preview plays a source: the web view opens the file itself, a MediaSource plays remux
+ * windows of it (ADR 046), or the audio player plays its PCM (ADR 109).
  */
 
 import type { AudioProbe, MediaProbe } from "@/features/media";
+import {
+  createAudioTimeline,
+  type AudioTimeline,
+} from "@/features/playback/audio/audioTimeline";
 import { mediaDurationFor, videoStartSeconds } from "@/features/playback/mse/timeline";
 import { isMacOS, isWindows } from "@/lib/platform";
 import type {
@@ -25,14 +29,18 @@ export type PreviewPath =
       readonly videoStartSeconds: number;
       /** The `duration` of the MediaSource. */
       readonly durationSeconds: number;
-    };
+    }
+  /** The audio player plays PCM windows of an audio source. */
+  | { readonly kind: "audio"; readonly timeline: AudioTimeline };
 
 /** The probe fields that the choice reads. */
 export type PreviewPathProbe = Pick<
   MediaProbe,
+  | "audioOnly"
   | "formatNames"
   | "videoCodec"
   | "approximateDurationSeconds"
+  | "videoDurationTicks"
   | "videoStartPts"
   | "videoTimeBase"
 >;
@@ -82,16 +90,22 @@ const AUDIO_CODECS: Readonly<Record<string, string>> = {
 const NATIVE: PreviewPath = { kind: "native" };
 
 /**
- * Chooses the path of a source. A source takes the MediaSource path when the platform cannot
- * open its container, or cannot play an MP4 over a change of its picture (ADR 103), the container is
- * one that the windows read, the web view has a MediaSource that accepts the video codec, and the
- * probe gives a duration and a video start.
+ * Chooses the path of a source. An audio source takes the audio player, because the web views seek
+ * to a wrong place in some audio files (ADR 109). A video source takes the MediaSource path when the
+ * platform cannot open its container, or cannot play an MP4 over a change of its picture (ADR 103),
+ * the container is one that the windows read, the web view has a MediaSource that accepts the video
+ * codec, and the probe gives a duration and a video start.
  * Every other source keeps the native element, which shows the decode failure panel when it
  * fails. Audio that the web view refuses is transcoded. MP3 in MP4 is refused by both web views
  * (ADR 046 measurement 15).
  */
 export function choosePreviewPath(input: PreviewPathInput): PreviewPath {
   const { probe, isTypeSupported } = input;
+  if (probe.audioOnly === true) {
+    // The import refuses a source with no timeline (`isMediaProbe`).
+    const timeline = createAudioTimeline(probe);
+    return timeline === null ? NATIVE : { kind: "audio", timeline };
+  }
   const format = findUnplayableFormat(
     probe.formatNames,
     input.fileName,

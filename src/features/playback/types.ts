@@ -36,8 +36,10 @@ export interface PlaybackSource {
    */
   readonly anchorMediaTime?: number | null;
   /**
-   * True for an audio source (ADR 109), whose element is the player of `features/playback/audio`. It
-   * has no picture and converts no position, so the seeks that only a web view needs do not apply.
+   * True for an audio source (ADR 109), whose element is the player of `features/playback/audio`. The
+   * player reports the step of its position in place of a frame callback, and it stops at the Out of a
+   * segment playback itself (`syncStopReached`). So the rules against a wrong frame callback do not
+   * apply to it.
    */
   readonly audioOnly?: boolean;
 }
@@ -819,6 +821,15 @@ export interface PlaybackActions {
     presentedFrames: number | undefined,
     element: PlaybackMediaElement,
   ) => void;
+
+  /**
+   * The player of an audio source reports that its position is at the Out of the segment playback (ADR
+   * 109). It played each sample in front of the Out, and it reported the last step right before this
+   * call. The store pauses it, and the stop of ADR 026 rests on that step. Does nothing without a stop
+   * point in the "playing" phase. Otherwise, that phase ends here, because the player goes on when the
+   * store did not stop it.
+   */
+  syncStopReached: (sourceRevisionKey: string, element: PlaybackMediaElement) => void;
 
   /**
    * Marks precise presentation mapping unavailable for the matching element: the web view has no

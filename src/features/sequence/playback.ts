@@ -1319,6 +1319,7 @@ export function createSequencePlayback(
       playback.getState().resumeAfterSeek();
     },
     syncPresentedFrame: (...args) => playback.getState().syncPresentedFrame(...args),
+    syncStopReached: (...args) => playback.getState().syncStopReached(...args),
     syncPresentationUnavailable: (...args) =>
       playback.getState().syncPresentationUnavailable(...args),
     syncExpectedFirstFrame: (...args) =>

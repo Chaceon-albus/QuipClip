@@ -157,8 +157,11 @@ export function createAudioPlayer(options: AudioPlayerOptions): AudioPlayer {
       }
     });
   };
+  // A listener can destroy the player, and nothing comes behind that.
   const emit = (type: AudioPlayerEvent): void => {
-    events.dispatchEvent(new Event(type));
+    if (!isDestroyed) {
+      events.dispatchEvent(new Event(type));
+    }
   };
 
   /**
@@ -192,7 +195,7 @@ export function createAudioPlayer(options: AudioPlayerOptions): AudioPlayer {
 
   const report = (isRepeated: boolean): void => {
     const { step } = position();
-    if (isRepeated || step !== reported) {
+    if (!isDestroyed && (isRepeated || step !== reported)) {
       reported = step;
       options.onStep(timeline.stepMediaTime(step));
     }
@@ -201,8 +204,9 @@ export function createAudioPlayer(options: AudioPlayerOptions): AudioPlayer {
   const onFrame = (): void => {
     frame = null;
     if (run !== null) {
-      report(false);
+      // The report can end the run, and that takes this request back.
       frame = options.requestFrame(onFrame);
+      report(false);
     }
   };
 
@@ -233,6 +237,9 @@ export function createAudioPlayer(options: AudioPlayerOptions): AudioPlayer {
   };
 
   const restHere = (): void => {
+    if (isDestroyed) {
+      return;
+    }
     isRested = false;
     if (restTimer !== null) {
       clearTimeout(restTimer);
@@ -278,7 +285,14 @@ export function createAudioPlayer(options: AudioPlayerOptions): AudioPlayer {
       return;
     }
     report(true);
-    options.onOut();
+    // A listener of the step can start another playback with a seek, or give this one another Out. The
+    // store must not take `limit` for the Out that it has now.
+    if (isDestroyed || isSeeking) {
+      return;
+    }
+    if (limitNow().sample === limit.sample) {
+      options.onOut();
+    }
     // The store has another stop now, or none. The playback goes on.
     if (!isPaused && !isSeeking) {
       later(pump);

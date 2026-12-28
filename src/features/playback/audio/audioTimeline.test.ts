@@ -27,6 +27,7 @@ describe("createAudioTimeline", () => {
     const timeline = timelineOf("2112", { n: 1, d: 44_100 }, "441000");
     expect(timeline.durationSeconds).toBe(10);
     expect(timeline.sourceSecondsOf(0)).toBe(2299 / 48_000);
+    expect(timeline.originSeconds).toBeCloseTo(2112 / 44_100, 12);
     // Sample 0 lies 0.22 samples behind the start.
     expect(timeline.sampleAt(0)).toBe(0);
     expect(timeline.mediaTimeOf(0)).toBeCloseTo((2299 - 2298.7755) / 48_000, 9);
@@ -37,6 +38,14 @@ describe("createAudioTimeline", () => {
     expect(timeline.end.sample).toBe(480_000);
     expect(timeline.end.mediaTime).toBe(10);
     expect(timeline.end.lastStep).toBe(999);
+  });
+
+  it("takes a start PTS that is no safe number", () => {
+    // A Matroska file with ticks of 1 ns that starts at 10 000 000 s and lasts 200 ms.
+    const timeline = timelineOf("10000000000000000", { n: 1, d: 1e9 }, "200000000");
+    expect(timeline.originSeconds).toBe(10_000_000);
+    expect(timeline.sourceSecondsOf(480)).toBe(10_000_000.01);
+    expect(timeline.end.sample).toBe(9600);
   });
 
   it("gives an Out as the first sample that does not play", () => {

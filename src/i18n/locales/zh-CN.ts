@@ -60,6 +60,7 @@ export const zhCN: TranslationCatalog = {
     loading: "正在加载媒体…",
     buffering: "正在缓冲",
     videoPlayerLabel: "视频预览：{{fileName}}",
+    audioLabel: "音频预览：{{fileName}}",
     timecodeEntry: {
       currentTime: "当前时间",
       openHint: "按 Enter 键输入要跳转到的时间。",

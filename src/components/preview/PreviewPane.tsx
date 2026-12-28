@@ -8,7 +8,7 @@ import {
 } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { AlertCircle, Film, Loader2 } from "lucide-react";
+import { AlertCircle, AudioLines, Film, Loader2 } from "lucide-react";
 import { SHORT_STATE_INDICATOR_DELAY_MS } from "@/components/common/delayedIndicator";
 import { DiagnosticDetails } from "@/components/common/DiagnosticDetails";
 import { useDelayedVisibility } from "@/components/common/useDelayedIndicator";
@@ -56,6 +56,7 @@ import {
   type MseFailure,
   type MseSource,
 } from "@/features/playback/mse/controller";
+import type { AudioPlayer } from "@/features/playback/audio/audioPlayer";
 import { createPcmCue } from "@/features/playback/mse/pcmCue";
 import { ANCHOR_MEDIA_TIME, videoStartSeconds } from "@/features/playback/mse/timeline";
 import { cueTrace } from "@/features/playback/cueTrace";
@@ -116,9 +117,11 @@ import {
   type MediaSourceOwner,
   type MediaSourcePaneReports,
 } from "./mediaSourceOwner";
+import { browserAudioParts, startAudioPreview } from "./audioPreview";
 import {
   createNativeCueOwner,
   nativeMediaTimeOrigin,
+  type NativeCueElement,
   type NativeCueOwner,
 } from "./nativeCueOwner";
 import {
@@ -130,7 +133,7 @@ import {
   previewPathOfMedia,
   type PreviewPath,
 } from "./previewPath";
-import { audioStreamChangeEffect } from "./audioStreamChange";
+import { audioStreamChangeEffect, type HeldAudioStream } from "./audioStreamChange";
 import { createFirstPictureWait, type FirstPictureWait } from "./firstPictureWait";
 import { createSettleWait } from "./settleWait";
 import { dispatchEndedEvent, dispatchPauseEvent } from "./pauseEndedEvents";
@@ -324,7 +327,36 @@ function createTracedWebAudioOutput(gain: number) {
   });
 }
 
-/** The owner of the Web Audio cue of a native source (ADR 062). */
+/**
+ * Starts the Web Audio cue of `element`, which plays `stream` of `media` (ADR 062). `originSeconds` is
+ * the source time of media time 0 of that element.
+ */
+function attachNativeCue(
+  owner: NativeCueOwner,
+  element: NativeCueElement,
+  media: ImportMediaResult,
+  stream: AudioProbe,
+  originSeconds: number,
+): void {
+  owner.attach(
+    element,
+    {
+      sourceRevisionKey: getSourceRevisionKey(media),
+      source: {
+        path: media.path,
+        size: media.size,
+        mtime: media.mtime,
+        formatStartTime: media.probe.formatStartTime ?? null,
+        audioCodec: stream.codec,
+        audioStreamIndex: stream.index,
+      },
+      originSeconds,
+    },
+    previewCueGain(previewMutePreferenceStore.getState()),
+  );
+}
+
+/** The owner of the Web Audio cue of a native source (ADR 062) and of an audio source (ADR 109). */
 function createPreviewNativeCueOwner(): NativeCueOwner {
   return createNativeCueOwner({
     createCue: (target, gain) =>
@@ -393,9 +425,10 @@ function toPlaybackSource(media: ImportMediaResult | null): PlaybackSource | nul
   if (!media) {
     return null;
   }
-  // The anchor of a MediaSource source is known before its first frame (ADR 046). So is the anchor
-  // of an MP4 whose import gives the time of its first picture (ADR 107, ADR 108).
-  const isMediaSource = previewPathOf(media).kind === "mediaSource";
+  // The anchor of a MediaSource source is known before its first frame (ADR 046), and so is the anchor
+  // of an audio source (ADR 109), and of an MP4 whose import gives the time of its first picture (ADR
+  // 107, ADR 108).
+  const path = previewPathOf(media).kind;
   const first = media.firstPictureTime;
   return {
     path: media.path,
@@ -408,12 +441,14 @@ function toPlaybackSource(media: ImportMediaResult | null): PlaybackSource | nul
     avgFrameRate: media.probe.avgFrameRate,
     rFrameRate: media.probe.rFrameRate,
     reportedFrameCount: media.probe.reportedFrameCount,
-    mediaSource: isMediaSource,
-    anchorMediaTime: isMediaSource
-      ? ANCHOR_MEDIA_TIME
-      : first === undefined
-        ? null
-        : first.n / first.d,
+    mediaSource: path === "mediaSource",
+    audioOnly: path === "audio",
+    anchorMediaTime:
+      path !== "native"
+        ? ANCHOR_MEDIA_TIME
+        : first === undefined
+          ? null
+          : first.n / first.d,
   };
 }
 
@@ -705,12 +740,16 @@ export function PreviewPane() {
   // so the volume reaches it.
   const scrubAudioRef = useRef<HTMLAudioElement | null>(null);
 
-  // The Web Audio cue of a native source on macOS (ADR 062). The effect below builds the owner
-  // when it first starts a cue.
+  // The Web Audio cue of a native source on macOS (ADR 062), and of an audio source (ADR 109). The
+  // effects below build the owner when they first start a cue.
   const nativeCueOwnerRef = useRef<NativeCueOwner | null>(null);
 
-  // The elements follow the volume, and the Web Audio cues follow the mute toggle and the
-  // volume through their gain (ADR 046, ADR 062).
+  // The player of an audio source (ADR 109), in place of a video element, and the stream that it reads.
+  const audioPlayerRef = useRef<AudioPlayer | null>(null);
+  const audioPlayerStreamRef = useRef<HeldAudioStream | null>(null);
+
+  // The elements follow the volume. The audio player and the Web Audio cues follow the mute toggle and
+  // the volume through their gain (ADR 046, ADR 062).
   useEffect(() => {
     const volume = previewElementVolume(volumePercent);
     if (videoRef.current) {
@@ -722,6 +761,7 @@ export function PreviewPane() {
     const gain = previewCueGain({ muted: isMuted, volumePercent });
     mediaSourceOwnerRef.current?.setGain(gain);
     nativeCueOwnerRef.current?.setGain(gain);
+    audioPlayerRef.current?.setGain(gain);
   }, [isMuted, volumePercent]);
 
   // The wait follows the deferred navigation of the store, and it counts only while the
@@ -842,6 +882,7 @@ export function PreviewPane() {
     [media, previewStream],
   );
   const isMediaSource = previewPath?.kind === "mediaSource";
+  const isAudio = previewPath?.kind === "audio";
 
   // What the decode-failure panel says about this source and its trigger.
   const decodeFailure = useMemo(
@@ -858,8 +899,10 @@ export function PreviewPane() {
   );
 
   // The frame takes the ratio of the picture while it holds the video element, and 16:9 for
-  // the empty state, the loading state, the import-error view and the decode-failure panel.
-  const frameAspectRatio = previewFrameAspectRatio(frameRatio, {
+  // the empty state, the loading state, the import-error view, the decode-failure panel and an audio
+  // source.
+  const shownRatio = isAudio ? INITIAL_PREVIEW_FRAME_RATIO_STATE : frameRatio;
+  const frameAspectRatio = previewFrameAspectRatio(shownRatio, {
     hasMedia: media !== null,
     decodeFailed,
   });
@@ -868,12 +911,12 @@ export function PreviewPane() {
   // picture is wider or taller than the limits of the frame ratio, and the element then adds
   // bars. The subtitle and the In and Out badges take this box, so they stay on the picture.
   const pictureBoxStyle = previewPictureBoxStyle(
-    previewPictureBox(frameRatio, frameAspectRatio),
+    previewPictureBox(shownRatio, frameAspectRatio),
   );
   // The picture fills the frame while the frame has its ratio. It then covers the content box
   // of the snapped frame (`preview-frame-fit`), which is on whole device pixels under the
   // conditions that `previewVideoObjectFit` names. It keeps its shape with bars otherwise.
-  const videoObjectFit = previewVideoObjectFit(frameRatio, frameAspectRatio);
+  const videoObjectFit = previewVideoObjectFit(shownRatio, frameAspectRatio);
 
   // The picture check of the mounted video element. The ref callback clears it when the
   // element leaves the tree: on a source change, on the decode-failure panel, and on unmount.
@@ -998,7 +1041,7 @@ export function PreviewPane() {
     NATIVE_SOURCE_PCM_CUE &&
     media !== null &&
     previewStream !== null &&
-    !isMediaSource &&
+    previewPath?.kind === "native" &&
     !decodeFailed &&
     !isRecalibrating &&
     attachedSourceRevisionKey === sourceRevisionKey &&
@@ -1033,26 +1076,51 @@ export function PreviewPane() {
       return;
     }
     const owner = (nativeCueOwnerRef.current ??= createPreviewNativeCueOwner());
-    owner.attach(
-      element,
-      {
-        sourceRevisionKey,
-        source: {
-          path: current.path,
-          size: current.size,
-          mtime: current.mtime,
-          formatStartTime: current.probe.formatStartTime ?? null,
-          audioCodec: stream.codec,
-          audioStreamIndex: stream.index,
-        },
-        originSeconds,
-      },
-      previewCueGain(previewMutePreferenceStore.getState()),
-    );
+    attachNativeCue(owner, element, current, stream, originSeconds);
     return () => {
       owner.detach(element);
     };
   }, [usesNativePcmCue, sourceRevisionKey, elementKey, previewStreamIndex]);
+
+  // The player of an audio source and its step cue (ADR 109). A new element key replaces both, as it
+  // replaces a video element. As in the ref callback of that element, the media, the stream and the
+  // level are read here, so a new import of the open file keeps the player.
+  const playsAudio = isAudio && !decodeFailed;
+  useLayoutEffect(() => {
+    const current = attachedMediaStore.getState().media;
+    const source = toPlaybackSource(current);
+    if (!playsAudio || current === null || source === null) {
+      return;
+    }
+    const stream = previewStreamOf(current);
+    const path = previewPathOf(current, stream);
+    if (stream === null || path.kind !== "audio") {
+      return;
+    }
+    const { player, stop } = startAudioPreview({
+      source,
+      timeline: path.timeline,
+      parts: browserAudioParts(current, stream, path.timeline),
+      level: previewCueGain(previewMutePreferenceStore.getState()),
+      store: playbackStore,
+      sequence: sequencePlayback,
+      decodedSources,
+      onFailure: setFailureTrigger,
+    });
+    audioPlayerRef.current = player;
+    audioPlayerStreamRef.current = {
+      sourceRevisionKey: getSourceRevisionKey(source),
+      audioStreamIndex: stream.index,
+    };
+    const cueOwner = (nativeCueOwnerRef.current ??= createPreviewNativeCueOwner());
+    attachNativeCue(cueOwner, player, current, stream, path.timeline.originSeconds);
+    return () => {
+      audioPlayerRef.current = null;
+      audioPlayerStreamRef.current = null;
+      cueOwner.detach(player);
+      stop();
+    };
+  }, [playsAudio, elementKey, decodedSources]);
 
   // The audio track of a native element on macOS (ADR 070, "The native preview"). The preview
   // turns on the track of the effective stream when the tracks of the element match the streams
@@ -1142,12 +1210,13 @@ export function PreviewPane() {
     };
   }, [followsNativeAudioTrack, sourceRevisionKey, elementKey, previewStreamIndex]);
 
-  // A change of the effective audio stream (ADR 070). The windows of a MediaSource element map
-  // the stream that they read when the element started, so a change replaces the element through
-  // the reload of ADR 039, with no stall, as a recalibration does (ADR 063). The new element reads
-  // the stream again in the ref callback above. The listener reads the media and the owners when
-  // the override changes, so the replacement starts in the task of the choice of the user, and
-  // the mark of the submenu and the stream of the new windows come from one state.
+  // A change of the effective audio stream (ADR 070). The windows of a MediaSource element and of the
+  // audio player map the stream that they read when the element started, so a change replaces the
+  // element through the reload of ADR 039, with no stall, as a recalibration does (ADR 063). The new
+  // element reads the stream again in the ref callback above, and the new player reads it in the
+  // layout effect above. The listener reads the media and the owners when the override changes, so
+  // the replacement starts in the task of the choice of the user, and the mark of the submenu and
+  // the stream of the new windows come from one state.
   useEffect(
     () =>
       audioOverrideStore.subscribe((state, previous) => {
@@ -1171,9 +1240,11 @@ export function PreviewPane() {
           // a new media object, so it belongs to the attached source.
           showsFailure: decodeFailedRef.current,
           held:
-            path.kind === "mediaSource"
-              ? (mediaSourceOwnerRef.current?.held() ?? null)
-              : (nativeCueOwnerRef.current?.held() ?? null),
+            path.kind === "audio"
+              ? audioPlayerStreamRef.current
+              : path.kind === "mediaSource"
+                ? (mediaSourceOwnerRef.current?.held() ?? null)
+                : (nativeCueOwnerRef.current?.held() ?? null),
           // Step 8 of an open changes the overrides after the new sequence (ADR 072).
           isNewSequence:
             previewSequenceGeneration(timelineStore.getState()) !==
@@ -1748,6 +1819,20 @@ export function PreviewPane() {
                       {t("preview.decodeFailure.openAnother")}
                     </Button>
                   </div>
+                ) : isAudio ? (
+                  /* An audio source has no picture (ADR 109). The layout effect above plays it. */
+                  <div
+                    role="img"
+                    aria-label={t("preview.audioLabel", { fileName: media.fileName })}
+                    className="flex max-w-full flex-col items-center gap-3 p-4 text-center"
+                  >
+                    <div className="grid size-12 shrink-0 place-items-center rounded-xl border border-preview-border bg-preview-background text-preview-muted">
+                      <AudioLines className="size-6" />
+                    </div>
+                    <p className="line-clamp-2 text-sm font-medium wrap-anywhere text-preview-foreground">
+                      {media.fileName}
+                    </p>
+                  </div>
                 ) : (
                   <video
                     ref={videoRefCallback}
@@ -1883,7 +1968,7 @@ export function PreviewPane() {
                     picture, and it needs none of the native feature attributes of the video. */}
                 {media.probe.audio &&
                   !decodeFailed &&
-                  !isMediaSource &&
+                  previewPath?.kind === "native" &&
                   attachedSourceRevisionKey === sourceRevisionKey &&
                   calibrationStatus !== "calibrating" &&
                   !usesNativePcmCue &&
@@ -1966,7 +2051,7 @@ export function PreviewPane() {
               {!decodeFailed && (
                 <PreviewBufferingIndicator
                   key={`buffering-${elementKey}`}
-                  videoRef={videoRef}
+                  elementRef={isAudio ? audioPlayerRef : videoRef}
                 />
               )}
             </>

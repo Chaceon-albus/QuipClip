@@ -16845,12 +16845,28 @@ describe("The player of an audio source (ADR 109)", () => {
   const key = getSourceRevisionKey(source);
   const ptsAt = (seconds: number) => String(2112 + seconds * 44_100) as Pts;
 
-  it("sends no seek at its start, and a seek to a PTS has no aim", () => {
+  /** The store with a player that is ready, or that plays from 1 s to 2 s. */
+  function attached({ segment = false }: { segment?: boolean } = {}) {
     const store = createPlaybackStore();
     const player = createFakeVideo({ duration: 10 });
     store.getState().attach(source, player);
     store.getState().syncReady(key, player);
-    store.getState().syncPresentedFrame(key, 0, undefined, player);
+    const report = (mediaTime: number) => {
+      store.getState().syncPresentedFrame(key, mediaTime, undefined, player);
+    };
+    report(0);
+    if (segment) {
+      store.getState().playSegment(ptsAt(1), ptsAt(2));
+      fireSeeked(store, key, player);
+      report(1);
+      // The seek to the In paused the player.
+      player.pauseCalls = 0;
+    }
+    return { store, player, report };
+  }
+
+  it("sends no seek at its start, and a seek to a PTS has no aim", () => {
+    const { store, player, report } = attached();
     expect(player.currentTimeSets).toBe(0);
     expect(store.getState()).toMatchObject({
       calibrationStatus: "ready",
@@ -16859,6 +16875,8 @@ describe("The player of an audio source (ADR 109)", () => {
     // A video element of the same source sends one before it plays (ADR 107).
     store.getState().play();
     expect(player.currentTimeSets).toBe(0);
+    report(0.01);
+    expect(store.getState().presentedFrame?.inferredSourcePts).toBe("2553");
     store.getState().seekToPts(ptsAt(3));
     expect(player.currentTime).toBe(3);
   });
@@ -17057,5 +17075,72 @@ describe("The player of an audio source (ADR 109)", () => {
       }
       expect(wrong).toEqual([]);
     }
+  });
+
+  it("does not stop a segment at the report of its last step", () => {
+    const { store, player, report } = attached({ segment: true });
+    report(1.99);
+    report(1.99);
+    expect(player.paused).toBe(false);
+    expect(store.getState()).toMatchObject({
+      isPlaying: true,
+      playbackStop: { phase: "playing" },
+      segmentPlayback: { reached: false },
+    });
+  });
+
+  it("stops a segment once when the player is at the Out", () => {
+    const { store, player, report } = attached({ segment: true });
+    report(1.99);
+    store.getState().syncStopReached(key, player);
+    expect(player.pauseCalls).toBe(1);
+    const stopped = {
+      isPlaying: false,
+      presentedFrame: { inferredSourcePts: ptsAt(1.99) },
+      playbackStop: {
+        phase: "stopped",
+        inPts: ptsAt(1),
+        outPts: ptsAt(2),
+        restPts: ptsAt(1.99),
+        windowEndSeconds: null,
+      },
+      segmentPlayback: { reached: true },
+    };
+    expect(store.getState()).toMatchObject(stopped);
+    // The pause of the player reports the step again and sends its event.
+    report(1.99);
+    store.getState().syncPause(key, player);
+    store.getState().syncStopReached(key, player);
+    expect(store.getState()).toMatchObject(stopped);
+    expect(player.pauseCalls).toBe(1);
+    expect(player.currentTimeSets).toBe(1);
+  });
+
+  it("does not stop for another player, or with no Out", () => {
+    const { store, player } = attached({ segment: true });
+    store.getState().syncStopReached(key, createFakeVideo());
+    store.getState().syncStopReached("/b.m4a:1:1", player);
+    expect(store.getState().playbackStop?.phase).toBe("playing");
+    store.getState().play();
+    expect(store.getState().playbackStop).toBeNull();
+    store.getState().syncStopReached(key, player);
+    expect(store.getState().isPlaying).toBe(true);
+    expect(player.pauseCalls).toBe(0);
+  });
+
+  it("keeps the stop of a listener that starts another segment at the pause", () => {
+    const { store, player } = attached({ segment: true });
+    const end = store.subscribe((state, before) => {
+      if (before.isPlaying && !state.isPlaying) {
+        end();
+        store.getState().playSegment(ptsAt(4), ptsAt(5));
+      }
+    });
+    store.getState().syncStopReached(key, player);
+    expect(store.getState()).toMatchObject({
+      isPlaying: true,
+      playbackStop: { phase: "playing", inPts: ptsAt(4) },
+      segmentPlayback: { reached: false },
+    });
   });
 });

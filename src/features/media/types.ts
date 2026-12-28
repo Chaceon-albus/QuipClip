@@ -142,6 +142,13 @@ export type VideoRotation = (typeof VIDEO_ROTATIONS)[number];
  * Normalized container and stream metadata extracted by ffprobe.
  */
 export type MediaProbe = {
+  /**
+   * True for an audio source (ADR 109): the file has audio and no pictures. Absent for a video
+   * source. In an audio source, each field with `video` in its name and `approximateDurationSeconds`
+   * describe the preferred audio stream. The codec is empty, the size is 0 x 0, and the two frame
+   * rates are the steps of the page (`audioStepRate`).
+   */
+  audioOnly?: boolean;
   /** Container format short names (e.g. ["mov", "mp4", "m4a"]). */
   formatNames: string[];
   /** Descriptive long name for the container format, or null if unspecified. */
@@ -156,9 +163,9 @@ export type MediaProbe = {
   pixelFormat: string | null;
   /** Color bit depth per component (e.g. 8, 10, 1..=4_294_967_295), or null if unstated. */
   bitDepth: number | null;
-  /** Video frame width in pixels (1..=4_294_967_295). */
+  /** Video frame width in pixels (1..=4_294_967_295), or 0 in an audio source. */
   width: number;
-  /** Video frame height in pixels (1..=4_294_967_295). */
+  /** Video frame height in pixels (1..=4_294_967_295), or 0 in an audio source. */
   height: number;
   /** Index of the probed video stream within the container (0..=4_294_967_295). */
   videoStreamIndex: number;
