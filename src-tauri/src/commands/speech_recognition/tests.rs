@@ -1,4 +1,5 @@
 use super::*;
+use crate::commands::export::tests::audio_source::audio_probe;
 use crate::commands::export::tests::{
     check_in_two_steps, check_until_stopped, each_report, first_packet_unread, no_audio_gaps,
     no_front_graphs, sample_preset, sample_probe_with_a_missed_audio_start, sample_rate_not_read,
@@ -95,11 +96,27 @@ fn the_request_names_its_engine_its_language_and_its_number() {
 fn a_request_of_other_streams_or_with_an_invalid_preset_is_refused_at_once() {
     let path = PathBuf::from("/media/a.mp4");
     assert!(check_request(&request_of(&path, Engine::AppleSpeech)).is_ok());
-    for streams in [ExportStreams::AudioOnly, ExportStreams::VideoOnly] {
+    // The sources decide the streams: an audio source has no video (ADR 109).
+    for audio_only in [false, true] {
         let mut request = request_of(&path, Engine::AppleSpeech);
-        request.streams = streams;
-        let error = check_request(&request).unwrap_err();
-        assert_eq!(error.code, RecognitionErrorCode::InvalidRequest);
+        request.sources[0].audio_only = audio_only;
+        for streams in [
+            ExportStreams::VideoAndAudio,
+            ExportStreams::AudioOnly,
+            ExportStreams::VideoOnly,
+        ] {
+            request.streams = streams;
+            let checked = check_request(&request);
+            if streams == recognition_streams(&request.sources) {
+                assert_eq!(checked, Ok(()));
+                assert_eq!(streams.writes_video(), !audio_only);
+                assert_eq!(request.plan_scope().streams, streams);
+            } else {
+                let error = checked.unwrap_err();
+                assert_eq!(error.code, RecognitionErrorCode::InvalidRequest);
+                assert!(error.detail.is_some());
+            }
+        }
     }
     let mut invalid = request_of(&path, Engine::AppleSpeech);
     invalid.preset.audio_gain_tenths_db = 1_000;
@@ -629,6 +646,76 @@ fn the_audio_process_converts_to_16000_hz_with_no_gain() {
     assert_eq!(audio.channel_count, Some(2));
 }
 
+/// A request for one second of an audio source.
+fn audio_request_of(path: &Path) -> StartRecognitionRequest {
+    let mut request = request_of(path, Engine::FunAsrNano);
+    request.sources[0].audio_only = true;
+    request.pieces[0].out_pts = Pts::new(48_000);
+    request.streams = ExportStreams::AudioOnly;
+    request
+}
+
+#[test]
+fn the_one_process_of_an_audio_source_converts_to_16000_hz_with_no_gain() {
+    let directory = TestDirectory::new();
+    let source = source_in(&directory);
+    let request = audio_request_of(&source);
+    let prepared = prepare(&directory, &request, audio_probe()).unwrap();
+    let arguments = prepared.arguments.as_ref().unwrap();
+    // The WAV output on stdout at 16000 Hz, and no video.
+    assert!(
+        arguments
+            .windows(7)
+            .any(|window| window == ["-c:a", "pcm_f32le", "-ar", "16000", "-f", "wav", "pipe:1"]),
+        "{arguments:?}"
+    );
+    let maps = arguments.windows(2).filter(|pair| pair[0] == "-map");
+    assert_eq!(maps.map(|pair| &pair[1]).collect::<Vec<_>>(), ["[a]"]);
+    let graph = fs::read_to_string(prepared.work.file_path(AUDIO_GRAPH_FILE)).unwrap();
+    assert!(!graph.contains("volume="), "{graph}");
+    assert!(!graph.contains("color="), "{graph}");
+    // The run gets the start of the piece.
+    let jobs = RecognitionJobs::default();
+    let handle = jobs.begin(1).unwrap();
+    let end = finish_recognition(
+        &handle,
+        Ok(prepared),
+        1,
+        || Ok(command_without_console("worker")),
+        &held(),
+        &Quiet,
+        |_, run, _, _, _| {
+            assert_eq!(run.channels, Some(2));
+            assert_eq!(run.starts.start_seconds(), [0.0]);
+            assert_eq!(run.starts.expected_length().to_f64(), 1.0);
+            RunOutcome::Failed(EndCode::Run(RunCode::ModelLoadFailed), None)
+        },
+    );
+    assert_eq!(end.code, Some(EndCode::Run(RunCode::ModelLoadFailed)));
+}
+
+#[test]
+fn a_mix_of_audio_and_video_sources_is_refused_by_the_preparation() {
+    // One sequence has sources of one kind (ADR 109), so the page never asks for a mix.
+    let directory = TestDirectory::new();
+    let source = source_in(&directory);
+    let mut request = audio_request_of(&source);
+    request.sources.push(ExportSourceWire {
+        id: "video".to_owned(),
+        audio_only: false,
+        ..request.sources[0].clone()
+    });
+    request.pieces.push(ExportPieceWire {
+        source_id: "video".to_owned(),
+        ..request.pieces[0].clone()
+    });
+    request.segment_count = 2;
+    request.streams = ExportStreams::VideoAndAudio;
+    assert_eq!(check_request(&request), Ok(()));
+    let error = prepare(&directory, &request, audio_probe()).unwrap_err();
+    assert_eq!(error.code, ExportErrorCode::InvalidSources);
+}
+
 #[test]
 fn a_count_that_the_plan_does_not_give_or_that_a_wav_cannot_hold_checks_no_count() {
     assert_eq!(export_channels(Some(6)), Some(6));
@@ -794,6 +881,14 @@ fn the_end_message_follows_the_preparation_the_plan_and_the_run() {
         never,
     );
     assert_eq!(end.code, Some(EndCode::Run(RunCode::NoAudio)));
+    // The same in an export of only audio, whose plan refuses it.
+    let mut silent = audio_probe();
+    silent.audio.as_mut().unwrap().holds_no_packets = true;
+    let refused = prepare(&directory, &audio_request_of(&source), silent);
+    let code = refused.as_ref().unwrap_err().code;
+    assert_eq!(code, ExportErrorCode::SourceHasNoAudio);
+    let silent = finish_recognition(&handle, refused, 1, no_worker, &held, &Quiet, never);
+    assert_eq!(silent, end);
     // A plan whose pieces are not the pieces of the request.
     let end = finish_recognition(
         &handle,

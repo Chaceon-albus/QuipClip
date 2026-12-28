@@ -7,7 +7,7 @@ use super::changed_audio::{
 use super::*;
 
 /// The probe of a file with only audio, whose ticks are the samples of its one stream.
-fn audio_probe() -> MediaProbe {
+pub(in crate::commands) fn audio_probe() -> MediaProbe {
     let audio = stream_probe(0, "aac", 48_000, 2);
     MediaProbe {
         audio_only: true,

@@ -67,8 +67,8 @@ use std::sync::atomic::AtomicBool;
 use tauri::AppHandle;
 
 /// The request of [`export_piece_starts`]: the fields of the request of a recognition of the whole
-/// export (`StartRecognitionRequest`) that decide the plan. The streams are always `videoAndAudio`,
-/// so the request does not name them.
+/// export (`StartRecognitionRequest`) that decide the plan. The kind of the sources gives the
+/// streams ([`recognition_scope`]), so the request does not name them.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PieceStartsRequest {
@@ -176,6 +176,8 @@ impl PieceStartsErrorCode {
             ExportErrorCode::SourceKindChanged => Self::SourceKindChanged,
             ExportErrorCode::SourceFrameRateUnknown => Self::SourceFrameRateUnknown,
             ExportErrorCode::SourceAudioRateUnknown => Self::SourceAudioRateUnknown,
+            // The code of an export of only audio (ADR 109). A recognition ends with `noAudio` too.
+            ExportErrorCode::SourceHasNoAudio => Self::NoAudio,
             ExportErrorCode::CommandExecutionFailed => Self::CommandExecutionFailed,
             ExportErrorCode::PiecesOutOfOrder => Self::PiecesOutOfOrder,
             ExportErrorCode::TooManySources => Self::TooManySources,
@@ -327,13 +329,12 @@ fn parse_request(value: Option<serde_json::Value>) -> Result<PieceStartsRequest,
     Ok(request)
 }
 
-/// The starts of the `pieces` pieces of `plan`. The rule of the starts is about the audio process,
-/// so a plan with no audio process is `noAudio`, as for a recognition. Such a plan has one of two
-/// causes. No piece has an audio stream, and the export then has no audio. Or no audio stream has a
-/// packet, and the audio of the export is all silence. An export can give this silence a process
-/// ([`ExportPlan::kept_silence_waits`]), but the plan of a job never has it.
+/// The starts of the `pieces` pieces of `plan`. A plan in which no piece reads an audio stream is
+/// `noAudio`, as for a recognition. Such a plan has video, and one of two causes. No piece has an
+/// audio stream, and the export then has no audio. Or no audio stream has a packet, and the audio of
+/// the export is all silence.
 fn starts_of(plan: &ExportPlan, pieces: usize) -> Result<ExportPieceStarts, StartsFailure> {
-    if !plan.separate_audio_process() {
+    if !plan.reads_audio_stream() {
         return Err(StartsFailure::no_audio_stream());
     }
     Ok(ExportPieceStarts {

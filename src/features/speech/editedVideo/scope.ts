@@ -1,10 +1,10 @@
 /**
  * The scope of the edited video and its pieces (ADR 091, "The times of the edited video").
  *
- * The edited video is the whole export with video and audio. `export_piece_starts` takes its
- * sources, its pieces, its segment count and its preset, and gives the start of each piece. The
- * page builds the scope from the stores with `editedVideoScope`
- * (`components/layout/exportFlowController.ts`).
+ * The edited video is the whole export with video and audio, or with only audio when its sources
+ * are audio sources (ADR 109). `export_piece_starts` takes its sources, its pieces, its segment
+ * count and its preset, and gives the start of each piece. The page builds the scope from the
+ * stores with `editedVideoScope` (`components/layout/exportFlowController.ts`).
  *
  * The module has no React, DOM or store dependency.
  */
@@ -15,14 +15,15 @@ import {
   type ExportScopeInput,
 } from "@/features/export/scope";
 import type { LoudnessScope } from "@/features/loudness/types";
+import { recognitionStreamsOf } from "../recognition/request";
 import type { RecognitionScope } from "../recognition/types";
 import type { EditedVideoPiece } from "./types";
 
 /**
  * The scope of the edited video from the scope of the measurement of the whole export: the same
- * sources, pieces, segment count, preset and effective streams, with the streams
- * `videoAndAudio`. The times are those of an export with video and audio, also when the preset
- * starts with one stream only (ADR 091).
+ * sources, pieces, segment count, preset and effective streams, with the streams of a recognition
+ * (`recognitionStreamsOf`). So the times of a video are those of an export with video and audio,
+ * also when the preset starts with one stream only (ADR 091).
  */
 export function editedVideoScopeOf(scope: LoudnessScope): RecognitionScope {
   return {
@@ -30,7 +31,7 @@ export function editedVideoScopeOf(scope: LoudnessScope): RecognitionScope {
     pieces: scope.pieces,
     segmentCount: scope.segmentCount,
     preset: scope.preset,
-    streams: "videoAndAudio",
+    streams: recognitionStreamsOf(scope.sources),
     effectiveAudio: scope.effectiveAudio,
   };
 }

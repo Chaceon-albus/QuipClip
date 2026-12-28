@@ -179,6 +179,17 @@ describe("the scope of a recognition", () => {
     );
   });
 
+  it("tells Rust that the source is an audio source, and asks for no video (ADR 109)", () => {
+    const audio = { ...media, probe: { ...media.probe, audioOnly: true } };
+    const scope = videoRecognitionScope("A", audio, undefined);
+    const expected = videoRecognitionScope("A", media, undefined)!;
+    expect(scope).toEqual({
+      ...expected,
+      sources: [{ ...expected.sources[0], audioOnly: true }],
+      streams: "audioOnly",
+    });
+  });
+
   it("is null for a video with no known length", () => {
     const unknown = { ...media, probe: { ...media.probe, videoStartPts: null } };
     expect(videoRecognitionScope("A", unknown, undefined)).toBeNull();

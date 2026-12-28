@@ -195,9 +195,10 @@ pub enum RunCode {
 
 /// The codes of the export preparation that the end of a recognition can carry, in the order of
 /// [`ExportErrorCode`]. `types.test.ts` of the page reads this list, and the page refuses an end
-/// with another code. A recognition reads the streams `videoAndAudio`, with no destination and no
-/// copy of the audio, so the checks of the output file, of an export of audio only and of the run
-/// of an export do not run for it. The codes come from these steps:
+/// with another code. A recognition has no destination and no copy of the audio, so the checks of
+/// the output file and of the run of an export do not run for it. The code `sourceHasNoAudio` of an
+/// export of only audio (ADR 109) is not in the list, because the command makes it
+/// [`RunCode::NoAudio`]. The codes come from these steps:
 ///
 /// - the directories of the application: `appDataUnavailable`, `workDirectoryUnavailable`;
 /// - the check of the request and the plan: `noSegments`, `tooManySegments`, `invalidSources`,
@@ -1192,7 +1193,7 @@ mod tests {
                 tick_rate: 16_000,
                 frames: u64::try_from(seconds * 25).unwrap(),
             }],
-            frame_rate: Rational::new(25, 1).unwrap(),
+            frame_rate: Rational::new(25, 1),
             output_sample_rate: 16_000,
         })
         .unwrap()

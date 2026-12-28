@@ -301,7 +301,7 @@ fn the_starts_of_each_piece_come_in_the_order_of_the_pieces() {
     };
     let starts = PieceStarts::compute(&ExportTiming {
         pieces: vec![piece(16_000, 25), piece(8_000, 13), piece(8_000, 12)],
-        frame_rate: Rational::new(25, 1).unwrap(),
+        frame_rate: Rational::new(25, 1),
         output_sample_rate: 16_000,
     })
     .unwrap();

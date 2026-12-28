@@ -19,12 +19,13 @@ import type { RecognitionRecord, SpeechRecognitionResult } from "./types";
 
 /** The facts of an imported file that decide its key. */
 export type RecognizedMedia = Pick<ImportMediaResult, "path" | "size" | "mtime"> & {
-  readonly probe: Pick<MediaProbe, "audio" | "formatNames">;
+  readonly probe: Pick<MediaProbe, "audio" | "audioOnly" | "formatNames">;
 };
 
 /**
  * The key of the audio of the source of `media` with the audio stream override `override`: the
- * path and the revision of the file, and its effective audio stream (ADR 070).
+ * path and the revision of the file, true for an audio source, whose result has the time base of its
+ * audio (ADR 109), and its effective audio stream (ADR 070).
  *
  * It holds the effective stream, not the override. So a source with no override and a source with
  * an override of its preferred stream have one key, and a change of the audio track and a change
@@ -40,6 +41,7 @@ export function recognizedAudioKey(
     media.path,
     media.size,
     media.mtime,
+    media.probe.audioOnly === true,
     stream === null
       ? null
       : [stream.index, stream.codec, stream.sampleRate, stream.channels],

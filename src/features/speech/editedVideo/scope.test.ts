@@ -35,4 +35,18 @@ describe("the scope of the edited video", () => {
       streams: "videoAndAudio",
     });
   });
+
+  it("has only audio for audio sources, whatever the streams of the measurement (ADR 109)", () => {
+    const sources = MEASUREMENT.sources.map((source) => ({
+      ...source,
+      audioOnly: true,
+    }));
+    for (const streams of ["audioOnly", "videoAndAudio"] as const) {
+      expect(editedVideoScopeOf({ ...MEASUREMENT, sources, streams })).toEqual({
+        ...MEASUREMENT,
+        sources,
+        streams: "audioOnly",
+      });
+    }
+  });
 });

@@ -22,7 +22,8 @@
 //! 1/4194304 stays as it is.
 //!
 //! The start of a piece is the sum of the lengths of the pieces before it. The rule does not know
-//! two effects, so each piece has a **bound**, the most that the piece can move the later starts:
+//! two effects, so each piece has a **bound**, the most that the piece can move the later starts.
+//! In an export with video:
 //!
 //! - A chain that changes the sample rate can lose samples of a very short piece, up to all of
 //!   them. A piece of fewer than 2 frames can then lose all of its length, so its bound is its
@@ -51,6 +52,11 @@
 //! effect holds that difference. A video of fewer than 2 frames ends at 0, so `concat` adds no
 //! silence to such a piece, and the rounding does not change its samples.
 //!
+//! An export of audio sources has no video (ADR 109), so its pieces have no stand-in video, and the
+//! length of a piece is its audio. The graph also keeps a very short piece whose sample rate
+//! changes, and each piece came out less than one output sample longer or shorter than its audio
+//! (ADR 109, measurement 7). So its bound is one sample of the output rate, plus 2.25 µs.
+//!
 //! The tests of `starts_measured` check that the real start of each measured piece differs from
 //! the rule by at most the sum of the bounds of the pieces before it, plus one sample at
 //! 16000 Hz.
@@ -64,12 +70,14 @@
 //! counts of the plan are integers, and the plan already rounded them. The sums use exact `i128`
 //! arithmetic, so only a value that the result holds and that does not fit a [`Rational`] gives
 //! [`TimingError::Overflow`]. A step of a sum, the length of a piece, or a sum of bounds that does
-//! not fit an `i64` gives no error.
+//! not fit an `i64` gives no error. The one value that is not always exact is the minimum of
+//! condition 3 ([`PieceStarts::minimum_length`]).
 //!
-//! The minimum of condition 3 is computed as the sum of the videos of the pieces of 2 frames or
-//! more before the last piece, less one output sample and 2.25 µs for each of these pieces, plus
-//! the audio of the last piece, less 100 ms. That is the same value: for each piece before the
-//! last, its length less its bound is its part of that sum, because its audio cancels.
+//! The minimum is computed as the sum of what the pieces before the last piece keep, less one
+//! output sample and 2.25 µs for each piece that keeps something, plus the audio of the last
+//! piece, less 100 ms. A piece keeps its video of 2 frames or more, or in an export of only audio
+//! all of its audio. That is the same value: for each piece before the last, its length less its
+//! bound is its part of that sum, because the rest of its audio cancels.
 
 use super::frame_rate::stand_in_rate;
 use crate::ffmpeg::export::{ExportPlan, OutputTiming};
@@ -91,8 +99,29 @@ pub struct PieceTiming {
     pub audio_ticks: i64,
     /// The rate of the ticks in hertz ([`ExportPlan::audio_tick_rate`]).
     pub tick_rate: u32,
-    /// The frame count of the piece in the plan: the frames of its stand-in video.
+    /// The frame count of the piece in the plan: the frames of its stand-in video. It is 0 in an
+    /// export of only audio.
     pub frames: u64,
+}
+
+impl PieceTiming {
+    /// The part of the piece that its chain cannot lose, in seconds as a numerator and a
+    /// denominator more than 0, or `None` when the chain can lose all of the piece. With a
+    /// `frame_rate`, the rate at which `concat` counts the frames, it is the video. Without one, it
+    /// is the audio.
+    fn kept(&self, frame_rate: Option<Rational>) -> Option<(i128, i128)> {
+        let Some(frame_rate) = frame_rate else {
+            return Some((i128::from(self.audio_ticks), i128::from(self.tick_rate)));
+        };
+        // A video of one frame lasts nothing in `concat`, so only 2 frames or more count. The
+        // product is at most 2^64 * 2^31, so it fits.
+        (self.frames >= 2).then(|| {
+            (
+                i128::from(self.frames) * i128::from(frame_rate.den()),
+                i128::from(frame_rate.num()),
+            )
+        })
+    }
 }
 
 /// What the rule reads of a plan: each piece in the order of the export, and the two output
@@ -101,8 +130,8 @@ pub struct PieceTiming {
 pub struct ExportTiming {
     /// The pieces, in the order of the export.
     pub pieces: Vec<PieceTiming>,
-    /// The output frame rate, in frames per second.
-    pub frame_rate: Rational,
+    /// The output frame rate, in frames per second, or `None` for an export of only audio.
+    pub frame_rate: Option<Rational>,
     /// The output sample rate of the plan in hertz, before the conversion to the rate of a
     /// recognition.
     pub output_sample_rate: u32,
@@ -113,7 +142,7 @@ pub struct ExportTiming {
 pub enum TimingError {
     /// The plan has no audio part, or a piece has no audio ticks or no tick rate.
     NoAudio,
-    /// The plan has no video part, or a piece has no frame count.
+    /// The plan has a video part, and a piece has no frame count.
     NoVideo,
     /// The plan has no pieces.
     NoPieces,
@@ -125,16 +154,20 @@ pub enum TimingError {
 }
 
 impl ExportTiming {
-    /// Read the timing of `plan`: the plan of an export with video and audio, as the preparation
-    /// of the loudness measurement gives it (`commands::export::PreparedPlan::plan`).
+    /// Read the timing of `plan`: the plan of an export with video and audio or with only audio, as
+    /// the preparation of the loudness measurement gives it
+    /// (`commands::export::PreparedPlan::plan`).
     ///
     /// # Errors
     ///
-    /// [`TimingError::NoVideo`] or [`TimingError::NoAudio`] when the plan lacks the part, and
-    /// [`TimingError::NoPieces`] for a plan without pieces.
+    /// [`TimingError::NoAudio`] when the plan has no audio, [`TimingError::NoVideo`] when a piece of
+    /// a plan with video has no frame count, and [`TimingError::NoPieces`] for a plan without
+    /// pieces.
     pub fn from_plan(plan: &ExportPlan) -> Result<Self, TimingError> {
-        let video = plan.video.as_ref().ok_or(TimingError::NoVideo)?;
-        let OutputTiming::ConstantFrameRate(frame_rate) = video.timing;
+        let frame_rate = plan.video.as_ref().map(|video| {
+            let OutputTiming::ConstantFrameRate(frame_rate) = video.timing;
+            frame_rate
+        });
         let audio = plan.audio.as_ref().ok_or(TimingError::NoAudio)?;
         if plan.segments.is_empty() {
             return Err(TimingError::NoPieces);
@@ -154,7 +187,10 @@ impl ExportTiming {
                     // `graph::audio_exact_end` computes it.
                     audio_ticks: out_tick.saturating_sub(in_tick).max(0),
                     tick_rate: plan.audio_tick_rate(index).ok_or(TimingError::NoAudio)?,
-                    frames: segment.frames.ok_or(TimingError::NoVideo)?,
+                    frames: match frame_rate {
+                        Some(_) => segment.frames.ok_or(TimingError::NoVideo)?,
+                        None => 0,
+                    },
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -193,7 +229,10 @@ impl PieceStarts {
         }
         // The rate at which `concat` counts the frames of each stand-in. FFmpeg refuses a rate that
         // is not more than 0, so `stand_in_rate` gives `None` for it too.
-        let frame_rate = stand_in_rate(timing.frame_rate).ok_or(TimingError::FrameRate)?;
+        let frame_rate = timing
+            .frame_rate
+            .map(|rate| stand_in_rate(rate).ok_or(TimingError::FrameRate))
+            .transpose()?;
         if timing.output_sample_rate == 0 || timing.pieces.iter().any(|piece| piece.tick_rate == 0)
         {
             return Err(TimingError::Overflow);
@@ -205,42 +244,31 @@ impl PieceStarts {
         let mut starts = Vec::with_capacity(timing.pieces.len());
         let mut bounds = Vec::with_capacity(timing.pieces.len());
         let mut start = Rational::new(0, 1).ok_or(TimingError::Overflow)?;
-        // The frames of the pieces of 2 frames or more before the last piece, and their count.
-        let mut counted_frames: i128 = 0;
+        // What the pieces before the last piece keep, and the count of those that keep something.
+        let mut minimum = Vec::new();
         let mut counted: i128 = 0;
         for (index, piece) in timing.pieces.iter().enumerate() {
             starts.push(start);
             let audio = (i128::from(piece.audio_ticks), i128::from(piece.tick_rate));
-            // A video of one frame lasts nothing in `concat`, so only 2 frames or more count.
-            let counts = piece.frames >= 2;
-            // At most 2^64 * 2^31, so it fits.
-            let video = if counts {
-                (
-                    i128::from(piece.frames) * i128::from(frame_rate.den()),
-                    i128::from(frame_rate.num()),
-                )
-            } else {
-                (0, 1)
-            };
-            // At most 2^63 * 2^31 against 2^95 * 2^32: each product fits.
-            let audio_is_longer = audio.0 * video.1 > video.0 * audio.1;
-            let bound = if !counts {
+            let kept = piece.kept(frame_rate);
+            let shortest = kept.unwrap_or((0, 1));
+            // At most 2^63 * 2^32 against 2^95 * 2^32: each product fits.
+            let audio_is_longer = audio.0 * shortest.1 > shortest.0 * audio.1;
+            let bound = if kept.is_none() {
                 exact_sum(&[audio])
             } else if audio_is_longer {
-                exact_sum(&[audio, (-video.0, video.1), output_sample, rounding])
+                exact_sum(&[audio, (-shortest.0, shortest.1), output_sample, rounding])
             } else {
                 exact_sum(&[output_sample, rounding])
             };
             bounds.push(bound.ok_or(TimingError::Overflow)?);
             // No piece starts after the last one, so its length is not needed.
             if index != last {
-                let length = if audio_is_longer { audio } else { video };
+                let length = if audio_is_longer { audio } else { shortest };
                 start = exact_sum(&[(i128::from(start.num()), i128::from(start.den())), length])
                     .ok_or(TimingError::Overflow)?;
-                if counts {
-                    counted_frames = counted_frames
-                        .checked_add(i128::from(piece.frames))
-                        .ok_or(TimingError::Overflow)?;
+                if let Some(kept) = kept {
+                    minimum.push(kept);
                     counted += 1;
                 }
             }
@@ -252,23 +280,18 @@ impl PieceStarts {
         .ok_or(TimingError::Overflow)?;
         let expected_length = starts[last].add(last_audio).ok_or(TimingError::Overflow)?;
         // The expected length less the bounds of the pieces before the last, less the tolerance.
-        // For each piece before the last, its length less its bound is its video less one output
-        // sample and the rounding, or 0 for fewer than 2 frames: its audio cancels.
-        let minimum_length = counted_frames
-            .checked_mul(i128::from(frame_rate.den()))
-            .and_then(|videos| {
-                exact_sum(&[
-                    (videos, i128::from(frame_rate.num())),
-                    (-counted * output_sample.0, output_sample.1),
-                    (-counted * rounding.0, rounding.1),
-                    (i128::from(last_audio.num()), i128::from(last_audio.den())),
-                    (
-                        -i128::from(LENGTH_TOLERANCE.0),
-                        i128::from(LENGTH_TOLERANCE.1),
-                    ),
-                ])
-            })
-            .ok_or(TimingError::Overflow)?;
+        // For each piece before the last, its length less its bound is what it keeps less one output
+        // sample and the rounding, or 0 when it keeps nothing.
+        minimum.extend([
+            (-counted * output_sample.0, output_sample.1),
+            (-counted * rounding.0, rounding.1),
+            (i128::from(last_audio.num()), i128::from(last_audio.den())),
+            (
+                -i128::from(LENGTH_TOLERANCE.0),
+                i128::from(LENGTH_TOLERANCE.1),
+            ),
+        ]);
+        let minimum_length = sum_or_less(&minimum).ok_or(TimingError::Overflow)?;
         Ok(Self {
             starts,
             bounds,
@@ -304,7 +327,9 @@ impl PieceStarts {
     }
 
     /// The shortest audio, in seconds, that passes condition 3: the expected length, less the sum
-    /// of the bounds of the pieces before the last piece, less 100 ms. It can be 0 or less.
+    /// of the bounds of the pieces before the last piece, less 100 ms. It can be 0 or less. When
+    /// this value does not fit a [`Rational`], as with sources of several unusual sample rates, it
+    /// is the last whole microsecond before it.
     #[must_use]
     pub fn minimum_length(&self) -> Rational {
         self.minimum_length
@@ -345,14 +370,40 @@ impl PieceStarts {
 
 /// The exact sum of `terms`, each a numerator and a denominator, or `None` when a denominator is
 /// not more than 0 or the sum does not fit a [`Rational`].
-///
-/// It adds the whole parts and the remainders apart, in `i128`. Each remainder is less than 1, so
-/// a step needs less than the count of the terms plus 1, times the least common multiple of the
-/// denominators. For the terms of [`PieceStarts::compute`] that is less than 2^121: they have at
-/// most four different denominators, each less than 2^32 (a rate in hertz, the numerator of a
-/// frame rate, 4000000 for the rounding, and 10, a factor of 4000000), or the denominator of a
-/// start and one of those. So a step that does not fit an `i64` gives no error.
 fn exact_sum(terms: &[(i128, i128)]) -> Option<Rational> {
+    let (whole, num, den) = wide_sum(terms)?;
+    // `whole + num / den` in lowest terms keeps the denominator `den`.
+    let den = i64::try_from(den).ok()?;
+    let num = whole.checked_mul(i128::from(den))?.checked_add(num)?;
+    Rational::new(i64::try_from(num).ok()?, den)
+}
+
+/// [`exact_sum`], or the last whole microsecond before the sum when the sum does not fit.
+fn sum_or_less(terms: &[(i128, i128)]) -> Option<Rational> {
+    exact_sum(terms).or_else(|| {
+        const MICROSECONDS: i64 = 1_000_000;
+        let (whole, num, den) = wide_sum(terms)?;
+        let scale = i128::from(MICROSECONDS);
+        let whole = whole.checked_add(num / den)?;
+        let rest = (num % den).checked_mul(scale)? / den;
+        let sum = whole.checked_mul(scale)?.checked_add(rest)?;
+        Rational::new(i64::try_from(sum).ok()?, MICROSECONDS)
+    })
+}
+
+/// The sum of `terms` as a whole part, and a remainder of 0 or more in lowest terms: its numerator
+/// and its denominator. `None` when a denominator is not more than 0 or a step does not fit.
+///
+/// It adds the whole parts and the remainders apart, in `i128`, so a step that does not fit an
+/// `i64` gives no error. Each remainder is less than 1, so a step needs less than the count of the
+/// terms plus 1, times the least common multiple of the denominators. The terms of
+/// [`PieceStarts::compute`] have the denominator of a start, or these: a rate in hertz, the
+/// numerator of a frame rate, 4000000 for the rounding, and 10, a factor of 4000000. With video,
+/// the minimum has four of them at most, each less than 2^32, so its steps need less than 2^121.
+/// Without video, the first terms of the minimum are the lengths of the pieces, so their sums are
+/// the starts. Each sum is in lowest terms before the next step, so it fits an `i64` when the start
+/// does, also when the rates of all sources have no common multiple that fits.
+fn wide_sum(terms: &[(i128, i128)]) -> Option<(i128, i128, i128)> {
     let mut whole: i128 = 0;
     // The sum of the remainders, `num / den` in lowest terms.
     let (mut num, mut den): (i128, i128) = (0, 1);
@@ -371,10 +422,7 @@ fn exact_sum(terms: &[(i128, i128)]) -> Option<Rational> {
         num /= divisor;
         den /= divisor;
     }
-    // `whole + num / den` in lowest terms keeps the denominator `den`.
-    let den = i64::try_from(den).ok()?;
-    let num = whole.checked_mul(i128::from(den))?.checked_add(num)?;
-    Rational::new(i64::try_from(num).ok()?, den)
+    Some((whole, num, den))
 }
 
 /// The greatest common divisor of two values that are not less than 0.
@@ -432,7 +480,19 @@ mod tests {
     fn timing(pieces: Vec<PieceTiming>, frame_rate: Rational, rate: u32) -> ExportTiming {
         ExportTiming {
             pieces,
-            frame_rate,
+            frame_rate: Some(frame_rate),
+            output_sample_rate: rate,
+        }
+    }
+
+    /// The timing of an export of only audio, with pieces of `(audio ticks, tick rate)`.
+    fn audio_timing(pieces: &[(i64, u32)], rate: u32) -> ExportTiming {
+        ExportTiming {
+            pieces: pieces
+                .iter()
+                .map(|&(audio_ticks, tick_rate)| piece(audio_ticks, tick_rate, 0))
+                .collect(),
+            frame_rate: None,
             output_sample_rate: rate,
         }
     }
@@ -508,6 +568,75 @@ mod tests {
         ));
         assert_eq!(starts.starts()[1], r(1, 12));
         assert_eq!(starts.bounds()[0], sum(&[r(1, 48_000), rounding()]));
+    }
+
+    #[test]
+    fn a_piece_without_video_is_as_long_as_its_audio() {
+        // ADR 109: 10 ms at 44100 Hz, 330 ms at 48000 Hz, and one second at 8000 Hz.
+        let starts = starts_of(&audio_timing(
+            &[(441, 44_100), (15_840, 48_000), (8_000, 8_000)],
+            48_000,
+        ));
+        assert_eq!(starts.starts(), [r(0, 1), r(1, 100), r(17, 50)]);
+        assert_eq!(starts.expected_length(), r(67, 50));
+        let bound = sum(&[r(1, 48_000), rounding()]);
+        assert_eq!(starts.bounds(), [bound, bound, bound]);
+        // The bounds of the two pieces before the last, and 100 ms.
+        let minimum = r(67, 50).sub(sum(&[bound, bound, r(1, 10)])).unwrap();
+        assert_eq!(starts.minimum_length(), minimum);
+    }
+
+    #[test]
+    fn a_short_piece_without_video_has_the_same_bound() {
+        // The graph keeps such a piece. One sample at 192000 Hz is less than one at 8000 Hz.
+        for (ticks, tick_rate, rate) in [
+            (480, 48_000, 48_000),
+            (16, 8_000, 48_000),
+            (1, 192_000, 8_000),
+            (0, 48_000, 48_000),
+        ] {
+            let starts = starts_of(&audio_timing(
+                &[(ticks, tick_rate), (i64::from(tick_rate), tick_rate)],
+                rate,
+            ));
+            let audio = r(ticks, i64::from(tick_rate));
+            let bound = sum(&[r(1, i64::from(rate)), rounding()]);
+            assert_eq!(starts.starts()[1], audio);
+            assert_eq!(
+                starts.bounds()[0],
+                bound,
+                "{ticks} at {tick_rate} to {rate}"
+            );
+            let minimum = audio.add(r(9, 10)).and_then(|length| length.sub(bound));
+            assert_eq!(starts.minimum_length(), minimum.unwrap());
+        }
+    }
+
+    #[test]
+    fn sources_of_unusual_sample_rates_have_starts_and_a_minimum() {
+        // Three pieces of 40 s at 44100, 44101 and 48001 Hz. The common denominator of the starts
+        // is 93354941654100. With the bounds it is 40000 times that, and the sum does not fit.
+        let starts = starts_of(&audio_timing(
+            &[
+                (1_764_001, 44_100),
+                (1_764_041, 44_101),
+                (1_920_041, 48_001),
+                (48_001, 48_001),
+            ],
+            48_000,
+        ));
+        let exact = sum(&[
+            r(1_764_001, 44_100),
+            r(1_764_041, 44_101),
+            r(1_920_041, 48_001),
+        ]);
+        assert_eq!(starts.starts()[3], exact);
+        assert_eq!(starts.expected_length(), exact.add(r(1, 1)).unwrap());
+        let bound = sum(&[r(1, 48_000), rounding()]).to_f64();
+        let minimum = exact.to_f64() + 0.9 - 3.0 * bound;
+        assert!(starts.minimum_length().den() <= 1_000_000);
+        let less = minimum - starts.minimum_length().to_f64();
+        assert!((0.0..1.1e-6).contains(&less), "{less}");
     }
 
     #[test]
@@ -703,6 +832,17 @@ mod tests {
             )),
             Err(TimingError::FrameRate)
         );
+        // Without video.
+        for (pieces, rate, error) in [
+            (&[][..], 48_000, TimingError::NoPieces),
+            (&[(1, 48_000)], 0, TimingError::Overflow),
+            (&[(1, 0)], 48_000, TimingError::Overflow),
+        ] {
+            assert_eq!(
+                PieceStarts::compute(&audio_timing(pieces, rate)),
+                Err(error)
+            );
+        }
         assert_eq!(audio_length(1, 0), None);
         assert_eq!(audio_length(u64::MAX, 16_000), None);
         assert_eq!(audio_length(8_000, 16_000), Some(r(1, 2)));
@@ -851,6 +991,14 @@ mod tests {
         );
         assert_eq!(exact_sum(&[(1, 0)]), None);
         assert_eq!(exact_sum(&[(1, -2)]), None);
+        // The sum that can be less: the exact one when it fits, or else a whole microsecond.
+        assert_eq!(sum_or_less(&[(1, 3), (-1, 10)]), Some(r(7, 30)));
+        let small = [(1, 999_983), (1, 999_979), (1, 999_961), (1, 999_959)];
+        assert_eq!(sum_or_less(&small), Some(r(1, 250_000)));
+        let less = [&small[..], &[(-1, 1)]].concat();
+        assert_eq!(sum_or_less(&less), Some(r(-249_999, 250_000)));
+        assert_eq!(sum_or_less(&[(i128::from(i64::MAX), 1), (1, 1)]), None);
+        assert_eq!(sum_or_less(&[(1, 0)]), None);
         // Each step reduces the sum: 1/2^40 + 1/3^25 - 1/3^25 has the denominator 2^40 * 3^25,
         // more than an `i64`, before the last reduce.
         let thirds = 3_i128.pow(25);

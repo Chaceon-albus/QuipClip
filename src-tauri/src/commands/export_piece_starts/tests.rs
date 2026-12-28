@@ -1,5 +1,6 @@
 use super::*;
 use crate::commands::audio_job::{prepare_audio_with, AudioPreparation, PreparedAudio};
+use crate::commands::export::tests::audio_source::audio_probe;
 use crate::commands::export::tests::{
     first_packet_unread, no_front_graphs, real_tools, revision_of, sample_preset, sample_probe,
     sample_probe_with_a_missed_audio_start, sample_probe_with_two_audio_streams,
@@ -249,6 +250,55 @@ fn the_starts_are_the_starts_of_a_recognition_of_the_same_pieces() {
 }
 
 #[test]
+fn the_starts_of_audio_sources_are_the_sums_of_the_audio() {
+    // ADR 109: with no video, no piece gets the silence behind its audio that whole frames need.
+    let directory = TestDirectory::new();
+    let (voice, music) = (
+        source_in(&directory, "voice.m4a"),
+        source_in(&directory, "music.wav"),
+    );
+    let mut value = json_of(
+        &[("voice", &voice), ("music", &music)],
+        &[
+            // 500 ms, 10 ms and 1 s of the ticks of each source.
+            ("voice", 0, 22_050),
+            ("music", 480, 960),
+            ("voice", 44_100, 88_200),
+            ("music", 0, 48_000),
+        ],
+    );
+    for source in value["sources"].as_array_mut().unwrap() {
+        source["audioOnly"] = serde_json::json!(true);
+    }
+    let probe_of = |path: &Path| {
+        let mut probe = audio_probe();
+        if path.ends_with("voice.m4a") {
+            probe.video_time_base = r(1, 44_100);
+            probe.audio.as_mut().unwrap().sample_rate = Some(44_100);
+        }
+        probe
+    };
+    let answer = starts_with(&directory, value.clone(), move |path| Ok(probe_of(path))).unwrap();
+    assert_eq!(answer.starts, [0.0, 0.5, 0.51, 1.51]);
+    let request = parse_request(Some(value.clone())).unwrap();
+    let prepared = prepare_recognition(&directory, &request, probe_of, |_, _, _, _| {
+        Ok(AudioFrames::default())
+    })
+    .unwrap();
+    assert!(prepared.arguments.is_some());
+    assert_eq!(answer.starts, starts_of_recognition(&prepared));
+
+    // A file whose audio stream holds no packets now.
+    let error = starts_with(&directory, value, |_| {
+        let mut probe = audio_probe();
+        probe.audio.as_mut().unwrap().holds_no_packets = true;
+        Ok(probe)
+    })
+    .unwrap_err();
+    assert_eq!(error.code, PieceStartsErrorCode::NoAudio);
+}
+
+#[test]
 fn a_gap_inside_the_audio_cuts_the_audio_of_a_recognition_and_does_not_change_the_starts() {
     let directory = TestDirectory::new();
     let source = source_in(&directory, "source.mp4");
@@ -405,11 +455,12 @@ fn a_request_of_the_wrong_shape_or_with_an_invalid_preset_is_an_invalid_request(
 
 #[test]
 fn a_recognition_and_this_command_read_the_same_scope() {
-    let request = parse_request(Some(json_of(
-        &[("a", Path::new("/media/a.mp4"))],
-        &[("a", 0, 90_000)],
-    )))
-    .unwrap();
+    let mut value = json_of(&[("a", Path::new("/media/a.mp4"))], &[("a", 0, 90_000)]);
+    let request = parse_request(Some(value.clone())).unwrap();
+    // An audio source (ADR 109).
+    value["sources"][0]["audioOnly"] = serde_json::json!(true);
+    let audio = parse_request(Some(value)).unwrap();
+    assert_eq!(audio.plan_scope().streams, ffmpeg::ExportStreams::AudioOnly);
     let scope = request.plan_scope();
     assert_eq!(scope.streams, ffmpeg::ExportStreams::VideoAndAudio);
     assert_eq!(scope.audio_mode, ffmpeg::ExportAudioMode::Encode);

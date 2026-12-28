@@ -4599,7 +4599,7 @@ pub(crate) mod tests {
     use std::cell::{Cell, RefCell};
     use std::fs;
 
-    mod audio_source;
+    pub(in crate::commands) mod audio_source;
     mod changed_audio;
     mod changed_colors;
     pub(in crate::commands) mod changed_size;

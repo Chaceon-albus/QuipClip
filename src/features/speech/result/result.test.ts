@@ -56,7 +56,7 @@ const mapOf = (...results: SpeechRecognitionResult[]) =>
   new Map(results.map((result) => [result.audioKey, result]));
 
 describe("recognizedAudioKey", () => {
-  it("changes with the path, the size, the time and the effective audio stream", () => {
+  it("changes with the path, the size, the time, the kind and the effective audio stream", () => {
     const keys = [
       recognizedAudioKey(MEDIA, undefined),
       recognizedAudioKey({ ...MEDIA, path: "/b.mp4" }, undefined),
@@ -69,6 +69,11 @@ describe("recognizedAudioKey", () => {
       recognizedAudioKey(MEDIA, { ...SECOND_STREAM, channels: 2 }),
       recognizedAudioKey(
         { ...MEDIA, probe: { ...MEDIA.probe, audio: null } },
+        undefined,
+      ),
+      // ADR 109: the times of an audio source have the time base of its audio.
+      recognizedAudioKey(
+        { ...MEDIA, probe: { ...MEDIA.probe, audioOnly: true } },
         undefined,
       ),
     ];

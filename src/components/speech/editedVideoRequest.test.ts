@@ -172,6 +172,39 @@ describe("the edited video that the main window has now", () => {
     expect(edited.pieces).toEqual([{ sourceId: "A", inPts: "1000", outPts: "2000" }]);
   });
 
+  it("is an export of only audio for audio clips, whatever the preset says (ADR 109)", () => {
+    const sources = [testSource("A"), testSource("B", { n: 1, d: 90000 })].map(
+      (source) => ({ ...source, audioOnly: true }),
+    );
+    const probe = { audioOnly: true };
+    const files = {
+      A: testImported("/a.m4a", 10, 1, probe),
+      B: testImported("/b.wav", 20, 2, probe),
+    };
+    for (const defaultStreams of ["videoAndAudio", "videoOnly"] as const) {
+      const edited = editedVideoOf(
+        testFacts(twoClipTimeline(TWO_SEGMENTS, sources), {
+          sources: files,
+          settings: testSettings([testPreset({ defaultStreams })]),
+        }),
+      );
+      expect(edited.scope?.streams).toBe("audioOnly");
+      expect(edited.scope?.sources.map((source) => source.audioOnly)).toEqual([
+        true,
+        true,
+      ]);
+      expect(edited.sourceIds).toEqual(["A", "B"]);
+      expect(edited.pieces).toHaveLength(3);
+    }
+    // One clip: the page builds the request from the attached file.
+    const one = createTimelineStore();
+    const segments = [testSegment("x", "a1", "1000", "a1", "2000")];
+    one.getState().loadSequence([TWO_CLIPS[0]], [sources[0]], segments);
+    const { scope } = editedVideoOf(testFacts(one, { sources: files, media: files.A }));
+    expect(scope?.streams).toBe("audioOnly");
+    expect(scope?.sources.map((source) => source.audioOnly)).toEqual([true]);
+  });
+
   it("has no scope and no pieces with no preset or with no segment", () => {
     const noPreset = editedVideoOf(
       testFacts(twoClipTimeline(), { settings: testSettings([]) }),

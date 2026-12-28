@@ -18,14 +18,19 @@ import type { Preset } from "@/features/settings/types";
 import type { SpeechEngine, SpeechLanguage } from "../types";
 
 /**
+ * The streams of a recognition (`recognitionStreamsOf`): `videoAndAudio`, also for a video with no
+ * audio, or `audioOnly` for audio sources (ADR 109).
+ */
+export type RecognitionStreams = "videoAndAudio" | "audioOnly";
+
+/**
  * The fields of an export request that decide its audio: the scope of the measurement of loudness
- * (ADR 061), with the streams `videoAndAudio`, also for a source with no audio. A recognition has
- * the scope of one whole video (`videoRecognitionScope`), and the edited video of Save Subtitles
- * has the scope of the whole export (`editedVideoScopeOf`). The page does not send
- * `effectiveAudio`.
+ * (ADR 061), with the streams of a recognition. A recognition has the scope of one whole video
+ * (`videoRecognitionScope`), and the edited video of Save Subtitles has the scope of the whole
+ * export (`editedVideoScopeOf`). The page does not send `effectiveAudio`.
  */
 export type RecognitionScope = Omit<LoudnessScope, "streams"> & {
-  readonly streams: "videoAndAudio";
+  readonly streams: RecognitionStreams;
 };
 
 /** The request of `start_speech_recognition`, as Rust decodes it. Rust refuses another key. */
@@ -34,7 +39,8 @@ export interface RecognitionRequest {
   readonly pieces: readonly ExportPiece[];
   readonly segmentCount: number;
   readonly preset: Preset;
-  readonly streams: "videoAndAudio";
+  /** Rust refuses other streams than those that it finds for the sources. */
+  readonly streams: RecognitionStreams;
   readonly engine: SpeechEngine;
   readonly language: SpeechLanguage;
   /** Microseconds since the Unix epoch, rising with each request of the page (ADR 056). */

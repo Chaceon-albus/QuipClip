@@ -14,7 +14,7 @@
 //! - `unsupportedTarget` on a target other than macOS and Windows, for each request, before it
 //!   reads it;
 //! - `invalidRequest` for a request of the wrong shape, an invalid preset, or streams other than
-//!   `videoAndAudio`;
+//!   those of [`recognition_streams`];
 //! - `busy`, `superseded` and `closed` from the slot, as for the measurement;
 //! - `busy` when another task holds the exclusive lock of the model of `funAsrNano`;
 //! - `engineUnavailable` when the engine of the request is not available now
@@ -93,7 +93,8 @@ pub struct StartRecognitionRequest {
     /// The preset of the plan, whole. The page sends one fixed preset (ADR 091). The recognition
     /// reads its sample rate, its channels and its frame rate. It does not apply its gain.
     pub preset: Preset,
-    /// The streams of the export. Only `videoAndAudio` passes, also for a source with no audio.
+    /// The streams of the export: `audioOnly` for audio sources (ADR 109), and `videoAndAudio` for
+    /// other sources, also for one with no audio ([`recognition_streams`]).
     pub streams: ExportStreams,
     /// The engine of the recognition. The start never chooses the other engine.
     pub engine: Engine,
@@ -117,9 +118,21 @@ impl StartRecognitionRequest {
     }
 }
 
+/// The streams of the export whose audio a recognition of `sources` reads. Audio sources have no
+/// video, so their export writes only audio (ADR 109). All sources of an export are of one kind, and
+/// the preparation refuses a mix with `invalidSources`, because it asks here for the video too.
+fn recognition_streams(sources: &[ExportSourceWire]) -> ExportStreams {
+    if !sources.is_empty() && sources.iter().all(|source| source.audio_only) {
+        ExportStreams::AudioOnly
+    } else {
+        ExportStreams::VideoAndAudio
+    }
+}
+
 /// The plan of an export as a recognition reads it (ADR 085, "The audio of a recognition"): the
-/// streams `videoAndAudio`, the only ones that [`check_request`] passes, an encode of the audio, and
-/// a gain of 0. `export_piece_starts` (ADR 091) reads the starts of the pieces from the same plan.
+/// streams of [`recognition_streams`], the only ones that [`check_request`] passes, an encode of the
+/// audio, and a gain of 0. `export_piece_starts` (ADR 091) reads the starts of the pieces from the
+/// same plan.
 pub(super) fn recognition_scope<'a>(
     sources: &'a [ExportSourceWire],
     pieces: &'a [ExportPieceWire],
@@ -131,7 +144,7 @@ pub(super) fn recognition_scope<'a>(
         pieces,
         segment_count,
         preset,
-        streams: ExportStreams::VideoAndAudio,
+        streams: recognition_streams(sources),
         audio_mode: ExportAudioMode::Encode,
         adjusted_audio_gain_tenths_db: Some(0),
     }
@@ -152,7 +165,7 @@ pub enum RecognitionErrorCode {
     /// The target is neither macOS nor Windows (ADR 092, "Scope").
     UnsupportedTarget,
     /// The request has the wrong shape, its preset fails the rules of the settings file, or its
-    /// streams are not `videoAndAudio`.
+    /// streams are not those of its sources ([`recognition_streams`]).
     InvalidRequest,
     /// Another recognition runs, or another task holds the exclusive lock of the model.
     Busy,
@@ -447,10 +460,14 @@ fn check_request(request: &StartRecognitionRequest) -> Result<(), RecognitionErr
         code: RecognitionErrorCode::InvalidRequest,
         detail: error.detail,
     })?;
-    if request.streams != ExportStreams::VideoAndAudio {
+    let streams = recognition_streams(&request.sources);
+    if request.streams != streams {
         return Err(RecognitionError {
             code: RecognitionErrorCode::InvalidRequest,
-            detail: Some("a recognition reads the streams videoAndAudio".to_owned()),
+            detail: Some(format!(
+                "a recognition of these sources reads {streams:?}, not {:?}",
+                request.streams
+            )),
         });
     }
     Ok(())
@@ -575,6 +592,10 @@ fn finish_recognition(
     let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(error) if error.code == ExportErrorCode::Canceled => return EndMessage::canceled(),
+        // The plan of an export of only audio refuses this. With video, the export is silent.
+        Err(error) if error.code == ExportErrorCode::SourceHasNoAudio => {
+            return starts_end(StartsFailure::no_audio_stream())
+        }
         Err(error) => return EndMessage::failed(EndCode::Preparation(error.code), error.detail),
     };
     let Some(arguments) = prepared.arguments.as_deref() else {
@@ -629,7 +650,8 @@ pub(super) enum StartsFailure {
 }
 
 impl StartsFailure {
-    /// The failure of a plan that has no audio process ([`ExportPlan::separate_audio_process`]).
+    /// The failure of a plan in which no piece reads an audio stream
+    /// ([`ExportPlan::reads_audio_stream`]).
     pub(super) fn no_audio_stream() -> Self {
         Self::NoAudio("no piece reads an audio stream".to_owned())
     }

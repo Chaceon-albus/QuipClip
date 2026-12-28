@@ -26,6 +26,7 @@ import {
   tickCountToBigInt,
 } from "@/lib/time";
 import type { Pts } from "@/types/project";
+import { recognitionStreamsOf } from "./request";
 import type { RecognitionScope } from "./types";
 
 /**
@@ -132,7 +133,8 @@ export function recognizedRangeOf(probe: VideoRangeProbe): VideoRange | null {
  * length of the video is not known (`recognizedRangeOf`).
  *
  * The source has its path, its revision, and `audioStream` only when the user chose an audio track
- * for it (ADR 070). The recognition always checks the revision.
+ * for it (ADR 070). An audio source has `audioOnly` (ADR 109). The recognition always checks the
+ * revision.
  */
 export function videoRecognitionScope(
   sourceId: string,
@@ -151,12 +153,15 @@ export function videoRecognitionScope(
   if (override !== undefined) {
     source.audioStream = { ...override };
   }
+  if (media.probe.audioOnly === true) {
+    source.audioOnly = true;
+  }
   return {
     sources: [source],
     pieces: [{ sourceId, inPts: range.inPts, outPts: range.outPts }],
     segmentCount: 1,
     preset: RECOGNITION_PRESET,
-    streams: "videoAndAudio",
+    streams: recognitionStreamsOf([source]),
     effectiveAudio: { [sourceId]: effectiveAudioStreamOf(media.probe, override) },
   };
 }

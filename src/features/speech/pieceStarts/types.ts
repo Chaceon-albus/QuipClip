@@ -14,8 +14,8 @@ export * from "./failure";
 
 /**
  * The request of `export_piece_starts`, as Rust decodes it: the fields of the scope of a
- * recognition of the whole export that decide its plan. The streams are always `videoAndAudio`, so
- * the request does not name them. Rust refuses another key.
+ * recognition of the whole export that decide its plan. The sources decide the streams
+ * (`recognitionStreamsOf`), so the request does not name them. Rust refuses another key.
  */
 export type PieceStartsRequest = Pick<
   RecognitionScope,

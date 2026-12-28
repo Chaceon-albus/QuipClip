@@ -267,9 +267,9 @@ export function measurementScope(
 
 /**
  * The scope of the edited video of Save Subtitles now (ADR 091, "The times of the edited video"):
- * the scope of the measurement of the audio of the whole export, with the streams
- * `videoAndAudio`, also for a source with no audio. Each source keeps its revision, also when the
- * user accepted a changed file for an export. Null when the request cannot be built.
+ * the scope of the measurement of the audio of the whole export, with the streams of a recognition
+ * (`editedVideoScopeOf`). Each source keeps its revision, also when the user accepted a changed
+ * file for an export. Null when the request cannot be built.
  */
 export function editedVideoScope(
   parts: Omit<
@@ -279,6 +279,7 @@ export function editedVideoScope(
 ): RecognitionScope | null {
   const scope = measurementScope({
     ...parts,
+    // `editedVideoScopeOf` gives the streams.
     streams: "videoAndAudio",
     // The whole export, also when the caller passes the parts of an export of a scope.
     scope: undefined,
