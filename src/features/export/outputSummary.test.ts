@@ -93,6 +93,26 @@ describe("outputSummarySource (ADR 053)", () => {
   });
 });
 
+describe("the output of audio sources (ADR 109)", () => {
+  it("says that there is no video, for one source and for several", () => {
+    const audio = (sampleRate: number) =>
+      probe({
+        audioOnly: true,
+        width: 0,
+        height: 0,
+        avgFrameRate: { n: 100, d: 1 },
+        rFrameRate: { n: 100, d: 1 },
+        audio: { index: 0, codec: "aac", sampleRate, channels: 2 },
+      });
+    expect(outputSummarySource([audio(44100)])?.audioOnly).toBe(true);
+    expect(outputSummarySource([audio(44100), audio(48000)])).toMatchObject({
+      audioOnly: true,
+      audio: { sampleRate: 48000 },
+    });
+    expect(outputSummarySource([probe({}), probe({})])?.audioOnly).toBeUndefined();
+  });
+});
+
 describe("exportSourceFacts (ADR 053)", () => {
   function facts(id: string): SequenceSource {
     return {

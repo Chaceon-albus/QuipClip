@@ -27,7 +27,6 @@ import { useExportStore } from "@/features/export/store";
 import { canCopyAudio, resolveExportAudioMode } from "@/features/export/audioCopy";
 import {
   resolveExportStreams,
-  sourceHasAudio,
   type ExportStreamChoice,
   type ExportStreamKind,
 } from "@/features/export/streamChoice";
@@ -657,7 +656,7 @@ function SummaryGroup({
 /**
  * One item of the preset select. The first line is the name and, for the default preset, the
  * Default badge. The second line is the summary line of the preset list row and its encoder
- * mark.
+ * mark. For an audio source, it is the summary of the audio instead (`presentPresetOptions`).
  *
  * The item is built from the Radix parts and not from `SelectItem` of `ui/select.tsx`. That
  * component puts all of its children in `ItemText`, and Radix copies the children of the
@@ -1034,7 +1033,7 @@ export function ExportSetup({
 
   // The streams that the export writes, as the dialog resolves them for the blocker and the
   // request.
-  const streams = resolveExportStreams(streamChoice, sourceHasAudio(outputSource));
+  const streams = resolveExportStreams(streamChoice, outputSource);
   const streamSwitches = presentStreamSwitches(streamChoice, outputSource);
   // The copy of the audio (ADR 048), as the dialog resolves it for the request. The encoder
   // mark and the blocker do not read it: the backend encodes the audio with the preset when it
@@ -1073,7 +1072,7 @@ export function ExportSetup({
     ? presentPresetOptions(settings, ffmpegState, numberFormatter, {
         shownPresetId: selectedPreset?.id ?? null,
         shownStreams: streams,
-        hasAudio: sourceHasAudio(outputSource),
+        source: outputSource,
       })
     : [];
   const selectedOption =

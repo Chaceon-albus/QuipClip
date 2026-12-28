@@ -91,7 +91,18 @@ not measured.
    lost all their samples, and pieces of 3 ms lost a part of them. A second test measured the length of one piece, for
    111 pairs of a source rate from 2000 Hz to 192000 Hz and an output rate from 8000 Hz to 192000 Hz. A piece with 64
    samples or more at both rates had an error of less than one output sample. Some pieces with fewer than 30 samples at
-   one of the rates lost samples, or all of them.
+   one of the rates lost samples, or all of them. A third test measured 1108 pieces with fewer than 64 samples at one of
+   the rates, for the same pairs. 923 of them had another length, and 712 of these lost all their samples. Then each
+   piece got one second of silence behind it, the change of the rate, and a cut at the nearest output sample. With this,
+   all 1108 pieces had the right length. A fourth test used rates from 1 Hz to 384000 Hz. 304 pieces with 64 samples or
+   more at both rates had an error of less than one output sample. At rates of 128 Hz or less, one second of silence was
+   too short for some pieces, and they lost all their samples. With 24 samples or more of silence at the lower one of
+   the two rates, all short pieces had the right length.
+8. **A very short file.** Eight encoders wrote a level of 1 to 480 samples, at 11 output rates from 2000 Hz to
+   384000 Hz. Some encoders do not have some of these rates. FFmpeg then converted the audio again, behind the graph.
+   When the audio had 20 samples or fewer at the lower one of the two rates, the file had no packets. With 25 samples or
+   more, it had packets. Then each short file got silence behind the level, up to 9 ms and up to 64 samples. With this,
+   each file had packets with the level. `libvorbis` refused 384000 Hz in both tests.
 
 The measurements did not include a playback of hours, a change of the output device, or a sleep of the computer.
 
@@ -310,8 +321,26 @@ The switches of the streams are locked, as for a source with no audio. The dialo
 the video. The output is an `.m4a` or an `.mka` file, as before. The backend refuses a request that writes video from
 an audio source. The loudness measurement (ADR 061) reads the same plan.
 
+The resampler can lose the samples of a very short piece (measurement 7). In an export with video, the piece still gets
+the length of its video. An export of only audio has no video, so each later piece would come early. So these exports
+have one more rule, for a piece whose sample rate changes and that has fewer than 64 samples at its own rate or at the
+output rate:
+
+1. The piece gets silence behind it before the change of the rate. The silence has one second or more. It also has 64
+   samples or more at the lower one of the two rates.
+2. A cut behind the change gives the piece its length. This is the nearest number of whole output samples, and one
+   sample or more.
+
+The encoder can need a sample rate that is not the output rate. For example, Opus has no 44100 Hz, and AAC has no rate
+below 7350 Hz. FFmpeg then converts the joined audio again, and a very short file can lose all of its samples
+(measurement 8). So the whole file of such an export has 9 ms or more, and 64 samples or more. A shorter file gets
+silence behind its audio, and the check of the finished file (ADR 036) expects this length. At an output rate of 6400 Hz
+or more, a segment of one step (10 ms) is long enough.
+
 A marked place is a PTS in the time base of the time stream. So the export also refuses a source whose file changed to
-the other kind after its import, also after "Export anyway" (ADR 024).
+the other kind after its import, also after "Export anyway" (ADR 024). The message tells the user to give the new file
+another name. With the old name, the same size and the same time of the last change, it is the revision that the session
+knows, and an import keeps the facts of the old file (ADR 052).
 
 Copy audio keeps the rules of ADR 048. It takes AAC, MP3, AC-3 and Opus from an MP4, a MOV, a Matroska, an MPEG-TS or an
 FLV file. So it is not available for a raw MP3 or AAC file, or for a WAV, a FLAC or an Ogg file.
@@ -322,12 +351,11 @@ A recognition of an audio source (ADR 085, ADR 091) and `export_piece_starts` us
 Such a plan has no stand-in video, so the rule for the start of each piece has two changes:
 
 - The length of a piece is the length of its audio.
-- A piece can have 64 samples or more at its source rate and also at the output rate. Its bound is then one output
-  sample plus 2.25 µs. A piece of 10 ms has them when both rates are 6400 Hz or more. The bound of each other piece is
-  its whole audio.
+- The bound of a piece is one output sample plus 2.25 µs, also for a very short piece, because the export keeps its
+  length.
 
-QuipClip takes the limit of 64 samples from the pairs of rates of measurement 7. The bound is for the resampler and the
-rounding. It is not for the extra audio that the consequences name.
+This bound comes from measurement 7. It is for the resampler and the rounding. It is not for the extra audio that the
+consequences name.
 
 ### The waveform
 
@@ -391,6 +419,11 @@ rule then starts the job for the new track.
   does today.
 - An FFmpeg before version 7.1 cannot feed one graph from another. The preview is then wrong behind a change of the
   audio format, up to the end of that window. The export can refuse such a change (ADR 098).
+- The resampler mixes the end of a very short piece with the silence behind it. So the sound can be quieter there.
+- An export of only audio that is shorter than 9 ms, or that has fewer than 64 samples, has silence at its end.
+- An export of only audio cuts each piece at whole samples of its audio track. When the sample rate changes, each piece
+  also has a whole number of output samples. At a source rate or an output rate below 2560 Hz, these errors can add up
+  to more than 0.1 s, and at some hertz one piece can have such an error. QuipClip then refuses the finished file.
 - An export of only audio keeps two kinds of extra audio, which an export with video removes. The calculated start of a
   later piece is then early by the sum of the extra audio in the pieces before it. The error of a subtitle there also
   depends on the time of its cue, because the recognition of the whole file can have the same extra audio.

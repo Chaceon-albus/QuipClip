@@ -42,7 +42,6 @@ import {
   presetStreamsBasis,
   resolveAdjustGain,
   resolveStreamChoice,
-  sourceHasAudio,
   useExportComposeStore,
   useExportOutputActionStore,
   useExportQueueStore,
@@ -529,10 +528,7 @@ export function ExportDialog({
   const setupScope = frame.composing ? composeSetupScope : exportSetupScope;
   // With several clips, the sources of the pieces decide, not the attached clip (ADR 053).
   const sourceFacts = useExportSourceFacts(probe, setupScope);
-  const streams = resolveExportStreams(
-    streamChoice,
-    sourceHasAudio(sourceFacts.output),
-  );
+  const streams = resolveExportStreams(streamChoice, sourceFacts.output);
   // The copy of the audio (ADR 048): the request asks for it only while the setup step offers
   // it and the Adjust switch of ADR 061 is off, which the setup step resolves the same way for
   // its switch and its summary.

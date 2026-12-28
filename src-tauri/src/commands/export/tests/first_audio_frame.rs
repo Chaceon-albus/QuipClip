@@ -129,7 +129,10 @@ fn an_export_without_video_can_have_a_few_samples_in_all() {
     let source = write_aac(&bench);
     let whole = Sound::of(tools, &source.path);
     let piece = (100 * FRAME - 8, 100 * FRAME);
-    let output = export(&bench, Job::WithoutVideo, "flac", &source, piece);
+    let mut output = export(&bench, Job::WithoutVideo, "flac", &source, piece);
+    // Silence behind the 8 samples gives the file 9 ms (ADR 109).
+    let silence = output.sound.bytes.split_off(8 * 4 * 2);
+    assert_eq!(silence, vec![0; (432 - 8) * 4 * 2]);
     check_samples(&output, &whole, piece);
 }
 

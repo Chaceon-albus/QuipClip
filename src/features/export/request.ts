@@ -8,6 +8,7 @@
  */
 
 import type { AudioStreamOverride } from "@/features/media/audioStream";
+import type { MediaProbe } from "@/features/media/types";
 import type { Preset } from "@/features/settings/types";
 import { oneClipExportSegments } from "@/features/timeline/exportSegments";
 import type { Segment } from "@/types/project";
@@ -28,9 +29,10 @@ export interface BuildExportRequestOptions {
    */
   sourcePath?: string | null;
   /**
-   * Media object containing the source path (e.g. from `mediaStore.media`).
+   * Media object containing the source path (e.g. from `mediaStore.media`). Its probe says
+   * whether the source is an audio source (ADR 109).
    */
-  media?: { path: string } | null;
+  media?: { path: string; probe?: Pick<MediaProbe, "audioOnly"> } | null;
   /**
    * Destination path where the rendered video will be written.
    */
@@ -87,7 +89,8 @@ export interface BuildExportRequestOptions {
  * - Never sorts segments; array order is export order.
  * - Names one source, the active source: its id is `activeSourceId`, its path the media path,
  *   and its `expectedRevision` the `expectedSourceRevision` of the caller, when it gives one.
- *   It carries the override `audioStream` of the caller, when it gives one (ADR 070).
+ *   It carries the override `audioStream` of the caller, when it gives one (ADR 070), and
+ *   `audioOnly` for an audio source (ADR 109).
  * - Maps each Segment to the piece `{ sourceId, inPts, outPts }` of that source, dropping its
  *   `id`, and counts one segment for each piece.
  * - Forwards `preset`, `streams` and `audioMode` unchanged, and `adjustedAudioGainTenthsDb` when
@@ -148,6 +151,9 @@ export function buildExportRequest(
   }
   if (options.audioStream !== undefined) {
     source.audioStream = { ...options.audioStream };
+  }
+  if (options.media?.probe?.audioOnly === true) {
+    source.audioOnly = true;
   }
 
   const request: ExportRequest = {

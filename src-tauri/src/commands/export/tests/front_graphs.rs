@@ -38,6 +38,7 @@ fn request_of(directory: &TestDirectory, streams: ExportStreams) -> ExportReques
             path: source.to_string_lossy().into_owned(),
             expected_revision: None,
             audio_stream: None,
+            audio_only: false,
         }],
         pieces: PIECES.iter().map(piece).collect(),
         segment_count: 1,

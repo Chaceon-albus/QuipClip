@@ -685,6 +685,7 @@ export const zhCN: TranslationCatalog = {
       rowSummaryCq: "{{container}} · {{encoder}} · CQ {{value}}",
       rowSummaryBitrate: "{{container}} · {{encoder}} · {{value}} kbps",
       rowSummaryQualityScale: "{{container}} · {{encoder}} · 质量系数 {{value}}",
+      rowSummaryEncoder: "{{container}} · {{encoder}}",
       limitReached: "已达到 {{max}} 个预设的上限。",
       unsaved: "有未保存的更改",
       // Chinese selects the `other` plural category for every count, so it has no `_one` form.
@@ -1029,12 +1030,15 @@ export const zhCN: TranslationCatalog = {
       // Chinese selects the `other` plural category for every count, so it has no `_one` form.
       sourceChannels_other: "与源相同（{{count}} 声道）",
       noSourceAudio: "源文件没有音频，因此导出的文件也没有音频。",
+      noSourceVideo: "源文件没有视频，因此导出的文件也没有视频。",
       exportVideo: "导出视频",
       exportAudio: "导出音频",
       notExported: "不导出",
       keepOneStream: "至少导出视频或音频之一",
       sourceHasNoAudio: "源文件没有音频",
       videoRequired: "源文件没有音频，因此始终导出视频",
+      sourceHasNoVideo: "源文件没有视频",
+      audioRequired: "源文件没有视频，因此始终导出音频",
       copyAudio: "复制",
       copyLockedByAdjust: "调整增益需要重新编码音频，因此不能复制。",
       adjust: "调整",
@@ -1155,6 +1159,8 @@ export const zhCN: TranslationCatalog = {
       "打开之后，磁盘上的视频文件已更改，因此导出已停止。已标记的片段可能不再指向相同的帧。",
     audioStreamChanged:
       "为视频文件选择的音轨已不在该文件中，或在打开文件后已更改，因此导出已停止。请重新导入该文件。之后如果其视频的菜单中有“音轨”，请重新选择音轨。",
+    sourceKindChanged:
+      "打开之后，磁盘上的一个源文件从视频文件变成了音频文件，或从音频文件变成了视频文件，因此导出已停止。一个项目不能同时包含这两种文件。请恢复原来的文件。如需使用新文件，请先将其重命名，再选择“清空时间轴”，然后导入该文件。",
     outputPathInvalid: "导出目标路径无效。",
     outputDirectoryMissing: "导出目标文件夹不存在。",
     outputEqualsSource: "导出目标不能与源文件相同。",
@@ -1209,6 +1215,8 @@ export const zhCN: TranslationCatalog = {
       "无法在限定时间内完成测量准备。某个驱动器或共享位置可能没有响应。",
     audioStreamChanged:
       "为视频文件选择的音轨已不在该文件中，或在打开文件后已更改。请重新导入该文件。之后如果其视频的菜单中有“音轨”，请重新选择音轨。",
+    sourceKindChanged:
+      "打开之后，磁盘上的一个源文件从视频文件变成了音频文件，或从音频文件变成了视频文件。一个项目不能同时包含这两种文件。请恢复原来的文件。如需使用新文件，请先将其重命名，再选择“清空时间轴”，然后导入该文件。",
   },
   frameExportError: {
     frameExportRunning: "另一个帧导出仍在进行。请在其结束后重试。",

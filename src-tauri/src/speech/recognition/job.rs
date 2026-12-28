@@ -206,7 +206,8 @@ pub enum RunCode {
 ///   `piecesOutOfOrder`, `tooManySources`;
 /// - the discovery of FFmpeg, the revisions, the re-probes and the audio stream that the user
 ///   chose: `ffmpegPairMissing`, `sourceRevisionMismatch`, `ffprobeSpawnFailed`,
-///   `ffprobeProcessFailed`, `ffprobeParseFailed`, `ffprobeTimedOut`, `audioStreamChanged`;
+///   `ffprobeProcessFailed`, `ffprobeParseFailed`, `ffprobeTimedOut`, `sourceKindChanged`,
+///   `audioStreamChanged`;
 /// - the option probe of ADR 055, the probe of the graphs in front of ADR 098, and the command:
 ///   `ffmpegSpawnFailed`, `ffmpegProcessFailed`, `graphFileUnsupported`,
 ///   `audioFormatChangeUnsupported`;
@@ -215,7 +216,7 @@ pub enum RunCode {
 ///   (`ffmpegSpawnFailed`, `commandExecutionFailed`).
 ///
 /// [`EndMessage::failed`] gives `commandExecutionFailed` for any other code of the preparation.
-pub const PREPARATION_END_CODES: [ExportErrorCode; 28] = [
+pub const PREPARATION_END_CODES: [ExportErrorCode; 29] = [
     ExportErrorCode::AppDataUnavailable,
     ExportErrorCode::FfmpegPairMissing,
     ExportErrorCode::FfprobeSpawnFailed,
@@ -233,6 +234,7 @@ pub const PREPARATION_END_CODES: [ExportErrorCode; 28] = [
     ExportErrorCode::SourceNotFile,
     ExportErrorCode::SourceRevisionMismatch,
     ExportErrorCode::AudioStreamChanged,
+    ExportErrorCode::SourceKindChanged,
     ExportErrorCode::SourceFrameRateUnknown,
     ExportErrorCode::SourceAudioRateUnknown,
     ExportErrorCode::AudioGapTooLong,

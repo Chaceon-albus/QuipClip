@@ -142,7 +142,7 @@ export interface SequenceExportRequestOptions {
   readonly adjustedAudioGainTenthsDb?: number;
   /**
    * True to send the revision of each source, so the backend refuses a file that changed while
-   * the export waited. False after "Export anyway", which checks nothing (ADR 024).
+   * the export waited. False after "Export anyway", which does not check the revision (ADR 024).
    */
   readonly checkRevisions: boolean;
   /**
@@ -199,7 +199,7 @@ export function revisionOf(media: ImportMediaResult): ExportSourceRevision {
 /**
  * The export request of the sequence, or null when no segment gives a piece, the output path is
  * blank, or a source of a piece has no imported media. A source with an override carries it as
- * `audioStream` (ADR 070).
+ * `audioStream` (ADR 070), and an audio source has `audioOnly` (ADR 109).
  */
 export function buildSequenceExportRequest(
   options: SequenceExportRequestOptions,
@@ -229,6 +229,9 @@ export function buildSequenceExportRequest(
     const audioStream = options.audioOverrides?.[id];
     if (audioStream !== undefined) {
       source.audioStream = { ...audioStream };
+    }
+    if (media.probe.audioOnly === true) {
+      source.audioOnly = true;
     }
     sources.push(source);
   }

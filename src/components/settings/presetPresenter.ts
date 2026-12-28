@@ -715,8 +715,8 @@ export function presentContainer(container: PresetContainer): string {
  * quality, such as "MP4 · libx264 · CRF 20".
  *
  * Two places show it under the preset name: a row of the preset list in Settings, and an item
- * of the preset select in the export setup step. Both call this function, so the two lines
- * always agree.
+ * of the preset select in the export setup step. Both call this function for a video. For an audio
+ * source, the item has a line about the audio instead (ADR 109).
  *
  * The encoder is the stored name, verbatim. The line does not ask the capability probe about
  * it, so an encoder that this machine does not have, or a custom name, shows the same as any

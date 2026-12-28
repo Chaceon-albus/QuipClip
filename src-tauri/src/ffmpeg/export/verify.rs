@@ -150,8 +150,8 @@ pub enum AudioOutputMismatch {
 /// Decide whether the finished file of an export without video holds the audio that was planned.
 ///
 /// `expected` is [`super::PlannedAudio::expected_duration`]: the exact length of audio the
-/// segments write, which is their planned duration. The stream set is checked first, because a
-/// duration says nothing about a file that holds the wrong streams.
+/// segments write, which is their planned duration, or the least length of a file. The stream set is
+/// checked first, because a duration says nothing about a file that holds the wrong streams.
 ///
 /// The comparison is exact. The measured duration is the decimal ffprobe writes, read as a
 /// [`Rational`], and the bounds are whole milliseconds, so no step here rounds (ADR 002).

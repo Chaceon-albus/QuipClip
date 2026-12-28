@@ -244,7 +244,8 @@ fn write_source(
 /// The source at `path`, with nothing known about its audio.
 pub(super) fn source_at(tools: &Tools, path: PathBuf) -> Source {
     let probe = ffmpeg::probe_media(&tools.1, &path).unwrap();
-    let start = seconds_of(probe.format_start_time) * 1_000.0;
+    // A WAV and a FLAC give no start.
+    let start = probe.format_start_time.map_or(0.0, Rational::to_f64) * 1_000.0;
     Source {
         path,
         probe,
@@ -262,7 +263,7 @@ pub(super) fn source_at(tools: &Tools, path: PathBuf) -> Source {
 pub(super) struct Sound {
     /// The bytes of the samples as 32-bit floats, with those of all channels beside each other.
     pub(super) bytes: Vec<u8>,
-    rate: u32,
+    pub(super) rate: u32,
     pub(super) channels: u32,
 }
 
@@ -293,13 +294,13 @@ impl Sound {
     }
 
     /// The samples of the first channel.
-    fn first_channel(&self) -> Vec<f32> {
+    pub(super) fn first_channel(&self) -> Vec<f32> {
         let (samples, _) = self.bytes.as_chunks::<4>();
         let samples = samples.iter().step_by(self.channels as usize);
         samples.map(|sample| f32::from_le_bytes(*sample)).collect()
     }
 
-    fn seconds(&self) -> f64 {
+    pub(super) fn seconds(&self) -> f64 {
         self.first_channel().len() as f64 / f64::from(self.rate)
     }
 
@@ -373,7 +374,7 @@ pub(super) struct Bench {
     pub(super) tools: &'static Tools,
     pub(super) directory: TestDirectory,
     /// The audio stream that a job reads in place of the preferred one.
-    stream: Option<u32>,
+    pub(super) stream: Option<u32>,
 }
 
 /// What a job wrote, and how many graphs in front its command had.
@@ -445,6 +446,7 @@ impl Bench {
                     sample_rate: audio.sample_rate,
                     channels: audio.channels,
                 }),
+                audio_only: source.probe.audio_only,
             }
         };
         let streams = match job {

@@ -124,6 +124,10 @@ const EXPORT_ERROR_RECOVERY: Readonly<Record<ExportErrorCode, ExportErrorRecover
   // The audio track that the user chose is not in the file as the import found it (ADR 070). An
   // export of the video only does not read it, and a new import of the file has no override.
   audioStreamChanged: BACK_TO_SETUP,
+  // The file is now of the other kind, with or without a video (ADR 109). The open step offers
+  // Re-import when the file also has another size or modification time. The message tells the user
+  // what to do in both cases. Export anyway gives this code again.
+  sourceKindChanged: BACK_TO_SETUP,
   sourceFrameRateUnknown: null,
   sourceAudioRateUnknown: null,
 

@@ -17,6 +17,8 @@ import {
 import {
   exportStreamChoiceOf,
   resolveExportStreams,
+  sourceHasVideo,
+  type StreamSource,
 } from "@/features/export/streamChoice";
 import {
   formatAudioSampleRateKHz,
@@ -304,11 +306,11 @@ export function presentExportSummarySentence(
 
 /**
  * The probe facts of the open source that the preset summary reads for the "Same as Source"
- * values and for the audio note.
+ * values and for the note of a source with no audio or no video.
  */
 export type PresetSummarySource = Pick<
   MediaProbe,
-  "width" | "height" | "avgFrameRate" | "rFrameRate" | "audio"
+  "width" | "height" | "avgFrameRate" | "rFrameRate" | "audio" | "audioOnly"
 >;
 
 /** One group of the preset summary, under a heading. */
@@ -587,7 +589,8 @@ function presentChannelsRow(
  * "Same as Source". With no open source, every such value shows only "Same as Source".
  *
  * When the probe reports no audio stream, the export writes no audio. The Audio group then
- * shows a note in place of its rows.
+ * shows a note in place of its rows. For an audio source (ADR 109), the Video group does the same,
+ * so the summary shows no setting and no fact of a video.
  *
  * When the request asks for a copy of the audio (ADR 048), the Audio group names the codec of
  * the source in place of the encoder, and the sample rate and the channels of the source, which
@@ -615,28 +618,36 @@ export function presentPresetSummary(
   };
 
   const videoOptions = presentOptionsRow("videoOptions", preset.videoOptions);
-  const video: PresetSummaryGroupView = {
-    id: "video",
-    headingKey: "settings.preset.groupVideo",
-    rows: [
-      {
-        id: "videoEncoder",
-        labelKey: "settings.preset.videoEncoderLabel",
-        valueKey: "export.setup.value",
-        valueValues: { value: preset.videoEncoder },
-      },
-      presentQualityRow(preset, formatter),
-      {
-        id: "pixelFormat",
-        labelKey: "settings.preset.pixelFormatLabel",
-        valueKey: "export.setup.value",
-        valueValues: { value: preset.pixelFormat },
-      },
-      presentResolutionRow(preset, source),
-      presentFrameRateRow(preset, source, formatter),
-      ...(videoOptions === null ? [] : [videoOptions]),
-    ],
-  };
+  const video: PresetSummaryGroupView =
+    source?.audioOnly === true
+      ? {
+          id: "video",
+          headingKey: "settings.preset.groupVideo",
+          rows: [],
+          noteKey: "export.setup.noSourceVideo",
+        }
+      : {
+          id: "video",
+          headingKey: "settings.preset.groupVideo",
+          rows: [
+            {
+              id: "videoEncoder",
+              labelKey: "settings.preset.videoEncoderLabel",
+              valueKey: "export.setup.value",
+              valueValues: { value: preset.videoEncoder },
+            },
+            presentQualityRow(preset, formatter),
+            {
+              id: "pixelFormat",
+              labelKey: "settings.preset.pixelFormatLabel",
+              valueKey: "export.setup.value",
+              valueValues: { value: preset.pixelFormat },
+            },
+            presentResolutionRow(preset, source),
+            presentFrameRateRow(preset, source, formatter),
+            ...(videoOptions === null ? [] : [videoOptions]),
+          ],
+        };
   const audioOptions = presentOptionsRow("audioOptions", preset.audioOptions);
 
   const audio: PresetSummaryGroupView =
@@ -1163,8 +1174,8 @@ export type PresetOptionStreams = {
   shownPresetId: string | null;
   /** The streams that the export writes with the shown preset: the effective choice. */
   shownStreams: ExportStreams;
-  /** True when the sources of the export can give an audio stream (`sourceHasAudio`). */
-  hasAudio: boolean;
+  /** The facts of the sources of the export, or null with no source. */
+  source: StreamSource | null;
 };
 
 /**
@@ -1172,8 +1183,8 @@ export type PresetOptionStreams = {
  *
  * For the preset that the step shows, these are the streams of the effective choice. For each
  * other preset, they are the default streams of that preset, because the step applies that
- * default when the user selects it. Both follow the rule for sources without audio of
- * `resolveExportStreams`.
+ * default when the user selects it. Both follow the rules for sources without audio and without
+ * video of `resolveExportStreams`.
  */
 export function presetOptionStreams(
   preset: Pick<Preset, "id" | "defaultStreams">,
@@ -1184,8 +1195,27 @@ export function presetOptionStreams(
   }
   return resolveExportStreams(
     exportStreamChoiceOf(preset.defaultStreams),
-    streams.hasAudio,
+    streams.source,
   );
+}
+
+/**
+ * The summary line of a preset for an audio source, whose export has none of the video settings (ADR
+ * 109): the container, the audio encoder and its bitrate, such as "MP4 · aac · 320 kbps". A preset with
+ * no bitrate gives a line without it.
+ */
+function presentAudioPresetSummary(
+  preset: Pick<Preset, "container" | "audioEncoder" | "audioBitrate">,
+  formatter: Intl.NumberFormat,
+): MessageView {
+  const container = presentContainer(preset.container);
+  const encoder = preset.audioEncoder;
+  return preset.audioBitrate === undefined || isLosslessAudioEncoder(encoder)
+    ? { key: "settings.preset.rowSummaryEncoder", values: { container, encoder } }
+    : {
+        key: "settings.preset.rowSummaryBitrate",
+        values: { container, encoder, value: formatter.format(preset.audioBitrate) },
+      };
 }
 
 /**
@@ -1193,7 +1223,8 @@ export function presetOptionStreams(
  *
  * Each item carries what a row of the preset list in Settings shows: the name, the Default
  * badge, the summary line of `presentPresetRowSummary`, and the encoder mark. The select and
- * the list therefore describe a preset the same way. The mark weighs only the encoders of the
+ * the list therefore describe a preset the same way, except for an audio source
+ * (`presentAudioPresetSummary`). The mark weighs only the encoders of the
  * streams that the export writes with that preset (`presentSetupEncoderMark`,
  * `presetOptionStreams`), so with both streams it is the mark of the list row.
  *
@@ -1210,7 +1241,9 @@ export function presentPresetOptions(
     id: preset.id,
     name: preset.name,
     isDefault: preset.id === settings.activePresetId,
-    summary: presentPresetRowSummary(preset, formatter),
+    summary: sourceHasVideo(streams.source)
+      ? presentPresetRowSummary(preset, formatter)
+      : presentAudioPresetSummary(preset, formatter),
     encoderMark: presentSetupEncoderMark(
       ffmpegState,
       preset,

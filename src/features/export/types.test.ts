@@ -207,6 +207,7 @@ describe("Export Types & Wire Constants", () => {
         "sourceNotFile",
         "sourceRevisionMismatch",
         "audioStreamChanged",
+        "sourceKindChanged",
         "outputPathInvalid",
         "outputDirectoryMissing",
         "outputEqualsSource",

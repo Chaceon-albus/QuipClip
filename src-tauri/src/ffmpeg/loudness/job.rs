@@ -210,7 +210,8 @@ pub struct RunRequest<'a> {
     pub arguments: &'a [String],
     /// The work directory, which holds the graph file that the command names (ADR 055).
     pub working_directory: &'a Path,
-    /// The duration of the audio of the export (`PlannedAudio::expected_duration`).
+    /// The duration of the pieces of the export (`ExportPlan::total_duration`). The audio of a very
+    /// short export without video is longer (`PlannedAudio::expected_duration`).
     pub expected_duration: Rational,
 }
 

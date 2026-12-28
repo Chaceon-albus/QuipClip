@@ -161,7 +161,13 @@ function createSnapshot(overrides: SnapshotOverrides = {}): ShortcutSnapshot {
 function acceptingFrameExport(
   overrides: Partial<FrameExportSnapshot> = {},
 ): FrameExportSnapshot {
-  const media = { path: "/media/clip.mp4", fileName: "clip.mp4", size: 1000, mtime: 7 };
+  const media = {
+    path: "/media/clip.mp4",
+    fileName: "clip.mp4",
+    size: 1000,
+    mtime: 7,
+    probe: {},
+  };
   return {
     playback: {
       isAttached: true,

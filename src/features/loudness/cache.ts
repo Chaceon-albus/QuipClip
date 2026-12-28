@@ -1,11 +1,12 @@
 /**
  * The results of completed measurements, kept in memory for the application run (ADR 061).
  *
- * The key holds what decides the audio of an export: the path and the revision of each source,
- * its effective audio stream (ADR 070), the pieces in order, the sample rate and the channels of
- * the preset, the streams, and for an export with video the frame rate of the preset. The stand-in video of ADR 043 can pad the audio
- * of a segment with silence shorter than one frame, so another frame rate can change the true
- * peak near a join. Nothing here writes to disk.
+ * The key holds what decides the audio of an export: the path and the revision of each source, its
+ * kind, which gives the unit of its marks (ADR 109), its effective audio stream (ADR 070), the
+ * pieces in order, the sample rate and the channels of the preset, the streams, and for an export
+ * with video the frame rate of the preset. The stand-in video of ADR 043 can pad the audio of a
+ * segment with silence shorter than one frame, so another frame rate can change the true peak near
+ * a join. Nothing here writes to disk.
  */
 
 import type { LoudnessScope, LoudnessValues } from "./types";
@@ -37,14 +38,15 @@ export function loudnessIdentity(scope: LoudnessScope): string {
 }
 
 /**
- * The path, the revision and the effective audio stream of a source (ADR 070), or a null stream
- * for a source with no audio. The effective stream, not the override, so a source with no override
- * and a source with an override of its preferred stream have one key.
+ * The path, the revision, true for an audio source (ADR 109), and the effective audio stream of a source
+ * (ADR 070), or a null stream for a source with no audio. The effective stream, not the override, so a
+ * source with no override and a source with an override of its preferred stream have one key.
  */
 type SourceKey = readonly [
   string,
   number | null,
   number | null,
+  boolean,
   readonly [number, string | null, number | null, number | null] | null,
 ];
 
@@ -54,6 +56,7 @@ function audioIdentity(scope: LoudnessScope): { key: string; revised: boolean } 
   let revised = true;
   for (const source of scope.sources) {
     const revision = source.expectedRevision;
+    const audioOnly = source.audioOnly === true;
     const stream = scope.effectiveAudio[source.id] ?? null;
     const streamKey =
       stream === null
@@ -61,9 +64,10 @@ function audioIdentity(scope: LoudnessScope): { key: string; revised: boolean } 
         : ([stream.index, stream.codec, stream.sampleRate, stream.channels] as const);
     if (revision === undefined || revision === null) {
       revised = false;
-      byId.set(source.id, [source.path, null, null, streamKey]);
+      byId.set(source.id, [source.path, null, null, audioOnly, streamKey]);
     } else {
-      byId.set(source.id, [source.path, revision.size, revision.mtime, streamKey]);
+      const { size, mtime } = revision;
+      byId.set(source.id, [source.path, size, mtime, audioOnly, streamKey]);
     }
   }
   // The sources in the order of their first piece, and each piece by the index of its source.

@@ -83,8 +83,11 @@ import type { Clip, Segment } from "@/types/project";
  */
 export type MediaFlowDescriptor = MediaSourceRevisionDescriptor & {
   fileName?: string;
-  /** The probe of the import. Its format names tell an FLV, which can grow (ADR 058). */
-  probe?: { readonly formatNames: readonly string[] };
+  /**
+   * The probe of the import. Its format names tell an FLV, which can grow (ADR 058), and
+   * `audioOnly` tells an audio source (ADR 109).
+   */
+  probe?: { readonly formatNames: readonly string[]; readonly audioOnly?: boolean };
 };
 
 /** The facts of the session that an export request reads. */

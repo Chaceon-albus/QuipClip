@@ -20,8 +20,9 @@
 //!   precision ADR 002 protects. The video starts at the raw source PTS of the In point, correct
 //!   under `-copyts` by ADR 014 measurements 1 and 3, and ends at the planned count of output
 //!   frames, behind `fps` ([`video_chain`]). The audio ticks are the plan's precomputed
-//!   `audio_in_tick`/`audio_out_tick`. So this module only subtracts whole ticks, and it cannot
-//!   round anything.
+//!   `audio_in_tick`/`audio_out_tick`. So this module only subtracts whole ticks. It rounds one
+//!   value: the count of the output samples of a piece that is too short for the converter
+//!   ([`short_piece_end`]).
 //! - Every audio chain **pins its input link to the source's own sample rate** with an
 //!   `aformat` in front of `atrim`. This one looks redundant beside the `aformat` that ends
 //!   the same chain, and it is not: see [`audio_input_pin`] for the measurement, and do not
@@ -42,6 +43,8 @@
 //!   or wholly after the last one otherwise writes no audio at all; see [`audio_end_pad`]. Every
 //!   chain of the audio process of an export with video is cut to that length as well; see
 //!   [`audio_exact_end`].
+//! - A graph without video gives its whole output a least length, because the encoder can need
+//!   another sample rate; see [`short_file_end`].
 //! - The inputs come from an [`InputAssignment`] that the caller passes in (ADR 055). An input of
 //!   one piece feeds the chains of that piece directly, and an input of several pieces feeds
 //!   them through one `split` and one `asplit`. This module does not choose the inputs: one
@@ -339,8 +342,16 @@ pub fn build_filter_graph(plan: &ExportPlan, inputs: &InputAssignment) -> String
     let gain = audio
         .as_ref()
         .and_then(|(planned, _)| audio_gain_chain(plan, planned));
-    let audio_output = audio.as_ref().map(|_| concat_audio_label(gain.as_ref()));
-    let concat = concat_chain(count, video.is_some(), audio_output);
+    let audio_output = audio.as_ref().map(|(planned, ticks)| {
+        let label = concat_audio_label(gain.as_ref());
+        // With video, each piece has the length of its video.
+        if video.is_some() {
+            label.to_owned()
+        } else {
+            short_file_end(plan, ticks, planned.output_sample_rate) + label
+        }
+    });
+    let concat = concat_chain(count, video.is_some(), audio_output.as_deref());
     let mut chains: Vec<String> = Vec::new();
 
     // The scaler flags go first, as the graph syntax requires. With video, the pixel format, the
@@ -376,10 +387,14 @@ pub fn build_filter_graph(plan: &ExportPlan, inputs: &InputAssignment) -> String
         if let Some((planned, ticks)) = &audio {
             // `concat` pads the audio of a segment to its video when another segment follows, so
             // only the chains it does not pad need their own end; see `audio_end_pad`.
-            let end = if video.is_none() || index + 1 == count {
+            let end = if video.is_some() && index + 1 < count {
+                ChainEnd::Open
+            } else if video.is_some() {
                 ChainEnd::Padded
             } else {
-                ChainEnd::Open
+                let output_rate = planned.output_sample_rate;
+                let rate = plan.audio_tick_rate(index).unwrap_or(output_rate);
+                ChainEnd::without_video(ticks[index], rate, output_rate)
             };
             chains.push(piece_audio_chain(
                 plan,
@@ -1273,6 +1288,76 @@ fn audio_exact_end(in_tick: i64, out_tick: i64) -> String {
     format!("apad=whole_len={length},atrim=end_sample={length},asetpts=N")
 }
 
+/// The samples that audio needs, at the rate in front of a conversion and at the rate behind it, so
+/// that the conversion keeps its length ([`short_piece_end`], [`short_file_end`]).
+const CONVERTED_PIECE_SAMPLES: i64 = 64;
+
+/// The samples of the output that are nearest to a piece of `length` samples, and one sample at least.
+/// `from` is the rate of the piece, and `to` is the rate of the output.
+fn output_samples(length: i128, from: u32, to: u32) -> i128 {
+    let (from, to) = (i128::from(from), i128::from(to));
+    ((2 * length * to + from) / (2 * from)).max(1)
+}
+
+/// The least number of samples in a file without video, at the rate `rate` of the output: 9 ms, and
+/// [`CONVERTED_PIECE_SAMPLES`] at least. 9 ms are more than 64 samples at 8000 Hz, and less than one
+/// step of an audio source.
+///
+/// The check of the finished file expects this length too ([`super::PlannedAudio::expected_duration`]).
+pub(super) fn least_file_samples(rate: u32) -> i64 {
+    ((9 * i64::from(rate) + 999) / 1000).max(CONVERTED_PIECE_SAMPLES)
+}
+
+/// Render the silence behind the joined audio of a graph without video, with a comma in front, when
+/// the whole samples of its pieces are fewer than [`least_file_samples`]. Each other graph has no such
+/// filter.
+///
+/// The encoder can need another rate than the output: Opus has no 44100 Hz, and AAC has no rate below
+/// 7350 Hz. ffmpeg then converts the audio again, behind the graph. From a very short file, this
+/// conversion gives no samples at all, and the file has no packets (ADR 109, measurement 8).
+///
+/// `ticks` are the audio ticks of each piece. A piece counts with the whole samples of the output that fit
+/// in it, because its chain always gives these. It can have none: the two points of a short piece can
+/// have the same tick. The pad adds nothing to a file that is long enough, and `asetpts=N` gives its
+/// silence the timestamps, as in [`audio_end_pad`]. `concat` counts in microseconds, so `asettb` gives
+/// the count of the samples its time base.
+fn short_file_end(plan: &ExportPlan, ticks: &[(i64, i64)], rate: u32) -> String {
+    let samples = ticks.iter().enumerate().map(|(index, &(from, to))| {
+        let length = i128::from(to.saturating_sub(from).max(0));
+        let piece_rate = plan.audio_tick_rate(index).unwrap_or(rate);
+        length * i128::from(rate) / i128::from(piece_rate)
+    });
+    let least = least_file_samples(rate);
+    if samples.sum::<i128>() < i128::from(least) {
+        format!(",apad=whole_len={least},asettb=1/{rate},asetpts=N")
+    } else {
+        String::new()
+    }
+}
+
+/// Render the end of a chain whose piece is too short for the conversion from its rate, `from`, to
+/// the rate of the output, `to`: silence behind the piece, the conversion, and a cut at the length of
+/// the piece. The silence has one second or more, so that it also has [`CONVERTED_PIECE_SAMPLES`] at
+/// least at the lower one of the two rates.
+///
+/// The converter of ffmpeg loses samples at the end of its audio. A piece with
+/// [`CONVERTED_PIECE_SAMPLES`] or more at both rates keeps its length, to less than one sample of
+/// the output. A shorter one can lose a part of its samples or all of them. With video, `concat`
+/// pads it to the length of its video. Without video, the piece is then not in the file, and each
+/// later piece comes early (ADR 109, measurement 7). Behind the silence, the converter loses only
+/// silence.
+///
+/// The cut is at the sample of the output that is nearest to the end of the piece, and behind one
+/// sample at least. So a file of such pieces alone still has audio.
+fn short_piece_end(in_tick: i64, out_tick: i64, from: u32, to: u32) -> String {
+    let length = i128::from(out_tick.saturating_sub(in_tick).max(0));
+    let samples = output_samples(length, from, to);
+    let (second, lower) = (i128::from(from), i128::from(from.min(to)));
+    let least = (i128::from(CONVERTED_PIECE_SAMPLES) * second + lower - 1) / lower;
+    let padded = length + second.max(least);
+    format!("apad=whole_len={padded},asetpts=N,aresample={to},atrim=end_sample={samples}")
+}
+
 /// How [`audio_chain`] ends, in front of its closing format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChainEnd {
@@ -1283,15 +1368,39 @@ enum ChainEnd {
     /// The end pad and a cut, which give the chain exactly the length of its segment
     /// ([`audio_exact_end`]).
     Exact,
+    /// The end of a piece that is too short for the conversion of its rate ([`short_piece_end`]).
+    Short {
+        /// The rate of the piece.
+        from: u32,
+        /// The rate of the output.
+        to: u32,
+    },
 }
 
 impl ChainEnd {
+    /// The end of a chain in a graph without video, for the audio of `ticks` at the rate `from`,
+    /// when the output has the rate `to`.
+    fn without_video(ticks: (i64, i64), from: u32, to: u32) -> Self {
+        let length = i128::from(ticks.1.saturating_sub(ticks.0).max(0));
+        // The samples at the lower one of the two rates.
+        let needed = i128::from(CONVERTED_PIECE_SAMPLES) * i128::from(from);
+        let is_short = length * i128::from(from.min(to)) < needed;
+        if from != to && is_short {
+            Self::Short { from, to }
+        } else {
+            Self::Padded
+        }
+    }
+
     /// The filters of this end, each behind a comma, for the audio from `in_tick` to `out_tick`.
     fn filters(self, in_tick: i64, out_tick: i64) -> String {
         match self {
             Self::Open => String::new(),
             Self::Padded => format!(",{}", audio_end_pad(in_tick, out_tick)),
             Self::Exact => format!(",{}", audio_exact_end(in_tick, out_tick)),
+            Self::Short { from, to } => {
+                format!(",{}", short_piece_end(in_tick, out_tick, from, to))
+            }
         }
     }
 }
@@ -1377,7 +1486,7 @@ fn audio_chain(
 /// <head>,asetpts='PTS-<offset>',<fill>,asplit=<m + 1>[p<i>_0]...[p<i>_<m>];
 /// [p<i>_<k>]atrim=start_sample=<s_k>:end_sample=<s_(k+1)>,apad=whole_len=<length>[q<i>_<k>];
 /// [p<i>_<m>]atrim=start_sample=<s_m><end>[q<i>_<m>];
-/// [q<i>_0]...[q<i>_<m>]concat=n=<m + 1>:v=0:a=1,asettb=1/<rate>,asetpts=N,<format>[a<i>]
+/// [q<i>_0]...[q<i>_<m>]concat=n=<m + 1>:v=0:a=1,asettb=1/<rate>,asetpts=N<short end>,<format>[a<i>]
 /// ```
 ///
 /// The fill ([`audio_gap_fill`]) makes all of the silence of a gap at once, and FFmpeg holds it in
@@ -1393,7 +1502,9 @@ fn audio_chain(
 /// run from the end of the cut in front of it to the end of its own cut, and that is `<length>`.
 /// `<end>` is the end of the chain ([`ChainEnd`]), for the last part alone. A padded last part has
 /// no `atrim` for its end, so audio that overlaps itself keeps its length, as in a chain without
-/// cuts.
+/// cuts. The end of a short piece ([`ChainEnd::Short`]) counts the samples of the whole piece, so it is
+/// `<short end>`, and the last part is padded. At a rate below 64 Hz, also a piece with a long gap is
+/// short.
 ///
 /// There is one fill, in front of the split. A fill in each part would hold one silence for each
 /// part at the same time (ADR 096 measurement 10).
@@ -1440,12 +1551,16 @@ fn cut_audio_chain(
         sample = next;
     }
     let last = cuts.len();
+    let (part_end, short_end) = match end {
+        ChainEnd::Short { .. } => (ChainEnd::Padded, end.filters(in_tick, out_tick)),
+        ChainEnd::Open | ChainEnd::Padded | ChainEnd::Exact => (end, String::new()),
+    };
     chains.push(format!(
         "[p{index}_{last}]atrim=start_sample={sample}{}[q{index}_{last}]",
-        end.filters(start, out_tick)
+        part_end.filters(start, out_tick)
     ));
     chains.push(format!(
-        "{}concat=n={count}:v=0:a=1,asettb=1/{},asetpts=N,{}[a{index}]",
+        "{}concat=n={count}:v=0:a=1,asettb=1/{},asetpts=N{short_end},{}[a{index}]",
         labels("q"),
         stream.sample_rate,
         audio_output_format(audio)
@@ -1490,7 +1605,8 @@ fn audio_offset(in_tick: i64, cuts: &[AudioCut]) -> String {
 /// at that rate (ADR 053). `atrim=end_sample=<out tick - in tick>` ends it at the number of
 /// samples that [`audio_end_pad`] gives a chain that reads the stream, and the closing
 /// [`audio_output_format`] is the one of every other chain. So the silence has the length, the
-/// rate and the layout that the audio of the segment would have.
+/// rate and the layout that the audio of the segment would have. A piece that is too short for the
+/// conversion of its rate has the end of [`short_piece_end`] here too.
 ///
 /// The chain reads no input, and that is its purpose. An input of a stream that holds no packets
 /// gives no audio frame before the end of the file, and ffmpeg configures the graph only when each
@@ -1504,11 +1620,17 @@ fn audio_silence_chain(
     layout: &str,
     index: usize,
     ticks: (i64, i64),
+    end: ChainEnd,
 ) -> String {
     let (in_tick, out_tick) = ticks;
     let length = out_tick.saturating_sub(in_tick).max(0);
+    let end = match end {
+        ChainEnd::Short { .. } => end.filters(in_tick, out_tick),
+        // The cut already gives the silence its length.
+        ChainEnd::Open | ChainEnd::Padded | ChainEnd::Exact => String::new(),
+    };
     format!(
-        "anullsrc=r={rate}:cl={layout},atrim=end_sample={length},{}[a{index}]",
+        "anullsrc=r={rate}:cl={layout},atrim=end_sample={length}{end},{}[a{index}]",
         audio_output_format(audio)
     )
 }
@@ -1527,7 +1649,9 @@ fn piece_audio_chain(
     let segment = &plan.segments[index];
     match plan.sources[segment.source].audio.as_ref() {
         Some(stream) => match &stream.silence_layout {
-            Some(silence) => audio_silence_chain(audio, stream.sample_rate, silence, index, ticks),
+            Some(silence) => {
+                audio_silence_chain(audio, stream.sample_rate, silence, index, ticks, end)
+            }
             None => {
                 let source = match layout.direct_input(index) {
                     Some(input) => audio_source(plan, stream, input, &layout.inputs[input].pieces),
@@ -1543,13 +1667,15 @@ fn piece_audio_chain(
             &audio.absent_layout,
             index,
             ticks,
+            end,
         ),
     }
 }
 
 /// Render the `concat` filter, with the joined video at `[vc]` and the joined audio at
 /// `audio_output`, for whichever of the two parts the plan carries. `audio_output` is `None` for a
-/// plan without audio.
+/// plan without audio. Without video, it can have the filter of [`short_file_end`] in front of its
+/// label.
 ///
 /// The video does not leave the graph here. [`video_output_format`], the first chain of the
 /// graph, reads `[vc]` and writes `[v]`, so the label the argument builder maps is the same in
@@ -2135,13 +2261,17 @@ mod tests {
                 let mut plan = fixture_plan(1);
                 cut_segment(&mut plan, 0, (in_tick, out_tick), &cuts);
                 plan.video = None;
+                // At one rate, no piece is too short for a conversion.
+                plan.audio.as_mut().unwrap().output_sample_rate = 44_100;
                 let graph = build_filter_graph(&plan, Inputs::PerPiece);
-                let lengths = numbers(&graph, "whole_len=");
+                // The end of a very short file has a length too.
+                let (graph, _) = graph.rsplit_once(";[a0]concat=").unwrap();
+                let lengths = numbers(graph, "whole_len=");
                 assert_eq!(lengths.len(), cuts.len() + 1);
                 assert_eq!(lengths.iter().sum::<i64>(), out_tick - in_tick, "{graph}");
                 // Each part starts where the part in front of it ends, and its pad adds its cut.
-                let ends = numbers(&graph, "end_sample=");
-                assert_eq!(numbers(&graph, "start_sample="), ends, "{graph}");
+                let ends = numbers(graph, "end_sample=");
+                assert_eq!(numbers(graph, "start_sample="), ends, "{graph}");
                 let mut start = 0;
                 for ((cut, end), length) in cuts.iter().zip(ends).zip(lengths) {
                     assert_eq!(length, end - start + cut.1 - cut.0, "{graph}");
@@ -2525,6 +2655,158 @@ mod tests {
                 "[a0][a1]concat=n=2:v=0:a=1[a]",
             )
         );
+    }
+
+    #[test]
+    fn a_short_piece_without_video_gets_silence_behind_it_before_its_rate_changes() {
+        // ADR 109: 63 samples at 44100 Hz are 68.57 at 48000 Hz.
+        let mut plan = fixture_plan(2);
+        plan.video = None;
+        plan.segments[0].audio_out_tick = Some(511_560 + 63);
+        assert_eq!(
+            build_filter_graph(&plan, Inputs::PerPiece),
+            concat!(
+                "[0:2]aformat=r=44100,atrim=start_pts=511560:end_pts=511623,asetpts=PTS-511560,",
+                "aresample=44100:first_pts=0,",
+                "apad=whole_len=44163,asetpts=N,aresample=48000,atrim=end_sample=69,",
+                "aformat=f=fltp:r=48000:cl=stereo[a0];",
+                "[1:2]aformat=r=44100,atrim=start_pts=441000:end_pts=462168,asetpts=PTS-441000,",
+                "aresample=44100:first_pts=0,apad=whole_len=21168,asetpts=N,",
+                "aformat=f=fltp:r=48000:cl=stereo[a1];",
+                "[a0][a1]concat=n=2:v=0:a=1[a]",
+            )
+        );
+        // The silence of a stream without packets.
+        stream_mut(&mut plan).silence_layout = Some("mono".to_owned());
+        let graph = build_filter_graph(&plan, Inputs::PerPiece);
+        let silence =
+            "anullsrc=r=44100:cl=mono,atrim=end_sample=63,apad=whole_len=44163,asetpts=N,\
+                       aresample=48000,atrim=end_sample=69,aformat=f=fltp:r=48000:cl=stereo[a0];";
+        assert!(graph.starts_with(silence), "{graph}");
+        // A graph with video has no such end, also for its last piece.
+        let mut plan = fixture_plan(1);
+        plan.segments[0].audio_out_tick = Some(511_560 + 63);
+        let graph = build_filter_graph(&plan, Inputs::PerPiece);
+        assert!(
+            graph.contains("apad=whole_len=63,asetpts=N,aformat="),
+            "{graph}"
+        );
+    }
+
+    #[test]
+    fn a_piece_without_video_is_short_below_64_samples_at_one_of_its_rates() {
+        let end = |length: i64, from: u32, to: u32| {
+            ChainEnd::without_video((1_000, 1_000 + length), from, to)
+                .filters(1_000, 1_000 + length)
+        };
+        let padded = |length: i64| format!(",apad=whole_len={length},asetpts=N");
+        // 64 samples at 8000 Hz are 384 at 48000 Hz.
+        assert_eq!(end(64, 8_000, 48_000), padded(64));
+        assert_eq!(end(384, 48_000, 8_000), padded(384));
+        for (length, from, to, whole, samples) in [
+            (63, 8_000, 48_000, 8_063, 378),
+            (383, 48_000, 8_000, 48_383, 64),
+            // A half sample goes up, and less than a half still gives one sample.
+            (3, 16_000, 8_000, 16_003, 2),
+            (1, 192_000, 8_000, 192_001, 1),
+            // One second has fewer than 64 samples at one of the rates.
+            (1, 20, 48_000, 65, 2_400),
+            (1, 48_000, 50, 61_441, 1),
+        ] {
+            let short = format!(
+                ",apad=whole_len={whole},asetpts=N,aresample={to},atrim=end_sample={samples}"
+            );
+            assert_eq!(end(length, from, to), short);
+        }
+        // One rate needs no conversion.
+        assert_eq!(end(1, 48_000, 48_000), padded(1));
+    }
+
+    #[test]
+    fn a_short_piece_with_a_cut_ends_behind_the_join_of_its_parts() {
+        // 60 samples at 44100 Hz are 65 at 48000 Hz. The cut has 30 of them.
+        let mut plan = fixture_plan(1);
+        plan.video = None;
+        cut_segment(&mut plan, 0, (1_000, 1_060), &[(1_010, 1_040)]);
+        let graph = build_filter_graph(&plan, Inputs::PerPiece);
+        let parts = concat!(
+            "[p0_0]atrim=end_sample=10,apad=whole_len=40[q0_0];",
+            "[p0_1]atrim=start_sample=10,apad=whole_len=20,asetpts=N[q0_1];",
+            "[q0_0][q0_1]concat=n=2:v=0:a=1,asettb=1/44100,asetpts=N,",
+            "apad=whole_len=44160,asetpts=N,aresample=48000,atrim=end_sample=65,",
+            "aformat=f=fltp:r=48000:cl=stereo[a0];",
+        );
+        assert!(graph.contains(parts), "{graph}");
+        // At one rate, the piece needs no such end.
+        plan.audio.as_mut().unwrap().output_sample_rate = 44_100;
+        let graph = build_filter_graph(&plan, Inputs::PerPiece);
+        assert!(!graph.contains("aresample=48000"), "{graph}");
+        assert!(
+            graph.contains(",asetpts=N,aformat=f=fltp:r=44100"),
+            "{graph}"
+        );
+    }
+
+    #[test]
+    fn a_very_short_file_without_video_gets_silence_behind_it() {
+        // ADR 109: 9 ms at 48000 Hz are 432 samples. The pieces have 44100 Hz.
+        let end_at = |rate: u32, lengths: &[i64], has_video: bool, gain: i32| {
+            let mut plan = fixture_plan(lengths.len());
+            plan.audio.as_mut().unwrap().output_sample_rate = rate;
+            if !has_video {
+                plan.video = None;
+            }
+            for (segment, length) in plan.segments.iter_mut().zip(lengths) {
+                segment.audio_out_tick = segment.audio_in_tick.map(|tick| tick + length);
+            }
+            plan.audio.as_mut().unwrap().gain_tenths_db = gain;
+            let graph = build_filter_graph(&plan, Inputs::PerPiece);
+            graph.rsplit_once(":a=1").unwrap().1.to_owned()
+        };
+        let end = |lengths: &[i64], has_video, gain| end_at(48_000, lengths, has_video, gain);
+        for (lengths, is_short) in [
+            // 431.02 and 432.11 samples.
+            (&[396][..], true),
+            (&[397], false),
+            // Each piece counts with its whole samples: 215.51 are 215, and 216.59 are 216.
+            (&[198, 198], true),
+            (&[199, 199], false),
+            // A piece without a whole sample of the output counts as nothing.
+            (&[1], true),
+            (&[0, 397], false),
+        ] {
+            let pad = if is_short {
+                ",apad=whole_len=432,asettb=1/48000,asetpts=N"
+            } else {
+                ""
+            };
+            assert_eq!(end(lengths, false, 0), format!("{pad}[a]"), "{lengths:?}");
+            let louder = format!("{pad}[ac];[ac]volume=1.5dB[a]");
+            assert_eq!(end(lengths, false, 15), louder, "{lengths:?}");
+            assert!(!end(lengths, true, 0).contains("whole_len=432"));
+        }
+        // At one rate, a piece whose two points have the same sample has no audio.
+        assert_eq!(
+            end_at(44_100, &[0, 396], false, 0),
+            ",apad=whole_len=397,asettb=1/44100,asetpts=N[a]"
+        );
+        assert_eq!(end_at(44_100, &[0, 397], false, 0), "[a]");
+    }
+
+    #[test]
+    fn the_least_length_of_a_file_is_less_than_one_step_at_each_usual_rate() {
+        for (rate, least) in [
+            (2_000, 64),
+            (7_111, 64),
+            (8_000, 72),
+            (44_100, 397),
+            (48_000, 432),
+            (384_000, 3_456),
+        ] {
+            assert_eq!(least_file_samples(rate), least, "{rate}");
+            // A step of an audio source has 10 ms.
+            assert_eq!(rate >= 6_400, 100 * least <= i64::from(rate), "{rate}");
+        }
     }
 
     #[test]

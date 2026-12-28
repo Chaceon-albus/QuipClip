@@ -536,6 +536,13 @@ where
             }
         }
     })?;
+    // ADR 109: an audio source has no frame.
+    if source_probe.audio_only {
+        return Err(FrameExportError::with_detail(
+            FrameExportErrorCode::SourceProbeFailed,
+            "the source has no video".to_owned(),
+        ));
+    }
     if stopped() {
         return Err(cancel_error());
     }
@@ -673,6 +680,7 @@ fn check_request(
         path: request.source_path.clone(),
         expected_revision: Some(request.source_revision),
         audio_stream: None,
+        audio_only: false,
     })
     .map_err(|_| FrameExportError::new(FrameExportErrorCode::SourceRevisionMismatch))
 }
@@ -1774,6 +1782,35 @@ mod tests {
         let error = export(10_000, "past.png").unwrap_err();
         assert_eq!(error.code, FrameExportErrorCode::NoFrame);
         assert!(!directory.path.join("past.png").exists());
+    }
+
+    /// An audio source has no pictures (ADR 109).
+    #[test]
+    fn an_audio_source_has_no_frame_to_write() {
+        let fixture = fixture();
+        let error = export_frame_with(
+            FramePreparation {
+                request: &fixture.request,
+                app_data_directory: &fixture.directory.path,
+                cache_directory: &fixture.directory.path.join("cache"),
+                cancel: &AtomicBool::new(false),
+                preview_windows: &Arc::new(PreviewWindows::default()),
+                limits: LIMITS,
+                ffmpeg_limit: FRAME_FFMPEG_LIMIT,
+            },
+            fake_tools,
+            |_: &Path, _: &Path, _: &AtomicBool| {
+                Ok(MediaProbe {
+                    audio_only: true,
+                    ..mp4_probe()
+                })
+            },
+            |_| panic!("a refusal must not start ffmpeg"),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, FrameExportErrorCode::SourceProbeFailed);
+        assert_eq!(error.detail.as_deref(), Some("the source has no video"));
+        assert_eq!(other_files(&fixture), Vec::<String>::new());
     }
 
     /// The export does not read the pictures of a source that cannot change. Its image keeps the size

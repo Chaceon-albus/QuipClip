@@ -70,6 +70,11 @@ function lookup(catalog: unknown, key: string): unknown {
   }, catalog);
 }
 
+/** The source of an option of the preset menu, which has audio. */
+const WITH_AUDIO: PresetOptionStreams["source"] = {
+  audio: { index: 1, codec: "aac", sampleRate: 48000, channels: 2 },
+};
+
 function createPreset(overrides: Partial<Preset> = {}): Preset {
   return {
     id: "default-preset",
@@ -1473,7 +1478,7 @@ describe("exportSetupPresenter", () => {
     const noShown: PresetOptionStreams = {
       shownPresetId: null,
       shownStreams: "videoAndAudio",
-      hasAudio: true,
+      source: WITH_AUDIO,
     };
 
     it("lists every preset in library order, with its stored name", () => {
@@ -1532,6 +1537,47 @@ describe("exportSetupPresenter", () => {
       });
     });
 
+    it("shows the audio settings, and none of the video, for an audio source (ADR 109)", () => {
+      const lossless = createPreset({
+        id: "flac",
+        container: "mkv",
+        audioEncoder: "flac",
+        audioBitrate: undefined,
+      });
+      // The custom field for the encoder keeps the bitrate of the encoder before it.
+      const custom = createPreset({
+        id: "alac",
+        container: "mp4",
+        audioEncoder: "alac",
+        audioBitrate: 320,
+      });
+      const options = presentPresetOptions(
+        createSettings([h264, lossless, custom], "h264"),
+        probe,
+        formatter,
+        { ...noShown, source: { audio: noShown.source!.audio, audioOnly: true } },
+      );
+      expect(options.map((option) => option.summary)).toStrictEqual([
+        {
+          key: "settings.preset.rowSummaryBitrate",
+          values: { container: "MP4", encoder: "aac", value: "320" },
+        },
+        {
+          key: "settings.preset.rowSummaryEncoder",
+          values: { container: "MKV", encoder: "flac" },
+        },
+        {
+          key: "settings.preset.rowSummaryEncoder",
+          values: { container: "MP4", encoder: "alac" },
+        },
+      ]);
+      for (const catalog of [en, zhCN]) {
+        expect(lookup(catalog, "settings.preset.rowSummaryEncoder")).toBe(
+          "{{container}} · {{encoder}}",
+        );
+      }
+    });
+
     it("gives each item the encoder mark of the preset list row", () => {
       const options = presentPresetOptions(
         createSettings([h264, nvenc], "h264"),
@@ -1588,7 +1634,7 @@ describe("exportSetupPresenter", () => {
       const shown = (shownStreams: ExportStreams): PresetOptionStreams => ({
         shownPresetId: "nvenc",
         shownStreams,
-        hasAudio: true,
+        source: WITH_AUDIO,
       });
       expect(
         presentPresetOptions(settings, probe, formatter, shown("videoOnly")).map(
@@ -1645,7 +1691,7 @@ describe("exportSetupPresenter", () => {
           markedNames({
             shownPresetId: "h264",
             shownStreams: "audioOnly",
-            hasAudio: true,
+            source: WITH_AUDIO,
           }),
         ).toStrictEqual([null, null, "h264_nvenc", null, "libfdk_aac"]);
         // With no shown preset, every item weighs its own default.
@@ -1653,7 +1699,7 @@ describe("exportSetupPresenter", () => {
           markedNames({
             shownPresetId: null,
             shownStreams: "videoOnly",
-            hasAudio: true,
+            source: WITH_AUDIO,
           }),
         ).toStrictEqual([null, null, "h264_nvenc", null, "libfdk_aac"]);
       });
@@ -1664,7 +1710,7 @@ describe("exportSetupPresenter", () => {
           markedNames({
             shownPresetId: "nvenc-audio",
             shownStreams: "videoAndAudio",
-            hasAudio: true,
+            source: WITH_AUDIO,
           }),
         ).toStrictEqual([null, "h264_nvenc", "h264_nvenc", null, "libfdk_aac"]);
         // The user turned on the audio of the video-only preset with the missing encoder.
@@ -1672,9 +1718,19 @@ describe("exportSetupPresenter", () => {
           markedNames({
             shownPresetId: "fdk-video",
             shownStreams: "videoAndAudio",
-            hasAudio: true,
+            source: WITH_AUDIO,
           }),
         ).toStrictEqual([null, null, "h264_nvenc", "libfdk_aac", "libfdk_aac"]);
+      });
+
+      it("weighs no video encoder for audio sources (ADR 109)", () => {
+        expect(
+          markedNames({
+            shownPresetId: "h264",
+            shownStreams: "audioOnly",
+            source: { ...WITH_AUDIO, audioOnly: true },
+          }),
+        ).toStrictEqual([null, null, null, "libfdk_aac", "libfdk_aac"]);
       });
 
       it("applies the rule for sources without audio to each default", () => {
@@ -1684,7 +1740,7 @@ describe("exportSetupPresenter", () => {
           markedNames({
             shownPresetId: "h264",
             shownStreams: "videoOnly",
-            hasAudio: false,
+            source: { audio: null },
           }),
         ).toStrictEqual([null, "h264_nvenc", "h264_nvenc", null, null]);
       });
@@ -1695,7 +1751,7 @@ describe("exportSetupPresenter", () => {
     const shown: PresetOptionStreams = {
       shownPresetId: "shown",
       shownStreams: "audioOnly",
-      hasAudio: true,
+      source: WITH_AUDIO,
     };
 
     it("gives the effective streams for the shown preset", () => {
@@ -1705,17 +1761,18 @@ describe("exportSetupPresenter", () => {
     });
 
     it.each([
-      ["videoAndAudio", true, "videoAndAudio"],
-      ["videoOnly", true, "videoOnly"],
-      ["audioOnly", true, "audioOnly"],
-      ["videoAndAudio", false, "videoOnly"],
-      ["videoOnly", false, "videoOnly"],
-      ["audioOnly", false, "videoOnly"],
+      ["videoAndAudio", WITH_AUDIO, "videoAndAudio"],
+      ["videoOnly", WITH_AUDIO, "videoOnly"],
+      ["audioOnly", WITH_AUDIO, "audioOnly"],
+      ["videoAndAudio", { audio: null }, "videoOnly"],
+      ["videoOnly", { audio: null }, "videoOnly"],
+      ["audioOnly", { audio: null }, "videoOnly"],
+      ["videoOnly", { ...WITH_AUDIO, audioOnly: true }, "audioOnly"],
     ] as const)(
-      "gives the default %s of another preset, with audio %s, as %s",
-      (defaultStreams, hasAudio, streams) => {
+      "gives the default %s of another preset, with the source %o, as %s",
+      (defaultStreams, source, streams) => {
         expect(
-          presetOptionStreams({ id: "other", defaultStreams }, { ...shown, hasAudio }),
+          presetOptionStreams({ id: "other", defaultStreams }, { ...shown, source }),
         ).toBe(streams);
       },
     );

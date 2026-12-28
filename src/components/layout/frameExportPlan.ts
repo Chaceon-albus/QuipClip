@@ -15,7 +15,7 @@
 
 import type { FrameExportFacts } from "@/features/frameExport/controller";
 import { getSourceRevisionKey } from "@/features/media/sourceIdentity";
-import type { ImportMediaResult } from "@/features/media/types";
+import type { ImportMediaResult, MediaProbe } from "@/features/media/types";
 import type { PlaybackState } from "@/features/playback/types";
 import { isPtsString } from "@/lib/time";
 import { canExportFrame, isSourceActive } from "./actionConditions";
@@ -36,7 +36,7 @@ export type FrameExportPlayback = Pick<
 export type FrameExportMedia = Pick<
   ImportMediaResult,
   "path" | "fileName" | "size" | "mtime"
->;
+> & { readonly probe: Pick<MediaProbe, "audioOnly"> };
 
 /** One read of the state that the plan needs. */
 export interface FrameExportSnapshot {
@@ -83,6 +83,7 @@ export function isFrameExportAvailable(
     playback.attachedSourceRevisionKey === getSourceRevisionKey(attachedMedia) &&
     canExportFrame({
       hasActiveSource: isSourceActive(true, playback.isAttached, playback.isReady),
+      hasVideo: attachedMedia.probe.audioOnly !== true,
       isCalibrated: playback.calibrationStatus === "ready",
       hasConfirmedFrame: frame !== null && isPtsString(frame.inferredSourcePts),
       isDecodeStalled: playback.decodeStall !== null,

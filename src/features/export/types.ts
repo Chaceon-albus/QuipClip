@@ -22,8 +22,8 @@ export type ExportSegmentBoundary = { inPts: Pts; outPts: Pts };
  * `expectedRevision` is the revision of the file that the segments were marked against. When the
  * export prepares, the backend refuses a file whose size or whole-second modification time
  * differs from it with `sourceRevisionMismatch`, and the detail of the error is this `id`. Null or
- * absent when the user chose to export a changed file anyway, and the backend then checks
- * nothing (ADR 024).
+ * absent when the user chose to export a changed file anyway (ADR 024). The backend then checks
+ * only that the file still has a video, or still has none (ADR 109).
  */
 export type ExportSource = {
   id: string;
@@ -37,6 +37,14 @@ export type ExportSource = {
    * it too, and the backend does not check it.
    */
   audioStream?: AudioStreamOverride;
+  /**
+   * True for an audio source, and absent for every other source (ADR 109). The pieces of an audio
+   * source count in the time base of its audio stream. So the backend refuses the request with
+   * `sourceKindChanged` when the file is now of the other kind, also when the source has no
+   * `expectedRevision`. It refuses a request that writes video from an audio source with
+   * `invalidSources`.
+   */
+  audioOnly?: boolean;
 };
 
 /**
@@ -165,6 +173,7 @@ export const BACKEND_EXPORT_ERROR_CODES = [
   "sourceNotFile",
   "sourceRevisionMismatch",
   "audioStreamChanged",
+  "sourceKindChanged",
   "outputPathInvalid",
   "outputDirectoryMissing",
   "outputEqualsSource",

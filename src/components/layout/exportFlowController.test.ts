@@ -2182,7 +2182,13 @@ describe("ExportFlowController with several clips (ADR 052, ADR 053)", () => {
   }
 
   function imported(path: string, size: number, mtime: number): ImportMediaResult {
-    return { path, fileName: path.slice(1), size, mtime } as ImportMediaResult;
+    return {
+      path,
+      fileName: path.slice(1),
+      size,
+      mtime,
+      probe: { formatNames: ["mov"], audio: null },
+    } as ImportMediaResult;
   }
 
   /** Clips a1 (A), b1 (B) and a2 (A), with the given segments. */

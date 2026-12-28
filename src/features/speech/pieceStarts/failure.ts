@@ -31,6 +31,7 @@ export const BACKEND_PIECE_STARTS_ERROR_CODES = [
   "sourceNotFile",
   "sourceRevisionMismatch",
   "audioStreamChanged",
+  "sourceKindChanged",
   "sourceFrameRateUnknown",
   "sourceAudioRateUnknown",
   "commandExecutionFailed",

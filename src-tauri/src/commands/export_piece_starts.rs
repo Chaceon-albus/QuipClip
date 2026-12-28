@@ -142,6 +142,7 @@ pub enum PieceStartsErrorCode {
     SourceNotFile,
     SourceRevisionMismatch,
     AudioStreamChanged,
+    SourceKindChanged,
     SourceFrameRateUnknown,
     SourceAudioRateUnknown,
     /// The command could not complete in a way that has no code, or the preparation failed with a
@@ -172,6 +173,7 @@ impl PieceStartsErrorCode {
             ExportErrorCode::SourceNotFile => Self::SourceNotFile,
             ExportErrorCode::SourceRevisionMismatch => Self::SourceRevisionMismatch,
             ExportErrorCode::AudioStreamChanged => Self::AudioStreamChanged,
+            ExportErrorCode::SourceKindChanged => Self::SourceKindChanged,
             ExportErrorCode::SourceFrameRateUnknown => Self::SourceFrameRateUnknown,
             ExportErrorCode::SourceAudioRateUnknown => Self::SourceAudioRateUnknown,
             ExportErrorCode::CommandExecutionFailed => Self::CommandExecutionFailed,

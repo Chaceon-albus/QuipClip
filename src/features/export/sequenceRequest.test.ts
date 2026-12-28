@@ -32,8 +32,8 @@ const sources = new Map([
   ["B", facts("B", "5000")],
 ]);
 const media = {
-  A: { path: "/a.mp4", size: 10, mtime: 1 } as ImportMediaResult,
-  B: { path: "/b.mp4", size: 20, mtime: 2 } as ImportMediaResult,
+  A: { path: "/a.mp4", size: 10, mtime: 1, probe: {} } as ImportMediaResult,
+  B: { path: "/b.mp4", size: 20, mtime: 2, probe: {} } as ImportMediaResult,
 };
 const a1: Clip = { id: "a1", sourceId: "A" };
 const b1: Clip = { id: "b1", sourceId: "B" };
@@ -175,6 +175,25 @@ describe("sequence export request (ADR 052, ADR 053)", () => {
     ).toEqual([
       { id: "A", path: "/a.mp4" },
       { id: "B", path: "/b.mp4" },
+    ]);
+  });
+
+  it("says which sources are audio sources, also after Export anyway (ADR 109)", () => {
+    const audio = { ...media.B, probe: { audioOnly: true } } as ImportMediaResult;
+    const request = buildSequenceExportRequest({
+      clips: [a1, b1],
+      segments: [segment("s", "a1", "9000", "b1", "1000")],
+      sources,
+      media: { ...media, B: audio },
+      outputPath: "/out.m4a",
+      preset,
+      streams: "audioOnly",
+      audioMode: "encode",
+      checkRevisions: false,
+    });
+    expect(request?.sources).toEqual([
+      { id: "A", path: "/a.mp4" },
+      { id: "B", path: "/b.mp4", audioOnly: true },
     ]);
   });
 

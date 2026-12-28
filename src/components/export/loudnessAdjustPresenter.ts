@@ -130,6 +130,7 @@ const MEASUREMENT_MESSAGE_KEYS: Readonly<Partial<Record<LoudnessErrorCode, strin
   // "So the export stopped" is not true of a measurement.
   sourceRevisionMismatch: "exportError.sourceRevisionChanged",
   audioStreamChanged: "loudnessError.audioStreamChanged",
+  sourceKindChanged: "loudnessError.sourceKindChanged",
   commandExecutionFailed: "loudnessError.commandExecutionFailed",
   preparationTimedOut: "loudnessError.preparationTimedOut",
 };

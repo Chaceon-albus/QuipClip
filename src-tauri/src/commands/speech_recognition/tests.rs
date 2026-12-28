@@ -29,6 +29,7 @@ fn request_of(path: &Path, engine: Engine) -> StartRecognitionRequest {
             path: path.to_string_lossy().into_owned(),
             expected_revision: None,
             audio_stream: None,
+            audio_only: false,
         }],
         pieces: vec![ExportPieceWire {
             source_id: "source".to_owned(),
@@ -655,6 +656,7 @@ fn a_source_preset_checks_the_count_of_the_plan_and_fails_a_wav_of_another_count
         path: stereo_path.to_string_lossy().into_owned(),
         expected_revision: None,
         audio_stream: None,
+        audio_only: false,
     });
     request.pieces.push(ExportPieceWire {
         source_id: "stereo".to_owned(),

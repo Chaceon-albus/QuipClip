@@ -37,6 +37,7 @@ describe("actionConditions", () => {
   it("exports a frame only under the condition of Mark In and no other blocker (ADR 069)", () => {
     const ready = {
       hasActiveSource: true,
+      hasVideo: true,
       isCalibrated: true,
       hasConfirmedFrame: true,
       isDecodeStalled: false,

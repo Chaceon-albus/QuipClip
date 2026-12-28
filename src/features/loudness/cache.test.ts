@@ -61,6 +61,22 @@ describe("the key of a kept measurement (ADR 061)", () => {
     ).toBe(base);
   });
 
+  it("changes with the kind of a source, whose marks have another unit then (ADR 109)", () => {
+    // Another project can have a file of the other kind with the same path, size and time.
+    for (const expectedRevision of [{ size: 10, mtime: 1 }, undefined]) {
+      const ofKind = (audioOnly?: true) =>
+        scope({
+          streams: "audioOnly",
+          sources: scope().sources.map((source) => ({
+            ...source,
+            expectedRevision,
+            ...(audioOnly ? { audioOnly } : {}),
+          })),
+        });
+      expect(loudnessIdentity(ofKind(true))).not.toBe(loudnessIdentity(ofKind()));
+    }
+  });
+
   it("changes with the effective audio stream of a source, not with its override (ADR 070)", () => {
     const preferred = { index: 1, codec: "aac", sampleRate: 48000, channels: 2 };
     const second = { index: 2, codec: "opus", sampleRate: 48000, channels: 1 };

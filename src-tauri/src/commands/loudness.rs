@@ -462,6 +462,7 @@ mod tests {
                 path: path.to_string_lossy().into_owned(),
                 expected_revision: None,
                 audio_stream: None,
+                audio_only: false,
             }],
             pieces: vec![ExportPieceWire {
                 source_id: "source".to_owned(),

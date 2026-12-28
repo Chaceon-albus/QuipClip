@@ -15,11 +15,12 @@ import {
   exportOutputExtension,
   resolveExportStreams,
   sourceHasAudio,
+  sourceHasVideo,
   type ExportStreamChoice,
   type ExportStreamKind,
+  type StreamSource,
 } from "@/features/export/streamChoice";
 import type { ExportStreams } from "@/features/export/types";
-import type { MediaProbe } from "@/features/media";
 import type { PresetContainer } from "@/features/settings/types";
 import type {
   PresetSummaryGroupView,
@@ -31,7 +32,9 @@ import type {
 export type StreamSwitchLockKey =
   | "export.setup.keepOneStream"
   | "export.setup.sourceHasNoAudio"
-  | "export.setup.videoRequired";
+  | "export.setup.videoRequired"
+  | "export.setup.sourceHasNoVideo"
+  | "export.setup.audioRequired";
 
 /** One switch at the end of a group heading of the preset summary. */
 export type StreamSwitchView = {
@@ -63,6 +66,9 @@ export type StreamSwitchesView = Readonly<Record<ExportStreamKind, StreamSwitchV
  *   `sourceHasNoAudio`. The video switch is then locked with `videoRequired`, which names the
  *   missing audio, because "at least the video or the audio" would offer a choice that the
  *   source does not have.
+ * - With an audio source (ADR 109), the same applies with the streams exchanged: the video switch
+ *   is off and locked with `sourceHasNoVideo`, and the audio switch is locked with
+ *   `audioRequired`.
  *
  * @param choice The switches as the user set them.
  * @param source The probe of the open source, or null with no source. With no source, the
@@ -70,15 +76,21 @@ export type StreamSwitchesView = Readonly<Record<ExportStreamKind, StreamSwitchV
  */
 export function presentStreamSwitches(
   choice: ExportStreamChoice,
-  source: Pick<MediaProbe, "audio"> | null,
+  source: StreamSource | null,
 ): StreamSwitchesView {
-  const hasAudio = sourceHasAudio(source);
-  const streams = resolveExportStreams(choice, hasAudio);
+  const streams = resolveExportStreams(choice, source);
   const video = streams !== "audioOnly";
   const audio = streams !== "videoOnly";
+  let videoLockKey: StreamSwitchLockKey | null = null;
   let audioLockKey: StreamSwitchLockKey | null = null;
-  if (!hasAudio) {
+  if (!sourceHasVideo(source)) {
+    videoLockKey = "export.setup.sourceHasNoVideo";
+    audioLockKey = "export.setup.audioRequired";
+  } else if (!sourceHasAudio(source)) {
+    videoLockKey = "export.setup.videoRequired";
     audioLockKey = "export.setup.sourceHasNoAudio";
+  } else if (!audio) {
+    videoLockKey = "export.setup.keepOneStream";
   } else if (!video) {
     audioLockKey = "export.setup.keepOneStream";
   }
@@ -87,11 +99,7 @@ export function presentStreamSwitches(
       kind: "video",
       checked: video,
       labelKey: "export.setup.exportVideo",
-      lockKey: !hasAudio
-        ? "export.setup.videoRequired"
-        : audio
-          ? null
-          : "export.setup.keepOneStream",
+      lockKey: videoLockKey,
     },
     audio: {
       kind: "audio",
@@ -179,8 +187,8 @@ function writesGroup(
 
 /**
  * The group of a stream that the export does not write: one muted line in place of its rows.
- * A group that already shows a note keeps it. That is the note of a source with no audio,
- * which also says why the export writes no audio.
+ * A group that already shows a note keeps it. That is the note of a source with no audio or
+ * with no video, which also says why the export does not write that stream.
  */
 function presentUnexportedGroup(group: PresetSummaryGroupView): PresetSummaryGroupView {
   if (group.rows.length === 0 && group.noteKey !== undefined) {

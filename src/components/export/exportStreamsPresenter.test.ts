@@ -61,6 +61,16 @@ function createSource(audio: AudioProbe | null): PresetSummarySource {
   };
 }
 
+/** An M4A, as the import gives it (ADR 109): no picture, and the steps of the page as its rate. */
+const AUDIO_SOURCE: PresetSummarySource = {
+  audioOnly: true,
+  width: 0,
+  height: 0,
+  avgFrameRate: { n: 100, d: 1 },
+  rFrameRate: { n: 100, d: 1 },
+  audio: STEREO,
+};
+
 const VIDEO_ONLY: ExportStreamChoice = { video: true, audio: false };
 const AUDIO_ONLY: ExportStreamChoice = { video: false, audio: true };
 
@@ -120,6 +130,16 @@ describe("presentStreamSwitches", () => {
     },
   );
 
+  it.each([BOTH_EXPORT_STREAMS, VIDEO_ONLY, AUDIO_ONLY])(
+    "turns the video off and locks both switches for an audio source (%o, ADR 109)",
+    (choice) => {
+      expect(presentStreamSwitches(choice, AUDIO_SOURCE)).toMatchObject({
+        video: { checked: false, lockKey: "export.setup.sourceHasNoVideo" },
+        audio: { checked: true, lockKey: "export.setup.audioRequired" },
+      });
+    },
+  );
+
   it("follows the choice with no source, because the audio is not known to be missing", () => {
     expect(presentStreamSwitches(AUDIO_ONLY, null)).toMatchObject({
       video: { checked: false, lockKey: null },
@@ -129,7 +149,7 @@ describe("presentStreamSwitches", () => {
 
   it("names only keys that both catalogs define", () => {
     const keys = [BOTH_EXPORT_STREAMS, VIDEO_ONLY, AUDIO_ONLY].flatMap((choice) =>
-      [createSource(STEREO), createSource(null)].flatMap((source) => {
+      [createSource(STEREO), createSource(null), AUDIO_SOURCE].flatMap((source) => {
         const switches = presentStreamSwitches(choice, source);
         return [switches.video, switches.audio].flatMap((view) =>
           view.lockKey === null ? [view.labelKey] : [view.labelKey, view.lockKey],
@@ -143,6 +163,8 @@ describe("presentStreamSwitches", () => {
         "export.setup.keepOneStream",
         "export.setup.sourceHasNoAudio",
         "export.setup.videoRequired",
+        "export.setup.sourceHasNoVideo",
+        "export.setup.audioRequired",
       ]),
     );
     for (const key of keys) {
@@ -204,6 +226,21 @@ describe("presentStreamSummary", () => {
     });
   });
 
+  it("shows no setting and no fact of a video for an audio source (ADR 109)", () => {
+    const preset = createPreset({ defaultStreams: "videoOnly" });
+    const summary = presentPresetSummary(preset, formatter, AUDIO_SOURCE);
+    const shown = presentStreamSummary(summary, preset.container, "audioOnly");
+    expect(shown.groups[0]).toStrictEqual({
+      id: "video",
+      headingKey: "settings.preset.groupVideo",
+      rows: [],
+      noteKey: "export.setup.noSourceVideo",
+    });
+    // The Audio group is that of a video with the same audio.
+    expect(shown.groups[1]).toStrictEqual(summaryOf(preset, STEREO).groups[1]);
+    expect(shown.container.valueValues).toEqual({ extension: ".m4a", format: "MP4" });
+  });
+
   it.each([
     ["mp4", "videoAndAudio", "export.setup.value", { value: "MP4" }],
     ["mov", "videoAndAudio", "export.setup.value", { value: "MOV" }],
@@ -250,6 +287,7 @@ describe("presentStreamSummary", () => {
         ?.sort() ?? [];
     for (const key of [
       "export.setup.notExported",
+      "export.setup.noSourceVideo",
       "export.setup.audioOnlyContainer",
       "dialog.audioFilter",
     ]) {

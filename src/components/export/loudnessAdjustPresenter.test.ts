@@ -267,6 +267,9 @@ describe("the Adjust switch of the Gain row (ADR 061)", () => {
     expect(loudnessErrorKey("audioStreamChanged")).toBe(
       "loudnessError.audioStreamChanged",
     );
+    expect(loudnessErrorKey("sourceKindChanged")).toBe(
+      "loudnessError.sourceKindChanged",
+    );
   });
 
   it.each([

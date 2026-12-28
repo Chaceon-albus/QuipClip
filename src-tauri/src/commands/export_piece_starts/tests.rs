@@ -349,6 +349,15 @@ fn the_request_takes_the_revision_and_the_audio_stream_of_a_source() {
     .unwrap_err();
     assert_eq!(error.code, PieceStartsErrorCode::AudioStreamChanged);
     assert_eq!(error.detail.as_deref(), Some("source: no audio stream 2"));
+    // The file has only audio now (ADR 109).
+    let error = starts_with(&directory, value.clone(), |_| {
+        Ok(MediaProbe {
+            audio_only: true,
+            ..sample_probe_with_two_audio_streams()
+        })
+    })
+    .unwrap_err();
+    assert_eq!(error.code, PieceStartsErrorCode::SourceKindChanged);
     // The file is not the revision of the segments.
     value["sources"][0]["expectedRevision"]["size"] = serde_json::json!(4);
     let error = starts_with(&directory, value, two_streams).unwrap_err();

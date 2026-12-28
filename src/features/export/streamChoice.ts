@@ -55,31 +55,46 @@ export type ExportStreamChoice = Readonly<Record<ExportStreamKind, boolean>>;
 /** The default choice: the video and the audio. */
 export const BOTH_EXPORT_STREAMS: ExportStreamChoice = { video: true, audio: true };
 
+/** The facts of a source that say which streams it can give. Null when no source is open. */
+export type StreamSource = Pick<MediaProbe, "audio" | "audioOnly">;
+
 /**
  * True when the source can give an audio stream: the probe reports one, or no source is open
  * and nothing is known. The preset summary uses the same rule for its note on a source with
  * no audio.
  */
-export function sourceHasAudio(source: Pick<MediaProbe, "audio"> | null): boolean {
+export function sourceHasAudio(source: StreamSource | null): boolean {
   return source === null || source.audio !== null;
+}
+
+/**
+ * True when the source can give a video stream: it is not an audio source (ADR 109), or no source
+ * is open and nothing is known.
+ */
+export function sourceHasVideo(source: StreamSource | null): boolean {
+  return source?.audioOnly !== true;
 }
 
 /**
  * The streams that the export writes, for the choice of the user and the source.
  *
+ * - An audio source writes the audio only, whatever the choice, because it has no video (ADR 109).
  * - A source with no audio stream writes the video only, whatever the choice, because the
  *   backend refuses an audio-only export of such a source (`sourceHasNoAudio`).
  * - With the audio off, the export writes the video only.
  * - With the video off, it writes the audio only.
  *
- * The store never holds a choice with both streams off. Such a choice gives the video only,
- * so the result always names at least one stream.
+ * The store never holds a choice with both streams off. For a source with video, such a choice gives
+ * the video only, so the result always names at least one stream.
  */
 export function resolveExportStreams(
   choice: ExportStreamChoice,
-  hasAudio: boolean,
+  source: StreamSource | null,
 ): ExportStreams {
-  if (!hasAudio || !choice.audio) {
+  if (!sourceHasVideo(source)) {
+    return "audioOnly";
+  }
+  if (!sourceHasAudio(source) || !choice.audio) {
     return "videoOnly";
   }
   return choice.video ? "videoAndAudio" : "audioOnly";

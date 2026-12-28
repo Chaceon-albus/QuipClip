@@ -173,6 +173,15 @@ pub struct ExportSourceWire {
     /// silence.
     #[serde(default, deserialize_with = "present_audio_stream")]
     pub audio_stream: Option<AudioStreamWire>,
+    /// Whether the import found an audio source (ADR 109). The pieces of this source then count the
+    /// ticks of its audio stream, and those of a video source count the ticks of its video stream. An
+    /// absent key means a video source.
+    ///
+    /// A request that writes video from an audio source is refused with `invalidSources`. Preparation
+    /// compares the kind with its own probe, and refuses a file of the other kind with
+    /// `sourceKindChanged`.
+    #[serde(default)]
+    pub audio_only: bool,
 }
 
 /// The audio stream that the user chose for a source (ADR 070), with the facts of the probe of
@@ -395,9 +404,10 @@ struct ResolvedRequest<'a> {
 /// 1. No piece -- `noSegments`.
 /// 2. More pieces than [`MAX_EXPORT_PIECES`] -- `tooManySegments` (ADR 053: the limit counts
 ///    pieces; ADR 055 sets it).
-/// 3. No source, an empty id, an id that appears twice, a piece that names an id the list does
-///    not hold, or a source that no piece names -- `invalidSources`, with the fault and the id in
-///    the detail (ADR 011: a diagnostic, not a sentence for the user).
+/// 3. No source, an empty id, an id that appears twice, an audio source in a request that writes
+///    video (ADR 109), a piece that names an id the list does not hold, or a source that no piece
+///    names -- `invalidSources`, with the fault and the id in the detail (ADR 011: a diagnostic, not
+///    a sentence for the user).
 /// 4. More sources than [`MAX_EXPORT_INPUTS`] -- `tooManySources` (ADR 055: each source needs one
 ///    input).
 /// 5. A `segmentCount` of 0, or larger than the number of pieces -- `invalidSegmentCount`.
@@ -434,6 +444,9 @@ fn resolve_request(scope: PlanScope<'_>) -> Result<ResolvedRequest<'_>, ExportCo
             .any(|earlier| earlier.id == source.id)
         {
             return invalid(format!("duplicate source id: {}", source.id));
+        }
+        if source.audio_only && scope.streams.writes_video() {
+            return invalid(format!("no video in the audio source: {}", source.id));
         }
     }
     let mut sources: Vec<&ExportSourceWire> = Vec::with_capacity(scope.sources.len());
@@ -550,9 +563,11 @@ pub struct ExportCommandError {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measured_duration_us: Option<u64>,
     /// The duration the plan expected, in whole microseconds, for `audioDurationMismatch`: the
-    /// planned duration of the segments, which equals `totalDurationUs` in [`ExportStart`]. The
-    /// graph writes the audio of every segment at its whole length, whatever part of it the
-    /// source audio covers (`graph::audio_end_pad`). Absent on every other code.
+    /// planned duration of the segments, which equals `totalDurationUs` in [`ExportStart`]. A very
+    /// short export without video has the least length of a file here
+    /// (`PlannedAudio::expected_duration`). The graph writes the audio of every segment at its whole
+    /// length, whatever part of it the source audio covers (`graph::audio_end_pad`). Absent on every
+    /// other code.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_duration_us: Option<u64>,
 }
@@ -1281,9 +1296,9 @@ impl ProbedSources {
 }
 
 /// The first pass of preparation over the sources of `resolved`, in the order of their first
-/// piece: the revision check, the re-probe, the audio stream that the user chose (ADR 070), and
-/// the two reads of [`correct_audio_probe`]. [`prepare_plan_with`] and [`prepare_timing_with`]
-/// share it.
+/// piece: the revision check, the re-probe, the check of the kind (ADR 109), the audio stream that
+/// the user chose (ADR 070), and the two reads of [`correct_audio_probe`]. [`prepare_plan_with`] and
+/// [`prepare_timing_with`] share it.
 fn probe_sources<Probe, FirstPacket, RateAt>(
     scope: PlanScope<'_>,
     resolved: &ResolvedRequest<'_>,
@@ -1331,6 +1346,19 @@ where
             ProbeError::Canceled => ExportCommandError::new(ExportErrorCode::Canceled),
             other => map_reprobe_error(other),
         })?;
+        // ADR 109: the pieces count the ticks of the video, or of the audio of an audio source. So a
+        // file of the other kind gives them another meaning, also after "Export anyway".
+        if source_probe.audio_only != wire.audio_only {
+            let now = if source_probe.audio_only {
+                "the file has no video any more"
+            } else {
+                "the file has a video now"
+            };
+            return Err(ExportCommandError::with_detail(
+                ExportErrorCode::SourceKindChanged,
+                format!("{}: {now}", wire.id),
+            ));
+        }
         // ADR 070: the stream that the user chose replaces the preferred one before any read of
         // the audio, so each later step reads it. A request that writes no audio reads no stream,
         // so it does not check the one that it names.
@@ -4571,6 +4599,7 @@ pub(crate) mod tests {
     use std::cell::{Cell, RefCell};
     use std::fs;
 
+    mod audio_source;
     mod changed_audio;
     mod changed_colors;
     pub(in crate::commands) mod changed_size;
@@ -5180,6 +5209,7 @@ pub(crate) mod tests {
                 path: source.to_string_lossy().into_owned(),
                 expected_revision: None,
                 audio_stream: None,
+                audio_only: false,
             }],
             pieces: vec![
                 ExportPieceWire {
@@ -6467,6 +6497,7 @@ pub(crate) mod tests {
                 path: source.to_string_lossy().into_owned(),
                 expected_revision: expected,
                 audio_stream: None,
+                audio_only: false,
             }],
             pieces: vec![piece("source", 0, 90_000)],
             segment_count: 1,
@@ -6914,6 +6945,7 @@ pub(crate) mod tests {
                 path: source.to_string_lossy().into_owned(),
                 expected_revision: None,
                 audio_stream: None,
+                audio_only: false,
             }],
             pieces: vec![ExportPieceWire {
                 source_id: "source".to_owned(),
@@ -6999,6 +7031,7 @@ pub(crate) mod tests {
                 path: source.to_string_lossy().into_owned(),
                 expected_revision: None,
                 audio_stream: None,
+                audio_only: false,
             }],
             pieces: vec![ExportPieceWire {
                 source_id: "source".to_owned(),
@@ -7090,6 +7123,7 @@ pub(crate) mod tests {
                     path: source.to_string_lossy().into_owned(),
                     expected_revision: None,
                     audio_stream: None,
+                    audio_only: false,
                 }],
                 pieces: vec![ExportPieceWire {
                     source_id: "source".to_owned(),
@@ -7181,6 +7215,7 @@ pub(crate) mod tests {
                 path: source.to_string_lossy().into_owned(),
                 expected_revision: None,
                 audio_stream: None,
+                audio_only: false,
             }],
             pieces: vec![ExportPieceWire {
                 source_id: "source".to_owned(),
@@ -7333,6 +7368,7 @@ pub(crate) mod tests {
                 path: source.to_string_lossy().into_owned(),
                 expected_revision: None,
                 audio_stream: None,
+                audio_only: false,
             }],
             pieces: vec![ExportPieceWire {
                 source_id: "source".to_owned(),
@@ -7393,6 +7429,7 @@ pub(crate) mod tests {
                 path: source.to_string_lossy().into_owned(),
                 expected_revision: None,
                 audio_stream: None,
+                audio_only: false,
             }],
             pieces: vec![ExportPieceWire {
                 source_id: "source".to_owned(),
@@ -7471,6 +7508,7 @@ pub(crate) mod tests {
                 path: source.to_string_lossy().into_owned(),
                 expected_revision: None,
                 audio_stream: None,
+                audio_only: false,
             }],
             pieces: vec![ExportPieceWire {
                 source_id: "source".to_owned(),
@@ -7569,6 +7607,7 @@ pub(crate) mod tests {
                 path: "/media/source.mp4".to_owned(),
                 expected_revision: None,
                 audio_stream: None,
+                audio_only: false,
             }],
             pieces: vec![ExportPieceWire {
                 source_id: "source".to_owned(),
@@ -7637,6 +7676,7 @@ pub(crate) mod tests {
                 path: source.to_string_lossy().into_owned(),
                 expected_revision: None,
                 audio_stream: None,
+                audio_only: false,
             }],
             pieces: vec![ExportPieceWire {
                 source_id: "source".to_owned(),
@@ -7705,6 +7745,7 @@ pub(crate) mod tests {
                 path: source.to_string_lossy().into_owned(),
                 expected_revision: None,
                 audio_stream: None,
+                audio_only: false,
             }],
             pieces: vec![ExportPieceWire {
                 source_id: "source".to_owned(),
@@ -7816,6 +7857,7 @@ pub(crate) mod tests {
                 path: "/media/source.mp4".to_owned(),
                 expected_revision: None,
                 audio_stream: None,
+                audio_only: false,
             }],
             pieces: vec![piece("source", 0, 90_000)],
             segment_count: 1,
@@ -8150,6 +8192,7 @@ pub(crate) mod tests {
                 path: source.to_string_lossy().into_owned(),
                 expected_revision: None,
                 audio_stream: None,
+                audio_only: false,
             }],
             pieces: segments
                 .iter()
@@ -8424,6 +8467,7 @@ pub(crate) mod tests {
                     path: source.to_string_lossy().into_owned(),
                     expected_revision: None,
                     audio_stream: None,
+                    audio_only: false,
                 }],
                 pieces: vec![ExportPieceWire {
                     source_id: "source".to_owned(),
@@ -9728,6 +9772,7 @@ pub(crate) mod tests {
                 path: source.to_string_lossy().into_owned(),
                 expected_revision: None,
                 audio_stream: None,
+                audio_only: false,
             }],
             pieces: vec![ExportPieceWire {
                 source_id: "source".to_owned(),
@@ -11809,6 +11854,7 @@ pub(crate) mod tests {
                 path: source.to_string_lossy().into_owned(),
                 expected_revision: None,
                 audio_stream: None,
+                audio_only: false,
             }],
             pieces: vec![ExportPieceWire {
                 source_id: "source".to_owned(),
@@ -12221,6 +12267,7 @@ pub(crate) mod tests {
                 path: source.to_string_lossy().into_owned(),
                 expected_revision: None,
                 audio_stream,
+                audio_only: probe.audio_only,
             }],
             pieces: vec![ExportPieceWire {
                 source_id: "source".to_owned(),
@@ -12328,11 +12375,25 @@ pub(crate) mod tests {
             .unwrap();
         assert!(status.success());
 
-        for source in [&mp4, &flv] {
+        // The same audio in a file with no video (ADR 109).
+        let m4a = directory.path.join("source.m4a");
+        let status = crate::procutil::command_without_console(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&mp4)
+            .args(["-vn", "-c", "copy"])
+            .arg(&m4a)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        for source in [&mp4, &flv, &m4a] {
             for (streams, name) in [
                 (ExportStreams::VideoAndAudio, "out.mp4"),
                 (ExportStreams::AudioOnly, "out.m4a"),
             ] {
+                if source == &m4a && streams.writes_video() {
+                    continue;
+                }
                 let output = directory.path.join(name);
                 let (codec, packets) =
                     real_copy(&ffmpeg, &ffprobe, &directory, source, streams, &output);
@@ -12537,6 +12598,7 @@ pub(crate) mod tests {
                 path: source.to_string_lossy().into_owned(),
                 expected_revision: None,
                 audio_stream: None,
+                audio_only: false,
             }],
             pieces: vec![ExportPieceWire {
                 source_id: "source".to_owned(),
@@ -13222,6 +13284,7 @@ pub(crate) mod tests {
                     path: path.to_string_lossy().into_owned(),
                     expected_revision: None,
                     audio_stream: None,
+                    audio_only: false,
                 })
                 .collect(),
             pieces: pieces
@@ -14217,12 +14280,14 @@ pub(crate) mod tests {
                     path: first.to_string_lossy().into_owned(),
                     expected_revision: None,
                     audio_stream: None,
+                    audio_only: false,
                 },
                 ExportSourceWire {
                     id: "second".to_owned(),
                     path: second.to_string_lossy().into_owned(),
                     expected_revision: None,
                     audio_stream: None,
+                    audio_only: false,
                 },
             ],
             pieces: vec![
@@ -14638,6 +14703,7 @@ pub(crate) mod tests {
                 path: source.to_string_lossy().into_owned(),
                 expected_revision: None,
                 audio_stream: None,
+                audio_only: false,
             }],
             pieces: vec![piece("source", 0, end.num())],
             segment_count: 1,
@@ -14742,6 +14808,7 @@ pub(crate) mod tests {
                     path: path.to_string_lossy().into_owned(),
                     expected_revision: None,
                     audio_stream: None,
+                    audio_only: false,
                 })
                 .collect(),
             pieces: pieces
@@ -14936,6 +15003,7 @@ pub(crate) mod tests {
             path: "/media/unused.mp4".to_owned(),
             expected_revision: None,
             audio_stream: None,
+            audio_only: false,
         });
         assert_eq!(refused(unused), ExportErrorCode::InvalidSources);
 
@@ -16005,6 +16073,7 @@ pub(crate) mod tests {
                 path: source.to_string_lossy().into_owned(),
                 expected_revision: None,
                 audio_stream: Some(second_stream_override()),
+                audio_only: false,
             }],
             pieces: vec![piece("source", 0, 90_000)],
             segment_count: 1,
@@ -16453,6 +16522,7 @@ pub(crate) mod tests {
                     path: source.to_string_lossy().into_owned(),
                     expected_revision: Some(revision_of(&source)),
                     audio_stream: stream,
+                    audio_only: false,
                 }],
                 pieces: vec![ExportPieceWire {
                     source_id: "source".to_owned(),

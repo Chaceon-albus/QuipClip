@@ -210,6 +210,9 @@ describe("the catalog keys of the dialog", () => {
     expect(RECOGNITION_ERROR_KEYS.audioStreamChanged).toBe(
       "loudnessError.audioStreamChanged",
     );
+    expect(RECOGNITION_ERROR_KEYS.sourceKindChanged).toBe(
+      "loudnessError.sourceKindChanged",
+    );
     // The recognition has its own message for these codes. The export text names the export, the
     // marked segments or the preset, or it offers an export of the video only.
     for (const code of [

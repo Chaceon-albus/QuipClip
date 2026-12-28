@@ -125,6 +125,27 @@ describe("canCopyAudio", () => {
     }
   });
 
+  it("offers it for an audio file only in one of these containers (ADR 109)", () => {
+    const offers = (formatNames: string[], codec: string) =>
+      canCopyAudio(
+        facts({
+          probe: { formatNames, audio: { ...AAC, codec } },
+          streams: "audioOnly",
+        }),
+      );
+    expect(offers(["mov", "mp4", "m4a", "3gp", "3g2", "mj2"], "aac")).toBe(true);
+    expect(offers(["matroska", "webm"], "mp3")).toBe(true);
+    for (const [format, codec] of [
+      ["aac", "aac"],
+      ["mp3", "mp3"],
+      ["wav", "pcm_s16le"],
+      ["flac", "flac"],
+      ["ogg", "opus"],
+    ]) {
+      expect(offers([format], codec), format).toBe(false);
+    }
+  });
+
   it("does not offer it below the lowest sample rate, or with no rate", () => {
     const at = (sampleRate: number | null) =>
       canCopyAudio(

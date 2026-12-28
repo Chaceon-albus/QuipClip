@@ -10,6 +10,7 @@
 //! doc comment for why that distinction is load-bearing.
 
 use super::copy::{self, CopyQuestion};
+use super::graph::least_file_samples;
 use super::{
     AudioCut, ExportAudioMode, ExportErrorCode, ExportPlan, ExportStreams, FrontGraph,
     OutputTiming, PictureFit, PlannedAudio, PlannedSegment, PlannedSource, PlannedVideo,
@@ -295,7 +296,8 @@ pub enum PathFacts {
 /// segment rounds to zero frames, the first one gets one frame (ADR 100).
 /// [`PlannedAudio::expected_duration`] is `total_duration`: the graph writes the audio of every
 /// segment at its whole length, whatever part of it the source audio stream reaches
-/// (`graph::audio_end_pad`).
+/// (`graph::audio_end_pad`). An export without video can be longer than that, because its file has a
+/// least length (`graph::least_file_samples`).
 ///
 /// Each piece is timed with the probe of its own source: its video time base, its container
 /// start, its stream indices and its audio sample rate. No step compares a PTS of one source with
@@ -602,10 +604,21 @@ pub fn build_plan(
     // there is video. A late start, an early end, and a segment that the audio does not reach at
     // all therefore write silence, and the audio of every segment runs for the whole segment (ADR
     // 014 measurement 23).
-    let audio = audio.map(|audio| PlannedAudio {
-        expected_duration: total_duration,
-        ..audio
-    });
+    let audio = audio
+        .map(|audio| {
+            let mut expected_duration = total_duration;
+            if output_frame_rate.is_none() {
+                let rate = audio.output_sample_rate;
+                let least = Rational::new(least_file_samples(rate), i64::from(rate))
+                    .ok_or(ExportErrorCode::InvalidSegment)?;
+                expected_duration = expected_duration.max(least);
+            }
+            Ok(PlannedAudio {
+                expected_duration,
+                ..audio
+            })
+        })
+        .transpose()?;
     let leads = sources
         .iter()
         .map(|source| video_lead_ticks(source.probe.video_time_base))
@@ -3636,6 +3649,38 @@ pub(crate) mod tests {
             assert_eq!(planned, decimal(total), "{start:?} {length:?}");
             assert_eq!(expected, planned, "{start:?} {length:?}");
         }
+    }
+
+    #[test]
+    fn a_very_short_export_without_video_expects_the_least_length_of_its_file() {
+        // ADR 109: 9 ms and 64 samples at least. One tick is 1/90000 s.
+        let expect = |streams, rate: u32, ticks: i64| {
+            let mut preset = sample_preset();
+            preset.audio_sample_rate = AudioSampleRateSetting::Fixed(rate);
+            let plan = plan_streams(
+                streams,
+                &[boundary(0, ticks)],
+                &probe_with_audio(),
+                &preset,
+                valid_path_facts(),
+            )
+            .unwrap();
+            assert_eq!(plan.total_duration, Rational::new(ticks, 90_000).unwrap());
+            plan.audio.unwrap().expected_duration
+        };
+        let ms = |count| Rational::new(count, 1_000).unwrap();
+        for (rate, ticks, expected) in [
+            (48_000, 900, ms(10)),
+            (48_000, 809, ms(9)),
+            (48_000, 1, ms(9)),
+            (100, 900, ms(640)),
+            (100, 57_600, ms(640)),
+            (100, 90_000, ms(1_000)),
+        ] {
+            assert_eq!(expect(ExportStreams::AudioOnly, rate, ticks), expected);
+        }
+        // With video, the audio has the length of the segment.
+        assert_eq!(expect(ExportStreams::VideoAndAudio, 100, 900), ms(10));
     }
 
     #[test]

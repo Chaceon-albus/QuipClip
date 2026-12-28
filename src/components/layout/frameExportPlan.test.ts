@@ -16,6 +16,7 @@ const MEDIA: FrameExportMedia = {
   fileName: "clip.mp4",
   size: 2048,
   mtime: 1_700_000_000,
+  probe: {},
 };
 
 /**
@@ -137,6 +138,11 @@ describe("planFrameExport (ADR 069)", () => {
         { isTrimDragging: false, isTrimArmed: true },
       ],
       ["another Export Frame runs", snapshot({ isBusy: true }), FREE],
+      [
+        "the source is an audio source (ADR 109)",
+        snapshot({ attachedMedia: { ...MEDIA, probe: { audioOnly: true } } }),
+        FREE,
+      ],
       [
         "the element shows another source",
         snapshot({ playback: { attachedSourceRevisionKey: "/media/b.mov:1:2" } }),

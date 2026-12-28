@@ -34,7 +34,7 @@ import { sequenceExportPieces } from "./sequenceRequest";
 /** The fields of a probe that the summary reads. */
 export type OutputSummarySource = Pick<
   MediaProbe,
-  "width" | "height" | "avgFrameRate" | "rFrameRate" | "audio"
+  "width" | "height" | "avgFrameRate" | "rFrameRate" | "audio" | "audioOnly"
 >;
 
 /** The display size of a source: the coded size with its SAR and its rotation. */
@@ -135,7 +135,10 @@ export function outputSummarySource(
           channels: Math.max(...streams.map((stream) => stream.channels ?? 0)) || null,
         };
 
-  return { width, height, avgFrameRate: rate, rFrameRate: rate, audio };
+  // All sources of a sequence are of one kind (ADR 109). The summary shows no fact of the video of
+  // audio sources.
+  const { audioOnly } = first;
+  return { width, height, avgFrameRate: rate, rFrameRate: rate, audio, audioOnly };
 }
 
 /** The probe of each source of the clips, by source ID. */

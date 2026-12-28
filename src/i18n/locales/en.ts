@@ -1071,6 +1071,9 @@ export const en = {
       rowSummaryCq: "{{container}} · {{encoder}} · CQ {{value}}",
       rowSummaryBitrate: "{{container}} · {{encoder}} · {{value}} kbps",
       rowSummaryQualityScale: "{{container}} · {{encoder}} · Quality scale {{value}}",
+      // ADR 109: the export dialog shows this line for audio files when the preset has no audio
+      // bitrate. With one, it shows `rowSummaryBitrate`. The encoder is that of the audio.
+      rowSummaryEncoder: "{{container}} · {{encoder}}",
       limitReached: "Limit of {{max}} presets reached.",
       unsaved: "Unsaved changes",
       saveBlocked_one: "Fix {{count}} problem to save.",
@@ -1490,12 +1493,15 @@ export const en = {
       sourceChannels_one: "Same as Source ({{count}} channel)",
       sourceChannels_other: "Same as Source ({{count}} channels)",
       noSourceAudio: "The source has no audio, so the exported file has no audio.",
+      // The Video group of the preset summary shows this line for audio files.
+      noSourceVideo: "The source has no video, so the exported file has no video.",
       // The switch at the end of the Video heading and of the Audio heading of the preset
       // summary chooses whether the export writes that stream. `exportVideo` and
       // `exportAudio` are the accessible names of the two switches. `notExported` replaces
       // the rows of a group whose switch is off. The last switch that is on cannot be
       // turned off, and its tooltip is `keepOneStream`. When the source has no audio, the
       // audio switch is off and cannot be turned on, and its tooltip is `sourceHasNoAudio`.
+      // For an audio file, the video switch is so, with `sourceHasNoVideo`.
       exportVideo: "Export video",
       exportAudio: "Export audio",
       notExported: "Not exported",
@@ -1503,6 +1509,9 @@ export const en = {
       sourceHasNoAudio: "The source has no audio",
       // The tooltip of the locked video switch when the source has no audio.
       videoRequired: "The source has no audio, so the video is always exported",
+      sourceHasNoVideo: "The source has no video",
+      // The tooltip of the locked audio switch when the source has no video.
+      audioRequired: "The source has no video, so the audio is always exported",
       // The label of the switch at the end of the Encoder row of the Audio group, under the
       // audio switch. It shows only for an export of one segment whose source audio the output
       // can hold. When it is on, the export copies the audio of the source as it is, and the
@@ -1677,6 +1686,10 @@ export const en = {
     // ADR 070: the audio track that the user chose in the Audio Track menu of a clip.
     audioStreamChanged:
       "The audio track that you chose for a video file is not in the file now, or it changed after the file was opened. So the export stopped. Re-import the file. If the menu of its clip then has Audio Track, choose the audio track again.",
+    // ADR 109: a file with only audio replaced a video file at the same path, or the other way round. A file
+    // with another name is always a new source. With the old name, it can count as the old one (ADR 052).
+    sourceKindChanged:
+      "A source file changed on disk after you opened it. It changed from video to audio only, or from audio only to video. So the export stopped. A project cannot have both kinds of files. Put the original file back. To use the new file, give it another name. Then choose Clear Timeline, and import the file.",
     outputPathInvalid: "The export destination path is invalid.",
     outputDirectoryMissing: "The export destination folder does not exist.",
     outputEqualsSource: "The export destination cannot be the same as the source file.",
@@ -1759,6 +1772,9 @@ export const en = {
     // ADR 070: the audio track that the user chose in the Audio Track menu of a clip.
     audioStreamChanged:
       "The audio track that you chose for a video file is not in the file now, or it changed after the file was opened. Re-import the file. If the menu of its clip then has Audio Track, choose the audio track again.",
+    // ADR 109. The recognition of speech and the export of subtitles show this text too.
+    sourceKindChanged:
+      "A source file changed on disk after you opened it. It changed from video to audio only, or from audio only to video. A project cannot have both kinds of files. Put the original file back. To use the new file, give it another name. Then choose Clear Timeline, and import the file.",
   },
   // The failures of Export Frame (ADR 069), in the notice of the preview. The image is one PNG
   // file of the frame that Mark In would mark at the playhead.

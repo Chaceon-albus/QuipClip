@@ -100,6 +100,7 @@ export const RECOGNITION_PREPARATION_ERROR_CODES = [
   "sourceNotFile",
   "sourceRevisionMismatch",
   "audioStreamChanged",
+  "sourceKindChanged",
   "sourceFrameRateUnknown",
   "sourceAudioRateUnknown",
   "audioGapTooLong",

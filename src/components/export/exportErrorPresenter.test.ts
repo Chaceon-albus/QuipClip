@@ -395,6 +395,8 @@ const EXPECTED_RECOVERY: Record<ExportErrorCode, ExportErrorRecovery> = {
   invalidAudioGain: BACK,
   // An export of the video only reads no audio track, and a new import has no override (ADR 070).
   audioStreamChanged: BACK,
+  // The open step offers Re-import when the file also has another revision (ADR 109).
+  sourceKindChanged: BACK,
   ffmpegPairMissing: OPEN_FFMPEG,
   ffprobeSpawnFailed: OPEN_FFMPEG,
   ffprobeProcessFailed: null,

@@ -75,8 +75,9 @@ export const PIECE_STARTS_ERROR_KEYS: Readonly<Record<PieceStartsFailureCode, st
     sourceNotFile: "exportError.sourceNotFile",
     // `exportError.sourceRevisionMismatch` says that the export stopped.
     sourceRevisionMismatch: "exportError.sourceRevisionChanged",
-    // `exportError.audioStreamChanged` says that the export stopped.
+    // The two texts of `exportError` say that the export stopped.
     audioStreamChanged: "loudnessError.audioStreamChanged",
+    sourceKindChanged: "loudnessError.sourceKindChanged",
     sourceFrameRateUnknown: "exportError.sourceFrameRateUnknown",
     sourceAudioRateUnknown: "exportError.sourceAudioRateUnknown",
     commandExecutionFailed: "pieceStartsError.commandExecutionFailed",

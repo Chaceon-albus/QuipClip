@@ -16,8 +16,10 @@ import {
   resolveExportStreams,
   resolveStreamChoice,
   sourceHasAudio,
+  sourceHasVideo,
   type AdjustGainBasis,
   type ExportStreamChoice,
+  type StreamSource,
   type StreamsBasis,
 } from "./streamChoice";
 import { EXPORT_STREAMS } from "./types";
@@ -63,6 +65,19 @@ const VIDEO_ONLY: ExportStreamChoice = { video: true, audio: false };
 const AUDIO_ONLY: ExportStreamChoice = { video: false, audio: true };
 const NEITHER: ExportStreamChoice = { video: false, audio: false };
 
+const WITH_AUDIO: StreamSource = { audio: STEREO };
+const WITHOUT_AUDIO: StreamSource = { audio: null };
+const AUDIO_SOURCE: StreamSource = { audio: STEREO, audioOnly: true };
+
+describe("sourceHasVideo", () => {
+  it("is false only for an audio source (ADR 109)", () => {
+    expect(sourceHasVideo(AUDIO_SOURCE)).toBe(false);
+    expect(sourceHasVideo(WITH_AUDIO)).toBe(true);
+    expect(sourceHasVideo({ audio: STEREO, audioOnly: false })).toBe(true);
+    expect(sourceHasVideo(null)).toBe(true);
+  });
+});
+
 describe("sourceHasAudio", () => {
   it("is true for a probe with an audio stream, and false for a probe without one", () => {
     expect(sourceHasAudio({ audio: STEREO })).toBe(true);
@@ -82,20 +97,28 @@ describe("resolveExportStreams", () => {
     // The store never holds this choice. It still names one stream.
     [NEITHER, "videoOnly"],
   ] as const)("gives %o for a source with audio as %s", (choice, streams) => {
-    expect(resolveExportStreams(choice, true)).toBe(streams);
+    expect(resolveExportStreams(choice, WITH_AUDIO)).toBe(streams);
+    expect(resolveExportStreams(choice, null)).toBe(streams);
   });
 
   it.each([BOTH_EXPORT_STREAMS, VIDEO_ONLY, AUDIO_ONLY, NEITHER])(
     "gives the video only for a source with no audio, whatever the choice (%o)",
     (choice) => {
-      expect(resolveExportStreams(choice, false)).toBe("videoOnly");
+      expect(resolveExportStreams(choice, WITHOUT_AUDIO)).toBe("videoOnly");
+    },
+  );
+
+  it.each([BOTH_EXPORT_STREAMS, VIDEO_ONLY, AUDIO_ONLY, NEITHER])(
+    "gives the audio only for an audio source, whatever the choice (%o)",
+    (choice) => {
+      expect(resolveExportStreams(choice, AUDIO_SOURCE)).toBe("audioOnly");
     },
   );
 
   it("names a value of the wire contract for every input", () => {
     for (const choice of [BOTH_EXPORT_STREAMS, VIDEO_ONLY, AUDIO_ONLY, NEITHER]) {
-      for (const hasAudio of [true, false]) {
-        expect(EXPORT_STREAMS).toContain(resolveExportStreams(choice, hasAudio));
+      for (const source of [WITH_AUDIO, WITHOUT_AUDIO, AUDIO_SOURCE, null]) {
+        expect(EXPORT_STREAMS).toContain(resolveExportStreams(choice, source));
       }
     }
   });
@@ -429,7 +452,7 @@ describe("the default of the stream switches (ADR 087)", () => {
     expect(exportStreamChoiceOf("videoOnly")).toStrictEqual(VIDEO_ONLY);
     expect(exportStreamChoiceOf("audioOnly")).toStrictEqual(AUDIO_ONLY);
     for (const streams of EXPORT_STREAMS) {
-      expect(resolveExportStreams(exportStreamChoiceOf(streams), true)).toBe(streams);
+      expect(resolveExportStreams(exportStreamChoiceOf(streams), null)).toBe(streams);
     }
   });
 

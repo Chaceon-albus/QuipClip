@@ -88,7 +88,13 @@ function facts(id: string, end: string): SequenceSource {
 }
 
 function imported(path: string, size: number, mtime: number): ImportMediaResult {
-  return { path, fileName: path.slice(1), size, mtime } as ImportMediaResult;
+  return {
+    path,
+    fileName: path.slice(1),
+    size,
+    mtime,
+    probe: { formatNames: ["mov"], audio: null },
+  } as ImportMediaResult;
 }
 
 function anchored(

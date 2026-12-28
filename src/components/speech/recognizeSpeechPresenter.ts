@@ -144,6 +144,7 @@ export const RECOGNITION_ERROR_KEYS: Readonly<Record<RecognitionErrorCode, strin
   // The texts of the export name the marked segments.
   sourceRevisionMismatch: "speechRecognitionError.sourceRevisionMismatch",
   audioStreamChanged: "loudnessError.audioStreamChanged",
+  sourceKindChanged: "loudnessError.sourceKindChanged",
   sourceFrameRateUnknown: "exportError.sourceFrameRateUnknown",
   sourceAudioRateUnknown: "exportError.sourceAudioRateUnknown",
   audioGapTooLong: "speechRecognitionError.audioGapTooLong",

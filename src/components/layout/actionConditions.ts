@@ -134,6 +134,8 @@ export function canOpenExportOrder(exportSegmentCount: number): boolean {
 export interface ExportFrameConditions {
   /** Media is open, and its element is attached and ready (`isSourceActive`). */
   readonly hasActiveSource: boolean;
+  /** The attached source has a video. An audio source has no frame to save (ADR 109). */
+  readonly hasVideo: boolean;
   /** The calibration of the attached element is ready (ADR 003). */
   readonly isCalibrated: boolean;
   /** The playback store holds a confirmed frame with an inferred PTS. */
@@ -157,11 +159,13 @@ export interface ExportFrameConditions {
  * Export Frame starts only under the condition of Mark In with no current segment: a confirmed
  * frame of the attached element while the calibration is ready (ADR 003, ADR 007). The element
  * must not be stalled or retired, no drag may trim a segment edge, no press on a segment edge
- * may be armed, and no other Export Frame action may be in progress (ADR 069).
+ * may be armed, and no other Export Frame action may be in progress (ADR 069). The source must
+ * have a video (ADR 109).
  */
 export function canExportFrame(conditions: ExportFrameConditions): boolean {
   return (
     conditions.hasActiveSource &&
+    conditions.hasVideo &&
     conditions.isCalibrated &&
     conditions.hasConfirmedFrame &&
     !conditions.isDecodeStalled &&

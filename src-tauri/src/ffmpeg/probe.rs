@@ -443,8 +443,7 @@ pub enum ProbeParseError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeDataError {
     /// The file has no pictures. It is no audio source either (ADR 109), because it has no audio stream or
-    /// because it is an FLV. The probe of an export also gives this error for an audio source, as long as
-    /// no project has one ([`probe_media_until_canceled`]).
+    /// because it is an FLV.
     MissingVideo,
     MissingField {
         field: &'static str,
@@ -592,21 +591,14 @@ pub fn probe_media_up_to(
 /// prepares, and a cancel must not wait for the whole deadline on a share that stopped
 /// answering.
 ///
-/// No project has an audio source yet (ADR 109). So an audio file here replaced a video, and the marks of
-/// the project count the time base of that video. The file fails, as before.
+/// A file that replaced the source can be of the other kind (ADR 109), and the caller compares the kinds.
+/// The start and the length of an audio source are those of ffprobe here, because an export reads neither.
 pub fn probe_media_until_canceled(
     ffprobe_path: &Path,
     media_path: &Path,
     cancel: &AtomicBool,
 ) -> Result<MediaProbe, ProbeError> {
-    let probe = probe_media_with(ffprobe_path, media_path, PROBE_TIMEOUT, Some(cancel))?;
-    if probe.audio_only {
-        return Err(ProbeError::Parse {
-            source: ProbeParseError::Invalid(ProbeDataError::MissingVideo),
-            stderr: Vec::new(),
-        });
-    }
-    Ok(probe)
+    probe_media_with(ffprobe_path, media_path, PROBE_TIMEOUT, Some(cancel))
 }
 
 /// [`probe_media`] with an explicit deadline.
@@ -8028,15 +8020,12 @@ mod tests {
             assert_eq!(probe.video_duration_ticks, TickCount::new(end - start));
             let seconds = probe.approximate_duration_seconds.unwrap();
             assert!((seconds - (end - start) as f64 / rate as f64).abs() < 1e-9);
-            // No project has an audio source yet, so the probe of an export refuses it.
+            // The probe of an export reads the time stream too, but not its exact end.
             let cancel = AtomicBool::new(false);
-            assert!(matches!(
-                probe_media_until_canceled(&ffprobe, &path, &cancel),
-                Err(ProbeError::Parse {
-                    source: ProbeParseError::Invalid(ProbeDataError::MissingVideo),
-                    ..
-                })
-            ));
+            let reprobe = probe_media_until_canceled(&ffprobe, &path, &cancel).unwrap();
+            assert!(reprobe.audio_only, "{path:?}");
+            assert_eq!(reprobe.video_time_base, probe.video_time_base);
+            assert_eq!(reprobe.video_end_pts, None);
         }
     }
 

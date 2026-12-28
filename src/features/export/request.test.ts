@@ -225,6 +225,25 @@ describe("Export Request Builder", () => {
     expect(buildExportRequest(base)?.sources[0]).not.toHaveProperty("audioStream");
   });
 
+  it("says that the source is an audio source, and nothing for a video (ADR 109)", () => {
+    const build = (probe: { audioOnly?: boolean } | undefined) =>
+      buildExportRequest({
+        preset,
+        media: { path: "/media/input.m4a", probe },
+        outputPath,
+        activeSourceId,
+        segments: [createSegment("seg-1", activeSourceId, "0", "1000")],
+        streams: "audioOnly",
+        audioMode: "encode",
+      })?.sources;
+    expect(build({ audioOnly: true })).toEqual([
+      { id: activeSourceId, path: "/media/input.m4a", audioOnly: true },
+    ]);
+    for (const probe of [{ audioOnly: false }, {}, undefined]) {
+      expect(build(probe)?.[0]).not.toHaveProperty("audioOnly");
+    }
+  });
+
   it("forwards an adjusted gain, and sends none while the Adjust switch is off (ADR 061)", () => {
     const segments: Segment[] = [createSegment("seg-1", activeSourceId, "0", "1000")];
     // A preset with a gain of its own, which the adjusted gain must not change (ADR 049).

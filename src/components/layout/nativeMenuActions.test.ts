@@ -239,7 +239,13 @@ describe("planNativeMenuCommand", () => {
   });
 
   it("exports no frame while a press on a segment edge is armed (ADR 069)", () => {
-    const media = { path: "/media/clip.mp4", fileName: "clip.mp4", size: 1, mtime: 2 };
+    const media = {
+      path: "/media/clip.mp4",
+      fileName: "clip.mp4",
+      size: 1,
+      mtime: 2,
+      probe: {},
+    };
     const snapshot: ShortcutSnapshot = {
       ...createSnapshot(),
       frameExport: {

@@ -563,7 +563,8 @@ pub struct PlannedAudio {
     /// measurement 23). Before that pad, this was the part of each segment up to the probed end
     /// of the stream, and the probe could misplace that end by the whole segment (ADR 036).
     /// [`verify::verify_audio_output`] compares the finished file of an export without video
-    /// with this value.
+    /// with this value. A very short file of such an export is longer than its segments, and this value
+    /// is then the length of the file (`graph::least_file_samples`, ADR 109).
     ///
     /// The graph does not read it. It is a bound for the success check, and never an edit
     /// boundary (ADR 002).
@@ -1066,9 +1067,9 @@ export_error_codes! {
     TooManySegments => "tooManySegments",
     /// Produced by `commands::export::resolve_request`: the list of sources of the request does
     /// not match its pieces. The list is empty, an id is empty or appears twice, a piece names an
-    /// id that the list does not hold, or a source has no piece. The detail names the fault and
-    /// the id, as a diagnostic for a bug report (ADR 011): the frontend builds the request, so
-    /// only a fault there produces this code.
+    /// id that the list does not hold, or a source has no piece. Also an audio source in a request
+    /// that writes video (ADR 109). The detail names the fault and the id, as a diagnostic for a bug
+    /// report (ADR 011): the frontend builds the request, so only a fault there produces this code.
     InvalidSources => "invalidSources",
     /// Produced by `commands::export::resolve_request`: the `segmentCount` of the request is 0 or
     /// larger than the number of its pieces. Each segment gives at least one piece (ADR 052).
@@ -1094,6 +1095,12 @@ export_error_codes! {
     /// this check. The detail names the id of the source and the fact that differs, as a
     /// diagnostic (ADR 011).
     AudioStreamChanged => "audioStreamChanged",
+    /// Produced by `commands::export::prepare_plan_with`: the file of a video source has only audio
+    /// now, or the file of an audio source has a video now (ADR 109). The pieces count the ticks of
+    /// the stream that the import read, so they would name other places. "Export anyway" (ADR 024)
+    /// does not remove this check. The detail names the id of the source and the change, as a
+    /// diagnostic (ADR 011).
+    SourceKindChanged => "sourceKindChanged",
     /// Produced by [`plan::build_plan`]: the destination path is empty, contains a NUL
     /// byte, has no file name, has no parent, or is not absolute.
     OutputPathInvalid => "outputPathInvalid",
@@ -1311,6 +1318,7 @@ mod tests {
                 "sourceAudioRateUnknown",
                 "sourceFrameRateUnknown",
                 "sourceHasNoAudio",
+                "sourceKindChanged",
                 "sourceNotFile",
                 "sourceNotFound",
                 "sourcePathInvalid",

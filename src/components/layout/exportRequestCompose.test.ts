@@ -71,6 +71,29 @@ describe("the export request of the session", () => {
   });
 });
 
+describe("an audio source (ADR 109)", () => {
+  const probe = {
+    audioOnly: true,
+    audio: { index: 0, codec: "aac", sampleRate: 48000, channels: 2 },
+    formatNames: ["mov", "mp4"],
+  };
+
+  it("says so in the request and in the measurement, also after Export anyway", () => {
+    const one = parts({
+      media: { path: "/media/a.m4a", size: 100, mtime: 7, fileName: "a.m4a", probe },
+      streams: "audioOnly",
+    });
+    for (const skipSourceRevisionCheck of [false, true]) {
+      const request = composeExportRequest({ ...one, skipSourceRevisionCheck });
+      expect(request?.sources).toMatchObject([{ id: "a", audioOnly: true }]);
+    }
+    expect(measurementScope(one)?.sources).toMatchObject([
+      { id: "a", audioOnly: true },
+    ]);
+    expect(composeExportRequest(parts())?.sources[0]).not.toHaveProperty("audioOnly");
+  });
+});
+
 describe("the audio stream of a source (ADR 070)", () => {
   it("carries the override of the real source of the one clip, which the request names virtually", () => {
     // With one clip, the request names the virtual source of the sequence.
@@ -154,7 +177,13 @@ describe("the audio stream of a source (ADR 070)", () => {
       approximateDurationSeconds: null,
     });
     const imported = (path: string) =>
-      ({ path, fileName: path.slice(1), size: 1, mtime: 1 }) as ImportMediaResult;
+      ({
+        path,
+        fileName: path.slice(1),
+        size: 1,
+        mtime: 1,
+        probe: { formatNames: ["mov"], audio: null },
+      }) as ImportMediaResult;
     const sequence = parts({
       timeline: {
         clips: [
@@ -301,7 +330,13 @@ describe("the scope of the measurement (ADR 061)", () => {
       approximateDurationSeconds: null,
     });
     const imported = (path: string, size: number, mtime: number) =>
-      ({ path, fileName: path.slice(1), size, mtime }) as ImportMediaResult;
+      ({
+        path,
+        fileName: path.slice(1),
+        size,
+        mtime,
+        probe: { formatNames: ["mov"], audio: null },
+      }) as ImportMediaResult;
     const segment = (
       id: string,
       inClipId: string,
@@ -401,7 +436,13 @@ describe("the segments of the export (ADR 066)", () => {
     approximateDurationSeconds: null,
   });
   const imported = (path: string) =>
-    ({ path, fileName: path.slice(1), size: 1, mtime: 1 }) as ImportMediaResult;
+    ({
+      path,
+      fileName: path.slice(1),
+      size: 1,
+      mtime: 1,
+      probe: { formatNames: ["mov"], audio: null },
+    }) as ImportMediaResult;
   const on = (
     id: string,
     inClipId: string,
