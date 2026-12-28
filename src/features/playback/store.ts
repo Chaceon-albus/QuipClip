@@ -9,6 +9,12 @@ import { useStore } from "zustand";
 import { createStore, type StoreApi } from "zustand/vanilla";
 import { getSourceRevisionKey, isPositiveRational } from "@/features/media";
 import {
+  audioStepSeconds,
+  capAudioStep,
+  lastAudioStep,
+  nominalFrameAt,
+} from "@/features/media/audioSource";
+import {
   assertPositiveTimeBase,
   elapsedSecondsToPts,
   I64_MAX,
@@ -227,6 +233,7 @@ export type PlaybackStopSource = Pick<
   | "videoDurationTicks"
   | "avgFrameRate"
   | "rFrameRate"
+  | "audioOnly"
 >;
 
 /**
@@ -296,7 +303,14 @@ function playbackStopTarget(
   }
   const fps = getNominalFrameRate(source);
   if (fps !== null && hasExactFrameGrid(source)) {
-    let last = lastFrameIndexOfExtent(out - start, videoTimeBase, fps);
+    // An audio source always has a last step. A video that is not longer than the margin has no last
+    // frame.
+    const reachesEnd =
+      isTickCountString(videoDurationTicks) &&
+      out - start >= BigInt(videoDurationTicks);
+    let last =
+      (reachesEnd ? lastAudioStep(source) : null) ??
+      lastFrameIndexOfExtent(out - start, videoTimeBase, fps);
     if (last === null) {
       // No frame starts before the Out by more than the margin.
       return null;
@@ -318,7 +332,7 @@ function playbackStopTarget(
       inValue <= start
         ? 0n
         : frameIndexOfTicks(inValue - start, videoTimeBase, fps, videoTimeBase);
-    if (inIndex === null || last < inIndex) {
+    if (inIndex === null || last < capAudioStep(inIndex, source)) {
       return null;
     }
     if (last <= BigInt(Number.MAX_SAFE_INTEGER)) {
@@ -533,7 +547,7 @@ export const NOMINAL_STEP_EDGE_TOLERANCE_SECONDS = 5e-6;
 export const SEEK_AIM_SECONDS = 3e-6;
 
 /**
- * The aim of a seek to a PTS on this time base: SEEK_AIM_SECONDS, and at most 0.4 ticks.
+ * The aim of a seek to a PTS of a source: SEEK_AIM_SECONDS, and at most 0.4 ticks.
  *
  * The target of a seek is not always the start of a frame. The seek to the last frame before an
  * Out goes to the tick before that Out, off the frame grid and across a join (ADR 026, ADR 052).
@@ -543,9 +557,17 @@ export const SEEK_AIM_SECONDS = 3e-6;
  *
  * On a time base finer than 1/133333 the aim is shorter than SEEK_AIM_SECONDS. That is enough for
  * WebKit. Chromium can still show the frame before the target there.
+ *
+ * The player of an audio source converts no position, so it gets no aim. With one, a playback from
+ * a mark would leave out the first sample (ADR 109).
  */
-function seekAimSeconds(timeBase: Rational): number {
-  return Math.min(SEEK_AIM_SECONDS, (0.4 * timeBase.n) / timeBase.d);
+function seekAimSeconds({
+  audioOnly,
+  videoTimeBase: timeBase,
+}: Pick<PlaybackSource, "audioOnly" | "videoTimeBase">): number {
+  return audioOnly === true
+    ? 0
+    : Math.min(SEEK_AIM_SECONDS, (0.4 * timeBase.n) / timeBase.d);
 }
 
 /**
@@ -588,6 +610,31 @@ function firstFrameToleranceSeconds(source: PlaybackSource): number {
  */
 function nominalFrameMiddleSeconds(frameIndex: number, frameRate: Rational): number {
   return ((2 * frameIndex + 1) * frameRate.d) / (2 * frameRate.n);
+}
+
+/**
+ * Seconds from the start of frame 0 to the place in frame `frameIndex` where a step on the frame grid
+ * puts the element: the middle of the frame, which no rounding of a container or of a web view moves
+ * to another frame. An audio source has neither rounding. So a step there goes to the PTS of the step, and a
+ * playback from it leaves nothing out (ADR 109).
+ */
+function frameAimSeconds(
+  { audioOnly, videoTimeBase }: Pick<PlaybackSource, "audioOnly" | "videoTimeBase">,
+  frameIndex: number,
+  frameRate: Rational,
+): number {
+  return audioOnly === true
+    ? audioStepSeconds(frameIndex, videoTimeBase)
+    : nominalFrameMiddleSeconds(frameIndex, frameRate);
+}
+
+/**
+ * The latest nominal frame of a position in a source: the last step of an audio source, or no limit for a
+ * video (`lastAudioStep`).
+ */
+function latestFrameIndex(source: PlaybackSource): number {
+  const last = lastAudioStep(source);
+  return last === null ? Number.POSITIVE_INFINITY : Number(last);
 }
 
 /**
@@ -1383,16 +1430,19 @@ export function createPlaybackStore(
     };
 
     /**
-     * The seek to the first PTS of a native source with a known anchor (knownAnchor, ADR 107). Null
-     * for each other source.
+     * The seek to the first PTS of a native video source with a known anchor (knownAnchor, ADR 107).
+     * Null for each other source.
      */
     const firstPictureSeek = (
       source: PlaybackSource,
     ): { mediaTime: number; scrub: boolean } | null => {
-      const anchor = source.mediaSource === true ? null : knownAnchor(source);
+      const anchor =
+        source.mediaSource === true || source.audioOnly === true
+          ? null
+          : knownAnchor(source);
       return anchor === null
         ? null
-        : { mediaTime: anchor + seekAimSeconds(source.videoTimeBase), scrub: false };
+        : { mediaTime: anchor + seekAimSeconds(source), scrub: false };
     };
 
     /**
@@ -1788,20 +1838,14 @@ export function createPlaybackStore(
       const stepStart = Math.max(Math.min(start, upper), lower);
       // The ADR 028 rule: the nominal frame that contains a position, rounded down after the
       // frame boundary margin, as the step on the grid names frames.
-      const marginSeconds = frameBoundaryMarginSeconds(
-        fps,
-        attachedSource.videoTimeBase,
-      );
-      const frameIndexAt = (browserTime: number): number =>
-        Math.floor(((browserTime - lower + marginSeconds) * fps.n) / fps.d);
-      const startFrame = frameIndexAt(stepStart);
+      const startFrame = nominalFrameAt(attachedSource, stepStart - lower, fps);
       // The frame that contains the end position is the last frame a step reaches: a step past
       // it clamps to the end, inside that same frame. With the extent in ticks, the last frame
       // of the extent comes first, as it bounds a step after the anchor
       // (startsAtLastFrameOfExtent): the frame that holds the end position by the margin is
       // then the frame after it, which does not exist.
       const endFrame = Number.isFinite(upper)
-        ? frameIndexAt(upper)
+        ? nominalFrameAt(attachedSource, upper - lower, fps)
         : Number.POSITIVE_INFINITY;
       const extentLast = extentLastFrameIndex(attachedSource, fps);
       const lastFrame = Math.max(
@@ -2137,6 +2181,9 @@ export function createPlaybackStore(
      * A target at or before videoStartPts shows the first frame. On the frame grid (ADR 022), a
      * target inside nominal frame 0, counted from the calibrated first frame by the ADR 028 rule,
      * shows it too. Off the grid no frame boundary is known, so only the first test applies.
+     *
+     * Only the first test applies to an audio source too (ADR 109). Its player ends each seek with a
+     * report, and a playback starts at the exact place of the seek.
      */
     const ptsShowsAnchorFrame = (pts: Pts): boolean => {
       if (!attachedSource || !isPtsString(pts)) {
@@ -2151,7 +2198,11 @@ export function createPlaybackStore(
         return true;
       }
       const fps = getNominalFrameRate(attachedSource);
-      if (fps === null || !hasExactFrameGrid(attachedSource)) {
+      if (
+        attachedSource.audioOnly === true ||
+        fps === null ||
+        !hasExactFrameGrid(attachedSource)
+      ) {
         return false;
       }
       const elapsed = ptsElapsedSeconds(pts, startPts, timeBase);
@@ -2455,13 +2506,18 @@ export function createPlaybackStore(
      *
      * A relative request steps `deltaFrames` frames from the frame the step starts from. An
      * absolute request goes to nominal frame `frameIndex` of the grid, and only on the grid; off
-     * it the request does nothing. Both share every rule below: the start frame, the middle
-     * target, the clamps, the edge no-op and the display target. The absolute request takes its
-     * direction from the start frame, so a target that is the start frame is the edge no-op of
+     * it the request does nothing. Both share every rule below: the start frame, the aim in the
+     * target frame, the clamps, the edge no-op and the display target. The absolute request takes
+     * its direction from the start frame, so a target that is the start frame is the edge no-op of
      * ADR 022 and ADR 026: a seek to the frame on screen, or to the frame of the pending exact
      * seek, does nothing. During playback that rule still holds while the element is inside the
      * start frame, and the request only pauses. Once the element has left the start frame, an
      * absolute request seeks back to it.
+     *
+     * An audio source is always on the grid, with its steps as the frames (ADR 109). Its first and
+     * its last step are exact. So its clamps and its edge compare steps, and no position of the
+     * element. After a segment, the player stands at the Out, which can be the start of the step
+     * behind the one on screen. A step forward goes there, though the position does not change.
      *
      * An absolute request with `keepPlaying`, while the store plays, never pauses: its seek plays
      * on, and its edge no-op does nothing at all (seekKeepsPlaying). A relative step always
@@ -2519,7 +2575,7 @@ export function createPlaybackStore(
       //   then does the frame on screen round to its own nominal frame. On a coarser time
       //   base, such as 1/24 at 23.976 fps, one tick is almost a whole frame.
       //
-      // On the grid, the step aims at the middle of the target frame, not at its nominal start.
+      // On the grid, a video aims at the middle of the target frame, not at its nominal start.
       // A container such as Matroska stores each PTS rounded to the millisecond, so a real frame
       // can start after its nominal start, and a seek to the nominal start then presents the
       // frame before it again. The middle lies half an interval from both ends of the frame.
@@ -2572,6 +2628,7 @@ export function createPlaybackStore(
         realCandidate.target <= upperBound
           ? realCandidate
           : null;
+      const isAudio = source.audioOnly === true;
       let unclampedTarget: number;
       // The sign of the step: the sign of the relative step, or for an absolute target the side
       // of the start frame on which the target frame lies, and 0 when it is the start frame.
@@ -2587,18 +2644,17 @@ export function createPlaybackStore(
         unclampedTarget = stepStart + (request.deltaFrames * fps.d) / fps.n;
         direction = Math.sign(request.deltaFrames);
       } else {
-        // The frame boundary margin of the timecode (ADR 028), from the same rate and time
+        // The nominal frame that contains a browser position. The position is converted once, to
+        // elapsed seconds on the grid.
+        //
+        // The frame boundary margin of the timecode (ADR 028) comes from the same rate and time
         // base, so the step and the timecode name the same frame for the same position. It is
         // one tick when the interval is not a whole number of ticks, so a frame start that the
         // container rounded early, also against a rounded first PTS, still counts as its own
-        // frame. On an exact grid it is less than half an interval minus 1 us, so the middle
-        // target of the step before never reads as the next frame.
-        const marginSeconds = frameBoundaryMarginSeconds(fps, source.videoTimeBase);
-        // The nominal frame that contains a browser position: the ADR 028 rule, rounded down
-        // after the margin. The position is converted once, to elapsed seconds on the grid, and
-        // the rate stays the exact rational of the probe.
+        // frame. On an exact grid it is less than half an interval minus 1 us, so the target of
+        // the step before never reads as the next frame.
         const frameIndexAt = (browserTime: number): number =>
-          Math.floor(((browserTime - gridOrigin + marginSeconds) * fps.n) / fps.d);
+          nominalFrameAt(source, browserTime - gridOrigin, fps);
 
         // The start frame:
         // - With no seek pending, no display target and a frame on screen, it is that frame.
@@ -2612,11 +2668,12 @@ export function createPlaybackStore(
         //   callback can arrive while the seek runs. Starting from it would aim at the frame of
         //   the pending target, and the edge rule would drop the press.
         // - Otherwise it is the frame of the start position. A pending or reached target of an
-        //   earlier step is the middle of its frame, half an interval from each boundary, so a
-        //   held key advances exactly one frame for each press and never drifts (ADR 021). Each
-        //   target comes from a whole frame index and not from the earlier target plus an
-        //   interval, so no rounding error accumulates. A frame start from seekToPts lies within
-        //   one tick of its nominal start, which the margin covers.
+        //   earlier step on a video is the middle of its frame, half an interval from each
+        //   boundary, so a held key advances exactly one frame for each press and never drifts
+        //   (ADR 021). Each target comes from a whole frame index and not from the earlier target
+        //   plus an interval, so no rounding error accumulates. A frame start from seekToPts, or
+        //   from a step on an audio source, lies within one tick of its nominal start, which the
+        //   margin covers.
         const presented = state.presentedFrame;
         let startFrame: number;
         if (
@@ -2631,23 +2688,28 @@ export function createPlaybackStore(
         } else {
           startFrame = frameIndexAt(stepStart);
         }
-        const targetFrame =
+        const wantedFrame =
           request.kind === "absolute"
             ? request.frameIndex
             : startFrame + request.deltaFrames;
-        direction = Math.sign(targetFrame - startFrame);
-        if (!Number.isSafeInteger(startFrame) || !Number.isSafeInteger(targetFrame)) {
+        direction = Math.sign(wantedFrame - startFrame);
+        if (!Number.isSafeInteger(startFrame) || !Number.isSafeInteger(wantedFrame)) {
           return "none";
         }
-        unclampedTarget = gridOrigin + nominalFrameMiddleSeconds(targetFrame, fps);
+        const targetFrame = isAudio
+          ? Math.max(0, Math.min(wantedFrame, latestFrameIndex(source)))
+          : wantedFrame;
+        unclampedTarget = gridOrigin + frameAimSeconds(source, targetFrame, fps);
         grid = { startFrame, targetFrame, frameIndexAt };
       }
       if (!Number.isFinite(unclampedTarget)) {
         return "none";
       }
       // The clamp can pull the target to a bound: the calibrated first frame or the start of
-      // the timeline, or the end position.
-      let targetTime = Math.max(Math.min(unclampedTarget, upperBound), lowerBound);
+      // the timeline, or the end position. The target of an audio source is a step inside it.
+      let targetTime = isAudio
+        ? unclampedTarget
+        : Math.max(Math.min(unclampedTarget, upperBound), lowerBound);
       // A step never moves against its direction when it starts outside the bounds. The rule
       // compares against the real start position, currentBrowserTime (the pending target when
       // one exists, and currentTime when none exists), not against stepStart. The element can
@@ -2658,6 +2720,7 @@ export function createPlaybackStore(
       // on screen can aim behind currentTime, when playback moved currentTime past that frame
       // before its callback, and the frame on screen is then the right start.
       if (
+        !isAudio &&
         currentBrowserTime !== stepStart &&
         ((direction > 0 && targetTime < currentBrowserTime) ||
           (direction < 0 && targetTime > currentBrowserTime))
@@ -2740,7 +2803,8 @@ export function createPlaybackStore(
       // ADR 021 makes each key press one step; at an edge there is no frame to step to, so a
       // press that does not move keeps that rule.
       //
-      // Three tests find that step:
+      // For an audio source, that step goes to the frame that it starts from. On a video, three
+      // tests find it:
       // - The target is the position the step starts from: the rules above return it at a
       //   bound, and the no-backward rule returns it outside the bounds. The comparison uses
       //   the real start position, currentBrowserTime, and not stepStart: the pending target
@@ -2771,6 +2835,19 @@ export function createPlaybackStore(
         grid !== null &&
         grid.frameIndexAt(currentBrowserTime) !== grid.startFrame;
       const clampedAtEnd = direction > 0 && unclampedTarget > upperBound;
+      const movesNothing = isAudio
+        ? grid !== null && grid.targetFrame === grid.startFrame
+        : Math.abs(targetTime - currentBrowserTime) <
+            NOMINAL_STEP_EDGE_TOLERANCE_SECONDS ||
+          (grid !== null && grid.frameIndexAt(targetTime) === grid.startFrame) ||
+          (clampedAtEnd &&
+            startsAtLastFrameOfExtent(
+              source,
+              fps,
+              calibratedOrigin,
+              grid === null ? null : grid.startFrame,
+              currentBrowserTime,
+            ));
       // A held backward step plays no cue, and it stops the cue that sounds (FrameStepOptions).
       // Audio does not play backwards, so each backward request would seek the cue and play a
       // forward snippet over the frame just left, with no fade, and a held key or a held step
@@ -2782,21 +2859,7 @@ export function createPlaybackStore(
       const keepsPlaying =
         request.kind === "absolute" &&
         seekKeepsPlaying(element, false, request.keepPlaying);
-      if (
-        pending?.scrub !== true &&
-        !leftStartFrameDuringPlayback &&
-        (Math.abs(targetTime - currentBrowserTime) <
-          NOMINAL_STEP_EDGE_TOLERANCE_SECONDS ||
-          (grid !== null && grid.frameIndexAt(targetTime) === grid.startFrame) ||
-          (clampedAtEnd &&
-            startsAtLastFrameOfExtent(
-              source,
-              fps,
-              calibratedOrigin,
-              grid === null ? null : grid.startFrame,
-              currentBrowserTime,
-            )))
-      ) {
+      if (pending?.scrub !== true && !leftStartFrameDuringPlayback && movesNothing) {
         // A frame step means that the user stops to look at frames (ADR 019, ADR 022), so an
         // edge press during playback still pauses, as the seek path does. pause stops the cue
         // and invalidates a pending play promise, and it does not touch presentedFrame. A held
@@ -2834,7 +2897,7 @@ export function createPlaybackStore(
       // Do not update inferred PTS optimistically after assigning currentTime.
       //
       // On the frame grid, the display target is the nominal start of the target frame, while
-      // the element seeks to its middle. The presented frame then reports its real start, which
+      // a video element seeks to its middle. The presented frame then reports its real start, which
       // lies within one tick of that nominal start, so the playhead and the pending In region
       // do not move back when the frame arrives, and a held key moves them one frame for each
       // press (ADR 022). The timecode names the target frame from its nominal start (ADR 028).
@@ -4627,8 +4690,7 @@ export function createPlaybackStore(
         }
         // The element gets the target with its aim, and reports it so. The display target further down
         // stays the time of the PTS.
-        const targetMediaTime =
-          tickStart + seekAimSeconds(attachedSource.videoTimeBase);
+        const targetMediaTime = tickStart + seekAimSeconds(attachedSource);
 
         // End off the frame grid (ADR 026): the target is the last tick of the extent. The frame
         // that holds every position from that tick to the end of the element is the last frame,

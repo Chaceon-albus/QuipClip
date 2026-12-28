@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   audioStreamField,
   pcmWindowRequest,
+  playerWindowRequest,
   videoStreamField,
   type PcmWindowSource,
 } from "./windowRequests";
@@ -37,6 +38,34 @@ describe("videoStreamField", () => {
     for (const container of ["flv", "mpegTs", "matroska"] as const) {
       expect(videoStreamField(container, 2)).toEqual({});
     }
+  });
+});
+
+describe("playerWindowRequest", () => {
+  it("asks for the PCM of an audio source in the video lane (ADR 109)", () => {
+    const source = {
+      ...MATROSKA,
+      audioStreamIndex: 3,
+      channels: 6,
+      formatNames: ["matroska", "webm"],
+    };
+    expect(playerWindowRequest(source, 20.5)).toEqual({
+      path: "/media/two-tracks.mkv",
+      size: 10,
+      mtime: 1,
+      lane: "video",
+      container: "audio",
+      start: { kind: "time", seconds: 20.5 },
+      formatStartTime: { n: 0, d: 1 },
+      audio: "omit",
+      audioStreamIndex: 3,
+      pcmChannels: 2,
+      mpegTs: false,
+    });
+    expect(playerWindowRequest({ ...source, channels: 1 }, 0).pcmChannels).toBe(1);
+    expect(playerWindowRequest({ ...source, channels: null }, 0).pcmChannels).toBe(2);
+    const mpegTs = { ...source, formatNames: ["mpegts"] };
+    expect(playerWindowRequest(mpegTs, 0).mpegTs).toBe(true);
   });
 });
 

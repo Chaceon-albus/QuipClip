@@ -157,6 +157,9 @@ trim, the typed time and the zoom limit. A mark has the PTS that is nearest to i
   step. A position directly in front of the end does too, where the margin of ADR 028 reaches over the end.
 - **The next clip.** A step key goes to the next clip only from the last step of a clip. From the first step of a clip,
   it goes back to the last step of the clip in front. A video keeps its own test, which has a tolerance of half a frame.
+- **A long tick.** An MP3 in an AVI has a tick of about 26 ms, so most steps of 10 ms have no tick of their own there.
+  When a tick is about 5 ms or longer and 10 ms is not a whole number of ticks, each tick is a step. The rate is then
+  the number of ticks in one second.
 - **Several clips.** The steps of each clip count from its own start. The length of an audio file is rarely a whole
   number of steps. So a sequence of several audio clips never has the common rate of ADR 052. A jump, a typed time and
   End go to a tick, and the preview shows the step that holds it. A trim uses the steps of the clip that has the edge,
@@ -193,8 +196,11 @@ the store, the playback of the sequence and the transport controls work as for a
 - **Presented frames.** In place of a frame callback, the player reports the start of the step that holds its
   position. It reports when it loads, after each seek, at each animation frame with a new step, and when it stops.
 - **Position.** During a playback, the position is the one that leaves the output. The player reads the clock of the
-  `AudioContext` and subtracts the latency that the web view reports (measurement 6).
-- **Seek.** A seek needs no picture, so it ends with no wait for data.
+  `AudioContext` and subtracts the latency that the web view reports (measurement 6). A pause keeps that position. The
+  sound that is already on its way to the device still sounds, and the next playback starts behind it.
+- **Seek.** A seek needs no picture, so it ends with no wait for data. A seek to a PTS goes to the exact time of that
+  PTS, without the 3 µs of ADR 022. With them, a playback from an In would leave out the first sample. A step goes to
+  the PTS of its step, and not to the middle of the step. So a playback from there has the whole step.
 - **Wait.** A playback starts when the player has the PCM of the next 0.5 s. Less is enough when the Out or the end
   comes before that. When the PCM of the position is missing during a playback, the position stands still, and the
   preview shows its sign for buffering.
@@ -213,7 +219,7 @@ the store, the playback of the sequence and the transport controls work as for a
   `MediaSource` source (ADR 070). The new player reads the index and the number of channels of the new stream, and no
   PCM of the old stream stays. It goes to the destination of a seek that runs, or else to the position of the playhead.
   The playback does not start again.
-- **Failure.** When a window fails, the preview does what it does for a failed window of ADR 046. When the player
+- **Failure.** When a window fails, the preview does what it does for a failed window of ADR 046. When a player
   already got PCM of the source, the preview stops with a notice, and the next seek loads the player again (ADR 039).
   Otherwise, it shows the panel for a failure.
 
@@ -239,12 +245,13 @@ of FFmpeg makes one window:
   sample of silence at its end (measurement 3).
 - FFmpeg also reads the first audio behind the window. The audio from 0.1 s behind the window on is removed before
   `aresample` places the samples. Otherwise, a track that starts hours later can sound in the window (measurement 3).
-- The page blends the first 5 ms of a window with the samples that the window before it has behind its end. When the
-  two are equal, the blend changes nothing. Otherwise, it makes the change at the join less sharp. It does not correct a
-  difference of time.
+- When a playback goes over the join of two windows, the page blends the first 5 ms of the later window with the samples
+  that the earlier one has behind its end. When the two are equal, the blend changes nothing. Otherwise, it makes the
+  change at the join less sharp. It does not correct a difference of time.
 - When FFmpeg completed a window and it has fewer samples, the rest of it is silence. In a window that still runs, the
-  missing samples are not silence, and the player waits for them. The page drops all samples of a window that it
-  canceled or that failed. It requests such a window again when the player needs it.
+  missing samples are not silence, and the player waits for them. The page drops all samples of a window that failed. It
+  also drops those of a window that it canceled before the 5 ms behind the window came. It requests such a canceled
+  window again when the player needs it.
 
 The page acknowledges the bytes of a window when they arrive (ADR 046), as for the step cue. So the process of a window
 does not wait for the playback. A window with one graph can be too long behind a change of the format (measurement 3).

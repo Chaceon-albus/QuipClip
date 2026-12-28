@@ -15,9 +15,11 @@ import type { Rational } from "@/types/project";
 export type WindowLane = "video" | "audio";
 /**
  * `mp4` is an MP4 whose picture changes, which the web view of macOS cannot play itself (ADR 103).
- * `native` is a source that the web view plays itself. It opens only PCM windows (ADR 062).
+ * `native` is a source that the web view plays itself. It opens only PCM windows (ADR 062). `audio` is
+ * an audio source, whose player opens PCM windows in the video lane (ADR 109).
  */
-export type WindowContainer = "flv" | "mpegTs" | "matroska" | "mp4" | "native";
+export type WindowContainer =
+  "flv" | "mpegTs" | "matroska" | "mp4" | "native" | "audio";
 /** What a window does with the audio: copy it, transcode it to AAC, or leave it out. */
 export type WindowAudio = "copy" | "transcode" | "omit";
 
@@ -53,6 +55,10 @@ export interface WindowRequest {
   readonly videoStreamIndex?: number;
   /** On FLV, also decode the audio of the window to PCM into the second channel. */
   readonly pcm?: boolean;
+  /** The channels of the PCM of an audio source: 1 or 2. Rust refuses its window without them. */
+  readonly pcmChannels?: 1 | 2;
+  /** The audio source is an MPEG-TS. Rust then ignores the times that FFmpeg calculates (ADR 098). */
+  readonly mpegTs?: boolean;
   /** Scan for decoder configurations before the window, after a window failed to decode. */
   readonly rescanConfig?: boolean;
 }
@@ -140,7 +146,7 @@ export class PreviewWindowError extends Error {
 
 /** Receives the output of a window. */
 export interface WindowListener {
-  /** A piece of the fMP4 of the window, or of the PCM of an audio-lane window. */
+  /** A piece of the fMP4 of the window, or of the PCM of a window that has only audio. */
   readonly onChunk: (bytes: Uint8Array<ArrayBuffer>) => void;
   readonly onEnd: (end: WindowEnd) => void;
   /** A piece of the PCM of an FLV window: 16-bit mono samples at 48 kHz. */

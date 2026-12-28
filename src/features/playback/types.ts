@@ -35,6 +35,11 @@ export interface PlaybackSource {
    * (`ImportMediaResult.firstPictureTime`, ADR 107, ADR 108).
    */
   readonly anchorMediaTime?: number | null;
+  /**
+   * True for an audio source (ADR 109), whose element is the player of `features/playback/audio`. It
+   * has no picture and converts no position, so the seeks that only a web view needs do not apply.
+   */
+  readonly audioOnly?: boolean;
 }
 
 /**
