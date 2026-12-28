@@ -93,7 +93,10 @@ import {
   resolveTrimEdgeSpan,
   resolveTrimGridRate,
   resolveTrimTarget,
+  shownTrimTarget,
   trimScrubLeadSeconds,
+  type TrimSample,
+  type TrimSamplePlace,
   type TrimSequence,
 } from "./segmentTrim";
 import { SegmentTrimPreview } from "./SegmentTrimPreview";
@@ -370,6 +373,8 @@ export function TimelinePanel({
   // the time axis, for the tie rule of the snap (resolveDragDirection).
   const dragLaneXRef = useRef<number | null>(null);
   const dragDirectionRef = useRef<number>(0);
+  // The last sample of a trim, or null (`shownTrimTarget`).
+  const trimSampleRef = useRef<TrimSample | null>(null);
   // The snap boundaries, built again only when the segments or the time axis change.
   const [readSnapBoundaries] = useState(createSnapBoundaryCache);
   // The snap boundaries of a trim, built again also when a new trim starts.
@@ -812,7 +817,7 @@ export function TimelinePanel({
   /**
    * One sample of the trim of a segment edge (ADR 030, `segmentTrim.ts`).
    *
-   * The trim uses the rules of `seekFromClientX`, with three differences:
+   * The trim uses the rules of `seekFromClientX`, with four differences:
    *
    * - It seeks only with a PTS, so it needs the calibration gate. A trim whose calibration or
    *   source stops holding is dropped with no change and with the notice of TrimNotice, and the
@@ -821,6 +826,8 @@ export function TimelinePanel({
    *   leave the Out at the end of its clip (`keepOutAtEnd`).
    * - The seek target stops at the limit of the trim (`resolveTrimTarget`): one nominal frame
    *   from the other edge, and in an audio source the step next to it (`audioTrimRange`).
+   * - When the lane moved under a pointer that rests, the final sample can keep the target that the
+   *   preview still shows (`shownTrimTarget`).
    *
    * A scrub sample sends a scrub seek. The final sample of a release commits
    * (`segmentTrimSession.release`), and the final sample of any other end of the gesture makes
@@ -846,21 +853,24 @@ export function TimelinePanel({
 
     const laneRect = laneEl.getBoundingClientRect();
     const scrollEl = scrollRef.current;
+    const place: TrimSamplePlace = {
+      pointerX: clientX,
+      lane: { left: laneRect.left, width: laneRect.width },
+      container: scrollEl ? scrollEl.getBoundingClientRect() : null,
+      totalDurationSeconds,
+    };
     const snaps = readTrimSnapBoundaries({
       trim,
       segments: timelineStore.getState().segments,
       totalDurationSeconds,
     });
     const plan = planScrubSeek({
-      pointerX: clientX,
+      ...place,
       phase,
       isDragSample: true,
       canSeek,
       canSeekExactly: true,
       canSeekApproximately: false,
-      lane: { left: laneRect.left, width: laneRect.width },
-      container: scrollEl ? scrollEl.getBoundingClientRect() : null,
-      totalDurationSeconds,
       videoStartPts,
       videoTimeBase,
       videoDurationTicks,
@@ -872,14 +882,31 @@ export function TimelinePanel({
     dragLaneXRef.current = plan.laneX;
     dragDirectionRef.current = plan.direction;
 
-    const target = keepOutAtEnd({
-      trim,
-      target: resolveTrimTarget(trim, plan.request, plan.snap, snaps),
-      snap: plan.snap,
-      snaps,
-      laneWidthPx: laneRect.width,
-      totalDurationSeconds,
-    });
+    const shown =
+      phase === "final"
+        ? shownTrimTarget(
+            trim,
+            trimSampleRef.current,
+            place,
+            getDisplayedElapsedSeconds(
+              sequencePlayback.store.getState(),
+              videoStartPts,
+              videoTimeBase,
+            ),
+            virtual,
+          )
+        : null;
+    const target =
+      shown ??
+      keepOutAtEnd({
+        trim,
+        target: resolveTrimTarget(trim, plan.request, plan.snap, snaps),
+        snap: plan.snap,
+        snaps,
+        laneWidthPx: laneRect.width,
+        totalDurationSeconds,
+      });
+    trimSampleRef.current = { ...place, target };
     if (phase === "scrub") {
       segmentTrimSession.scrub(target);
     } else if (isPointerReleaseRef.current) {
@@ -931,6 +958,7 @@ export function TimelinePanel({
         hideSnapIndicator({ ruler: snapRulerRef.current, track: snapTrackRef.current });
         dragLaneXRef.current = null;
         dragDirectionRef.current = 0;
+        trimSampleRef.current = null;
         if (segmentTrimSession.isDragging()) {
           segmentTrimSession.drop();
         }

@@ -42,6 +42,7 @@ import {
   resolveTrimGridRate,
   resolveTrimStartPlayhead,
   resolveTrimTarget,
+  shownTrimTarget,
   trimFrameIndexOf,
   trimNearestFrameIndexOf,
   trimScrubLeadSeconds,
@@ -53,6 +54,8 @@ import {
   type TrimAwait,
   type TrimPreviewEdges,
   type TrimReleasePlan,
+  type TrimSample,
+  type TrimSamplePlace,
   type TrimSequence,
   type TrimSnapSet,
   type TrimTarget,
@@ -742,6 +745,103 @@ describe("resolveTrimTarget", () => {
     expect(
       resolveTrimTarget(trim, { kind: "seconds", seconds: 2 }, null, snaps),
     ).toBeNull();
+  });
+});
+
+describe("shownTrimTarget", () => {
+  const trim = startTrim();
+  /** The pointer is at 4.4 s, on a lane with 125 px for each second. */
+  const place: TrimSamplePlace = {
+    pointerX: 650,
+    lane: { left: 100, width: 1250 },
+    container: { left: 4, right: 1100 },
+    totalDurationSeconds: TOTAL,
+  };
+  const target = pointer("396000");
+  const last: TrimSample = { ...place, target };
+  /** The time that the playhead shows for that target. */
+  const DRAWN = 4.4;
+  /** The same pointer on a lane with 100 px for each second. It is at 5.5 s there. */
+  const moved: TrimSamplePlace = { ...place, lane: { left: 100, width: 1000 } };
+
+  it.each<[string, Partial<TrimSamplePlace>]>([
+    ["the lane has another width", { lane: { left: 100, width: 1000 } }],
+    ["the lane has another left edge", { lane: { left: 60, width: 1250 } }],
+    ["the view has another left edge", { container: { left: 8, right: 1100 } }],
+    ["the view has another right edge", { container: { left: 4, right: 1000 } }],
+  ])("gives the target of the sample before when %s", (_, change) => {
+    const now = { ...place, ...change };
+    expect(shownTrimTarget(trim, last, now, DRAWN, null)).toBe(target);
+  });
+
+  it("gives none when the lane has another extent", () => {
+    for (const totalDurationSeconds of [4, 11]) {
+      for (const now of [place, moved]) {
+        const other = { ...now, totalDurationSeconds };
+        expect(shownTrimTarget(trim, last, other, DRAWN, null)).toBeNull();
+      }
+    }
+  });
+
+  it("gives none when the lane and its view are the same, also when the pointer moved by 1 px", () => {
+    for (const pointerX of [650, 651]) {
+      const now: TrimSamplePlace = {
+        pointerX,
+        lane: { left: 100, width: 1250 },
+        container: { left: 4, right: 1100 },
+        totalDurationSeconds: TOTAL,
+      };
+      expect(shownTrimTarget(trim, last, now, DRAWN, null)).toBeNull();
+    }
+  });
+
+  it.each<[string, number, TrimTarget | null]>([
+    [
+      "gives the target with the pointer 2.9 px to the right of its last place",
+      2.9,
+      target,
+    ],
+    [
+      "gives the target with the pointer 2.9 px to the left of its last place",
+      -2.9,
+      target,
+    ],
+    ["gives none with the pointer 3 px to the right of its last place", 3, null],
+    ["gives none with the pointer 3 px to the left of its last place", -3, null],
+  ])("%s", (_, distancePx, expected) => {
+    const now = { ...moved, pointerX: 650 + distancePx };
+    expect(shownTrimTarget(trim, last, now, DRAWN, null)).toBe(expected);
+  });
+
+  it("gives none for a video when the playhead is at least 1 µs from where the scrub went", () => {
+    for (const drawn of [DRAWN - 0.04, DRAWN + 0.04, 0, Number.NaN]) {
+      expect(shownTrimTarget(trim, last, moved, drawn, null)).toBeNull();
+    }
+    // On a sequence, the time of a seek target is the sum of two doubles.
+    expect(shownTrimTarget(trim, last, moved, DRAWN + 1e-9, null)).toBe(target);
+    // An In that the drag took to 0 s. Then a pan moves the lane 40 px to the left.
+    const inTrim = startTrim({ edge: "in" });
+    const start = pointer("0");
+    const atStart: TrimSample = { ...place, pointerX: 100, target: start };
+    const panned: TrimSamplePlace = {
+      ...place,
+      pointerX: 100,
+      lane: { left: 60, width: 1250 },
+    };
+    expect(shownTrimTarget(inTrim, atStart, panned, 0.9e-6, null)).toBe(start);
+    expect(shownTrimTarget(inTrim, atStart, panned, 1e-6, null)).toBeNull();
+  });
+
+  it("gives a target that keeps the Out at each place of the playhead", () => {
+    const keeps: TrimTarget = { ...exactSnap("396000"), keepsOut: true };
+    const kept: TrimSample = { ...last, target: keeps };
+    expect(shownTrimTarget(trim, kept, moved, 0, null)).toBe(keeps);
+  });
+
+  it("gives none when the drag has no sample yet, or when the last one had no target", () => {
+    expect(shownTrimTarget(trim, null, moved, DRAWN, null)).toBeNull();
+    const empty: TrimSample = { ...last, target: null };
+    expect(shownTrimTarget(trim, empty, moved, DRAWN, null)).toBeNull();
   });
 });
 
@@ -1505,7 +1605,8 @@ describe("a trim on the grid of a clip (ADR 052)", () => {
   });
 
   it("writes the junction at the end of the clip at once, and keeps a stored Out there", () => {
-    const trim = sequenceTrim("z", "out", { sequence: sequenceOf({}, "a1") });
+    const sequence = sequenceOf({}, "a1");
+    const trim = sequenceTrim("z", "out", { sequence });
     // The stored Out is the junction, so the cap is the junction, and a drag does not pull it
     // back to the last frame.
     expect(trim.maxPts).toBe(String(JUNCTION));
@@ -1516,6 +1617,20 @@ describe("a trim on the grid of a clip (ADR 052)", () => {
       NO_SNAPS,
     );
     expect(target).toEqual({ pts: String(JUNCTION), snap: null, writesAtOnce: true });
+    // The playhead shows the last tick of the clip then. After the lane moved, the final sample takes this
+    // target.
+    const place: TrimSamplePlace = {
+      pointerX: 900,
+      lane: { left: 100, width: 1250 },
+      container: null,
+      totalDurationSeconds: 20,
+    };
+    const moved = { ...place, lane: { left: 100, width: 1000 } };
+    const last: TrimSample = { ...place, target };
+    const shownAt = (drawn: number) =>
+      shownTrimTarget(trim, last, moved, drawn / 90_000, sequence.virtual);
+    expect(shownAt(JUNCTION - 1)).toBe(target);
+    expect(shownAt(JUNCTION)).toBeNull();
     if (target === null) {
       throw new Error("no target");
     }
@@ -2062,6 +2177,23 @@ describe("the trim of an audio source (ADR 109)", () => {
     expect(release(220_720)).toBe("220900");
     // Step 1000.
     expect(release(220_719)).toBe("220500");
+  });
+
+  it("takes the target of the sample before it at each place of the playhead", () => {
+    const trim = outTrim(END);
+    const target = sampleAt(trim, 700, lane);
+    const place: TrimSamplePlace = {
+      pointerX: TIMELINE_GUTTER_WIDTH_PX + 700,
+      lane: { left: TIMELINE_GUTTER_WIDTH_PX, width: lane.laneWidthPx },
+      container: { left: 0, right: TIMELINE_GUTTER_WIDTH_PX + lane.laneWidthPx },
+      totalDurationSeconds: lane.totalDurationSeconds,
+    };
+    const moved = { ...place, lane: { ...place.lane, width: 1000 } };
+    // The playhead is at the target, or at another place, as behind a key.
+    for (const drawn of [5, 0]) {
+      const last: TrimSample = { ...place, target };
+      expect(shownTrimTarget(trim, last, moved, drawn, null)).toBe(target);
+    }
   });
 
   it("moves an Out to the playhead on another step, or from a step in front of it", () => {

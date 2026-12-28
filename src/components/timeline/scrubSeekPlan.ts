@@ -209,7 +209,7 @@ export function planScrubSeek(input: ScrubSeekPlanInput): ScrubSeekPlan {
 }
 
 /** Two positions with a smaller distance are drawn at the same place: 1 µs. */
-const DRAWN_TOLERANCE_SECONDS = 1e-6;
+export const DRAWN_TOLERANCE_SECONDS = 1e-6;
 
 /**
  * The position of the snap indicator, as a ratio of the source extent, or null to hide it.

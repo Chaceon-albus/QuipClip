@@ -152,6 +152,20 @@ release commits the frame that the browser presents at the end of the drag.
   The list of the snap targets at the start of this decision also names each junction. For a
   video, the code snaps to a junction only when another boundary or the start playhead is there.
   This change does not alter that.
+- (Added on 2026-12-28.) **A lane that moves during the drag.** A zoom, a resize of the window or a
+  pan by the user can move the lane while the pointer rests. None of them takes a sample, so the
+  playhead and the preview stay at their time. The release then took a sample on the new lane. So
+  it could write another boundary than the one that the preview showed, for example after Zoom to
+  Fit. Now the release uses the target of the last sample when all of these conditions are true:
+  - The lane or its visible part is not the same as in that sample, but the lane has the same
+    duration.
+  - The pointer is less than 3 px to the left or to the right of its place in that sample.
+  - The preview still shows that target. A step key can move the playhead of a video away from it,
+    and the preview with it. While another clip loads, both can still be at another place.
+
+  In each other case, the release takes its sample on the new lane, as before. The exact seek of a
+  cancelled drag follows the same rule. A drag of the playhead writes no boundary, and it did not
+  change.
 - **Escape** returns through `seekToFrameIndex` to the frame of the start playhead.
 - (Added on 2026-09-24.) **A secondary press** on an edge, and a Control press on macOS,
   opens the context menu of the segment (ADR 007) and never starts a trim.

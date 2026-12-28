@@ -7,6 +7,7 @@ import {
   clipAtVirtualPts,
   clipStartSeconds,
   fromVirtualPts,
+  nearestSourcePts,
   toVirtualPts,
 } from "./virtualTime";
 
@@ -214,6 +215,22 @@ describe("virtual PTS and edit points", () => {
     const off = (BigInt(virtual) + 1n).toString() as Pts;
     expect(fromVirtualPts(timeline, off, "b1")).toBeNull();
     expect(fromVirtualPts(timeline, virtual, "zz")).toBeNull();
+  });
+
+  it("names the tick of a clip that holds a virtual PTS", () => {
+    const [, clip] = timeline.clips;
+    const start = BigInt(toVirtualPts(timeline, { clipId: "b1", pts: pts("7") }) ?? "");
+    const next = BigInt(toVirtualPts(timeline, { clipId: "b1", pts: pts("8") }) ?? "");
+    expect(next - start).toBeGreaterThan(1n);
+    const tickAt = (value: bigint) =>
+      nearestSourcePts(timeline, clip, pts(String(value)));
+    expect(tickAt(start - 1n)).toBe("6");
+    expect(tickAt(start)).toBe("7");
+    expect(tickAt(next - 1n)).toBe("7");
+    expect(tickAt(next)).toBe("8");
+    // The same holds in front of the clip.
+    const first = BigInt(toVirtualPts(timeline, { clipId: "b1", pts: pts("0") }) ?? "");
+    expect(tickAt(first - 1n)).toBe("-1");
   });
 
   it("gives a junction to the later clip", () => {

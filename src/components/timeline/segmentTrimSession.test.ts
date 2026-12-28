@@ -14,11 +14,12 @@ import {
 import { scrubCue } from "@/features/playback/cue";
 import { aimed } from "@/features/playback/seekTestSupport";
 import type { ImportMediaResult } from "@/features/media/types";
-import { createSequencePlayback } from "@/features/sequence";
-import type { TimelineStore } from "@/features/timeline";
+import { createSequencePlayback, virtualMediaOf } from "@/features/sequence";
+import { TIMELINE_GUTTER_WIDTH_PX, type TimelineStore } from "@/features/timeline";
 import type { SequenceSource } from "@/features/timeline/sequence";
 import { createTimelineStore } from "@/features/timeline/store";
 import type { Clip, Pts, Rational, TickCount } from "@/types/project";
+import { planScrubSeek } from "./scrubSeekPlan";
 import type { SnapBoundary } from "./scrubSnap";
 import {
   calculateTrimPreviewLayout,
@@ -27,8 +28,11 @@ import {
   isTrimCurrent,
   keepOutAtEnd,
   resolveTrimTarget,
+  shownTrimTarget,
   TRIM_FRAME_WAIT_MS,
   type SegmentTrimProbe,
+  type TrimSample,
+  type TrimSamplePlace,
   type TrimSequence,
   type TrimTarget,
 } from "./segmentTrim";
@@ -286,6 +290,75 @@ function lastSeek(h: Harness): number | undefined {
 /** The middle of nominal frame `index`, in seconds: the time that seekToFrameIndex seeks to. */
 function frameMiddle(index: number): number {
   return (index * FRAME + FRAME / 2) / 90_000;
+}
+
+const GUTTER = TIMELINE_GUTTER_WIDTH_PX;
+type LaneBox = TrimSamplePlace["lane"];
+
+/**
+ * The samples of a drag of a video edge, each on its own lane, with the calls of the timeline panel. It has no
+ * `keepOutAtEnd`, because no drag here starts with the playhead at the end of a clip. The view has 1000 px.
+ * `playback` is the store that the session reads.
+ */
+function dragOn(
+  session: SegmentTrimSession,
+  playback: PlaybackStore,
+  timeline: TimelineStore,
+  totalDurationSeconds: number,
+) {
+  let last: TrimSample | null = null;
+  const sample = (phase: "scrub" | "final", pointerX: number, lane: LaneBox) => {
+    const trim = session.getDraggingTrim();
+    if (trim === null) {
+      throw new Error("no trim drags");
+    }
+    const { videoStartPts, videoTimeBase } = trim;
+    const place: TrimSamplePlace = {
+      pointerX,
+      lane,
+      container: { left: 0, right: GUTTER + 1000 },
+      totalDurationSeconds,
+    };
+    const { segments, clips, virtual } = timeline.getState();
+    const snaps = collectTrimSnapBoundaries({ trim, segments, totalDurationSeconds });
+    const plan = planScrubSeek({
+      ...place,
+      phase,
+      isDragSample: true,
+      canSeek: true,
+      canSeekExactly: true,
+      canSeekApproximately: false,
+      videoStartPts,
+      videoTimeBase,
+      videoDurationTicks: null,
+      boundaries: snaps.boundaries,
+      isSnapSuppressed: false,
+      previousLaneX: null,
+      previousDirection: 0,
+    });
+    const drawn = getDisplayedElapsedSeconds(
+      playback.getState(),
+      videoStartPts,
+      videoTimeBase,
+    );
+    const axis = clips.length > 1 ? virtual : null;
+    const shown =
+      phase === "final" ? shownTrimTarget(trim, last, place, drawn, axis) : null;
+    const target = shown ?? resolveTrimTarget(trim, plan.request, plan.snap, snaps);
+    last = { ...place, target };
+    return target;
+  };
+  return {
+    scrub: (pointerX: number, lane: LaneBox) => {
+      session.scrub(sample("scrub", pointerX, lane));
+    },
+    release: (pointerX: number, lane: LaneBox) => {
+      session.release(sample("final", pointerX, lane));
+    },
+    cancel: (pointerX: number, lane: LaneBox) => {
+      session.abandon(sample("final", pointerX, lane));
+    },
+  };
 }
 
 const snapAt = (value: string): SnapBoundary => {
@@ -597,6 +670,86 @@ describe("segmentTrimSession: the release", () => {
     const seeks = h.video.seeks.length;
     h.session.scrub({ pts: pts("300000"), snap: null, writesAtOnce: false });
     expect(h.video.seeks.length).toBe(seeks);
+  });
+});
+
+// ADR 030: a zoom, a resize or a pan moves the lane under a pointer that rests.
+describe("segmentTrimSession: a lane that moves during the drag", () => {
+  /** 125 px for each second. The view shows 8 s of the 10 s. */
+  const ZOOMED: LaneBox = { left: GUTTER, width: 1250 };
+  /** 100 px for each second, after Zoom to Fit. */
+  const FITTED: LaneBox = { left: GUTTER, width: 1000 };
+  /** The lane of `ZOOMED` after a pan of 1.2 s. */
+  const PANNED: LaneBox = { left: GUTTER - 150, width: 1250 };
+
+  /** A drag of the Out of segment a from 6 s. */
+  function dragOut() {
+    const h = createHarness({ segmentA: ["90000", "540000"] });
+    beginOut(h);
+    return {
+      ...h,
+      ...dragOn(h.session, h.playback, h.timeline, h.total),
+      /** The PTS that the playhead shows, and with it the edge of the preview. */
+      shown: () =>
+        Math.round(
+          getDisplayedElapsedSeconds(h.playback.getState(), pts("0"), tb90k) * 90_000,
+        ),
+    };
+  }
+
+  it.each<[string, LaneBox]>([
+    ["Zoom to Fit", FITTED],
+    ["a pan", PANNED],
+  ])("writes the frame that the preview shows after %s", (_, moved) => {
+    const h = dragOut();
+    // The pointer is at 4.416 s, in frame 110.
+    h.scrub(GUTTER + 552, ZOOMED);
+    h.present(4.4);
+    expect(h.shown()).toBe(397_440);
+    h.release(GUTTER + 552, moved);
+    expect(h.segmentA().outPts).toBe(String(110 * FRAME));
+  });
+
+  it("writes the boundary that the preview shows, also when the pointer moves by 2 px", () => {
+    const h = dragOut();
+    // The In of segment b is at 3 s, 5 px in front of the pointer.
+    h.scrub(GUTTER + 380, ZOOMED);
+    expect(h.shown()).toBe(270_000);
+    h.release(GUTTER + 382, PANNED);
+    expect(h.segmentA().outPts).toBe("270000");
+  });
+
+  it("goes to a pointer that moved by 5 px, on the new lane", () => {
+    const h = dragOut();
+    h.scrub(GUTTER + 552, ZOOMED);
+    // 5.57 s.
+    h.release(GUTTER + 557, FITTED);
+    h.present(5.56);
+    expect(h.segmentA().outPts).toBe(String(139 * FRAME));
+  });
+
+  it("goes to the pointer on the new lane when a key moved the playhead", () => {
+    const h = dragOut();
+    h.scrub(GUTTER + 552, ZOOMED);
+    // Back by 1 s, from frame 110 to frame 85 (ADR 037). The preview goes there with the playhead.
+    h.playback.getState().seekToFrameIndex(85, { keepPlaying: true });
+    expect(h.shown()).toBe(85 * FRAME);
+    // 5.52 s.
+    h.release(GUTTER + 552, FITTED);
+    h.present(5.52);
+    expect(h.segmentA().outPts).toBe(String(138 * FRAME));
+  });
+
+  it("seeks to the target that the preview shows when the drag is cancelled", () => {
+    const h = dragOut();
+    h.scrub(GUTTER + 552, ZOOMED);
+    h.finishSeeks();
+    const seeks = h.video.seeks.length;
+    h.cancel(GUTTER + 552, FITTED);
+    expect(h.video.seeks).toHaveLength(seeks + 1);
+    expect(lastSeek(h)).toBeCloseTo(aimed(4.416), 9);
+    expect(h.shown()).toBe(397_440);
+    expect(h.segmentA().outPts).toBe("540000");
   });
 });
 
@@ -1260,16 +1413,20 @@ describe("segmentTrimSession: a trim on the grid of a clip (ADR 052)", () => {
 });
 
 describe("segmentTrimSession: a trim across a cold switch (ADR 030 note of 2026-10-28)", () => {
-  /** A 25 fps source of 10 s whose PTS counts frames, so the two clips share one frame grid. */
-  function sequenceSource(path: string) {
+  /**
+   * A source of 10 s. By default, it has 25 fps and its PTS counts frames, so two such clips share one frame
+   * grid.
+   */
+  function sequenceSource(path: string, ticksPerSecond = 25, rate: Rational = fps25) {
+    const end = String(10 * ticksPerSecond);
     const probe = {
-      videoTimeBase: { n: 1, d: 25 },
+      videoTimeBase: { n: 1, d: ticksPerSecond },
       videoStartPts: pts("0"),
-      videoEndPts: pts("250"),
-      videoDurationTicks: "250" as TickCount,
+      videoEndPts: pts(end),
+      videoDurationTicks: end as TickCount,
       approximateDurationSeconds: 10,
-      avgFrameRate: fps25,
-      rFrameRate: fps25,
+      avgFrameRate: rate,
+      rFrameRate: rate,
       reportedFrameCount: null,
     };
     const media = {
@@ -1298,22 +1455,27 @@ describe("segmentTrimSession: a trim across a cold switch (ADR 030 note of 2026-
 
   /**
    * Clips a1 and b1 on the real sequence playback, with a1 attached and calibrated, and a segment
-   * from frame 200 to frame 240 of a1. Clip b1 starts at 250 on the axis.
+   * from frame 200 to frame 240 of a1. Clip b1 starts at 250 on the axis, when each PTS counts frames.
    */
-  function createSequenceHarness() {
-    const A = sequenceSource("/a.mp4");
-    const B = sequenceSource("/b.mp4");
+  function createSequenceHarness(
+    A = sequenceSource("/a.mp4"),
+    B = sequenceSource("/b.mp4"),
+  ) {
     const a1: Clip = { id: "a1", sourceId: "/a.mp4" };
     const b1: Clip = { id: "b1", sourceId: "/b.mp4" };
     const playback = createPlaybackStore();
     const timeline = createTimelineStore();
     timeline.getState().insertClips(0, [a1, b1], [A.facts, B.facts]);
     timeline.getState().setAttachedClip("a1");
-    const sequence = createSequencePlayback({
-      playback,
-      timeline,
-      media: () => ({ "/a.mp4": A.media, "/b.mp4": B.media }),
-    });
+    const media = { "/a.mp4": A.media, "/b.mp4": B.media };
+    const sequence = createSequencePlayback({ playback, timeline, media: () => media });
+    const { virtual } = timeline.getState();
+    const laneProbe = virtualMediaOf(timeline.getState(), media)?.probe;
+    if (virtual === null || laneProbe === undefined) {
+      throw new Error("the timeline has no axis");
+    }
+    /** The PTS at `index / 25` s on the axis. Clip a1 has the frames 0 to 249, and b1 starts at 250. */
+    const at = (index: number) => pts(String((index * virtual.timeBase.d) / 25));
     const load = (which: typeof A) => {
       const video = createFakeVideo();
       const key = getSourceRevisionKey(which.media);
@@ -1338,8 +1500,8 @@ describe("segmentTrimSession: a trim across a cold switch (ADR 030 note of 2026-
     };
     const a = load(A);
     playback.getState().syncPresentedFrame(a.key, 0, 1, a.video);
-    timeline.getState().markIn(pts("200"));
-    timeline.getState().markOut(pts("240"));
+    timeline.getState().markIn(at(200));
+    timeline.getState().markOut(at(240));
     const timers = createManualClock();
     const session = createSegmentTrimSession({
       playback: sequence.store,
@@ -1348,13 +1510,6 @@ describe("segmentTrimSession: a trim across a cold switch (ADR 030 note of 2026-
       seekToClipFrame: sequence.seekToClipFrame,
       dropNavigation: sequence.dropNavigation,
     });
-    const laneProbe: SegmentTrimProbe = {
-      videoStartPts: pts("0"),
-      videoTimeBase: { n: 1, d: 25 },
-      videoDurationTicks: "500" as TickCount,
-      avgFrameRate: fps25,
-      rFrameRate: fps25,
-    };
     const segment = () => {
       const [first] = timeline.getState().segments;
       if (first === undefined) {
@@ -1368,6 +1523,8 @@ describe("segmentTrimSession: a trim across a cold switch (ADR 030 note of 2026-
       B,
       playback,
       timeline,
+      trimSequence: { virtual, sources: media, attachedClipId: "a1" },
+      at,
       sequence,
       session,
       laneProbe,
@@ -1490,6 +1647,112 @@ describe("segmentTrimSession: a trim across a cold switch (ADR 030 note of 2026-
     expect(h.session.getView()?.targetPts).toBe("250");
     h.session.scrub({ pts: pts("230"), snap: null, writesAtOnce: false });
     expect(h.session.getView()?.targetPts).toBeNull();
+  });
+
+  it.each([
+    ["the preview shows, with the next clip on screen", true, "260"],
+    ["is under the pointer, while the next clip loads", false, "325"],
+  ])("releases on the frame that %s, after the lane moved", (_, isLoaded, written) => {
+    const h = createSequenceHarness();
+    h.session.begin({
+      segmentId: h.segment().id,
+      edge: "out",
+      hasActiveSource: true,
+      totalDurationSeconds: 20,
+      probe: h.laneProbe,
+    });
+    const drag = dragOn(h.session, h.sequence.store, h.timeline, 20);
+    // The pointer is at 10.4 s, on frame 10 of b1. After Zoom to Fit, it is at 13 s, on frame 75.
+    drag.scrub(GUTTER + 650, { left: GUTTER, width: 1250 });
+    const release = () => drag.release(GUTTER + 650, { left: GUTTER, width: 1000 });
+    if (!isLoaded) {
+      release();
+    }
+    const b = h.load(h.B);
+    h.playback.getState().syncPresentedFrame(b.key, 0, 1, b.video);
+    b.video.seeking = false;
+    h.playback.getState().syncSeeked(b.key, b.video);
+    h.playback.getState().syncPresentedFrame(b.key, isLoaded ? 0.4 : 3, 2, b.video);
+    if (isLoaded) {
+      release();
+    }
+    expect(h.segment().outPts).toBe(written);
+    expect(h.session.getNoticeCount()).toBe(0);
+  });
+
+  describe("with clips of two time bases", () => {
+    /**
+     * A drag of an Out that starts at `h.at(outIndex)`. Clip a1 has ticks of 1 ms, and the axis has ticks of
+     * 1/90000 s.
+     */
+    function dragOut(rateOfB: Rational, outIndex: number) {
+      const h = createSequenceHarness(
+        sequenceSource("/a.mp4", 1000),
+        sequenceSource("/b.mp4", 90_000, rateOfB),
+      );
+      h.timeline.getState().trimSegmentEdge(h.segment().id, "out", h.at(outIndex));
+      expect(
+        h.session.begin({
+          segmentId: h.segment().id,
+          edge: "out",
+          hasActiveSource: true,
+          totalDurationSeconds: 20,
+          probe: h.laneProbe,
+          sequence: h.trimSequence,
+        }),
+      ).toBe(true);
+      return {
+        ...h,
+        ...dragOn(h.session, h.sequence.store, h.timeline, 20),
+        shown: () => h.sequence.store.getState().seekTargetSeconds,
+      };
+    }
+
+    it.each<[string, Rational]>([
+      ["one frame rate", fps25],
+      ["two frame rates", { n: 30, d: 1 }],
+    ])(
+      "writes the frame that the preview shows after the lane moved, with %s",
+      (_, rateOfB) => {
+        const h = dragOut(rateOfB, 240);
+        // The pointer is at 9.2167 s, between two ticks of a1. The playhead goes to the first of them.
+        h.scrub(GUTTER + 553, { left: GUTTER, width: 1200 });
+        expect(h.shown()).toBe(9.216);
+        // After Zoom to Fit, the pointer is at 11.06 s, in b1.
+        h.release(GUTTER + 553, { left: GUTTER, width: 1000 });
+        h.playback.getState().syncPresentedFrame(h.a.key, 9.2, 2, h.a.video);
+        expect(h.segment().outPts).toBe(h.at(230));
+        expect(h.session.getNoticeCount()).toBe(0);
+      },
+    );
+
+    it("writes the frame of the next clip that the preview shows after the lane moved", () => {
+      const h = dragOut(fps25, 240);
+      // The pointer is at 10.4167 s, on a tick of b1. The ticks of a1 would not name this place.
+      h.scrub(GUTTER + 625, { left: GUTTER, width: 1200 });
+      const b = h.load(h.B);
+      h.playback.getState().syncPresentedFrame(b.key, 0, 1, b.video);
+      b.video.seeking = false;
+      h.playback.getState().syncSeeked(b.key, b.video);
+      expect(h.shown()).toBeCloseTo(937_500 / 90_000, 9);
+      // After Zoom to Fit, the pointer is at 12.5 s.
+      h.release(GUTTER + 625, { left: GUTTER, width: 1000 });
+      h.playback.getState().syncPresentedFrame(b.key, 0.4, 2, b.video);
+      expect(h.segment().outPts).toBe(h.at(260));
+    });
+
+    it("keeps the end of the clip that the preview shows after the lane moved", () => {
+      const h = dragOut({ n: 30, d: 1 }, 250);
+      // The view starts at 1.5 s. The pointer is at 10.3 s, and the trim stops at the end of a1. The playhead
+      // goes to its last tick.
+      h.scrub(GUTTER + 528, { left: GUTTER - 90, width: 1200 });
+      expect(h.shown()).toBe(9.999);
+      // After a pan to 0 s, the pointer is at 8.8 s. A release there would wait for its frame.
+      h.release(GUTTER + 528, { left: GUTTER, width: 1200 });
+      expect(h.session.getView()).toBeNull();
+      expect(h.session.getNoticeCount()).toBe(0);
+      expect(h.segment().outPts).toBe(h.at(250));
+    });
   });
 
   it("keeps the drag and the release while the new element has no metadata yet", () => {

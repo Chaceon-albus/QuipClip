@@ -280,6 +280,31 @@ export function clipAtVirtualPts(
   return found;
 }
 
+/**
+ * The source PTS on `clip` of a virtual PTS: the tick of the clip that holds it. A frame that the
+ * preview presents is on the grid of its clip; a PTS from a pixel need not be.
+ */
+export function nearestSourcePts(
+  timeline: VirtualTimeline,
+  clip: VirtualClip,
+  pts: Pts,
+): Pts | null {
+  const exact = fromVirtualPts(timeline, pts, clip.clipId);
+  if (exact !== null) {
+    return exact.pts;
+  }
+  if (clip.rangeStart === null) {
+    return null;
+  }
+  // A position inside a tick of the clip names that tick, so the division rounds down. A
+  // rounding up could name the end boundary of the clip for a position just before it.
+  const offset = ptsToBigInt(pts) - ptsToBigInt(timeline.originPts) - clip.startTicks;
+  const quotient = offset / clip.scale;
+  const floor =
+    offset < 0n && quotient * clip.scale !== offset ? quotient - 1n : quotient;
+  return ptsFromBigInt(clip.rangeStart + floor);
+}
+
 /** The sequence seconds where clip `clipId` starts, for browser and layout values only. */
 export function clipStartSeconds(
   timeline: VirtualTimeline,

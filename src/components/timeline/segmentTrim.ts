@@ -53,6 +53,8 @@ import type { SequencePlaybackState } from "@/features/sequence/playback";
 import { findCurrentSegment } from "@/features/timeline";
 import {
   clipAtVirtualPts,
+  nearestSourcePts,
+  toVirtualPts,
   type VirtualClip,
   type VirtualTimeline,
 } from "@/features/timeline/virtualTime";
@@ -73,13 +75,18 @@ import {
   lastFrameIndexOfExtent,
 } from "@/lib/timecode";
 import type { Pts, Rational, Segment, TickCount } from "@/types/project";
-import type { ScrubSeekRequest } from "./scrubSeekPlan";
+import {
+  DRAWN_TOLERANCE_SECONDS,
+  type ScrubSeekPlanInput,
+  type ScrubSeekRequest,
+} from "./scrubSeekPlan";
 import {
   buildSnapBoundaries,
   SCRUB_SNAP_THRESHOLD_PX,
   type SnapBoundary,
 } from "./scrubSnap";
 import type { SegmentEdge } from "./segmentEdges";
+import { SCRUB_MOVE_THRESHOLD_PX } from "./timelineScrub";
 
 /**
  * How long a released trim waits for a frame of its target frame, in milliseconds of visible
@@ -1551,6 +1558,103 @@ export function trimScrubLeadSeconds(
   }
   const { n, d } = trim.steps.timeBase;
   return n / d;
+}
+
+/** The place of a sample of a trim: the pointer, and the lane, its view and its extent at that time. */
+export type TrimSamplePlace = Pick<
+  ScrubSeekPlanInput,
+  "pointerX" | "lane" | "container" | "totalDurationSeconds"
+>;
+
+/** A sample of a trim: its place, and the target that it gave. */
+export interface TrimSample extends TrimSamplePlace {
+  readonly target: TrimTarget | null;
+}
+
+/**
+ * The PTS of the playhead after the scrub seek of a target, or null when a sequence has no clip range
+ * there. A sequence sends that seek to the tick of the clip that holds the place
+ * (`SequencePlaybackState.seekToPts`). The ticks of its axis can be finer than those of the clip, for example
+ * when the clips have different time bases. The tick of the clip can then start in front of the place.
+ *
+ * @param virtual The axis of a sequence of several clips, or null for one clip.
+ */
+function drawnScrubPts(
+  trim: SegmentTrim,
+  target: TrimTarget,
+  virtual: VirtualTimeline | null,
+): Pts | null {
+  const place = trimScrubPts(trim, target);
+  if (virtual === null) {
+    return place;
+  }
+  const clip = clipAtVirtualPts(virtual, place);
+  const tick = clip === null ? null : nearestSourcePts(virtual, clip, place);
+  return clip === null || tick === null
+    ? null
+    : toVirtualPts(virtual, { clipId: clip.clipId, pts: tick });
+}
+
+/**
+ * The target that the final sample of a trim takes from the sample before it, or null when the place of the
+ * pointer counts, as in each other sample (ADR 030).
+ *
+ * A zoom, a resize or a pan by the user can move the lane while the pointer rests. None of them takes a
+ * sample, so the playhead and the preview stay at their time. The pointer can then be at another time of the
+ * lane, which the preview did not show. The final sample takes the target of the sample before it when all of
+ * these are true:
+ *
+ * - The lane or its view is not the same as in that sample. When both are the same, the pointer always
+ *   counts.
+ * - The extent of the lane is the same as in that sample. In a shorter extent, the target could be behind
+ *   the end.
+ * - The pointer is less than the drag threshold (`SCRUB_MOVE_THRESHOLD_PX`) to the left or to the right of
+ *   its place in that sample.
+ * - The preview still shows that target. The preview of a video follows the playhead, so a step key can move
+ *   it away from the target, and it can be at another place while another clip loads. For an audio source, and
+ *   for a target that keeps the Out, the edge of the preview is the boundary that the target writes, at each
+ *   place of the playhead (`TrimPreviewEdges.targetPts`).
+ *
+ * @param last The sample before in the same drag, or null.
+ * @param now The place of the final sample.
+ * @param displayedElapsedSeconds The time that the playhead shows (`getDisplayedElapsedSeconds`).
+ * @param virtual The axis of a sequence of several clips, or null for one clip.
+ */
+export function shownTrimTarget(
+  trim: SegmentTrim,
+  last: TrimSample | null,
+  now: TrimSamplePlace,
+  displayedElapsedSeconds: number,
+  virtual: VirtualTimeline | null,
+): TrimTarget | null {
+  if (last === null || last.target === null) {
+    return null;
+  }
+  const isLaneSame =
+    now.lane.left === last.lane.left &&
+    now.lane.width === last.lane.width &&
+    now.container?.left === last.container?.left &&
+    now.container?.right === last.container?.right;
+  if (
+    isLaneSame ||
+    now.totalDurationSeconds !== last.totalDurationSeconds ||
+    Math.abs(now.pointerX - last.pointerX) >= SCRUB_MOVE_THRESHOLD_PX
+  ) {
+    return null;
+  }
+  const { target } = last;
+  if (trim.steps !== undefined || target.keepsOut === true) {
+    return target;
+  }
+  const drawnPts = drawnScrubPts(trim, target, virtual);
+  const drawnAt =
+    drawnPts === null
+      ? null
+      : ptsElapsedSeconds(drawnPts, trim.videoStartPts, trim.videoTimeBase);
+  return drawnAt !== null &&
+    Math.abs(displayedElapsedSeconds - drawnAt) < DRAWN_TOLERANCE_SECONDS
+    ? target
+    : null;
 }
 
 /**
