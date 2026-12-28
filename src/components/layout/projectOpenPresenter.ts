@@ -58,6 +58,8 @@ export const DOCUMENT_REFUSED_MESSAGE_KEYS = {
   duplicateSource: "projectOpen.error.document.duplicateSource",
   duplicateClip: "projectOpen.error.document.duplicateClip",
   unknownSource: "projectOpen.error.document.unknownSource",
+  // A document has no kinds, so only the files give this problem (ADR 109).
+  mixedSourceKinds: "projectOpen.error.sequence.mixedSourceKinds",
   clipExtentUnknown: "projectOpen.error.document.clipExtentUnknown",
   layoutFailed: "projectOpen.error.document.layoutFailed",
   duplicateSegment: "projectOpen.error.document.duplicateSegment",
@@ -75,6 +77,7 @@ export const SEQUENCE_REFUSED_MESSAGE_KEYS = {
   duplicateSource: "projectOpen.error.document.duplicateSource",
   duplicateClip: "projectOpen.error.document.duplicateClip",
   unknownSource: "projectOpen.error.document.unknownSource",
+  mixedSourceKinds: "projectOpen.error.sequence.mixedSourceKinds",
   clipExtentUnknown: "projectOpen.error.sequence.clipExtentUnknown",
   layoutFailed: "projectOpen.error.sequence.layoutFailed",
   duplicateSegment: "projectOpen.error.document.duplicateSegment",

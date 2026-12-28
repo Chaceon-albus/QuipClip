@@ -1909,11 +1909,11 @@ describe("canOpen", () => {
   });
 });
 
-describe("requestVideos (ADR 024, ADR 072)", () => {
+describe("requestMedia (ADR 024, ADR 072)", () => {
   it("imports the videos at the end of the sequence", async () => {
     const { guard, importPaths } = setup(WITH_SEGMENTS);
 
-    await expect(guard.requestVideos(["/v/a.mp4", "/v/b.mp4"])).resolves.toBe(
+    await expect(guard.requestMedia(["/v/a.mp4", "/v/b.mp4"])).resolves.toBe(
       IMPORT_RESULT,
     );
 
@@ -1929,8 +1929,8 @@ describe("requestVideos (ADR 024, ADR 072)", () => {
       reportOpenError,
     });
 
-    await guard.requestVideos(["/p/cut.qcproj"]);
-    await guard.requestVideos(["/v/a.mp4", "/p/CUT.QCPROJ"]);
+    await guard.requestMedia(["/p/cut.qcproj"]);
+    await guard.requestMedia(["/v/a.mp4", "/p/CUT.QCPROJ"]);
 
     expect(open.step.open).not.toHaveBeenCalled();
     expect(importPaths).not.toHaveBeenCalled();
@@ -1944,7 +1944,7 @@ describe("requestVideos (ADR 024, ADR 072)", () => {
     const { guard, importPaths } = setup(WITH_SEGMENTS);
 
     guard.requestClear();
-    await guard.requestVideos(["/v/a.mp4"]);
+    await guard.requestMedia(["/v/a.mp4"]);
 
     expect(importPaths).not.toHaveBeenCalled();
   });
@@ -3326,7 +3326,7 @@ describe("the imports that can match (ADR 089)", () => {
   it("asks for no report of the videos that the export dialog adds", async () => {
     const { guard, importPaths } = setup(createInput());
 
-    await guard.requestVideos(["/v/a.mp4"]);
+    await guard.requestMedia(["/v/a.mp4"]);
 
     expect(importPaths).toHaveBeenCalledWith(["/v/a.mp4"], null, null);
   });

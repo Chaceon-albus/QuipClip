@@ -215,8 +215,9 @@ This rate is a rule of the page, and not a fact of the file:
 
 The clips of a sequence have audio sources or video sources, but not both. When the import would put a source of the
 other kind into the sequence, it refuses that file with an error of its own. The other files of the request still
-import. The test runs when the clip goes into the sequence, and it reads the clips of that moment. A sequence with no
-clip accepts a file of either kind.
+import. The test runs when the answer of the import comes, and it reads the clips of that moment. The page does not
+keep the media of a refused file. So the streams that the user selected for the export stay. A sequence with no clip
+accepts a file of either kind.
 
 The open of a project refuses a document whose clips have sources of both kinds. The test is one more rule of the
 sequence in step 7 of ADR 072, because only the new probes know the kinds.

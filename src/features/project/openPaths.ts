@@ -8,21 +8,20 @@
  * The function is pure, so a test can run it in node.
  */
 
-import { hasVideoFileExtension } from "@/features/media/dialog";
+import { hasMediaFileExtension } from "@/features/media/dialog";
 import { hasProjectExtension } from "./paths";
 
 /** What one Open action does with its files. */
 export type OpenPathsRequest =
   /**
-   * No project file: the action imports the files as videos, as before (ADR 052). The paths are
-   * all the paths of the request, in their order, and the import leaves out a file that is not a
-   * video, as before.
+   * No project file: the action imports the files as clips, as before (ADR 052). The paths are
+   * all the paths of the request, in their order.
    */
-  | { readonly kind: "videos"; readonly paths: readonly string[] }
+  | { readonly kind: "media"; readonly paths: readonly string[] }
   /**
-   * One project file, no other project file and no video: the action opens that project.
-   * `othersIgnored` is true when the request also has files that are no video and no project
-   * file. The action leaves them out.
+   * One project file, no other project file, and no file with an extension of a video or an audio
+   * file (`hasMediaFileExtension`): the action opens that project. `othersIgnored` is true when the
+   * request also has other files. The action leaves them out.
    */
   | { readonly kind: "project"; readonly path: string; readonly othersIgnored: boolean }
   /** Each other set with a project file: the action opens nothing, and a message says why. */
@@ -37,12 +36,12 @@ export function classifyOpenPaths(paths: readonly string[]): OpenPathsRequest {
   const files = paths.filter((path) => path.trim().length > 0);
   const projects = files.filter(hasProjectExtension);
   if (projects.length === 0) {
-    return { kind: "videos", paths };
+    return { kind: "media", paths };
   }
   const [project] = projects;
   if (
     projects.length > 1 ||
-    files.some(hasVideoFileExtension) ||
+    files.some(hasMediaFileExtension) ||
     project === undefined
   ) {
     return { kind: "projectNotAlone" };

@@ -1421,6 +1421,27 @@ describe("timeline store on a sequence of clips (ADR 052)", () => {
     expect(store.getState().clips).toEqual([a1, b1]);
   });
 
+  it("refuses a clip whose source is of the other kind, and changes nothing (ADR 109)", () => {
+    const audio: SequenceSource = { ...A, id: "X", audioOnly: true };
+    const x1 = { id: "x1", sourceId: "X" };
+    const store = twoClips();
+    const before = store.getState();
+    for (const index of [0, 1, 2]) {
+      expect(store.getState().insertClips(index, [x1], [audio])).toBe(false);
+    }
+    expect(store.getState()).toBe(before);
+    // A sequence with no clip takes either kind, but not both kinds in one request.
+    store.getState().clearTimeline();
+    expect(store.getState().insertClips(0, [x1, b1], [audio, B])).toBe(false);
+    expect(store.getState().insertClips(0, [x1], [audio])).toBe(true);
+    expect(store.getState().insertClips(1, [b1], [B])).toBe(false);
+    expect(store.getState().clips).toEqual([x1]);
+    // The undo of both edits brings the videos back.
+    store.getState().undo();
+    store.getState().undo();
+    expect(store.getState().clips).toEqual([a1, b1]);
+  });
+
   it("keeps one list of segments through a selection and a pending In", () => {
     const store = twoClips();
     store.getState().setAttachedClip("a1");

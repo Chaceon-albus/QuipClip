@@ -950,6 +950,25 @@ describe("the open step", () => {
     expect(await kindsOf(false)).toEqual([undefined, undefined]);
   });
 
+  it("opens nothing when the files are audio sources and videos (ADR 109)", async () => {
+    const h = harness({
+      disk: {
+        [A.path]: mediaForEntry(A, A.path, { audioOnly: true }),
+        [B.path]: mediaForEntry(B, B.path),
+      },
+    });
+    const before = h.snapshot();
+    const opening = h.step.open(PROJECT_PATH);
+    await flush();
+    expect(h.phase()).toMatchObject({
+      kind: "failed",
+      error: { kind: "sequenceRefused", problem: { kind: "mixedSourceKinds" } },
+    });
+    h.step.cancel();
+    await opening;
+    expect(h.snapshot()).toEqual(before);
+  });
+
   it("takes the audio choice of an entry, and refuses a file whose stream is gone", async () => {
     const chosen = entryOf("e1", "/old/two.mkv", { audioStreamIndex: 2 });
     const h = harness({

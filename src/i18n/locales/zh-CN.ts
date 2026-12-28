@@ -34,7 +34,7 @@ export const zhCN: TranslationCatalog = {
       modified: "{{name}}，有未保存的更改",
     },
     exportTooltip: {
-      openVideoFirst: "请先打开一个视频",
+      openVideoFirst: "请先打开一个文件",
       markSegmentFirst: "请先标记至少一个片段",
       // Chinese selects the `other` plural category for every count, so it has no `_one` form.
       exportSegments_other: "导出 {{count}} 个片段（{{duration}}）",
@@ -49,13 +49,14 @@ export const zhCN: TranslationCatalog = {
     audioFilter: "音频文件",
     pngFilter: "PNG 图像",
     projectFilter: "QuipClip 项目",
-    openFilter: "视频和 QuipClip 项目",
+    openFilter: "视频、音频和 QuipClip 项目",
+    mediaFilter: "视频和音频文件",
   },
   preview: {
     empty: {
-      title: "打开视频，开始标记片段",
+      title: "打开文件，开始标记片段",
       openVideo: "打开…",
-      dropHint: "或将视频或项目文件拖到这里",
+      dropHint: "或将视频、音频或项目文件拖到这里",
     },
     loading: "正在加载媒体…",
     buffering: "正在缓冲",
@@ -171,9 +172,9 @@ export const zhCN: TranslationCatalog = {
   },
   fileDrop: {
     // Chinese selects the `other` plural category for every count, so it has no `_one` form.
-    release_other: "松开以添加 {{count}} 个视频",
-    unsupported: "没有可添加的视频文件",
-    othersIgnored: "只添加视频文件，其他文件将被忽略。",
+    release_other: "松开以添加 {{count}} 个文件",
+    unsupported: "没有可添加的视频或音频文件",
+    othersIgnored: "扩展名不受支持的文件将被忽略。",
     openProject: "松开以打开项目",
     projectOthersIgnored: "只打开项目，其他文件将被忽略。",
     projectNotAlone: "项目文件只能单独打开",
@@ -408,6 +409,10 @@ export const zhCN: TranslationCatalog = {
     dialogFailed: "无法打开文件选择对话框。",
     sourceExtentUnknown:
       "无法把此文件放在时间轴上其他素材的旁边：无法确定此文件的时长，或者一条时间轴无法同时容纳这些文件。",
+    audioNextToVideo:
+      "此文件只有音频，因此未添加到含有视频素材的时间轴。一个项目不能同时包含这两种文件。",
+    videoNextToAudio:
+      "此文件有视频，因此未添加到含有音频素材的时间轴。一个项目不能同时包含这两种文件。",
     projectNotAlone: "项目文件只能单独打开，因此未打开任何文件。",
     unknown: "导入媒体时发生未知错误。",
   },
@@ -1353,6 +1358,8 @@ export const zhCN: TranslationCatalog = {
         invalidSegment: "项目文件中有不符合时间轴规则的片段。",
       },
       sequence: {
+        mixedSourceKinds:
+          "项目中既有视频，又有只含音频的文件。QuipClip 无法打开同时包含这两种文件的项目。",
         clipExtentUnknown:
           "当前无法读取项目中某个源文件的时长，因此无法在时间轴上放置这些素材。",
         layoutFailed: "按当前的读取结果，无法将项目的源文件放置在同一条时间轴上。",
@@ -1490,7 +1497,7 @@ export const zhCN: TranslationCatalog = {
       originalVideoJson: "原文件（JSON）…",
     },
     empty: {
-      noVideo: "时间轴上没有视频。请先打开视频。",
+      noVideo: "时间轴上没有素材。请先打开文件。",
       noSubtitles: "暂无字幕。请导入字幕文件，或在时间轴的素材菜单中选择“识别语音…”。",
     },
     // Chinese selects the `other` plural category for every count, so it has no `_one` form.

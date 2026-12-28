@@ -1355,7 +1355,7 @@ describe("application shell localization and status bar formatting", () => {
     expect(instance.t("titleBar.menu.export")).toBe("Export…");
     expect(instance.t("titleBar.action.export")).toBe("Export");
     expect(instance.t("titleBar.exportTooltip.openVideoFirst")).toBe(
-      "Open a video first",
+      "Open a file first",
     );
     expect(instance.t("titleBar.exportTooltip.markSegmentFirst")).toBe(
       "Mark at least one segment first",
@@ -1381,11 +1381,11 @@ describe("application shell localization and status bar formatting", () => {
 
     // PreviewPane
     expect(instance.t("preview.empty.title")).toBe(
-      "Open a video to start marking segments",
+      "Open a file to start marking segments",
     );
     expect(instance.t("preview.empty.openVideo")).toBe("Open…");
     expect(instance.t("preview.empty.dropHint")).toBe(
-      "or drop a video or a project file here",
+      "or drop a video, audio, or project file here",
     );
 
     // TransportBar
@@ -1419,7 +1419,10 @@ describe("application shell localization and status bar formatting", () => {
 
     // Dialog
     expect(instance.t("dialog.videoFilter")).toBe("Video Files");
-    expect(instance.t("dialog.openFilter")).toBe("Videos and QuipClip Projects");
+    expect(instance.t("dialog.openFilter")).toBe(
+      "Videos, Audio Files, and QuipClip Projects",
+    );
+    expect(instance.t("dialog.mediaFilter")).toBe("Video and Audio Files");
 
     // TimelinePanel
     expect(instance.t("timeline.sourceLane")).toBe("Source Media");
@@ -1563,7 +1566,7 @@ describe("application shell localization and status bar formatting", () => {
     expect(instance.t("titleBar.menu.export")).toBe("导出…");
     expect(instance.t("titleBar.action.export")).toBe("导出");
     expect(instance.t("titleBar.exportTooltip.openVideoFirst")).toBe(
-      "请先打开一个视频",
+      "请先打开一个文件",
     );
     expect(instance.t("titleBar.exportTooltip.markSegmentFirst")).toBe(
       "请先标记至少一个片段",
@@ -1588,9 +1591,11 @@ describe("application shell localization and status bar formatting", () => {
     expect(instance.t("window.close")).toBe("关闭");
 
     // PreviewPane
-    expect(instance.t("preview.empty.title")).toBe("打开视频，开始标记片段");
+    expect(instance.t("preview.empty.title")).toBe("打开文件，开始标记片段");
     expect(instance.t("preview.empty.openVideo")).toBe("打开…");
-    expect(instance.t("preview.empty.dropHint")).toBe("或将视频或项目文件拖到这里");
+    expect(instance.t("preview.empty.dropHint")).toBe(
+      "或将视频、音频或项目文件拖到这里",
+    );
 
     // TransportBar
     expect(instance.t("transport.action.undo")).toBe("撤销");
@@ -1617,7 +1622,8 @@ describe("application shell localization and status bar formatting", () => {
 
     // Dialog
     expect(instance.t("dialog.videoFilter")).toBe("视频文件");
-    expect(instance.t("dialog.openFilter")).toBe("视频和 QuipClip 项目");
+    expect(instance.t("dialog.openFilter")).toBe("视频、音频和 QuipClip 项目");
+    expect(instance.t("dialog.mediaFilter")).toBe("视频和音频文件");
 
     // TimelinePanel
     expect(instance.t("timeline.sourceLane")).toBe("源媒体");

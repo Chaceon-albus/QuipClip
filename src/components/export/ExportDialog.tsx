@@ -244,9 +244,9 @@ export interface ExportDialogProps {
   /**
    * Opens the media dialog so the user can import the file again.
    *
-   * Defaults to `openMediaFileDialog` with the filter of videos (ADR 024). The Open action of
-   * the File menu also lists project files (ADR 072), and this dialog does not. Injected so an
-   * error panel never reaches into the media store.
+   * Defaults to `openMediaFileDialog` with the filter of videos and audio files (ADR 024). The Open
+   * action of the File menu also lists project files (ADR 072), and this dialog does not. Injected
+   * so an error panel never reaches into the media store.
    */
   onReimport?: () => void;
 }
@@ -961,10 +961,11 @@ export function ExportDialog({
       return;
     }
     // A file that changed on disk is a new source, so Re-import adds it as a clip (ADR 052).
-    // The dialog takes videos only: a project file typed into it opens no project (ADR 072).
+    // The dialog takes videos and audio files only: a project file typed into it opens no project
+    // (ADR 072).
     void openMediaFileDialog({
-      filterName: t("dialog.videoFilter"),
-      openPaths: quitGuard.requestVideos,
+      filterName: t("dialog.mediaFilter"),
+      openPaths: quitGuard.requestMedia,
     });
   };
 

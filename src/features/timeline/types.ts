@@ -180,7 +180,8 @@ export interface TimelineActions {
    * Inserts clips at junction `index` (ADR 052), with one history entry, and records the timing
    * facts of their sources. A source that the store has already keeps the facts that it has
    * (ADR 072). A segment that crosses the junction is split there first. Refuses an
-   * index out of range, a known clip identifier, and a sequence that `layoutSequence` refuses.
+   * index out of range, a known clip identifier, a sequence with audio sources and videos
+   * (ADR 109), and a sequence that `layoutSequence` refuses.
    * Returns whether it inserted.
    */
   insertClips: (

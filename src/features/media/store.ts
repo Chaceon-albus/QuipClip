@@ -123,6 +123,10 @@ export function createMediaStore(
         const id = getGeneratedSourceId(result);
         const known = id === null ? undefined : get().sources[id];
         const answer: ImportMediaResult = known === undefined ? result : { ...known };
+        const refusal = options.refuse?.(answer) ?? null;
+        if (refusal !== null) {
+          throw refusal;
+        }
         set((state) => ({
           status: "ready",
           media: answer,

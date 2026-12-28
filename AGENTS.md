@@ -5,7 +5,8 @@ several In and Out pairs on one timeline, and exports those segments joined in o
 command-line `ffmpeg` does the export. The application never bundles `ffmpeg`.
 
 The timeline holds one sequence of clips. Each clip places one source, and the clips play
-one after another (ADR 052). Multi-track is out of scope and stays out of scope.
+one after another (ADR 052). Multi-track is out of scope and stays out of scope. A project has
+videos or audio files, not both (ADR 109).
 
 ## Stack
 

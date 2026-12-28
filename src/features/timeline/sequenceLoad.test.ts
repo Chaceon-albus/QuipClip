@@ -43,6 +43,31 @@ const A: Clip = { id: "c1", sourceId: "a" };
 const B: Clip = { id: "c2", sourceId: "b" };
 
 describe("checkSequenceLoad", () => {
+  it("refuses audio sources and videos on one sequence, in each order (ADR 109)", () => {
+    const audio = source("a", { audioOnly: true });
+    const video = source("b");
+    for (const clips of [
+      [A, B],
+      [B, A],
+      [B, { id: "c3", sourceId: "b" }, A],
+    ]) {
+      const last = clips[clips.length - 1];
+      expect(checkSequenceLoad(clips, [audio, video], [])).toEqual({
+        ok: false,
+        problem: {
+          kind: "mixedSourceKinds",
+          clipId: last?.id,
+          sourceId: last?.sourceId,
+        },
+      });
+    }
+    // Only the sources that a clip names count.
+    expect(checkSequenceLoad([A], [audio, video], [])).toEqual({ ok: true });
+    expect(
+      checkSequenceLoad([A, B], [audio, source("b", { audioOnly: true })], []),
+    ).toEqual({ ok: true });
+  });
+
   it("accepts an empty sequence, and a sequence with segments that keep the rules", () => {
     expect(checkSequenceLoad([], [], [])).toEqual({ ok: true });
     // A source that no clip names is allowed.

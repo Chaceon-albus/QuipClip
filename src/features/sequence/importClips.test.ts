@@ -1,4 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import {
+  bindStreamChoiceToMedia,
+  createExportStreamChoiceStore,
+} from "@/features/export/streamChoice";
 import { createMediaStore } from "@/features/media/store";
 import type { ImportMediaResult } from "@/features/media/types";
 import { createTimelineStore } from "@/features/timeline/store";
@@ -27,7 +31,15 @@ function imported(path: string, extent = true): ImportMediaResult {
   } as unknown as ImportMediaResult;
 }
 
-function harness(files: Record<string, ImportMediaResult | Error>) {
+/** The same file with only audio (ADR 109). */
+function audio(path: string): ImportMediaResult {
+  const video = imported(path);
+  return { ...video, probe: { ...video.probe, audioOnly: true } };
+}
+
+function harness(
+  files: Record<string, ImportMediaResult | Error | Promise<ImportMediaResult>>,
+) {
   const media = createMediaStore({
     importMedia: (path) => {
       const file = files[path];
@@ -71,15 +83,97 @@ describe("importClips", () => {
   });
 
   it("tells the timeline the kind of an audio source (ADR 109)", async () => {
-    const video = imported("/a");
-    const audio = { ...video, probe: { ...video.probe, audioOnly: true } };
-    const factsOf = async (file: ImportMediaResult) => {
+    const kindOf = async (file: ImportMediaResult) => {
       const h = harness({ "/a": file });
       const [clip] = await importClips(["/a"], null, h.deps);
       return h.timeline.getState().sequenceSources[clip.sourceId];
     };
-    expect(await factsOf(audio)).toMatchObject({ audioOnly: true });
-    expect(await factsOf(video)).not.toHaveProperty("audioOnly");
+    expect(await kindOf(audio("/a"))).toMatchObject({ audioOnly: true });
+    expect(await kindOf(imported("/a"))).not.toHaveProperty("audioOnly");
+  });
+
+  it("puts audio files and videos into one project in neither order (ADR 109)", async () => {
+    const files = {
+      "/v1": imported("/v1"),
+      "/v2": imported("/v2"),
+      "/a1": audio("/a1"),
+      "/a2": audio("/a2"),
+    };
+    const importInto = async (paths: string[]) => {
+      const h = harness(files);
+      await importClips(paths, null, h.deps);
+      const { clips } = h.timeline.getState();
+      const { sources, error } = h.media.getState();
+      return { paths: clips.map((clip) => sources[clip.sourceId]?.path), error };
+    };
+    // The file of the other kind stays out with an error of its own, and the next files still import.
+    expect(await importInto(["/v1", "/a1", "/v2"])).toMatchObject({
+      paths: ["/v1", "/v2"],
+      error: { code: "audioNextToVideo" },
+    });
+    expect(await importInto(["/a1", "/v1", "/a2"])).toMatchObject({
+      paths: ["/a1", "/a2"],
+      error: { code: "videoNextToAudio" },
+    });
+    expect(await importInto(["/a1", "/a2"])).toEqual({
+      paths: ["/a1", "/a2"],
+      error: null,
+    });
+  });
+
+  it("tests the kind with the clips of the moment when the answer comes (ADR 109)", async () => {
+    /** Imports a video, and then an audio file whose answer waits until `edit` changed the timeline. */
+    const importDuring = async (
+      before: (h: ReturnType<typeof harness>) => void,
+      edit: (h: ReturnType<typeof harness>) => void,
+    ) => {
+      let answer!: (file: ImportMediaResult) => void;
+      const file = new Promise<ImportMediaResult>((resolve) => {
+        answer = resolve;
+      });
+      const h = harness({ "/v": imported("/v"), "/a": file });
+      await importClips(["/v"], null, h.deps);
+      before(h);
+      const running = importClips(["/a"], null, h.deps);
+      await vi.waitFor(() => {
+        expect(h.media.getState().status).toBe("loading");
+      });
+      edit(h);
+      answer(audio("/a"));
+      return { added: await running, code: h.media.getState().error?.code };
+    };
+    const clear = (h: ReturnType<typeof harness>) => {
+      h.timeline.getState().clearTimeline();
+    };
+    const undo = (h: ReturnType<typeof harness>) => {
+      h.timeline.getState().undo();
+    };
+    // The timeline becomes empty, so either kind can go in.
+    expect(await importDuring(() => undefined, clear)).toEqual({
+      added: [{ id: "clip-2", sourceId: expect.any(String) as string }],
+      code: undefined,
+    });
+    // The video comes back.
+    expect(await importDuring(clear, undo)).toEqual({
+      added: [],
+      code: "audioNextToVideo",
+    });
+  });
+
+  it("changes nothing else with a file of the other kind (ADR 109)", async () => {
+    const h = harness({ "/v": imported("/v"), "/a": audio("/a") });
+    const choice = createExportStreamChoiceStore();
+    bindStreamChoiceToMedia(h.media, choice);
+    await importClips(["/v"], null, h.deps);
+    choice.getState().setStream("audio", false);
+    const before = h.media.getState();
+
+    await importClips(["/a"], null, h.deps);
+    const after = h.media.getState();
+    expect(after.error?.code).toBe("audioNextToVideo");
+    expect([after.media, after.sources]).toEqual([before.media, before.sources]);
+    // The next export still has no sound.
+    expect(choice.getState().choice).toEqual({ video: true, audio: false });
   });
 
   it("goes on after a file that fails, and reports the error", async () => {

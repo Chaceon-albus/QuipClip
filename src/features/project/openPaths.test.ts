@@ -2,22 +2,22 @@ import { describe, expect, it } from "vitest";
 import { classifyOpenPaths } from "./openPaths";
 
 describe("classifyOpenPaths (ADR 072, One Open action)", () => {
-  it("gives the videos, as before, when no file is a project file", () => {
-    expect(classifyOpenPaths(["/v/a.mp4", "/v/b.mkv"])).toEqual({
-      kind: "videos",
-      paths: ["/v/a.mp4", "/v/b.mkv"],
+  it("gives the videos and the audio files when no file is a project file", () => {
+    expect(classifyOpenPaths(["/v/a.mp4", "/v/b.mkv", "/v/c.m4a"])).toEqual({
+      kind: "media",
+      paths: ["/v/a.mp4", "/v/b.mkv", "/v/c.m4a"],
     });
   });
 
-  it("keeps each path of a request with no project file, so the import reports a file that is not a video, as before", () => {
+  it("keeps each path of a request with no project file, so the import reports a file of another kind, as before", () => {
     expect(classifyOpenPaths(["/v/notes.txt", "/v/a.mp4"])).toEqual({
-      kind: "videos",
+      kind: "media",
       paths: ["/v/notes.txt", "/v/a.mp4"],
     });
   });
 
-  it("gives an empty request as videos with no path", () => {
-    expect(classifyOpenPaths([])).toEqual({ kind: "videos", paths: [] });
+  it("gives an empty request as media with no path", () => {
+    expect(classifyOpenPaths([])).toEqual({ kind: "media", paths: [] });
   });
 
   it("opens one project file alone", () => {
@@ -52,10 +52,12 @@ describe("classifyOpenPaths (ADR 072, One Open action)", () => {
     });
   });
 
-  it("opens nothing for a project file with a video", () => {
-    expect(classifyOpenPaths(["/p/cut.qcproj", "/v/a.mp4"])).toEqual({
-      kind: "projectNotAlone",
-    });
+  it("opens nothing for a project file with a video or an audio file", () => {
+    for (const other of ["/v/a.mp4", "/v/a.flac"]) {
+      expect(classifyOpenPaths(["/p/cut.qcproj", other])).toEqual({
+        kind: "projectNotAlone",
+      });
+    }
   });
 
   it("opens nothing for two project files", () => {

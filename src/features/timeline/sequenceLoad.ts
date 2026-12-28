@@ -8,9 +8,10 @@
  * the same data.
  *
  * The test applies the rules that the store applies to its own edits: the clips can be laid out
- * with these sources and no length from the web view, the sequence has a virtual axis, and each
- * segment keeps the rules of ADR 052. It also refuses the forms that the store cannot hold: a
- * repeated identifier and a segment name that is not valid (ADR 065).
+ * with these sources and no length from the web view, the sources are of one kind (ADR 109), the
+ * sequence has a virtual axis, and each segment keeps the rules of ADR 052. It also refuses the
+ * forms that the store cannot hold: a repeated identifier and a segment name that is not valid
+ * (ADR 065).
  *
  * It accepts each state that the edits of the store can produce. One such state has a segment
  * that keeps the rules of ADR 052 but has no place on the virtual axis, because a later insert
@@ -23,6 +24,7 @@
 import type { Clip, SequenceSegment } from "@/types/project";
 import { isValidSegmentName } from "./segmentName";
 import {
+  clipOfOtherKind,
   isValidSequenceSegment,
   layoutSequence,
   type SequenceSource,
@@ -39,6 +41,15 @@ export type SequenceLoadProblem =
   /** The clip names a source that is not in the list. */
   | {
       readonly kind: "unknownSource";
+      readonly clipId: string;
+      readonly sourceId: string;
+    }
+  /**
+   * The clip has an audio source and the first clip has a video, or the other way round (ADR 109).
+   * The facts of a document have no kinds, so the test of a document never gives this problem.
+   */
+  | {
+      readonly kind: "mixedSourceKinds";
       readonly clipId: string;
       readonly sourceId: string;
     }
@@ -91,7 +102,7 @@ function clipWithoutExtent(
  * Tests whether the timeline store can take `clips`, `sources` and `segments` as its whole truth,
  * with no length from the web view. The checks run in this order, and the first failure is the
  * result: the identifiers of the sources, the identifiers of the clips, the source of each clip,
- * the layout and the virtual axis, and then each segment in array order.
+ * the kinds of the sources, the layout and the virtual axis, and then each segment in array order.
  *
  * A source that no clip names is allowed. A list with no clip is loadable only with no segment.
  */
@@ -123,6 +134,15 @@ export function checkSequenceLoad(
         sourceId: clip.sourceId,
       });
     }
+  }
+
+  const other = clipOfOtherKind(clips, byId);
+  if (other !== undefined) {
+    return refused({
+      kind: "mixedSourceKinds",
+      clipId: other.id,
+      sourceId: other.sourceId,
+    });
   }
 
   // No length from the web view: the layout of the store reads none after a load either.

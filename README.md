@@ -18,6 +18,7 @@ QuipClip can do these things:
 
 - Open a video, play it, and move one frame forward or back.
 - Put several videos one after another on the timeline.
+- Open audio files, mark segments in them, and export the audio.
 - Preview FLV, MPEG-TS, and MKV files.
 - Mark segments on the presentation timestamps (PTS) of the source videos.
 - Change segments on the timeline. You can drag a segment edge, split a segment, and undo
@@ -45,6 +46,7 @@ QuipClip can do these things:
 
 QuipClip cannot do these things yet:
 
+- Put videos and audio files into one project.
 - Preview AVI or WMV files, or a video in a codec that the system web view cannot decode.
   On Windows, install the HEVC Video Extensions from the Microsoft Store to preview HEVC.
 
@@ -78,7 +80,7 @@ warning at the first start. macOS blocks the first start. To allow it:
 ## ffmpeg
 
 QuipClip does not bundle `ffmpeg`. It needs `ffmpeg` and `ffprobe` in the same folder. It
-cannot open a video without them.
+cannot open a video or an audio file without them.
 
 When QuipClip finds no `ffmpeg`, the FFmpeg tab of Settings shows **Download FFmpeg…**. A
 dialog then shows the version, the source, the license, the size, and the folder. When you
@@ -125,11 +127,21 @@ QuipClip searches for the programs in this order:
 6. Select a preset and the streams.
 7. Click **Export…**, and select where to save the file.
 
-A preset sets the streams that the export dialog selects first: the video and the audio, the
-video only, or the audio only. To change this default, set **Default Streams** in the preset in
-Settings. You can change the streams in the export dialog before you click **Export…**. When you
-turn on a stream that the preset does not export by default, the export uses the settings of the
-preset for that stream. A copy of the source audio uses none of these settings.
+You can also open audio files. QuipClip takes M4A, MP3, WAV, FLAC, AAC, Ogg, Opus, WMA, MKA and
+AIFF files. A project has videos or audio files, not both. The instructions in this file also
+apply to audio files, except those for the picture.
+
+An audio file has no frames. The keys that move one frame move 10 milliseconds in an audio
+file, and the timecode shows milliseconds. QuipClip makes the waveform of an audio file
+automatically. The export writes only audio, into an M4A or an MKA file, and you cannot change
+its streams.
+
+For a video, the preset sets the streams that the export dialog selects first: the video and
+the audio, the video only, or the audio only. To change this default, set **Default Streams**
+in the preset in Settings. You can change the streams in the export dialog before you click
+**Export…**. When you turn on a stream that the preset does not export by default, the export
+uses the settings of the preset for that stream. A copy of the source audio uses none of these
+settings.
 
 The "Gain" row shows when the export writes audio and **Copy audio** is off. To adjust the
 gain of the audio, set **Adjust** to on before you click **Export…**. The switch is at the end
@@ -282,11 +294,12 @@ then replace a file of that name without a question.
 
 The times of **Edited version** are for an export of all segments, with the video and the audio,
 and with the default preset. Another preset, an export of the audio only, or an export of some of the
-segments can have other times. QuipClip does not check the subtitles against a file that you
-exported. If you change the segments, the export order or the default preset, save the subtitles
-again. When a segment starts or ends in the middle of a subtitle, the file has the complete text
-of that subtitle, because QuipClip does not know the time of each word. If less than 0.3 seconds
-of the subtitle are in the segment, the file does not have that subtitle there.
+segments can have other times. For audio files, the times are for an export of the audio. QuipClip
+does not check the subtitles against a file that you exported. If you change the segments, the
+export order or the default preset, save the subtitles again. When a segment starts or ends in the
+middle of a subtitle, the file has the complete text of that subtitle, because QuipClip does not
+know the time of each word. If less than 0.3 seconds of the subtitle are in the segment, the file
+does not have that subtitle there.
 
 To import subtitles, click **Import…** in the subtitle window. Then select an SRT file, or a JSON
 file that QuipClip saved. When the timeline has more than one video, first select the video in the
@@ -325,16 +338,18 @@ file has changes that are not saved. It cannot ask when the Dock of macOS, a log
 of a Windows session ends QuipClip. An autosave can keep the work then.
 
 To open a project, press `Cmd+O` and select the project file, or drop the file on the window.
-The project replaces the timeline. If you select or drop a project file together with a video
-or a second project file, QuipClip opens none of them. QuipClip looks for each video at its
-saved path, and at the place that it had relative to the project file. It checks each video
-against the facts that the project file holds: the size, the modification time, and the timing
-of the video. If QuipClip does not find a video, or the file changed, a dialog lists it. Click
-**Locate…** to select the file. When QuipClip has each video, click **Open**. QuipClip does not
-open a project with a video file that changed, because the segments could then show different
-frames. A video file whose size or modification time changed counts as changed, also when its
-content is the same. An FLV file that a recorder wrote further still opens, with the length
-that the project file holds.
+The project replaces the timeline. A project file opens alone. If you select or drop it with a
+second project file, or with a video or audio file that has a supported extension, QuipClip opens
+nothing. It ignores files with other extensions.
+
+QuipClip looks for each video of the project at its saved path, and at the place that it had
+relative to the project file. It checks each video against the facts that the project file
+holds: the size, the modification time, and the timing of the video. If QuipClip does not find
+a video, or the file changed, a dialog lists it. Click **Locate…** to select the file. When
+QuipClip has each video, click **Open**. QuipClip does not open a project with a video file that
+changed, because the segments could then show different frames. A video file whose size or
+modification time changed counts as changed, also when its content is the same. An FLV file
+that a recorder wrote further still opens, with the length that the project file holds.
 
 If you remove all the videos from the timeline, the project closes. After that, **Save** asks
 for a file name again.
@@ -416,7 +431,7 @@ is the macOS key. On Windows, use `Ctrl`.
 | `Cmd+Shift+Z`        | Redo. On Windows, `Ctrl+Y` also redoes                                           |
 | `=` `-`              | Zoom the timeline in or out                                                      |
 | `\` or `Shift+Z`     | Zoom the timeline to fit                                                         |
-| `Cmd+O` `Cmd+E`      | Open a video or a project, export                                                |
+| `Cmd+O` `Cmd+E`      | Open files or a project, export                                                  |
 | `Cmd+,`              | Open Settings                                                                    |
 
 ## How it works
@@ -424,10 +439,11 @@ is the macOS key. On Windows, use `Ctrl`.
 - The preview plays the file in the system web view. For FLV and MPEG-TS, and on macOS also
   for MKV and for most H.264 MP4 files whose picture size changes, `ffmpeg` copies the range
   that plays into fragmented MP4, and it does not decode the video. The web view then plays
-  it through MediaSource.
-- Every edit point is a presentation timestamp from the source video stream. So an edit
-  point keeps the timing of a variable frame rate, and each source keeps its own
-  timestamps.
+  it through MediaSource. For an audio file, `ffmpeg` decodes the range that plays, and the
+  web view plays the samples through Web Audio.
+- Every edit point is a presentation timestamp from the source video stream, or from the
+  audio stream of an audio file. So an edit point keeps the timing of a variable frame rate,
+  and each source keeps its own timestamps.
 - Segments use half-open `[inPts, outPts)` boundaries. The export cuts each part on the
   source PTS with `trim`. It gives the parts of different sources one frame size, frame
   rate, and audio format, and then joins them in segment order.

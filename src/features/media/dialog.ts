@@ -11,7 +11,7 @@ import { mediaStore } from "./store";
 import { ImportMediaError } from "./types";
 
 /**
- * Sensible video file extensions supported in the file picker.
+ * The video file extensions that the file dialogs and a drop take.
  */
 export const VIDEO_FILE_EXTENSIONS = [
   "mp4",
@@ -25,8 +25,32 @@ export const VIDEO_FILE_EXTENSIONS = [
   "flv",
 ] as const;
 
+/** The audio file extensions that the file dialogs and a drop take (ADR 109). */
+export const AUDIO_FILE_EXTENSIONS = [
+  "m4a",
+  "mp3",
+  "wav",
+  "flac",
+  "aac",
+  "ogg",
+  "opus",
+  "wma",
+  "mka",
+  "aiff",
+  "aif",
+] as const;
+
 /**
- * Reports whether a file path ends in one of `VIDEO_FILE_EXTENSIONS`, in any letter case.
+ * The extensions of the files that can become clips: the videos, then the audio files. The probe,
+ * and not the extension, decides whether a file is an audio source (ADR 109).
+ */
+export const MEDIA_FILE_EXTENSIONS = [
+  ...VIDEO_FILE_EXTENSIONS,
+  ...AUDIO_FILE_EXTENSIONS,
+] as const;
+
+/**
+ * Reports whether a file path ends in one of `MEDIA_FILE_EXTENSIONS`, in any letter case.
  *
  * This is the same test the file dialog filter applies, so a path that other entry points
  * accept, such as a file dropped on the window, is one the dialog would also show.
@@ -37,14 +61,14 @@ export const VIDEO_FILE_EXTENSIONS = [
  *
  * @param path An absolute or relative file path.
  */
-export function hasVideoFileExtension(path: string): boolean {
+export function hasMediaFileExtension(path: string): boolean {
   const name = path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
   const dot = name.lastIndexOf(".");
   if (dot <= 0) {
     return false;
   }
   const extension = name.slice(dot + 1).toLowerCase();
-  return (VIDEO_FILE_EXTENSIONS as readonly string[]).includes(extension);
+  return (MEDIA_FILE_EXTENSIONS as readonly string[]).includes(extension);
 }
 
 /**
@@ -52,11 +76,11 @@ export function hasVideoFileExtension(path: string): boolean {
  */
 export interface OpenMediaFileDialogOptions {
   /**
-   * Localized display label for the video file filter in the native dialog.
+   * Localized display label for the file filter in the native dialog.
    */
   filterName: string;
   /**
-   * The extensions of the filter, with no dot. Defaults to `VIDEO_FILE_EXTENSIONS`. The Open
+   * The extensions of the filter, with no dot. Defaults to `MEDIA_FILE_EXTENSIONS`. The Open
    * action adds the extension of a project file (ADR 072).
    */
   extensions?: readonly string[];
@@ -72,8 +96,8 @@ export interface OpenMediaFileDialogOptions {
   /**
    * Request handler, called once with all the selected files, in the order of the selection.
    * The Open action passes `requestOpen` of the quit guard, so no other request comes between
-   * two files of one dialog (ADR 072, "One Open action"). The dialog that adds a video from the
-   * export dialog passes `requestVideos` (ADR 024). When it is given, `importPath` is not
+   * two files of one dialog (ADR 072, "One Open action"). The dialog that adds a file from the
+   * export dialog passes `requestMedia` (ADR 024). When it is given, `importPath` is not
    * called.
    */
   openPaths?: (paths: readonly string[]) => Promise<unknown>;
@@ -96,10 +120,12 @@ type DialogOutcome =
     };
 
 /**
- * Opens a native file dialog to select one or more video files and imports them (ADR 052).
+ * Opens a native file dialog to select one or more video or audio files and imports them (ADR 052,
+ * ADR 109).
  *
  * Requirements:
- * - Uses @tauri-apps/plugin-dialog open with multiple: true, directory: false, and localized video filter label.
+ * - Uses @tauri-apps/plugin-dialog open with multiple: true, directory: false, and a localized
+ *   filter label.
  * - Cancel is a strict no-op (returns without modifying store or throwing).
  * - Each selected path calls importPath once, one after another, in the order of the selection.
  * - With openPaths, all the selected paths go to one call of openPaths, in the order of the selection.
@@ -133,7 +159,7 @@ export async function openMediaFileDialog(
         filters: [
           {
             name: options.filterName,
-            extensions: [...(options.extensions ?? VIDEO_FILE_EXTENSIONS)],
+            extensions: [...(options.extensions ?? MEDIA_FILE_EXTENSIONS)],
           },
         ],
       });

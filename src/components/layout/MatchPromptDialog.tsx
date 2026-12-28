@@ -39,7 +39,7 @@ const keepOpen = (event: Event) => {
 };
 
 /**
- * The match prompt (ADR 089, "The match at an import"): the autosaves that use the videos of an
+ * The match prompt (ADR 089, "The match at an import"): the autosaves that use the files of an
  * import into an empty timeline, the newest first, with the newest selected. Continue is the
  * primary button, and it has the default focus: the timeline has only the clips of the import, and
  * no segment, so Continue drops no work. Not Now is the cancel button, and Escape is Not Now.

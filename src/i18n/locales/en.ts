@@ -17,8 +17,8 @@ export const en = {
   titleBar: {
     menu: {
       file: "File",
-      // The Open action takes videos and project files (ADR 072). A video joins the timeline,
-      // and a project replaces it.
+      // The Open action takes videos, audio files and project files (ADR 072, ADR 109). A video
+      // or an audio file joins the timeline, and a project replaces it.
       openMedia: "Open…",
       // Save and Save As save the project (ADR 072). Save As has the ellipsis, because it always
       // opens the save dialog.
@@ -46,7 +46,7 @@ export const en = {
     // muted line under "Export". {{duration}} is the total duration of the segments, as a
     // timecode such as "00:01:23:04" or "00:01:23.160".
     exportTooltip: {
-      openVideoFirst: "Open a video first",
+      openVideoFirst: "Open a file first",
       markSegmentFirst: "Mark at least one segment first",
       exportSegments_one: "Export {{count}} segment ({{duration}})",
       exportSegments_other: "Export {{count}} segments ({{duration}})",
@@ -57,6 +57,7 @@ export const en = {
     },
   },
   dialog: {
+    // The file filter of the save dialog for an export with video.
     videoFilter: "Video Files",
     // The file filter of the save dialog for an export of the audio only.
     audioFilter: "Audio Files",
@@ -65,16 +66,20 @@ export const en = {
     pngFilter: "PNG Images",
     // The file filter of the save dialog of a project file (ADR 072).
     projectFilter: "QuipClip Projects",
-    // The one file filter of the dialog of the Open action, which lists the video files and the
-    // project files (ADR 072).
-    openFilter: "Videos and QuipClip Projects",
+    // The one file filter of the dialog of the Open action, which lists the video files, the audio
+    // files and the project files (ADR 072, ADR 109).
+    openFilter: "Videos, Audio Files, and QuipClip Projects",
+    // The file filter of the two open dialogs that take no project file: Locate in the project
+    // dialog, and Re-import in the export dialog.
+    mediaFilter: "Video and Audio Files",
   },
   preview: {
     empty: {
-      title: "Open a video to start marking segments",
-      // The Open action takes videos and project files (ADR 072).
+      title: "Open a file to start marking segments",
+      // The Open action takes videos, audio files and project files (ADR 072, ADR 109).
       openVideo: "Open…",
-      dropHint: "or drop a video or a project file here",
+      // The two lines under this one list the types of the video files and of the audio files.
+      dropHint: "or drop a video, audio, or project file here",
     },
     loading: "Loading media…",
     // Screen reader text only. A polite live region says it once when the buffering spinner
@@ -268,18 +273,19 @@ export const en = {
     },
   },
   fileDrop: {
-    // The drop adds each video file as a clip: where the line shows on the track, or at the end
-    // of the timeline (ADR 052).
-    release_one: "Release to add the video",
-    release_other: "Release to add {{count}} videos",
-    unsupported: "No supported video file",
-    othersIgnored: "QuipClip adds the video files and ignores the other files.",
+    // The drop adds each video file and each audio file as a clip: where the line shows on the
+    // track, or at the end of the timeline (ADR 052, ADR 109).
+    release_one: "Release to add the file",
+    release_other: "Release to add {{count}} files",
+    unsupported: "No supported video or audio file",
+    // The second line of `release` when the drag also carries files with other extensions.
+    othersIgnored: "QuipClip ignores files with unsupported extensions.",
     // A drop of one project file opens that project in place of the timeline (ADR 072).
-    // `projectOthersIgnored` is the second line when the drag also carries files that are no
-    // video and no project file.
+    // `projectOthersIgnored` is the second line when the drag also carries files with unsupported
+    // extensions.
     openProject: "Release to open the project",
     projectOthersIgnored: "QuipClip opens the project and ignores the other files.",
-    // A project file with a video or with another project file: the drop opens nothing.
+    // A project file with a video, an audio file or another project file: the drop opens nothing.
     projectNotAlone: "A project file opens alone",
   },
   // The confirmations before a quit (ADR 027) and before Clear Timeline (ADR 052). Each message
@@ -699,8 +705,14 @@ export const en = {
     // with some mixes of unusual sample rates (ADR 052, ADR 109).
     sourceExtentUnknown:
       "QuipClip cannot place this file next to another clip on the timeline. Either QuipClip could not find the length of the file, or one timeline cannot hold these files together.",
-    // The Open action got a project file together with a video or another project file
-    // (ADR 072).
+    // A project has audio files or videos, not both (ADR 109). The other files of the same Open
+    // action or drop are still added.
+    audioNextToVideo:
+      "This file has only audio, so QuipClip did not add it to a timeline with video clips. A project cannot have both.",
+    videoNextToAudio:
+      "This file has video, so QuipClip did not add it to a timeline with audio clips. A project cannot have both.",
+    // The Open action got a project file together with a video, an audio file or another project
+    // file (ADR 072).
     projectNotAlone:
       "A project file opens alone, so QuipClip opened none of the files.",
     unknown: "An unknown error occurred while importing media.",
@@ -1858,7 +1870,8 @@ export const en = {
       "A project file cannot hold the timeline in its current form, so QuipClip did not save the project.",
     // {{fileName}} is the name of the video file, such as "clip.mp4". The file gave no length,
     // and a project file does not keep the length that the preview found, so it holds such a
-    // video only when it is alone on the timeline (ADR 052).
+    // video only when it is alone on the timeline (ADR 052). An audio file always has a length
+    // (ADR 109).
     clipExtentUnknown:
       "QuipClip could not read the length of “{{fileName}}” from the file. A project file can hold such a video only when it is alone on the timeline, so QuipClip did not save the project.",
     write: {
@@ -1959,8 +1972,9 @@ export const en = {
     // The errors of an open. The keys of `load` are the codes of `ProjectCommandError` of the
     // command that reads the project file that have no fitting message in
     // `projectSaveError.write`. `document` holds the problems of the project file before the
-    // check of its video files. `sequence` holds the problems of the timeline that the video
-    // files give as they read now: a new read can give another length than the project has.
+    // check of its source files. `sequence` holds the problems of the timeline that the source
+    // files give as they read now: a new read can give another length than the project has, and
+    // only a read gives the kinds of the files (`mixedSourceKinds`, ADR 109).
     // `entriesDiffer` and `sequence` also show for the document of an autosave (ADR 089), so they
     // say "the project" and not "the project file".
     error: {
@@ -1997,6 +2011,9 @@ export const en = {
           "The project file has a segment that breaks the rules of the timeline.",
       },
       sequence: {
+        // The files of the project are of both kinds (ADR 109).
+        mixedSourceKinds:
+          "The project has videos and files with only audio. QuipClip cannot open a project that has both.",
         clipExtentUnknown:
           "QuipClip cannot read the length of a source file of the project now, so it cannot place the clips on the timeline.",
         layoutFailed:
@@ -2026,9 +2043,9 @@ export const en = {
       },
     },
   },
-  // The match prompt (ADR 089): after the import of videos into an empty timeline, it lists the
-  // autosaves that use one or more of those videos, the newest first. An autosave can use other
-  // videos too. Each row has the name of the project file of the autosave or `noFile`, then
+  // The match prompt (ADR 089): after the import of files into an empty timeline, it lists the
+  // autosaves that use one or more of those files, the newest first. An autosave can use other
+  // files too. Each row has the name of the project file of the autosave or `noFile`, then
   // `savedAt` and `segments`. {{time}} is the date and the time of the autosave, in the format of
   // the language. `list` is the accessible name of the list. "Continue" opens the selected work.
   // "Not Now" closes the prompt and keeps each autosave.
@@ -2052,10 +2069,10 @@ export const en = {
   // autosaves or when the read failed. `incomplete` is a line under the list when QuipClip read
   // only some autosaves. Each row has the name of the project file of the autosave or `noFile`,
   // then `savedAt`, `segments` and `sources`. {{time}} is the date and the time of the autosave,
-  // in the format of the language. In `sources`, {{count}} is the number of videos, and {{names}}
-  // is the list of their file names in the list format of the language, such as "a.mp4, b.mp4,
-  // and c.mp4". A row with no video has no `sources` line. "Restore" closes the dialog and restores the selected work. "Delete"
-  // asks with `deleteConfirm` first.
+  // in the format of the language. In `sources`, {{count}} is the number of source files, and
+  // {{names}} is the list of their names in the list format of the language, such as "a.mp4,
+  // b.mp4, and c.mp4". A row with no source file has no `sources` line. "Restore" closes the
+  // dialog and restores the selected work. "Delete" asks with `deleteConfirm` first.
   autosaves: {
     title: "Autosaves",
     intro:
@@ -2263,7 +2280,7 @@ export const en = {
     // timeline has a subtitle. It names the button `import` and the item Recognize Speech… of the
     // menu of a clip on the timeline (`timeline.clip.recognizeSpeech`).
     empty: {
-      noVideo: "No video on the timeline. Open a video first.",
+      noVideo: "No clip on the timeline. Open a file first.",
       noSubtitles:
         "No subtitles. Import a file, or choose Recognize Speech… in the menu of a clip on the timeline.",
     },

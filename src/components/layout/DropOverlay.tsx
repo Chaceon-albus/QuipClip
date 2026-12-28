@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next";
-import { FileText, FileVideo } from "lucide-react";
+import { FilePlay, FileText } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { presentDropOverlay } from "./fileDropPresenter";
 import { useFileDropOpen } from "./useFileDropOpen";
@@ -42,7 +42,7 @@ export function DropOverlay() {
   const message =
     view === null ? null : translate(view.message.key, view.message.values);
   const note = view?.note == null ? null : translate(view.note.key, view.note.values);
-  const Icon = view?.icon === "project" ? FileText : FileVideo;
+  const Icon = view?.icon === "project" ? FileText : FilePlay;
 
   return (
     <>

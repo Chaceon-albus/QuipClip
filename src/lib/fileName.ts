@@ -16,7 +16,7 @@ export interface FileNameParts {
  *
  * The input is a base name, not a path. Only the last dot starts the extension, so
  * `a.tar.gz` gives `a.tar` and `.gz`. A dot that is the first character, as in `.gitignore`,
- * does not start an extension. This agrees with `hasVideoFileExtension`. A dot that is the
+ * does not start an extension. This agrees with `hasMediaFileExtension`. A dot that is the
  * last character, as in `clip.`, does not start an extension either, because no characters
  * follow it.
  */

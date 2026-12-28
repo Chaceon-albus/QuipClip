@@ -659,6 +659,44 @@ describe("Media Store", () => {
     });
   });
 
+  describe("refuse (ADR 109)", () => {
+    it("fails with the error of refuse, and keeps the media and the sources", async () => {
+      const kept = createFakeMediaResult("kept.mp4");
+      const other = createFakeMediaResult("other.mp4");
+      const store = createMediaStore({
+        importMedia: (path) => Promise.resolve(path === kept.path ? kept : other),
+      });
+      await store.getState().importPath(kept.path, { refuse: () => null });
+      const before = store.getState();
+      expect(before.media).toBe(kept);
+
+      const error = new ImportMediaError({ code: "audioNextToVideo" });
+      const refuse = vi.fn(() => error);
+      const refused = store.getState().importPath(other.path, { refuse });
+      await expect(refused).resolves.toBeNull();
+      expect(refuse.mock.calls).toEqual([[other]]);
+      expect(store.getState()).toMatchObject({ status: "error", error });
+      expect(store.getState().media).toBe(before.media);
+      expect(store.getState().sources).toBe(before.sources);
+    });
+
+    it("asks refuse nothing for an answer that a later import replaced", async () => {
+      const late = createDeferred<ImportMediaResult>();
+      const importMedia = vi
+        .fn()
+        .mockReturnValueOnce(late.promise)
+        .mockResolvedValueOnce(createFakeMediaResult("newer.mp4"));
+      const store = createMediaStore({ importMedia });
+      const refuse = vi.fn(() => new ImportMediaError({ code: "audioNextToVideo" }));
+      const stale = store.getState().importPath("/media/late.mp4", { refuse });
+      await store.getState().importPath("/media/newer.mp4");
+      late.resolve(createFakeMediaResult("late.mp4"));
+      await expect(stale).resolves.toBeNull();
+      expect(refuse).not.toHaveBeenCalled();
+      expect(store.getState().error).toBeNull();
+    });
+  });
+
   describe("replaceSources (ADR 072)", () => {
     it("holds exactly the given sources, with the media of the first clip", async () => {
       const late = createDeferred<ImportMediaResult>();

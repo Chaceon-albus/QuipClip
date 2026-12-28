@@ -339,6 +339,9 @@ describe("presentOpenError", () => {
     expect(SEQUENCE_REFUSED_MESSAGE_KEYS.invalidSegment).not.toBe(
       DOCUMENT_REFUSED_MESSAGE_KEYS.invalidSegment,
     );
+    expect(SEQUENCE_REFUSED_MESSAGE_KEYS.mixedSourceKinds).toBe(
+      "projectOpen.error.sequence.mixedSourceKinds",
+    );
   });
 
   it("gives each code of read_autosave a message, and the text of the system as the detail", () => {

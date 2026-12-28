@@ -261,6 +261,20 @@ describe("toPersistedSource", () => {
     expect(Object.keys(plain).sort()).toEqual([...PERSISTED_KEYS].sort());
   });
 
+  it("writes no frame rate for an audio source, because its rate is the step of the page (ADR 109)", () => {
+    const video = imported("/media/song.m4a");
+    const step = { n: 100, d: 1 };
+    const probe = { ...video.probe, avgFrameRate: step, rFrameRate: step };
+    const audio = { ...video, probe: { ...probe, audioOnly: true } };
+    const persisted = toPersistedSource("s", audio, undefined);
+    expect(persisted).toEqual({
+      ...toPersistedSource("s", { ...video, probe }, undefined),
+      avgFrameRate: null,
+      rFrameRate: null,
+    });
+    expect(Object.keys(persisted).sort()).toEqual([...PERSISTED_KEYS].sort());
+  });
+
   it("keeps the null facts of a probe", () => {
     const bare = imported("/media/live.ts", {
       probe: {

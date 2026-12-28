@@ -10,6 +10,7 @@
 import { toSequenceSource } from "@/features/media/sequenceSource";
 import { mediaStore, type MediaStore } from "@/features/media/store";
 import { ImportMediaError, type ImportMediaResult } from "@/features/media/types";
+import { clipOfOtherKind } from "@/features/timeline/sequence";
 import { timelineStore, type TimelineStore } from "@/features/timeline/store";
 import type { Clip } from "@/types/project";
 
@@ -53,8 +54,14 @@ export function generateClipId(): string {
 /**
  * Imports `paths` and inserts one clip for each file that imports, from junction `index`, or at
  * the end when `index` is null or past the end. A file that fails to import reports its error in
- * the media store, and the next files still import. A source with no extent next to another clip
- * cannot join the sequence (ADR 052), and reports `sourceExtentUnknown`.
+ * the media store, and the next files still import. Two more kinds of files do not join the
+ * sequence:
+ *
+ * - An audio source next to a video, or a video next to an audio source (ADR 109), reports
+ *   `audioNextToVideo` or `videoNextToAudio`, and the media store does not take it. The test reads the
+ *   clips when the answer of the import comes, because the sequence can change while the file imports.
+ * - A source with no extent next to another clip (ADR 052), or one that gives the sequence a time
+ *   outside the range of a PTS (ADR 002), reports `sourceExtentUnknown`.
  *
  * The request runs as one turn in the line of the imports (`runInImportLine`). When the sequence
  * got a new generation while the request waited, as after the open of a project, the clips go at
@@ -94,6 +101,29 @@ export function runInImportLine<T>(task: () => Promise<T>): Promise<T> {
 
 let queue: Promise<unknown> = Promise.resolve();
 
+/**
+ * The error of a file whose source is not of the kind of the clips that `timeline` has now (ADR 109),
+ * or null for a file that can join them.
+ */
+function kindRefusalOf(
+  file: ImportMediaResult,
+  timeline: TimelineStore,
+): ImportMediaError | null {
+  const source = toSequenceSource(file);
+  if (source === null) {
+    return null;
+  }
+  const { clips, sequenceSources } = timeline.getState();
+  const sources = new Map(Object.entries(sequenceSources)).set(source.id, source);
+  const joined = [...clips, { id: "", sourceId: source.id }];
+  if (clipOfOtherKind(joined, sources) === undefined) {
+    return null;
+  }
+  return new ImportMediaError({
+    code: source.audioOnly === true ? "audioNextToVideo" : "videoNextToAudio",
+  });
+}
+
 async function importClipsNow(
   paths: readonly string[],
   index: number | null,
@@ -115,6 +145,7 @@ async function importClipsNow(
       onAnswer: (answer) => {
         fresh.answer = answer;
       },
+      refuse: (file) => kindRefusalOf(file, timeline),
     });
     if (result === null) {
       failure = media.getState().error ?? failure;
@@ -130,6 +161,7 @@ async function importClipsNow(
     const clip: Clip = { id: generateId(), sourceId: source.id };
     const wasEmpty = state.clips.length === 0;
     if (!state.insertClips(position, [clip], [source])) {
+      // `refuse` tested the kind of the source, so the extent is the reason.
       failure = new ImportMediaError({ code: "sourceExtentUnknown" });
       media.getState().reportError(failure);
       continue;

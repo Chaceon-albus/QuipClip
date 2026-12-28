@@ -26,6 +26,7 @@ import { isValidSegmentName } from "./segmentName";
 import {
   canonicalIn,
   canonicalOut,
+  clipOfOtherKind,
   compareEditPoints,
   givesApproximateExtent,
   insertClips as insertClipsInto,
@@ -662,6 +663,7 @@ export function createTimelineStore(
           return false;
         }
         if (
+          clipOfOtherKind(edited.clips, allSources) !== undefined ||
           layoutSequence(edited.clips, allSources, browserDurationsOf(state)) === null
         ) {
           return false;

@@ -13,7 +13,8 @@ Two requirements shape everything below.
    (ADR 005, ADR 059).
 
 The timeline holds one sequence of clips. Each clip places one source, and the clips play
-one after another (ADR 052). Multi-track is out of scope and stays out of scope.
+one after another (ADR 052). Multi-track is out of scope and stays out of scope. A project can
+also have audio files in place of videos (ADR 109). The section "Audio sources" describes them.
 
 ## Decision records
 
@@ -403,6 +404,31 @@ read puts the audio at the wrong time after a changed AAC configuration, and it 
 recording after a restart of the timestamps. The result goes into a cache of at most 256 MiB in the application cache
 directory, and the Settings window can clear it. One canvas above the segments draws the
 envelope of each clip. See ADR 056.
+
+## Audio sources
+
+See ADR 109.
+
+A project can have audio files in place of videos. All clips of a sequence have sources of one
+kind. The import and the open of a project refuse a mix. The probe decides the kind, and not the
+extension: a file with an audio stream and no pictures is an audio source (`audioOnly`). Its
+preferred audio stream gives the times. The fields with `video` in their names hold the facts of
+that stream, so the edit model and the project file stay as they are.
+
+An audio source has no frames. The page gives it steps of 10 ms
+(`src/features/media/audioSource.ts`). The keys, the marks and the trim use these steps, and the
+timecode shows milliseconds. Several audio clips have no common grid, because each clip starts its
+own steps. `src/features/sequence/audioSteps.ts` finds the steps of such a sequence.
+
+No media element plays an audio source, because the players of the web views go to a wrong place
+in some formats. FFmpeg decodes windows of 20 s to PCM, as preview windows of ADR 046. The page
+plays the PCM with Web Audio (`src/features/playback/audio/`). The player has the interface of a
+media element that the playback store reads. The step cue is the PCM cue of ADR 062, on macOS and
+on Windows.
+
+An export of audio sources has the streams `audioOnly`. The loudness measurement, the recognition
+of speech and `export_piece_starts` use the plan of such an export. The envelope of an audio
+source starts by itself (`src/features/waveform/autoStart.ts`).
 
 ## Export
 
@@ -1145,8 +1171,8 @@ absolute and relative source paths, and it stores the clips of the sequence. Run
 and browser state do not enter the file.
 
 A save is an action of the user (ADR 072). Save is on `Cmd+S` or `Ctrl+S`. Save As… has no
-key. The export presets are in the settings file, and not in the project. One Open action
-takes videos and project files. The open of a project checks each source that a clip names. It
+key. The export presets are in the settings file, and not in the project. One Open action takes
+videos, audio files and project files. The open of a project checks each source that a clip names. It
 compares each candidate file with the revision that the project saved, and it then imports the
 file again. An FLV that grew passes when its saved part did not change (ADR 058), and it opens
 as that part. For each other file that changed, or that QuipClip does not find, the user
@@ -1178,7 +1204,7 @@ removes the entry of the project when that entry is stale, or when the user chos
 the project. The backend has 1 second for these removals.
 
 There is no prompt at the start. After an import into an empty timeline, the match prompt
-offers the entries that have segments and at least one source that matches an imported video. The open of a project file
+offers the entries that have segments and at least one source that matches an imported file. The open of a project file
 offers the newest entry with changes to that version of the file that are not saved. The File
 menu item Autosaves… lists the entries, with Restore and Delete. Each of these excludes the
 entry of the project and the discarded entries.

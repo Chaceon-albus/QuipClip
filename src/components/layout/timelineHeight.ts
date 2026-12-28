@@ -21,9 +21,9 @@ import {
  * The smallest height that the timeline leaves to the preview, in CSS pixels.
  *
  * The preview area is this height less 56px: the padding of the preview and its timecode row.
- * At 256px the 16:9 frame is 200px tall, and the empty state, with its Open button, fits in it
- * without a scroll (about 191px). At the 200px minimum of `PreviewPane` the frame is only
- * 144px tall, and the empty state scrolls.
+ * At 256px the 16:9 frame is 200px tall, and the empty state, with its Open button and without
+ * its icon, fits in it without a scroll (about 180px). At the 200px minimum of `PreviewPane` the
+ * frame is only 144px tall, and the empty state scrolls.
  *
  * The value must not be less than the `min-h-[200px]` of `PreviewPane`. If it were, the flex
  * layout would still keep the preview at its own minimum, because the timeline area can shrink

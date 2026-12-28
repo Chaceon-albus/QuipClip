@@ -13,7 +13,7 @@
  */
 
 import { open as tauriOpen } from "@tauri-apps/plugin-dialog";
-import { VIDEO_FILE_EXTENSIONS } from "@/features/media/dialog";
+import { MEDIA_FILE_EXTENSIONS } from "@/features/media/dialog";
 import type {
   DropContentAnswer,
   DropContentLoss,
@@ -138,7 +138,7 @@ export function reportingSaveStep(
 export interface LocateFileDialogOptions {
   /** The directory that the dialog shows first, or null for a directory of the system. */
   readonly defaultDirectory: string | null;
-  /** The localized label of the filter of videos. */
+  /** The localized label of the filter of videos and audio files. */
   readonly filterName: string;
   /** The open function of the dialog plugin. A test passes a fake. */
   readonly openDialog?: typeof tauriOpen;
@@ -146,7 +146,8 @@ export interface LocateFileDialogOptions {
 
 /**
  * The file dialog of the system for "Locate…" (ADR 072, "The files that the user locates"): one
- * file, with the filter of videos, in the directory of the path that the document has. Answers
+ * file, with the filter of videos and audio files (a document does not tell the kind of a source,
+ * ADR 109), in the directory of the path that the document has. Answers
  * the chosen path, or null when the user cancels. A dialog that fails rejects, and the open step
  * keeps the row as it is.
  *
@@ -164,7 +165,7 @@ export async function openLocateFileDialog(
       ...(options.defaultDirectory === null
         ? {}
         : { defaultPath: options.defaultDirectory }),
-      filters: [{ name: options.filterName, extensions: [...VIDEO_FILE_EXTENSIONS] }],
+      filters: [{ name: options.filterName, extensions: [...MEDIA_FILE_EXTENSIONS] }],
     }),
   );
   return typeof selected === "string" && selected.trim().length > 0 ? selected : null;
@@ -188,7 +189,7 @@ export function createPageOpenStep(
     pickFile: (defaultDirectory) =>
       openLocateFileDialog({
         defaultDirectory,
-        filterName: i18n.t("dialog.videoFilter"),
+        filterName: i18n.t("dialog.mediaFilter"),
       }),
     staleExportOpenStep,
     autosave: autosaveController,

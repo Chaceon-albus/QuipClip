@@ -30,6 +30,7 @@ import {
   type Clip,
   type PersistedSource,
   type Project,
+  type Rational,
   type SequenceSegment,
 } from "@/types/project";
 
@@ -74,6 +75,9 @@ function copySegment(segment: SequenceSegment): SequenceSegment {
  * fingerprint of its import, the facts of the video stream of its probe, and the index of the
  * audio stream that the user chose (ADR 010, ADR 070, ADR 072).
  *
+ * The entry of an audio source has the facts of its time stream in the same fields, and no frame
+ * rate: the rate in the probe is the step of the page (ADR 109).
+ *
  * It lists each field and writes no `relPath`: the backend writes that field at each save. It has
  * `audioStreamIndex` only for a source with an override, and `fingerprint` only for an import that
  * kept one.
@@ -84,6 +88,8 @@ export function toPersistedSource(
   override: AudioStreamOverride | undefined,
 ): PersistedSource {
   const probe = media.probe;
+  const rateOf = (rate: Rational | null): Rational | null =>
+    rate === null || probe.audioOnly === true ? null : { n: rate.n, d: rate.d };
   const persisted: PersistedSource = {
     id,
     path: media.path,
@@ -95,14 +101,8 @@ export function toPersistedSource(
     videoEndPts: probe.videoEndPts,
     videoDurationTicks: probe.videoDurationTicks,
     approximateDurationSeconds: probe.approximateDurationSeconds,
-    avgFrameRate:
-      probe.avgFrameRate === null
-        ? null
-        : { n: probe.avgFrameRate.n, d: probe.avgFrameRate.d },
-    rFrameRate:
-      probe.rFrameRate === null
-        ? null
-        : { n: probe.rFrameRate.n, d: probe.rFrameRate.d },
+    avgFrameRate: rateOf(probe.avgFrameRate),
+    rFrameRate: rateOf(probe.rFrameRate),
     reportedFrameCount: probe.reportedFrameCount,
   };
   if (override !== undefined) {
@@ -229,6 +229,8 @@ export function sequenceSourceOfPersisted(source: PersistedSource): SequenceSour
  * refuses exactly what `loadSequence` of the timeline store would refuse for the same data. When
  * a clip has no extent next to another clip, the problem is `clipExtentUnknown`, with the id of
  * the clip and the id of its source in the document: the save step names the file of that source.
+ * A document does not tell the kind of a source, so only the open step sees a mix of kinds, behind
+ * the check of its files (ADR 109).
  */
 export function checkProjectDocument(project: Project): SequenceLoadCheck {
   return checkSequenceLoad(

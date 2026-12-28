@@ -80,6 +80,21 @@ export type SequencePiece = {
 
 const ZERO: BigIntRational = { n: 0n, d: 1n };
 
+/**
+ * The first clip whose source is not of the kind of the source of the first clip, or undefined when
+ * all sources are of one kind: audio sources, or videos (ADR 109, "One kind of source in a
+ * project").
+ */
+export function clipOfOtherKind(
+  clips: readonly Clip[],
+  sources: SequenceSources,
+): Clip | undefined {
+  const isAudio = (clip: Clip) => sources.get(clip.sourceId)?.audioOnly === true;
+  return clips.find(
+    (clip) => clips[0] !== undefined && isAudio(clip) !== isAudio(clips[0]),
+  );
+}
+
 function isPositiveTimeBase(timeBase: Rational): boolean {
   return (
     Number.isSafeInteger(timeBase.n) &&

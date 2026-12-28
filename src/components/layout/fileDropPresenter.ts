@@ -1,9 +1,10 @@
 /**
  * Pure rules for the files that the user drops on the window (ADR 052, ADR 072).
  *
- * A drop is one request of the Open action (ADR 072, "One Open action"): videos join the
- * sequence, one project file alone opens that project, and a project file with other videos or
- * project files opens nothing.
+ * A drop is one request of the Open action (ADR 072, "One Open action"): videos and audio files
+ * join the sequence, one project file alone opens that project, and a project file with another
+ * such file opens nothing. The drop does not know which files have pictures, so the import, and
+ * not the drop, refuses a file of the other kind (ADR 109).
  *
  * The Tauri web view takes native file drops (`dragDropEnabled`), so the page receives no
  * HTML5 drop event. The hook `useFileDropOpen` forwards each Tauri drag-drop event to
@@ -11,28 +12,31 @@
  * rules need no document, no store and no Tauri runtime, so a test can run them in node.
  */
 
-import { hasVideoFileExtension } from "@/features/media";
+import { hasMediaFileExtension } from "@/features/media";
 import { classifyOpenPaths } from "@/features/project/openPaths";
 
 /** What a set of dropped paths would do if the user released them now. */
 export type DroppedPathsClassification =
   | {
       readonly kind: "open";
-      /** Every dropped path with a supported video extension, in the order of the drop. */
+      /** Every dropped path with a supported extension, in the order of the drop. */
       readonly paths: readonly string[];
-      /** True when the drag also carries paths that are not videos, so those are not added. */
+      /** True when the drag also carries paths of other files, so those are not added. */
       readonly extraIgnored: boolean;
     }
   | {
-      /** One project file and no video: the drop opens that project (ADR 072). */
+      /**
+       * One project file, and no other file with a supported extension: the drop opens that project
+       * (ADR 072).
+       */
       readonly kind: "project";
       readonly path: string;
-      /** True when the drag also carries files that are no video and no project file. */
+      /** True when the drag also carries files of other kinds. */
       readonly extraIgnored: boolean;
     }
   /**
-   * A project file with a video or with another project file: a project file opens alone, so
-   * the drop does nothing (ADR 072).
+   * A project file with a video, an audio file or another project file: a project file opens
+   * alone, so the drop does nothing (ADR 072).
    */
   | { readonly kind: "projectNotAlone" }
   | { readonly kind: "unsupported" };
@@ -60,7 +64,7 @@ export interface FileDropStep {
    */
   readonly openPaths: readonly string[] | null;
   /**
-   * True when the drag or the drop adds videos, so the place of the pointer names a junction of
+   * True when the drag or the drop adds clips, so the place of the pointer names a junction of
    * the sequence (ADR 052). A project file does not use the place of the pointer (ADR 072): no
    * junction mark shows for it, and the request has no index.
    */
@@ -71,9 +75,9 @@ export interface FileDropStep {
  * Chooses what a drop opens (ADR 052, ADR 072).
  *
  * With a project file, the rules of the Open action apply (`classifyOpenPaths`): one project file
- * and no video is `project`, and each other set with a project file is `projectNotAlone`.
- * Otherwise the result is `open` with every path that has a supported video extension, in the
- * order of the drop. The result is `unsupported` when no path has a supported extension, which
+ * and no other file with a supported extension is `project`, and each other set with a project file
+ * is `projectNotAlone`. Otherwise the result is `open` with every path that has a supported
+ * extension, in the order of the drop. The result is `unsupported` when no path has one, which
  * includes a drag with no file paths at all. An empty or blank path is never a candidate.
  *
  * @param paths The dropped paths, in the order the operating system reports them.
@@ -88,13 +92,13 @@ export function classifyDroppedPaths(
   if (request.kind === "projectNotAlone") {
     return { kind: "projectNotAlone" };
   }
-  const videos = paths.filter(
-    (candidate) => candidate.trim().length > 0 && hasVideoFileExtension(candidate),
+  const media = paths.filter(
+    (candidate) => candidate.trim().length > 0 && hasMediaFileExtension(candidate),
   );
-  if (videos.length === 0) {
+  if (media.length === 0) {
     return { kind: "unsupported" };
   }
-  return { kind: "open", paths: videos, extraIgnored: videos.length < paths.length };
+  return { kind: "open", paths: media, extraIgnored: media.length < paths.length };
 }
 
 /**
@@ -104,7 +108,7 @@ export function classifyDroppedPaths(
  * - `over` shows the classification of the last `enter` again. The event carries no paths.
  *   It returns the same object, so a React state setter that receives it does not render.
  * - `leave` hides the overlay.
- * - `drop` hides the overlay and opens the chosen files: the videos, or the one project file.
+ * - `drop` hides the overlay and opens the chosen files: the media files, or the one project file.
  *   It classifies the paths of the drop itself, because those are the paths the user released.
  *   A project file with other files goes to the request with no index, which opens nothing and
  *   shows the message that a project file opens alone.
@@ -188,8 +192,8 @@ export interface DropOverlayView {
   readonly note: DropOverlayMessage | null;
   /** True when a drop opens something now, so the overlay takes the accent colour. */
   readonly accepted: boolean;
-  /** The icon: a video file, or a project file. */
-  readonly icon: "video" | "project";
+  /** The icon: a media file, or a project file. */
+  readonly icon: "media" | "project";
 }
 
 /**
@@ -204,7 +208,7 @@ export function presentDropOverlay(state: DroppedPathsClassification): DropOverl
         message: { key: "fileDrop.release", values: { count: state.paths.length } },
         note: state.extraIgnored ? { key: "fileDrop.othersIgnored" } : null,
         accepted: true,
-        icon: "video",
+        icon: "media",
       };
     case "project":
       return {
@@ -225,7 +229,7 @@ export function presentDropOverlay(state: DroppedPathsClassification): DropOverl
         message: { key: "fileDrop.unsupported" },
         note: null,
         accepted: false,
-        icon: "video",
+        icon: "media",
       };
   }
 }

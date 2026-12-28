@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  hasVideoFileExtension,
+  hasMediaFileExtension,
   openMediaFileDialog,
+  MEDIA_FILE_EXTENSIONS,
   VIDEO_FILE_EXTENSIONS,
 } from "./dialog";
 import { ImportMediaError, type ImportMediaResult } from "./types";
@@ -53,43 +54,52 @@ describe("Media Dialog Orchestration", () => {
       expect(VIDEO_FILE_EXTENSIONS).toContain("mkv");
       expect(VIDEO_FILE_EXTENSIONS).toContain("webm");
     });
+
+    it("takes the audio files of ADR 109 too", () => {
+      expect(new Set(MEDIA_FILE_EXTENSIONS)).toEqual(
+        new Set([
+          ...VIDEO_FILE_EXTENSIONS,
+          ..."m4a mp3 wav flac aac ogg opus wma mka aiff aif".split(" "),
+        ]),
+      );
+    });
   });
 
-  describe("hasVideoFileExtension", () => {
+  describe("hasMediaFileExtension", () => {
     it("accepts every extension of the dialog filter", () => {
-      for (const extension of VIDEO_FILE_EXTENSIONS) {
-        expect(hasVideoFileExtension(`/media/clip.${extension}`)).toBe(true);
+      for (const extension of MEDIA_FILE_EXTENSIONS) {
+        expect(hasMediaFileExtension(`/media/clip.${extension}`)).toBe(true);
       }
     });
 
     it("ignores the letter case of the extension", () => {
-      expect(hasVideoFileExtension("/media/CLIP.MP4")).toBe(true);
-      expect(hasVideoFileExtension("/media/clip.WebM")).toBe(true);
+      expect(hasMediaFileExtension("/media/CLIP.MP4")).toBe(true);
+      expect(hasMediaFileExtension("/media/clip.WebM")).toBe(true);
     });
 
     it("reads the last extension of the name", () => {
-      expect(hasVideoFileExtension("/media/clip.mp4.txt")).toBe(false);
-      expect(hasVideoFileExtension("/media/clip.backup.mov")).toBe(true);
+      expect(hasMediaFileExtension("/media/clip.mp4.txt")).toBe(false);
+      expect(hasMediaFileExtension("/media/clip.backup.mov")).toBe(true);
     });
 
     it("accepts a Windows path", () => {
-      expect(hasVideoFileExtension("C:\\Users\\me\\Videos\\clip.mkv")).toBe(true);
-      expect(hasVideoFileExtension("C:\\Users\\me\\clip.mp4\\notes")).toBe(false);
+      expect(hasMediaFileExtension("C:\\Users\\me\\Videos\\clip.mkv")).toBe(true);
+      expect(hasMediaFileExtension("C:\\Users\\me\\clip.mp4\\notes")).toBe(false);
     });
 
     it("refuses a name with no extension or an unsupported one", () => {
-      expect(hasVideoFileExtension("/media/clip")).toBe(false);
-      expect(hasVideoFileExtension("/media/clip.")).toBe(false);
-      expect(hasVideoFileExtension("/media/clip.txt")).toBe(false);
-      expect(hasVideoFileExtension("")).toBe(false);
+      expect(hasMediaFileExtension("/media/clip")).toBe(false);
+      expect(hasMediaFileExtension("/media/clip.")).toBe(false);
+      expect(hasMediaFileExtension("/media/clip.txt")).toBe(false);
+      expect(hasMediaFileExtension("")).toBe(false);
     });
 
     it("does not read a dot in a directory name as the extension", () => {
-      expect(hasVideoFileExtension("/media/set.mp4/clip")).toBe(false);
+      expect(hasMediaFileExtension("/media/set.mp4/clip")).toBe(false);
     });
 
     it("does not read a leading dot as the extension", () => {
-      expect(hasVideoFileExtension("/media/.mp4")).toBe(false);
+      expect(hasMediaFileExtension("/media/.mp4")).toBe(false);
     });
   });
 
@@ -114,7 +124,7 @@ describe("Media Dialog Orchestration", () => {
         filters: [
           {
             name: "Video Files",
-            extensions: [...VIDEO_FILE_EXTENSIONS],
+            extensions: [...MEDIA_FILE_EXTENSIONS],
           },
         ],
       });
@@ -144,7 +154,7 @@ describe("Media Dialog Orchestration", () => {
         filters: [
           {
             name: "视频文件",
-            extensions: [...VIDEO_FILE_EXTENSIONS],
+            extensions: [...MEDIA_FILE_EXTENSIONS],
           },
         ],
       });

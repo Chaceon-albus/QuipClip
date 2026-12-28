@@ -59,7 +59,7 @@ export function useFileDropOpen(): DroppedPathsClassification | null {
         const step = resolveFileDropEvent(event.payload, dragged, isFileDropBlocked());
         dragged = step.dragged;
         setOverlay(step.overlay);
-        // The junction under the pointer, while the drag of videos is over the track lane
+        // The junction under the pointer, while the drag of clips is over the track lane
         // (ADR 052). A project file does not use the place of the pointer (ADR 072). The
         // position of the event is in physical pixels of the web view.
         const position = "position" in event.payload ? event.payload.position : null;

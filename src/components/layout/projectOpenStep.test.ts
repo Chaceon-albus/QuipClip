@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { VIDEO_FILE_EXTENSIONS } from "@/features/media/dialog";
+import { MEDIA_FILE_EXTENSIONS } from "@/features/media/dialog";
 import { openProjectStore } from "@/features/project/openStep";
 import { isSystemFileDialogOpen, trackSystemFileDialog } from "@/lib/systemFileDialog";
 import type { ProjectSaveError, ProjectSaveResult } from "@/features/project/saveStep";
@@ -129,13 +129,13 @@ describe("reportingSaveStep", () => {
 });
 
 describe("openLocateFileDialog (ADR 072, The files that the user locates)", () => {
-  it("asks for one video file in the directory of the path of the document", async () => {
+  it("asks for one video or audio file in the directory of the path of the document", async () => {
     const openDialog = vi.fn().mockResolvedValue("/new/a.mp4");
 
     await expect(
       openLocateFileDialog({
         defaultDirectory: "/old",
-        filterName: "Video Files",
+        filterName: "Video and Audio Files",
         openDialog,
       }),
     ).resolves.toBe("/new/a.mp4");
@@ -144,7 +144,9 @@ describe("openLocateFileDialog (ADR 072, The files that the user locates)", () =
       multiple: false,
       directory: false,
       defaultPath: "/old",
-      filters: [{ name: "Video Files", extensions: [...VIDEO_FILE_EXTENSIONS] }],
+      filters: [
+        { name: "Video and Audio Files", extensions: [...MEDIA_FILE_EXTENSIONS] },
+      ],
     });
   });
 

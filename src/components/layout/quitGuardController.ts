@@ -6,13 +6,13 @@
  * nothing would be lost, it calls `confirm_quit` at once. Otherwise it opens the quit prompt.
  * When the project has work to lose (ADR 089), that prompt is the save prompt, with Save, Don't
  * Save and Cancel. The Open action and a drop reach `requestOpen` with all the files of one
- * request (ADR 072, "One Open action"). Videos join the sequence as clips, and an import asks
- * nothing, because it replaces nothing (ADR 052). One project file goes to the open step of the
- * page, which asks with the save prompt of the open when the project has work to lose, and with a
- * plain prompt when only subtitles have changes that no file has (ADR 095). A project file with
- * other videos or project files opens nothing, and a message says why. Clear Timeline reaches
- * `requestClear`, which asks first when the project has a file and is modified, or when the
- * sequence has segments.
+ * request (ADR 072, "One Open action"). Videos and audio files join the sequence as clips, and an
+ * import asks nothing, because it replaces nothing (ADR 052). One project file goes to the open
+ * step of the page, which asks with the save prompt of the open when the project has work to lose,
+ * and with a plain prompt when only subtitles have changes that no file has (ADR 095). A project
+ * file with a video, an audio file or another project file opens nothing, and a message says why.
+ * Clear Timeline reaches `requestClear`, which asks first when the project has a file and is
+ * modified, or when the sequence has segments.
  *
  * The prompt is in a store, so the one dialog in `QuitGuardDialog` shows it, and any caller
  * can raise it. The decisions themselves are the pure rules in `quitGuard.ts`.
@@ -289,7 +289,7 @@ export interface QuitGuard {
   subscribe: (listener: () => void) => () => void;
   /**
    * Calls `listener` with the report of each import of a request that can match (ADR 089): the
-   * videos of `requestOpen`, not those of `requestVideos`. The report comes at the end of the turn
+   * files of `requestOpen`, not those of `requestMedia`. The report comes at the end of the turn
    * of the import, in the same step as its last change. Answers the function that removes the
    * listener.
    */
@@ -324,11 +324,10 @@ export interface QuitGuard {
    * - No project file: it imports the files as clips of the sequence (ADR 052), from junction
    *   `index`, or at the end for null or no index. An import replaces nothing, so it asks
    *   nothing.
-   * - One project file and no video: it opens that project with the open step, and the step
-   *   asks first when the project has work to lose, or when subtitles have changes that no file
-   *   has (ADR 095). The index has no effect. The error of a
-   *   save that the save prompt ran shows in the save error dialog. The project dialog shows the
-   *   other errors.
+   * - One project file, and no other file with a supported extension: it opens that project with
+   *   the open step, and the step asks first when the project has work to lose, or when subtitles
+   *   have changes that no file has (ADR 095). The index has no effect. The error of a save that the
+   *   save prompt ran shows in the save error dialog. The project dialog shows the other errors.
    * - Each other set with a project file: it opens nothing, and it reports `projectNotAlone`.
    *
    * Does nothing while a prompt is open, while a flow runs, or after the quit started. The open
@@ -339,12 +338,12 @@ export interface QuitGuard {
     index?: number | null,
   ) => Promise<unknown>;
   /**
-   * The files of the dialog that adds a video from the export dialog (ADR 024): videos only. A
-   * request with a project file opens nothing and imports nothing, and it reports
+   * The files of the dialog that adds a file from the export dialog (ADR 024): videos and audio
+   * files only. A request with a project file opens nothing and imports nothing, and it reports
    * `projectNotAlone`. Otherwise it imports the files at the end of the sequence, as
    * `requestOpen` does. It does nothing in the same cases as `requestOpen`.
    */
-  requestVideos: (paths: readonly string[]) => Promise<unknown>;
+  requestMedia: (paths: readonly string[]) => Promise<unknown>;
   /**
    * Starts the Clear Timeline flow: it clears the timeline, or first asks when the project has a
    * file and is modified, or when the sequence has segments (ADR 052, ADR 072). Does nothing
@@ -1023,8 +1022,8 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
       }
       const request = classifyOpenPaths(typeof paths === "string" ? [paths] : paths);
       switch (request.kind) {
-        case "videos":
-          // ADR 089: the videos of the Open action and of a drop can match.
+        case "media":
+          // ADR 089: the files of the Open action and of a drop can match.
           return importPaths(request.paths, index, reportMatchingImport);
         case "project":
           // A project replaces the sequence, so the place of a drop has no effect.
@@ -1034,15 +1033,15 @@ export function createQuitGuard(dependencies: QuitGuardDependencies = {}): QuitG
       }
     },
 
-    requestVideos: (paths) => {
+    requestMedia: (paths) => {
       if (!isFree()) {
         return Promise.resolve([]);
       }
-      // The dialog lists only videos. A project file typed into it opens nothing.
+      // The dialog lists no project files. A project file typed into it opens nothing.
       if (paths.some((path) => path.trim().length > 0 && hasProjectExtension(path))) {
         return reportNotAlone();
       }
-      // ADR 089: the export dialog does not match its added videos.
+      // ADR 089: the export dialog does not match its added files.
       return importPaths(paths, null, null);
     },
 

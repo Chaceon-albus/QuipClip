@@ -48,6 +48,18 @@ describe("classifyDroppedPaths", () => {
     });
   });
 
+  it("adds an audio file too, also next to a video (ADR 109)", () => {
+    // Only the import knows the kinds, so the import refuses one of the two.
+    expect(classifyDroppedPaths(["/media/a.m4a", "/media/b.mkv"])).toEqual({
+      kind: "open",
+      paths: ["/media/a.m4a", "/media/b.mkv"],
+      extraIgnored: false,
+    });
+    expect(classifyDroppedPaths(["/p/cut.qcproj", "/media/a.wav"])).toEqual({
+      kind: "projectNotAlone",
+    });
+  });
+
   it("adds the videos and reports a path that is not a video", () => {
     expect(classifyDroppedPaths(["/media/notes.txt", "/media/b.webm"])).toEqual({
       kind: "open",
@@ -344,7 +356,7 @@ describe("presentDropOverlay", () => {
       message: { key: "fileDrop.release", values: { count: 2 } },
       note: { key: "fileDrop.othersIgnored" },
       accepted: true,
-      icon: "video",
+      icon: "media",
     });
   });
 
@@ -381,7 +393,7 @@ describe("presentDropOverlay", () => {
       message: { key: "fileDrop.unsupported" },
       note: null,
       accepted: false,
-      icon: "video",
+      icon: "media",
     });
   });
 });

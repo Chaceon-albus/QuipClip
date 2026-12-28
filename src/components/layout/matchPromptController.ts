@@ -1,7 +1,7 @@
 /**
  * The match prompt (ADR 089, "The match at an import").
  *
- * A request of videos (the Open action and a drop) can match when the sequence had no clip at the
+ * A request of files (the Open action and a drop) can match when the sequence had no clip at the
  * start of its turn in the line of the imports. At the end of the import, the match holds when
  * the sequence has only the clips that the request added, in the order of the import, with no
  * segment and no audio override. As in the content of the project (`projectContentOf`), only the

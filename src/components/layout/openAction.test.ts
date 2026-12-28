@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { VIDEO_FILE_EXTENSIONS } from "@/features/media/dialog";
+import { AUDIO_FILE_EXTENSIONS, VIDEO_FILE_EXTENSIONS } from "@/features/media/dialog";
 import { ImportMediaError } from "@/features/media/types";
 import { createOpenAction, OPEN_FILE_EXTENSIONS } from "./openAction";
 
 describe("the Open action (ADR 072, One Open action)", () => {
-  it("lists the videos and the project files in one filter", async () => {
+  it("lists the videos, the audio files and the project files in one filter", async () => {
     const openDialog = vi.fn().mockResolvedValue(null);
     await createOpenAction({
       openDialog,
@@ -12,7 +12,11 @@ describe("the Open action (ADR 072, One Open action)", () => {
       requestOpen: vi.fn(),
     })();
 
-    expect(OPEN_FILE_EXTENSIONS).toEqual([...VIDEO_FILE_EXTENSIONS, "qcproj"]);
+    expect(OPEN_FILE_EXTENSIONS).toEqual([
+      ...VIDEO_FILE_EXTENSIONS,
+      ...AUDIO_FILE_EXTENSIONS,
+      "qcproj",
+    ]);
     expect(openDialog).toHaveBeenCalledWith({
       multiple: true,
       directory: false,
