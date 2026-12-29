@@ -195,6 +195,8 @@ export const SUBTITLE_EDIT_BLOCKS = [
   "tooLong",
   /** The main window takes no edit now, for example while a dialog is open in it. */
   "busy",
+  /** A recognition of the same audio runs. Its end would replace the changed subtitles (ADR 110). */
+  "recognitionRuns",
 ] as const;
 
 export type SubtitleEditBlock = (typeof SUBTITLE_EDIT_BLOCKS)[number];

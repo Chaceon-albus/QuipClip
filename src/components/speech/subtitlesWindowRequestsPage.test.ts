@@ -106,7 +106,7 @@ afterEach(() => {
   mediaStore.setState({ sources: {} });
   audioOverrideStore.getState().replaceOverrides({});
   settingsStore.getState().reset();
-  recognizeSpeechDialogStore.setState({ phase: { kind: "closed" } });
+  recognizeSpeechDialogStore.setState({ open: false, phase: { kind: "idle" } });
   vi.mocked(invoke).mockReset();
 });
 
@@ -153,9 +153,10 @@ describe("an import into the stores of the page", () => {
       language: "en",
       duration: "00:00:10",
       audioKey: testResult(A).audioKey,
+      replacesChanges: false,
       preparing: null,
       progress: null,
-      before: { kind: "open" },
+      before: { kind: "idle" },
     };
     recognizeSpeechDialogStore.setState({ phase: running });
     expect((await serve(IMPORT)).answers).toEqual([

@@ -25,6 +25,7 @@ import {
 } from "./editedVideoRequest";
 import {
   createSaveSubtitlesDialog,
+  isSaveSubtitlesDialogOpen,
   saveSubtitlesDialogStore,
   type SaveSubtitlesDialog,
 } from "./saveSubtitlesDialogController";
@@ -113,4 +114,21 @@ export const saveSubtitlesDialog: SaveSubtitlesDialog = createSaveSubtitlesDialo
   noteExport: (exported) => {
     recognitionResultStore.getState().noteExport(exported);
   },
+});
+
+// A recognition behind the editor can end while the dialog is open, and so can an import of the
+// subtitle window. The new result changes no selection that the dialog can keep (ADR 110).
+recognitionResultStore.subscribe(({ results }, previous) => {
+  if (
+    results === previous.results ||
+    !isSaveSubtitlesDialogOpen(saveSubtitlesDialogStore.getState())
+  ) {
+    return;
+  }
+  const facts = readSubtitledVideoFacts();
+  const edited = readEditedVideoNow();
+  saveSubtitlesDialog.resultsChanged(
+    offerOf({ ...facts, results: previous.results }, edited),
+    offerOf({ ...facts, results }, edited),
+  );
 });

@@ -1,28 +1,10 @@
-import {
-  Fragment,
-  useId,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type FocusEvent,
-  type ReactElement,
-} from "react";
+import { useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
-import {
-  CircleAlert,
-  CircleCheck,
-  CircleSlash,
-  FolderOpen,
-  Loader2,
-  X,
-} from "lucide-react";
+import { FolderOpen, Loader2 } from "lucide-react";
 import { ProgressBar } from "@/components/common/ProgressBar";
 import { revealLabelKey } from "@/components/export/exportFinishedPresenter";
 import { formatRemaining } from "@/components/export/exportProgressPresenter";
-import { Button } from "@/components/ui/button";
-import { Separator } from "@/components/ui/separator";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   exportPanelStore,
@@ -40,8 +22,6 @@ import { cn } from "@/lib/utils";
 import {
   announcementKeyOf,
   batchInputOf,
-  decideFocusRestore,
-  focusInsideAfterBlur,
   formatIndicatorLine,
   liveStopFailureOf,
   presentExportIndicator,
@@ -50,41 +30,16 @@ import {
   type ExportBatchSummary,
   type ExportIndicatorView,
   type ExportResultKind,
-  type IndicatorSlot,
   type IndicatorTranslate,
 } from "./exportIndicatorPresenter";
 import { statusBarItem } from "./statusBarItem";
-
-/**
- * The entry of the indicator and of each new state: a short fade and a 4px rise. Under
- * `prefers-reduced-motion`, the reduced-motion rule in globals.css removes the rise and keeps
- * the fade.
- */
-const ENTRY_CLASS =
-  "animate-in duration-(--motion-base) ease-enter fade-in-0 slide-in-from-bottom-1";
-
-/**
- * The fixed-width slots of the percent and the time estimate. The digits are tabular, so a
- * slot that fits its widest value keeps the progress bar and the separators still while the
- * numbers change. The values are right-aligned, like a column of numbers.
- *
- * `1ch` is the advance of the proportional Geist "0". A tabular Geist digit is 0.91ch, a
- * colon 0.45ch, and the percent sign 1.21ch. The digits, the colon and the percent sign are
- * Latin in both catalogs, so Geist draws them in `zh-CN` too.
- *
- * - The percent stops at 99 while the status is `running` (ADR 025) and during the check of the
- *   audio (ADR 097), so "99%" is the widest value. `Intl.NumberFormat` gives "99%" in `en` and
- *   in `zh-CN`. It is 3.02ch.
- * - The time estimate is "m:ss" below one hour (`formatRemaining`), so "59:59" is the widest
- *   value below one hour. It is 4.07ch. An estimate of one hour or more is wider and widens
- *   the slot. The line then moves once, when the estimate falls below one hour.
- *
- * Each width adds about 0.2ch to the measured value, so rounding does not decide the width.
- */
-const SLOT_CLASS: Record<IndicatorSlot, string> = {
-  percent: "inline-block min-w-[3.25ch] text-right",
-  time: "inline-block min-w-[4.25ch] text-right",
-};
+import {
+  StatusDismissButton,
+  StatusIndicatorFrame,
+  StatusIndicatorLine,
+  StatusResultButton,
+  StatusResultIcon,
+} from "./StatusIndicatorFrame";
 
 /**
  * Status bar export progress and result indicator.
@@ -97,15 +52,12 @@ const SLOT_CLASS: Record<IndicatorSlot, string> = {
  * is a 24px box with a 16px glyph, and an icon inline with text is 14px. The progress item
  * and the result item are `statusBarItem` boxes. The dismiss X and the show-in-folder button
  * of a finished run get the full 24px box but keep the 14px glyph, because they sit next to
- * the result text they act on. Each vertical separator is 16px tall, the height of a 16px
- * glyph. `data-vertical:self-center` replaces the Separator's own `self-stretch`, which puts
- * an item with a fixed height at the top of the row instead of at its centre.
+ * the result text they act on (`StatusResultButton`).
  *
- * Motion: the indicator enters with a fade and a small rise. The content is keyed on the view
- * kind, so a run that ends gives its result its own entry. A finished result also flashes the
- * success tint once. Under `prefers-reduced-motion`, the entry only fades and the flash does
- * not run. When the kind changes while the focus is inside the indicator, the first button of
- * the new content takes the focus, so a keyboard user keeps the place.
+ * Motion: the indicator enters with a fade and a small rise, and a run that ends gives its result
+ * its own entry (`StatusIndicatorFrame`, which also keeps the focus). A finished result also
+ * flashes the success tint once. Under `prefers-reduced-motion`, the entry only fades and the
+ * flash does not run.
  *
  * A `failed` status that the store still tracks shows as an active item, with the line "Stop
  * failed · export continues". A Stop that fails at the IPC layer gives that state, and the
@@ -204,59 +156,6 @@ export function ExportStatusIndicator() {
   const announcedSummary =
     view !== null && view.kind !== "active" ? view.batchSummary : null;
 
-  // The keyed wrapper remounts when the view kind changes, and the focused button goes with
-  // it. The browser then puts the focus on the body, and a keyboard user loses the place.
-  // These refs note whether the focus is inside the wrapper, so the first button of the new
-  // content can take it back.
-  const wrapperRef = useRef<HTMLDivElement>(null);
-  const focusInsideRef = useRef(false);
-  const viewKind = view?.kind ?? null;
-
-  const handleFocusCapture = () => {
-    focusInsideRef.current = true;
-  };
-
-  // `focusInsideAfterBlur` holds the rule. Chromium also fires a blur when React removes the
-  // focused button. That blur does not reach this handler, because React does not dispatch
-  // events during its commit.
-  const handleBlurCapture = (event: FocusEvent<HTMLDivElement>) => {
-    const next = event.relatedTarget;
-    focusInsideRef.current = focusInsideAfterBlur({
-      nextTarget:
-        next instanceof Node
-          ? event.currentTarget.contains(next)
-            ? "inside"
-            : "outside"
-          : "none",
-      documentHasFocus: document.hasFocus(),
-    });
-  };
-
-  useLayoutEffect(() => {
-    const wrapper = wrapperRef.current;
-    const active = document.activeElement;
-    const decision = decideFocusRestore({
-      focusWasInside: focusInsideRef.current,
-      wrapperExists: wrapper !== null,
-      activeElement:
-        active === null || active === document.body
-          ? "none"
-          : wrapper?.contains(active)
-            ? "inside"
-            : "outside",
-    });
-    if (!decision.restore) {
-      focusInsideRef.current = decision.focusInside;
-      return;
-    }
-    const target = wrapper?.querySelector<HTMLElement>("button") ?? null;
-    if (target === null) {
-      focusInsideRef.current = false;
-      return;
-    }
-    target.focus();
-  }, [viewKind]);
-
   return (
     <>
       {/* The result and the summary are two sentences of their own. A space keeps them
@@ -265,39 +164,23 @@ export function ExportStatusIndicator() {
         {announcementKey !== null ? t(announcementKey) : ""}
         {announcedSummary !== null && <> {formatBatchSummary(t, announcedSummary)}</>}
       </span>
-      {view !== null && (
-        <>
-          <div
-            key={view.kind}
-            ref={wrapperRef}
-            className={cn("flex items-center", ENTRY_CLASS)}
-            onFocusCapture={handleFocusCapture}
-            onBlurCapture={handleBlurCapture}
-          >
-            {view.kind === "active" ? (
-              <ActiveExportItem view={view} onShow={show} />
-            ) : (
-              <ExportResultItem
-                kind={view.kind}
-                outputName={view.outputName}
-                batchSummary={view.batchSummary}
-                lastRunFinished={view.lastRunFinished}
-                canDismiss={view.canDismiss}
-                runId={runId}
-                onShow={show}
-                onDismiss={dismiss}
-              />
-            )}
-          </div>
-          <Separator
-            orientation="vertical"
-            className={cn(
-              "mx-1.5 h-4 bg-border data-vertical:self-center",
-              ENTRY_CLASS,
-            )}
-          />
-        </>
-      )}
+      <StatusIndicatorFrame viewKind={view?.kind ?? null}>
+        {view !== null &&
+          (view.kind === "active" ? (
+            <ActiveExportItem view={view} onShow={show} />
+          ) : (
+            <ExportResultItem
+              kind={view.kind}
+              outputName={view.outputName}
+              batchSummary={view.batchSummary}
+              lastRunFinished={view.lastRunFinished}
+              canDismiss={view.canDismiss}
+              runId={runId}
+              onShow={show}
+              onDismiss={dismiss}
+            />
+          ))}
+      </StatusIndicatorFrame>
     </>
   );
 }
@@ -374,17 +257,7 @@ function ActiveExportItem({ view, onShow }: { view: ActiveView; onShow: () => vo
             flowing={progress.phase !== "canceling"}
             aria-hidden
           />
-          <span className="whitespace-nowrap tabular-nums">
-            {line.parts.map((part, index) =>
-              part.kind === "text" ? (
-                <Fragment key={index}>{part.text}</Fragment>
-              ) : (
-                <span key={index} className={SLOT_CLASS[part.slot]}>
-                  {line.slotText[part.slot]}
-                </span>
-              ),
-            )}
-          </span>
+          <StatusIndicatorLine parts={line.parts} slotText={line.slotText} />
           {view.queuedCount > 0 && (
             <span id={queuedId} className={cn(SECONDARY_TEXT_CLASS, "tabular-nums")}>
               {t("statusBar.export.queued", { count: view.queuedCount })}
@@ -418,24 +291,6 @@ function ActiveExportItem({ view, onShow }: { view: ActiveView; onShow: () => vo
     </Tooltip>
   );
 }
-
-const RESULT_ICON: Record<ExportResultKind, ReactElement> = {
-  finished: <CircleCheck aria-hidden="true" className="size-3.5 text-success" />,
-  failed: <CircleAlert aria-hidden="true" className="size-3.5 text-destructive" />,
-  canceled: (
-    <CircleSlash
-      aria-hidden="true"
-      className="size-3.5 text-muted-foreground transition-colors window-inactive:text-muted-foreground-inactive"
-    />
-  ),
-};
-
-/**
- * The quieter colour of a chrome icon button of the result while the window does not have the
- * focus, as every other icon of the status bar takes it. An icon needs 3:1, and the inactive
- * colour keeps 3.98:1 also on the success flash.
- */
-const INACTIVE_ICON_BUTTON_CLASS = "window-inactive:text-muted-foreground-inactive";
 
 /** The result of a run that ended behind the editor, with Show and Dismiss (ADR 029). */
 function ExportResultItem({
@@ -504,7 +359,7 @@ function ExportResultItem({
                 "animate-success-flash-text motion-reduce:animate-none",
             )}
           >
-            {RESULT_ICON[kind]}
+            <StatusResultIcon tone={kind === "canceled" ? "stopped" : kind} />
             {/* The space between the result and the summary is text, so the accessible
                 name of the button keeps the two sentences apart. */}
             <span className="whitespace-nowrap">
@@ -530,46 +385,28 @@ function ExportResultItem({
         </TooltipContent>
       </Tooltip>
       {canReveal && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              variant="chrome"
-              size="icon-xs"
-              className={INACTIVE_ICON_BUTTON_CLASS}
-              aria-label={revealLabel}
-              aria-busy={revealBusy || undefined}
-              onClick={() => void handleReveal()}
-            >
-              {revealBusy ? (
-                <Loader2
-                  aria-hidden="true"
-                  className="size-3.5 animate-spin motion-reduce:animate-none"
-                />
-              ) : (
-                <FolderOpen className="size-3.5" />
-              )}
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>{revealLabel}</TooltipContent>
-        </Tooltip>
+        <StatusResultButton
+          label={revealLabel}
+          busy={revealBusy}
+          onClick={() => void handleReveal()}
+        >
+          {revealBusy ? (
+            <Loader2
+              aria-hidden="true"
+              className="size-3.5 animate-spin motion-reduce:animate-none"
+            />
+          ) : (
+            <FolderOpen className="size-3.5" />
+          )}
+        </StatusResultButton>
       )}
       {/* No dismissal while the run is live: the reset would drop the only record of a run
           that the backend still encodes. */}
       {canDismiss && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              variant="chrome"
-              size="icon-xs"
-              className={INACTIVE_ICON_BUTTON_CLASS}
-              aria-label={t("statusBar.export.dismiss")}
-              onClick={onDismiss}
-            >
-              <X className="size-3.5" />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>{t("statusBar.export.dismiss")}</TooltipContent>
-        </Tooltip>
+        <StatusDismissButton
+          label={t("statusBar.export.dismiss")}
+          onDismiss={onDismiss}
+        />
       )}
     </div>
   );

@@ -13,6 +13,8 @@
  *   export can be large, so the second one is a short failure.
  * - A dialog, a menu or a file dialog of the main window does not stop an export or an import, as it
  *   stops a jump. It stops an edit, whose answer is then `busy` (`takesEdit`).
+ * - A recognition that runs stops an import and an edit of the subtitles of the same audio, with the
+ *   answer `recognitionRuns` (ADR 110).
  * - Two requests have no order. Each one reads the stores at its own time.
  *
  * An export makes its cues with the functions of Save Subtitles (`saveSubtitlesModel.ts`). For Edited
@@ -303,6 +305,10 @@ export function createSubtitlesWindowRequests({
         // The subtitles have that text, and no step goes into the history.
         return { kind: "edited", revision: sendList() };
       case "edited":
+        // The end of the recognition would replace the subtitles, and the change with them (ADR 110).
+        if (readRecognizedAudio() === before.audioKey) {
+          return { kind: "recognitionRuns" };
+        }
         return results.getState().edit(before, edit.result)
           ? { kind: "edited", revision: sendList() }
           : { kind: "gone" };

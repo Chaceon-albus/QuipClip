@@ -27,6 +27,7 @@ import {
   selectFfmpegState,
 } from "./ffmpegStatusPresenter";
 import { ExportStatusIndicator } from "./ExportStatusIndicator";
+import { RecognitionStatusIndicator } from "./RecognitionStatusIndicator";
 import {
   presentPlaybackHint,
   selectCalibrationStatus,
@@ -37,7 +38,7 @@ import {
 import { presentSourceInfo } from "./sourceInfoPresenter";
 import { statusBarItem } from "./statusBarItem";
 
-/** A 16px tall vertical rule between two status bar items, like the export indicator's. */
+/** A 16px tall vertical rule between two status bar items, like that of a task indicator. */
 const itemSeparatorClass = "h-4 bg-border data-vertical:self-center";
 
 export function StatusBar() {
@@ -151,8 +152,8 @@ export function StatusBar() {
   //   Split are unavailable. The group takes the free width. The source item keeps its full
   //   width, and the chip can shrink: when the group is too narrow, its text ends in an
   //   ellipsis before the group clips anything.
-  // - Right group: the application services. FFmpeg, the export indicator, and the settings
-  //   button. The group never shrinks.
+  // - Right group: the application services. FFmpeg, the indicators of the export and of the speech
+  //   recognition (ADR 110), and the settings button. The group never shrinks.
   //
   // A vertical separator divides two items. A middle dot only joins two values inside one
   // item, such as `1920 × 1080 · 29.97 fps`.
@@ -267,7 +268,7 @@ export function StatusBar() {
         )}
       </div>
 
-      {/* Right: FFmpeg, the export indicator, and the Settings button */}
+      {/* Right: FFmpeg, the two task indicators, and the Settings button */}
       <div className="flex shrink-0 items-center">
         {/*
          * The FFmpeg item opens Settings on its FFmpeg tab, which shows the complete status
@@ -330,11 +331,12 @@ export function StatusBar() {
         />
 
         <ExportStatusIndicator />
+        <RecognitionStatusIndicator />
         {/*
          * Status bar sizing rule: a standalone icon button is a 24px box with a 16px glyph,
          * and an icon inline with text is 14px. The 24px controls fit the 28px bar without
          * making it taller. The chrome variant gives hover the chrome accent in both themes,
-         * like the export indicator next to this button, and an inset focus ring, because the
+         * like the task indicators next to this button, and an inset focus ring, because the
          * bar sits against the window edge.
          *
          * The button opens the Settings window, or brings it forward. The window is not a

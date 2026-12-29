@@ -4,7 +4,7 @@
 - Date: 2026-12-21
 - Deciders: capric98
 - Amends: ADR 002, ADR 026, ADR 038, ADR 052, ADR 074, ADR 082, ADR 084, ADR 085
-- Amended by: ADR 092, ADR 094, ADR 095, ADR 096, ADR 109
+- Amended by: ADR 092, ADR 094, ADR 095, ADR 096, ADR 109, ADR 110
 
 ## Context
 
@@ -143,7 +143,8 @@ file", because a source can be an audio file. This record and the code keep the 
 
 Until the user selects a choice, the dialog selects Edited video when it is enabled, and Original
 video otherwise. So the end of the read of the settings can change the selection. When the choice
-of the user becomes disabled, the dialog selects by the same rule again. The button Save
+of the user becomes disabled, the dialog selects by the same rule again. (Changed on 2026-12-29:
+a change of the results does not change a selection that stays enabled, ADR 110.) The button Save
 Subtitles… at the end of a recognition closes that dialog and opens this one, with the recognized
 video selected in the list. **Save** opens the save dialog of the system through `save_subtitles`,
 which does not change. After a save, the dialog closes. After a failure, the dialog stays open and

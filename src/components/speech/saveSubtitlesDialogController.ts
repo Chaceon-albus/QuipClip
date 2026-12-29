@@ -12,6 +12,12 @@
  * `selectedFormOf` gives that one from the choice and from what the page can save at that moment.
  * So the end of the read of the settings can change the selection.
  *
+ * A change of the results of the page cannot, for example the end of a recognition behind the editor
+ * (ADR 110). When the selected form would change, the store keeps that form as if the user chose it
+ * (`resultsChanged`), so the dialog selects the other form only while that one is disabled. The start
+ * of a save does the same, because the results can change during the save. The store also keeps the
+ * video of the open.
+ *
  * Save runs these steps:
  *
  * 1. It does nothing while a save runs, so a second click starts no second save. It also does
@@ -73,13 +79,19 @@ export type SaveSubtitlesPhase =
   | { readonly kind: "closed" }
   | {
       readonly kind: "open";
-      /** The form that the user chose, or null before a choice (`selectedFormOf`). */
+      /**
+       * The form that the user chose, or that the dialog keeps after a change of the results or a save.
+       * Null before that (`selectedFormOf`).
+       */
       readonly form: SubtitleForm | null;
       /**
-       * The source that the user chose in the list, or that the end of a recognition gave. Null
-       * selects the first video (`selectedVideoOf`).
+       * The source that the user chose in the list, that the end of a recognition gave, or that was the
+       * first one at the open. A recognition behind the editor can end while the dialog is open, and
+       * give another first video (ADR 110). The selection stays then.
        */
-      readonly sourceId: string | null;
+      readonly sourceId: string;
+      /** True when the end of a recognition opened the dialog with its source. */
+      readonly fromRecognition: boolean;
       /** The step of the save that runs, or null. */
       readonly saving: SaveSubtitlesStep | null;
       /** The failure of the last save, or null. */
@@ -143,6 +155,15 @@ export interface SaveSubtitlesDialog {
    * such video.
    */
   readonly open: (sourceId?: string) => void;
+  /**
+   * Takes a change of the results of the page: `before` and `after` are what the page can save on its
+   * two sides. The selected form stays selected while `after` has it enabled. Nothing while a save
+   * runs, because the store keeps the form of the save.
+   */
+  readonly resultsChanged: (
+    before: SaveSubtitlesOffer,
+    after: SaveSubtitlesOffer,
+  ) => void;
   /** Chooses `form`. Nothing while a save runs. */
   readonly chooseForm: (form: SubtitleForm) => void;
   /**
@@ -248,12 +269,13 @@ export function createSaveSubtitlesDialog(
   };
 
   const save = async (): Promise<void> => {
-    const phase = idlePhase();
-    if (phase === null) {
+    const idle = idlePhase();
+    if (idle === null) {
       return;
     }
     const offer = dependencies.readOffer();
-    switch (selectedFormOf(phase.form, offer)) {
+    const phase: OpenPhase = { ...idle, form: selectedFormOf(idle.form, offer) };
+    switch (phase.form) {
       case "editedVideo":
         if (offer.editedVideo.kind === "ready") {
           await saveEditedVideo(phase, offer.editedVideo);
@@ -285,11 +307,11 @@ export function createSaveSubtitlesDialog(
   return {
     store,
     open: (sourceId) => {
-      if (
-        !dependencies.isSupported() ||
-        isSaveSubtitlesDialogOpen(store.getState()) ||
-        selectedVideoOf(dependencies.readOffer().videos, sourceId ?? null) === null
-      ) {
+      if (!dependencies.isSupported() || isSaveSubtitlesDialogOpen(store.getState())) {
+        return;
+      }
+      const video = selectedVideoOf(dependencies.readOffer().videos, sourceId ?? null);
+      if (video === null) {
         return;
       }
       dependencies.loadSettings();
@@ -297,11 +319,22 @@ export function createSaveSubtitlesDialog(
         phase: {
           kind: "open",
           form: null,
-          sourceId: sourceId ?? null,
+          sourceId: video.sourceId,
+          fromRecognition: sourceId !== undefined,
           saving: null,
           failure: null,
         },
       });
+    },
+    resultsChanged: (before, after) => {
+      const phase = idlePhase();
+      if (phase === null) {
+        return;
+      }
+      const form = selectedFormOf(phase.form, before);
+      if (form !== selectedFormOf(phase.form, after)) {
+        choose({ form });
+      }
     },
     chooseForm: (form) => {
       choose({ form });

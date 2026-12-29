@@ -4,7 +4,7 @@
 - Date: 2026-09-23
 - Deciders: capric98
 - Amends: ADR 017
-- Amended by: ADR 038, ADR 049, ADR 052, ADR 072, ADR 073, ADR 089, ADR 095
+- Amended by: ADR 038, ADR 049, ADR 052, ADR 072, ADR 073, ADR 089, ADR 095, ADR 110
 
 ## Context
 
@@ -41,6 +41,8 @@ preset draft to the main window, and the quit guard reads that mirror. The quit 
 main window forward. Closing the Settings window with a draft asks in that window.
 
 (Changed on 2026-12-23.) The list gains the changes of subtitles that no file has (ADR 095).
+
+(Changed on 2026-12-29.) The list gains a speech recognition that runs (ADR 110).
 
 When nothing would be lost, the close or the quit continues at once, with no dialog.
 

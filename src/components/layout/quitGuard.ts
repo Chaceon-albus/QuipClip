@@ -3,7 +3,8 @@
  * ADR 072, ADR 089), and the text of the prompt of the open of a project (ADR 072, ADR 095).
  *
  * A quit loses the work to lose of the project (ADR 089), the changes of subtitles that no file has
- * (ADR 095), a live export, the exports that wait in the queue, and an unsaved preset draft. The
+ * (ADR 095), a live export, the exports that wait in the queue, a speech recognition that runs
+ * (ADR 110), and an unsaved preset draft. The
  * pending In point is not a loss of the quit (ADR 089). When the project has work to lose, the quit
  * dialog is the save prompt of ADR 072: it names the file of the project, or it says that the
  * project has no file, and it has Save, Don't Save and Cancel. Otherwise the quit dialog is the
@@ -80,6 +81,8 @@ export interface QuitGuardInput {
   readonly unsavedPresetName: string | null;
   /** The exports that a quit drops before they start (`countQueuedExports`). */
   readonly queuedExports: number;
+  /** The number of the speech recognition that runs, or null (`runningRecognitionJob`). */
+  readonly recognitionJob: number | null;
 }
 
 /** The work of the project that a quit or an open would lose (ADR 072, ADR 089). */
@@ -160,6 +163,11 @@ export interface QuitLoss {
    * exit then cancels that run, which is still lost work.
    */
   readonly queuedExports: number;
+  /**
+   * The number of the speech recognition that runs, or null (ADR 110). The exit cancels it. A
+   * recognition that the page already canceled is no loss.
+   */
+  readonly recognitionJob: number | null;
   /** The name of the preset draft with unsaved edits, or null. */
   readonly unsavedPreset: string | null;
 }
@@ -276,7 +284,8 @@ function quitProjectLossCause(
  * Decides whether a quit asks first, and what it would lose.
  *
  * The quit asks when the project has work to lose (ADR 089), or for subtitles with changes that no
- * file has (ADR 095), a live export, one or more queued exports, or an unsaved preset draft.
+ * file has (ADR 095), a live export, one or more queued exports, a speech recognition that runs
+ * (ADR 110), or an unsaved preset draft.
  * Otherwise it continues at once. A pending In point is not a loss of the quit (ADR 089).
  *
  * @param facts The result of the autosave test and of the wait for a trim of this read.
@@ -301,6 +310,7 @@ export function decideQuit(input: QuitGuardInput, facts: QuitReadFacts): QuitDec
       tracking: input.exportTracking,
     }),
     queuedExports: input.queuedExports,
+    recognitionJob: input.recognitionJob,
     unsavedPreset: input.unsavedPresetName,
   };
   const ask =
@@ -308,6 +318,7 @@ export function decideQuit(input: QuitGuardInput, facts: QuitReadFacts): QuitDec
     loss.subtitles.videos > 0 ||
     loss.exportActive ||
     loss.queuedExports > 0 ||
+    loss.recognitionJob !== null ||
     loss.unsavedPreset !== null;
   return { ask, loss };
 }
@@ -330,6 +341,8 @@ export function decideQuit(input: QuitGuardInput, facts: QuitReadFacts): QuitDec
  *   the same text or deleted (`areSubtitlesListed`).
  * - The live export is covered when the dialog listed it.
  * - The queued exports are covered when their number is not larger than the listed number.
+ * - The speech recognition is covered when the dialog listed the same one. The user can start another
+ *   one while the save of a save prompt runs.
  * - The preset draft is covered when no draft holds edits, or the draft has the listed name.
  */
 export function isLossListed(next: QuitLoss, listed: QuitLoss): boolean {
@@ -338,6 +351,7 @@ export function isLossListed(next: QuitLoss, listed: QuitLoss): boolean {
     areSubtitlesListed(next.subtitles, listed.subtitles) &&
     (!next.exportActive || listed.exportActive) &&
     next.queuedExports <= listed.queuedExports &&
+    (next.recognitionJob === null || next.recognitionJob === listed.recognitionJob) &&
     (next.unsavedPreset === null || next.unsavedPreset === listed.unsavedPreset)
   );
 }
@@ -422,6 +436,9 @@ function otherLossLines(loss: QuitLoss): QuitGuardMessage[] {
   }
   if (loss.queuedExports > 0) {
     lines.push({ key: "quitGuard.loss.queued", values: { count: loss.queuedExports } });
+  }
+  if (loss.recognitionJob !== null) {
+    lines.push({ key: "quitGuard.loss.recognition" });
   }
   if (loss.unsavedPreset !== null) {
     // A new preset can have no name yet. Empty quotation marks would read as a fault.

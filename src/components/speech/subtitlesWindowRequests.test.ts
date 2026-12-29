@@ -846,6 +846,25 @@ describe("an edit (ADR 095)", () => {
     expect(await h.ask(h.request)).toEqual({ kind: "edited", revision: 11 });
   });
 
+  it("changes nothing while a recognition of the same audio runs, whose end would replace the change (ADR 110)", async () => {
+    const h = editing();
+    h.setRecognized(h.before.audioKey);
+    for (const change of [{}, { text: null }]) {
+      expect(await h.ask({ ...h.request, ...change })).toEqual({
+        kind: "recognitionRuns",
+      });
+    }
+    expect(h.stored()).toBe(h.before);
+    // The other reasons come first, and a text that changes nothing needs no refusal.
+    expect(await h.ask({ ...h.request, startMs: 1001 })).toEqual({ kind: "gone" });
+    expect(await h.ask({ ...h.request, text: "one" })).toEqual({
+      kind: "edited",
+      revision: 11,
+    });
+    h.setRecognized("another audio");
+    expect(await h.ask(h.request)).toEqual({ kind: "edited", revision: 12 });
+  });
+
   it("gets the same answer again after a call that failed", async () => {
     const h = editing();
     h.outcomes.push(FAILED_CALL);

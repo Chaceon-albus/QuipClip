@@ -1,33 +1,39 @@
 /**
  * The Recognize Speech dialog (ADR 085, "Recognize Speech…", and ADR 091, "The recognition of one
- * video"): one store, and one controller that alone writes it.
+ * video") and the recognition that it starts, which can run behind the editor (ADR 110): one store,
+ * and one controller that alone writes it.
+ *
+ * # The dialog and the recognition
+ *
+ * `open` says whether the dialog shows, and `phase` says how the recognition is. A close hides the
+ * dialog, and a recognition that runs continues. The status bar shows it then
+ * (`RecognitionStatusIndicator`), and also its outcome, until the user opens the dialog and closes it
+ * or dismisses the outcome.
  *
  * # The video
  *
  * The open of the dialog fixes the source whose video the dialog recognizes (`target`). Each
- * recognition of the dialog reads that one video. The target stays after a close, so the dialog
- * keeps its text during its close animation, and the next open replaces it.
+ * recognition of the dialog reads that one video. One recognition runs at a time, so an open while
+ * one runs, also for another source, shows that recognition and keeps its target. The target stays
+ * after a close, so the dialog keeps its text during its close animation.
  *
  * # The phases
  *
- * - `closed`: the dialog does not show.
- * - `open`: the dialog shows what it can do now, and no outcome. It is the phase after the open,
- *   and the phase to which a job that started in it goes back after a `canceled` end, or after
- *   Cancel, also when the canceled job then finishes or its start is refused. What it can do is not
- *   part of the phase: the view and `recognize` read it from the stores each time
+ * - `idle`: no recognition runs, and no outcome waits. An open dialog shows what it can do now. That is
+ *   not part of the phase: the view and `recognize` read it from the stores each time
  *   (`admitRecognition`), so the dialog says why it offers no Recognize (`blocked`), or shows the
  *   engine and the languages (`ready`). It follows each change of the state of the engines and of
  *   the engine preference.
  * - `running`: a recognition runs. The phase holds the identity of the job, the engine, the
  *   language, the duration of the video and the key of its audio that Recognize fixed, the last
- *   progress, and the phase before the start. An import of subtitles for the same audio is refused
- *   in this phase (ADR 094, `recognizedAudioNow`).
- * - `canceling`: the user canceled the job, and the page waits for its end. Rust frees the slot
- *   of the recognitions before it sends the end, so a Recognize before the end could be refused
- *   with `busy`. The dialog shows that it cancels, and Recognize is not enabled.
- * - `ended`: the phase `open` with the outcome of the last recognition, as it was at its end: the
- *   count of the cues, `discarded`, or an error. The dialog offers Recognize again when the
- *   admission allows it, as in `open`. The outcome stays as it was.
+ *   progress, and the phase before the start. An import and an edit of the subtitles of the same audio
+ *   are refused in this phase (ADR 094, ADR 110, `recognizedAudioNow`).
+ * - `canceling`: the page asked for the cancel of the job, and it waits for the end of the job or for
+ *   the refusal of its start. `cause` says why (`RecognitionStopCause`). Rust frees the slot of the
+ *   recognitions before it sends the end, so a Recognize before the end could be refused with `busy`.
+ *   Recognize is not enabled. The wait has a limit (`CANCEL_END_WAIT_MS`).
+ * - `ended`: the outcome of the last recognition, as it was at its end: the count of the cues,
+ *   `discarded` after a removal, or an error.
  *
  * # The events
  *
@@ -40,8 +46,7 @@
  * - The end `finished`: the page builds the result, and stores it unless one of the events that
  *   remove all results came after the start (`keep` with the count of the removals at the start).
  *   The result has the key of the request, also when the audio track of the source changed after
- *   the start. The phase becomes `ended` with the count of the cues, or with `discarded` when the
- *   result was not stored.
+ *   the start. The phase becomes `ended` with the count of the cues.
  * - The end `failed`, and a refusal of the start: the phase becomes `ended` with the error, and
  *   with the engine and the language that Recognize fixed for the job. A change of the engine
  *   choice during the job does not change them. For `engineUnavailable`, the controller also
@@ -50,12 +55,19 @@
  * - Cancel: the controller cancels the job, and the phase becomes `canceling`. The end of the job,
  *   with any status, then takes the phase back to the phase before the start, and the page does
  *   not store a result of it, as the client asks. A refusal of the start does the same, because a
- *   refused start gets no end, and it shows no error. A refusal with `engineUnavailable` still
+ *   refused start gets no end, and it shows no error. So does the end of the wait. A refusal with `engineUnavailable` still
  *   requests the read of the state of the engines first. (A start reply of the wrong shape gets
  *   both a refusal and an end: see below.)
- * - A close (Escape, the close button of the dialog, or Close in the footer): it cancels a job
- *   that runs, and the phase becomes `closed`. A reply of the start that comes after it, a
- *   progress and an end do nothing to the phase.
+ * - A removal of all results (the open of a project file, the Continue of an autosave entry, or Clear
+ *   Timeline) while a job runs: the page could not store its result, so the controller cancels the job.
+ *   The end of the wait then gives the outcome `discarded`. A removal while an outcome waits behind the
+ *   editor drops that outcome.
+ * - An Undo or a Redo that gives the audio of the job a result with changes that no file has, when the
+ *   audio had no such changes at the start: the dialog did not say that the recognition replaces them
+ *   (`replacesChanges`), so the controller cancels the job, as for a removal.
+ * - A close (Escape, the close button of the dialog, or a button of the footer): while a job runs or
+ *   ends, it hides the dialog, and the phase before the start becomes `idle`, so an older outcome does
+ *   not come back behind the editor. Otherwise the phase becomes `idle`.
  * - A read of the state of the engines that ends late changes the engine store only. A job that
  *   runs keeps the engine and the language that it started with.
  *
@@ -70,14 +82,9 @@
  * is the end of a job of `appleSpeech`, it still requests the read of the engines, as each end of
  * such a job does.
  *
- * Two cases are left as they are. A close during `canceling`, a new open and a quick Recognize
- * can get `busy` while Rust still holds the slot of the canceled job, and the message of `busy`
- * is then true: another recognition runs. The phase `canceling` has no timer, because Rust always
- * sends the end of a job that it accepted, and a close leaves the phase.
- *
  * The module has no React, DOM or Tauri dependency, and it imports no page instance:
- * `recognizeSpeechDialogPage.ts` makes the dialog of the page. So the match prompt and the title
- * bar can read the store of the dialog with no import cycle.
+ * `recognizeSpeechDialogPage.ts` makes the dialog of the page. So the match prompt, the title bar, the
+ * status bar and the quit guard can read the store of the dialog with no import cycle.
  */
 
 import { createStore, type StoreApi } from "zustand/vanilla";
@@ -93,7 +100,10 @@ import {
   type RecognitionScope,
 } from "@/features/speech/recognition/types";
 import { buildRecognitionResult } from "@/features/speech/result/result";
-import type { RecognitionResultStore } from "@/features/speech/result/store";
+import type {
+  RecognitionResultStore,
+  RecognitionResultStoreState,
+} from "@/features/speech/result/store";
 import type { RecognitionRecord } from "@/features/speech/result/types";
 import type { SpeechEngine, SpeechLanguage } from "@/features/speech/types";
 import type { RecognizeSpeechAdmission } from "./recognizeSpeechAdmission";
@@ -111,16 +121,24 @@ export interface RecognizeSpeechTarget {
 /** The outcome of the last recognition of the dialog. */
 export type RecognizeSpeechOutcome =
   /**
-   * The recognition finished, and the page stored its result. A later event that removes the
-   * results (Clear Timeline, for example) does not change this outcome. `audioKey` is the key of
-   * that result.
+   * The recognition finished, and the page stored its result. `audioKey` is the key of that result.
+   * `engine`, `language` and `duration` are those of the job. A later event that removes the results
+   * (Clear Timeline, for example) does not change this outcome while the dialog shows it.
    */
-  | { readonly kind: "finished"; readonly cueCount: number; readonly audioKey: string }
+  | {
+      readonly kind: "finished";
+      readonly cueCount: number;
+      readonly audioKey: string;
+      readonly engine: SpeechEngine;
+      readonly language: SpeechLanguage;
+      readonly duration: string;
+    }
   /**
-   * The recognition finished after an event that removes the results (the open of a project file,
-   * the restore of an autosave entry, or Clear Timeline), so the page did not store its result.
+   * The page stopped the recognition and stored no result. `cause` is `removal` after an event that
+   * removes the results (the open of a project file, the restore of an autosave entry, or Clear
+   * Timeline), and `changes` after an Undo or a Redo that gave changes that no file has.
    */
-  | { readonly kind: "discarded" }
+  | { readonly kind: "discarded"; readonly cause: "removal" | "changes" }
   /**
    * The start was refused, or the recognition failed. `engine` and `language` are those of the
    * job, which Recognize fixed.
@@ -133,9 +151,9 @@ export type RecognizeSpeechOutcome =
       readonly language: SpeechLanguage;
     };
 
-/** A phase of an open dialog with no job. */
+/** A phase with no job. */
 export type RecognizeSpeechRest =
-  | { readonly kind: "open" }
+  | { readonly kind: "idle" }
   | { readonly kind: "ended"; readonly outcome: RecognizeSpeechOutcome };
 
 /** What a job keeps from the click on Recognize. */
@@ -146,26 +164,44 @@ export interface RecognizeSpeechJobFacts {
   readonly language: SpeechLanguage;
   /** The duration of the video as the dialog showed it (`RecognizeSpeechVideo`). */
   readonly duration: string;
-  /** The phase before the start, to which the dialog goes back after a Cancel. */
+  /**
+   * The phase before the start, to which the phase goes back after a Cancel. It is `idle` after a
+   * close.
+   */
   readonly before: RecognizeSpeechRest;
 }
 
-/** The phase of the dialog. See the module comment. */
+/**
+ * Why the page canceled a job: Cancel of the user, a removal of all results, or an Undo or a Redo that
+ * gave changes that no file has.
+ */
+export type RecognitionStopCause = "user" | "removal" | "changes";
+
+/** The phase of the recognition. See the module comment. */
 export type RecognizeSpeechPhase =
-  | { readonly kind: "closed" }
   | RecognizeSpeechRest
   | (RecognizeSpeechJobFacts & {
       readonly kind: "running";
       /** The key of the audio that the job reads, and so of the result that its end stores. */
       readonly audioKey: string;
+      /**
+       * True when the result of that audio had changes that no file has at the start. The dialog said
+       * then that the recognition replaces them.
+       */
+      readonly replacesChanges: boolean;
       /** The last progress of the check of the audio, or null before the first (ADR 097). */
       readonly preparing: RecognitionPreparing | null;
       /** The last progress of the job, or null before the first. */
       readonly progress: RecognitionProgress | null;
     })
-  | (RecognizeSpeechJobFacts & { readonly kind: "canceling" });
+  | (RecognizeSpeechJobFacts & {
+      readonly kind: "canceling";
+      readonly cause: RecognitionStopCause;
+    });
 
 export interface RecognizeSpeechDialogState {
+  /** True while the dialog shows. */
+  readonly open: boolean;
   readonly phase: RecognizeSpeechPhase;
   /** The number of the last job, or 0 before the first. */
   readonly jobs: number;
@@ -175,20 +211,23 @@ export interface RecognizeSpeechDialogState {
 
 export type RecognizeSpeechDialogStore = StoreApi<RecognizeSpeechDialogState>;
 
+const IDLE: RecognizeSpeechRest = { kind: "idle" };
+
 const CLOSED: RecognizeSpeechDialogState = {
-  phase: { kind: "closed" },
+  open: false,
+  phase: IDLE,
   jobs: 0,
   target: null,
 };
 
-/** Creates a store of the dialog, closed. */
+/** Creates a store of the dialog, closed and with no recognition. */
 export function createRecognizeSpeechDialogStore(): RecognizeSpeechDialogStore {
   return createStore<RecognizeSpeechDialogState>()(() => CLOSED);
 }
 
 /**
  * The store of the dialog of the page. The title bar and the gate of the match prompt read it, so
- * they know the dialog before React draws it.
+ * they know the dialog before React draws it. The status bar and the quit guard read the recognition.
  */
 export const recognizeSpeechDialogStore: RecognizeSpeechDialogStore =
   createRecognizeSpeechDialogStore();
@@ -197,13 +236,23 @@ export const recognizeSpeechDialogStore: RecognizeSpeechDialogStore =
 export function isRecognizeSpeechDialogOpen(
   state: RecognizeSpeechDialogState,
 ): boolean {
-  return state.phase.kind !== "closed";
+  return state.open;
+}
+
+/**
+ * The number of the job whose end can store a result, or null. A quit loses that job (ADR 110). After
+ * Cancel and after a stop of the page, no result comes.
+ */
+export function runningRecognitionJob({
+  phase,
+}: Pick<RecognizeSpeechDialogState, "phase">): number | null {
+  return phase.kind === "running" ? phase.job : null;
 }
 
 /**
  * The key of the audio whose result the end of the job of `state` can store (`recognizedAudioKey`),
- * or null. After Cancel and after a close the page stores no result of the job, so the answer is null
- * then, also while the job still ends.
+ * or null. After Cancel and after a stop of the page no result of the job goes into the store, so the
+ * answer is null then, also while the job still ends.
  */
 export function recognizedAudioNow({
   phase,
@@ -255,21 +304,33 @@ export interface RecognizeSpeechDialog {
   readonly store: RecognizeSpeechDialogStore;
   /**
    * Opens the dialog for the video of `target`, and requests a read of the state of the engines
-   * with refresh. Nothing when the dialog is open, or on a target with no speech recognition.
+   * with refresh. An outcome that waits goes away. While a job runs or ends, it opens the dialog on
+   * that job instead (`show`). Nothing when the dialog is open, or on a target with no speech
+   * recognition.
    */
   readonly open: (target: RecognizeSpeechTarget) => void;
   /**
+   * Opens the dialog on the job that runs or ends, or on the outcome that waits. For an outcome, it
+   * also requests a read of the state of the engines with refresh, because the dialog can offer
+   * Recognize then. Nothing when the dialog is open, or in the phase `idle`.
+   */
+  readonly show: () => void;
+  /**
    * Recognize: reads the admission and the video now, stores the language of the admission as
    * the last language, and starts a recognition with the engine and the language of the
-   * admission. Nothing unless the phase is `open` or `ended` and the admission offers Recognize.
+   * admission. Nothing unless the dialog is open, the phase is `idle` or `ended`, and the
+   * admission offers Recognize.
    */
   readonly recognize: () => void;
   /** Cancel: cancels the job that runs, and waits for its end (`canceling`). */
   readonly cancel: () => void;
-  /** Closes the dialog, and cancels the job that runs. */
+  /** Closes the dialog. A job that runs continues, and an outcome goes away. */
   readonly close: () => void;
+  /** Drops the outcome that waits behind the editor. Nothing while the dialog is open. */
+  readonly dismiss: () => void;
   /**
-   * Stores the language that the user chose. Nothing unless the phase is `open` or `ended`.
+   * Stores the language that the user chose. Nothing unless the dialog is open and the phase is
+   * `idle` or `ended`.
    */
   readonly chooseLanguage: (language: SpeechLanguage) => void;
   /** Opens the Speech tab of the Settings window. */
@@ -295,14 +356,39 @@ function refusalOf(error: unknown): {
   };
 }
 
+/** True when the result of the audio `audioKey` has changes that no file has (ADR 095). */
+function hasUnexportedChanges(
+  results: RecognitionResultStoreState,
+  audioKey: string,
+): boolean {
+  const result = results.results.get(audioKey);
+  return result !== undefined && results.unexportedChanges(result).size > 0;
+}
+
+/** The phase after the end of a canceled job, of any status. */
+function restAfterCancel(
+  phase: Extract<RecognizeSpeechPhase, { kind: "canceling" }>,
+): RecognizeSpeechRest {
+  return phase.cause === "user"
+    ? phase.before
+    : { kind: "ended", outcome: { kind: "discarded", cause: phase.cause } };
+}
+
+/**
+ * How long the phase `canceling` waits for the end of its job, in milliseconds. Rust sends the end of
+ * each job that it accepted, but a message can get lost. After the wait, the user can start a
+ * recognition again. When Rust still holds the slot, that start gets `busy`.
+ */
+const CANCEL_END_WAIT_MS = 10_000;
+
 /** Creates the dialog over `dependencies`. */
 export function createRecognizeSpeechDialog(
   dependencies: RecognizeSpeechDialogDependencies,
 ): RecognizeSpeechDialog {
   const { store } = dependencies;
   /**
-   * The job of the phase `running`, so that Cancel and a close can cancel it. Null in each other
-   * phase: Cancel sends the cancel once, and the phase `canceling` has nothing more to send.
+   * The job of the phase `running`, so that the page can cancel it. Null in each other phase: the
+   * cancel goes once, and the phase `canceling` has nothing more to send.
    */
   let current: { readonly job: number; readonly handle: RecognitionJob } | null = null;
 
@@ -342,8 +428,8 @@ export function createRecognizeSpeechDialog(
   });
 
   const recognize = (): void => {
-    const { phase, jobs, target } = store.getState();
-    if ((phase.kind !== "open" && phase.kind !== "ended") || target === null) {
+    const { open, phase, jobs, target } = store.getState();
+    if (!open || (phase.kind !== "idle" && phase.kind !== "ended") || target === null) {
       return;
     }
     const { admission, video } = dependencies.readNow(target.sourceId);
@@ -362,7 +448,8 @@ export function createRecognizeSpeechDialog(
       videoTimeBase: video.videoTimeBase,
     };
     // A removal of the results after this read keeps the result of this job out of the store.
-    const removalsAtStart = dependencies.results.getState().removals;
+    const resultsAtStart = dependencies.results.getState();
+    const removalsAtStart = resultsAtStart.removals;
     const job = jobs + 1;
     store.setState({
       phase: {
@@ -372,6 +459,7 @@ export function createRecognizeSpeechDialog(
         language,
         duration,
         audioKey: video.audioKey,
+        replacesChanges: hasUnexportedChanges(resultsAtStart, video.audioKey),
         preparing: null,
         progress: null,
         before: phase,
@@ -402,7 +490,7 @@ export function createRecognizeSpeechDialog(
           return;
         }
         if (now.kind === "canceling") {
-          settle(job, now.before);
+          settle(job, restAfterCancel(now));
           return;
         }
         switch (end.status) {
@@ -422,8 +510,11 @@ export function createRecognizeSpeechDialog(
                     kind: "finished",
                     cueCount: result.cues.length,
                     audioKey: result.audioKey,
+                    engine: now.engine,
+                    language: now.language,
+                    duration: now.duration,
                   }
-                : { kind: "discarded" },
+                : { kind: "discarded", cause: "removal" },
             });
             return;
           }
@@ -455,53 +546,114 @@ export function createRecognizeSpeechDialog(
         if (code === "engineUnavailable") {
           dependencies.refreshEngines();
         }
-        // A refused start gets no end, so the wait after Cancel ends here, with no error.
-        settle(job, now.kind === "canceling" ? now.before : failed(now, code, detail));
+        // A refused start gets no end, so the wait after a cancel ends here, with no error.
+        settle(
+          job,
+          now.kind === "canceling" ? restAfterCancel(now) : failed(now, code, detail),
+        );
       },
     );
   };
 
-  /** Cancels the job of the phase `running`, and leaves `current` empty. */
-  const cancelCurrent = (): void => {
-    const job = current;
+  /**
+   * Cancels the job of the phase `running` for `cause`, and waits for its end. Nothing in another
+   * phase.
+   */
+  const cancelRunning = (cause: RecognitionStopCause): void => {
+    const { phase } = store.getState();
+    if (phase.kind !== "running") {
+      return;
+    }
+    const canceled = current;
     current = null;
-    job?.handle.cancel();
+    canceled?.handle.cancel();
+    const { job, engine, language, duration, before } = phase;
+    store.setState({
+      phase: { kind: "canceling", cause, job, engine, language, duration, before },
+    });
+    // `settle` does nothing when the end came in time. A later call of the job changes no phase and
+    // stores no result.
+    setTimeout(() => {
+      const now = phaseOfJob(job);
+      if (now?.kind === "canceling") {
+        settle(job, restAfterCancel(now));
+      }
+    }, CANCEL_END_WAIT_MS);
+  };
+
+  const dismiss = (): void => {
+    const { open, phase } = store.getState();
+    if (!open && phase.kind === "ended") {
+      store.setState({ phase: IDLE });
+    }
+  };
+
+  dependencies.results.subscribe((state, previous) => {
+    if (state.removals !== previous.removals) {
+      // The result of a job that runs cannot go into the store after a removal (`keep`).
+      cancelRunning("removal");
+      // An outcome behind the editor names subtitles or a file of the timeline before the removal.
+      dismiss();
+      return;
+    }
+    // The page refuses an edit of these subtitles now, so only an Undo or a Redo gives such changes.
+    const { phase } = store.getState();
+    if (
+      phase.kind === "running" &&
+      !phase.replacesChanges &&
+      hasUnexportedChanges(state, phase.audioKey)
+    ) {
+      cancelRunning("changes");
+    }
+  });
+
+  const show = (): void => {
+    const { open, phase } = store.getState();
+    if (open || phase.kind === "idle") {
+      return;
+    }
+    store.setState({ open: true });
+    if (phase.kind === "ended") {
+      dependencies.refreshEngines();
+    }
   };
 
   return {
     store,
     open: (target) => {
-      if (
-        !dependencies.isSupported() ||
-        isRecognizeSpeechDialogOpen(store.getState())
-      ) {
+      const { open, phase } = store.getState();
+      if (!dependencies.isSupported() || open) {
         return;
       }
-      store.setState({ phase: { kind: "open" }, target });
+      if (phase.kind === "running" || phase.kind === "canceling") {
+        show();
+        return;
+      }
+      store.setState({ open: true, phase: IDLE, target });
       dependencies.refreshEngines();
     },
+    show,
     recognize,
     cancel: () => {
-      const { phase } = store.getState();
-      if (phase.kind !== "running") {
-        return;
-      }
-      cancelCurrent();
-      const { job, engine, language, duration, before } = phase;
-      store.setState({
-        phase: { kind: "canceling", job, engine, language, duration, before },
-      });
+      cancelRunning("user");
     },
     close: () => {
-      if (!isRecognizeSpeechDialogOpen(store.getState())) {
+      const { open, phase } = store.getState();
+      if (!open) {
         return;
       }
-      cancelCurrent();
-      store.setState({ phase: { kind: "closed" } });
+      store.setState({
+        open: false,
+        phase:
+          phase.kind === "running" || phase.kind === "canceling"
+            ? { ...phase, before: IDLE }
+            : IDLE,
+      });
     },
+    dismiss,
     chooseLanguage: (language) => {
-      const { phase } = store.getState();
-      if (phase.kind === "open" || phase.kind === "ended") {
+      const { open, phase } = store.getState();
+      if (open && (phase.kind === "idle" || phase.kind === "ended")) {
         dependencies.storeLanguage(language);
       }
     },
@@ -509,15 +661,16 @@ export function createRecognizeSpeechDialog(
       dependencies.openSpeechSettings();
     },
     saveSubtitles: () => {
-      const { phase, target } = store.getState();
+      const { open, phase, target } = store.getState();
       if (
+        !open ||
         phase.kind !== "ended" ||
         phase.outcome.kind !== "finished" ||
         target === null
       ) {
         return;
       }
-      store.setState({ phase: { kind: "closed" } });
+      store.setState({ open: false, phase: IDLE });
       dependencies.openSaveSubtitles(target.sourceId);
     },
   };

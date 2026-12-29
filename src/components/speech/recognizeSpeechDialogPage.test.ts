@@ -92,12 +92,25 @@ describe("what the dialog reads from the stores", () => {
     mediaStore.setState({
       sources: { A: testImported("/a.mp4", 10, 1, { videoStartPts: null }), B },
     });
-    for (const sourceId of ["A", "gone"]) {
-      expect(readRecognizeSpeechNow(sourceId), sourceId).toEqual({
-        admission: { kind: "blocked", reason: "noLength" },
-        video: null,
-      });
-    }
+    expect(readRecognizeSpeechNow("A")).toEqual({
+      admission: { kind: "blocked", reason: "noLength" },
+      video: null,
+    });
+    expect(readRecognizeSpeechNow("gone")).toEqual({
+      admission: { kind: "blocked", reason: "notOnTimeline" },
+      video: null,
+    });
+  });
+
+  it("offers no Recognize after the removal of the last clip of the source, whose media stay (ADR 110)", () => {
+    expect(readRecognizeSpeechNow("A").admission.kind).toBe("ready");
+    timelineStore.getState().removeClip(0);
+    expect(mediaStore.getState().sources.A).toBeDefined();
+    expect(readRecognizeSpeechNow("A").admission).toEqual({
+      kind: "blocked",
+      reason: "notOnTimeline",
+    });
+    expect(readRecognizeSpeechNow("B").admission.kind).toBe("ready");
   });
 });
 
@@ -105,7 +118,8 @@ describe("the dialog of the page", () => {
   it("opens for a source, and reads no settings", () => {
     recognizeSpeechDialog.open({ sourceId: "B", clipId: "clip-b", name: "b.mov" });
     expect(recognizeSpeechDialog.store.getState()).toMatchObject({
-      phase: { kind: "open" },
+      open: true,
+      phase: { kind: "idle" },
       target: { sourceId: "B", clipId: "clip-b", name: "b.mov" },
     });
     expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).not.toContain(
@@ -118,9 +132,7 @@ describe("the dialog of the page", () => {
     ({ userAgent, recognizesSpeech }) => {
       vi.stubGlobal("navigator", { userAgent });
       recognizeSpeechDialog.open({ sourceId: "B", clipId: "clip-b", name: "b.mov" });
-      expect(recognizeSpeechDialog.store.getState().phase.kind).toBe(
-        recognizesSpeech ? "open" : "closed",
-      );
+      expect(recognizeSpeechDialog.store.getState().open).toBe(recognizesSpeech);
     },
   );
 
@@ -132,11 +144,18 @@ describe("the dialog of the page", () => {
     recognizeSpeechDialog.store.setState({
       phase: {
         kind: "ended",
-        outcome: { kind: "finished", cueCount: 1, audioKey: testResult(B).audioKey },
+        outcome: {
+          kind: "finished",
+          cueCount: 1,
+          audioKey: testResult(B).audioKey,
+          engine: "funAsrNano",
+          language: "en",
+          duration: "00:00:20.000",
+        },
       },
     });
     recognizeSpeechDialog.saveSubtitles();
-    expect(recognizeSpeechDialog.store.getState().phase).toEqual({ kind: "closed" });
+    expect(recognizeSpeechDialog.store.getState().open).toBe(false);
     expect(saveSubtitlesDialog.store.getState().phase).toMatchObject({
       kind: "open",
       sourceId: "B",

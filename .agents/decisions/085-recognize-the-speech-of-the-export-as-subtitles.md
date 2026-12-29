@@ -4,7 +4,7 @@
 - Date: 2026-12-18
 - Deciders: capric98
 - Amends: ADR 017, ADR 018, ADR 026, ADR 038, ADR 057, ADR 061, ADR 074
-- Amended by: ADR 091, ADR 092, ADR 094, ADR 095, ADR 097, ADR 109
+- Amended by: ADR 091, ADR 092, ADR 094, ADR 095, ADR 097, ADR 109, ADR 110
 
 ## Context
 
@@ -799,7 +799,8 @@ ADR 026 does for the other native items. The item opens the Recognize Speech dia
   available, and the recognition keeps both until it ends. When the engine stops working during
   the recognition, the recognition fails. It does not change to the other engine.
 - While the job runs, the dialog shows the progress and has **Cancel**. A close of the dialog
-  also cancels the job.
+  also cancels the job. (Changed on 2026-12-29: a close hides the dialog, and the job continues
+  behind the editor, ADR 110.)
 - The dialog is a modal dialog of the main window, so it joins the list of
   `src/components/layout/titleBarModal.ts`: while it is open, the title bar still moves the
   window, and the controls of the application on the bar take no pointer.
@@ -807,7 +808,8 @@ ADR 026 does for the other native items. The item opens the Recognize Speech dia
   of the menu item: the button is enabled while the result is current, the dialog checks that
   again at the click, and it updates the button when the settings or the timeline change.
   After a failure it shows the error and offers Recognize again. After `modelLoadFailed`, it
-  also says that the user can remove the model in Settings and download it again.
+  also says that the user can remove the model in Settings and download it again. (Changed on
+  2026-12-29: after a recognition that finished, the dialog offers no Recognize, ADR 110.)
 
 (Changed on 2026-12-21.) The implementation adds these rules to the dialog:
 
@@ -824,9 +826,11 @@ ADR 026 does for the other native items. The item opens the Recognize Speech dia
 - The web view storage keeps the language of the last recognition or the last choice in the
   list.
 - While a job runs, the close button of the dialog and Escape close the dialog and cancel the
-  job. A click outside the dialog does nothing.
+  job. A click outside the dialog does nothing. (Changed on 2026-12-29: they hide the dialog, and
+  the job continues, ADR 110.)
 - After Cancel, the dialog waits for the end of the canceled job before it offers Recognize
-  again, because Rust frees the slot of the recognition before it sends that end.
+  again, because Rust frees the slot of the recognition before it sends that end. (Changed on
+  2026-12-29: the page stops waiting after 10 seconds, ADR 110.)
 - A job of `appleSpeech` can install the assets of a locale, and so can another QuipClip process
   or macOS itself. So each end of such a job asks for a read of the state of the engines with
   refresh, and the note about the assets is conditional: if the assets of the language are still

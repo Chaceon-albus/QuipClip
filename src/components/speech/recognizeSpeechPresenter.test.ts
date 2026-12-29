@@ -27,9 +27,12 @@ import {
   type TestPlatform,
 } from "@/lib/platformTestSupport";
 import { RECOGNIZE_SPEECH_BLOCKS } from "./recognizeSpeechAdmission";
+import type { RecognizeSpeechPhase } from "./recognizeSpeechDialogController";
 import {
   blockOffersSpeechSettings,
   failedOutcomeMessage,
+  footerOfPhase,
+  type RecognizeSpeechFooter,
   presentRecognitionProgress,
   presentRecognizeSpeechMenuItem,
   presentRecognizeSpeechOutcome,
@@ -74,6 +77,7 @@ const DIALOG_KEYS = [
   "timeline.clip.recognizeSpeech",
   "speechRecognition.title",
   "speechRecognition.description",
+  "speechRecognition.jobDescription",
   "speechRecognition.video",
   "speechRecognition.engine",
   "speechRecognition.duration",
@@ -142,6 +146,7 @@ describe("the catalog keys of the dialog", () => {
       );
     // The reasons before `noEngine` have one text on both platforms.
     const shared = [
+      "speechRecognition.block.notOnTimeline",
       "speechRecognition.block.noLength",
       "settings.speech.loading",
       "settings.speech.loadFailed",
@@ -460,18 +465,72 @@ describe("presentRecognitionProgress", () => {
   });
 });
 
+const FINISHED = {
+  kind: "finished",
+  cueCount: 1,
+  audioKey: "a",
+  engine: "funAsrNano",
+  language: "en",
+  duration: "00:00:10",
+} as const;
+
+describe("footerOfPhase (ADR 110)", () => {
+  const job = {
+    job: 1,
+    engine: "funAsrNano",
+    language: "en",
+    duration: "00:00:10",
+    before: { kind: "idle" },
+  } as const;
+
+  it.each<[string, RecognizeSpeechPhase, RecognizeSpeechFooter]>([
+    ["idle", { kind: "idle" }, "setup"],
+    [
+      "running",
+      {
+        ...job,
+        kind: "running",
+        audioKey: "a",
+        replacesChanges: false,
+        preparing: null,
+        progress: null,
+      },
+      "run",
+    ],
+    ["canceling", { ...job, kind: "canceling", cause: "user" }, "setup"],
+    ["finished", { kind: "ended", outcome: FINISHED }, "finished"],
+    [
+      "discarded",
+      { kind: "ended", outcome: { kind: "discarded", cause: "removal" } },
+      "setup",
+    ],
+    [
+      "failed",
+      {
+        kind: "ended",
+        outcome: {
+          kind: "failed",
+          code: "noAudio",
+          detail: null,
+          engine: "funAsrNano",
+          language: "en",
+        },
+      },
+      "setup",
+    ],
+  ])("gives the buttons of the phase %s", (_name, phase, footer) => {
+    expect(footerOfPhase(phase)).toBe(footer);
+  });
+});
+
 describe("presentRecognizeSpeechOutcome", () => {
   it("counts the cues of a finished recognition, also zero cues", () => {
-    expect(
-      presentRecognizeSpeechOutcome({ kind: "finished", cueCount: 4, audioKey: "a" }),
-    ).toEqual({
+    expect(presentRecognizeSpeechOutcome({ ...FINISHED, cueCount: 4 })).toEqual({
       kind: "finished",
       key: "speechRecognition.finished",
       values: { count: 4 },
     });
-    expect(
-      presentRecognizeSpeechOutcome({ kind: "finished", cueCount: 0, audioKey: "a" }),
-    ).toEqual({
+    expect(presentRecognizeSpeechOutcome({ ...FINISHED, cueCount: 0 })).toEqual({
       kind: "finished",
       key: "speechRecognition.finished",
       values: { count: 0 },
@@ -479,10 +538,12 @@ describe("presentRecognizeSpeechOutcome", () => {
   });
 
   it("says that a result was not kept", () => {
-    expect(presentRecognizeSpeechOutcome({ kind: "discarded" })).toEqual({
-      kind: "discarded",
-      key: "speechRecognition.discarded",
-    });
+    expect(
+      presentRecognizeSpeechOutcome({ kind: "discarded", cause: "removal" }),
+    ).toEqual({ kind: "discarded", key: "speechRecognition.discarded" });
+    expect(
+      presentRecognizeSpeechOutcome({ kind: "discarded", cause: "changes" }),
+    ).toEqual({ kind: "discarded", key: "speechRecognition.discardedForChanges" });
   });
 
   it("gives the message of the code and its detail, and the hint of the model only after modelLoadFailed", () => {

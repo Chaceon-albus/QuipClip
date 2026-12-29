@@ -24,7 +24,7 @@ function messageAt(catalog: object, key: string): unknown {
     );
 }
 
-const REASONS = ["gone", "tooLong", "busy"] as const;
+const REASONS = ["gone", "tooLong", "busy", "recognitionRuns"] as const;
 
 describe("presentSubtitleEditFailure", () => {
   it.each(REASONS)("gives one sentence for %s", (step) => {

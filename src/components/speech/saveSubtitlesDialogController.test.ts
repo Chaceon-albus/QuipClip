@@ -68,10 +68,16 @@ const editedRequestOf = (text: string): SaveSubtitlesRequest => ({
 const OPEN = {
   kind: "open",
   form: null,
-  sourceId: null,
+  sourceId: "A",
+  fromRecognition: false,
   saving: null,
   failure: null,
 } as const;
+/** The dialog after the end of a recognition of the video `B` opened it. */
+const OPENED_B = { ...OPEN, sourceId: "B", fromRecognition: true } as const;
+/** The dialogs above from the start of a save on: the store keeps the form of the save. */
+const EDITED = { ...OPEN, form: "editedVideo" } as const;
+const ORIGINAL_B = { ...OPENED_B, form: "originalVideo" } as const;
 /** The dialog with the video `B` chosen in the list. */
 const OPEN_B = { ...OPEN, form: "originalVideo", sourceId: "B" } as const;
 
@@ -129,6 +135,12 @@ function harness(
     setOffer: (next: Partial<SaveSubtitlesOffer>) => {
       offer = { ...offer, ...next };
     },
+    /** As `setOffer`, for a change that comes from the results of the page. */
+    changeResults: (next: Partial<SaveSubtitlesOffer>) => {
+      const before = offer;
+      offer = { ...offer, ...next };
+      dialog.resultsChanged(before, offer);
+    },
     setName: (next: string) => {
       name = next;
     },
@@ -152,10 +164,19 @@ describe("the open of the dialog", () => {
     h.dialog.close();
     expect(h.phase()).toEqual({ kind: "closed" });
     h.dialog.open("B");
-    expect(h.phase()).toEqual({ ...OPEN, sourceId: "B" });
+    expect(h.phase()).toEqual({ ...OPENED_B });
     // An open while the dialog is open changes nothing.
     h.dialog.open("A");
+    expect(h.phase()).toEqual({ ...OPENED_B });
+  });
+
+  it("keeps its video when a recognition behind the editor gives another first video (ADR 110)", () => {
+    const h = harness({ offer: { videos: [testVideo("B")] } });
+    h.dialog.open();
     expect(h.phase()).toEqual({ ...OPEN, sourceId: "B" });
+    h.setOffer({ videos: [testVideo("A"), testVideo("B")] });
+    void h.dialog.save();
+    expect(h.save.mock.calls).toEqual([[requestOf("B")]]);
   });
 
   it("forgets the choice of the last open", () => {
@@ -197,6 +218,78 @@ describe("the open of the dialog", () => {
   });
 });
 
+describe("a change of the results while the dialog is open (ADR 110)", () => {
+  const NO_CUE: EditedVideoChoice = {
+    kind: "blocked",
+    reason: "noSubtitles",
+    videosWithoutSubtitles: 1,
+  };
+
+  it("keeps Original video selected when it enables Edited video, which the user can choose", () => {
+    const h = harness({ offer: { editedVideo: NO_CUE } });
+    h.dialog.open();
+    h.changeResults({ editedVideo: readyWith("one") });
+    expect(h.phase()).toEqual({ ...OPEN, form: "originalVideo" });
+    void h.dialog.save();
+    expect(h.save.mock.calls).toEqual([[requestOf("A")]]);
+
+    const other = harness({ offer: { editedVideo: NO_CUE } });
+    other.dialog.open();
+    other.changeResults({ editedVideo: readyWith("one") });
+    other.dialog.chooseForm("editedVideo");
+    void other.dialog.save();
+    expect(other.readStarts).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["with no choice", () => {}],
+    [
+      "after a choice",
+      (h: ReturnType<typeof harness>) => h.dialog.chooseForm("editedVideo"),
+    ],
+  ])(
+    "selects Original video when it disables Edited video, and does not go back %s",
+    (_name, choose) => {
+      const h = editedHarness();
+      choose(h);
+      h.changeResults({ editedVideo: NO_CUE });
+      h.changeResults({ editedVideo: readyWith("two") });
+      void h.dialog.save();
+      expect(h.save.mock.calls).toEqual([[requestOf("A")]]);
+    },
+  );
+
+  it("keeps Edited video selected, and the end of the read of the settings still selects it", () => {
+    const h = editedHarness();
+    h.changeResults({ editedVideo: readyWith("two") });
+    expect(h.phase()).toEqual(OPEN);
+
+    const loading = harness();
+    loading.dialog.open();
+    loading.changeResults({ videos: [testVideo("A")] });
+    loading.setOffer({ editedVideo: readyWith("one") });
+    void loading.dialog.save();
+    expect(loading.readStarts).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the form of a save that ends with no file", async () => {
+    const h = harness({ offer: { editedVideo: NO_CUE } });
+    h.dialog.open();
+    const saved = h.dialog.save();
+    h.changeResults({ editedVideo: readyWith("one") });
+    h.files[0].resolve({ kind: "canceled" });
+    await saved;
+    void h.dialog.save();
+    expect(h.save.mock.calls).toEqual([[requestOf("A")], [requestOf("A")]]);
+  });
+
+  it("does nothing while the dialog is closed", () => {
+    const h = harness();
+    h.changeResults({ editedVideo: readyWith("one") });
+    expect(h.phase()).toEqual({ kind: "closed" });
+  });
+});
+
 describe("Save of the original video", () => {
   it("sends the first video with no choice, and the chosen video after a choice", () => {
     const first = harness();
@@ -225,7 +318,7 @@ describe("Save of the original video", () => {
     const h = harness();
     h.dialog.open("B");
     const saved = h.dialog.save();
-    expect(h.phase()).toEqual({ ...OPEN, sourceId: "B", saving: "file" });
+    expect(h.phase()).toEqual({ ...ORIGINAL_B, saving: "file" });
     h.files[0].resolve({ kind: "saved", path: "/work/b.srt" });
     await saved;
     expect(h.phase()).toEqual({ kind: "closed" });
@@ -237,7 +330,7 @@ describe("Save of the original video", () => {
     const saved = h.dialog.save();
     h.files[0].resolve({ kind: "canceled" });
     await saved;
-    expect(h.phase()).toEqual({ ...OPEN, sourceId: "B" });
+    expect(h.phase()).toEqual(ORIGINAL_B);
   });
 
   it("stays open with the failure, and the next save removes it", async () => {
@@ -248,15 +341,14 @@ describe("Save of the original video", () => {
     h.files[0].resolve({ kind: "failed", failure });
     await saved;
     expect(h.phase()).toEqual({
-      ...OPEN,
-      sourceId: "B",
+      ...ORIGINAL_B,
       failure: { step: "file", ...failure },
     });
     const again = h.dialog.save();
-    expect(h.phase()).toEqual({ ...OPEN, sourceId: "B", saving: "file" });
+    expect(h.phase()).toEqual({ ...ORIGINAL_B, saving: "file" });
     h.files[1].resolve({ kind: "canceled" });
     await again;
-    expect(h.phase()).toEqual({ ...OPEN, sourceId: "B" });
+    expect(h.phase()).toEqual(ORIGINAL_B);
   });
 
   it("shows a call that throws as an unknown failure", async () => {
@@ -267,6 +359,7 @@ describe("Save of the original video", () => {
     await saved;
     expect(h.phase()).toEqual({
       ...OPEN,
+      form: "originalVideo",
       failure: { step: "file", code: "unknown", detail: null },
     });
   });
@@ -280,14 +373,13 @@ describe("Save of the original video", () => {
     h.dialog.chooseForm("editedVideo");
     h.dialog.close();
     expect(h.save).toHaveBeenCalledTimes(1);
-    expect(h.phase()).toEqual({ ...OPEN, sourceId: "B", saving: "file" });
+    expect(h.phase()).toEqual({ ...ORIGINAL_B, saving: "file" });
     // So a failure always has the dialog that shows it.
     const failure = { code: "permissionDenied", detail: null } as const;
     h.files[0].resolve({ kind: "failed", failure });
     await saved;
     expect(h.phase()).toEqual({
-      ...OPEN,
-      sourceId: "B",
+      ...ORIGINAL_B,
       failure: { step: "file", ...failure },
     });
     h.dialog.close();
@@ -383,14 +475,14 @@ describe("Save of the edited video", () => {
   it("reads the starts of the pieces, sends the cues with the times of the export, and closes", async () => {
     const h = editedHarness();
     const saved = h.dialog.save();
-    expect(h.phase()).toEqual({ ...OPEN, saving: "starts" });
+    expect(h.phase()).toEqual({ ...EDITED, saving: "starts" });
     expect(h.readStarts.mock.calls).toEqual([[SCOPE]]);
     expect(h.save).not.toHaveBeenCalled();
     h.starts[0].resolve(STARTS);
     await vi.waitFor(() => {
       expect(h.save.mock.calls).toEqual([[editedRequestOf("one")]]);
     });
-    expect(h.phase()).toEqual({ ...OPEN, saving: "file" });
+    expect(h.phase()).toEqual({ ...EDITED, saving: "file" });
     h.files[0].resolve({ kind: "saved", path: "/work/talk.srt" });
     await saved;
     expect(h.phase()).toEqual({ kind: "closed" });
@@ -426,6 +518,20 @@ describe("Save of the edited video", () => {
     expect(h.readOffer).toHaveBeenCalledTimes(1);
   });
 
+  it("completes when a change of the results disables the edited video while the starts are read (ADR 110)", async () => {
+    const h = editedHarness();
+    const saved = h.dialog.save();
+    h.changeResults({ editedVideo: LOADING });
+    expect(h.phase()).toEqual({ ...EDITED, saving: "starts" });
+    h.starts[0].resolve(STARTS);
+    await vi.waitFor(() => {
+      expect(h.save.mock.calls).toEqual([[editedRequestOf("one")]]);
+    });
+    h.files[0].resolve({ kind: "saved", path: "/work/talk.srt" });
+    await saved;
+    expect(h.phase()).toEqual({ kind: "closed" });
+  });
+
   it("does nothing on a second click or on a choice while the starts are read", async () => {
     const h = editedHarness();
     void h.dialog.save();
@@ -433,7 +539,7 @@ describe("Save of the edited video", () => {
     h.dialog.chooseForm("originalVideo");
     h.dialog.chooseVideo("B");
     expect(h.readStarts).toHaveBeenCalledTimes(1);
-    expect(h.phase()).toEqual({ ...OPEN, saving: "starts" });
+    expect(h.phase()).toEqual({ ...EDITED, saving: "starts" });
   });
 
   it("ignores the starts after a close, and opens no save dialog of the system", async () => {
@@ -471,7 +577,7 @@ describe("Save of the edited video", () => {
     await old;
     // The new save still waits for its own answer.
     expect(h.save).not.toHaveBeenCalled();
-    expect(h.phase()).toEqual({ ...OPEN, saving: "starts" });
+    expect(h.phase()).toEqual({ ...EDITED, saving: "starts" });
     h.starts[1].resolve(STARTS);
     await vi.waitFor(() => {
       expect(h.save.mock.calls).toEqual([[editedRequestOf("two")]]);
@@ -486,7 +592,7 @@ describe("Save of the edited video", () => {
       expect(h.save).toHaveBeenCalled();
     });
     h.dialog.close();
-    expect(h.phase()).toEqual({ ...OPEN, saving: "file" });
+    expect(h.phase()).toEqual({ ...EDITED, saving: "file" });
   });
 
   it("shows a failure of the starts with its detail, and keeps the choice", async () => {
@@ -498,13 +604,12 @@ describe("Save of the edited video", () => {
     await saved;
     expect(h.save).not.toHaveBeenCalled();
     expect(h.phase()).toEqual({
-      ...OPEN,
-      form: "editedVideo",
+      ...EDITED,
       failure: { step: "starts", ...failure },
     });
     // The next save removes it.
     void h.dialog.save();
-    expect(h.phase()).toEqual({ ...OPEN, form: "editedVideo", saving: "starts" });
+    expect(h.phase()).toEqual({ ...EDITED, saving: "starts" });
   });
 
   it("shows a read of the starts that throws as an unknown failure", async () => {
@@ -513,7 +618,7 @@ describe("Save of the edited video", () => {
     h.starts[0].reject(new Error("lost"));
     await saved;
     expect(h.phase()).toEqual({
-      ...OPEN,
+      ...EDITED,
       failure: { step: "starts", code: "unknown", detail: null },
     });
   });
@@ -531,6 +636,6 @@ describe("Save of the edited video", () => {
     });
     h.files[0].resolve({ kind: "failed", failure });
     await saved;
-    expect(h.phase()).toEqual({ ...OPEN, failure: { step: "file", ...failure } });
+    expect(h.phase()).toEqual({ ...EDITED, failure: { step: "file", ...failure } });
   });
 });

@@ -109,6 +109,7 @@ function createInput(overrides: Partial<QuitGuardInput> = {}): QuitGuardInput {
     exportTracking: false,
     unsavedPresetName: null,
     queuedExports: 0,
+    recognitionJob: null,
     ...overrides,
   };
 }
@@ -118,6 +119,7 @@ const NOTHING_LOST: QuitLoss = {
   subtitles: NO_UNEXPORTED_SUBTITLES,
   exportActive: false,
   queuedExports: 0,
+  recognitionJob: null,
   unsavedPreset: null,
 };
 
@@ -343,6 +345,15 @@ describe("decideQuit", () => {
     }
   });
 
+  it("asks while a speech recognition runs, whatever the project (ADR 110)", () => {
+    for (const project of [SAVED_PROJECT, UNSAVED_SEGMENTS]) {
+      expect(decideQuit(createInput({ project, recognitionJob: 1 }), HOLDS)).toEqual({
+        ask: true,
+        loss: { ...NOTHING_LOST, recognitionJob: 1 },
+      });
+    }
+  });
+
   it("asks when a preset draft holds unsaved edits, also with an empty name", () => {
     expect(decideQuit(createInput({ unsavedPresetName: "Web 1080p" }), FAILS)).toEqual({
       ask: true,
@@ -364,6 +375,7 @@ describe("decideQuit", () => {
         exportTracking: true,
         unsavedPresetName: "Archive",
         queuedExports: 2,
+        recognitionJob: 4,
       },
       FAILS,
     );
@@ -374,6 +386,7 @@ describe("decideQuit", () => {
         subtitles: SUBTITLES_OF_TWO,
         exportActive: true,
         queuedExports: 2,
+        recognitionJob: 4,
         unsavedPreset: "Archive",
       },
     });
@@ -395,6 +408,7 @@ describe("isLossListed", () => {
     subtitles: SUBTITLES_OF_TWO,
     exportActive: true,
     queuedExports: 2,
+    recognitionJob: 4,
     unsavedPreset: "Archive",
   };
 
@@ -545,6 +559,14 @@ describe("isLossListed", () => {
     expect(isLossListed({ ...NOTHING_LOST, queuedExports: 3 }, listed)).toBe(false);
   });
 
+  it("covers the speech recognition only when the dialog listed the same one (ADR 110)", () => {
+    const listed = { ...NOTHING_LOST, recognitionJob: 1 };
+    expect(isLossListed(listed, NOTHING_LOST)).toBe(false);
+    expect(isLossListed(listed, listed)).toBe(true);
+    expect(isLossListed(NOTHING_LOST, listed)).toBe(true);
+    expect(isLossListed({ ...NOTHING_LOST, recognitionJob: 2 }, listed)).toBe(false);
+  });
+
   it("covers the preset draft when it has none or the listed name", () => {
     const listed = { ...NOTHING_LOST, unsavedPreset: "Archive" };
     expect(isLossListed({ ...NOTHING_LOST, unsavedPreset: "Archive" }, listed)).toBe(
@@ -653,6 +675,7 @@ describe("presentQuitPrompt", () => {
       subtitles: SUBTITLES_OF_TWO,
       exportActive: true,
       queuedExports: 2,
+      recognitionJob: 4,
       unsavedPreset: "Archive",
     });
     expect(view).toEqual({
@@ -661,6 +684,7 @@ describe("presentQuitPrompt", () => {
         { key: "quitGuard.loss.subtitles", values: { count: 2 } },
         { key: "quitGuard.loss.export" },
         { key: "quitGuard.loss.queued", values: { count: 2 } },
+        { key: "quitGuard.loss.recognition" },
         { key: "quitGuard.loss.preset", values: { name: "Archive" } },
       ],
       confirm: { key: "quitGuard.quit.confirm" },
@@ -676,6 +700,7 @@ describe("presentQuitPrompt", () => {
         subtitles: SUBTITLES_OF_TWO,
         exportActive: true,
         queuedExports: 2,
+        recognitionJob: 4,
         unsavedPreset: "Archive",
       }),
     ).toEqual({
@@ -686,6 +711,7 @@ describe("presentQuitPrompt", () => {
         { key: "quitGuard.loss.subtitlesNotInProject", values: { count: 2 } },
         { key: "quitGuard.loss.export" },
         { key: "quitGuard.loss.queued", values: { count: 2 } },
+        { key: "quitGuard.loss.recognition" },
         { key: "quitGuard.loss.preset", values: { name: "Archive" } },
       ],
       confirm: { key: "quitGuard.save" },

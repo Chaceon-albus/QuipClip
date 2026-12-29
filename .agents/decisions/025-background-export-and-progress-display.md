@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-09-22
 - Deciders: capric98
-- Amended by: ADR 036, ADR 049, ADR 051, ADR 097
+- Amended by: ADR 036, ADR 049, ADR 051, ADR 097, ADR 110
 
 ## Context
 
@@ -123,6 +123,9 @@ bar then shows that result, ADR 049.)
 
 The indicator is a leaf component. It reads the progress fields itself, so a progress event
 does not render the whole status bar again.
+
+(Changed on 2026-12-29.) A speech recognition that runs behind the editor shows in the same place,
+at the right of the export when both show (ADR 110).
 
 (Changed on 2026-09-24.) The store exposes `tracking`. It is true while the store tracks a
 start or a run that the backend can still prepare or encode. It becomes true at

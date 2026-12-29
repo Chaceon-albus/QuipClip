@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createStore } from "zustand/vanilla";
+import { recognizeSpeechDialogStore } from "@/components/speech/recognizeSpeechDialogController";
 import {
   cancelExport as clientCancelExport,
   createExportQueueStore,
@@ -120,6 +121,7 @@ function createInput(overrides: Partial<QuitGuardInput> = {}): QuitGuardInput {
     exportTracking: false,
     unsavedPresetName: null,
     queuedExports: 0,
+    recognitionJob: null,
     ...overrides,
   };
 }
@@ -235,6 +237,7 @@ const NO_LOSS: QuitLoss = {
   subtitles: NO_UNEXPORTED_SUBTITLES,
   exportActive: false,
   queuedExports: 0,
+  recognitionJob: null,
   unsavedPreset: null,
 };
 
@@ -378,6 +381,7 @@ describe("requestQuit", () => {
         subtitles: NO_UNEXPORTED_SUBTITLES,
         exportActive: true,
         queuedExports: 0,
+        recognitionJob: null,
         unsavedPreset: "Archive",
       },
     });
@@ -692,6 +696,7 @@ describe("the quit prompt for a live export after a failed Stop request", () => 
         subtitles: NO_UNEXPORTED_SUBTITLES,
         exportActive: true,
         queuedExports: 0,
+        recognitionJob: null,
         unsavedPreset: null,
       },
     });
@@ -1021,6 +1026,7 @@ describe("the save prompt of the quit (ADR 072)", () => {
         subtitles: NO_UNEXPORTED_SUBTITLES,
         exportActive: false,
         queuedExports: 0,
+        recognitionJob: null,
         unsavedPreset: null,
       },
     });
@@ -1100,12 +1106,33 @@ describe("the save prompt of the quit (ADR 072)", () => {
         subtitles: NO_UNEXPORTED_SUBTITLES,
         exportActive: false,
         queuedExports: 0,
+        recognitionJob: null,
         unsavedPreset: "Archive",
       },
     });
     // The plain dialog now: Quit quits.
     guard.confirm();
     expect(confirmQuit).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks again for a speech recognition that the user started during the write (ADR 110)", async () => {
+    const { guard, confirmQuit, saveStep, setInput } = setup({
+      ...MODIFIED_FILE,
+      recognitionJob: 1,
+    });
+
+    guard.requestQuit();
+    guard.confirm();
+    // The recognition of the prompt ended during the write, and another one started.
+    setInput({ ...SAVED_FILE, recognitionJob: 2 });
+    saveStep.pending[0]?.resolve(SAVED);
+    await flush();
+
+    expect(confirmQuit).not.toHaveBeenCalled();
+    expect(guard.store.getState().prompt).toEqual({
+      kind: "quit",
+      loss: { ...NO_LOSS, recognitionJob: 2 },
+    });
   });
 
   it("ends the quit when the user cancels the save dialog", async () => {
@@ -1490,6 +1517,38 @@ describe("the save prompt of Clear Timeline (ADR 072)", () => {
 
     expect(guard.store.getState().prompt?.kind).toBe("quit");
     expect(clearTimeline).not.toHaveBeenCalled();
+  });
+});
+
+describe("the speech recognition in the quit guard (ADR 110)", () => {
+  it("reads the recognition that runs, also behind the editor, and not one that ends after a cancel", () => {
+    const job = {
+      job: 3,
+      engine: "funAsrNano",
+      language: "en",
+      duration: "00:00:10",
+      before: { kind: "idle" },
+    } as const;
+    try {
+      recognizeSpeechDialogStore.setState({
+        open: false,
+        phase: {
+          ...job,
+          kind: "running",
+          audioKey: "a",
+          replacesChanges: false,
+          preparing: null,
+          progress: null,
+        },
+      });
+      expect(readQuitGuardInput().recognitionJob).toBe(3);
+      recognizeSpeechDialogStore.setState({
+        phase: { ...job, kind: "canceling", cause: "user" },
+      });
+      expect(readQuitGuardInput().recognitionJob).toBeNull();
+    } finally {
+      recognizeSpeechDialogStore.setState({ phase: { kind: "idle" } });
+    }
   });
 });
 
@@ -3003,6 +3062,7 @@ describe("the answer Don't Save through later dialogs of the quit (ADR 089)", ()
         subtitles: NO_UNEXPORTED_SUBTITLES,
         exportActive: false,
         queuedExports: 0,
+        recognitionJob: null,
         unsavedPreset: "Archive",
       },
     });

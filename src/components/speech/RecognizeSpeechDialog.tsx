@@ -1,4 +1,12 @@
-import { useEffect, useId, useMemo, useRef, useState, type RefObject } from "react";
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+  type RefObject,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { useStore } from "zustand";
 import { CircleCheck, Info, XIcon } from "lucide-react";
@@ -13,6 +21,7 @@ import { Notice } from "@/components/common/Notice";
 import { ProgressBar } from "@/components/common/ProgressBar";
 import { isInOpenDialog } from "@/components/common/focusTarget";
 import {
+  clipMenuTrigger,
   fileMenuTrigger,
   menuTriggerOf,
   openEnclosingDialog,
@@ -41,6 +50,7 @@ import { useResultOfSource } from "@/features/speech/result/ofSource";
 import { useHasUnexportedChanges } from "@/features/speech/result/unexportedNow";
 import { useSpeechEngineStore } from "@/features/speech/store";
 import { isSpeechLanguage } from "@/features/speech/validation";
+import { useTimelineStore } from "@/features/timeline";
 import { getResolvedLanguage } from "@/i18n";
 import { countOptions, type MessageValues } from "@/i18n/countOptions";
 import { isMacOS } from "@/lib/platform";
@@ -49,10 +59,11 @@ import type {
   RecognizeSpeechPhase,
   RecognizeSpeechTarget,
 } from "./recognizeSpeechDialogController";
-import { recognizeSpeechDialog } from "./recognizeSpeechDialogPage";
+import { hasClipOfSource, recognizeSpeechDialog } from "./recognizeSpeechDialogPage";
 import {
   blockOffersSpeechSettings,
   failedOutcomeMessage,
+  footerOfPhase,
   presentRecognitionProgress,
   presentRecognizeSpeechOutcome,
   recognizeSpeechBlockKey,
@@ -61,6 +72,7 @@ import {
   SPEECH_DOWNLOAD_NOTE_KEY,
   SPEECH_ENGINE_NAME_KEYS,
   SPEECH_LANGUAGE_NAME_KEYS,
+  type RecognizeSpeechFooter,
 } from "./recognizeSpeechPresenter";
 import { recognizeSpeechVideoOf } from "./recognizeSpeechVideo";
 import { useSubtitledVideos } from "./saveSubtitlesDialogPage";
@@ -76,6 +88,17 @@ const handleCancel = () => {
 
 const handleClose = () => {
   recognizeSpeechDialog.close();
+};
+
+/**
+ * Run in Background takes the place of Recognize when the job starts. So the second click of a
+ * double-click on Recognize falls on it, and it must not hide the dialog. A press of a key has the
+ * count 0.
+ */
+const handleRunInBackground = (event: MouseEvent) => {
+  if (event.detail <= 1) {
+    handleClose();
+  }
 };
 
 const handleOpenSettings = () => {
@@ -107,19 +130,22 @@ const keepOpen = (event: Event) => {
  * engine, the duration of the video and the list of the languages. So it follows each change of
  * the state of the engines and of the engine preference. When the video has a result, it says that
  * a new recognition replaces it. While a job runs, it shows the engine, the language and the
- * duration that Recognize fixed, the progress, and Cancel as the one button of the footer. After
- * Cancel, it shows that it cancels until the job ends, with Recognize not enabled. After the job,
- * it shows the outcome as it was at the end: the count of the cues, that the page did not keep the
- * result, or the error. It offers Recognize again when the admission allows it, as before the job.
+ * duration that Recognize fixed, and the progress. After Cancel, it shows that it cancels until the job
+ * ends, with Recognize not enabled. After the job, it shows the outcome as it was at the end: the count
+ * of the cues, that the page did not keep the result, or the error.
  *
- * A press outside the dialog does not close it, so a click cannot cancel a job by mistake.
- * Escape and the close button of the dialog close it in each phase. Close in the footer closes it
- * too, and shows in each phase but `running`, in which Cancel takes its place. Each close cancels
- * the job that runs.
+ * The footer depends on the phase (`footerOfPhase`):
  *
- * With the outcome `finished`, the footer offers Save Subtitles… (ADR 091), enabled while the
- * video has a result with a cue. It closes this dialog, and opens the Save Subtitles dialog with
- * the video selected.
+ * - While a job runs: Cancel, and Run in Background, which closes the dialog. The job continues, and
+ *   the status bar shows it (ADR 110).
+ * - After the outcome `finished`: Save Subtitles… (ADR 091), enabled while the video has a result with
+ *   a cue, and Done. Save Subtitles… closes this dialog, and opens the Save Subtitles dialog with the
+ *   video selected. The dialog shows the engine, the language and the duration of the job, and nothing
+ *   about a new recognition: the menu of the clip starts one.
+ * - Otherwise: Close, and Recognize, when the admission allows it.
+ *
+ * A press outside the dialog does not close it. Escape and the close button of the dialog close it in
+ * each phase. No close cancels a job.
  *
  * It is a modal dialog of the main window: the title bar knows it (`titleBarModal.ts`), and the
  * gate of the match prompt reads its store. The controller `recognizeSpeechDialog` holds its
@@ -130,18 +156,18 @@ const keepOpen = (event: Event) => {
  * body, which reads the video from the stores, costs nothing while the dialog is closed.
  */
 export function RecognizeSpeechDialog() {
+  const open = useStore(recognizeSpeechDialog.store, (state) => state.open);
   const phase = useStore(recognizeSpeechDialog.store, (state) => state.phase);
   // It stays after the close, so the dialog keeps its text during its close animation.
   const target = useStore(recognizeSpeechDialog.store, (state) => state.target);
-  const open = phase.kind !== "closed";
   const contentRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const recognizeRef = useRef<HTMLButtonElement>(null);
-  const cancelRef = useRef<HTMLButtonElement>(null);
+  const backgroundRef = useRef<HTMLButtonElement>(null);
   const [focusReturn] = useState(createConfirmFocusReturn);
 
-  // Keep the last open phase while the dialog plays its close animation, so its text does not
-  // disappear before the dialog does.
+  // Keep the last phase of the open dialog while it plays its close animation, so its text does not
+  // change before the dialog disappears.
   const [shownPhase, setShownPhase] = useState<RecognizeSpeechPhase>(phase);
   if (open && phase !== shownPhase) {
     setShownPhase(phase);
@@ -164,22 +190,21 @@ export function RecognizeSpeechDialog() {
         onInteractOutside={keepOpen}
         onOpenAutoFocus={(event) => {
           // Radix dispatches this before it moves the focus, so the active element is still the
-          // element that held the focus at the open. Recognize takes the focus when it is
-          // enabled, else Close.
+          // element that held the focus at the open.
           const opener = document.activeElement;
           focusReturn.noteOpened(
             toFocusCandidate(opener),
             toDeferredFocusCandidate(openEnclosingDialog(opener)),
-            // The opener is the item of the menu of a clip, which goes with its menu.
+            // The opener is the item of the menu of a clip, which goes with its menu, or the item
+            // of the status bar, which goes while the dialog is open.
             toDeferredFocusCandidate(menuTriggerOf(opener)),
+            target === null
+              ? null
+              : toDeferredFocusCandidate(() => clipMenuTrigger(target.clipId)),
             toDeferredFocusCandidate(fileMenuTrigger),
           );
           event.preventDefault();
-          const recognize = recognizeRef.current;
-          (recognize !== null && !recognize.disabled
-            ? recognize
-            : closeRef.current
-          )?.focus();
+          focusFooter(recognizeRef, backgroundRef, closeRef);
         }}
         onCloseAutoFocus={(event) => {
           // A dialog that opened meanwhile keeps the focus, as Save Subtitles does.
@@ -198,7 +223,7 @@ export function RecognizeSpeechDialog() {
             contentRef={contentRef}
             closeRef={closeRef}
             recognizeRef={recognizeRef}
-            cancelRef={cancelRef}
+            backgroundRef={backgroundRef}
           />
         )}
       </DialogContent>
@@ -206,18 +231,35 @@ export function RecognizeSpeechDialog() {
   );
 }
 
+/**
+ * Gives the focus to the main button of the footer: Recognize while it is enabled, Run in Background
+ * while a job runs, else Close or Done. The footer has no button for the other refs.
+ */
+function focusFooter(
+  recognizeRef: RefObject<HTMLButtonElement | null>,
+  backgroundRef: RefObject<HTMLButtonElement | null>,
+  closeRef: RefObject<HTMLButtonElement | null>,
+): void {
+  const recognize = recognizeRef.current;
+  const main =
+    recognize !== null && !recognize.disabled
+      ? recognize
+      : (backgroundRef.current ?? closeRef.current);
+  main?.focus();
+}
+
 interface RecognizeSpeechBodyProps {
   /** The source whose video the dialog recognizes. */
   readonly target: RecognizeSpeechTarget;
-  /** The phase to show: the phase of the store, or the last open phase while the dialog closes. */
+  /** The phase to show: the phase of the store, or the last one before the close while it closes. */
   readonly phase: RecognizeSpeechPhase;
-  /** True while the phase of the store is not `closed`. */
+  /** True while the dialog is open. */
   readonly open: boolean;
   /** The elements that the focus rules of the dialog read. */
   readonly contentRef: RefObject<HTMLDivElement | null>;
   readonly closeRef: RefObject<HTMLButtonElement | null>;
   readonly recognizeRef: RefObject<HTMLButtonElement | null>;
-  readonly cancelRef: RefObject<HTMLButtonElement | null>;
+  readonly backgroundRef: RefObject<HTMLButtonElement | null>;
 }
 
 /** The content of the dialog, inside `DialogContent`. */
@@ -228,7 +270,7 @@ function RecognizeSpeechBody({
   contentRef,
   closeRef,
   recognizeRef,
-  cancelRef,
+  backgroundRef,
 }: RecognizeSpeechBodyProps) {
   const { t, i18n } = useTranslation();
   // TypeScript does not know the keys that a presenter gives.
@@ -249,6 +291,9 @@ function RecognizeSpeechBody({
     [sourceId, media, override, timecodeFormat],
   );
   const hasLength = video !== null;
+  const onTimeline = useTimelineStore((state) =>
+    hasClipOfSource(state.clips, sourceId),
+  );
   const engineStatus = useSpeechEngineStore((state) => state.status);
   const enginePhase = useSpeechEngineStore((state) => state.phase);
   const engineChoice = useSpeechEnginePreference((state) => state.engine);
@@ -257,6 +302,7 @@ function RecognizeSpeechBody({
   const admission = useMemo(
     () =>
       admitRecognition({
+        onTimeline,
         hasLength,
         engines: { status: engineStatus, phase: enginePhase },
         engineChoice,
@@ -264,6 +310,7 @@ function RecognizeSpeechBody({
         interfaceLanguage,
       }),
     [
+      onTimeline,
       hasLength,
       engineStatus,
       enginePhase,
@@ -288,7 +335,7 @@ function RecognizeSpeechBody({
     shownPhase.kind === "running" || shownPhase.kind === "canceling"
       ? shownPhase
       : null;
-  const running = shownPhase.kind === "running";
+  const footer = footerOfPhase(shownPhase);
   const outcome =
     shownPhase.kind === "ended"
       ? presentRecognizeSpeechOutcome(shownPhase.outcome)
@@ -297,33 +344,42 @@ function RecognizeSpeechBody({
     shownPhase.kind === "running"
       ? presentRecognitionProgress(shownPhase, interfaceLanguage)
       : null;
-  const canRecognize = job === null && admission.kind === "ready";
-  const blockReason = admission.kind === "blocked" ? admission.reason : null;
+  // The engine, the language and the duration that Recognize fixed, for a job and for the recognition
+  // that finished. The dialog offers no new recognition then.
+  const fixed =
+    job ??
+    (shownPhase.kind === "ended" && shownPhase.outcome.kind === "finished"
+      ? shownPhase.outcome
+      : null);
+  const canRecognize = fixed === null && admission.kind === "ready";
+  const blockReason =
+    fixed === null && admission.kind === "blocked" ? admission.reason : null;
   const offersSettings =
-    job === null &&
-    ((blockReason !== null && blockOffersSpeechSettings(blockReason)) ||
-      (outcome?.kind === "failed" && outcome.modelHint));
+    (blockReason !== null && blockOffersSpeechSettings(blockReason)) ||
+    (outcome?.kind === "failed" && outcome.modelHint);
   const engine =
-    job !== null ? job.engine : admission.kind === "ready" ? admission.engine : null;
-  const duration = job !== null ? job.duration : (video?.duration ?? null);
-  const blocked = blockReason !== null && job === null;
+    fixed !== null
+      ? fixed.engine
+      : admission.kind === "ready"
+        ? admission.engine
+        : null;
+  const duration = fixed !== null ? fixed.duration : (video?.duration ?? null);
   const showsDownloadNote =
-    job === null && admission.kind === "ready" && admission.downloadNote;
+    fixed === null && admission.kind === "ready" && admission.downloadNote;
 
-  // The footer changes its buttons when a job starts and when it ends or is canceled, and the
-  // button that held the focus can go. The focus then goes to Cancel while the job runs, and
-  // after it to Recognize when it is enabled, else to Close. A focus that is still in the dialog
-  // stays. The open of the dialog is not such a change: `onOpenAutoFocus` places the focus then.
-  // `runningBefore` is null while the dialog is closed.
-  const runningBefore = useRef<boolean | null>(null);
+  // Another footer has other buttons, so the button that held the focus goes. The main button of the
+  // new footer then takes the focus. A focus that is still in the dialog stays. The open of the dialog is
+  // not such a change: `onOpenAutoFocus` places the focus then. `footerBefore` is null while the
+  // dialog is closed.
+  const footerBefore = useRef<RecognizeSpeechFooter | null>(null);
   useEffect(() => {
     if (!open) {
-      runningBefore.current = null;
+      footerBefore.current = null;
       return;
     }
-    const before = runningBefore.current;
-    runningBefore.current = running;
-    if (before === null || before === running) {
+    const before = footerBefore.current;
+    footerBefore.current = footer;
+    if (before === null || before === footer) {
       return;
     }
     const content = contentRef.current;
@@ -331,20 +387,20 @@ function RecognizeSpeechBody({
     if (content === null || (active !== null && content.contains(active))) {
       return;
     }
-    const recognize = recognizeRef.current;
-    const target = running
-      ? cancelRef.current
-      : recognize !== null && !recognize.disabled
-        ? recognize
-        : closeRef.current;
-    target?.focus();
-  }, [open, running, contentRef, closeRef, recognizeRef, cancelRef]);
+    focusFooter(recognizeRef, backgroundRef, closeRef);
+  }, [open, footer, contentRef, closeRef, recognizeRef, backgroundRef]);
 
   return (
     <>
       <DialogHeader className="pr-6">
         <DialogTitle>{t("speechRecognition.title")}</DialogTitle>
-        <DialogDescription>{t("speechRecognition.description")}</DialogDescription>
+        {/* A job reads the audio track of its start, and the user can choose another one behind the
+            editor. So only the text of a new recognition names the current track. */}
+        <DialogDescription>
+          {fixed !== null
+            ? t("speechRecognition.jobDescription")
+            : t("speechRecognition.description")}
+        </DialogDescription>
       </DialogHeader>
 
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-2 text-sm">
@@ -354,7 +410,7 @@ function RecognizeSpeechBody({
         {/* The name keeps each of its spaces, and it can break at any place, so a long name with
             no space stays inside the dialog. */}
         <dd className="wrap-anywhere whitespace-pre-wrap">{target.name}</dd>
-        {!blocked && (
+        {blockReason === null && (
           <>
             <dt className="text-xs font-medium text-muted-foreground">
               {t("speechRecognition.engine")}
@@ -370,8 +426,8 @@ function RecognizeSpeechBody({
               {t("speechRecognition.language")}
             </dt>
             <dd>
-              {job !== null ? (
-                translate(SPEECH_LANGUAGE_NAME_KEYS[job.language])
+              {fixed !== null ? (
+                translate(SPEECH_LANGUAGE_NAME_KEYS[fixed.language])
               ) : admission.kind === "ready" ? (
                 <Select value={admission.language} onValueChange={handleLanguageChange}>
                   <SelectTrigger
@@ -394,7 +450,7 @@ function RecognizeSpeechBody({
         )}
       </dl>
 
-      {blocked && (
+      {blockReason !== null && (
         // The reason that the dialog offers no Recognize. It is not an error of an action, so the
         // notice is neutral.
         <Notice role="status" icon={Info}>
@@ -470,22 +526,59 @@ function RecognizeSpeechBody({
       )}
 
       <DialogFooter>
-        {/* Up to four buttons: they wrap onto more lines in place of a wider dialog. */}
-        <DialogActions
-          wrap
-          cancel={
-            running ? (
-              <Button ref={cancelRef} variant="outline" onClick={handleCancel}>
+        {/* Each footer is keyed, so a change of the footer mounts new buttons. A button of the old
+            footer never stays under the focus with the action of a button of the new one. */}
+        {footer === "run" ? (
+          <DialogActions
+            key="run"
+            cancel={
+              <Button variant="outline" onClick={handleCancel}>
                 {t("common.cancel")}
               </Button>
-            ) : (
+            }
+            primary={
+              <Button ref={backgroundRef} onClick={handleRunInBackground}>
+                {t("speechRecognition.runInBackground")}
+              </Button>
+            }
+          />
+        ) : footer === "finished" ? (
+          <DialogActions
+            key="finished"
+            extras={[
+              {
+                key: "saveSubtitles",
+                role: "alternative",
+                node: saveSubtitlesButton.shown ? (
+                  <Button
+                    variant="outline"
+                    disabled={!saveSubtitlesButton.enabled}
+                    onClick={handleSaveSubtitles}
+                  >
+                    {t("speechRecognition.saveSubtitles")}
+                  </Button>
+                ) : null,
+              },
+            ]}
+            // Done closes the dialog and changes nothing, so it takes the place of Cancel, as in the
+            // export dialog. It is still the default button.
+            cancel={
+              <Button ref={closeRef} onClick={handleClose}>
+                {t("speechRecognition.done")}
+              </Button>
+            }
+          />
+        ) : (
+          /* Up to three buttons: they wrap onto more lines in place of a wider dialog. */
+          <DialogActions
+            key="setup"
+            wrap
+            cancel={
               <Button ref={closeRef} variant="outline" onClick={handleClose}>
                 {t("common.close")}
               </Button>
-            )
-          }
-          primary={
-            running ? null : (
+            }
+            primary={
               <Button
                 ref={recognizeRef}
                 disabled={!canRecognize}
@@ -493,42 +586,28 @@ function RecognizeSpeechBody({
               >
                 {t("speechRecognition.recognize")}
               </Button>
-            )
-          }
-          extras={[
-            {
-              key: "settings",
-              role: "alternative",
-              node: offersSettings ? (
-                <Button variant="outline" onClick={handleOpenSettings}>
-                  {t("speechRecognition.openSettings")}
-                </Button>
-              ) : null,
-            },
-            {
-              key: "saveSubtitles",
-              role: "alternative",
-              node: saveSubtitlesButton.shown ? (
-                <Button
-                  variant="outline"
-                  disabled={!saveSubtitlesButton.enabled}
-                  onClick={handleSaveSubtitles}
-                >
-                  {t("speechRecognition.saveSubtitles")}
-                </Button>
-              ) : null,
-            },
-          ]}
-        />
+            }
+            extras={[
+              {
+                key: "settings",
+                role: "alternative",
+                node: offersSettings ? (
+                  <Button variant="outline" onClick={handleOpenSettings}>
+                    {t("speechRecognition.openSettings")}
+                  </Button>
+                ) : null,
+              },
+            ]}
+          />
+        )}
       </DialogFooter>
 
-      {/* The close button of the dialog. It closes the dialog in each phase, and so cancels a
-          job that runs, while Cancel in the footer keeps the dialog open. */}
+      {/* The close button of the dialog. While a job runs, its name says that the job continues. */}
       <Button
         variant="ghost"
         size="icon-sm"
         className="absolute top-2 right-2"
-        aria-label={t("common.close")}
+        aria-label={footer === "run" ? t("speechRecognition.hide") : t("common.close")}
         onClick={handleClose}
       >
         <XIcon />

@@ -4,6 +4,7 @@
 - Date: 2026-12-23
 - Deciders: capric98
 - Amends: ADR 007, ADR 027, ADR 045, ADR 052, ADR 072, ADR 085, ADR 089, ADR 091, ADR 094
+- Amended by: ADR 110
 
 ## Context
 
@@ -105,7 +106,8 @@ Clear Timeline. So these points are true:
 - Undo works at each time at which an edit works.
 - No edit comes between a question about lost work and the loss.
 - A recognition stores its result only while its dialog is open. So its end replaces no edit that came after
-  its start.
+  its start. (Changed on 2026-12-29, ADR 110: a recognition can run with its dialog closed. While it runs, the
+  main window refuses an edit of the subtitles of the same audio with the answer `recognitionRuns`.)
 
 An import has no such rule (ADR 094). Its cues are in a file, and the user can import them again.
 

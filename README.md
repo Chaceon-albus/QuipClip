@@ -252,7 +252,13 @@ To make subtitles:
 2. Select **Recognize Speech…**.
 3. Select the language of the speech.
 4. Click **Recognize**.
-5. Keep the dialog open until the recognition finishes. If you close it, the recognition stops.
+5. Wait until the recognition finishes. To continue your work during the recognition, click **Run in
+   Background**. The status bar then shows the progress.
+
+To stop a recognition that runs in the background, click its progress in the status bar, and then
+click **Cancel**. The recognition also stops when you open another project or clear the timeline.
+QuipClip recognizes one file at a time. During a recognition, you cannot correct or delete the
+subtitles of the audio track that QuipClip recognizes.
 
 QuipClip recognizes the complete video, so you can mark the segments before or after this. The
 preview then shows the subtitle of the frame on the picture. The export does not write the

@@ -132,6 +132,7 @@ document summarizes them and shows how the parts fit together.
 | [`107-show-the-right-picture-in-a-cut-mp4-and-after-each-seek.md`](../.agents/decisions/107-show-the-right-picture-in-a-cut-mp4-and-after-each-seek.md)                 | A cut MP4 has the right marks, and a seek to a PTS shows the picture of that PTS           |
 | [`108-show-the-right-pts-at-the-first-seek-behind-a-playback.md`](../.agents/decisions/108-show-the-right-pts-at-the-first-seek-behind-a-playback.md)                   | On macOS, the first seek behind a playback of an MP4 gives the right mark                  |
 | [`109-open-audio-files-in-projects-of-their-own.md`](../.agents/decisions/109-open-audio-files-in-projects-of-their-own.md)                                             | A project can have audio files in place of videos, with steps of 10 ms and its own player  |
+| [`110-let-a-recognition-run-behind-the-editor.md`](../.agents/decisions/110-let-a-recognition-run-behind-the-editor.md)                                                 | A recognition of speech continues while its dialog is closed, and the status bar shows it  |
 
 ## Shape
 
@@ -647,8 +648,8 @@ in a job object, so the exit ends all of them (ADR 093).
 
 The window close and the custom macOS Quit item both reach one frontend decision (ADR 027). It
 checks for work of the project that a quit would lose (ADR 089), and for subtitles with changes that
-no file has (ADR 095). It also checks for an active or queued export, and for an unsaved preset
-draft. When it finds one of them, it asks. Else it calls the `confirm_quit` command with no prompt. A
+no file has (ADR 095). It also checks for an active or queued export, for a speech recognition that
+runs (ADR 110), and for an unsaved preset draft. When it finds one of them, it asks. Else it calls the `confirm_quit` command with no prompt. A
 quit drops a pending In point and all other subtitles, and does not ask about them (ADR 089, ADR
 091). An import of videos adds clips and replaces nothing, so it does not ask to save. Clear
 Timeline asks when segments exist (ADR 052). Exits that cannot be prevented, such as the Dock Quit
@@ -847,6 +848,13 @@ export presets and the segments do not change a recognition:
    report of the progress, or the end.
 3. The job makes the cues from the segments. The time of a cue counts from the start PTS of the
    video.
+
+A close of the Recognize Speech dialog hides it, and the recognition continues (ADR 110). The
+status bar then shows its progress and its outcome, next to those of an export. One recognition runs
+at a time, and there is no queue. The store of the dialog holds the open state and the phase of the
+recognition apart. While a recognition runs, the main window refuses an import and an edit of the
+subtitles of the same audio. The page cancels the recognition when an event removes all results, and
+when Undo or Redo brings changes back that the dialog did not name.
 
 The main window keeps one result for each recognized audio, for the session. An import of a
 subtitle file also gives such a result (ADR 094). The key of a result is the file with its revision,

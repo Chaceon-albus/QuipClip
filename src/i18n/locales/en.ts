@@ -368,6 +368,8 @@ export const en = {
       // The exports that wait in the queue. The exit drops them before they start (ADR 049).
       queued_one: "{{count}} export in the queue will not start.",
       queued_other: "{{count}} exports in the queue will not start.",
+      // A speech recognition runs, also behind the editor (ADR 110).
+      recognition: "The speech recognition will stop.",
       preset: "The unsaved changes to “{{name}}” will be lost.",
       presetUnnamed: "The unsaved changes to the preset will be lost.",
     },
@@ -795,6 +797,26 @@ export const en = {
       output: "Output: {{name}}",
       showHint: "Click to show the export window.",
       dismiss: "Dismiss",
+    },
+    // A speech recognition behind the editor (ADR 110). It can show at the right of `export`, so
+    // each line names the speech recognition.
+    recognition: {
+      starting: "Starting speech recognition…",
+      // The step that reads the audio to find its gaps, before the recognition starts (ADR 097).
+      // {{percent}} is a percent in the number format of the language, such as "40%".
+      checkingAudio: "Speech · checking audio {{percent}}",
+      running: "Recognizing speech {{percent}}",
+      canceling: "Stopping speech recognition…",
+      // {{count}} is the number of the subtitles. It can be 0.
+      finished_one: "Speech recognized · {{count}} subtitle",
+      finished_other: "Speech recognized · {{count}} subtitles",
+      failed: "Speech recognition failed",
+      // QuipClip stopped it, for example after Clear Timeline. The tooltip shows
+      // `speechRecognition.discarded` or `speechRecognition.discardedForChanges`.
+      discarded: "Speech recognition stopped",
+      file: "File: {{name}}",
+      showHint: "Click to show the speech recognition.",
+      dismiss: "Dismiss the speech recognition result",
     },
   },
   settings: {
@@ -2108,6 +2130,10 @@ export const en = {
     title: "Recognize Speech",
     description:
       "QuipClip recognizes the speech on the current audio track, from the start to the end of the clip.",
+    // For a recognition that runs or finished. It read the track of its start, and the user can choose
+    // another track during the recognition (ADR 110).
+    jobDescription:
+      "QuipClip recognizes the speech from the start to the end of the clip, on the audio track that was selected at the start of the recognition.",
     // The labels of the four lines of the dialog: the name of the file, the engine, the duration of
     // the file, and the language list.
     video: "File",
@@ -2136,6 +2162,13 @@ export const en = {
     // exported file has.
     replaceChangesNote: "The current subtitles have changes that you did not export.",
     recognize: "Recognize",
+    // It closes the dialog, and the recognition continues (ADR 110). It matches
+    // `export.action.runInBackground`.
+    runInBackground: "Run in Background",
+    // The accessible name of the close button of the dialog while a recognition runs.
+    hide: "Hide (recognition continues)",
+    // It closes the dialog after a recognition that finished.
+    done: "Done",
     // Under the progress bar while QuipClip reads the audio of the video to find its gaps, before
     // the recognition starts (ADR 097). {{percent}} is a percent in the number format of the
     // language, such as "40%".
@@ -2154,9 +2187,13 @@ export const en = {
     // Under the engine and the language after Cancel, until the recognition ends.
     canceling: "Canceling the recognition…",
     // The open of a project file, the restore of an autosave or Clear Timeline came while the
-    // recognition ran.
+    // recognition ran, and it stopped the recognition (ADR 110).
     discarded:
-      "The timeline was replaced or cleared while the recognition ran, so QuipClip did not keep the result.",
+      "The timeline was replaced or cleared, so QuipClip stopped the recognition and kept no result.",
+    // An Undo or a Redo during the recognition brought back subtitles with changes that no exported
+    // file has, and the dialog did not say that the recognition replaces them (ADR 110).
+    discardedForChanges:
+      "Undo or Redo brought back subtitle changes that you did not export. QuipClip stopped the recognition, so it does not replace them.",
     // The first line of a failure. A message of `speechRecognitionError` or of the export
     // follows.
     failed: "The recognition did not finish.",
@@ -2176,6 +2213,8 @@ export const en = {
     // Why the dialog offers no Recognize. With no engine on macOS, the dialog shows
     // `settings.speech.noEngine`.
     block: {
+      // The user removed the clips of the file while its recognition ran behind the editor (ADR 110).
+      notOnTimeline: "This file is no longer on the timeline.",
       // The probe of the file gives no start or no end of the video.
       noLength:
         "QuipClip cannot find the length of this file, so it cannot recognize the speech.",
@@ -2425,6 +2464,9 @@ export const en = {
     // The main window takes no change while one of its dialogs or menus is open. For a short time it
     // also takes none with no dialog, for example while it saves the project before a quit.
     busy: "The main window cannot change a subtitle now. Close any open dialog or menu there, and try again.",
+    // A recognition of this audio runs, and its end would replace the change (ADR 110).
+    recognitionRuns:
+      "QuipClip did not change the subtitle, because it is recognizing the speech of this file, and the result will replace these subtitles. To change them, cancel the recognition, and then try again.",
   },
   // The failures of the step before the save of the subtitles of the edited version (ADR 091,
   // ADR 011): QuipClip asks for the start of each marked segment in the export. They show under
@@ -2530,7 +2572,8 @@ export const en = {
       "The speech recognition request needs more than 83 FFmpeg inputs.",
     // The failures of the run.
     // The audio track that the user chose can have no audio while another one has some.
-    noAudio: "QuipClip found no audio to recognize in the current audio track.",
+    noAudio:
+      "QuipClip found no audio to recognize in the audio track that was selected at the start of the recognition.",
     workerStartFailed: "QuipClip could not start the speech recognition engine.",
     // Each failure of the process of the engine or of its messages that has no code of its own.
     // {{engine}} is the name of the engine of the job (see `engineUnavailable`).

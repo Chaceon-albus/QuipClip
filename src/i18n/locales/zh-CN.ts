@@ -219,6 +219,7 @@ export const zhCN: TranslationCatalog = {
         "{{count}} 个文件的字幕有未导出的修改。项目文件不包含字幕。",
       export: "导出将停止。",
       queued_other: "队列中的 {{count}} 个导出将不会开始。",
+      recognition: "语音识别将停止。",
       preset: "对“{{name}}”的未保存更改将丢失。",
       presetUnnamed: "预设的未保存更改将丢失。",
     },
@@ -469,6 +470,19 @@ export const zhCN: TranslationCatalog = {
       output: "输出：{{name}}",
       showHint: "点击显示导出窗口。",
       dismiss: "关闭提示",
+    },
+    recognition: {
+      starting: "正在启动语音识别…",
+      checkingAudio: "识别语音 · 检查音频 {{percent}}",
+      running: "正在识别语音 {{percent}}",
+      canceling: "正在停止语音识别…",
+      // Chinese selects the `other` plural category for every count, so it has no `_one` form.
+      finished_other: "识别完成 · {{count}} 条字幕",
+      failed: "语音识别失败",
+      discarded: "语音识别已停止",
+      file: "文件：{{name}}",
+      showHint: "点击显示语音识别。",
+      dismiss: "关闭语音识别提示",
     },
   },
   settings: {
@@ -1415,6 +1429,7 @@ export const zhCN: TranslationCatalog = {
   speechRecognition: {
     title: "识别语音",
     description: "QuipClip 识别当前音轨中从素材开头到结尾的语音。",
+    jobDescription: "QuipClip 识别从素材开头到结尾的语音，使用识别开始时选定的音轨。",
     video: "文件",
     engine: "引擎",
     duration: "时长",
@@ -1431,13 +1446,18 @@ export const zhCN: TranslationCatalog = {
     replaceNote_other: "此文件已有 {{count}} 条字幕。识别完成后会替换这些字幕。",
     replaceChangesNote: "现有字幕有未导出的修改。",
     recognize: "识别",
+    runInBackground: "后台运行",
+    hide: "隐藏（识别继续）",
+    done: "完成",
     checkingAudio: "正在检查音频（{{percent}}）…",
     starting: "正在启动语音识别…",
     progress: "已识别 {{done}} / {{total}}",
     progressLabel: "识别进度",
     finished_other: "识别已完成，共 {{count}} 条字幕。",
     canceling: "正在取消语音识别…",
-    discarded: "识别期间时间轴已被替换或清空，因此 QuipClip 未保留识别结果。",
+    discarded: "时间轴已被替换或清空，因此 QuipClip 停止了识别，未保留结果。",
+    discardedForChanges:
+      "撤销或重做恢复了未导出的字幕修改。为避免替换这些修改，QuipClip 停止了识别。",
     failed: "识别未完成。",
     modelLoadFailedHint: "您可以在“设置”的“语音”标签页中移除模型，然后重新下载。",
     openSettings: "打开语音设置…",
@@ -1447,6 +1467,7 @@ export const zhCN: TranslationCatalog = {
       hide: "隐藏详细信息",
     },
     block: {
+      notOnTimeline: "此文件已不在时间轴上。",
       noLength: "QuipClip 无法确定此文件的长度，因此无法识别其中的语音。",
       noModel:
         "QuipClip 需要 Fun-ASR-Nano 模型才能识别语音。请在“设置”的“语音”标签页中下载该模型。",
@@ -1574,6 +1595,8 @@ export const zhCN: TranslationCatalog = {
     gone: "无法修改字幕，因为该行已从列表中移除。",
     tooLong: "一条字幕最多可有 1,000 个字符。",
     busy: "主窗口现在无法修改字幕。请关闭其中打开的对话框或菜单，然后重试。",
+    recognitionRuns:
+      "未修改字幕，因为正在识别此文件的语音，识别结果将替换这些字幕。要修改字幕，请先取消识别，然后重试。",
   },
   pieceStartsError: {
     invalidRequest: "计算成片时间的请求无效。",
@@ -1617,7 +1640,7 @@ export const zhCN: TranslationCatalog = {
       "QuipClip 无法在应用程序缓存目录中创建语音识别工作目录，或无法向该目录写入文件。",
     tooManySources: "语音识别请求使用的文件过多。",
     piecesOutOfOrder: "语音识别请求需要超过 83 个 FFmpeg 输入。",
-    noAudio: "当前音轨中没有可供识别的音频。",
+    noAudio: "识别开始时选定的音轨中没有可供识别的音频。",
     workerStartFailed: "无法启动语音识别引擎。",
     workerFailed: "QuipClip 无法使用{{engine}}完成语音识别。",
     modelLoadFailed: "Fun-ASR-Nano 引擎无法加载模型，或该模型不是引擎所需的模型。",

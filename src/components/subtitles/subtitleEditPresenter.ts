@@ -2,7 +2,7 @@
  * The texts of the notice of an edit or of a deletion that changed nothing (ADR 095, "After the answer",
  * ADR 011). The function returns catalog keys, and does not call the i18n runtime.
  *
- * Three of the reasons need one sentence. After a request that failed, the notice has the same message
+ * Four of the reasons have a complete text. After a request that failed, the notice has the same message
  * as after an import or an export (`subtitleFilesPresenter.ts`), with a title. The main window can have
  * made the change then, unless it did not take the request (`noAnswer`), and the title says so.
  *
@@ -28,6 +28,8 @@ export function presentSubtitleEditFailure(
       return failureView(null, ["subtitleEditError.tooLong"], null);
     case "busy":
       return failureView(null, ["subtitleEditError.busy"], null);
+    case "recognitionRuns":
+      return failureView(null, ["subtitleEditError.recognitionRuns"], null);
     case "request":
       return failureView(
         failure.code === "noAnswer"

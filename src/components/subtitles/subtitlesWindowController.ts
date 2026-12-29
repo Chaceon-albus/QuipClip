@@ -173,6 +173,8 @@ export type SubtitleEditFailure =
   | { readonly step: "tooLong" }
   /** The main window takes no edit now. */
   | { readonly step: "busy" }
+  /** A recognition of the audio of the subtitle runs. */
+  | { readonly step: "recognitionRuns" }
   /** The main window gave no answer that the page can read. */
   | ({ readonly step: "request" } & SubtitlesWindowFailure)
   /** The work of the main window failed. */

@@ -37,13 +37,19 @@ const VIDEO_A = testVideo("A");
 
 const FINISHED: RecognizeSpeechPhase = {
   kind: "ended",
-  outcome: { kind: "finished", cueCount: 1, audioKey: VIDEO_A.result.audioKey },
+  outcome: {
+    kind: "finished",
+    cueCount: 1,
+    audioKey: VIDEO_A.result.audioKey,
+    engine: "funAsrNano",
+    language: "zh",
+    duration: "00:00:10",
+  },
 };
 
 /** Each phase of the Recognize Speech dialog but `ended` with the outcome `finished`. */
 const OTHER_PHASES: readonly RecognizeSpeechPhase[] = [
-  { kind: "closed" },
-  { kind: "open" },
+  { kind: "idle" },
   {
     kind: "running",
     job: 1,
@@ -51,19 +57,21 @@ const OTHER_PHASES: readonly RecognizeSpeechPhase[] = [
     language: "zh",
     duration: "00:00:10",
     audioKey: VIDEO_A.result.audioKey,
-    before: { kind: "open" },
+    replacesChanges: false,
+    before: { kind: "idle" },
     preparing: null,
     progress: null,
   },
   {
     kind: "canceling",
+    cause: "user",
     job: 1,
     engine: "funAsrNano",
     language: "zh",
     duration: "00:00:10",
-    before: { kind: "open" },
+    before: { kind: "idle" },
   },
-  { kind: "ended", outcome: { kind: "discarded" } },
+  { kind: "ended", outcome: { kind: "discarded", cause: "removal" } },
   {
     kind: "ended",
     outcome: {
@@ -135,7 +143,14 @@ describe("the button Save Subtitles… of the Recognize Speech dialog", () => {
     const { audioKey } = VIDEO_A.result;
     const nothingFound: RecognizeSpeechPhase = {
       kind: "ended",
-      outcome: { kind: "finished", cueCount: 0, audioKey },
+      outcome: {
+        kind: "finished",
+        cueCount: 0,
+        audioKey,
+        engine: "funAsrNano",
+        language: "zh",
+        duration: "00:00:10",
+      },
     };
     expect(presentSaveSubtitlesButton(nothingFound, "A", [])).toEqual({
       shown: true,

@@ -27,7 +27,10 @@ import type {
 } from "@/features/speech/recognition/types";
 import type { SpeechEngine, SpeechLanguage } from "@/features/speech/types";
 import type { RecognizeSpeechBlock } from "./recognizeSpeechAdmission";
-import type { RecognizeSpeechOutcome } from "./recognizeSpeechDialogController";
+import type {
+  RecognizeSpeechOutcome,
+  RecognizeSpeechPhase,
+} from "./recognizeSpeechDialogController";
 
 /** The item Recognize Speech… of the menu of a clip. */
 export interface RecognizeSpeechMenuItemView {
@@ -69,6 +72,8 @@ export function recognizeSpeechBlockKey(
   macOS: boolean,
 ): string {
   switch (reason) {
+    case "notOnTimeline":
+      return "speechRecognition.block.notOnTimeline";
     case "noLength":
       return "speechRecognition.block.noLength";
     // The texts of the Speech tab of Settings for the same states of the engine store.
@@ -181,6 +186,20 @@ export const RECOGNITION_REPLACE_NOTE_KEY = "speechRecognition.replaceNote";
 export const RECOGNITION_REPLACE_CHANGES_NOTE_KEY =
   "speechRecognition.replaceChangesNote";
 
+/** How far a job that runs is, from its last messages. */
+export type RecognitionProgressMeasure =
+  /** The job reports no progress, or the check of the audio ended, or the total is not known. */
+  | { readonly step: "starting"; readonly percent: null }
+  /** The job reads the audio to find its gaps (ADR 097). `percent` is a whole number. */
+  | { readonly step: "checkingAudio"; readonly percent: number }
+  /** The job recognizes. `done` and `total` are seconds of the audio, with `done` in the total. */
+  | {
+      readonly step: "recognizing";
+      readonly percent: number;
+      readonly done: number;
+      readonly total: number;
+    };
+
 /** What the dialog shows for the progress of a job that runs. */
 export interface RecognitionProgressView {
   /** 0 to 100, or null while the job reports no progress and while the total is not known. */
@@ -190,30 +209,34 @@ export interface RecognitionProgressView {
   readonly values: Readonly<Record<string, string>>;
 }
 
-/** `seconds` of a message of Rust, which are whole microseconds there, in microseconds. */
+/**
+ * `done` in percent of `total`, both in seconds. The length of the audio is a fraction, such as
+ * 1563200/48000 s, so the seconds of a message are rounded. A percent that differs from a whole one
+ * only by that rounding is the whole one, because each display rounds down.
+ */
+function percentOf(done: number, total: number): number {
+  const percent = (done * 100) / total;
+  const whole = Math.round(percent);
+  return Math.abs(percent - whole) < 1e-12 ? whole : percent;
+}
+
+/** `seconds` of the check of the audio, which are whole microseconds in Rust, in microseconds. */
 function microsecondsOf(seconds: number): number {
   return Math.round(seconds * 1_000_000);
 }
 
 /**
- * The view of a job that runs, from the last progress of its check of the audio and of its
- * recognition. The seconds done are clamped to 0 and to the total, so the bar and the line never
- * pass the end.
- *
- * Before the first progress of the recognition, the view shows the check of the audio while it
- * reads (ADR 097). The bar has the whole percent of the line, which the number format of `locale`
- * writes. Without a check, and when the check ended, the bar has no value.
+ * The measure of a job that runs, from the last progress of its check of the audio and of its
+ * recognition. The seconds done are clamped to 0 and to the total, so no display passes the end.
+ * Before the first progress of the recognition, the measure is the check of the audio while it reads.
  */
-export function presentRecognitionProgress(
-  {
-    preparing,
-    progress,
-  }: {
-    readonly preparing: RecognitionPreparing | null;
-    readonly progress: RecognitionProgress | null;
-  },
-  locale: string,
-): RecognitionProgressView {
+export function measureRecognitionProgress({
+  preparing,
+  progress,
+}: {
+  readonly preparing: RecognitionPreparing | null;
+  readonly progress: RecognitionProgress | null;
+}): RecognitionProgressMeasure {
   const check =
     progress === null && preparing !== null
       ? presentAudioCheck(
@@ -222,32 +245,75 @@ export function presentRecognitionProgress(
         )
       : null;
   if (check !== null) {
-    const percent = new Intl.NumberFormat(locale, {
-      style: "percent",
-      maximumFractionDigits: 0,
-    }).format(check.percentFraction);
-    return {
-      percent: check.barValue,
-      key: "speechRecognition.checkingAudio",
-      values: { percent },
-    };
+    return { step: "checkingAudio", percent: check.barValue };
   }
   if (
     progress === null ||
     !Number.isFinite(progress.totalSeconds) ||
     progress.totalSeconds <= 0
   ) {
-    return { percent: null, key: "speechRecognition.starting", values: {} };
+    return { step: "starting", percent: null };
   }
   const total = progress.totalSeconds;
   const done = Number.isFinite(progress.doneSeconds)
     ? Math.min(Math.max(progress.doneSeconds, 0), total)
     : 0;
-  return {
-    percent: (done / total) * 100,
-    key: "speechRecognition.progress",
-    values: { done: formatRemaining(done), total: formatRemaining(total) },
-  };
+  return { step: "recognizing", percent: percentOf(done, total), done, total };
+}
+
+/**
+ * The view of a job that runs (`measureRecognitionProgress`). While the job checks the audio, the bar
+ * has the whole percent of the line, which the number format of `locale` writes. Without a check, and
+ * when the check ended, the bar has no value until the first progress of the recognition.
+ */
+export function presentRecognitionProgress(
+  job: Parameters<typeof measureRecognitionProgress>[0],
+  locale: string,
+): RecognitionProgressView {
+  const measure = measureRecognitionProgress(job);
+  switch (measure.step) {
+    case "starting":
+      return { percent: null, key: "speechRecognition.starting", values: {} };
+    case "checkingAudio": {
+      const percent = new Intl.NumberFormat(locale, {
+        style: "percent",
+        maximumFractionDigits: 0,
+      }).format(measure.percent / 100);
+      return {
+        percent: measure.percent,
+        key: "speechRecognition.checkingAudio",
+        values: { percent },
+      };
+    }
+    case "recognizing":
+      return {
+        percent: measure.percent,
+        key: "speechRecognition.progress",
+        values: {
+          done: formatRemaining(measure.done),
+          total: formatRemaining(measure.total),
+        },
+      };
+  }
+}
+
+/** The buttons of the footer of the dialog (ADR 110). */
+export type RecognizeSpeechFooter =
+  /** Cancel and Run in Background, while a job runs. */
+  | "run"
+  /** Save Subtitles… and Done, after a recognition that finished. */
+  | "finished"
+  /** Close and Recognize, which is enabled when the dialog can start a recognition. */
+  | "setup";
+
+/** The footer of the dialog in the phase `phase`. */
+export function footerOfPhase(phase: RecognizeSpeechPhase): RecognizeSpeechFooter {
+  if (phase.kind === "running") {
+    return "run";
+  }
+  return phase.kind === "ended" && phase.outcome.kind === "finished"
+    ? "finished"
+    : "setup";
 }
 
 /** What the dialog shows for the outcome of the last recognition. */
@@ -287,7 +353,13 @@ export function presentRecognizeSpeechOutcome(
         values: { count: outcome.cueCount },
       };
     case "discarded":
-      return { kind: "discarded", key: "speechRecognition.discarded" };
+      return {
+        kind: "discarded",
+        key:
+          outcome.cause === "removal"
+            ? "speechRecognition.discarded"
+            : "speechRecognition.discardedForChanges",
+      };
     case "failed":
       return {
         kind: "failed",

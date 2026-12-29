@@ -1,7 +1,8 @@
 /**
  * The state model of the Recognize Speech dialog (ADR 085, "Recognize Speech…", and ADR 091): the
  * video of an open, the phases, the identity of a job, the one result of each order of the start
- * reply, the progress, the end, Cancel and the close, and the way to Save Subtitles.
+ * reply, the progress, the end and Cancel, a recognition behind the editor (ADR 110), and the way to
+ * Save Subtitles.
  */
 
 import { describe, expect, it, vi } from "vitest";
@@ -19,13 +20,16 @@ import {
   installRecognitionResultRemoval,
   recognizedAudioKey,
 } from "@/features/speech/result";
+import { editSubtitle } from "@/features/speech/result/edit";
 import type { SpeechEngine, SpeechLanguage } from "@/features/speech/types";
+import type { TimelineStore } from "@/features/timeline/store";
 import type { RecognizeSpeechAdmission } from "./recognizeSpeechAdmission";
 import {
   createRecognizeSpeechDialog,
   createRecognizeSpeechDialogStore,
   isRecognizeSpeechDialogOpen,
   recognizedAudioNow,
+  runningRecognitionJob,
   type RecognizeSpeechNow,
   type RecognizeSpeechPhase,
   type RecognizeSpeechTarget,
@@ -40,7 +44,12 @@ import {
   recognizeSpeechVideoOf,
   type RecognizeSpeechVideo,
 } from "./recognizeSpeechVideo";
-import { SECOND_STREAM, testImported, twoClipTimeline } from "./speechTestSupport";
+import {
+  SECOND_STREAM,
+  testImported,
+  testSource,
+  twoClipTimeline,
+} from "./speechTestSupport";
 
 /** One job that the fake start made. */
 interface FakeJob {
@@ -110,7 +119,17 @@ const FINISHED: RecognitionEnd = {
 /** Waits until the promise callbacks that are queued now ran. */
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
-function harness(options: { supported?: boolean } = {}) {
+/** The outcome of a job of `READY` with `cueCount` cues. */
+const finishedOutcome = (cueCount: number) =>
+  ({
+    kind: "finished",
+    cueCount,
+    audioKey: VIDEO_A.audioKey,
+    ...READY_JOB,
+    duration: "00:00:10.000",
+  }) as const;
+
+function harness(options: { supported?: boolean; timeline?: TimelineStore } = {}) {
   const jobs: FakeJob[] = [];
   const start: StartRecognition = (scope, engine, language, handlers) => {
     let resolve!: (started: RecognitionStarted) => void;
@@ -132,7 +151,10 @@ function harness(options: { supported?: boolean } = {}) {
   const storeLanguage = vi.fn();
   const openSpeechSettings = vi.fn();
   const openSaveSubtitles = vi.fn();
-  const results = createRecognitionResultStore();
+  const results = createRecognitionResultStore(options.timeline ?? null);
+  if (options.timeline !== undefined) {
+    installRecognitionResultRemoval(results, options.timeline);
+  }
   const store = createRecognizeSpeechDialogStore();
   const dialog = createRecognizeSpeechDialog({
     store,
@@ -156,6 +178,7 @@ function harness(options: { supported?: boolean } = {}) {
     openSpeechSettings,
     openSaveSubtitles,
     phase: () => store.getState().phase,
+    isOpen: () => store.getState().open,
     /** The results in the order in which they came. */
     kept: () => [...results.getState().results.values()],
     setNow: (next: Partial<RecognizeSpeechNow>) => {
@@ -175,20 +198,20 @@ describe("the open and the close of the dialog", () => {
   it("opens closed dialogs only on a target with speech recognition, and requests a read of the engines with refresh at each open", () => {
     const off = harness({ supported: false });
     off.dialog.open(TARGET);
-    expect(off.phase()).toEqual({ kind: "closed" });
+    expect(off.isOpen()).toBe(false);
     expect(off.refreshEngines).not.toHaveBeenCalled();
 
     const h = harness();
     expect(isRecognizeSpeechDialogOpen(h.store.getState())).toBe(false);
     h.dialog.open(TARGET);
-    expect(h.phase()).toEqual({ kind: "open" });
+    expect(h.phase()).toEqual({ kind: "idle" });
     expect(isRecognizeSpeechDialogOpen(h.store.getState())).toBe(true);
     expect(h.refreshEngines).toHaveBeenCalledTimes(1);
     // A second open while it is open does nothing.
     h.dialog.open(TARGET);
     expect(h.refreshEngines).toHaveBeenCalledTimes(1);
     h.dialog.close();
-    expect(h.phase()).toEqual({ kind: "closed" });
+    expect(h.isOpen()).toBe(false);
     h.dialog.open(TARGET);
     expect(h.refreshEngines).toHaveBeenCalledTimes(2);
   });
@@ -208,6 +231,7 @@ describe("the open and the close of the dialog", () => {
     expect(h.store.getState().target).toEqual(TARGET);
     h.dialog.recognize();
     expect(h.readNow).toHaveBeenLastCalledWith("A");
+    h.job(0).handlers.onEnd(FINISHED);
     // The close animation still shows the name.
     h.dialog.close();
     expect(h.store.getState().target).toEqual(TARGET);
@@ -229,7 +253,7 @@ describe("the open and the close of the dialog", () => {
     expect(h.phase().kind).toBe("ended");
     h.dialog.close();
     h.dialog.open(TARGET);
-    expect(h.phase()).toEqual({ kind: "open" });
+    expect(h.phase()).toEqual({ kind: "idle" });
   });
 });
 
@@ -242,7 +266,7 @@ describe("Recognize", () => {
     h.setNow({ admission: { kind: "blocked", reason: "checkingEngines" } });
     h.dialog.recognize();
     expect(h.jobs).toHaveLength(0);
-    expect(h.phase()).toEqual({ kind: "open" });
+    expect(h.phase()).toEqual({ kind: "idle" });
     // A video whose length is not known has no request.
     h.setNow({ admission: { kind: "blocked", reason: "noLength" }, video: null });
     h.dialog.recognize();
@@ -275,9 +299,10 @@ describe("Recognize", () => {
       language: "ja",
       duration: "00:00:10.000",
       audioKey: VIDEO_A.audioKey,
+      replacesChanges: false,
       preparing: null,
       progress: null,
-      before: { kind: "open" },
+      before: { kind: "idle" },
     });
     // A change of the engines or of the video while the job runs does not change the job.
     h.setNow({
@@ -370,7 +395,7 @@ describe("the check of the audio of a job (ADR 097)", () => {
     expect(h.phase()).toBe(canceling);
     h.job(0).handlers.onEnd({ status: "canceled" });
     h.job(0).handlers.onPreparing(CHECK);
-    expect(h.phase()).toEqual({ kind: "open" });
+    expect(h.phase()).toEqual({ kind: "idle" });
     h.dialog.recognize();
     h.job(0).handlers.onPreparing(CHECK);
     expect(h.phase()).toMatchObject({ kind: "running", job: 2, preparing: null });
@@ -387,7 +412,7 @@ describe("the end of a job", () => {
     h.job(0).handlers.onEnd(FINISHED);
     expect(h.phase()).toEqual({
       kind: "ended",
-      outcome: { kind: "finished", cueCount: 2, audioKey: VIDEO_A.audioKey },
+      outcome: finishedOutcome(2),
     });
     expect(h.kept()).toEqual([
       {
@@ -404,7 +429,7 @@ describe("the end of a job", () => {
     h.job(0).handlers.onEnd({ status: "failed", code: "workerFailed", detail: null });
     expect(h.phase()).toEqual({
       kind: "ended",
-      outcome: { kind: "finished", cueCount: 2, audioKey: VIDEO_A.audioKey },
+      outcome: finishedOutcome(2),
     });
   });
 
@@ -415,7 +440,7 @@ describe("the end of a job", () => {
     h.job(0).handlers.onEnd({ ...FINISHED, cues: [] });
     expect(h.phase()).toEqual({
       kind: "ended",
-      outcome: { kind: "finished", cueCount: 0, audioKey: VIDEO_A.audioKey },
+      outcome: finishedOutcome(0),
     });
     expect(h.kept().map((result) => result.cues)).toEqual([[]]);
   });
@@ -435,7 +460,7 @@ describe("the end of a job", () => {
     const h = harness();
     h.dialog.open(TARGET);
     h.dialog.recognize();
-    // The user cannot change the track behind the modal dialog. The rule holds all the same.
+    // The user can change the track while the recognition runs behind the editor.
     h.setNow({ video: videoOf("A", MEDIA_A, SECOND_STREAM) });
     h.job(0).handlers.onEnd(FINISHED);
     expect([...h.results.getState().results.keys()]).toEqual([
@@ -475,7 +500,7 @@ describe("the end of a job", () => {
       job: 2,
       before: {
         kind: "ended",
-        outcome: { kind: "finished", cueCount: 2, audioKey: VIDEO_A.audioKey },
+        outcome: finishedOutcome(2),
       },
     });
     h.job(1).handlers.onEnd({
@@ -539,12 +564,11 @@ describe("the end of a job", () => {
     });
   });
 
-  it("does not store the result when the timeline was replaced or cleared during the job", () => {
+  it("cancels the job and stores no result when the timeline is replaced or cleared during it", () => {
     // The open of a project file and the Continue of an autosave entry load a whole sequence.
     for (const event of ["load", "clear"] as const) {
-      const h = harness();
       const timeline = twoClipTimeline();
-      installRecognitionResultRemoval(h.results, timeline);
+      const h = harness({ timeline });
       h.dialog.open(TARGET);
       h.dialog.recognize();
       if (event === "clear") {
@@ -554,10 +578,13 @@ describe("the end of a job", () => {
           timeline.getState();
         loadSequence(clips, Object.values(sequenceSources), sequenceSegments);
       }
+      expect(h.job(0).cancel, event).toHaveBeenCalledTimes(1);
+      expect(h.phase(), event).toMatchObject({ kind: "canceling", cause: "removal" });
+      // The recognition can finish before Rust reads the cancel.
       h.job(0).handlers.onEnd(FINISHED);
       expect(h.phase(), event).toEqual({
         kind: "ended",
-        outcome: { kind: "discarded" },
+        outcome: { kind: "discarded", cause: "removal" },
       });
       expect(h.kept(), event).toEqual([]);
     }
@@ -584,7 +611,7 @@ describe("the state of the engines after a job of macOS Speech Recognition", () 
     }
   });
 
-  it("reads them also after the end of a job that the user canceled, or that the close canceled", () => {
+  it("reads them also after the end of a job that the user canceled, or that ran behind the editor", () => {
     const h = harness();
     h.dialog.open(TARGET);
     h.setNow({ admission: APPLE_READY });
@@ -596,7 +623,6 @@ describe("the state of the engines after a job of macOS Speech Recognition", () 
     h.dialog.close();
     h.job(1).handlers.onEnd(FINISHED);
     expect(h.refreshEngines).toHaveBeenCalledTimes(3);
-    expect(h.phase()).toEqual({ kind: "closed" });
   });
 
   it("does not read them after the end of a job of Fun-ASR-Nano", () => {
@@ -688,11 +714,12 @@ describe("Cancel", () => {
     expect(h.job(0).cancel).toHaveBeenCalledTimes(1);
     expect(h.phase()).toEqual({
       kind: "canceling",
+      cause: "user",
       job: 1,
       engine: "funAsrNano",
       language: "en",
       duration: "00:00:10.000",
-      before: { kind: "open" },
+      before: { kind: "idle" },
     });
     // Recognize, a second Cancel and a language choice do nothing while the dialog waits.
     h.dialog.recognize();
@@ -705,7 +732,7 @@ describe("Cancel", () => {
     h.job(0).handlers.onProgress({ doneSeconds: 3, totalSeconds: 3 });
     expect(h.phase().kind).toBe("canceling");
     h.job(0).handlers.onEnd(FINISHED);
-    expect(h.phase()).toEqual({ kind: "open" });
+    expect(h.phase()).toEqual({ kind: "idle" });
     expect(h.kept()).toEqual([]);
     // Recognize works again.
     h.dialog.recognize();
@@ -740,7 +767,7 @@ describe("Cancel", () => {
     h.dialog.cancel();
     h.job(0).reject(new RecognitionError("busy"));
     await flush();
-    expect(h.phase()).toEqual({ kind: "open" });
+    expect(h.phase()).toEqual({ kind: "idle" });
     // Only the open read the engines.
     expect(h.refreshEngines).toHaveBeenCalledTimes(1);
   });
@@ -753,13 +780,13 @@ describe("Cancel", () => {
     h.dialog.cancel();
     let refreshesAtReturn: number | null = null;
     h.store.subscribe((state) => {
-      if (state.phase.kind === "open") {
+      if (state.phase.kind === "idle") {
         refreshesAtReturn = h.refreshEngines.mock.calls.length;
       }
     });
     h.job(0).reject(new RecognitionError("engineUnavailable", "no model"));
     await flush();
-    expect(h.phase()).toEqual({ kind: "open" });
+    expect(h.phase()).toEqual({ kind: "idle" });
     expect(h.refreshEngines).toHaveBeenCalledTimes(2);
     // The read was requested before the phase went back.
     expect(refreshesAtReturn).toBe(2);
@@ -773,7 +800,7 @@ describe("Cancel", () => {
     first.dialog.cancel();
     first.job(0).reject(new RecognitionError("invalidResponse"));
     await flush();
-    expect(first.phase()).toEqual({ kind: "open" });
+    expect(first.phase()).toEqual({ kind: "idle" });
     first.dialog.recognize();
     first
       .job(0)
@@ -787,23 +814,69 @@ describe("Cancel", () => {
     second
       .job(0)
       .handlers.onEnd({ status: "failed", code: "invalidResponse", detail: null });
-    expect(second.phase()).toEqual({ kind: "open" });
+    expect(second.phase()).toEqual({ kind: "idle" });
     second.dialog.recognize();
     second.job(0).reject(new RecognitionError("invalidResponse"));
     await flush();
     expect(second.phase()).toMatchObject({ kind: "running", job: 2 });
   });
 
-  it("closes the dialog at a close during the wait, and the end after it does nothing", () => {
+  it("waits for a lost end for a limited time, and a late end then does nothing", () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness();
+      h.dialog.open(TARGET);
+      h.dialog.recognize();
+      h.dialog.cancel();
+      // The 10 seconds of ADR 110.
+      vi.advanceTimersByTime(9_999);
+      expect(h.phase().kind).toBe("canceling");
+      vi.advanceTimersByTime(1);
+      expect(h.phase()).toEqual({ kind: "idle" });
+      h.dialog.recognize();
+      h.job(0).handlers.onEnd(FINISHED);
+      expect(h.phase()).toMatchObject({ kind: "running", job: 2 });
+      expect(h.kept()).toEqual([]);
+
+      // The wait of a job whose end came does nothing to the next job, also when that one waits.
+      h.dialog.cancel();
+      h.job(1).handlers.onEnd({ status: "canceled" });
+      vi.advanceTimersByTime(9_999);
+      h.dialog.recognize();
+      h.dialog.cancel();
+      vi.advanceTimersByTime(1);
+      expect(h.phase()).toMatchObject({ kind: "canceling", job: 3 });
+
+      // After a removal, the end of the wait gives the reason too.
+      h.job(2).handlers.onEnd({ status: "canceled" });
+      h.dialog.recognize();
+      h.results.getState().removeAll();
+      vi.advanceTimersByTime(10_000);
+      expect(h.phase()).toEqual({
+        kind: "ended",
+        outcome: { kind: "discarded", cause: "removal" },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("goes on waiting behind the editor after a close, and shows no older outcome at its end", () => {
     const h = harness();
     h.dialog.open(TARGET);
     h.dialog.recognize();
+    // The dialog offers Recognize again after a failure.
+    h.job(0).handlers.onEnd({ status: "failed", code: "workerFailed", detail: null });
+    h.dialog.recognize();
     h.dialog.cancel();
     h.dialog.close();
-    expect(h.phase()).toEqual({ kind: "closed" });
-    expect(h.job(0).cancel).toHaveBeenCalledTimes(1);
-    h.job(0).handlers.onEnd(FINISHED);
-    expect(h.phase()).toEqual({ kind: "closed" });
+    expect(h.store.getState()).toMatchObject({
+      open: false,
+      phase: { kind: "canceling", job: 2, before: { kind: "idle" } },
+    });
+    expect(h.job(1).cancel).toHaveBeenCalledTimes(1);
+    h.job(1).handlers.onEnd(FINISHED);
+    expect(h.phase()).toEqual({ kind: "idle" });
     expect(h.kept()).toEqual([]);
   });
 
@@ -812,7 +885,7 @@ describe("Cancel", () => {
     h.dialog.cancel();
     h.dialog.open(TARGET);
     h.dialog.cancel();
-    expect(h.phase()).toEqual({ kind: "open" });
+    expect(h.phase()).toEqual({ kind: "idle" });
   });
 });
 
@@ -834,7 +907,7 @@ describe("the audio that a recognition reads now (ADR 094)", () => {
     expect(now()).toBeNull();
   });
 
-  it("is nothing after Cancel and after a close, because the page stores no result then", () => {
+  it("is nothing after Cancel and after a removal of the results, because the page stores no result then", () => {
     const h = harness();
     const now = () => recognizedAudioNow(h.store.getState());
     h.dialog.open(TARGET);
@@ -844,81 +917,287 @@ describe("the audio that a recognition reads now (ADR 094)", () => {
     h.job(0).handlers.onEnd(FINISHED);
     expect(h.kept()).toEqual([]);
     h.dialog.recognize();
-    h.dialog.close();
+    h.results.getState().removeAll();
     expect(now()).toBeNull();
     h.job(1).handlers.onEnd(FINISHED);
     expect(h.kept()).toEqual([]);
   });
+
+  it("stays the audio of the job after a close, because its end stores a result", () => {
+    const h = harness();
+    h.dialog.open(TARGET);
+    h.dialog.recognize();
+    h.dialog.close();
+    expect(recognizedAudioNow(h.store.getState())).toBe(VIDEO_A.audioKey);
+  });
 });
 
-describe("a close while a job runs", () => {
-  it("cancels the job during the start reply, and the reply, the progress and the end after it do nothing", async () => {
-    const h = harness();
+describe("a recognition behind the editor (ADR 110)", () => {
+  const OTHER: RecognizeSpeechTarget = {
+    sourceId: "B",
+    clipId: "clip-b",
+    name: "b.mov",
+  };
+
+  /** A dialog that the user closed while job 1 runs. */
+  function hidden(timeline?: TimelineStore) {
+    const h = harness({ timeline });
     h.dialog.open(TARGET);
     h.dialog.recognize();
     h.dialog.close();
-    expect(h.job(0).cancel).toHaveBeenCalledTimes(1);
-    expect(h.phase()).toEqual({ kind: "closed" });
+    return h;
+  }
+
+  it("continues after a close, and keeps its outcome until the user opens and closes the dialog", async () => {
+    const h = hidden();
+    expect(h.isOpen()).toBe(false);
+    expect(h.job(0).cancel).not.toHaveBeenCalled();
     h.job(0).resolve({ jobId: 1 });
     await flush();
     h.job(0).handlers.onProgress({ doneSeconds: 1, totalSeconds: 2 });
+    expect(h.phase()).toMatchObject({
+      kind: "running",
+      job: 1,
+      progress: { doneSeconds: 1, totalSeconds: 2 },
+    });
     h.job(0).handlers.onEnd(FINISHED);
-    expect(h.phase()).toEqual({ kind: "closed" });
-    expect(h.kept()).toEqual([]);
+    expect(h.phase()).toEqual({ kind: "ended", outcome: finishedOutcome(2) });
+    expect(h.kept()).toHaveLength(1);
+    h.dialog.show();
+    expect(h.isOpen()).toBe(true);
+    expect(h.phase()).toEqual({ kind: "ended", outcome: finishedOutcome(2) });
+    h.dialog.close();
+    expect(h.store.getState()).toMatchObject({ open: false, phase: { kind: "idle" } });
   });
 
-  it("closes after the start reply and a progress, and after a new open the old end does nothing", async () => {
-    const h = harness();
-    h.dialog.open(TARGET);
-    h.dialog.recognize();
-    h.job(0).resolve({ jobId: 1 });
-    await flush();
-    h.job(0).handlers.onProgress({ doneSeconds: 1, totalSeconds: 2 });
-    h.dialog.close();
-    expect(h.job(0).cancel).toHaveBeenCalledTimes(1);
-    expect(h.phase()).toEqual({ kind: "closed" });
-    h.dialog.open(TARGET);
-    expect(h.phase()).toEqual({ kind: "open" });
-    h.job(0).handlers.onProgress({ doneSeconds: 2, totalSeconds: 2 });
-    h.job(0).handlers.onEnd(FINISHED);
-    expect(h.phase()).toEqual({ kind: "open" });
-    expect(h.kept()).toEqual([]);
-    expect(h.job(0).cancel).toHaveBeenCalledTimes(1);
-  });
-
-  it("does nothing at a refusal after the close, also after a new open", async () => {
-    const h = harness();
-    h.dialog.open(TARGET);
-    h.dialog.recognize();
-    h.dialog.close();
+  it("shows a refusal of the start as its outcome", async () => {
+    const h = hidden();
     h.job(0).reject(new RecognitionError("busy"));
     await flush();
-    expect(h.phase()).toEqual({ kind: "closed" });
-    h.dialog.open(TARGET);
-    h.job(0).handlers.onEnd(FINISHED);
-    expect(h.phase()).toEqual({ kind: "open" });
-    expect(h.job(0).cancel).toHaveBeenCalledTimes(1);
+    expect(h.phase()).toMatchObject({
+      kind: "ended",
+      outcome: { kind: "failed", code: "busy" },
+    });
   });
 
-  it("lets a new job start after a new open, and the old job does nothing to it", async () => {
+  it("is the recognition that each open shows, also an open for another file", () => {
+    const h = hidden();
+    h.dialog.open(OTHER);
+    expect(h.store.getState()).toMatchObject({
+      open: true,
+      phase: { kind: "running", job: 1 },
+      target: TARGET,
+    });
+    h.dialog.recognize();
+    expect(h.jobs).toHaveLength(1);
+    // Only the first open read the engines: the dialog offers no Recognize now.
+    expect(h.refreshEngines).toHaveBeenCalledTimes(1);
+    h.dialog.cancel();
+    h.dialog.close();
+    h.dialog.open(OTHER);
+    expect(h.store.getState()).toMatchObject({
+      open: true,
+      phase: { kind: "canceling", job: 1 },
+      target: TARGET,
+    });
+    h.dialog.close();
+    h.job(0).handlers.onEnd({ status: "canceled" });
+    h.dialog.open(OTHER);
+    expect(h.store.getState()).toMatchObject({
+      open: true,
+      phase: { kind: "idle" },
+      target: OTHER,
+    });
+  });
+
+  it("shows no older outcome after a close and then a Cancel", () => {
     const h = harness();
     h.dialog.open(TARGET);
     h.dialog.recognize();
+    h.job(0).handlers.onEnd({ status: "failed", code: "noAudio", detail: null });
+    h.dialog.recognize();
+    h.dialog.close();
+    h.dialog.show();
+    h.dialog.cancel();
+    h.job(1).handlers.onEnd({ status: "canceled" });
+    expect(h.phase()).toEqual({ kind: "idle" });
+  });
+
+  it("drops an outcome that waits at a new open and at a dismissal, and not the outcome of an open dialog", () => {
+    const h = hidden();
+    h.dialog.dismiss();
+    expect(h.phase().kind).toBe("running");
+    h.job(0).handlers.onEnd(FINISHED);
+    h.dialog.open(OTHER);
+    expect(h.store.getState()).toMatchObject({
+      phase: { kind: "idle" },
+      target: OTHER,
+    });
+    h.dialog.recognize();
+    h.dialog.close();
+    h.job(1).handlers.onEnd(FINISHED);
+    h.dialog.show();
+    h.dialog.dismiss();
+    expect(h.phase().kind).toBe("ended");
     h.dialog.close();
     h.dialog.open(TARGET);
     h.dialog.recognize();
-    expect(h.phase()).toMatchObject({ kind: "running", job: 2 });
+    h.dialog.close();
+    h.job(2).handlers.onEnd(FINISHED);
+    h.dialog.dismiss();
+    expect(h.store.getState()).toMatchObject({ open: false, phase: { kind: "idle" } });
+    expect(h.kept()).toHaveLength(1);
+  });
+
+  it("opens nothing at a show with no recognition, and reads the engines again only for an outcome", () => {
+    const h = harness();
+    h.dialog.show();
+    expect(h.isOpen()).toBe(false);
+    h.dialog.open(TARGET);
+    h.dialog.recognize();
+    h.dialog.close();
+    h.dialog.show();
+    expect(h.refreshEngines).toHaveBeenCalledTimes(1);
+    h.dialog.close();
+    h.job(0).handlers.onEnd({ status: "failed", code: "noAudio", detail: null });
+    h.dialog.show();
+    expect(h.refreshEngines).toHaveBeenCalledTimes(2);
+  });
+
+  it("starts nothing and stores no language while the dialog is closed", () => {
+    const h = hidden();
+    h.job(0).handlers.onEnd(FINISHED);
+    h.dialog.recognize();
+    h.dialog.chooseLanguage("ja");
+    h.dialog.saveSubtitles();
+    expect(h.jobs).toHaveLength(1);
+    expect(h.storeLanguage).toHaveBeenCalledTimes(1);
+    expect(h.openSaveSubtitles).not.toHaveBeenCalled();
+  });
+
+  it("is a loss of a quit while its end can store a result", () => {
+    const h = harness();
+    const job = () => runningRecognitionJob(h.store.getState());
+    expect(job()).toBeNull();
+    h.dialog.open(TARGET);
+    h.dialog.recognize();
+    h.dialog.close();
+    expect(job()).toBe(1);
+    h.dialog.show();
+    h.dialog.cancel();
+    expect(job()).toBeNull();
+    h.job(0).handlers.onEnd({ status: "canceled" });
+    h.dialog.recognize();
+    expect(job()).toBe(2);
+    h.job(1).handlers.onEnd(FINISHED);
+    expect(job()).toBeNull();
+  });
+
+  it("stops at Clear Timeline, and says so behind the editor, also when the start is refused", async () => {
+    const timeline = twoClipTimeline();
+    const h = hidden(timeline);
+    timeline.getState().clearTimeline();
+    expect(h.job(0).cancel).toHaveBeenCalledTimes(1);
     h.job(0).reject(new RecognitionError("superseded"));
     await flush();
-    h.job(0).handlers.onProgress({ doneSeconds: 1, totalSeconds: 2 });
+    expect(h.store.getState()).toMatchObject({
+      open: false,
+      phase: { kind: "ended", outcome: { kind: "discarded", cause: "removal" } },
+    });
+  });
+
+  it("drops an outcome that waits at a removal of the results, and an open dialog keeps its outcome", () => {
+    const h = hidden();
     h.job(0).handlers.onEnd(FINISHED);
-    expect(h.phase()).toMatchObject({ kind: "running", job: 2, progress: null });
-    expect(h.kept()).toEqual([]);
-    expect(h.job(1).cancel).not.toHaveBeenCalled();
-    h.job(1).handlers.onEnd({ ...FINISHED, cues: [] });
-    expect(h.phase()).toMatchObject({
-      kind: "ended",
-      outcome: { kind: "finished", cueCount: 0, audioKey: VIDEO_A.audioKey },
+    h.results.getState().removeAll();
+    expect(h.phase()).toEqual({ kind: "idle" });
+    h.dialog.open(TARGET);
+    h.dialog.recognize();
+    h.job(1).handlers.onEnd(FINISHED);
+    h.results.getState().removeAll();
+    expect(h.phase()).toEqual({ kind: "ended", outcome: finishedOutcome(2) });
+  });
+
+  describe("and the changes of the subtitles of the same audio", () => {
+    /** Stores a result of the audio of `TARGET`, and edits it when `edited`. */
+    function withResult(edited: boolean) {
+      const timeline = twoClipTimeline();
+      const h = harness({ timeline });
+      h.dialog.open(TARGET);
+      h.dialog.recognize();
+      h.job(0).handlers.onEnd(FINISHED);
+      // The main window takes no edit while a dialog is open.
+      h.dialog.close();
+      const editFirstCue = () => {
+        const [before] = h.kept();
+        const edit = editSubtitle(before, { startMs: 0, endMs: 500 }, "a corrected");
+        if (edit.kind !== "edited") {
+          throw new Error(`the test edit gave ${edit.kind}`);
+        }
+        expect(h.results.getState().edit(before, edit.result)).toBe(true);
+      };
+      if (edited) {
+        editFirstCue();
+      }
+      /** Opens a new setup from the menu of the clip, starts, and hides the dialog. */
+      const start = () => {
+        h.dialog.open(TARGET);
+        h.dialog.recognize();
+        h.dialog.close();
+      };
+      return { h, timeline, editFirstCue, start };
+    }
+
+    it("stops when Undo of Clear Timeline brings back changes that the dialog did not name", () => {
+      const { h, timeline, start } = withResult(true);
+      const [edited] = h.kept();
+      timeline.getState().clearTimeline();
+      // The user opens the same file again. Each open is one step of the undo history.
+      expect(
+        timeline
+          .getState()
+          .insertClips(0, [{ id: "a2", sourceId: "A" }], [testSource("A")]),
+      ).toBe(true);
+      start();
+      expect(h.phase()).toMatchObject({ kind: "running", replacesChanges: false });
+      timeline.getState().undo();
+      expect(h.job(1).cancel).not.toHaveBeenCalled();
+      timeline.getState().undo();
+      expect(h.job(1).cancel).toHaveBeenCalledTimes(1);
+      expect(h.phase()).toMatchObject({ kind: "canceling", cause: "changes" });
+      h.job(1).handlers.onEnd(FINISHED);
+      expect(h.phase()).toEqual({
+        kind: "ended",
+        outcome: { kind: "discarded", cause: "changes" },
+      });
+      expect(h.kept()).toEqual([edited]);
+    });
+
+    it("stops when Redo of an edit gives changes that the dialog did not name", () => {
+      const { h, timeline, start } = withResult(true);
+      timeline.getState().undo();
+      start();
+      timeline.getState().redo();
+      expect(h.phase()).toMatchObject({ kind: "canceling", cause: "changes" });
+    });
+
+    it("continues at an Undo and a Redo of changes that the dialog named, and then replaces them", () => {
+      const { h, timeline, start } = withResult(true);
+      start();
+      expect(h.phase()).toMatchObject({ kind: "running", replacesChanges: true });
+      timeline.getState().undo();
+      timeline.getState().redo();
+      expect(h.phase().kind).toBe("running");
+      h.job(1).handlers.onEnd({ ...FINISHED, cues: [] });
+      expect(h.kept().map((result) => result.cues)).toEqual([[]]);
+    });
+
+    it("continues at a change of the subtitles of another audio", () => {
+      const { h, editFirstCue, start } = withResult(false);
+      h.setNow({ video: VIDEO_B });
+      start();
+      editFirstCue();
+      expect(h.phase()).toMatchObject({ kind: "running", audioKey: VIDEO_B.audioKey });
     });
   });
 });
@@ -952,11 +1231,11 @@ describe("Save Subtitles… at the end of a recognition (ADR 091)", () => {
     h.job(0).handlers.onEnd(FINISHED);
     // The other dialog opens after this one closed, so only one of the two is open.
     h.openSaveSubtitles.mockImplementation(() => {
-      expect(h.phase()).toEqual({ kind: "closed" });
+      expect(h.isOpen()).toBe(false);
     });
     h.dialog.saveSubtitles();
     expect(h.openSaveSubtitles.mock.calls).toEqual([["A"]]);
-    expect(h.phase()).toEqual({ kind: "closed" });
+    expect(h.store.getState()).toMatchObject({ open: false, phase: { kind: "idle" } });
     // The job ended, so the close canceled nothing.
     expect(h.job(0).cancel).not.toHaveBeenCalled();
     expect(h.kept()).toHaveLength(1);
@@ -967,7 +1246,7 @@ describe("Save Subtitles… at the end of a recognition (ADR 091)", () => {
     h.dialog.saveSubtitles();
     h.dialog.open(TARGET);
     h.dialog.saveSubtitles();
-    expect(h.phase()).toEqual({ kind: "open" });
+    expect(h.phase()).toEqual({ kind: "idle" });
     h.dialog.recognize();
     h.dialog.saveSubtitles();
     expect(h.phase().kind).toBe("running");

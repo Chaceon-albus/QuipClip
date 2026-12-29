@@ -122,10 +122,10 @@ export function SaveSubtitlesDialog() {
           // element that held the focus at the open. The item of the File menu and the button of
           // the Recognize Speech dialog are gone at the close, so the fallbacks apply.
           const opener = document.activeElement;
-          // Only the end of a recognition opens the dialog with a source, and the target of that
-          // recognition names the clip whose menu started it.
+          // The target of the recognition whose end opened the dialog names the clip whose menu
+          // started it.
           const recognized =
-            phase.kind === "open" && phase.sourceId !== null
+            phase.kind === "open" && phase.fromRecognition
               ? recognizeSpeechDialogStore.getState().target
               : null;
           focusReturn.noteOpened(

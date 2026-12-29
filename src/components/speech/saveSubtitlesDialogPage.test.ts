@@ -149,6 +149,109 @@ describe("the edited video of the page", () => {
     expect(vi.mocked(invoke)).toHaveBeenCalledTimes(1);
   });
 
+  describe("while a recognition behind the editor ends (ADR 110)", () => {
+    /** The commands that Save sends, after the open and the changes of `during`. */
+    async function savedAfter(during: () => void | Promise<void>): Promise<unknown[]> {
+      saveSubtitlesDialog.open();
+      await during();
+      const calls: unknown[] = [];
+      vi.mocked(invoke).mockImplementation((command, args) => {
+        calls.push(command === "save_subtitles" ? args : command);
+        return Promise.reject(new Error("the test saves nothing"));
+      });
+      await saveSubtitlesDialog.save();
+      return calls;
+    }
+    const original = (suggestedName: string) => [
+      { request: expect.objectContaining({ suggestedName }) as unknown },
+    ];
+
+    it("keeps the original file of the open when the marked segments get their first subtitles", async () => {
+      markSegments();
+      keep(testResult(B));
+      expect(
+        await savedAfter(() => {
+          keep(testResult(A));
+          expect(readSaveSubtitlesOffer().editedVideo.kind).toBe("ready");
+        }),
+      ).toEqual(original("b.srt"));
+    });
+
+    it("keeps it also when the read of the settings ends first", async () => {
+      markSegments();
+      keep(testResult(B));
+      settingsStore.getState().reset();
+      vi.mocked(invoke).mockResolvedValue({ settings: testSettings(), seeded: false });
+      expect(
+        await savedAfter(async () => {
+          await vi.waitFor(() => {
+            expect(readSaveSubtitlesOffer().editedVideo).toMatchObject({
+              reason: "noSubtitles",
+            });
+          });
+          keep(testResult(A));
+        }),
+      ).toEqual(original("b.srt"));
+    });
+
+    it("lets the end of the read of the settings select the edited version, also with a new result", async () => {
+      markSegments();
+      keep(testResult(B));
+      settingsStore.getState().reset();
+      let load!: (answer: unknown) => void;
+      vi.mocked(invoke).mockReturnValue(
+        new Promise((resolve) => {
+          load = resolve;
+        }),
+      );
+      expect(
+        await savedAfter(async () => {
+          keep(testResult(A));
+          expect(readSaveSubtitlesOffer().editedVideo).toMatchObject({
+            reason: "loadingSettings",
+          });
+          load({ settings: testSettings(), seeded: false });
+          await vi.waitFor(() => {
+            expect(readSaveSubtitlesOffer().editedVideo.kind).toBe("ready");
+          });
+        }),
+      ).toEqual(["export_piece_starts"]);
+    });
+
+    it("does not go back to the edited version after an import took its subtitles away", async () => {
+      const loaded = timelineStore
+        .getState()
+        .loadSequence(
+          TWO_CLIPS,
+          [testSource("A"), testSource("B")],
+          [
+            testSegment("x", "a1", "0", "a1", "2000"),
+            testSegment("y", "b1", "0", "b1", "2000"),
+          ],
+        );
+      expect(loaded.ok).toBe(true);
+      keep(testResult(A));
+      expect(
+        await savedAfter(() => {
+          expect(readSaveSubtitlesOffer().editedVideo.kind).toBe("ready");
+          // No cue of the import is inside the segment of `A`.
+          keep(testResult(A, { cues: [{ startMs: 5000, endMs: 6000, text: "late" }] }));
+          expect(readSaveSubtitlesOffer().editedVideo.kind).toBe("blocked");
+          keep(testResult(B));
+          expect(readSaveSubtitlesOffer().editedVideo.kind).toBe("ready");
+        }),
+      ).toEqual(original("a.srt"));
+    });
+
+    it("keeps the edited version of the open when a new result replaces its subtitles", async () => {
+      markSegments();
+      keep(testResult(A));
+      expect(await savedAfter(() => keep(testResult(A)))).toEqual([
+        "export_piece_starts",
+      ]);
+    });
+  });
+
   it("sends export_piece_starts, which opens no file dialog, and then save_subtitles", async () => {
     markSegments();
     keep(testResult(A));

@@ -2,8 +2,8 @@
  * Whether the Recognize Speech dialog can start a recognition now, and with which engine and
  * language (ADR 085, "Recognize Speech…", and ADR 091, "The recognition of one video").
  *
- * The dialog says why it offers no Recognize in this order: the length of the video is not known,
- * and then the engines. With no state of the engines known, the dialog waits while the first read
+ * The dialog says why it offers no Recognize in this order: no clip on the timeline has the source
+ * (ADR 110), the length of the video is not known, and then the engines. With no state of the engines known, the dialog waits while the first read
  * runs, reports a read that failed, and reports no engine on a target with no speech recognition.
  * With a state known, it reports no engine when the state gives no engine with a language. A read
  * that failed after an earlier state keeps that state.
@@ -41,6 +41,7 @@ import type { SupportedLanguage } from "@/i18n/types";
 
 /** Why the dialog offers no Recognize, in the order in which the dialog tests them. */
 export const RECOGNIZE_SPEECH_BLOCKS = [
+  "notOnTimeline",
   "noLength",
   "checkingEngines",
   "engineStateFailed",
@@ -78,6 +79,11 @@ export type RecognizeSpeechAdmission =
 
 /** The facts that the admission reads. */
 export interface RecognizeSpeechFacts {
+  /**
+   * True when a clip on the timeline has the source. The user can remove the clip while a recognition
+   * runs behind the editor, and then open the dialog on its outcome.
+   */
+  readonly onTimeline: boolean;
   /** True when the length of the video is known (`recognizeSpeechVideoOf`). */
   readonly hasLength: boolean;
   /** The state of the engines of this window. */
@@ -118,6 +124,9 @@ export function speechLanguagesOf(
 export function admitRecognition(
   facts: RecognizeSpeechFacts,
 ): RecognizeSpeechAdmission {
+  if (!facts.onTimeline) {
+    return { kind: "blocked", reason: "notOnTimeline" };
+  }
   if (!facts.hasLength) {
     return { kind: "blocked", reason: "noLength" };
   }

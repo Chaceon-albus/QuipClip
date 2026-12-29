@@ -59,6 +59,7 @@ function engines(
 
 function facts(overrides: Partial<RecognizeSpeechFacts> = {}): RecognizeSpeechFacts {
   return {
+    onTimeline: true,
     hasLength: true,
     engines: engines(status(apple(["zh", "en", "ja"]))),
     engineChoice: "automatic",
@@ -69,14 +70,19 @@ function facts(overrides: Partial<RecognizeSpeechFacts> = {}): RecognizeSpeechFa
 }
 
 describe("the reasons that offer no Recognize", () => {
-  it("are the length of the video, and then the engines", () => {
+  it("are the clip on the timeline, the length of the video, and then the engines", () => {
     expect(RECOGNIZE_SPEECH_BLOCKS).toEqual([
+      "notOnTimeline",
       "noLength",
       "checkingEngines",
       "engineStateFailed",
       "noEngine",
     ]);
     const none = facts({ hasLength: false, engines: engines(null, "error") });
+    expect(admitRecognition({ ...none, onTimeline: false })).toEqual({
+      kind: "blocked",
+      reason: "notOnTimeline",
+    });
     expect(admitRecognition(none)).toEqual({ kind: "blocked", reason: "noLength" });
     expect(admitRecognition({ ...none, hasLength: true })).toEqual({
       kind: "blocked",

@@ -82,6 +82,10 @@ import {
 import { audioOverrideStore } from "@/features/media/audioOverrideStore";
 import { mediaStore } from "@/features/media/store";
 import { ImportMediaError } from "@/features/media/types";
+import {
+  recognizeSpeechDialogStore,
+  runningRecognitionJob,
+} from "@/components/speech/recognizeSpeechDialogController";
 import { segmentTrimSession } from "@/components/timeline/segmentTrimSession";
 import { projectContentOf } from "@/features/project/document";
 import {
@@ -389,6 +393,7 @@ export function readQuitGuardInput(
     exportTracking: exportState.tracking,
     unsavedPresetName: settingsWindowDraftStore.getState().unsavedPresetName,
     queuedExports: countQueuedExports(queueStore.getState()),
+    recognitionJob: runningRecognitionJob(recognizeSpeechDialogStore.getState()),
   };
 }
 
