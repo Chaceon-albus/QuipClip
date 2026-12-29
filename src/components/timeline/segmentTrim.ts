@@ -16,6 +16,7 @@
  *
  * - The stored PTS of the boundary that the drag snapped to, or the PTS of the frame that was on
  *   screen at the start of the trim, when the drag snapped to the playhead there.
+ * - The PTS of the junction that the drag snapped to (ADR 052).
  * - The PTS of a presented frame that rounds to the nominal frame of the release target.
  * - The PTS of the step that holds the release target, in an audio source (ADR 109). The rule of the
  *   steps gives it, and the player reports the same PTS, so the write waits for no report.
@@ -53,6 +54,8 @@ import type { SequencePlaybackState } from "@/features/sequence/playback";
 import { findCurrentSegment } from "@/features/timeline";
 import {
   clipAtVirtualPts,
+  junctionPtsOf,
+  keepsClipPlaces,
   nearestSourcePts,
   toVirtualPts,
   type VirtualClip,
@@ -150,7 +153,8 @@ export interface TrimClipGrid {
 
 /**
  * The sequence facts that a trim on the grid of a clip reads: the virtual axis, and the probe of
- * each source by source ID. A trim on a shared grid reads only the axis (`startsAtClipEnd`).
+ * each source by source ID. A trim on a shared grid reads only the axis (`startsAtClipEnd`,
+ * `SegmentTrim.axis`).
  */
 export interface TrimSequence {
   readonly virtual: VirtualTimeline;
@@ -181,6 +185,11 @@ export interface SegmentTrim {
   readonly edge: SegmentEdge;
   /** The active source of the timeline at the start. */
   readonly sourceId: string;
+  /**
+   * The axis of the sequence at the start, or null for one clip. The PTS values and the range of the trim come
+   * from it, so the trim writes nothing while one of its clips has another place (`areClipsInPlace`).
+   */
+  readonly axis: VirtualTimeline | null;
   /**
    * The revision key of the playback source at the start. A different key means that the
    * source changed, and the trim is dropped.
@@ -275,7 +284,8 @@ export interface SegmentTrimStartInput {
   /**
    * The sequence, while it has several clips. When its probe has no exact frame grid, the trim
    * uses the grid of the clip of the moving edge (`TrimClipGrid`). A trim on a shared grid finds the
-   * end of the clip in it (`startsAtClipEnd`). Absent or null otherwise.
+   * end of the clip in it (`startsAtClipEnd`). Each trim keeps its axis (`SegmentTrim.axis`). Absent or
+   * null otherwise.
    */
   readonly sequence?: TrimSequence | null;
 }
@@ -655,6 +665,7 @@ export function planSegmentTrimStart(input: SegmentTrimStartInput): SegmentTrim 
     segment,
     edge,
     sourceId: input.sourceId,
+    axis: input.sequence?.virtual ?? null,
     sourceRevisionKey: playback.attachedSourceRevisionKey,
     laneStartPts: startPts,
     laneTimeBase: timeBase,
@@ -704,6 +715,7 @@ export function planSegmentTrimStart(input: SegmentTrimStartInput): SegmentTrim 
     segmentId: segment.id,
     edge,
     sourceId: input.sourceId,
+    axis: input.sequence?.virtual ?? null,
     sourceRevisionKey: playback.attachedSourceRevisionKey,
     videoStartPts: startPts,
     videoTimeBase: timeBase,
@@ -777,6 +789,7 @@ interface TrimPlace {
   readonly segment: Segment;
   readonly edge: SegmentEdge;
   readonly sourceId: string;
+  readonly axis: VirtualTimeline | null;
   readonly sourceRevisionKey: string;
   /** The start PTS of the lane: of the one source, or the origin of the virtual axis. */
   readonly laneStartPts: Pts;
@@ -890,6 +903,7 @@ function planAudioTrimStart(
     segmentId: segment.id,
     edge,
     sourceId: place.sourceId,
+    axis: place.axis,
     sourceRevisionKey: place.sourceRevisionKey,
     videoStartPts: laneStartPts,
     videoTimeBase: laneTimeBase,
@@ -1065,6 +1079,7 @@ function planClipTrimStart(
     segmentId: segment.id,
     edge,
     sourceId: place.sourceId,
+    axis: place.axis,
     sourceRevisionKey: place.sourceRevisionKey,
     videoStartPts: place.laneStartPts,
     videoTimeBase: laneTimeBase,
@@ -1193,7 +1208,7 @@ export function canTrimEdgeOf(
 }
 
 /**
- * True while the trim can still commit: the calibration is ready, the element is ready, and
+ * True while the playback lets the trim commit: the calibration is ready, the element is ready, and
  * the playback source is the one of the start. A lost calibration or a new source drops the
  * trim with no change (ADR 030).
  *
@@ -1210,6 +1225,21 @@ export function isTrimCurrent(
     playback.attachedSourceRevisionKey === trim.sourceRevisionKey &&
     ((playback.calibrationStatus === "ready" && playback.isReady) ||
       playback.switching === true)
+  );
+}
+
+/**
+ * True while each clip that the sequence had at the start of the trim has the same place on `virtual`, the axis
+ * now (ADR 030). On another place, a PTS of the start can name another time, and the range of the trim can be
+ * wrong. More clips can join behind them. True for a trim that started with one clip: a second clip gives the
+ * playback another revision key (`isTrimCurrent`).
+ */
+export function areClipsInPlace(
+  trim: SegmentTrim,
+  virtual: VirtualTimeline | null,
+): boolean {
+  return (
+    trim.axis === null || (virtual !== null && keepsClipPlaces(trim.axis, virtual))
   );
 }
 
@@ -1287,10 +1317,12 @@ export interface TrimSnapSet {
    */
   readonly storedPts: ReadonlySet<string>;
   /**
-   * The values of `storedPts`, and the PTS of the playhead at the start when it was the frame on screen. A
-   * snap to one of them gives a target with that PTS, and a release there waits for no frame.
+   * The values of `storedPts`, the junctions, and the PTS of the playhead at the start when it was the frame
+   * on screen. A snap to one of them gives a target with that PTS, and a release there waits for no frame.
    */
   readonly exactPts: ReadonlySet<string>;
+  /** The PTS values of the junctions (`TrimTarget.atJunction`). */
+  readonly junctionPts: ReadonlySet<string>;
 }
 
 /**
@@ -1300,6 +1332,10 @@ export interface TrimSnapSet {
  *   the source, except the edge that the trim moves. A PTS that another boundary shares, such
  *   as the Out of a neighbour after a split, stays. A release on one writes its stored PTS.
  * - The playhead at the start, as `resolveTrimStartPlayhead` gives it (`SegmentTrim.startPlayheadPts`).
+ * - Each junction that the sequence had at the start (ADR 052). Its PTS is exact, so a release on it writes
+ *   this PTS, unless the target keeps the Out (`keepOutAtEnd`). The store gives the boundary its one form
+ *   (`trimSegmentEdge`). On the grid of a clip, the edge stays inside that clip, so only the two ends of the
+ *   clip can be targets, and its end only for an Out that was there at the start.
  * - The exact end of an audio source, for an Out that was there at the start. The last step can start
  *   less than the snap distance in front of it. So with a stored boundary on that step and no snap at the
  *   end, a drag to the right would move the Out back.
@@ -1313,7 +1349,12 @@ export function collectTrimSnapBoundaries(source: TrimSnapSource): TrimSnapSet {
   const { trim } = source;
   const total = source.totalDurationSeconds;
   if (typeof total !== "number") {
-    return { boundaries: [], storedPts: new Set(), exactPts: new Set() };
+    return {
+      boundaries: [],
+      storedPts: new Set(),
+      exactPts: new Set(),
+      junctionPts: new Set(),
+    };
   }
 
   const stored: Pts[] = [];
@@ -1339,8 +1380,10 @@ export function collectTrimSnapBoundaries(source: TrimSnapSource): TrimSnapSet {
     stored.push(trim.endPts);
   }
   const storedPts = new Set<string>(stored);
-  const exactPts = new Set<string>(stored);
-  const candidates = [...stored];
+  const junctions = trim.axis === null ? [] : junctionPtsOf(trim.axis);
+  const junctionPts = new Set<string>(junctions);
+  const candidates = [...stored, ...junctions];
+  const exactPts = new Set<string>(candidates);
   if (trim.startPlayheadPts !== null) {
     candidates.push(trim.startPlayheadPts);
     if (trim.startPlayheadIsFrame) {
@@ -1353,7 +1396,7 @@ export function collectTrimSnapBoundaries(source: TrimSnapSource): TrimSnapSet {
     trim.videoTimeBase,
     total,
   ).filter((boundary) => isWithinTrimLimit(trim, boundary.pts));
-  return { boundaries, storedPts, exactPts };
+  return { boundaries, storedPts, exactPts, junctionPts };
 }
 
 /**
@@ -1367,6 +1410,7 @@ export function createTrimSnapBoundaryCache(): (source: TrimSnapSource) => TrimS
     boundaries: [],
     storedPts: new Set(),
     exactPts: new Set(),
+    junctionPts: new Set(),
   };
   return (source) => {
     if (
@@ -1399,12 +1443,18 @@ export interface TrimTarget {
    * True when a release on this target writes at once, and waits for no frame. It writes the PTS of the
    * target, or with `keepsOut` the stored Out. This holds for:
    *
-   * - a snap to a stored boundary, or to the frame that was on screen at the start
+   * - a snap to a stored boundary, to a junction, or to the frame that was on screen at the start
    *   (`TrimSnapSet.exactPts`);
    * - the end of the clip of a clip grid, and the exact end of an audio source;
    * - each step of an audio source (ADR 109).
    */
   readonly writesAtOnce: boolean;
+  /**
+   * True for a snap to a junction (ADR 052). The release then does not seek to the middle of a nominal
+   * frame: when the later clip has only one frame, that middle can be in the clip after it, and the
+   * boundary has no place there. Absent means false.
+   */
+  readonly atJunction?: boolean;
   /**
    * True when a release on this target leaves the Out where it was at the start, and not at `pts`
    * (`keepOutAtEnd`). Absent means false.
@@ -1421,8 +1471,8 @@ export interface TrimTarget {
  * `collectTrimSnapBoundaries` already keeps inside the range of the trim. A target from the
  * pointer position is clamped to that range (ADR 030), and it then has no snap.
  *
- * In an audio source, each target that is no stored boundary and no frame on screen becomes the PTS of
- * its step. A release writes it at once, because the player reports this PTS for the seek (ADR 109).
+ * In an audio source, each target that is no stored boundary, no junction and no frame on screen becomes the
+ * PTS of its step. A release writes it at once, because the player reports this PTS for the seek (ADR 109).
  */
 export function resolveTrimTarget(
   trim: SegmentTrim,
@@ -1443,6 +1493,7 @@ export function resolveTrimTarget(
       pts: snap.pts,
       snap,
       writesAtOnce: snaps.exactPts.has(snap.pts) || isClipEndPts(trim, snap.pts),
+      ...(snaps.junctionPts.has(snap.pts) ? { atJunction: true } : {}),
     };
   }
   // The junction at the end of a clip is no frame of the clip, so no frame can commit it. It is
@@ -1543,7 +1594,7 @@ export function trimScrubPts(trim: SegmentTrim, target: TrimTarget): Pts {
  * How far in front of its target a sample of an audio source draws the playhead, in seconds: one tick
  * of the source at the exact end, where the scrub goes to the last tick (`trimScrubPts`), and 0 at each
  * other target. The snap indicator reads it (`resolveSnapIndicatorRatio`). It is 0 for a video, so
- * its indicator stays hidden at the end of a clip.
+ * its indicator shows only while the playhead is on the boundary itself.
  */
 export function trimScrubLeadSeconds(
   trim: SegmentTrim,
@@ -1741,6 +1792,10 @@ function isFrameOnScreen(
  *   at once. The release seeks to its frame with `seekToFrameIndex`, unless that frame is
  *   already on screen with no seek pending. In an audio source, every target writes its PTS at once.
  *   The seek goes to that PTS, and for the exact end to the last tick.
+ * - A snap to a junction writes its PTS at once too, also where a stored boundary is. The seek goes to that
+ *   PTS (`TrimTarget.atJunction`), unless a frame with that PTS is on screen with no seek pending. At the
+ *   end of the clip of a clip grid, it goes to the last tick of that clip (`trimScrubPts`), unless the last
+ *   frame is on screen with no seek pending.
  * - A target that keeps the Out (`keepOutAtEnd`) takes the same seek, but the release writes the stored Out
  *   again, which changes nothing.
  * - Otherwise the target names nominal frame J, the frame that contains it (ADR 028), kept
@@ -1775,11 +1830,13 @@ export function planTrimRelease(
       seek = null;
     } else if (
       trim.steps !== undefined ||
+      target.atJunction === true ||
       frameIndex === null ||
       !isClipFramePts(trim, pts)
     ) {
       // A value outside the clip of a clip grid is no frame of that grid. The seek goes to its
-      // PTS, and the sequence finds its clip. An audio source has a place at each PTS.
+      // PTS, and the sequence finds its clip. An audio source has a place at each PTS. A junction is
+      // the start of its later clip (`TrimTarget.atJunction`).
       seek = { kind: "pts", pts };
     } else {
       seek = isFrameOnScreen(trim, playback, frameIndex)

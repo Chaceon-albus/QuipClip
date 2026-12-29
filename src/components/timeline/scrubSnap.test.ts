@@ -27,11 +27,14 @@ const segments: Segment[] = [
   { id: "d", sourceId: "src", inPts: pts("6000"), outPts: pts("6000") },
 ];
 
+const NO_JUNCTIONS: readonly Pts[] = [];
+
 function source(overrides: Partial<SnapBoundarySource> = {}): SnapBoundarySource {
   return {
     segments,
     sourceId: "src",
     pendingInPts: null,
+    junctions: NO_JUNCTIONS,
     videoStartPts: pts("-1000"),
     videoTimeBase: timeBase,
     totalDurationSeconds: 10,
@@ -82,6 +85,31 @@ describe("collectSnapBoundaries", () => {
     expect(
       collectSnapBoundaries(source({ segments: [], pendingInPts: pts("0") })),
     ).toEqual([{ pts: "0", elapsedSeconds: 1, ratio: 0.1 }]);
+  });
+
+  it("adds each junction, and merges it with an edit boundary at the same PTS", () => {
+    const collect = (overrides: Partial<SnapBoundarySource>) =>
+      collectSnapBoundaries(source(overrides)).map((b) => b.pts);
+    expect(collect({ junctions: [pts("4000"), pts("8000")] })).toEqual([
+      "1000",
+      "3000",
+      "4000",
+      "5000",
+      "8000",
+    ]);
+    // The Out of segment a and the In of segment b, and then the pending In.
+    expect(collect({ junctions: [pts("3000")] })).toEqual(["1000", "3000", "5000"]);
+    expect(collect({ junctions: [pts("7000")], pendingInPts: pts("7000") })).toEqual([
+      "1000",
+      "3000",
+      "5000",
+      "7000",
+    ]);
+    // The start of the extent is -1000, and its end is 9000.
+    expect(
+      collectSnapBoundaries(source({ segments: [], junctions: [pts("4000")] })),
+    ).toEqual([{ pts: "4000", elapsedSeconds: 5, ratio: 0.5 }]);
+    expect(collect({ segments: [], junctions: [pts("9001")] })).toEqual([]);
   });
 
   it("orders by PTS and not by the order of the project array", () => {
@@ -177,6 +205,12 @@ describe("createSnapBoundaryCache", () => {
       withPending,
     );
     expect(read(source({ totalDurationSeconds: 20 }))[0]?.ratio).toBe(0.1);
+
+    const junctions = [pts("4000")];
+    const withJunction = read(source({ junctions }));
+    expect(withJunction.map((b) => b.pts)).toContain("4000");
+    expect(read(source({ junctions }))).toBe(withJunction);
+    expect(read(source()).map((b) => b.pts)).not.toContain("4000");
   });
 });
 

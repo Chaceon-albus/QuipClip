@@ -15,7 +15,11 @@ import { scrubCue } from "@/features/playback/cue";
 import { aimed } from "@/features/playback/seekTestSupport";
 import type { ImportMediaResult } from "@/features/media/types";
 import { createSequencePlayback, virtualMediaOf } from "@/features/sequence";
-import { TIMELINE_GUTTER_WIDTH_PX, type TimelineStore } from "@/features/timeline";
+import {
+  TIMELINE_GUTTER_WIDTH_PX,
+  type TimelineStore,
+  type TimelineStoreState,
+} from "@/features/timeline";
 import type { SequenceSource } from "@/features/timeline/sequence";
 import { createTimelineStore } from "@/features/timeline/store";
 import type { Clip, Pts, Rational, TickCount } from "@/types/project";
@@ -307,7 +311,12 @@ function dragOn(
   totalDurationSeconds: number,
 ) {
   let last: TrimSample | null = null;
-  const sample = (phase: "scrub" | "final", pointerX: number, lane: LaneBox) => {
+  const sample = (
+    phase: "scrub" | "final",
+    pointerX: number,
+    lane: LaneBox,
+    total = totalDurationSeconds,
+  ) => {
     const trim = session.getDraggingTrim();
     if (trim === null) {
       throw new Error("no trim drags");
@@ -317,10 +326,14 @@ function dragOn(
       pointerX,
       lane,
       container: { left: 0, right: GUTTER + 1000 },
-      totalDurationSeconds,
+      totalDurationSeconds: total,
     };
     const { segments, clips, virtual } = timeline.getState();
-    const snaps = collectTrimSnapBoundaries({ trim, segments, totalDurationSeconds });
+    const snaps = collectTrimSnapBoundaries({
+      trim,
+      segments,
+      totalDurationSeconds: total,
+    });
     const plan = planScrubSeek({
       ...place,
       phase,
@@ -352,8 +365,9 @@ function dragOn(
     scrub: (pointerX: number, lane: LaneBox) => {
       session.scrub(sample("scrub", pointerX, lane));
     },
-    release: (pointerX: number, lane: LaneBox) => {
-      session.release(sample("final", pointerX, lane));
+    /** `total` is the extent at the release, when it changed during the drag. */
+    release: (pointerX: number, lane: LaneBox, total?: number) => {
+      session.release(sample("final", pointerX, lane, total));
     },
     cancel: (pointerX: number, lane: LaneBox) => {
       session.abandon(sample("final", pointerX, lane));
@@ -794,6 +808,7 @@ describe("segmentTrimSession: an audio source (ADR 109)", () => {
           boundaries: [],
           storedPts: new Set(),
           exactPts: new Set(),
+          junctionPts: new Set(),
         });
         h.session.scrub(target);
         return target;
@@ -1166,6 +1181,31 @@ describe("segmentTrimSession: drops after the release", () => {
     expect(h.segmentA().outPts).toBe("180000");
   });
 
+  it("drops the trim visibly when the store refuses the boundary", () => {
+    const h = createHarness();
+    beginOut(h);
+    h.timeline.setState({ trimSegmentEdge: () => undefined });
+    h.session.release({ pts: pts("270000"), snap: null, writesAtOnce: true });
+    expect(h.session.getView()).toBeNull();
+    expect(h.session.getNoticeCount()).toBe(1);
+  });
+
+  it("tells whether a trim drags and can still write", () => {
+    const h = createHarness();
+    expect(h.session.isCurrent()).toBe(false);
+    beginOut(h);
+    expect(h.session.isCurrent()).toBe(true);
+    h.session.release({ pts: pts("275000"), snap: null, writesAtOnce: false });
+    expect(h.session.getView()?.phase).toBe("committing");
+    expect(h.session.isCurrent()).toBe(false);
+    beginOut(h);
+    h.playback
+      .getState()
+      .syncPresentationUnavailable(getSourceRevisionKey(gridSource), h.video);
+    expect(h.session.isDragging()).toBe(true);
+    expect(h.session.isCurrent()).toBe(false);
+  });
+
   it("drops a dragging trim visibly through fail, with no seek", () => {
     const h = createHarness();
     beginOut(h);
@@ -1267,7 +1307,10 @@ describe("segmentTrimSession: a trim on the grid of a clip (ADR 052)", () => {
     const clipSeeks: [string, number][] = [];
     const session = createSegmentTrimSession({
       playback: h.playback,
-      timeline: h.timeline,
+      // The store has one clip. The session reads the axis of the two clips of `sequence`.
+      timeline: {
+        getState: () => ({ ...h.timeline.getState(), virtual: sequence.virtual }),
+      },
       clock: h.timers.clock,
       seekToClipFrame: (clipId, frameIndex) => {
         clipSeeks.push([clipId, frameIndex]);
@@ -1414,17 +1457,22 @@ describe("segmentTrimSession: a trim on the grid of a clip (ADR 052)", () => {
 
 describe("segmentTrimSession: a trim across a cold switch (ADR 030 note of 2026-10-28)", () => {
   /**
-   * A source of 10 s. By default, it has 25 fps and its PTS counts frames, so two such clips share one frame
-   * grid.
+   * A source of 10 s, or of `ticks`. By default, it has 25 fps and its PTS counts frames, so two such clips
+   * share one frame grid. `start` is its first PTS.
    */
-  function sequenceSource(path: string, ticksPerSecond = 25, rate: Rational = fps25) {
-    const end = String(10 * ticksPerSecond);
+  function sequenceSource(
+    path: string,
+    ticksPerSecond = 25,
+    rate: Rational = fps25,
+    ticks = 10 * ticksPerSecond,
+    start = 0,
+  ) {
     const probe = {
       videoTimeBase: { n: 1, d: ticksPerSecond },
-      videoStartPts: pts("0"),
-      videoEndPts: pts(end),
-      videoDurationTicks: end as TickCount,
-      approximateDurationSeconds: 10,
+      videoStartPts: pts(String(start)),
+      videoEndPts: pts(String(start + ticks)),
+      videoDurationTicks: String(ticks) as TickCount,
+      approximateDurationSeconds: ticks / ticksPerSecond,
       avgFrameRate: rate,
       rFrameRate: rate,
       reportedFrameCount: null,
@@ -1453,29 +1501,54 @@ describe("segmentTrimSession: a trim across a cold switch (ADR 030 note of 2026-
     return { media, playback, facts };
   }
 
+  /** The source with no length of its own, so its clip takes the length that the browser gives. */
+  function withNoLength({
+    media,
+    playback,
+    facts,
+  }: ReturnType<typeof sequenceSource>): ReturnType<typeof sequenceSource> {
+    const none = {
+      videoEndPts: null,
+      videoDurationTicks: null,
+      approximateDurationSeconds: null,
+    };
+    return {
+      media: { ...media, probe: { ...media.probe, ...none } },
+      playback: { ...playback, ...none },
+      facts: { ...facts, ...none },
+    };
+  }
+
   /**
    * Clips a1 and b1 on the real sequence playback, with a1 attached and calibrated, and a segment
-   * from frame 200 to frame 240 of a1. Clip b1 starts at 250 on the axis, when each PTS counts frames.
+   * from frame 200 to frame 240 of a1. By default, b1 starts at frame 250 of the axis. `browserSeconds`
+   * has the lengths that the browser gave. No clip uses the source C.
    */
   function createSequenceHarness(
     A = sequenceSource("/a.mp4"),
     B = sequenceSource("/b.mp4"),
+    browserSeconds: Readonly<Record<string, number>> = {},
+    C = sequenceSource("/c.mp4", 1000),
   ) {
     const a1: Clip = { id: "a1", sourceId: "/a.mp4" };
     const b1: Clip = { id: "b1", sourceId: "/b.mp4" };
     const playback = createPlaybackStore();
     const timeline = createTimelineStore();
+    for (const [sourceId, seconds] of Object.entries(browserSeconds)) {
+      timeline.getState().setBrowserDuration(sourceId, seconds);
+    }
     timeline.getState().insertClips(0, [a1, b1], [A.facts, B.facts]);
     timeline.getState().setAttachedClip("a1");
-    const media = { "/a.mp4": A.media, "/b.mp4": B.media };
+    const media = { "/a.mp4": A.media, "/b.mp4": B.media, "/c.mp4": C.media };
     const sequence = createSequencePlayback({ playback, timeline, media: () => media });
     const { virtual } = timeline.getState();
     const laneProbe = virtualMediaOf(timeline.getState(), media)?.probe;
     if (virtual === null || laneProbe === undefined) {
       throw new Error("the timeline has no axis");
     }
-    /** The PTS at `index / 25` s on the axis. Clip a1 has the frames 0 to 249, and b1 starts at 250. */
-    const at = (index: number) => pts(String((index * virtual.timeBase.d) / 25));
+    /** The PTS at `index / 25` s on the axis. By default, a1 has the frames 0 to 249, and b1 starts at 250. */
+    const at = (index: number) =>
+      pts(String(Number(virtual.originPts) + (index * virtual.timeBase.d) / 25));
     const load = (which: typeof A) => {
       const video = createFakeVideo();
       const key = getSourceRevisionKey(which.media);
@@ -1521,6 +1594,7 @@ describe("segmentTrimSession: a trim across a cold switch (ADR 030 note of 2026-
       a,
       A,
       B,
+      C,
       playback,
       timeline,
       trimSequence: { virtual, sources: media, attachedClipId: "a1" },
@@ -1754,6 +1828,436 @@ describe("segmentTrimSession: a trim across a cold switch (ADR 030 note of 2026-
       expect(h.segment().outPts).toBe(h.at(250));
     });
   });
+
+  describe("a drag to the junction of the two clips", () => {
+    /** A lane of 50 px for each second. The junction is at 500 px, and a frame at 25 fps has 2 px. */
+    const LANE = { left: GUTTER, width: 1000 };
+
+    /** A clip attaches and calibrates, its seek ends, and only its first frame came. */
+    function showStartOf(
+      h: ReturnType<typeof createSequenceHarness>,
+      which: Parameters<ReturnType<typeof createSequenceHarness>["load"]>[0],
+    ) {
+      const next = h.load(which);
+      h.playback.getState().syncPresentedFrame(next.key, 0, 1, next.video);
+      next.video.seeking = false;
+      h.playback.getState().syncSeeked(next.key, next.video);
+      return next;
+    }
+
+    /** Gives the segment the In and the Out at two frames of b1, with b1 on screen. */
+    function moveIntoB(h: ReturnType<typeof createSequenceHarness>) {
+      h.sequence.store.getState().seekToPts(h.at(290));
+      showStartOf(h, h.B);
+      h.timeline.getState().trimSegmentEdge(h.segment().id, "out", h.at(300));
+      h.timeline.getState().trimSegmentEdge(h.segment().id, "in", h.at(290));
+    }
+
+    function begin(
+      h: ReturnType<typeof createSequenceHarness>,
+      edge: "in" | "out",
+      totalDurationSeconds = 20,
+    ) {
+      const state = h.timeline.getState();
+      const { sources } = h.trimSequence;
+      const isStarted = h.session.begin({
+        segmentId: h.segment().id,
+        edge,
+        hasActiveSource: true,
+        totalDurationSeconds,
+        probe: virtualMediaOf(state, sources)!.probe,
+        sequence: {
+          sources,
+          virtual: state.virtual!,
+          attachedClipId: state.attachedClipId,
+        },
+      });
+      expect(isStarted).toBe(true);
+      return dragOn(h.session, h.sequence.store, h.timeline, totalDurationSeconds);
+    }
+
+    const bounds = (h: ReturnType<typeof createSequenceHarness>) => {
+      const [segment] = h.timeline.getState().sequenceSegments;
+      return {
+        in: [segment?.inClipId, segment?.inPts],
+        out: [segment?.outClipId, segment?.outPts],
+      };
+    };
+
+    it.each([-6, -3, 0, 6])(
+      "moves an Out %i px from it to the end of the first clip, before the next clip loads",
+      (offsetPx) => {
+        const h = createSequenceHarness();
+        const drag = begin(h, "out");
+        drag.scrub(GUTTER + 500 + offsetPx, LANE);
+        drag.release(GUTTER + 500 + offsetPx, LANE);
+        expect(bounds(h).out).toEqual(["a1", "250"]);
+        expect(h.session.getView()).toBeNull();
+        // The playhead goes to the first frame of the next clip.
+        expect(h.sequence.store.getState().switching).toBe(true);
+        showStartOf(h, h.B);
+        const { presentedFrame, switching, error } = h.sequence.store.getState();
+        expect([presentedFrame?.inferredSourcePts, switching, error]).toEqual([
+          "250",
+          false,
+          null,
+        ]);
+        expect(h.session.getNoticeCount()).toBe(0);
+        // The trim is one undo step.
+        h.timeline.getState().undo();
+        expect(bounds(h).out).toEqual(["a1", "240"]);
+      },
+    );
+
+    it("still moves an Out to it after the next clip loaded and got another length", () => {
+      const B = withNoLength(sequenceSource("/b.mp4", 1000));
+      const h = createSequenceHarness(undefined, B, { "/b.mp4": 10 });
+      const drag = begin(h, "out");
+      drag.scrub(GUTTER + 497, LANE);
+      showStartOf(h, h.B);
+      h.timeline.getState().setBrowserDuration("/b.mp4", 10.02);
+      expect(h.timeline.getState().virtual?.totalTicks).toBe(20_020n);
+      drag.release(GUTTER + 497, LANE, 20.02);
+      expect(bounds(h).out).toEqual(["a1", "250"]);
+      expect(h.session.getView()).toBeNull();
+      expect(h.session.getNoticeCount()).toBe(0);
+    });
+
+    it("writes the junction that the preview shows after a zoom moved the lane", () => {
+      const h = createSequenceHarness();
+      const drag = begin(h, "out");
+      const pointerX = GUTTER + 496;
+      drag.scrub(pointerX, LANE);
+      const b = showStartOf(h, h.B);
+      // The zoom keeps the time at the pointer. The junction is 8 px from it now.
+      drag.release(pointerX, { left: pointerX - 2 * 496, width: 2000 });
+      expect(bounds(h).out).toEqual(["a1", "250"]);
+      expect(b.video.seeking).toBe(false);
+      expect(h.session.getView()).toBeNull();
+      expect(h.session.getNoticeCount()).toBe(0);
+    });
+
+    it("still moves an Out to it after an import at the end of the sequence", () => {
+      const h = createSequenceHarness();
+      const drag = begin(h, "out");
+      drag.scrub(GUTTER + 480, LANE);
+      h.timeline.getState().insertClips(2, [{ id: "a2", sourceId: "/a.mp4" }], []);
+      expect(h.session.isCurrent()).toBe(true);
+      // The lane has 30 s now, and the junction is at 333.3 px.
+      drag.release(GUTTER + 339, LANE, 30);
+      expect(bounds(h).out).toEqual(["a1", "250"]);
+      expect(h.session.getNoticeCount()).toBe(0);
+    });
+
+    describe("when a clip gets another place during the drag", () => {
+      /**
+       * An Out drag of the segment in a1, from 9.6 s. The clips are a1, b1 and a2, with 10 s, 5 s and 10 s. The
+       * PTS of a1 and a2 starts at 5 s. The lane has 50 px for each second.
+       */
+      function dragOut() {
+        const h = createSequenceHarness(
+          sequenceSource("/a.mp4", 25, fps25, 250, 125),
+          sequenceSource("/b.mp4", 25, fps25, 125),
+        );
+        h.timeline.getState().insertClips(2, [{ id: "a2", sourceId: "/a.mp4" }], []);
+        const { key, video } = h.a;
+        return {
+          ...h,
+          ...begin(h, "out", 25),
+          before: bounds(h),
+          /** The seek of a drag in a2 ends, and the frame `index` of a2 comes. */
+          showInA2: (index: number) => {
+            expect(h.timeline.getState().attachedClipId).toBe("a2");
+            video.seeking = false;
+            h.playback.getState().syncSeeked(key, video);
+            h.playback.getState().syncPresentedFrame(key, index / 25, 2, video);
+          },
+        };
+      }
+      const LANE = { left: GUTTER, width: 1250 };
+
+      type Edit = (state: TimelineStoreState, h: ReturnType<typeof dragOut>) => void;
+      const edits: readonly (readonly [string, Edit])[] = [
+        [
+          "another clip moved to the front",
+          (state, h) => {
+            state.moveClip(1, 0);
+            // The segment has the same PTS values, but each of them names a time that is 5 s later.
+            expect(h.timeline.getState().segments).toBe(state.segments);
+          },
+        ],
+        ["a later clip moved", (state) => state.moveClip(2, 1)],
+        [
+          "an import put a clip in front of a later one",
+          (state) => state.insertClips(1, [{ id: "b2", sourceId: "/b.mp4" }], []),
+        ],
+        ["the last clip left", (state) => state.removeClip(2)],
+        [
+          "a clip gave the axis another time base",
+          (state, h) =>
+            state.insertClips(3, [{ id: "c1", sourceId: "/c.mp4" }], [h.C.facts]),
+        ],
+      ];
+      const targets = [
+        ["a junction", 746, 0],
+        ["a frame behind it", 800, 25],
+      ] as const;
+
+      it.each(
+        edits.flatMap(([change, edit]) =>
+          targets.map(([target, laneX, index]) => ({
+            change,
+            edit,
+            target,
+            laneX,
+            index,
+          })),
+        ),
+      )("writes nothing on $target after $change", ({ edit, laneX, index }) => {
+        const h = dragOut();
+        const pointerX = GUTTER + laneX;
+        h.scrub(pointerX, LANE);
+        h.showInA2(index);
+        expect(h.session.isCurrent()).toBe(true);
+        edit(h.timeline.getState(), h);
+        expect(h.session.isCurrent()).toBe(false);
+        const seeks = h.a.video.seeks.length;
+        // A zoom that keeps the time at the pointer.
+        h.release(pointerX, { left: pointerX - 2 * laneX, width: 2500 });
+        expect(bounds(h)).toEqual(h.before);
+        expect(h.a.video.seeks.length).toBe(seeks);
+        expect(h.session.getView()).toBeNull();
+        expect(h.session.getNoticeCount()).toBe(1);
+      });
+
+      /** A release on frame 10 of a2, at 15.4 s, behind a scrub to its frame 135. No frame came for them yet. */
+      function releaseInA2() {
+        const h = dragOut();
+        const lane = { left: GUTTER - 120, width: 1250 };
+        h.scrub(GUTTER + 900.5, lane);
+        expect(h.a.video.currentTime).toBeCloseTo(aimed(135 / 25), 9);
+        h.scrub(GUTTER + 650.5, lane);
+        h.release(GUTTER + 650.5, lane);
+        expect(h.session.getView()?.phase).toBe("committing");
+        return h;
+      }
+
+      it("writes no late frame of the drag when a clip moves while the release waits", () => {
+        const h = releaseInA2();
+        h.timeline.getState().moveClip(1, 0);
+        // Frame 135 now has the PTS that the release waits for.
+        h.playback.getState().syncPresentedFrame(h.a.key, 135 / 25, 2, h.a.video);
+        const { presentedFrame } = h.sequence.store.getState();
+        expect(presentedFrame?.inferredSourcePts).toBe(h.at(385));
+        expect(bounds(h)).toEqual(h.before);
+        expect(h.session.getView()).toBeNull();
+        expect(h.session.getNoticeCount()).toBe(1);
+      });
+
+      it("ends the wait at once when a move changes the target of the pending seek, with no cold switch", () => {
+        const h = releaseInA2();
+        h.timeline.getState().moveClip(2, 1);
+        expect(bounds(h)).toEqual(h.before);
+        expect(h.session.getView()).toBeNull();
+        expect(h.session.getNoticeCount()).toBe(1);
+      });
+
+      it("writes the released frame when an undo brought the clip back before the frame came", () => {
+        const h = releaseInA2();
+        h.timeline.getState().moveClip(1, 0);
+        h.timeline.getState().undo();
+        // The seek of the scrub ends, and the seek of the release goes to the middle of frame 10.
+        h.a.video.seeking = false;
+        h.playback.getState().syncSeeked(h.a.key, h.a.video);
+        expect(h.a.video.currentTime).toBeCloseTo(10.5 / 25, 5);
+        h.playback.getState().syncPresentedFrame(h.a.key, 10 / 25, 2, h.a.video);
+        // Frame 10 of a2, whose PTS starts at 125.
+        expect(bounds(h).out).toEqual(["a2", String(125 + 10)]);
+        expect(h.session.getView()).toBeNull();
+        expect(h.session.getNoticeCount()).toBe(0);
+      });
+
+      it.each(["cancel", "abandon"] as const)(
+        "sends no seek for %s after that",
+        (end) => {
+          const h = dragOut();
+          h.scrub(GUTTER + 800, LANE);
+          h.showInA2(25);
+          h.timeline.getState().moveClip(1, 0);
+          const seeks = h.a.video.seeks.length;
+          if (end === "cancel") {
+            h.session.cancel();
+          } else {
+            h.cancel(GUTTER + 800, LANE);
+          }
+          expect(h.a.video.seeks.length).toBe(seeks);
+          expect(h.timeline.getState().attachedClipId).toBe("a2");
+          expect(h.session.getView()).toBeNull();
+          expect(h.session.getNoticeCount()).toBe(0);
+        },
+      );
+
+      it("writes nothing after the browser gave a shorter length of the clip in front", () => {
+        const h = createSequenceHarness(
+          withNoLength(sequenceSource("/a.mp4", 1000)),
+          sequenceSource("/b.mp4", 1000),
+          { "/a.mp4": 10 },
+        );
+        begin(h, "out");
+        h.timeline.getState().setBrowserDuration("/a.mp4", 9.92);
+        expect(h.session.isCurrent()).toBe(false);
+        h.session.release({ pts: h.at(247), snap: null, writesAtOnce: false });
+        expect(h.segment().outPts).toBe(h.at(240));
+        expect(h.session.getNoticeCount()).toBe(1);
+      });
+    });
+
+    it("takes the frame under the pointer 7 px from it", () => {
+      const h = createSequenceHarness();
+      const drag = begin(h, "out");
+      drag.scrub(GUTTER + 493, LANE);
+      drag.release(GUTTER + 493, LANE);
+      expect(h.session.getView()?.phase).toBe("committing");
+      h.playback.getState().syncPresentedFrame(h.a.key, 247 / 25, 2, h.a.video);
+      expect(bounds(h).out).toEqual(["a1", "247"]);
+    });
+
+    it.each([-6, 0, 3, 6])(
+      "moves an In %i px from it to the start of the next clip",
+      (offsetPx) => {
+        const h = createSequenceHarness();
+        moveIntoB(h);
+        const drag = begin(h, "in");
+        drag.scrub(GUTTER + 500 + offsetPx, LANE);
+        drag.release(GUTTER + 500 + offsetPx, LANE);
+        expect(bounds(h)).toEqual({ in: ["b1", "0"], out: ["b1", "50"] });
+        // The seek of the snap goes to b1, also when the pointer is over a1.
+        expect(h.timeline.getState().attachedClipId).toBe("b1");
+        expect(h.sequence.store.getState().switching).toBe(false);
+      },
+    );
+
+    describe("with two frame rates, where an edge stays in its clip", () => {
+      const create = () =>
+        createSequenceHarness(
+          sequenceSource("/a.mp4", 1000),
+          sequenceSource("/b.mp4", 90_000, { n: 30, d: 1 }),
+        );
+
+      it.each([-6, 3, 6])(
+        "moves an In %i px from it to the start of its clip",
+        (offsetPx) => {
+          const h = create();
+          moveIntoB(h);
+          const drag = begin(h, "in");
+          drag.scrub(GUTTER + 500 + offsetPx, LANE);
+          drag.release(GUTTER + 500 + offsetPx, LANE);
+          expect(bounds(h).in).toEqual(["b1", "0"]);
+          expect(h.session.getView()).toBeNull();
+        },
+      );
+
+      it.each([-6, 3, 6])(
+        "moves an Out of the next clip %i px from it to the end of the first clip",
+        (offsetPx) => {
+          const h = create();
+          h.sequence.store.getState().seekToPts(h.at(290));
+          showStartOf(h, h.B);
+          h.timeline.getState().trimSegmentEdge(h.segment().id, "out", h.at(300));
+          const drag = begin(h, "out");
+          drag.scrub(GUTTER + 500 + offsetPx, LANE);
+          drag.release(GUTTER + 500 + offsetPx, LANE);
+          expect(bounds(h)).toEqual({ in: ["a1", "8000"], out: ["a1", "10000"] });
+        },
+      );
+
+      it.each([-6, 0, 6])(
+        "keeps an Out of the first clip on a frame of that clip %i px from it",
+        (offsetPx) => {
+          const h = create();
+          const drag = begin(h, "out");
+          drag.scrub(GUTTER + 500 + offsetPx, LANE);
+          drag.release(GUTTER + 500 + offsetPx, LANE);
+          // The junction is no target of this trim (ADR 030).
+          expect(h.timeline.getState().attachedClipId).toBe("a1");
+          const frameIndex = offsetPx < 0 ? 247 : 249;
+          h.playback
+            .getState()
+            .syncPresentedFrame(h.a.key, frameIndex / 25, 2, h.a.video);
+          expect(bounds(h).out).toEqual(["a1", String(frameIndex * 40)]);
+        },
+      );
+    });
+  });
+
+  it.each([
+    ["out", 5, "5000", "5500", { outClipId: "clip 5", outPts: "991" }],
+    ["in", 7, "6954", "7954", { inClipId: "clip 6", inPts: "0" }],
+  ] as const)(
+    "writes the %s on a junction when the clip behind that junction has one frame",
+    (edge, attached, inPts, outPts, written) => {
+      // Clips at 120 fps with ticks of 1 ms: six with 119 frames, one with one frame, and one of 10 s. The
+      // junction at 5946 ms rounds to nominal frame 714. The middle of that frame, 5954.2 ms, is in the
+      // last clip.
+      const lengths = [991, 991, 991, 991, 991, 991, 8, 10_000];
+      const sources = lengths.map((ticks, index) =>
+        sequenceSource(`/${index}.webm`, 1000, { n: 120, d: 1 }, ticks),
+      );
+      const clips = sources.map(({ facts }, index) => ({
+        id: `clip ${index}`,
+        sourceId: facts.id,
+      }));
+      const media = Object.fromEntries(sources.map((one) => [one.facts.id, one.media]));
+      const playback = createPlaybackStore();
+      const timeline = createTimelineStore();
+      timeline.getState().insertClips(
+        0,
+        clips,
+        sources.map(({ facts }) => facts),
+      );
+      timeline.getState().setAttachedClip(`clip ${attached}`);
+      const sequence = createSequencePlayback({
+        playback,
+        timeline,
+        media: () => media,
+      });
+      const video = createFakeVideo();
+      const key = getSourceRevisionKey(sources[attached].media);
+      playback.getState().attach(sources[attached].playback, video);
+      playback.getState().syncReady(key, video);
+      playback.getState().syncPresentedFrame(key, 0, 1, video);
+      timeline.getState().markIn(pts(inPts));
+      timeline.getState().markOut(pts(outPts));
+      const { virtual, segments } = timeline.getState();
+      const session = createSegmentTrimSession({
+        playback: sequence.store,
+        timeline,
+        seekToClipFrame: sequence.seekToClipFrame,
+        dropNavigation: sequence.dropNavigation,
+      });
+      const isStarted = session.begin({
+        segmentId: segments[0].id,
+        edge,
+        hasActiveSource: true,
+        totalDurationSeconds: 15.954,
+        probe: virtualMediaOf(timeline.getState(), media)!.probe,
+        sequence: {
+          virtual: virtual!,
+          sources: media,
+          attachedClipId: `clip ${attached}`,
+        },
+      });
+      expect(isStarted).toBe(true);
+      // 100 px for each second, so the junction is at 594.6 px and the next one at 595.4 px.
+      const lane = { left: GUTTER, width: 1595.4 };
+      const drag = dragOn(session, sequence.store, timeline, 15.954);
+      drag.scrub(GUTTER + 594, lane);
+      drag.release(GUTTER + 594, lane);
+      expect(timeline.getState().sequenceSegments).toMatchObject([written]);
+      expect(timeline.getState().attachedClipId).toBe("clip 6");
+      expect(session.getNoticeCount()).toBe(0);
+    },
+  );
 
   it("keeps the drag and the release while the new element has no metadata yet", () => {
     const h = createSequenceHarness();

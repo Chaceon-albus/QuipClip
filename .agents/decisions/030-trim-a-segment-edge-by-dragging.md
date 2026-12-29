@@ -128,6 +128,19 @@ release commits the frame that the browser presents at the end of the drag.
   PTS, and the release seeks with `seekToFrameIndex` to the frame of that boundary. The start
   playhead is the frame on screen only when no seek was pending; it then writes its PTS. When
   a seek was pending, it is only a seek target, and the trim commits its frame `J` as above.
+
+  (Changed on 2026-12-28.) Each junction of the sequence is a snap target too. The start of this
+  decision names it, but the code did not snap to it before. Its PTS is exact, so a release on it
+  writes the boundary at once, in the one form of ADR 052. The seek of that release goes to the
+  PTS of the junction, and not to its nominal frame. When the later clip has only one frame, the
+  middle of that nominal frame can be in the clip after it, where the boundary has no place.
+
+  On a sequence whose clips share no frame grid, and on a sequence of audio clips, the edge stays
+  inside its clip. The start of that clip can then be a target. Its end is a target only for an Out
+  that was there at the start, and the seek then goes to the last tick of the clip.
+
+  The snap has the junctions that the sequence had at the start of the drag. An import that ends
+  during the drag adds none.
 - (Added on 2026-12-28.) **An Out that comes back to the end of its clip.** Play Segment usually
   rests on the last frame of the segment (ADR 026). When the segment ends with its clip, a drag
   of the Out back to that end can snap to this playhead. The release wrote the PTS of that frame,
@@ -149,9 +162,9 @@ release commits the frame that the browser presents at the end of the drag.
   changed: a drag to the playhead can cut that frame too. ADR 109 gives the rule for an audio
   source.
 
-  The list of the snap targets at the start of this decision also names each junction. For a
-  video, the code snaps to a junction only when another boundary or the start playhead is there.
-  This change does not alter that.
+  When the end of the clip is a junction, the junction is a snap target too ("The snaps"). The
+  nearest target still wins. When that is the junction, the release writes the Out at the same
+  place.
 - (Added on 2026-12-28.) **A lane that moves during the drag.** A zoom, a resize of the window or a
   pan by the user can move the lane while the pointer rests. None of them takes a sample, so the
   playhead and the preview stay at their time. The release then took a sample on the new lane. So
@@ -166,6 +179,26 @@ release commits the frame that the browser presents at the end of the drag.
   In each other case, the release takes its sample on the new lane, as before. The exact seek of a
   cancelled drag follows the same rule. A drag of the playhead writes no boundary, and it did not
   change.
+- (Added on 2026-12-28.) **A clip that gets another place during the drag.** The PTS values and the
+  range of a trim come from the sequence at the start of the drag. During the drag, the user can
+  move or remove a clip with the keyboard, an import can put a clip in front of another one, and
+  the browser can report another length for a clip. An old PTS can then name another time. The
+  segment can still have its PTS values, so the check of the segment did not always stop the write.
+  In one test, the release wrote an Out 12 s later than the preview showed, with no notice.
+
+  Now a trim that drags ends when a clip that the sequence had at the start gets another place or
+  leaves, or when the axis gets another time base. It writes nothing, and the notice below appears.
+  While a seek is possible, the rest of the drag then moves the playhead. The rule is the same for a
+  change behind the segment, where a release could write before.
+
+  A released trim that waits for its frame compares the places when that frame arrives. When a clip
+  has another place then, the trim writes nothing, and the same notice appears. An undo can bring
+  each clip back before that. Each PTS then names its time again, so a trim that still waits can
+  write.
+
+  A clip that joins the end of a sequence of several clips changes no place, so the trim goes on
+  when the axis keeps its time base. When a second clip joins one clip, the source of the playback
+  changes, and the trim ends as before.
 - **Escape** returns through `seekToFrameIndex` to the frame of the start playhead.
 - (Added on 2026-09-24.) **A secondary press** on an edge, and a Control press on macOS,
   opens the context menu of the segment (ADR 007) and never starts a trim.
@@ -176,7 +209,8 @@ release commits the frame that the browser presents at the end of the drag.
   drops it.) If no frame `J` arrives within 3 seconds of visible time
   after the release, counted as the anchor wait of ADR 003 counts it, or if the calibration,
   the source or the segment changes before it arrives, the trim is dropped, and a short
-  notice says "The trim was not applied." Escape and a cancel by the browser drop the trim
+  notice says "The trim was not applied." (Added on 2026-12-28: the notice also appears when the
+  timeline store refuses the boundary.) Escape and a cancel by the browser drop the trim
   with no notice. While a trim drags, Mark In, Mark Out, Delete, Undo and Redo do nothing,
   and Escape cancels the trim instead of finishing the segment (ADR 026).
 - (Added on 2026-10-14.) **Select several segments.** While a trim drags, Select All
@@ -190,8 +224,8 @@ release commits the frame that the browser presents at the end of the drag.
 ## Consequences
 
 - A boundary always comes from a presented frame or from a stored boundary, never from a
-  pixel position. (Changed on 2026-12-28: in an audio source, it can also be the PTS of a step, ADR
-  109.)
+  pixel position. (Changed on 2026-12-28: it can also be a junction of the sequence. In an audio
+  source, it can also be the PTS of a step, ADR 109.)
 - The commit of a trim can wait for one decoder answer after the release. The preview of the
   edge shows the target in the meantime.
 - The edge area gets the resize cursor again.

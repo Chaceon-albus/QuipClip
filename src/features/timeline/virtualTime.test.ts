@@ -7,6 +7,8 @@ import {
   clipAtVirtualPts,
   clipStartSeconds,
   fromVirtualPts,
+  junctionPtsOf,
+  keepsClipPlaces,
   nearestSourcePts,
   toVirtualPts,
 } from "./virtualTime";
@@ -240,6 +242,69 @@ describe("virtual PTS and edit points", () => {
     const before = (BigInt(junction) - 1n).toString() as Pts;
     expect(clipAtVirtualPts(timeline, before)?.clipId).toBe("a1");
     expect(clipAtVirtualPts(timeline, pts("-99999999"))?.clipId).toBe("a1");
+  });
+
+  it("gives the PTS of each junction, which is the start of the later clip", () => {
+    const junctions = junctionPtsOf(timeline);
+    expect(junctions).toEqual([
+      toVirtualPts(timeline, { clipId: "b1", pts: pts("0") }),
+      toVirtualPts(timeline, { clipId: "c1", pts: pts("128000") }),
+    ]);
+    expect(junctions.map((value) => clipAtVirtualPts(timeline, value)?.clipId)).toEqual(
+      ["b1", "c1"],
+    );
+    // The origin of this sequence is not 0, and it counts.
+    expect(timeline.originPts).not.toBe("0");
+    const single = buildVirtualTimeline([a1], sources);
+    expect(single && junctionPtsOf(single)).toEqual([]);
+  });
+
+  it("gives no junction at a clip with no range", () => {
+    const unknown: SequenceSource = { ...sourceB, id: "U", videoStartPts: null };
+    const withUnknown = buildVirtualTimeline(
+      [a1, { id: "u1", sourceId: "U" }, c1],
+      new Map([...sources, ["U", unknown]]),
+    );
+    if (withUnknown === null) throw new Error("timeline");
+    expect(withUnknown.clips.map((clip) => clip.rangeStart)).toEqual([
+      -1800n,
+      null,
+      128000n,
+    ]);
+    expect(junctionPtsOf(withUnknown)).toEqual([
+      toVirtualPts(withUnknown, { clipId: "c1", pts: pts("128000") }),
+    ]);
+  });
+
+  it("finds each clip at its place on another axis, also with more clips behind them", () => {
+    const { n, d } = timeline.timeBase;
+    const kept = [
+      buildVirtualTimeline([a1, b1, c1], sources),
+      buildVirtualTimeline([a1, b1, c1, { id: "a2", sourceId: "A" }], sources),
+      // The same time base in other terms.
+      { ...timeline, timeBase: { n: 2 * n, d: 2 * d } },
+    ];
+    for (const now of kept) {
+      if (now === null) throw new Error("timeline");
+      expect(now).not.toBe(timeline);
+      expect(keepsClipPlaces(timeline, now)).toBe(true);
+    }
+    const others = [
+      buildVirtualTimeline([a1, c1, b1], sources),
+      buildVirtualTimeline([a1, b1], sources),
+      { ...timeline, timeBase: { n: 2 * n, d } },
+      { ...timeline, originPts: pts("7") },
+      ...[{ clipId: "x1" }, { startTicks: 1n }].map((change) => ({
+        ...timeline,
+        clips: timeline.clips.map((clip, index) =>
+          index === 1 ? { ...clip, ...change } : clip,
+        ),
+      })),
+    ];
+    for (const now of others) {
+      if (now === null) throw new Error("timeline");
+      expect(keepsClipPlaces(timeline, now)).toBe(false);
+    }
   });
 
   it("gives the start of each clip in seconds", () => {

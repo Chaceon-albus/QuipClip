@@ -19,7 +19,13 @@
  * guess between two clips.
  */
 
-import { I64_MAX, I64_MIN, ptsFromBigInt, ptsToBigInt } from "@/lib/time";
+import {
+  I64_MAX,
+  I64_MIN,
+  ptsFromBigInt,
+  ptsToBigInt,
+  rationalsEqual,
+} from "@/lib/time";
 import type { Clip, EditPoint, Pts, Rational } from "@/types/project";
 import { clipRange, layoutSequence, type SequenceSources } from "./sequence";
 import { gcdBigInt, type BigIntRational } from "./math";
@@ -303,6 +309,36 @@ export function nearestSourcePts(
   const floor =
     offset < 0n && quotient * clip.scale !== offset ? quotient - 1n : quotient;
   return ptsFromBigInt(clip.rangeStart + floor);
+}
+
+/**
+ * The virtual PTS of each junction, in time order: the start of each clip after the first one (ADR 052).
+ * The start of a clip with no range is left out, because no edit point can be there.
+ */
+export function junctionPtsOf(timeline: VirtualTimeline): Pts[] {
+  const origin = ptsToBigInt(timeline.originPts);
+  return timeline.clips
+    .filter((clip) => clip.index > 0 && clip.rangeStart !== null)
+    .map((clip) => ptsFromBigInt(origin + clip.startTicks));
+}
+
+/**
+ * True when each clip of `before` has the same place on `now`: the two axes have one origin and one time base,
+ * and the clip starts at the same tick. `now` can have more clips behind them.
+ */
+export function keepsClipPlaces(
+  before: VirtualTimeline,
+  now: VirtualTimeline,
+): boolean {
+  return (
+    before.originPts === now.originPts &&
+    rationalsEqual(before.timeBase, now.timeBase) &&
+    before.clips.length <= now.clips.length &&
+    before.clips.every((clip, index) => {
+      const other = now.clips[index];
+      return clip.clipId === other.clipId && clip.startTicks === other.startTicks;
+    })
+  );
 }
 
 /** The sequence seconds where clip `clipId` starts, for browser and layout values only. */

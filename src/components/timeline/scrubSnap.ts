@@ -1,10 +1,11 @@
 /**
- * The snap of the playhead drag to an edit boundary (ADR 002, ADR 003, ADR 022).
+ * The snap of the playhead drag to a boundary (ADR 002, ADR 003, ADR 022).
  *
- * While the user drags the playhead, a pointer that comes near an In or an Out of a segment,
- * or near the pending In, pulls the seek onto that boundary. The seek then goes to the stored
- * PTS of the boundary, and never to a PTS that a pixel position gives. A pixel is a range of
- * times, and a PTS from a pixel is only the nearest tick to the middle of that range.
+ * While the user drags the playhead, a pointer that comes near an In or an Out of a segment, near
+ * the pending In, or near a junction of two clips (ADR 052), pulls the seek onto that boundary. The
+ * seek then goes to the exact PTS of the boundary, and never to a PTS that a pixel position gives. A
+ * pixel is a range of times, and a PTS from a pixel is only the nearest tick to the middle of that
+ * range.
  *
  * Three rules keep the snap exact:
  *
@@ -34,9 +35,12 @@ import type { Pts, Rational, Segment } from "@/types/project";
 /** The distance from a boundary, in CSS pixels, at which the drag snaps to it. */
 export const SCRUB_SNAP_THRESHOLD_PX = 6;
 
-/** One edit boundary that the drag can snap to. */
+/** One boundary that the drag can snap to. */
 export interface SnapBoundary {
-  /** The stored PTS of the boundary. A snap seeks to this value. */
+  /**
+   * The exact PTS of the boundary: the stored PTS of an edit boundary, or for a junction the start
+   * of the later clip. A snap seeks to this value.
+   */
   readonly pts: Pts;
   /**
    * The seconds from the start of the source to the boundary, from `ptsElapsedSeconds`. It is
@@ -61,6 +65,8 @@ export interface SnapBoundarySource {
   readonly sourceId: string | null;
   /** The pending In mark, or null. */
   readonly pendingInPts: Pts | null;
+  /** The PTS of each junction of the sequence (`junctionPtsOf`). */
+  readonly junctions: readonly Pts[];
   readonly videoStartPts: Pts | null | undefined;
   readonly videoTimeBase: Rational | null | undefined;
   readonly totalDurationSeconds: number | null;
@@ -68,11 +74,11 @@ export interface SnapBoundarySource {
 
 /**
  * Returns the boundaries that a drag can snap to: the In and the Out of each valid segment of
- * the active source, and the pending In.
+ * the active source, the pending In, and each junction of the sequence.
  *
  * The list holds each PTS once, in time order. Two segments that meet after a split share one
- * boundary, and the pending In can lie on a segment boundary. All the boundaries belong to one
- * source, so their raw PTS values compare directly (ADR 002).
+ * boundary, the pending In can lie on a segment boundary, and either can lie on a junction. All the
+ * boundaries belong to one source, so their raw PTS values compare directly (ADR 002).
  *
  * A boundary outside the source extent is left out. The layout clamps it to an end of the
  * lane, so its drawn position would not be its time.
@@ -81,7 +87,8 @@ export interface SnapBoundarySource {
  * `videoStartPts`, an invalid time base or an invalid extent.
  */
 export function collectSnapBoundaries(source: SnapBoundarySource): SnapBoundary[] {
-  const { segments, sourceId, pendingInPts, videoStartPts, videoTimeBase } = source;
+  const { segments, sourceId, pendingInPts, junctions, videoStartPts, videoTimeBase } =
+    source;
   const total = source.totalDurationSeconds;
   if (
     !sourceId ||
@@ -95,7 +102,7 @@ export function collectSnapBoundaries(source: SnapBoundarySource): SnapBoundary[
     return [];
   }
 
-  const candidates: Pts[] = [];
+  const candidates: Pts[] = [...junctions];
   for (const segment of segments) {
     if (
       segment.sourceId === sourceId &&
@@ -155,9 +162,9 @@ export function buildSnapBoundaries(
 
 /**
  * Returns a memoized `collectSnapBoundaries`. It builds the list again only when a field of
- * its input changes identity: the segment array, the pending In, the source, the start PTS,
- * the time base or the extent. The timeline store gives a new segment array for each edit,
- * so a drag builds the list once, and not once for each sample.
+ * its input changes identity: the segment array, the pending In, the junction list, the source, the
+ * start PTS, the time base or the extent. The timeline store keeps the segment array until a segment
+ * changes, so a drag builds the list once, and not once for each sample.
  */
 export function createSnapBoundaryCache(): (
   source: SnapBoundarySource,
@@ -170,6 +177,7 @@ export function createSnapBoundaryCache(): (
       lastSource.segments !== source.segments ||
       lastSource.sourceId !== source.sourceId ||
       lastSource.pendingInPts !== source.pendingInPts ||
+      lastSource.junctions !== source.junctions ||
       lastSource.videoStartPts !== source.videoStartPts ||
       lastSource.videoTimeBase !== source.videoTimeBase ||
       lastSource.totalDurationSeconds !== source.totalDurationSeconds

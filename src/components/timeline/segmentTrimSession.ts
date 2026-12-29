@@ -33,6 +33,7 @@ import { timelineStore, type TimelineStoreState } from "@/features/timeline";
 import type { Pts } from "@/types/project";
 import type { SegmentEdge } from "./segmentEdges";
 import {
+  areClipsInPlace,
   beginTrimAwait,
   canCommitTrim,
   isTrimCurrent,
@@ -165,6 +166,11 @@ export interface SegmentTrimSession {
   /** True while a trim is in its `dragging` phase. */
   readonly isDragging: () => boolean;
   /**
+   * True while a trim drags and can still write: its source is usable (`isTrimCurrent`), and each clip of its
+   * start has its place (`areClipsInPlace`). The panel fails a trim that drags while this is false.
+   */
+  readonly isCurrent: () => boolean;
+  /**
    * Records the edge press that the panel armed, which becomes a trim at the drag threshold, or
    * null when the press ended or became a trim.
    */
@@ -207,7 +213,8 @@ export interface SegmentTrimSession {
   readonly drop: () => void;
   /**
    * Ends any trim, in either phase, with no change and no seek, and counts it for the notice.
-   * The panel calls it when the calibration or the source stops holding during the drag.
+   * The panel calls it when the calibration or the source stops holding during the drag, or when a
+   * clip gets another place.
    */
   readonly fail: () => void;
   /**
@@ -347,13 +354,22 @@ export function createSegmentTrimSession(
     notify();
   };
 
+  /** True while a trim can still seek and write (`SegmentTrimSession.isCurrent`). */
+  const canGoOn = (of: SegmentTrim): boolean =>
+    isTrimCurrent(of, playback.getState()) &&
+    areClipsInPlace(of, timeline.getState().virtual);
+
   /**
-   * Writes the boundary of a released trim, when the stored segment still holds the boundaries
-   * of the start (`canCommitTrim`). Otherwise the trim fails.
+   * Writes the boundary of a released trim, when each clip still has its place and the stored segment
+   * still holds the boundaries of the start (`canCommitTrim`). Otherwise the trim fails. It also fails
+   * when the store refuses the boundary.
    */
   const commit = (committed: SegmentTrim, pts: Pts): void => {
     const state = timeline.getState();
-    if (!canCommitTrim(committed, state.segments, state.sourceId, pts)) {
+    if (
+      !areClipsInPlace(committed, state.virtual) ||
+      !canCommitTrim(committed, state.segments, state.sourceId, pts)
+    ) {
       fail();
       return;
     }
@@ -361,6 +377,13 @@ export function createSegmentTrimSession(
     // waited would take that notification for the frame it waits for.
     stopWaiting();
     state.trimSegmentEdge(committed.segmentId, committed.edge, pts);
+    const written = timeline
+      .getState()
+      .segments.find((segment) => segment.id === committed.segmentId);
+    if ((committed.edge === "in" ? written?.inPts : written?.outPts) !== pts) {
+      fail();
+      return;
+    }
     drop();
   };
 
@@ -463,6 +486,11 @@ export function createSegmentTrimSession(
 
     isDragging: () => draggingTrim() !== null,
 
+    isCurrent: () => {
+      const dragging = draggingTrim();
+      return dragging !== null && canGoOn(dragging);
+    },
+
     armPress: (press) => {
       const changed = (armedPress === null) !== (press === null);
       armedPress = press;
@@ -530,7 +558,7 @@ export function createSegmentTrimSession(
       setView(viewOf(released, "committing", target));
       const before = playback.getState();
       const releasePlan = planTrimRelease(released, target, before);
-      if (releasePlan.kind === "drop") {
+      if (releasePlan.kind === "drop" || !canGoOn(released)) {
         fail();
         return;
       }
@@ -562,7 +590,7 @@ export function createSegmentTrimSession(
         return;
       }
       drop();
-      if (target !== null && isTrimCurrent(abandoned, playback.getState())) {
+      if (target !== null && canGoOn(abandoned)) {
         // The exact seek of the cancelled drag goes where the drag showed the playhead.
         playback.getState().seekToPts(trimScrubPts(abandoned, target));
       }
@@ -576,17 +604,17 @@ export function createSegmentTrimSession(
       // The trim ends first, so the final sample of the gesture finds no trim and seeks nowhere.
       drop();
       dragCanceller?.();
-      const state = playback.getState();
-      const seek = planTrimCancel(cancelled, state);
+      // A trim that can no longer seek cannot return to its start, so a waiting navigation runs.
+      if (!canGoOn(cancelled)) {
+        return;
+      }
+      const seek = planTrimCancel(cancelled, playback.getState());
       if (seek !== null) {
         runSeek(seek, cancelled);
-      } else if (
-        cancelled.startPlayheadPts !== null &&
-        isTrimCurrent(cancelled, state)
-      ) {
+      } else if (cancelled.startPlayheadPts !== null) {
         // The frame of the start is on screen. A scrub of the drag that still waits for another
-        // clip must not move the playhead away from it. With no start, or a trim that can no
-        // longer seek, nothing on screen is the start, so a waiting navigation runs.
+        // clip must not move the playhead away from it. With no start, nothing on screen is the
+        // start, so a waiting navigation runs.
         stores.dropNavigation?.();
       }
     },

@@ -9,7 +9,7 @@
  *   edge seeks to the time at that edge while the edge auto-scroll moves the view.
  * - Only a sample of a drag can snap: the scrub samples and the seek at release or cancel. The
  *   seek at pointer down is the seek of a click, and it never snaps (`scrubSnap.ts`).
- * - A snap needs a precise seek: the calibration gate of the panel. It then requests the stored
+ * - A snap needs a precise seek: the calibration gate of the panel. It then requests the exact
  *   PTS of the boundary. Without a precise seek the request is in seconds on the approximate
  *   clock, and nothing snaps (ADR 003).
  * - The pixel path requests the PTS nearest to the pixel, as before the snap existed. With an extent
@@ -82,7 +82,7 @@ export interface ScrubSeekPlanInput {
 
 /** A seek that the panel runs. */
 export type ScrubSeekRequest =
-  /** `seekToPts` with a stored boundary or with the PTS nearest to the pixel. */
+  /** `seekToPts` with the PTS of a boundary or with the PTS nearest to the pixel. */
   | { readonly kind: "pts"; readonly pts: Pts }
   /** The seek on the approximate clock, in seconds from the start of the source. */
   | { readonly kind: "seconds"; readonly seconds: number };

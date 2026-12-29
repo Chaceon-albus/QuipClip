@@ -54,7 +54,9 @@ import {
   type TimelineViewportStoreState,
   type TimelineZoomAnchorPoint,
 } from "@/features/timeline";
+import { junctionPtsOf } from "@/features/timeline/virtualTime";
 import { formatElapsedTimecode } from "@/lib/timecode";
+import type { Pts } from "@/types/project";
 import {
   calculateVisibleLane,
   createEdgeAutoScroll,
@@ -88,7 +90,6 @@ import { isSelectionTogglePress } from "./segmentSelectionPress";
 import { SegmentSummary } from "./SegmentSummary";
 import {
   createTrimSnapBoundaryCache,
-  isTrimCurrent,
   keepOutAtEnd,
   resolveTrimEdgeSpan,
   resolveTrimGridRate,
@@ -164,6 +165,7 @@ const selectAttachedClipId = (state: TimelineStoreState) => state.attachedClipId
 // does not render again for each edit that builds the axis again.
 const selectSequenceAxis = (state: TimelineStoreState) =>
   state.clips.length > 1 ? state.virtual : null;
+const NO_JUNCTIONS: readonly Pts[] = [];
 const selectSources = (state: MediaStoreState) => state.sources;
 
 const selectTimecodeFormat = (state: TimecodePreferenceState) => state.format;
@@ -203,8 +205,9 @@ function readVisibleLane(scrollEl: HTMLElement): ClientRange {
  * The panel also runs three aids of the playhead drag. None of them renders the panel: they
  * write to the DOM, or they seek through the store.
  *
- * - The snap (`scrubSnap.ts`): a drag sample within 6px of a segment boundary or the pending
- *   In seeks to the stored PTS of that boundary, and the snap indicator shows it.
+ * - The snap (`scrubSnap.ts`): a drag sample within 6px of a segment boundary, the pending In or
+ *   a junction of two clips seeks to the exact PTS of that boundary, and the snap indicator shows it
+ *   by the rule of `resolveSnapIndicatorRatio`.
  * - The edge auto-scroll (`edgeAutoScroll.ts`): a drag near an edge of the visible lane, or
  *   past it, scrolls the view, and the playhead stays at that edge.
  * - The hover line (`timelineHover.ts`): with no drag running, a line and an approximate
@@ -241,6 +244,11 @@ export function TimelinePanel({
   // hold while the clips do not share one frame grid.
   const virtual = useTimelineStore(selectSequenceAxis);
   const sources = useMediaStore(selectSources);
+  // The junctions that a drag can snap to (ADR 052).
+  const junctions = useMemo(
+    () => (virtual === null ? NO_JUNCTIONS : junctionPtsOf(virtual)),
+    [virtual],
+  );
 
   const totalDurationSeconds = useMemo(() => {
     if (!media) return null;
@@ -375,7 +383,7 @@ export function TimelinePanel({
   const dragDirectionRef = useRef<number>(0);
   // The last sample of a trim, or null (`shownTrimTarget`).
   const trimSampleRef = useRef<TrimSample | null>(null);
-  // The snap boundaries, built again only when the segments or the time axis change.
+  // The snap boundaries, built again when one of their inputs changes (`createSnapBoundaryCache`).
   const [readSnapBoundaries] = useState(createSnapBoundaryCache);
   // The snap boundaries of a trim, built again also when a new trim starts.
   const [readTrimSnapBoundaries] = useState(createTrimSnapBoundaryCache);
@@ -707,9 +715,9 @@ export function TimelinePanel({
    *   at the end of the scroll range it reaches the exact end of the lane. A press lands on a
    *   surface that the user sees, so the clamp moves the seek of a click only by that snap, at
    *   an end of the lane.
-   * - A sample of a drag, its release included, snaps to a segment boundary or to the pending
-   *   In within 6px inside the visible lane, while a precise seek is possible and Alt is not
-   *   held. It then seeks to the stored PTS of that boundary, and not to a PTS from the pixel.
+   * - A sample of a drag, its release included, snaps to a segment boundary, to the pending In or
+   *   to a junction within 6px inside the visible lane, while a precise seek is possible and Alt is
+   *   not held. It then seeks to the exact PTS of that boundary, and not to a PTS from the pixel.
    *   The seek at pointer down is the seek of a click, and it never snaps (scrubSnap.ts gives
    *   the reasons).
    * - The calibration gate, `canUsePreciseSeek`, applies here, in the one path that seeks from a
@@ -755,6 +763,7 @@ export function TimelinePanel({
         segments,
         sourceId,
         pendingInPts,
+        junctions,
         videoStartPts,
         videoTimeBase,
         totalDurationSeconds,
@@ -820,8 +829,9 @@ export function TimelinePanel({
    * The trim uses the rules of `seekFromClientX`, with four differences:
    *
    * - It seeks only with a PTS, so it needs the calibration gate. A trim whose calibration or
-   *   source stops holding is dropped with no change and with the notice of TrimNotice, and the
-   *   rest of the drag is a scrub of the playhead, which ends with the exact seek of ADR 022.
+   *   source stops holding, or whose clips get another place, is dropped with no change and with
+   *   the notice of TrimNotice. While a seek is possible, the rest of the drag is a scrub of the
+   *   playhead, which ends with the exact seek of ADR 022.
    * - It snaps to the boundaries of `collectTrimSnapBoundaries`. A snap to the playhead of the start can
    *   leave the Out at the end of its clip (`keepOutAtEnd`).
    * - The seek target stops at the limit of the trim (`resolveTrimTarget`): one nominal frame
@@ -843,7 +853,7 @@ export function TimelinePanel({
       hideSnapIndicator(snapElements());
       return;
     }
-    if (!canUsePreciseSeek || !isTrimCurrent(trim, sequencePlayback.store.getState())) {
+    if (!canUsePreciseSeek || !segmentTrimSession.isCurrent()) {
       // The trim cannot commit a frame any more, so the timeline says that it was not applied.
       segmentTrimSession.fail();
       gestureModeRef.current = "scrub";
@@ -1136,11 +1146,16 @@ export function TimelinePanel({
   // change while the pointer rests: an edit from a key, an undo, or a calibration that stops
   // holding. The drag then samples again at once, so the seek and the indicator do not stay on
   // a boundary that no longer applies. A sample that repeats the last sample sends no seek.
+  //
+  // With several clips, an edit of a segment or of a clip gives a new axis. The last effect below
+  // then takes the sample of a playhead drag, or of a trim that cannot go on, after the render of that
+  // axis. Here, the junctions, the origin and the extent are still those of the axis before it.
   useEffect(() => {
     return timelineStore.subscribe((state, previous) => {
       if (
-        state.segments !== previous.segments ||
-        state.pendingInPts !== previous.pendingInPts
+        (state.segments !== previous.segments ||
+          state.pendingInPts !== previous.pendingInPts) &&
+        selectSequenceAxis(state) === selectSequenceAxis(previous)
       ) {
         gestureRef.current?.sampleNow();
       }
@@ -1151,6 +1166,14 @@ export function TimelinePanel({
   useEffect(() => {
     gestureRef.current?.sampleNow();
   }, [canUsePreciseSeek]);
+  // Each new axis takes a sample of a drag of the playhead, because an edit of the clips can move a
+  // junction and no segment. It takes a sample of a trim only when the trim cannot go on, for example
+  // after a move of a clip, and that sample ends the trim.
+  useEffect(() => {
+    if (!segmentTrimSession.isCurrent()) {
+      gestureRef.current?.sampleNow();
+    }
+  }, [virtual]);
 
   // A press does not start a gesture while a native context menu is open or on its way
   // (`nativeContextMenuState`). The page builds the menu of a segment before it shows it, and a

@@ -660,15 +660,25 @@ one exact seek at the last pointer position. A drag therefore never ends on a ke
 
 - **Snap.** A scrub sample, and the release or cancel of a drag, snaps to a boundary within
   6 px of the pointer: the In and Out of each segment of the active source, and the pending
-  In. Only a boundary inside the visible lane and inside the source extent can snap. The
-  nearest boundary wins, and a tie goes to the direction of the drag. A snap seeks with
-  `seekToPts` to the stored PTS of the boundary, never to a PTS from the pointer position,
+  In. (Changed on 2026-12-28.) On a sequence of several clips, each junction is a boundary too.
+  ADR 052 names it, but the code did not snap to it before. A snap to a junction seeks to the
+  start of the later clip. Only a boundary inside the visible lane and inside the source extent
+  can snap. The nearest boundary wins, and a tie goes to the direction of the drag. A snap seeks
+  with `seekToPts` to the exact PTS of the boundary, never to a PTS from the pointer position,
   and only while the calibration is ready. The seek at pointer down of a click never snaps.
   Holding `Alt` (`Option` on macOS) turns the snap off. A read-only listener on the window
   follows that key in the capture phase. It never cancels the event, so the one keyboard
   layer of ADR 021 stays the only owner of key presses. A change of `Alt`, of the segments,
-  of the pending In or of the calibration takes a new sample at once. A line and a diamond
-  show the snap while the playhead is drawn on the boundary.
+  of the pending In or of the calibration takes a new sample at once. (Changed on 2026-12-28.) On
+  a sequence of several clips, a change of the segments or of the clips gives a new axis (ADR 052).
+  The sample of a playhead drag then waits for the render of that axis. A sample before that render
+  would mix the new boundaries with the origin and the extent of the old axis. Each new axis takes a
+  sample of a playhead drag. An edit of the clips, such as an undo during the drag, can move a
+  junction and no segment. A new axis takes a sample of a trim only when the trim cannot go on (ADR
+  030). A line and a diamond show the snap while the playhead is drawn on the boundary. (Added on
+  2026-12-28.) Each sample decides whether they show. A snap to a junction can load the later clip,
+  and at that sample the playhead is not on the boundary yet. While the pointer then rests, they can
+  stay hidden.
 - **Auto-scroll.** Within 24 px of either edge of the visible lane, or past it, the view
   scrolls. It starts only after the drag enters that zone, or after it moves toward the edge
   inside the zone where it started. The speed grows with the distance past the start of the

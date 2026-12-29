@@ -16,11 +16,17 @@ import { virtualMediaOf } from "@/features/sequence/virtualMedia";
 import { TIMELINE_GUTTER_WIDTH_PX } from "@/features/timeline";
 import type { SequenceSource } from "@/features/timeline/sequence";
 import { createTimelineStore } from "@/features/timeline/store";
-import type { VirtualClip } from "@/features/timeline/virtualTime";
+import {
+  buildVirtualTimeline,
+  junctionPtsOf,
+  type VirtualClip,
+  type VirtualTimeline,
+} from "@/features/timeline/virtualTime";
 import type { Pts, Rational, Segment, TickCount } from "@/types/project";
 import { planScrubSeek } from "./scrubSeekPlan";
 import type { SnapBoundary } from "./scrubSnap";
 import {
+  areClipsInPlace,
   beginTrimAwait,
   calculateTrimLastFrameIndex,
   calculateTrimLimitPts,
@@ -179,6 +185,7 @@ function snapsOf(trim: SegmentTrim): TrimSnapSet {
 }
 
 const NO_SNAPS: TrimSnapSet = {
+  junctionPts: new Set(),
   boundaries: [],
   storedPts: new Set(),
   exactPts: new Set(),
@@ -434,6 +441,7 @@ describe("planSegmentTrimStart", () => {
       segmentId: "a",
       edge: "out",
       sourceId: SOURCE_ID,
+      axis: null,
       sourceRevisionKey: REVISION,
       videoStartPts: "0",
       videoTimeBase: tb90k,
@@ -642,6 +650,50 @@ describe("isTrimCurrent", () => {
   });
 });
 
+/** The axis of clips that meet at these ticks. The last clip ends at the end of the extent. */
+function axisOf(...junctions: readonly number[]): VirtualTimeline {
+  const facts = [...junctions, TOTAL * 90_000].map((end, index): SequenceSource => {
+    const ticks = String(end - (junctions[index - 1] ?? 0));
+    return {
+      id: `source ${index}`,
+      videoTimeBase: tb90k,
+      videoStartPts: pts("0"),
+      videoEndPts: pts(ticks),
+      videoDurationTicks: ticks as TickCount,
+      approximateDurationSeconds: null,
+    };
+  });
+  const axis = buildVirtualTimeline(
+    facts.map(({ id }, index) => ({ id: `clip ${index}`, sourceId: id })),
+    new Map(facts.map((one) => [one.id, one])),
+  );
+  if (axis === null) {
+    throw new Error("the clips have no axis");
+  }
+  return axis;
+}
+
+function sequenceWith(axis: VirtualTimeline): TrimSequence {
+  return { virtual: axis, sources: {}, attachedClipId: null };
+}
+
+describe("areClipsInPlace", () => {
+  it("compares the clips of the start with the ones of the axis now", () => {
+    const trim = startTrim({ sequence: sequenceWith(axisOf(126_000, 270_000)) });
+    expect(areClipsInPlace(trim, axisOf(126_000, 270_000))).toBe(true);
+    expect(areClipsInPlace(trim, axisOf(126_000, 270_000, 360_000))).toBe(true);
+    for (const now of [axisOf(126_000, 270_001), axisOf(126_000), null]) {
+      expect(areClipsInPlace(trim, now)).toBe(false);
+    }
+  });
+
+  it("is true for a trim that started with one clip", () => {
+    for (const now of [axisOf(126_000), axisOf(), null]) {
+      expect(areClipsInPlace(startTrim(), now)).toBe(true);
+    }
+  });
+});
+
 describe("collectTrimSnapBoundaries", () => {
   const collect = (trim: SegmentTrim) =>
     snapsOf(trim).boundaries.map(({ pts: v }) => v);
@@ -709,6 +761,39 @@ describe("collectTrimSnapBoundaries", () => {
     const first = read(source);
     expect(read({ ...source })).toBe(first);
     expect(read({ ...source, trim: startTrim() })).not.toBe(first);
+  });
+
+  it("snaps to each junction in the range of the trim, and writes its PTS at once", () => {
+    const sequence = sequenceWith(axisOf(45_000, 126_000, 270_000));
+    const out = snapsOf(startTrim({ edge: "out", sequence }));
+    // The first junction is in front of the limit. The third junction shares the PTS of the Out of b.
+    expect(out.boundaries.map(({ pts: value }) => value)).toEqual([
+      "126000",
+      "180000",
+      "270000",
+      "360000",
+      "450000",
+    ]);
+    expect(out.exactPts.has("126000")).toBe(true);
+    // A junction is no stored boundary (`keepOutAtEnd`).
+    expect(out.storedPts.has("126000")).toBe(false);
+    expect(out.storedPts.has("270000")).toBe(true);
+    const inTrim = startTrim({ edge: "in", sequence });
+    const both = snapsOf(inTrim);
+    expect(both.boundaries.map(({ pts: value }) => value)).toEqual(["45000", "126000"]);
+    const targetAt = (value: string) => {
+      const snap = snapAt(value);
+      return resolveTrimTarget(inTrim, { kind: "pts", pts: snap.pts }, snap, both);
+    };
+    const target = targetAt("126000");
+    expect(target).toEqual({ ...exactSnap("126000"), atJunction: true });
+    // The seek goes to the PTS of the junction, and not to its nominal frame.
+    expect(planTrimRelease(inTrim, target, playback())).toEqual({
+      kind: "write",
+      pts: "126000",
+      seek: { kind: "pts", pts: "126000" },
+    });
+    expect(targetAt("90000")?.atJunction).toBeUndefined();
   });
 });
 
@@ -1843,7 +1928,10 @@ describe("an Out that a drag brings back to the end of its clip (ADR 030)", () =
     const trim = lane.trim(index, [lane.at(index, 0), end], lane.show(last));
     const lastX = lane.secondsOf(last) * PX_PER_SECOND;
     const frameIndex = trimNearestFrameIndexOf(trim, pts(last));
-    for (const offsetPx of [-6, -3, 0, 2.4, 6]) {
+    // The end is 2.4 px behind the last frame. When it is a junction, a pointer nearer to it snaps to it.
+    const isJunction =
+      trim.axis !== null && junctionPtsOf(trim.axis).includes(pts(end));
+    for (const offsetPx of isJunction ? [-6, -3, 0, 1] : [-6, -3, 0, 2.4, 6]) {
       const target = sampleAt(trim, lastX + offsetPx, lane.view);
       const onScreen = { kind: "write", pts: end, seek: null };
       expect(planTrimRelease(trim, target, lane.show(last))).toEqual(onScreen);
@@ -1870,6 +1958,28 @@ describe("an Out that a drag brings back to the end of its clip (ADR 030)", () =
     const free = sampleAt(trim, lastX + 1, { ...lane.view, isSnapSuppressed: true });
     expect(writtenPts(trim, free, lane.show(last))).toBe(last);
   });
+
+  it.each([
+    // The junction is the start of the next clip, and the release goes there.
+    ["one frame grid", laneOf(at25, at25), true],
+    // The trim stays in its clip, and the last frame of that clip is on screen already.
+    ["two frame rates", laneOf(at25, at30), false],
+  ])(
+    "stays there when the drag snaps to the junction behind the last frame: %s",
+    (_, lane, isSeek) => {
+      const last = lane.at(0, 249 * FRAME);
+      const end = pts(lane.endOf(0));
+      const trim = lane.trim(0, ["0", end], lane.show(last));
+      const lastX = lane.secondsOf(last) * PX_PER_SECOND;
+      for (const offsetPx of [1.3, 2.4, 6, 8.4]) {
+        const target = sampleAt(trim, lastX + offsetPx, lane.view);
+        expect(target.snap?.pts).toBe(end);
+        const seek = isSeek ? { kind: "pts", pts: end } : null;
+        const plan = { kind: "write", pts: end, seek };
+        expect(planTrimRelease(trim, target, lane.show(last))).toEqual(plan);
+      }
+    },
+  );
 
   it("cuts the last frame with the end 6.01 px away, and not with 5.99 px", () => {
     const lane = laneOf(at25, at25);
@@ -2385,6 +2495,23 @@ describe("the trim of an audio source (ADR 109)", () => {
     const back = outTrim(2 * END, { ...overrides, playback: start });
     const view = { laneWidthPx: 2800, totalDurationSeconds: (2 * END) / 44_100 };
     expect(writtenPts(back, sampleAt(back, 2798, view), start)).toBe(String(2 * END));
+    // The junction at 1400 px, for the Out of this segment and for an In. With no snap, the edge goes to a
+    // step.
+    const inTrim = outTrim(2 * END, {
+      ...overrides,
+      edge: "in",
+      segments: [segment("a", String(END + 20 * STEP), String(2 * END))],
+    });
+    for (const edgeTrim of [trim, inTrim]) {
+      const release = (laneX: number, isSnapSuppressed = false) => {
+        const target = sampleAt(edgeTrim, laneX, { ...view, isSnapSuppressed });
+        return writtenPts(edgeTrim, target, playback());
+      };
+      expect(release(1394)).toBe(String(END));
+      expect(release(1406)).toBe(String(END));
+      expect(release(1406, true)).toBe(String(END + 4 * STEP));
+      expect(release(1407)).toBe(String(END + 5 * STEP));
+    }
   });
 
   it("keeps an Out at the end of a sequence whose ticks no double names", () => {
