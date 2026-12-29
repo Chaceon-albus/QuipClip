@@ -140,6 +140,28 @@ A click opens the dialog on the recognition.
 The two indicators share their frame: the entry, the separator, and the rule that keeps the focus when the content
 changes.
 
+### The Dock, the task bar and the request for attention
+
+The window has one progress bar, and the export comes first (ADR 025). The bar shows a recognition only while the state
+of the export is None:
+
+| Phase                                                    | State of the bar               |
+| -------------------------------------------------------- | ------------------------------ |
+| `idle`, and `ended` with an outcome other than a failure | None                           |
+| `running` before the first percent of the recognition    | Indeterminate                  |
+| `running` with that percent                              | Normal, with the whole percent |
+| `canceling`                                              | Indeterminate                  |
+| `ended` with a failure                                   | Error, with 100 percent        |
+
+The check of the audio reports a percent of its own. The bar has no text, so it stays indeterminate during that check,
+as for an export (ADR 097).
+
+While the state of the export is Error, the bar does not show a recognition. ADR 025 says when an export shows an
+error.
+
+When a recognition finishes or fails while the window does not have the focus, the page requests attention once, as for
+an export. A recognition that the user canceled, or that the page stopped, requests none.
+
 ## Consequences
 
 - The user can edit, play and export during a recognition.

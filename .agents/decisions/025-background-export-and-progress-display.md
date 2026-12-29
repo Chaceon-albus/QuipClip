@@ -125,7 +125,8 @@ The indicator is a leaf component. It reads the progress fields itself, so a pro
 does not render the whole status bar again.
 
 (Changed on 2026-12-29.) A speech recognition that runs behind the editor shows in the same place,
-at the right of the export when both show (ADR 110).
+at the right of the export when both show (ADR 110). The Dock and the task bar show its progress while
+the export has nothing to show there, and its end asks for attention as the end of an export does.
 
 (Changed on 2026-09-24.) The store exposes `tracking`. It is true while the store tracks a
 start or a run that the backend can still prepare or encode. It becomes true at

@@ -655,18 +655,18 @@ quit drops a pending In point and all other subtitles, and does not ask about th
 Timeline asks when segments exist (ADR 052). Exits that cannot be prevented, such as the Dock Quit
 or a logout, still cancel the export and wait.
 
-A dismissal of the export dialog during an active run hides the dialog. It does not cancel
-the run (ADR 025). Only the Stop Export button cancels, and a run of 30 seconds or more
-needs a second click to confirm. While the dialog is hidden, the status bar
-shows the progress of the run, and then its result until the user dismisses it. The Dock on
-macOS and the task bar on Windows also show the progress. While the run prepares, these two stay
-indeterminate. The main window sets `backgroundThrottling` to `throttle` (ADR 049). So on macOS 14 and
-later, the web view keeps the Dock progress running while the window is minimized. During an encode
-with video, the percent and the time estimate come from the frame count and the `fps` value of
-`-progress`. An encode without video shows neither of them. One presenter computes them for every
-display. The dialog smooths the frame count between two `-progress` blocks, and one clock changes its
-remaining time and its elapsed time together. The dialog and the status bar draw their bars with the
-`ProgressBar` component in `src/components/common/`.
+A dismissal of the export dialog during an active run hides the dialog. It does not cancel the run
+(ADR 025). Only the Stop Export button cancels, and a run of 30 seconds or more needs a second click
+to confirm. While the dialog is hidden, the status bar shows the progress of the run, and then its
+result until the user dismisses it. The Dock on macOS and the task bar on Windows also show the
+progress. While the run prepares, these two stay indeterminate. They show a speech recognition while
+they have no export to show (ADR 110). The main window sets `backgroundThrottling` to `throttle` (ADR
+049). So on macOS 14 and later, the web view keeps the Dock progress running while the window is
+minimized. During an encode with video, the percent and the time estimate come from the frame count
+and the `fps` value of `-progress`. An encode without video shows neither of them. One presenter
+computes them for every display. The dialog smooths the frame count between two `-progress` blocks,
+and one clock changes its remaining time and its elapsed time together. The dialog and the status bar
+draw their bars with the `ProgressBar` component in `src/components/common/`.
 
 The read of the audio gaps can take minutes. After 1 second of these reads, the export sends
 `preparationProgress` events, with 250 ms or more between two of them. Only the last event of a

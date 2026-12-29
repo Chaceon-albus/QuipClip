@@ -1,17 +1,9 @@
 /**
  * Asks the system for the attention of the user when a batch of exports ends while the window
- * does not have the focus (ADR 025, ADR 049).
- *
- * `requestUserAttention(Informational)` bounces the Dock icon once on macOS. On Windows it
- * flashes the task bar button until the window gets the focus.
- *
- * The capability file grants `core:window:allow-request-user-attention`. The focus query needs
- * no permission of its own: `core:default` holds `core:window:default`, which allows
- * `is_focused`.
+ * does not have the focus (ADR 025, ADR 049). `askForAttention` sends the request.
  */
 
 import { isTauri } from "@tauri-apps/api/core";
-import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
 import type { StoreApi } from "zustand/vanilla";
 import {
   exportBatchContinues,
@@ -24,6 +16,7 @@ import {
   type ExportRunLiveState,
   type ExportStoreState,
 } from "@/features/export";
+import { askForAttention, type WindowAttentionOptions } from "./windowAttention";
 
 /** The two fields of the export store that decide whether a run ended. */
 export type ExportAttentionState = ExportRunLiveState;
@@ -96,29 +89,13 @@ export function batchEndAsksForAttention(ends: readonly ExportBatchEnd[]): boole
   return ends.some((end) => end === "finished" || end === "failed");
 }
 
-export interface ExportAttentionSyncOptions {
+export interface ExportAttentionSyncOptions extends WindowAttentionOptions {
   /** Defaults to the production `exportStore`. */
   store?: StoreApi<ExportStoreState>;
   /** Defaults to the production `exportQueueStore`. */
   queueStore?: StoreApi<ExportAttentionQueueState>;
-  /** Defaults to `() => getCurrentWindow().isFocused()`. */
-  isFocused?: () => Promise<boolean>;
-  /**
-   * Defaults to
-   * `() => getCurrentWindow().requestUserAttention(UserAttentionType.Informational)`.
-   */
-  requestAttention?: () => Promise<void>;
   /** Defaults to `isTauri()`. When false, the sync does nothing. */
   enabled?: boolean;
-}
-
-/** Calls `call` and turns a synchronous throw into a rejected promise. */
-function attempt<T>(call: () => Promise<T>): Promise<T> {
-  try {
-    return call();
-  } catch (error) {
-    return Promise.reject(error instanceof Error ? error : new Error(String(error)));
-  }
 }
 
 /**
@@ -144,9 +121,6 @@ function attempt<T>(call: () => Promise<T>): Promise<T> {
  *
  * The focus query settles later. Each new run or reset also discards the queries that are
  * still open, so an answer never asks for attention on behalf of a result that is gone.
- *
- * The request is only a hint. A rejected or thrown call is ignored, and a failed focus query
- * sends no request.
  */
 export function startExportAttentionSync(
   options: ExportAttentionSyncOptions = {},
@@ -156,10 +130,6 @@ export function startExportAttentionSync(
   }
   const store = options.store ?? exportStore;
   const queueStore = options.queueStore ?? exportQueueStore;
-  const isFocused = options.isFocused ?? (() => getCurrentWindow().isFocused());
-  const requestAttention =
-    options.requestAttention ??
-    (() => getCurrentWindow().requestUserAttention(UserAttentionType.Informational));
 
   let requested = false;
   /** True when the run of the export store ended while the batch went on. */
@@ -170,16 +140,13 @@ export function startExportAttentionSync(
   /** Reads the focus, and asks for attention when the window does not have it. */
   function requestIfUnfocused(decide: (focused: boolean) => boolean): void {
     const queryGeneration = generation;
-    attempt(isFocused).then(
-      (focused) => {
-        if (stopped || queryGeneration !== generation || !decide(focused)) {
-          return;
-        }
-        requested = true;
-        attempt(requestAttention).catch(() => {});
-      },
-      () => {},
-    );
+    askForAttention(options, (focused) => {
+      if (stopped || queryGeneration !== generation || !decide(focused)) {
+        return false;
+      }
+      requested = true;
+      return true;
+    });
   }
 
   function apply(state: ExportStoreState, previousState: ExportStoreState): void {

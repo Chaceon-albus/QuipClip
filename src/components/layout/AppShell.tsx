@@ -10,6 +10,7 @@ import { startMatchPrompt } from "@/components/layout/matchPromptController";
 import { StatusBar } from "@/components/layout/StatusBar";
 import { TimelineArea } from "@/components/layout/TimelineArea";
 import { TitleBar } from "@/components/layout/TitleBar";
+import { startRecognitionAttentionSync } from "@/components/layout/recognitionAttentionSync";
 import { startTaskbarProgressSync } from "@/components/layout/taskbarProgressSync";
 import { useContextMenuPolicy } from "@/components/layout/useContextMenuPolicy";
 import { useKeyboardShortcuts } from "@/components/layout/useKeyboardShortcuts";
@@ -66,10 +67,13 @@ export function AppShell() {
   }, []);
   // The match of an import into an empty timeline with the autosaves (ADR 089).
   useEffect(() => startMatchPrompt(), []);
-  // Mirror the export progress on the Dock and the task bar (ADR 025).
+  // Mirror the progress of an export or of a speech recognition on the Dock and the task bar (ADR 025,
+  // ADR 110).
   useEffect(() => startTaskbarProgressSync(), []);
-  // Bounce the Dock icon or flash the task bar button when an export ends in the background.
+  // Bounce the Dock icon or flash the task bar button when an export or a speech recognition ends in
+  // the background.
   useEffect(() => startExportAttentionSync(), []);
+  useEffect(() => startRecognitionAttentionSync(), []);
   // Name the open file, or the project file (ADR 072), in the native window title, which the
   // system shows outside the window.
   useEffect(() => startWindowTitleSync(), []);

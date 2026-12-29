@@ -1,8 +1,12 @@
 /**
- * Mirrors the export progress on the macOS Dock icon and the Windows task bar (ADR 025).
+ * Mirrors the progress of an export (ADR 025) and of a speech recognition (ADR 110) on the macOS Dock
+ * icon and the Windows task bar.
  *
  * The mapping follows the export status and the tracking. A cancel request does not change
  * it. Between two runs of a batch, the bar shows no end (ADR 049).
+ *
+ * The window has one bar, and the export comes first. The bar shows the recognition only while the
+ * export has nothing to show.
  */
 
 import {
@@ -15,6 +19,11 @@ import {
   presentExportProgress,
   type ExportProgressInput,
 } from "@/components/export/exportProgressPresenter";
+import {
+  recognizeSpeechDialogStore,
+  type RecognizeSpeechDialogState,
+} from "@/components/speech/recognizeSpeechDialogController";
+import { measureRecognitionProgress } from "@/components/speech/recognizeSpeechPresenter";
 import {
   exportBatchContinues,
   exportBatchEndsOf,
@@ -43,6 +52,9 @@ export type TaskbarProgressInput = ExportProgressInput & {
 /** The fields of the export queue store that the task bar reads. */
 export type TaskbarQueueState = ExportBatchQueueState;
 
+/** The field of the store of the Recognize Speech dialog that the task bar reads. */
+export type TaskbarRecognitionState = Pick<RecognizeSpeechDialogState, "phase">;
+
 export interface TaskbarProgressOptions {
   /**
    * When true, every Indeterminate result carries `progress: 0`.
@@ -53,6 +65,12 @@ export interface TaskbarProgressOptions {
    * value must be sent there.
    */
   resetIndeterminateValue: boolean;
+}
+
+function indeterminateState(options: TaskbarProgressOptions): ProgressBarState {
+  return options.resetIndeterminateValue
+    ? { status: ProgressBarStatus.Indeterminate, progress: 0 }
+    : { status: ProgressBarStatus.Indeterminate };
 }
 
 /**
@@ -79,9 +97,7 @@ export function resolveTaskbarProgress(
   input: TaskbarProgressInput,
   options: TaskbarProgressOptions,
 ): ProgressBarState {
-  const indeterminate: ProgressBarState = options.resetIndeterminateValue
-    ? { status: ProgressBarStatus.Indeterminate, progress: 0 }
-    : { status: ProgressBarStatus.Indeterminate };
+  const indeterminate = indeterminateState(options);
 
   if (!isExportRunLive(input)) {
     if (input.batchContinues === true) {
@@ -106,6 +122,35 @@ export function resolveTaskbarProgress(
   return { status: ProgressBarStatus.Normal, progress: Math.floor(clamped) };
 }
 
+/**
+ * Pure mapping from the phase of the speech recognition to the task bar state (ADR 110).
+ *
+ * As for an export, the check of the audio shows the Indeterminate state and no percent, so the bar
+ * fills once. A recognition that ends after a cancel shows the Indeterminate state too. A failure shows
+ * the error state until the user closes it. Each other outcome shows nothing.
+ */
+export function resolveRecognitionTaskbarProgress(
+  { phase }: TaskbarRecognitionState,
+  options: TaskbarProgressOptions,
+): ProgressBarState {
+  switch (phase.kind) {
+    case "idle":
+      return { status: ProgressBarStatus.None };
+    case "running": {
+      const measure = measureRecognitionProgress(phase);
+      return measure.step === "recognizing"
+        ? { status: ProgressBarStatus.Normal, progress: Math.floor(measure.percent) }
+        : indeterminateState(options);
+    }
+    case "canceling":
+      return indeterminateState(options);
+    case "ended":
+      return phase.outcome.kind === "failed"
+        ? { status: ProgressBarStatus.Error, progress: 100 }
+        : { status: ProgressBarStatus.None };
+  }
+}
+
 function keyOf(state: ProgressBarState): string {
   return `${state.status ?? ""}:${state.progress ?? ""}`;
 }
@@ -115,6 +160,8 @@ export interface TaskbarProgressSyncOptions {
   store?: StoreApi<ExportStoreState>;
   /** Defaults to the production `exportQueueStore`. */
   queueStore?: StoreApi<TaskbarQueueState>;
+  /** Defaults to the store of the Recognize Speech dialog of the page. */
+  recognitionStore?: StoreApi<RecognizeSpeechDialogState>;
   /** Defaults to `(state) => getCurrentWindow().setProgressBar(state)`. */
   setProgressBar?: (state: ProgressBarState) => Promise<void>;
   /** Defaults to `isMacOS()`. See `TaskbarProgressOptions.resetIndeterminateValue`. */
@@ -122,8 +169,8 @@ export interface TaskbarProgressSyncOptions {
 }
 
 /**
- * Subscribes to the export store and the export queue store and mirrors them on the window.
- * Returns the unsubscribe function.
+ * Subscribes to the export store, the export queue store and the store of the speech recognition, and
+ * mirrors them on the window. Returns the unsubscribe function.
  *
  * The resolved state is sent once at start, also when it is None, because a webview reload
  * resets the store while the native bar can still show the last state. After that, a call is
@@ -138,6 +185,7 @@ export function startTaskbarProgressSync(
 ): () => void {
   const store = options.store ?? exportStore;
   const queueStore = options.queueStore ?? exportQueueStore;
+  const recognitionStore = options.recognitionStore ?? recognizeSpeechDialogStore;
   const setProgressBar =
     options.setProgressBar ??
     ((state: ProgressBarState) => getCurrentWindow().setProgressBar(state));
@@ -148,7 +196,7 @@ export function startTaskbarProgressSync(
   function resolveCurrent(): ProgressBarState {
     const state = store.getState();
     const queue = queueStore.getState();
-    return resolveTaskbarProgress(
+    const ofExport = resolveTaskbarProgress(
       {
         ...state,
         batchContinues: exportBatchContinues(queue, state),
@@ -156,6 +204,9 @@ export function startTaskbarProgressSync(
       },
       resolveOptions,
     );
+    return ofExport.status === ProgressBarStatus.None
+      ? resolveRecognitionTaskbarProgress(recognitionStore.getState(), resolveOptions)
+      : ofExport;
   }
 
   let latest = resolveCurrent();
@@ -177,7 +228,7 @@ export function startTaskbarProgressSync(
     }
     sentKey = key;
     inFlight = true;
-    // A missing permission or a platform without a task bar must not break the export.
+    // A missing permission or a platform without a task bar must not break the task.
     let pending: Promise<void>;
     try {
       pending = setProgressBar(latest);
@@ -199,9 +250,11 @@ export function startTaskbarProgressSync(
   // A change of the queue alone can end the batch, such as the removal of the last waiting
   // run after the run of the export store ended.
   const unsubscribeQueue = queueStore.subscribe(apply);
+  const unsubscribeRecognition = recognitionStore.subscribe(apply);
   return () => {
     stopped = true;
     unsubscribe();
     unsubscribeQueue();
+    unsubscribeRecognition();
   };
 }

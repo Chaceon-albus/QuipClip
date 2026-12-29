@@ -15,8 +15,13 @@ import {
 } from "@/features/export";
 import type { StoreApi } from "zustand/vanilla";
 import type { Pts } from "@/types/project";
+import {
+  createRecognizeSpeechDialogStore,
+  type RecognizeSpeechPhase,
+} from "@/components/speech/recognizeSpeechDialogController";
 import type { TaskbarProgressInput } from "./taskbarProgressSync";
 import {
+  resolveRecognitionTaskbarProgress,
   resolveTaskbarProgress,
   startTaskbarProgressSync,
 } from "./taskbarProgressSync";
@@ -558,6 +563,198 @@ describe("startTaskbarProgressSync", () => {
     release();
     await flushPromises();
     expect(setProgressBar).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the speech recognition (ADR 110)", () => {
+  const FACTS = {
+    job: 1,
+    engine: "funAsrNano",
+    language: "en",
+    duration: "00:00:10",
+    before: { kind: "idle" },
+  } as const;
+  const running = (
+    change: Partial<Extract<RecognizeSpeechPhase, { kind: "running" }>> = {},
+  ): RecognizeSpeechPhase => ({
+    ...FACTS,
+    kind: "running",
+    audioKey: "a",
+    replacesChanges: false,
+    preparing: null,
+    progress: null,
+    ...change,
+  });
+  const at = (doneSeconds: number) =>
+    running({ progress: { doneSeconds, totalSeconds: 200 } });
+  const CANCELING: RecognizeSpeechPhase = {
+    ...FACTS,
+    kind: "canceling",
+    cause: "user",
+  };
+  const FAILED: RecognizeSpeechPhase = {
+    kind: "ended",
+    outcome: {
+      kind: "failed",
+      code: "workerFailed",
+      detail: null,
+      engine: "funAsrNano",
+      language: "en",
+    },
+  };
+  const FINISHED: RecognizeSpeechPhase = {
+    kind: "ended",
+    outcome: {
+      kind: "finished",
+      cueCount: 2,
+      audioKey: "a",
+      engine: "funAsrNano",
+      language: "en",
+      duration: "00:00:10",
+    },
+  };
+  const DISCARDED: RecognizeSpeechPhase = {
+    kind: "ended",
+    outcome: { kind: "discarded", cause: "removal" },
+  };
+
+  it.each([
+    ["no recognition", { kind: "idle" }],
+    ["a finished recognition", FINISHED],
+    ["a recognition that the page stopped", DISCARDED],
+  ] as [string, RecognizeSpeechPhase][])("hides the bar for %s", (_name, phase) => {
+    expect(resolveRecognitionTaskbarProgress({ phase }, KEEP)).toEqual({
+      status: ProgressBarStatus.None,
+    });
+  });
+
+  it.each([
+    ["before the first progress", running()],
+    [
+      "during the check of the audio",
+      running({ preparing: { doneSeconds: 40, totalSeconds: 100 } }),
+    ],
+    ["after a cancel", CANCELING],
+  ] as [string, RecognizeSpeechPhase][])(
+    "shows an indeterminate bar %s",
+    (_name, phase) => {
+      expect(resolveRecognitionTaskbarProgress({ phase }, KEEP)).toEqual({
+        status: ProgressBarStatus.Indeterminate,
+      });
+      expect(resolveRecognitionTaskbarProgress({ phase }, RESET)).toEqual({
+        status: ProgressBarStatus.Indeterminate,
+        progress: 0,
+      });
+    },
+  );
+
+  it("shows the whole percent, rounded down", () => {
+    for (const [done, progress] of [
+      [0, 0],
+      [83.9, 41],
+      [199.9, 99],
+    ] as const) {
+      expect(resolveRecognitionTaskbarProgress({ phase: at(done) }, KEEP)).toEqual({
+        status: ProgressBarStatus.Normal,
+        progress,
+      });
+    }
+  });
+
+  it("shows a full error bar after a failure", () => {
+    expect(resolveRecognitionTaskbarProgress({ phase: FAILED }, KEEP)).toEqual({
+      status: ProgressBarStatus.Error,
+      progress: 100,
+    });
+  });
+
+  it("shows only while the export has nothing to show", async () => {
+    const store = createExportStore();
+    const recognitionStore = createRecognizeSpeechDialogStore();
+    const setProgressBar = createSpy();
+    const stop = startTaskbarProgressSync({
+      store,
+      queueStore: createExportQueueStore(),
+      recognitionStore,
+      setProgressBar,
+      resetIndeterminateValue: false,
+    });
+    const steps: (() => void)[] = [
+      () => recognitionStore.setState({ phase: at(20) }),
+      () =>
+        store.setState({
+          status: "running",
+          tracking: true,
+          encodeStarted: true,
+          frame: 50,
+          expectedFrames: 100,
+        }),
+      // The export comes first, so this progress sends nothing.
+      () => recognitionStore.setState({ phase: at(60) }),
+      () => store.setState({ status: "finished", tracking: false }),
+      () => store.setState({ status: "failed" }),
+      () => recognitionStore.setState({ phase: at(80) }),
+      () => store.setState({ status: "idle" }),
+      () => recognitionStore.setState({ phase: FAILED }),
+      () => recognitionStore.setState({ phase: { kind: "idle" } }),
+    ];
+    for (const step of steps) {
+      await flushPromises();
+      step();
+    }
+    await flushPromises();
+    stop();
+    recognitionStore.setState({ phase: at(100) });
+    await flushPromises();
+    expect(callsOf(setProgressBar)).toEqual([
+      { status: ProgressBarStatus.None },
+      { status: ProgressBarStatus.Normal, progress: 10 },
+      { status: ProgressBarStatus.Normal, progress: 50 },
+      { status: ProgressBarStatus.Normal, progress: 30 },
+      { status: ProgressBarStatus.Error, progress: 100 },
+      { status: ProgressBarStatus.Normal, progress: 40 },
+      { status: ProgressBarStatus.Error, progress: 100 },
+      { status: ProgressBarStatus.None },
+    ]);
+  });
+
+  it("hides the bar after a slow call when both tasks and their results are gone", async () => {
+    const store = createExportStore();
+    const recognitionStore = createRecognizeSpeechDialogStore();
+    let release: () => void = () => {};
+    const setProgressBar = vi.fn<(state: ProgressBarState) => Promise<void>>(() =>
+      Promise.resolve(),
+    );
+    const stop = startTaskbarProgressSync({
+      store,
+      queueStore: createExportQueueStore(),
+      recognitionStore,
+      setProgressBar,
+      resetIndeterminateValue: false,
+    });
+    await flushPromises();
+    setProgressBar.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    recognitionStore.setState({ phase: at(20) });
+    store.setState({ status: "preparing", tracking: true });
+    store.setState({ status: "failed", tracking: false });
+    recognitionStore.setState({ phase: FAILED });
+    store.setState({ status: "idle" });
+    recognitionStore.setState({ phase: { kind: "idle" } });
+    await flushPromises();
+    expect(setProgressBar).toHaveBeenCalledTimes(2);
+    release();
+    await flushPromises();
+    expect(callsOf(setProgressBar)).toEqual([
+      { status: ProgressBarStatus.None },
+      { status: ProgressBarStatus.Normal, progress: 10 },
+      { status: ProgressBarStatus.None },
+    ]);
+    stop();
   });
 });
 
