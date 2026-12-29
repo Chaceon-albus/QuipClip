@@ -1,4 +1,5 @@
-import type { CSSProperties } from "react";
+import { type CSSProperties, useLayoutEffect, useRef } from "react";
+import { fitSubtitlePlate } from "./subtitlePlate";
 import { useSubtitleText } from "./subtitleTextStore";
 
 /**
@@ -11,6 +12,8 @@ import { useSubtitleText } from "./subtitleTextStore";
  * - **Placement.** The text is centred near the bottom of the picture box that the pane passes
  *   (`previewPictureBox`), so it never sits on a bar. It wraps inside the box, and a line feed of
  *   the cue starts a new line. A text too tall for the box is cut at the top.
+ * - **Plate.** A translucent plate is behind the text. It is as wide as the longest line, with a
+ *   margin at each side (`fitSubtitlePlate`).
  * - **Size.** The picture box is a size container. The size of the text follows the height of that
  *   box, and on a narrow picture its width (`preview-subtitle` in `globals.css`).
  * - **Layers.** The overlay has no z-index. The pane mounts it before the In and Out badges, so
@@ -42,10 +45,33 @@ export function SubtitleOverlay({
         className="@container-size absolute inset-0 m-auto flex items-end justify-center overflow-hidden"
         style={pictureBoxStyle}
       >
-        <p className="preview-subtitle max-w-9/10 text-center wrap-anywhere whitespace-pre-line">
-          {text}
-        </p>
+        <SubtitleText text={text} />
       </div>
     </div>
+  );
+}
+
+/** The text of the subtitle, and its plate. */
+function SubtitleText({ text }: { text: string }) {
+  const textRef = useRef<HTMLParagraphElement>(null);
+
+  // A new text can have another width in a paragraph of the same size, so the effect depends on it.
+  // It runs before the browser paints the new text.
+  useLayoutEffect(() => {
+    const paragraph = textRef.current;
+    const pictureBox = paragraph?.parentElement;
+    if (paragraph === null || pictureBox === null || pictureBox === undefined) {
+      return undefined;
+    }
+    return fitSubtitlePlate(paragraph, pictureBox);
+  }, [text]);
+
+  return (
+    <p
+      ref={textRef}
+      className="preview-subtitle text-center wrap-anywhere whitespace-pre-line"
+    >
+      {text}
+    </p>
   );
 }

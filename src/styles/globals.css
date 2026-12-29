@@ -31,6 +31,13 @@
    * fallback. */
   --font-mono:
     "Geist Mono Variable", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* The subtitle on the preview: the font of the system, as the captions of macOS. `-apple-system`
+   * also gives the Han characters on macOS, and Windows does not know the name. Windows takes
+   * Segoe UI first and Microsoft YaHei UI next. A Latin font comes first, because a CJK font can
+   * give the apostrophe of an English text the width of a Han character. */
+  --font-subtitle:
+    -apple-system, "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", system-ui,
+    sans-serif;
 
   --color-background: var(--background);
   --color-foreground: var(--foreground);
@@ -458,15 +465,15 @@
   /* ---------------------------------------------------------
    * Subtitle
    *
-   * The subtitle on the picture of the preview (`preview-subtitle`): white text with a black
-   * outline and a soft shadow, which let a little of the picture through. They are colours on a
-   * picture, not colours of the interface, so they are the same in both themes, and the dark
-   * theme does not repeat them.
+   * The subtitle on the picture of the preview (`preview-subtitle`): white text on a black plate
+   * that lets a part of the picture through. They are colours on a picture, not colours of the
+   * interface, so they are the same in both themes, and the dark theme does not repeat them. The
+   * plate of macOS has 50%. With 60%, the text has a contrast of 5.7:1 on a white picture, and of
+   * 4.0:1 with 50%.
    * --------------------------------------------------------- */
 
   --subtitle-text: oklch(1 0 0);
-  --subtitle-outline: oklch(0 0 0 / 75%);
-  --subtitle-shadow: oklch(0 0 0 / 60%);
+  --subtitle-plate: oklch(0 0 0 / 60%);
 
   /* ---------------------------------------------------------
    * Timeline
@@ -1163,10 +1170,11 @@
   padding: var(--preview-notice-shadow-room);
 }
 
-/* The text of the subtitle on the preview (SubtitleOverlay, ADR 085). The picture box around it
- * is a size container, so 100cqw and 100cqh are the width and the height of the picture. The font
+/* The subtitle on the preview (SubtitleOverlay, ADR 085): white text on a translucent black plate
+ * with round corners, as the default style of the captions of macOS. The picture box around it is
+ * a size container, so 100cqw and 100cqh are the width and the height of the picture. The font
  * size is 4.8% of the height, but at most 5.4% of the width, and at least 10 pixels, so that a
- * Chinese text stays readable on a small picture. The text ends 6% of the height above the bottom
+ * Chinese text stays readable on a small picture. The plate ends 4% of the height above the bottom
  * of the picture.
  *
  * The height decides on a picture of the ratio 8:9 or wider, such as 16:9, 4:3 and 1:1. The width
@@ -1178,18 +1186,38 @@
  * two words, can add a line. `text-wrap: balance` gives the lines about the same length in a web
  * view that has it (Safari 17.5). An older one fills each line, so the last line can be short.
  *
- * The outline is a stroke of the glyphs. `paint-order` draws it behind the fill, so it covers no
- * part of the glyphs, and the half of its width outside them shows. The shadow separates the text
- * from a light picture and from fine detail. */
+ * The weight 500 is the weight of the captions of macOS. Microsoft YaHei has no such weight, so
+ * Windows shows its Regular. On macOS, the font smoothing of the web view makes the strokes of white
+ * text thicker, so the subtitle turns it off. Windows ignores that property. The plate, and no
+ * outline, separates the text from the picture.
+ *
+ * When the browser wraps a long line, the paragraph can be wider than its longest line. So the
+ * plate is a box of its own behind the text, and `subtitlePlate.ts` measures the text and gives the
+ * width in `--subtitle-text-width`. The plate extends 0.45em past each end of the longest line. The
+ * width limit reserves that space when each character fits within the limit. */
 @utility preview-subtitle {
-  margin-bottom: 6cqh;
+  position: relative;
+  isolation: isolate;
+  max-width: min(90%, 100% - 0.9em);
+  margin-bottom: 4cqh;
+  padding-block: 0.08em;
   color: var(--subtitle-text);
+  font-family: var(--font-subtitle);
   font-size: max(10px, min(4.8cqh, 5.4cqw));
-  font-weight: 600;
-  line-height: 1.35;
-  letter-spacing: 0.02em;
+  font-weight: 500;
+  line-height: 1.36;
   text-wrap: balance;
-  paint-order: stroke fill;
-  -webkit-text-stroke: 0.1em var(--subtitle-outline);
-  text-shadow: 0 0.05em 0.2em var(--subtitle-shadow);
+  -webkit-font-smoothing: antialiased;
+
+  &::before {
+    content: "";
+    position: absolute;
+    inset-block: 0;
+    left: 50%;
+    z-index: -1;
+    width: calc(var(--subtitle-text-width, 100%) + 0.9em);
+    translate: -50%;
+    border-radius: 0.3em;
+    background-color: var(--subtitle-plate);
+  }
 }

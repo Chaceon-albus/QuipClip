@@ -778,6 +778,29 @@ characters, except on a very small picture. The text ends 6% of the height above
 outline is thinner and lets a little of the picture through, and a soft shadow is behind it. A web
 view from Safari 17.5 gives the lines of a text about the same length.
 
+(Changed on 2026-12-29.) The user still found the subtitle ugly, and chose the look of the captions
+of macOS. The default style of macOS is white text of the weight 500 on a black plate of 50%, with
+round corners. It has no outline. The subtitle had the weight 600, and its outline made the small
+spaces inside a Han character smaller. These rules replace the outline, the shadow and the distance
+of 6%:
+
+- The subtitle is white text of the weight 500 on a black plate of 60%, with round corners. It has
+  no outline and no shadow. On a white picture, 60% gives the text a contrast of 5.7:1, and 50%
+  gives 4.0:1.
+- On macOS, the font smoothing of the web view makes the strokes of white text thicker. The subtitle
+  turns it off.
+- On macOS, the font is the font of the system. On Windows, the subtitle requests Segoe UI first and
+  Microsoft YaHei UI next. YaHei has only Light, Regular and Bold. By the rules of CSS, the weight
+  600 is Bold there, and the weight 500 is Regular.
+- The Latin font comes first. A CJK font can give the apostrophe of an English text the width of a
+  Han character.
+- The plate ends 4% of the height above the bottom of the picture. The size of the text stays.
+- One plate covers all lines. It extends 0.45em past each end of the longest line. CSS has no width
+  for that line, so the page measures the lines. The record rejects one plate for each line, because
+  the picture shows between the plates.
+
+On 2026-12-29, the tests of this look ran only on macOS, and not on Windows.
+
 ### Recognize Speech…
 
 The File menu of the title bar enables the item when media is open, as it enables Export. The

@@ -942,6 +942,7 @@ for the text of a subtitle.
 The Speech tab is `src/components/settings/SpeechSection.tsx`. The subtitle on the preview is
 `src/components/preview/SubtitleOverlay.tsx`. `subtitleTextStore.ts` beside it gives its text and
 the current cue, with the rules in `subtitleTextStep.ts` and `subtitleCueModel.ts`.
+`subtitlePlate.ts` measures the text for the width of the plate behind it.
 
 ## Settings
 
