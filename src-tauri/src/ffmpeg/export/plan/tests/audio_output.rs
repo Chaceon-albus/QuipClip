@@ -147,7 +147,7 @@ fn a_preset_without_the_adr_023_keys_plans_the_legacy_48000_hz_stereo_output() {
 #[test]
 fn a_negative_in_pts_yields_a_correctly_signed_seek_and_audio_tick() {
     // ADR 002 permits a source to start at a negative PTS (`Pts` holds the full signed
-    // `i64` range), and `probe.rs` accepts a negative `start_pts`. A segment's own
+    // `i64` range), and ffprobe normalization accepts a negative `start_pts`. A segment's own
     // `in_pts` can therefore be negative too; this proves both derived values keep the
     // correct sign rather than, say, taking an absolute value.
     let mut probe = sample_probe();

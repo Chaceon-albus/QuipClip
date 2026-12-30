@@ -384,7 +384,7 @@ pub fn build_plan(
         };
         // A non-positive frame rate cannot time anything (the graph builder would have to emit
         // `fps=0` or worse). `settings::validate_settings` already rejects a non-positive rate
-        // for a saved preset, and `probe::normalize` already filters the probe's own rates to
+        // for a saved preset, and ffprobe normalization already filters the probe's own rates to
         // strictly positive ones, but `PlanRequest` accepts any `&Preset` and any `&MediaProbe`,
         // so this function re-checks cheaply here rather than trusting either precondition
         // silently. There is no dedicated "invalid frame rate" code, so this reuses
@@ -479,7 +479,7 @@ pub fn build_plan(
         let format_start_time = probe.format_start_time.unwrap_or(zero);
         // Every `Option`-returning step below can fail for more reasons than one segment's
         // own PTS values overflowing. `probe.video_time_base` is not re-validated here: a
-        // `MediaProbe` built outside `probe::normalize` (a test, or a future caller) could
+        // `MediaProbe` built outside ffprobe normalization (a test, or a future caller) could
         // carry a non-positive time base, and `pts_seconds` returns `None` for that. An
         // extreme `format_start_time` could also overflow the subtraction below on its own,
         // independent of any single segment. There is no dedicated overflow code in

@@ -353,8 +353,9 @@ fn frames(ffmpeg: &Path, path: &Path, stream: u32) -> Vec<String> {
     lines.map(str::to_owned).collect()
 }
 
-/// The facts of each frame that the check of the audio reads (`probe::FrameLine`): its time, whether it has a
-/// position, and its samples. A frame with a time and no position has a time that FFmpeg calculated.
+/// The facts of each frame that the check of the audio reads (the probe's `FrameLine`): its time,
+/// whether it has a position, and its samples. A frame with a time and no position has a time
+/// that FFmpeg calculated.
 fn checked_frames(ffprobe: &Path, path: &Path, stream: u32) -> Vec<(String, bool, String)> {
     let stream = stream.to_string();
     let output = run(

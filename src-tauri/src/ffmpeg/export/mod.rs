@@ -416,7 +416,7 @@ pub struct PlannedSegment {
     /// True for a segment of one frame. Also true for a segment of a source that counts in
     /// milliseconds, such as an FLV or an MKV, when the segment has a frame less with a length of 1 ms
     /// less. Such a file cannot hold the length of a picture at 60 fps. For the last picture, the
-    /// probe takes 17 ms (`probe::flv_video_end`), and ffmpeg can take 16 ms.
+    /// probe takes 17 ms (`probe::flv_extent::flv_video_end`), and ffmpeg can take 16 ms.
     ///
     /// False for each other segment, because the rounding up can hide that the read lost the last
     /// picture of the source.

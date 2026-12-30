@@ -321,7 +321,7 @@ fn a_tiny_positive_seek_survives_clamping() {
 
 #[test]
 fn a_negative_format_start_time_is_subtracted_correctly() {
-    // ADR 002 permits a negative reported time, and `probe::parse_format_start_time`
+    // ADR 002 permits a negative reported time, and `probe::metadata::parse_format_start_time`
     // already parses one; this proves the seek arithmetic treats "subtract a negative"
     // as "add" rather than mishandling the sign.
     let mut probe = sample_probe();

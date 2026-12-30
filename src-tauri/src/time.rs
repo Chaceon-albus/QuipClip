@@ -347,7 +347,7 @@ impl Ord for Rational {
 /// accepts the full signed `Pts` range, including `i64::MIN`.
 ///
 /// `time_base` must be strictly positive (`time_base.num() > 0`), matching every other
-/// stream time base check in this codebase (`probe.rs` filters on `num() > 0`,
+/// stream time base check in this codebase (ffprobe normalization filters on `num() > 0`,
 /// `project/mod.rs` calls `validate_positive_rational`, and the frontend calls
 /// `assertPositiveTimeBase`). A zero or negative `time_base` cannot represent elapsed
 /// time; returning `None` for it prevents a zero or negative time base from silently
