@@ -276,7 +276,8 @@ shows the progress of the recognition.
 
 The list marks the subtitle at the playhead, and scrolls to it during playback. After you scroll to
 a different part of the list, the list does not scroll automatically. To go back to the subtitle at
-the playhead, click **Show Current Subtitle**. The list then scrolls automatically again.
+the playhead, click **Go to Current Time** at the top right of the subtitle window. The list then
+scrolls automatically again. In a narrow window, this button shows only its icon.
 
 An engine can recognize a word wrongly, so check the subtitles before you use them. To correct the
 text of a subtitle, select the subtitle in the list and press `F2`. You can also right-click it and

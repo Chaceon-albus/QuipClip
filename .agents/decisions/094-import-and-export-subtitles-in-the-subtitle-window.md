@@ -45,6 +45,9 @@ before.
 (Changed on 2026-12-29.) ADR 111 adds the button **Recognize Speech…** before these two, the request
 `recognize` to `ask_main_window`, and the field `canRecognize` to `videos`.
 
+(Changed on 2026-12-30.) The button **Go to Current Time** of ADR 091 is at the right end of the bar. It
+only scrolls the list, so an import or an export does not disable it.
+
 A notice between the bar and the list says how an import or an export ended. It gives the number of
 the imported subtitles, or the name of the file that QuipClip wrote, or the failure with its
 diagnostic (ADR 011). A cancel shows no notice. The notice goes away when the user closes it, and
@@ -57,8 +60,8 @@ sends a new list when only these values change.
 
 While a menu of the bar or a dialog of the window is open, the page takes no key for the list and
 sends no action to the main window. The keys of the system and of the macOS menu keep their action
-(ADR 091, ADR 092). While a button has the focus, Enter and Space belong to the button, as for Show
-Current Subtitle.
+(ADR 091, ADR 092). While a button has the focus, Enter and Space belong to the button, as for Go to
+Current Time.
 
 ### The import
 

@@ -2301,10 +2301,11 @@ export const en = {
     // The accessible name of that field. {{time}} is the start of the subtitle on the timeline, such
     // as "00:01:05:12".
     textField: "Text of the subtitle at {{time}}",
-    // The button over the lower edge of the list, while the user reads another part of the list. It
-    // scrolls the list to the subtitle at the playhead, which has a mark. The playhead stays.
-    showCurrent: "Show Current Subtitle",
-    // The three buttons of the bar above the list (ADR 094, ADR 111). Recognize Speech… is also the button
+    // The button at the right end of the bar above the list. It scrolls the list to the subtitle at the
+    // playhead, which has a mark. The playhead stays. The button is disabled while the list already
+    // follows the playhead. In a narrow window, it shows only its icon, and this text is its tooltip.
+    goToCurrentTime: "Go to Current Time",
+    // The three buttons at the left end of that bar (ADR 094, ADR 111). Recognize Speech… is also the button
     // of `guide`. It opens the dialog `speechRecognition` in the main window, or a menu with the names of
     // the files. It matches `timeline.clip.recognizeSpeech`. Import… opens the open dialog of the
     // system, or a menu with the names of the videos. Export opens the menu of `exportMenu`.

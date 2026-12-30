@@ -283,7 +283,7 @@ export interface SubtitlesWindowController {
   readonly showCurrent: (current: CurrentSubtitle) => void;
   /** True while the page has no list, or has a message of the current row of a newer list. */
   readonly needsList: () => boolean;
-  /** The button Show Current Subtitle: scrolls to the current row, and follows from there. */
+  /** The button Go to Current Time: scrolls to the current row, and follows from there. */
   readonly goToCurrent: () => void;
   /** Reports a move or a press of the pointer in the list, with its place in the window. */
   readonly pointerAt: (x: number, y: number, isPress: boolean) => void;

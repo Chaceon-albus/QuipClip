@@ -277,9 +277,13 @@ new size of the window do not change the current subtitle, so the list does not 
   while there is no current subtitle also ends the following.
 - **The start again.** The list follows again when a scroll brings a part of the current row into
   view, when the current subtitle moves to a row that is completely in view, and when the user
-  clicks **Show Current Subtitle**. That button is over the lower edge of the list, only while there
-  is a current subtitle and the list does not follow it. It scrolls to the row, and does not move
-  the playhead.
+  clicks **Go to Current Time**. That button is at the right end of the bar (ADR 094). It is enabled
+  while there is a current subtitle, the list does not follow it, and no field is open (ADR 095). It
+  scrolls to the row, and does not move the playhead. (Changed on 2026-12-30.) Before, the button had
+  the name Show Current Subtitle. It was over the lower edge of the list, and it was there only while
+  the list did not follow. The user found it confusing, and it covered rows during the playback. A
+  new size of the window can put the current row out of view while the list follows. The button is
+  disabled then, until the user scrolls.
 - **The wait.** The list does not scroll by itself while the menu of a row is open, while the user
   scrolls, and for one second after the last move or press of the pointer in the list. Another row
   could otherwise come under the pointer before a click. When the wait ends, the list scrolls to the
@@ -349,7 +353,7 @@ that action: it applies the rule of ADR 074 for a program play (`takeOverProgram
 plans and runs the action when that rule leaves something to do. `jump_to_subtitle` and
 `run_subtitles_shortcut` are synchronous commands, so the main window gets the actions in the order
 of the key presses and the clicks. The arrow keys Up and Down, Home and End, and Enter belong to the
-list. While the button Show Current Subtitle has the focus, Enter and Space belong to the button.
+list. While the button Go to Current Time has the focus, Enter and Space belong to the button.
 The window has no other key of its own. The key equivalents of the macOS menu, such as `Cmd+O` and
 `Cmd+W`, keep their action, as in the Settings window.
 

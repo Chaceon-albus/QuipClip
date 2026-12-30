@@ -1,8 +1,12 @@
-/** The three buttons of the bar of the subtitle window (ADR 094, ADR 111). */
+/** The buttons of the bar of the subtitle window (ADR 091, ADR 094, ADR 111). */
 
 import { describe, expect, it } from "vitest";
 import type { SubtitleVideo } from "@/features/speech/subtitlesWindow";
-import { nameParts, presentSubtitlesBar } from "./subtitlesBarModel";
+import {
+  canGoToCurrentTime,
+  nameParts,
+  presentSubtitlesBar,
+} from "./subtitlesBarModel";
 
 const video = (
   sourceId: string,
@@ -86,6 +90,20 @@ describe("presentSubtitlesBar", () => {
       canImport: false,
       canExport: false,
     });
+  });
+});
+
+describe("canGoToCurrentTime", () => {
+  const away = { current: 0, follows: false, field: null };
+
+  it("is true while the user reads another place than the current subtitle", () => {
+    expect(canGoToCurrentTime(away)).toBe(true);
+  });
+
+  it("is false while the list follows, with no current subtitle, and while a field is open", () => {
+    expect(canGoToCurrentTime({ ...away, follows: true })).toBe(false);
+    expect(canGoToCurrentTime({ ...away, current: null })).toBe(false);
+    expect(canGoToCurrentTime({ ...away, field: {} })).toBe(false);
   });
 });
 

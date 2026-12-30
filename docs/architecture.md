@@ -892,7 +892,7 @@ and its percent (ADR 111). A timer sends a message again after its failure, and 
 a new value every 5 seconds.
 
 A jump sends the revision and the number of a row back, and the main window accepts it only for its
-last list. The page of the subtitle window takes the keys of the list itself, and its button takes
+last list. The page of the subtitle window takes the keys of the list itself, and a button takes
 Enter and Space while it has the focus. A text field takes each key press while the user types in it
 (ADR 095). The page matches each other key press against the key table, and sends the actions that ADR
 091 names to the main window.

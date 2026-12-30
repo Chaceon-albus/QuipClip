@@ -7,8 +7,8 @@
  * - `follows`: the list follows the current subtitle, and no scroll is due.
  * - `due`: the list follows, and the current subtitle changed. The list must scroll to the row,
  *   unless the row is completely in view. This waits, or it runs at once when nothing holds it.
- * - `away`: the user went to another place, so the list does not follow. The page shows the button
- *   then.
+ * - `away`: the user went to another place, so the list does not follow. The button Go to Current
+ *   Time is enabled only in this mode.
  *
  * `scrollWhenFree` is the one place where the list scrolls by itself. It does nothing while the
  * list is not measured, because the row can be at another place than the estimated heights say. It

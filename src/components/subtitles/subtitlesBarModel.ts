@@ -1,7 +1,7 @@
 /**
- * The three buttons of the bar of the subtitle window (ADR 094, "The bar of the subtitle window"; ADR 111,
- * "The four states"). The button of the guide in the place of an empty list does the same as Recognize
- * Speech… (`subtitlesContentModel.ts`).
+ * The buttons of the bar of the subtitle window (ADR 094, "The bar of the subtitle window"; ADR 111,
+ * "The four states"; ADR 091, "The list follows the current subtitle"). The button of the guide in the
+ * place of an empty list does the same as Recognize Speech… (`subtitlesContentModel.ts`).
  *
  * - Recognize Speech… is enabled while a video on the timeline has an audio track that a recognition can
  *   read. With one video, a click asks for its recognition. With more videos, the button opens a menu with
@@ -13,6 +13,8 @@
  *   video on the timeline, the name of the video is above its two items.
  * - The three are disabled while an import or an export runs. The bar keeps its form then, so nothing
  *   in it moves.
+ * - `canGoToCurrentTime` says when Go to Current Time is enabled. That button only scrolls the list, so an
+ *   import or an export does not disable it.
  *
  * The module is pure.
  */
@@ -68,6 +70,23 @@ export function presentSubtitlesBar(
     canExport: !isRunning && originalVideos.length > 0,
     originalVideos,
   };
+}
+
+/**
+ * True while Go to Current Time is enabled: there is a current subtitle, and the list does not follow it.
+ * While a field is open, the list stays at the field (ADR 095, "The playback and the list"), so the button
+ * is disabled then.
+ */
+export function canGoToCurrentTime({
+  current,
+  follows,
+  field,
+}: {
+  readonly current: number | null;
+  readonly follows: boolean;
+  readonly field: object | null;
+}): boolean {
+  return current !== null && !follows && field === null;
 }
 
 /** The most characters of the end of a name that `nameParts` keeps. */

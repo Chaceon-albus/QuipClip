@@ -1509,7 +1509,7 @@ export const zhCN: TranslationCatalog = {
     editText: "编辑文字",
     delete: "删除",
     textField: "{{time}} 处字幕的文字",
-    showCurrent: "显示当前字幕",
+    goToCurrentTime: "跳转到当前时间",
     recognize: "识别语音…",
     import: "导入…",
     export: "导出",

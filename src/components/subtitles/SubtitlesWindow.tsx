@@ -35,6 +35,7 @@ import { presentSubtitleFilesNotice } from "./subtitleFilesPresenter";
 import { SubtitleList } from "./SubtitleList";
 import { presentSubtitleRecognizeFailure } from "./subtitleRecognizePresenter";
 import { SubtitlesBar } from "./SubtitlesBar";
+import { canGoToCurrentTime } from "./subtitlesBarModel";
 import { presentSubtitlesContent } from "./subtitlesContentModel";
 import { SubtitlesGuide, SubtitlesRecognitionProgress } from "./SubtitlesGuide";
 import { SubtitlesNotice } from "./SubtitlesNotice";
@@ -209,6 +210,7 @@ export function SubtitlesWindow() {
   );
   const phase = useStore(controller.store, (state) => state.phase);
   const videos = useStore(controller.store, (state) => state.videos);
+  const canGoToCurrent = useStore(controller.store, canGoToCurrentTime);
   const isRunning = useStore(files.store, (state) => state.isRunning);
   const filesNotice = useStore(files.store, (state) => state.notice);
   const editFailure = useStore(controller.store, (state) => state.editFailure);
@@ -259,8 +261,8 @@ export function SubtitlesWindow() {
     listRef.current?.focus({ preventScroll: true });
   }, []);
 
-  // The start of a task disables the buttons of the bar, so a button that has the focus gets no key
-  // then. The list takes the focus when there is one. If not, a button takes it at the end of the
+  // The start of a task disables the first three buttons of the bar. When one of them has the focus, it
+  // gets no key then. The list takes the focus when there is one. If not, a button takes it at the end of the
   // task, but only when the user started the task with the keyboard. After a click, the button would
   // show the ring of the keyboard focus.
   const startedWithKeyboard = useRef(false);
@@ -281,13 +283,14 @@ export function SubtitlesWindow() {
     () => listRef.current ?? (startedWithKeyboard.current ? focusTarget() : null),
     [focusTarget],
   );
-  // An element that had the focus can also go away with the content. The list takes the focus then.
+  // An element that had the focus can also go away with the content, and Go to Current Time becomes disabled
+  // when the list follows the current subtitle again. The list takes the focus then.
   useEffect(() => {
     const active = document.activeElement;
     if (active === null || active === document.body || active.matches(":disabled")) {
       taskFocusTarget()?.focus({ preventScroll: true });
     }
-  }, [isRunning, content.kind, taskFocusTarget]);
+  }, [isRunning, canGoToCurrent, content.kind, taskFocusTarget]);
 
   useEffect(
     () =>

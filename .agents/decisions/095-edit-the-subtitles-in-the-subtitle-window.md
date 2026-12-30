@@ -56,8 +56,9 @@ no such press, so it is for the subtitle at its place.
 **The playback and the list.** An edit does not change the playback. While the field is open, the list does
 not scroll to the current subtitle, as while the menu of a row is open (ADR 091). It scrolls only to keep the
 field in view. When such a scroll brings a part of the current row into view, the list follows again. It never
-ends the following. The button that goes to the current subtitle is not there, because it can cover a field in
-the last row.
+ends the following. The button Go to Current Time is disabled while the field is open, because the list stays
+at the field. (Changed on 2026-12-30.) Before, that button was over the list, and it was not there while the
+field was open.
 
 **The same cue.** Each recognition and each import gives its subtitles a number. An edit, an Undo and a Redo
 keep it. (The number in the question of an import is another one. It names one stored result, so each edit

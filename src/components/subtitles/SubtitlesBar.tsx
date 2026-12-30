@@ -1,7 +1,7 @@
 import type { RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import { useStore } from "zustand";
-import { ChevronDown, FileInput, FileOutput } from "lucide-react";
+import { ChevronDown, FileInput, FileOutput, LocateFixed } from "lucide-react";
 import { preventFocusOnMouseDown } from "@/components/common/preventFocusOnMouseDown";
 import { Button } from "@/components/ui/button";
 import {
@@ -16,6 +16,7 @@ import {
 import type { SubtitleFilesController } from "./subtitleFilesController";
 import { RecognizeSpeechButton } from "./RecognizeSpeechButton";
 import {
+  canGoToCurrentTime,
   presentSubtitlesBar,
   type OriginalVideoItems,
   type SubtitlesBarMenu,
@@ -24,16 +25,60 @@ import type { SubtitlesWindowController } from "./subtitlesWindowController";
 import { VideoMenuItems, VideoName } from "./VideoMenuItems";
 
 /**
- * The label of Recognize Speech… in the bar. The window can be 280 pixels wide. The three Chinese buttons
- * fit in that width, but the three English ones do not. In a bar that is too narrow for them, the button
- * shows only its icon, and its tooltip and its accessible name keep the text.
+ * The labels of Recognize Speech… and of Go to Current Time in the bar. The window is 400 pixels wide when it
+ * opens, and it can be 280 pixels wide. As the bar gets narrower, it first hides the label of Go to
+ * Current Time, and then the label of Recognize Speech…. The tooltip and the accessible name keep the text.
+ * The Chinese labels are shorter, so they stay in a narrower bar. Each limit is for a bar with the arrows of the
+ * menus, which are there with more than one video.
  */
-const RECOGNIZE_LABEL = "[:root:not(:lang(zh))_&]:@max-[22rem]:sr-only";
+const RECOGNIZE_LABEL =
+  "@max-[19rem]:sr-only [:root:not(:lang(zh))_&]:@max-[24rem]:sr-only";
+const GO_TO_CURRENT_TIME_LABEL =
+  "@max-[24rem]:sr-only [:root:not(:lang(zh))_&]:@max-[31rem]:sr-only";
+
+/**
+ * The button Go to Current Time, at the right end of the bar (ADR 091, "The list follows the current
+ * subtitle"). It is always there, so nothing in the bar moves. `canGoToCurrentTime` says when it is enabled.
+ *
+ * A press of the pointer leaves the focus where it is, so the keys still go to the list, and a press on the
+ * disabled button does not save an open field. When the button has the focus and becomes disabled, the list
+ * takes the focus (`SubtitlesWindow`).
+ *
+ * The label can be hidden, so the button has a tooltip. The span around the button has the tooltip and takes
+ * the press, because a disabled button takes no pointer events.
+ */
+function GoToCurrentTimeButton({
+  controller,
+}: {
+  controller: SubtitlesWindowController;
+}) {
+  const { t } = useTranslation();
+  const isEnabled = useStore(controller.store, canGoToCurrentTime);
+  const text = t("subtitlesWindow.goToCurrentTime");
+  return (
+    <span
+      title={text}
+      className="ml-auto inline-flex"
+      onMouseDown={preventFocusOnMouseDown}
+    >
+      <Button
+        variant="chrome"
+        size="xs"
+        disabled={!isEnabled}
+        onClick={controller.goToCurrent}
+      >
+        <LocateFixed aria-hidden="true" />
+        <span className={GO_TO_CURRENT_TIME_LABEL}>{text}</span>
+      </Button>
+    </span>
+  );
+}
 
 /**
  * The bar above the list, with the buttons Recognize Speech… (ADR 111), Import… and Export (ADR 094, "The
- * bar of the subtitle window"). `presentSubtitlesBar` says what the buttons do. The bar is there in each
- * phase of the page, also while the page has no list, and it keeps its height.
+ * bar of the subtitle window"), and with Go to Current Time at its right end. `presentSubtitlesBar` says what
+ * the first three do. The bar is there in each phase of the page, also while the page has no list, and it
+ * keeps its height.
  *
  * The controller of the page holds the open menu, because the page takes no key while a menu is open. It
  * also starts each task, because a task waits for the edit before it (ADR 095, "The order"). `files` only
@@ -195,6 +240,7 @@ export function SubtitlesBar({
           {originalVideos.map(itemsOf)}
         </DropdownMenuContent>
       </DropdownMenu>
+      <GoToCurrentTimeButton controller={controller} />
     </div>
   );
 }

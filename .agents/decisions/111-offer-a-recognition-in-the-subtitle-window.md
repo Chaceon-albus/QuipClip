@@ -45,7 +45,10 @@ of the guide.
   So it does not show the guide for a moment when it opens during a recognition.
 - The minimum width of the window is 280 pixels, and the three English buttons need more. In a window that is too
   narrow for them, the button Recognize Speech… of the bar shows only its icon. Its tooltip and its accessible name
-  keep the text. The three Chinese buttons fit, so they keep their texts.
+  keep the text. The three Chinese buttons fit, so they keep their texts. (Changed on 2026-12-30.) The bar also has
+  the button Go to Current Time (ADR 091). As the window gets narrower, the bar first hides the label of that button,
+  and then the label of Recognize Speech…. This applies to both languages. A new window is 400 pixels wide. It shows
+  the four labels in Chinese. In English, Go to Current Time shows only its icon there.
 - In a low window with a notice, the guide and the progress scroll.
 
 ### The request `recognize`

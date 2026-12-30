@@ -54,7 +54,7 @@ export interface SubtitlesKeyEvent extends ShortcutKeyPress {
 export type SubtitlesKeyFocus =
   /** The list, or nothing that keeps a key for itself. */
   | "list"
-  /** A button of the bar, of the guide, of the notice or of the list, or the control of the details. */
+  /** A button of the bar, of the guide or of the notice, or the control of the details. */
   | "button"
   /** The text of the details, which can scroll. */
   | "details"

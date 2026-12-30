@@ -14,7 +14,6 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { useStore } from "zustand";
-import { Button } from "@/components/ui/button";
 import type { SubtitleRow } from "@/features/speech/subtitlesWindow";
 import { cn } from "@/lib/utils";
 import { itemOfRow, type SubtitleListGroup } from "./subtitleListModel";
@@ -175,52 +174,6 @@ function SubtitleFieldRow({
 }
 
 /**
- * The button Show Current Subtitle, centred over the lower edge of the list. It is there only while
- * there is a current subtitle and the list does not follow it, so a click makes it go away. It is not
- * there while a field is open: it would cover a field in the last row, and no scroll can move that row
- * up.
- *
- * The list has the focus after that. A press of the pointer leaves the focus where it is, and when
- * the button has the focus at its end, the list takes it.
- */
-function ShowCurrentButton({
-  onClick,
-  listRef,
-}: {
-  onClick: () => void;
-  listRef: RefObject<HTMLDivElement | null>;
-}) {
-  const { t } = useTranslation();
-  const buttonRef = useRef<HTMLButtonElement>(null);
-  useLayoutEffect(() => {
-    const button = buttonRef.current;
-    const list = listRef.current;
-    return () => {
-      if (button !== null && document.activeElement === button) {
-        list?.focus({ preventScroll: true });
-      }
-    };
-  }, [listRef]);
-  return (
-    // The layer lets the pointer through beside the button.
-    <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center">
-      <Button
-        ref={buttonRef}
-        variant="tool"
-        size="sm"
-        className="pointer-events-auto shadow-floating"
-        onMouseDown={(event) => {
-          event.preventDefault();
-        }}
-        onClick={onClick}
-      >
-        {t("subtitlesWindow.showCurrent")}
-      </Button>
-    </div>
-  );
-}
-
-/**
  * The list of the subtitles: a `listbox` that is one Tab stop and keeps the focus.
  *
  * Only the items near the visible part are in the document (`subtitleListViewport.ts`). The rows of
@@ -251,7 +204,6 @@ export function SubtitleList({
   const view = useSyncExternalStore(viewport.subscribe, viewport.getView);
   const selected = useStore(store, (state) => state.selected);
   const current = useStore(store, (state) => state.current);
-  const follows = useStore(store, (state) => state.follows);
   const field = useStore(store, (state) => state.field);
   const blockRef = useRef<HTMLDivElement>(null);
   const idBase = useId();
@@ -425,7 +377,7 @@ export function SubtitleList({
   };
 
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col">
+    <div className="flex min-h-0 flex-1 flex-col">
       <div
         ref={listRef}
         role="listbox"
@@ -471,9 +423,6 @@ export function SubtitleList({
           </div>
         </div>
       </div>
-      {current !== null && !follows && field === null ? (
-        <ShowCurrentButton onClick={controller.goToCurrent} listRef={listRef} />
-      ) : null}
       {note === null ? null : (
         <p id={noteId} hidden>
           {note}
