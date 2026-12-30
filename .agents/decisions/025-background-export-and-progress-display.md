@@ -347,6 +347,12 @@ so the component does not go there.
 - The component sets `role="progressbar"`, the minimum, the maximum, and the current value.
   It omits the current value in the indeterminate mode.
 
+(Changed on 2026-12-30.) While the page is hidden, the bar has no transition of its width or its
+colours. A page is hidden when other windows cover its window, for example. A measurement in
+WKWebView showed the cause. WebKit still draws a hidden page, but it stops the transitions. The fill
+stayed at the place that it had when the page became hidden, and the percent beside it was new. When
+the page shows again, the bar has its transitions again. No measurement in WebView2 on Windows exists.
+
 The publishing phase shows a full bar that keeps its gradient movement. The encode is
 complete in that phase, and only the rename remains (ADR 016).
 

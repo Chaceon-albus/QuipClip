@@ -3,6 +3,7 @@ import { cva } from "class-variance-authority";
 
 import { cn } from "@/lib/utils";
 import { resolveProgressBarModel } from "./progressBarModel";
+import { usePageHidden } from "./usePageHidden";
 
 export interface ProgressBarProps extends Omit<
   React.ComponentProps<"div">,
@@ -65,6 +66,12 @@ const trackVariants = cva(
  * Reusable progress bar supporting determinate and indeterminate modes,
  * four tone variants, three heights, and an animated gradient fill.
  * The caller must give the bar an accessible name with `aria-label` or `aria-labelledby`.
+ *
+ * While the page is hidden, the bar has no transition. WebKit still draws a hidden page, but it stops
+ * the transitions (`usePageHidden`): the fill stood at the place that it had when the window went
+ * behind others, far behind the percent in the text beside it. Without a transition, WebKit shows
+ * each change at once. The class is `transition-none`, and not only the absence of the easing, because
+ * it also ends a transition that runs when the page hides.
  */
 export function ProgressBar({
   value,
@@ -76,6 +83,7 @@ export function ProgressBar({
   ...props
 }: ProgressBarProps): React.JSX.Element {
   const model = resolveProgressBarModel(value);
+  const pageHidden = usePageHidden();
 
   return (
     <div
@@ -86,7 +94,11 @@ export function ProgressBar({
       aria-valuenow={model.ariaValueNow}
       data-state={model.mode}
       data-tone={tone}
-      className={cn(trackVariants({ size, tone }), className)}
+      className={cn(
+        trackVariants({ size, tone }),
+        className,
+        pageHidden && "transition-none",
+      )}
     >
       {model.mode === "determinate" ? (
         <div
@@ -94,6 +106,7 @@ export function ProgressBar({
             "h-full animate-progress-flow rounded-full progress-fill motion-reduce:animate-none",
             easeFill &&
               "transition-[width] duration-300 ease-out motion-reduce:transition-none",
+            pageHidden && "transition-none",
             !flowing && "[animation-play-state:paused]",
           )}
           style={{ width: `${model.fillPercent}%` }}
