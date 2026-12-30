@@ -243,6 +243,7 @@ describe("the videos of the list (ADR 094)", () => {
     sourceId,
     name,
     hasSubtitles,
+    canRecognize: true,
   });
 
   it("are each video of the timeline once, in the order of the first clips", () => {
@@ -274,6 +275,14 @@ describe("the videos of the list (ADR 094)", () => {
         video("B", "b.mp4", false),
       ]);
     }
+  });
+
+  it("say whether a recognition can read them, as the menu of a clip does (ADR 111)", () => {
+    const silent = { ...B, probe: { ...B.probe, audio: null } };
+    const canRecognize = (state: Partial<SubtitleListState>) =>
+      videosOf(stateOf(TWO_CLIPS, state)).map((other) => other.canRecognize);
+    expect(canRecognize({})).toEqual([true, true]);
+    expect(canRecognize({ sources: { A, B: silent } })).toEqual([true, false]);
   });
 
   it("have the names of the Save Subtitles dialog", () => {
@@ -438,6 +447,13 @@ describe("sameSubtitleListFacts with a change of the videos only (ADR 094)", () 
       {
         ...before,
         videos: before.videos.map((video) => ({ ...video, hasSubtitles: true })),
+      },
+    ],
+    [
+      "whether a recognition can read a video",
+      {
+        ...before,
+        videos: before.videos.map((video) => ({ ...video, canRecognize: false })),
       },
     ],
   ])("is false for %s", (_name, after) => {

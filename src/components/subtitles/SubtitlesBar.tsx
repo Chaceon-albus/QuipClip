@@ -14,30 +14,26 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import type { SubtitleFilesController } from "./subtitleFilesController";
+import { RecognizeSpeechButton } from "./RecognizeSpeechButton";
 import {
-  nameParts,
   presentSubtitlesBar,
   type OriginalVideoItems,
   type SubtitlesBarMenu,
 } from "./subtitlesBarModel";
 import type { SubtitlesWindowController } from "./subtitlesWindowController";
-
-/** The name of a video. The line does not wrap: a long name shortens before its end (`nameParts`). */
-function VideoName({ name }: { name: string }) {
-  const [start, end] = nameParts(name);
-  return (
-    <span className="flex min-w-0 whitespace-pre">
-      {/* The class `truncate` would show two spaces as one. */}
-      <span className="overflow-hidden text-ellipsis">{start}</span>
-      {end === "" ? null : <span className="shrink-0">{end}</span>}
-    </span>
-  );
-}
+import { VideoMenuItems, VideoName } from "./VideoMenuItems";
 
 /**
- * The bar above the list, with the buttons Import… and Export (ADR 094, "The bar of the subtitle
- * window"). `presentSubtitlesBar` says what the two buttons do. The bar is there in each phase of the
- * page, also while the page has no list, and it keeps its height.
+ * The label of Recognize Speech… in the bar. The window can be 280 pixels wide. The three Chinese buttons
+ * fit in that width, but the three English ones do not. In a bar that is too narrow for them, the button
+ * shows only its icon, and its tooltip and its accessible name keep the text.
+ */
+const RECOGNIZE_LABEL = "[:root:not(:lang(zh))_&]:@max-[22rem]:sr-only";
+
+/**
+ * The bar above the list, with the buttons Recognize Speech… (ADR 111), Import… and Export (ADR 094, "The
+ * bar of the subtitle window"). `presentSubtitlesBar` says what the buttons do. The bar is there in each
+ * phase of the page, also while the page has no list, and it keeps its height.
  *
  * The controller of the page holds the open menu, because the page takes no key while a menu is open. It
  * also starts each task, because a task waits for the edit before it (ADR 095, "The order"). `files` only
@@ -49,12 +45,14 @@ function VideoName({ name }: { name: string }) {
 export function SubtitlesBar({
   controller,
   files,
+  recognizeRef,
   importRef,
   exportRef,
   onMenuClosed,
 }: {
   controller: SubtitlesWindowController;
   files: Pick<SubtitleFilesController, "store">;
+  recognizeRef: RefObject<HTMLButtonElement | null>;
   importRef: RefObject<HTMLButtonElement | null>;
   exportRef: RefObject<HTMLButtonElement | null>;
   onMenuClosed: () => void;
@@ -63,7 +61,7 @@ export function SubtitlesBar({
   const videos = useStore(controller.store, (state) => state.videos);
   const barMenu = useStore(controller.store, (state) => state.barMenu);
   const isRunning = useStore(files.store, (state) => state.isRunning);
-  const { canImport, importFrom, canExport, originalVideos } = presentSubtitlesBar(
+  const { canImport, videoChoice, canExport, originalVideos } = presentSubtitlesBar(
     videos,
     isRunning,
   );
@@ -84,9 +82,9 @@ export function SubtitlesBar({
     },
   };
 
-  /** The choice of an item of `menu`. */
-  const choose = (menu: SubtitlesBarMenu, action: () => void) => () => {
-    controller.chooseFromBarMenu(menu, action);
+  /** The choice of an item of the menu of Export. */
+  const chooseExport = (action: () => void) => () => {
+    controller.chooseFromBarMenu("export", action);
   };
 
   const importLabel = (
@@ -105,7 +103,7 @@ export function SubtitlesBar({
         </DropdownMenuLabel>
       )}
       <DropdownMenuItem
-        onSelect={choose("export", () => {
+        onSelect={chooseExport(() => {
           controller.exportAs({
             kind: "export",
             form: "originalVideo",
@@ -117,7 +115,7 @@ export function SubtitlesBar({
         {t("subtitlesWindow.exportMenu.originalVideoSrt")}
       </DropdownMenuItem>
       <DropdownMenuItem
-        onSelect={choose("export", () => {
+        onSelect={chooseExport(() => {
           controller.exportAs({
             kind: "export",
             form: "originalVideo",
@@ -132,8 +130,17 @@ export function SubtitlesBar({
   );
 
   return (
-    <div className="flex h-8 shrink-0 items-center gap-0.5 border-b border-border bg-chrome px-1 select-none">
-      {importFrom?.kind === "menu" ? (
+    <div className="@container flex h-8 shrink-0 items-center gap-0.5 border-b border-border bg-chrome px-1 select-none">
+      <RecognizeSpeechButton
+        controller={controller}
+        files={files}
+        menu="recognize"
+        buttonRef={recognizeRef}
+        buttonProps={{ variant: "chrome", size: "xs" }}
+        labelClassName={RECOGNIZE_LABEL}
+        onMenuClosed={onMenuClosed}
+      />
+      {videoChoice?.kind === "menu" ? (
         <DropdownMenu {...menuProps("import")}>
           <DropdownMenuTrigger asChild disabled={!canImport}>
             <Button ref={importRef} variant="chrome" size="xs">
@@ -142,18 +149,14 @@ export function SubtitlesBar({
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent {...contentProps}>
-            {importFrom.videos.map((video) => (
-              <DropdownMenuItem
-                key={video.sourceId}
-                aria-label={video.name}
-                title={video.name}
-                onSelect={choose("import", () => {
+            <VideoMenuItems
+              videos={videoChoice.videos}
+              onChoose={(video) => {
+                controller.chooseFromBarMenu("import", () => {
                   controller.importFor(video);
-                })}
-              >
-                <VideoName name={video.name} />
-              </DropdownMenuItem>
-            ))}
+                });
+              }}
+            />
           </DropdownMenuContent>
         </DropdownMenu>
       ) : (
@@ -164,8 +167,8 @@ export function SubtitlesBar({
           disabled={!canImport}
           onMouseDown={preventFocusOnMouseDown}
           onClick={() => {
-            if (importFrom !== null) {
-              controller.importFor(importFrom.video);
+            if (videoChoice !== null) {
+              controller.importFor(videoChoice.video);
             }
           }}
         >
@@ -182,7 +185,7 @@ export function SubtitlesBar({
         </DropdownMenuTrigger>
         <DropdownMenuContent {...contentProps}>
           <DropdownMenuItem
-            onSelect={choose("export", () => {
+            onSelect={chooseExport(() => {
               controller.exportAs({ kind: "export", form: "editedVideo" });
             })}
           >

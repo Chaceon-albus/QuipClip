@@ -64,13 +64,15 @@ export interface SubtitleCueName {
   readonly endMs: number;
 }
 
-/** One video of the timeline, for the import and the export of the subtitle window (ADR 094). */
+/** One video of the timeline, for the bar and the guide of the subtitle window (ADR 094, ADR 111). */
 export interface SubtitleVideo {
   readonly sourceId: string;
   /** The name that the Save Subtitles dialog shows. It tells the videos of the timeline apart. */
   readonly name: string;
   /** True when the video has a result with a cue, also when `truncated` left its rows out. */
   readonly hasSubtitles: boolean;
+  /** True when the video has an audio track that a recognition can read (ADR 111). */
+  readonly canRecognize: boolean;
 }
 
 /** The list of the subtitle window. */
@@ -91,12 +93,48 @@ export interface SubtitleList {
   readonly videos: readonly SubtitleVideo[];
 }
 
-/** The row of the current subtitle (ADR 091, "The current subtitle"). */
+/**
+ * The steps of a recognition that runs (ADR 111): the Rust `SubtitlesRecognitionStep`, in its order.
+ * `types.test.ts` reads the Rust enum.
+ */
+export const SUBTITLES_RECOGNITION_STEPS = [
+  "starting",
+  "checkingAudio",
+  "recognizing",
+  "canceling",
+] as const;
+
+export type SubtitlesRecognitionStep = (typeof SUBTITLES_RECOGNITION_STEPS)[number];
+
+/** The recognition that runs, as the subtitle window shows it (ADR 111). */
+export interface SubtitlesRecognition {
+  /** The name of the file. */
+  readonly name: string;
+  readonly step: SubtitlesRecognitionStep;
+  /** The whole percent of the step, or null for a step with no percent. */
+  readonly percent: number | null;
+}
+
+/**
+ * The row of the current subtitle (ADR 091, "The current subtitle"), and the recognition that runs (ADR
+ * 111, "The progress goes with the current row").
+ */
 export interface CurrentSubtitle {
   /** The revision of the list that has the row. */
   readonly revision: number;
   /** The number of the row, as in `SubtitleJump`, or null with no current subtitle. */
   readonly row: number | null;
+  /** The recognition that runs, or null with none. It belongs to this revision or to a newer one. */
+  readonly recognition: SubtitlesRecognition | null;
+}
+
+/** The message of the main window with a current row. */
+export interface CurrentSubtitleMessage extends CurrentSubtitle {
+  /**
+   * The number of the message, which rises with each one. Rust keeps the message with the highest number,
+   * because the IPC can send an old message again after a newer one.
+   */
+  readonly sequence: number;
 }
 
 /** A jump to the subtitle of a row. */

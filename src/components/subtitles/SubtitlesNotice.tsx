@@ -9,8 +9,8 @@ import type { SubtitlesNoticeView } from "./subtitleFilesPresenter";
 import { useSubtitleFilesText } from "./useSubtitleFilesText";
 
 /**
- * The notice between the bar and the list: how the last import or export ended (ADR 094), or why an edit
- * changed nothing (ADR 095). It takes one line when its text fits. It takes half of the window at most,
+ * The notice between the bar and the list: how the last import or export ended (ADR 094), why an edit
+ * changed nothing (ADR 095), or why the main window opened no recognition (ADR 111). It takes one line when its text fits. It takes half of the window at most,
  * and it scrolls then.
  *
  * `onFocusLost` gives the focus to another place when the notice goes away with the focus in it.
@@ -40,9 +40,11 @@ export function SubtitlesNotice({
   }, [onFocusLost]);
   const isFailure = tone === "failure";
   return (
+    // `relative`: the diagnostic has an absolute element for assistive technology. Without it, that element
+    // would make the page higher than the window.
     <div
       ref={noticeRef}
-      className="max-h-1/2 shrink-0 overflow-y-auto border-b border-border"
+      className="relative max-h-1/2 shrink-0 overflow-y-auto border-b border-border"
     >
       <Notice
         tone={isFailure ? "destructive" : "success"}

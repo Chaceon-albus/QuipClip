@@ -200,6 +200,35 @@ export type RecognitionProgressMeasure =
       readonly total: number;
     };
 
+/** The highest percent of a recognition that runs. Only its end completes it, as for an export. */
+const LAST_RUNNING_PERCENT = 99;
+
+/** The step of a recognition that runs or ends, for a display outside the dialog. */
+export interface RecognitionStep {
+  readonly step: RecognitionProgressMeasure["step"] | "canceling";
+  /** A whole percent from 0 to 99, which rounds down, or null for a step with no percent. */
+  readonly percent: number | null;
+}
+
+/** The step of the recognition in the phase `phase`, or null when none runs (ADR 110). */
+export function recognitionStepOf(phase: RecognizeSpeechPhase): RecognitionStep | null {
+  switch (phase.kind) {
+    case "idle":
+    case "ended":
+      return null;
+    case "canceling":
+      return { step: "canceling", percent: null };
+    case "running": {
+      const { step, percent } = measureRecognitionProgress(phase);
+      return {
+        step,
+        percent:
+          percent === null ? null : Math.min(Math.floor(percent), LAST_RUNNING_PERCENT),
+      };
+    }
+  }
+}
+
 /** What the dialog shows for the progress of a job that runs. */
 export interface RecognitionProgressView {
   /** 0 to 100, or null while the job reports no progress and while the total is not known. */

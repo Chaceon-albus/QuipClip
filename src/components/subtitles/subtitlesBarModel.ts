@@ -1,12 +1,17 @@
 /**
- * The two buttons of the bar of the subtitle window (ADR 094, "The bar of the subtitle window").
+ * The three buttons of the bar of the subtitle window (ADR 094, "The bar of the subtitle window"; ADR 111,
+ * "The four states"). The button of the guide in the place of an empty list does the same as Recognize
+ * Speech… (`subtitlesContentModel.ts`).
  *
+ * - Recognize Speech… is enabled while a video on the timeline has an audio track that a recognition can
+ *   read. With one video, a click asks for its recognition. With more videos, the button opens a menu with
+ *   their names, where the item of a video with no such track is disabled.
  * - Import… is enabled while the timeline has a video. With one video, a click starts the import. With
  *   more videos, the button opens a menu with their names.
  * - Export is enabled while a video on the timeline has a subtitle, and it opens a menu: Edited Video
  *   (SRT)…, and then the two items Original Video of each video that has a subtitle. With more than one
  *   video on the timeline, the name of the video is above its two items.
- * - The two are disabled while an import or an export runs. The bar keeps its form then, so nothing
+ * - The three are disabled while an import or an export runs. The bar keeps its form then, so nothing
  *   in it moves.
  *
  * The module is pure.
@@ -14,8 +19,17 @@
 
 import type { SubtitleVideo } from "@/features/speech/subtitlesWindow";
 
-/** The menu of one of the two buttons. */
-export type SubtitlesBarMenu = "import" | "export";
+/** The menu of one of the three buttons, or `guide` for the menu of the button of the guide. */
+export type SubtitlesBarMenu = "recognize" | "import" | "export" | "guide";
+
+/**
+ * What a click on a button for one video does: it acts on the one video of the timeline, or it opens the
+ * menu with the videos. Null with no video.
+ */
+export type SubtitleVideoChoice =
+  | { readonly kind: "video"; readonly video: SubtitleVideo }
+  | { readonly kind: "menu"; readonly videos: readonly SubtitleVideo[] }
+  | null;
 
 /** The items Original Video (SRT)… and Original Video (JSON)… of one video. */
 export interface OriginalVideoItems {
@@ -26,15 +40,10 @@ export interface OriginalVideoItems {
 
 /** What the bar shows. */
 export interface SubtitlesBarView {
+  readonly canRecognize: boolean;
   readonly canImport: boolean;
-  /**
-   * What a click on Import… does: it starts the import for the one video, or it opens the menu with
-   * the videos. Null with no video.
-   */
-  readonly importFrom:
-    | { readonly kind: "video"; readonly video: SubtitleVideo }
-    | { readonly kind: "menu"; readonly videos: readonly SubtitleVideo[] }
-    | null;
+  /** What a click on Recognize Speech… and on Import… does. */
+  readonly videoChoice: SubtitleVideoChoice;
   readonly canExport: boolean;
   readonly originalVideos: readonly OriginalVideoItems[];
 }
@@ -48,8 +57,9 @@ export function presentSubtitlesBar(
     .filter((video) => video.hasSubtitles)
     .map(({ sourceId, name }) => ({ sourceId, name: videos.length > 1 ? name : null }));
   return {
+    canRecognize: !isRunning && videos.some((video) => video.canRecognize),
     canImport: !isRunning && videos.length > 0,
-    importFrom:
+    videoChoice:
       videos.length > 1
         ? { kind: "menu", videos }
         : videos.length === 1

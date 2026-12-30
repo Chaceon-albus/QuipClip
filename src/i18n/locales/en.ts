@@ -2304,8 +2304,11 @@ export const en = {
     // The button over the lower edge of the list, while the user reads another part of the list. It
     // scrolls the list to the subtitle at the playhead, which has a mark. The playhead stays.
     showCurrent: "Show Current Subtitle",
-    // The two buttons of the bar above the list (ADR 094). Import… opens the open dialog of the
+    // The three buttons of the bar above the list (ADR 094, ADR 111). Recognize Speech… is also the button
+    // of `guide`. It opens the dialog `speechRecognition` in the main window, or a menu with the names of
+    // the files. It matches `timeline.clip.recognizeSpeech`. Import… opens the open dialog of the
     // system, or a menu with the names of the videos. Export opens the menu of `exportMenu`.
+    recognize: "Recognize Speech…",
     import: "Import…",
     export: "Export",
     // The items of the menu of Export. The two forms are those of `saveSubtitles`: the edited version
@@ -2315,13 +2318,30 @@ export const en = {
       originalVideoSrt: "Original File (SRT)…",
       originalVideoJson: "Original File (JSON)…",
     },
-    // In place of the list. `noVideo`: the timeline has no clip. `noSubtitles`: no clip on the
-    // timeline has a subtitle. It names the button `import` and the item Recognize Speech… of the
-    // menu of a clip on the timeline (`timeline.clip.recognizeSpeech`).
+    // In place of the list, when the timeline has no clip.
     empty: {
       noVideo: "No clip on the timeline. Open a file first.",
-      noSubtitles:
-        "No subtitles. Import a file, or choose Recognize Speech… in the menu of a clip on the timeline.",
+    },
+    // In place of the list, when no clip on the timeline has a subtitle (ADR 111). The title comes first,
+    // then one of the two sentences. After `recognize`, the button Recognize Speech… follows. `noAudio`: no
+    // file on the timeline has an audio track.
+    guide: {
+      title: "No subtitles",
+      recognize:
+        "Recognize the speech of a clip to make subtitles, or import a subtitle file that you have.",
+      noAudio:
+        "The files on the timeline have no audio, so QuipClip cannot recognize speech. You can import a subtitle file.",
+    },
+    // In place of the list, while no clip on the timeline has a subtitle and a recognition runs in the main
+    // window (ADR 111). The first four are the steps of the recognition, as a title. The name of the file,
+    // a progress bar and the button `show` follow. That button shows the dialog `speechRecognition` in the
+    // main window.
+    recognition: {
+      starting: "Starting the recognition",
+      checkingAudio: "Checking the audio",
+      recognizing: "Recognizing speech",
+      canceling: "Canceling the recognition",
+      show: "Show Recognition",
     },
     // The question before an import replaces the subtitles of a source file. {{name}} is the name of
     // the source file in `current`, and the name of the subtitle file in `incoming`.
@@ -2467,6 +2487,18 @@ export const en = {
     // A recognition of this audio runs, and its end would replace the change (ADR 110).
     recognitionRuns:
       "QuipClip did not change the subtitle, because it is recognizing the speech of this file, and the result will replace these subtitles. To change them, cancel the recognition, and then try again.",
+  },
+  // The notice in the subtitle window when the main window did not open the Recognize Speech dialog
+  // (ADR 111). After `title` and `unconfirmed`, the notice shows a message of `subtitleRequestError`. Each
+  // other text is the complete notice.
+  subtitleRecognizeError: {
+    title: "QuipClip could not open the speech recognition",
+    // The main window gave no answer that the window can read. The dialog can be open all the same.
+    unconfirmed: "QuipClip could not confirm that the speech recognition opened",
+    // As `subtitleEditError.busy`.
+    busy: "The main window cannot open the speech recognition now. Close any open dialog or menu there, and try again.",
+    noAudio:
+      "This file has no audio track that QuipClip can use, so it cannot recognize the speech.",
   },
   // The failures of the step before the save of the subtitles of the edited version (ADR 091,
   // ADR 011): QuipClip asks for the start of each marked segment in the export. They show under

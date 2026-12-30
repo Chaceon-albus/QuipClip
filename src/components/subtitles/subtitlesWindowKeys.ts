@@ -13,7 +13,7 @@
  * What has the focus can keep keys for itself (`SubtitlesKeyTarget`):
  *
  * - While a menu or a dialog of the page is open, the page takes no key. This holds for the menu of a
- *   subtitle, for the two menus of the bar, and for the question before a replacement.
+ *   subtitle, for the menus of the bar and of the guide, and for the question before a replacement.
  * - While a button has the focus, Enter and Space belong to the button. The control that shows the
  *   details of a failure counts as a button.
  * - While the text of the details has the focus, Up, Down, Home and End scroll that text.
@@ -54,7 +54,7 @@ export interface SubtitlesKeyEvent extends ShortcutKeyPress {
 export type SubtitlesKeyFocus =
   /** The list, or nothing that keeps a key for itself. */
   | "list"
-  /** A button of the bar, of the notice or of the list, or the control that shows the details. */
+  /** A button of the bar, of the guide, of the notice or of the list, or the control of the details. */
   | "button"
   /** The text of the details, which can scroll. */
   | "details"

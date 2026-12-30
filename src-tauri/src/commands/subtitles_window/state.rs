@@ -23,7 +23,15 @@
 //! The current row has the revision of the list that has it. The two come on different threads, so
 //! each one can be here first, and the store of one does not look at the other. The page compares
 //! the two revisions. The current row goes with the list: each step that removes the list removes
-//! the row too ([`Lists::clear`]).
+//! the row too ([`Lists::clear`]). The recognition that runs is a part of the same value (ADR 111), so
+//! the same rules hold for it.
+//!
+//! # An old call
+//!
+//! An old call can come after a newer one, because the IPC of Tauri sends a call whose fetch failed a
+//! second time. So a current row replaces only a row whose message has a lower number
+//! ([`CurrentSubtitle::sequence`]), and it does not count when its list is older than the last opening.
+//! An opening builds a window only when its revision is higher than that of each opening before it.
 //!
 //! # An opening and a reload
 //!
@@ -77,6 +85,8 @@ struct Lists {
     /// The time of the last page load of the main window. A list or a current row with a revision
     /// below it comes from the page before that load.
     floor: u64,
+    /// The highest revision of an opening. It stays when the window closes.
+    opened: Option<u64>,
     /// The list that `read_subtitle_list` returns.
     newest: Option<Arc<SubtitleList>>,
     /// The row that `read_current_subtitle` returns.
@@ -103,6 +113,20 @@ impl Lists {
             .is_none_or(|newest| list.revision > newest.revision);
         if newer {
             self.newest = Some(Arc::new(list));
+        }
+        newer
+    }
+
+    /// Stores `current` when its message is newer than that of the stored row and its list is not older
+    /// than the last opening. It answers whether it did.
+    fn store_newer_current(&mut self, current: CurrentSubtitle) -> bool {
+        let newer = self.opened.is_none_or(|opened| current.revision >= opened)
+            && self
+                .current
+                .as_ref()
+                .is_none_or(|stored| current.sequence > stored.sequence);
+        if newer {
+            self.current = Some(current);
         }
         newer
     }
@@ -137,24 +161,33 @@ impl SubtitlesWindowState {
 
     /// The last current row, or `None` when there is none.
     pub(super) fn current(&self) -> Option<CurrentSubtitle> {
-        self.lists().current
+        self.lists().current.clone()
     }
 
     /// Waits for the opening that runs, then checks the revision of `list`, and stores the list
-    /// when it is newer than the stored list. The check comes after the wait, so an opening that
+    /// when this opening is the newest one. The check comes after the wait, so an opening that
     /// waited during a reload is refused.
     fn begin_opening(&self, list: SubtitleList) -> Result<Opening<'_>, SubtitlesWindowErrorCode> {
         let one_at_a_time = self.opening.lock().unwrap_or_else(PoisonError::into_inner);
         let revision = list.revision;
         let mut lists = self.lists();
         lists.admit(revision)?;
-        // Two openings of one page can arrive in the other order. The later one then keeps the
-        // newer list and still brings the window forward.
-        lists.store_newer(list);
+        // Two openings of one page can arrive in the other order, and one can arrive twice. The later
+        // one then keeps the newer list and still brings the window forward.
+        let is_newest = lists.opened.is_none_or(|opened| revision > opened);
+        if is_newest {
+            lists.opened = Some(revision);
+            lists.store_newer(list);
+            // The end of the window before can come during this opening, and it then clears nothing. A new
+            // window must not start with the row of that window. The main window sends the row again after
+            // each opening.
+            lists.current.take_if(|current| current.revision < revision);
+        }
         drop(lists);
         Ok(Opening {
             state: self,
             revision,
+            is_newest,
             _one_at_a_time: one_at_a_time,
         })
     }
@@ -197,6 +230,8 @@ impl SubtitlesWindowState {
 struct Opening<'a> {
     state: &'a SubtitlesWindowState,
     revision: u64,
+    /// False when an opening with this revision or a higher one came before.
+    is_newest: bool,
     _one_at_a_time: MutexGuard<'a, ()>,
 }
 
@@ -230,6 +265,10 @@ pub(super) fn open<W: ListWindow>(
     }
     // After a reload or the end of the main window, this opening needs no build.
     opening.check()?;
+    // The user closed the window of the newer opening.
+    if !opening.is_newest {
+        return Err(SubtitlesWindowErrorCode::Superseded.into());
+    }
     let built = window.build().map_err(|detail| {
         opening.clear_list();
         SubtitlesWindowError {
@@ -260,18 +299,16 @@ pub(super) fn update<W: ListWindow>(
 }
 
 /// Stores the current row and tells the page of the window: the body of `set_current_subtitle`. It
-/// answers false when no window is open, and then keeps no row. The main window sends one row at a
-/// time, so the last one is the newest one.
+/// answers false when no window is open, and then keeps no row. A message that is not newer than the
+/// stored one changes nothing, and the page gets no message.
 pub(super) fn set_current<W: ListWindow>(
     state: &SubtitlesWindowState,
     window: &W,
     current: CurrentSubtitle,
 ) -> Result<bool, SubtitlesWindowError> {
-    let store = |lists: &mut Lists| {
-        lists.current = Some(current);
-        true
-    };
-    store_for_page(state, window, current.revision, store, W::announce_current)
+    let revision = current.revision;
+    let store = |lists: &mut Lists| lists.store_newer_current(current);
+    store_for_page(state, window, revision, store, W::announce_current)
 }
 
 /// Stores a value with the revision `revision` for the page of the open window, and announces it

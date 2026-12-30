@@ -16,7 +16,9 @@
 //!       "rows": [[1200, 2500, "00:00:01:06", "Hello"]]
 //!     }
 //!   ],
-//!   "videos": [{ "sourceId": "source-1", "name": "a.mp4", "hasSubtitles": true }]
+//!   "videos": [
+//!     { "sourceId": "source-1", "name": "a.mp4", "hasSubtitles": true, "canRecognize": true }
+//!   ]
 //! }
 //! ```
 //!
@@ -35,7 +37,8 @@
 //! - `videos` holds each video of the timeline one time, in the order of the first clips, also a video
 //!   with no subtitle (ADR 094). `name` is the name that the dialog Save Subtitles shows.
 //!   `hasSubtitles` is true when the video has a result with a cue. The groups do not say that when
-//!   `truncated` is true.
+//!   `truncated` is true. `canRecognize` is true when the video has an audio track that a recognition
+//!   can read (ADR 111).
 //!
 //! A list can have 100,000 rows, so a row is an array and does not repeat the names of its fields.
 //! Tauri reads the JSON of a call on the main thread, before the command gets it, so a short JSON
@@ -75,7 +78,7 @@ const MAX_LABEL_CHARS: usize = 100;
 const MAX_VIDEOS: usize = 100_000;
 
 /// The most characters of the id of a clip or of a source, and of the name of a video.
-const MAX_NAME_CHARS: usize = 1_000;
+pub(super) const MAX_NAME_CHARS: usize = 1_000;
 
 /// The largest safe integer of JavaScript: the largest revision, the largest number of subtitles and
 /// the largest time.
@@ -110,6 +113,7 @@ pub struct SubtitleVideo {
     pub source_id: String,
     pub name: String,
     pub has_subtitles: bool,
+    pub can_recognize: bool,
 }
 
 /// One row: the start and the end of the cue in milliseconds, the time label, and the text. It is
@@ -185,7 +189,7 @@ impl SubtitleList {
 }
 
 /// Accepts a text of at most `most` characters.
-fn check_length(text: &str, most: usize) -> Result<(), String> {
+pub(super) fn check_length(text: &str, most: usize) -> Result<(), String> {
     // A character takes at least one byte, so a text of few bytes needs no count.
     if text.len() <= most {
         return Ok(());

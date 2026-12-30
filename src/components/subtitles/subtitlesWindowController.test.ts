@@ -5,6 +5,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
+  SubtitlesRecognition,
   SubtitleVideo,
   SubtitlesWindowCallResult,
 } from "@/features/speech/subtitlesWindow";
@@ -87,6 +88,7 @@ describe("the list", () => {
     expect(state()).toEqual({
       phase: "loading",
       videos: [],
+      recognition: "unknown",
       selected: null,
       current: null,
       follows: true,
@@ -94,6 +96,7 @@ describe("the list", () => {
       barMenu: null,
       field: null,
       editFailure: null,
+      recognizeFailure: null,
     });
     controller.showList(LIST);
     expect(state().phase).toBe("list");
@@ -142,26 +145,26 @@ describe("the selection after a new list", () => {
 describe("the row of the current subtitle", () => {
   it("is marked only on the list of its revision", () => {
     const { controller, state } = setUp();
-    controller.showCurrent({ revision: 7, row: 6 });
+    controller.showCurrent({ revision: 7, row: 6, recognition: null });
     expect(state().current).toBeNull();
     controller.showList(LIST);
     expect(state().current).toBe(6);
-    controller.showCurrent({ revision: 7, row: 3 });
+    controller.showCurrent({ revision: 7, row: 3, recognition: null });
     expect(state().current).toBe(3);
     // The message of a list before this one came late.
-    controller.showCurrent({ revision: 6, row: 1 });
+    controller.showCurrent({ revision: 6, row: 1, recognition: null });
     expect(state().current).toBe(3);
-    controller.showCurrent({ revision: 7, row: null });
+    controller.showCurrent({ revision: 7, row: null, recognition: null });
     expect(state().current).toBeNull();
   });
 
   it("stays on the same cue after a new list, until the row of that list comes", () => {
     const { controller, state } = setUp();
     controller.showList(LIST);
-    controller.showCurrent({ revision: 7, row: 6 });
+    controller.showCurrent({ revision: 7, row: 6, recognition: null });
     controller.showList(testList([testGroup("b", testRows(5))], { revision: 8 }));
     expect(state().current).toBe(1);
-    controller.showCurrent({ revision: 8, row: 2 });
+    controller.showCurrent({ revision: 8, row: 2, recognition: null });
     expect(state().current).toBe(2);
     controller.showList(testList([testGroup("a", testRows(5))], { revision: 9 }));
     expect(state().current).toBeNull();
@@ -170,8 +173,8 @@ describe("the row of the current subtitle", () => {
   it("waits for its list, and the mark stays on its cue until then", () => {
     const { controller, state } = setUp();
     controller.showList(LIST);
-    controller.showCurrent({ revision: 7, row: 6 });
-    controller.showCurrent({ revision: 9, row: 0 });
+    controller.showCurrent({ revision: 7, row: 6, recognition: null });
+    controller.showCurrent({ revision: 9, row: 0, recognition: null });
     expect(state().current).toBe(6);
     // A list between the two.
     controller.showList(testList([testGroup("b", testRows(5))], { revision: 8 }));
@@ -179,14 +182,14 @@ describe("the row of the current subtitle", () => {
     controller.showList({ ...LIST, revision: 9 });
     expect(state().current).toBe(0);
     // The message is used one time.
-    controller.showCurrent({ revision: 9, row: 4 });
+    controller.showCurrent({ revision: 9, row: 4, recognition: null });
     controller.showList({ ...LIST, revision: 10 });
     expect(state().current).toBe(4);
   });
 
   it("drops a row whose list never came", () => {
     const { controller, state } = setUp();
-    controller.showCurrent({ revision: 6, row: 3 });
+    controller.showCurrent({ revision: 6, row: 3, recognition: null });
     controller.showList(LIST);
     expect(state().current).toBeNull();
   });
@@ -194,18 +197,18 @@ describe("the row of the current subtitle", () => {
   it("is null for a row that the list of its revision does not have", () => {
     const { controller, state } = setUp();
     // The row comes before its list, and then after it.
-    controller.showCurrent({ revision: 7, row: 10 });
+    controller.showCurrent({ revision: 7, row: 10, recognition: null });
     controller.showList(LIST);
     expect(state().current).toBeNull();
-    controller.showCurrent({ revision: 7, row: 9 });
+    controller.showCurrent({ revision: 7, row: 9, recognition: null });
     expect(state().current).toBe(9);
-    controller.showCurrent({ revision: 7, row: 10 });
+    controller.showCurrent({ revision: 7, row: 10, recognition: null });
     expect(state().current).toBeNull();
 
-    controller.showCurrent({ revision: 8, row: 0 });
+    controller.showCurrent({ revision: 8, row: 0, recognition: null });
     controller.showList(testList([], { revision: 8 }));
     expect(state().current).toBeNull();
-    controller.showCurrent({ revision: 8, row: 0 });
+    controller.showCurrent({ revision: 8, row: 0, recognition: null });
     expect(state().current).toBeNull();
     controller.showList({ ...LIST, revision: 9 });
     expect(state().current).toBeNull();
@@ -215,11 +218,89 @@ describe("the row of the current subtitle", () => {
     const { controller, state } = setUp();
     controller.showList(LIST);
     controller.select(2);
-    controller.showCurrent({ revision: 7, row: 6 });
+    controller.showCurrent({ revision: 7, row: 6, recognition: null });
     expect(state()).toMatchObject({ selected: 2, current: 6 });
     controller.select(6);
-    controller.showCurrent({ revision: 7, row: 7 });
+    controller.showCurrent({ revision: 7, row: 7, recognition: null });
     expect(state()).toMatchObject({ selected: 6, current: 7 });
+  });
+});
+
+describe("the recognition that runs (ADR 111)", () => {
+  const recognitionAt = (percent: number | null): SubtitlesRecognition => ({
+    name: "a.mp4",
+    step: percent === null ? "starting" : "recognizing",
+    percent,
+  });
+  const EMPTY = testList([], { revision: 7 });
+
+  it("comes with the list of its message, and each later message changes it", () => {
+    const { controller, state } = setUp();
+    controller.showCurrent({ revision: 7, row: null, recognition: recognitionAt(3) });
+    expect(state().recognition).toBe("unknown");
+    controller.showList(EMPTY);
+    expect(state().recognition).toEqual(recognitionAt(3));
+    controller.showCurrent({ revision: 7, row: null, recognition: recognitionAt(4) });
+    expect(state().recognition).toEqual(recognitionAt(4));
+    controller.showCurrent({ revision: 7, row: null, recognition: null });
+    expect(state().recognition).toBeNull();
+  });
+
+  it("stays until the list with its subtitles is there, whichever of the two comes first", () => {
+    const done = testList([testGroup("a", testRows(5))], { revision: 8 });
+    for (const listFirst of [true, false]) {
+      const { controller, state } = setUp();
+      controller.showList(EMPTY);
+      controller.showCurrent({
+        revision: 7,
+        row: null,
+        recognition: recognitionAt(99),
+      });
+      /** What the page shows after each change of its state: the progress, the list or the guide. */
+      const shown: string[] = [];
+      controller.store.subscribe(({ recognition }) => {
+        const { rowCount } = controller.viewport.getView().model;
+        shown.push(rowCount > 0 ? "list" : recognition === null ? "guide" : "progress");
+      });
+      const steps = [
+        () => {
+          controller.showList(done);
+        },
+        () => {
+          controller.showCurrent({ revision: 8, row: 2, recognition: null });
+        },
+      ];
+      for (const step of listFirst ? steps : [...steps].reverse()) {
+        step();
+      }
+      expect(state()).toMatchObject({ recognition: null, current: 2 });
+      expect(shown).toContain("list");
+      expect(shown).not.toContain("guide");
+    }
+  });
+
+  it("shows with its revision that the page needs a list", () => {
+    const { controller } = setUp();
+    expect(controller.needsList()).toBe(true);
+    controller.showList(EMPTY);
+    expect(controller.needsList()).toBe(false);
+    controller.showCurrent({ revision: 8, row: null, recognition: null });
+    expect(controller.needsList()).toBe(true);
+    controller.showList(testList([], { revision: 8 }));
+    expect(controller.needsList()).toBe(false);
+  });
+
+  it("applies to a newer list than the one of its message, whose row does not", () => {
+    const { controller, state } = setUp();
+    controller.showList(LIST);
+    controller.showCurrent({ revision: 6, row: 1, recognition: recognitionAt(null) });
+    expect(state()).toMatchObject({
+      recognition: recognitionAt(null),
+      current: null,
+    });
+    controller.showCurrent({ revision: 9, row: 1, recognition: recognitionAt(10) });
+    controller.showList({ ...LIST, revision: 10 });
+    expect(state()).toMatchObject({ recognition: recognitionAt(10), current: null });
   });
 });
 
@@ -270,7 +351,7 @@ function setUpClosedPage(rowHeight = ROW_HEIGHT) {
       return scrollTop / rowHeight;
     },
     setCurrent: (row: number | null, revision = 7) => {
-      controller.showCurrent({ revision, row });
+      controller.showCurrent({ revision, row, recognition: null });
       draw();
     },
     /** Moves the list as the user does. Its scroll event does not come. */
@@ -562,14 +643,18 @@ describe("the menu", () => {
 
 describe("the menus of the bar", () => {
   const videos: readonly SubtitleVideo[] = [
-    { sourceId: "A", name: "a.mp4", hasSubtitles: true },
-    { sourceId: "B", name: "b.mp4", hasSubtitles: false },
+    { sourceId: "A", name: "a.mp4", hasSubtitles: true, canRecognize: true },
+    { sourceId: "B", name: "b.mp4", hasSubtitles: false, canRecognize: true },
   ];
 
   it("open one at a time, and a late close of the other one closes nothing", () => {
     const { controller, state } = setUp();
     controller.showList({ ...LIST, videos });
     expect(state().videos).toBe(videos);
+    controller.setBarMenu("guide", true);
+    controller.setBarMenu("recognize", true);
+    controller.setBarMenu("guide", false);
+    expect(state().barMenu).toBe("recognize");
     controller.setBarMenu("import", true);
     expect(state().barMenu).toBe("import");
     controller.setBarMenu("export", true);
@@ -579,7 +664,7 @@ describe("the menus of the bar", () => {
     expect(state().barMenu).toBeNull();
   });
 
-  it.each(["import", "export"] as const)(
+  it.each(["recognize", "import", "export", "guide"] as const)(
     "gives each key to the open menu %s",
     (menu) => {
       const { controller, state, press, jump, runShortcut } = setUp();
@@ -598,7 +683,7 @@ describe("the menus of the bar", () => {
     },
   );
 
-  it.each(["import", "export"] as const)(
+  it.each(["recognize", "import", "export", "guide"] as const)(
     "closes %s when a new list comes, and an item then chooses nothing",
     (menu) => {
       const { controller, state, press } = setUp();

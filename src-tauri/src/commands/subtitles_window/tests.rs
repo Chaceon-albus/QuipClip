@@ -25,8 +25,8 @@ fn wire_list() -> serde_json::Value {
             },
         ],
         "videos": [
-            { "sourceId": "source-1", "name": "a.mp4", "hasSubtitles": true },
-            { "sourceId": "source-2", "name": "b.mp4", "hasSubtitles": false },
+            { "sourceId": "source-1", "name": "a.mp4", "hasSubtitles": true, "canRecognize": true },
+            { "sourceId": "source-2", "name": "b.mp4", "hasSubtitles": false, "canRecognize": false },
         ],
     })
 }
@@ -70,6 +70,7 @@ fn a_list_goes_to_the_page_in_the_form_that_it_came_in() {
             source_id: "source-2".to_owned(),
             name: "b.mp4".to_owned(),
             has_subtitles: false,
+            can_recognize: false,
         }
     );
     assert_eq!(
@@ -136,6 +137,7 @@ fn a_list_of_the_wrong_shape_is_refused() {
         ("/videos/0/sourceId", json!(null)),
         ("/videos/0/name", json!(null)),
         ("/videos/0/hasSubtitles", json!(1)),
+        ("/videos/0/canRecognize", json!(null)),
     ] {
         let mut wire = wire_list();
         *wire.pointer_mut(pointer).unwrap() = value.clone();
@@ -228,6 +230,7 @@ fn the_other_limits_of_a_list_hold() {
             source_id: "s".repeat(1000),
             name: "n".repeat(1000),
             has_subtitles: false,
+            can_recognize: true,
         }];
         assert_eq!(list.check(), Ok(()));
         break_it(&mut list, too_large);
@@ -330,25 +333,61 @@ fn a_current_row_names_a_revision_and_a_row_that_a_list_can_have_or_no_row() {
             .and_then(|current| current.check().map(|()| current))
     };
     for value in [
-        json!({ "revision": MAX_SAFE_INTEGER, "row": 99_999 }),
-        json!({ "revision": 0, "row": 0 }),
-        json!({ "revision": 5, "row": null }),
+        json!({ "revision": MAX_SAFE_INTEGER, "row": 99_999, "recognition": null, "sequence": 1 }),
+        json!({ "revision": 0, "row": 0, "recognition": null, "sequence": 2 }),
+        json!({ "revision": 5, "row": null, "recognition": null, "sequence": 3 }),
     ] {
         let current = read(value.clone()).unwrap();
         assert_eq!(serde_json::to_value(current).unwrap(), value);
     }
     for value in [
-        json!({ "revision": 5, "row": 100_000 }),
-        json!({ "revision": MAX_SAFE_INTEGER + 1, "row": 0 }),
-        json!({ "revision": MAX_SAFE_INTEGER + 1, "row": null }),
-        json!({ "revision": 5, "row": -1 }),
-        json!({ "revision": 5, "row": 0.5 }),
-        json!({ "row": 0 }),
-        json!({ "revision": 5, "row": 0, "clipId": "clip-1" }),
-        json!([5, 0]),
+        json!({ "revision": 5, "row": 100_000, "sequence": 1 }),
+        json!({ "revision": MAX_SAFE_INTEGER + 1, "row": 0, "sequence": 1 }),
+        json!({ "revision": MAX_SAFE_INTEGER + 1, "row": null, "sequence": 1 }),
+        json!({ "revision": 5, "row": -1, "sequence": 1 }),
+        json!({ "revision": 5, "row": 0.5, "sequence": 1 }),
+        json!({ "row": 0, "sequence": 1 }),
+        json!({ "revision": 5, "row": 0 }),
+        json!({ "revision": 5, "row": 0, "sequence": -1 }),
+        json!({ "revision": 5, "row": 0, "sequence": 1, "clipId": "clip-1" }),
+        json!([5, 0, null, 1]),
         json!(null),
     ] {
         assert!(read(value.clone()).is_err(), "{value}");
+    }
+}
+
+#[test]
+fn the_recognition_that_runs_goes_to_the_page_in_the_form_that_it_came_in() {
+    let read = |recognition: serde_json::Value| {
+        parse_object::<CurrentSubtitle>(Some(
+            json!({ "revision": 5, "row": null, "recognition": recognition, "sequence": 1 }),
+        ))
+        .and_then(|current| current.check().map(|()| current))
+    };
+    for recognition in [
+        json!({ "name": "a.mp4", "step": "starting", "percent": null }),
+        json!({ "name": "a.mp4", "step": "checkingAudio", "percent": 0 }),
+        json!({ "name": "访谈.mp4", "step": "recognizing", "percent": 100 }),
+        json!({ "name": "n".repeat(1000), "step": "canceling", "percent": null }),
+    ] {
+        let current = read(recognition.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(current).unwrap()["recognition"],
+            recognition
+        );
+    }
+    for recognition in [
+        json!({ "name": "n".repeat(1001), "step": "starting", "percent": null }),
+        json!({ "name": null, "step": "starting", "percent": null }),
+        json!({ "name": "a.mp4", "step": "finished", "percent": null }),
+        json!({ "name": "a.mp4", "step": "recognizing", "percent": 101 }),
+        json!({ "name": "a.mp4", "step": "recognizing", "percent": 0.5 }),
+        json!({ "name": "a.mp4", "step": "recognizing", "percent": -1 }),
+        json!({ "name": "a.mp4", "step": "recognizing", "percent": 1, "job": 1 }),
+        json!("starting"),
+    ] {
+        assert!(read(recognition.clone()).is_err(), "{recognition}");
     }
 }
 
@@ -500,6 +539,8 @@ struct FakeWindow<'a> {
     fails: Cell<bool>,
     planned: Cell<Option<(Moment, Event)>>,
     calls: RefCell<Vec<&'static str>>,
+    /// The number of the last message of a current row.
+    sequence: Cell<u64>,
 }
 
 impl<'a> FakeWindow<'a> {
@@ -510,6 +551,7 @@ impl<'a> FakeWindow<'a> {
             fails: Cell::new(false),
             planned: Cell::new(None),
             calls: RefCell::new(Vec::new()),
+            sequence: Cell::new(0),
         }
     }
 
@@ -557,7 +599,23 @@ impl<'a> FakeWindow<'a> {
         revision: u64,
         row: Option<usize>,
     ) -> Result<bool, SubtitlesWindowErrorCode> {
-        let current = CurrentSubtitle { revision, row };
+        self.sequence.set(self.sequence.get() + 1);
+        self.set_current_again(self.sequence.get(), revision, row)
+    }
+
+    /// Sends a current row in the message with the number `sequence`.
+    fn set_current_again(
+        &self,
+        sequence: u64,
+        revision: u64,
+        row: Option<usize>,
+    ) -> Result<bool, SubtitlesWindowErrorCode> {
+        let current = CurrentSubtitle {
+            revision,
+            row,
+            recognition: None,
+            sequence,
+        };
         state::set_current(self.state, self, current).map_err(|error| error.code)
     }
 
@@ -649,6 +707,29 @@ fn an_open_that_arrives_late_keeps_the_newer_list_and_still_raises_the_window() 
     assert_eq!(window.open(19), Ok(()));
     assert_eq!(window.stored(), Some(20));
     assert_eq!(window.take_calls(), ["raise", "announce"]);
+}
+
+#[test]
+fn an_old_or_repeated_open_builds_no_window_after_a_close() {
+    let state = SubtitlesWindowState::default();
+    let window = FakeWindow::new(&state);
+    window.open(20).unwrap();
+    window.take_calls();
+    // The answer to the open got lost, and the IPC sends it a second time.
+    assert_eq!(window.open(20), Ok(()));
+    assert_eq!(window.take_calls(), ["raise", "announce"]);
+    window.happen(Event::Close);
+    window.take_calls();
+    for revision in [19, 20] {
+        assert_eq!(
+            window.open(revision),
+            Err(SubtitlesWindowErrorCode::Superseded)
+        );
+        assert_eq!(window.stored(), None);
+        assert!(window.take_calls().is_empty());
+    }
+    assert_eq!(window.open(21), Ok(()));
+    assert_eq!(window.stored(), Some(21));
 }
 
 #[test]
@@ -744,6 +825,34 @@ fn a_current_row_is_stored_and_announced_also_before_its_list() {
             "announce"
         ]
     );
+}
+
+#[test]
+fn an_old_message_of_a_current_row_does_not_replace_a_newer_one() {
+    let state = SubtitlesWindowState::default();
+    let window = FakeWindow::new(&state);
+    window.open(10).unwrap();
+    window.set_current(10, Some(3)).unwrap();
+    window.set_current(10, Some(4)).unwrap();
+    window.take_calls();
+
+    // The IPC sends each of the two messages a second time.
+    for sequence in [1, 2] {
+        assert_eq!(window.set_current_again(sequence, 10, Some(3)), Ok(true));
+        assert_eq!(window.stored_current(), Some((10, Some(4))));
+    }
+    assert!(window.take_calls().is_empty());
+
+    assert_eq!(window.set_current_again(3, 10, None), Ok(true));
+    assert_eq!(window.stored_current(), Some((10, None)));
+
+    // The first message of a new window counts, and not one for the window before it.
+    window.happen(Event::Close);
+    window.open(12).unwrap();
+    assert_eq!(window.set_current_again(4, 11, Some(3)), Ok(true));
+    assert_eq!(window.stored_current(), None);
+    assert_eq!(window.set_current_again(5, 12, Some(3)), Ok(true));
+    assert_eq!(window.stored_current(), Some((12, Some(3))));
 }
 
 #[test]
@@ -868,11 +977,14 @@ fn a_close_during_an_opening_keeps_the_list_for_the_new_window() {
     let state = SubtitlesWindowState::default();
     let window = FakeWindow::new(&state);
     window.open(10).unwrap();
+    window.set_current(10, Some(1)).unwrap();
     window.take_calls();
     window.plan(Moment::Raising, Event::Close);
     assert_eq!(window.open(11), Ok(()));
     assert_eq!(window.take_calls(), ["destroy", "build", "settle"]);
     assert_eq!(window.stored(), Some(11));
+    // The row of the window that closed is not the first one of the new window.
+    assert_eq!(window.stored_current(), None);
 
     // The user closes the window while the opening brings it forward.
     window.plan(Moment::Raised, Event::Close);

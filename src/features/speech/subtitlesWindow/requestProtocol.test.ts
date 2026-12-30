@@ -10,12 +10,15 @@ import {
   ORIGINAL_VIDEO_BLOCKS,
   SUBTITLE_EDIT_BLOCKS,
   SUBTITLE_IMPORT_BLOCKS,
+  SUBTITLE_RECOGNIZE_BLOCKS,
   type SubtitleEditAnswer,
   type SubtitleEditRequest,
   type SubtitleExportAnswer,
   type SubtitleExportRequest,
   type SubtitleImportAnswer,
   type SubtitleImportRequest,
+  type SubtitleRecognizeAnswer,
+  type SubtitleRecognizeRequest,
   type SubtitlesExportedAnswer,
   type SubtitlesExportedRequest,
   type SubtitlesRequest,
@@ -50,6 +53,7 @@ const EDIT: SubtitleEditRequest = {
   endMs: 900,
   text: "one\ntwo",
 };
+const RECOGNIZE: SubtitleRecognizeRequest = { kind: "recognize", sourceId: "source-1" };
 
 const READY_EDITED = {
   kind: "ready",
@@ -102,6 +106,8 @@ describe("parseSubtitlesRequest (ADR 094)", () => {
       EDIT,
       { ...EDIT, text: "" },
       { ...EDIT, text: null },
+      RECOGNIZE,
+      { ...RECOGNIZE, sourceId: null },
     ];
     for (const request of requests) {
       expect(parseSubtitlesRequest(sent(request))).toStrictEqual(request);
@@ -145,6 +151,9 @@ describe("parseSubtitlesRequest (ADR 094)", () => {
       // A request with no text must say so with null.
       { ...EDIT, text: undefined },
       { ...EDIT, text: 1 },
+      // The request for the recognition that runs must say so with null.
+      { kind: "recognize" },
+      { ...RECOGNIZE, sourceId: 1 },
     ]) {
       expect(parseSubtitlesRequest(value), JSON.stringify(value)).toBeNull();
     }
@@ -190,6 +199,13 @@ describe("parseSubtitlesAnswer (ADR 094)", () => {
     { kind: "edited", revision: 1_798_000_000_000_000 },
     ...SUBTITLE_EDIT_BLOCKS.map((kind) => ({ kind })),
   ];
+  const recognizeAnswers: SubtitleRecognizeAnswer[] = [
+    { kind: "opened" },
+    ...SUBTITLE_RECOGNIZE_BLOCKS.map((reason) => ({
+      kind: "refused" as const,
+      reason,
+    })),
+  ];
 
   it("reads each answer back as it was sent", () => {
     for (const [request, answers] of [
@@ -198,6 +214,7 @@ describe("parseSubtitlesAnswer (ADR 094)", () => {
       [EXPORTED, exportedAnswers],
       [IMPORT, importAnswers],
       [EDIT, editAnswers],
+      [RECOGNIZE, recognizeAnswers],
     ] as const) {
       for (const answer of answers) {
         expect(parseSubtitlesAnswer(request, sent(answer))).toStrictEqual(answer);
@@ -209,7 +226,7 @@ describe("parseSubtitlesAnswer (ADR 094)", () => {
     // The main window sends it when the call of a large answer failed.
     for (const detail of ["the answer is too large", null]) {
       const failed: SubtitlesRequestFailed = { kind: "failed", detail };
-      for (const request of [EDITED, ORIGINAL, EXPORTED, IMPORT, EDIT]) {
+      for (const request of [EDITED, ORIGINAL, EXPORTED, IMPORT, EDIT, RECOGNIZE]) {
         expect(parseSubtitlesAnswer(request, sent(failed))).toStrictEqual(failed);
       }
     }
@@ -232,7 +249,24 @@ describe("parseSubtitlesAnswer (ADR 094)", () => {
       ],
       [
         EDIT,
-        [...editedAnswers, ...originalAnswers, ...exportedAnswers, ...importAnswers],
+        [
+          ...editedAnswers,
+          ...originalAnswers,
+          ...exportedAnswers,
+          ...importAnswers,
+          ...recognizeAnswers,
+        ],
+      ],
+      [
+        RECOGNIZE,
+        [
+          ...editedAnswers,
+          ...originalAnswers.slice(0, 1),
+          ...exportedAnswers,
+          { kind: "imported", count: 812, leftOut: 0 },
+          { kind: "refused", reason: "noCueLeft" },
+          ...editAnswers,
+        ],
       ],
     ] as const) {
       for (const answer of answers) {

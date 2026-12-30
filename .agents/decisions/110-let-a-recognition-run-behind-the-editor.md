@@ -4,6 +4,7 @@
 - Date: 2026-12-29
 - Deciders: capric98
 - Amends: ADR 025, ADR 027, ADR 085, ADR 091, ADR 095
+- Amended by: ADR 111
 
 ## Context
 
@@ -58,6 +59,9 @@ The store of the dialog holds `open`, and apart from it the phase of the recogni
 One recognition runs at a time. While the phase is `running` or `canceling`, each enabled item Recognize Speech… opens
 the dialog on that recognition, also the item of a clip of another file. The dialog names the file. In the other
 phases, the item starts a new setup. The item of a clip with no audio stays disabled (ADR 091).
+
+(Changed on 2026-12-29.) By ADR 111, the subtitle window can open the dialog too. It shows the progress of the
+recognition while the timeline has a clip and no subtitle.
 
 ### A finished recognition offers no Recognize
 

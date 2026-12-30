@@ -1,6 +1,6 @@
 /**
  * The checked readers of the requests of the subtitle window and of their answers (ADR 094, "The
- * requests to the main window"; ADR 095).
+ * requests to the main window"; ADR 095; ADR 111).
  *
  * Rust passes a request and an answer on as it gets them, and it checks only that each one is a JSON
  * object. So the main window checks the shape of a request, and the subtitle window the shape of an
@@ -23,12 +23,15 @@ import {
   ORIGINAL_VIDEO_BLOCKS,
   SUBTITLE_EDIT_BLOCKS,
   SUBTITLE_IMPORT_BLOCKS,
+  SUBTITLE_RECOGNIZE_BLOCKS,
   type SubtitleEditAnswer,
   type SubtitleEditRequest,
   type SubtitleExportAnswer,
   type SubtitleExportRequest,
   type SubtitleImportAnswer,
   type SubtitleImportRequest,
+  type SubtitleRecognizeAnswer,
+  type SubtitleRecognizeRequest,
   type SubtitlesAnswers,
   type SubtitlesAnswerTo,
   type SubtitlesExportedAnswer,
@@ -128,6 +131,12 @@ function parseEditRequest(value: Record<string, unknown>): SubtitleEditRequest |
     : null;
 }
 
+function parseRecognizeRequest({
+  sourceId,
+}: Record<string, unknown>): SubtitleRecognizeRequest | null {
+  return isTextOrNull(sourceId) ? { kind: "recognize", sourceId } : null;
+}
+
 const REQUEST_READERS: {
   readonly [K in Kind]: (
     value: Record<string, unknown>,
@@ -137,6 +146,7 @@ const REQUEST_READERS: {
   exported: parseExportedRequest,
   import: parseImportRequest,
   edit: parseEditRequest,
+  recognize: parseRecognizeRequest,
 };
 
 const KINDS: ReadonlySet<unknown> = new Set(Object.keys(REQUEST_READERS));
@@ -283,6 +293,18 @@ function parseEditAnswer(
   return isOneOf(SUBTITLE_EDIT_BLOCKS, kind) ? { kind } : null;
 }
 
+function parseRecognizeAnswer(
+  _request: SubtitleRecognizeRequest,
+  { kind, reason }: Record<string, unknown>,
+): SubtitleRecognizeAnswer | null {
+  if (kind === "opened") {
+    return { kind };
+  }
+  return kind === "refused" && isOneOf(SUBTITLE_RECOGNIZE_BLOCKS, reason)
+    ? { kind, reason }
+    : null;
+}
+
 const ANSWER_READERS: {
   readonly [K in Kind]: (
     request: Extract<SubtitlesRequest, { readonly kind: K }>,
@@ -293,6 +315,7 @@ const ANSWER_READERS: {
   exported: parseExportedAnswer,
   import: parseImportAnswer,
   edit: parseEditAnswer,
+  recognize: parseRecognizeAnswer,
 };
 
 /**

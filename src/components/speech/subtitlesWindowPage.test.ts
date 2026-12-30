@@ -18,8 +18,13 @@ import { timelineStore } from "@/features/timeline/store";
 import { i18n, initI18n } from "@/i18n";
 import { trackSystemFileDialog } from "@/lib/systemFileDialog";
 import {
+  recognizeSpeechDialogStore,
+  type RecognizeSpeechPhase,
+} from "./recognizeSpeechDialogController";
+import {
   nextSubtitleListRevision,
   readSubtitleListFacts,
+  readSubtitlesRecognition,
   subscribeToSubtitleListFacts,
   subscribeToSubtitlesWindowState,
   subtitlesWindow,
@@ -67,6 +72,11 @@ afterEach(async () => {
   mediaStore.setState({ sources: {} });
   audioOverrideStore.setState({ overrides: {} });
   recognitionResultStore.getState().removeAll();
+  recognizeSpeechDialogStore.setState({
+    open: false,
+    phase: { kind: "idle" },
+    target: null,
+  });
   timecodePreferenceStore.setState({ format: "frames" });
   await i18n.changeLanguage("en");
 });
@@ -151,6 +161,53 @@ describe("subscribeToSubtitlesWindowState", () => {
   });
 });
 
+describe("the recognition for the subtitle window (ADR 111)", () => {
+  const JOB = {
+    job: 1,
+    engine: "funAsrNano",
+    language: "en",
+    duration: "00:00:10",
+    before: { kind: "idle" },
+  } as const;
+  const RUNNING: RecognizeSpeechPhase = {
+    ...JOB,
+    kind: "running",
+    audioKey: "a",
+    replacesChanges: false,
+    preparing: null,
+    progress: { doneSeconds: 99.96, totalSeconds: 100 },
+  };
+
+  it("has the name of the file, the step and the percent of the status bar", () => {
+    expect(readSubtitlesRecognition()).toBeNull();
+    recognizeSpeechDialogStore.setState({
+      phase: RUNNING,
+      target: { sourceId: "A", clipId: "a1", name: "a.mp4" },
+    });
+    expect(readSubtitlesRecognition()).toEqual({
+      name: "a.mp4",
+      step: "recognizing",
+      percent: 99,
+    });
+    recognizeSpeechDialogStore.setState({
+      phase: { kind: "ended", outcome: { kind: "discarded", cause: "removal" } },
+    });
+    expect(readSubtitlesRecognition()).toBeNull();
+  });
+
+  it("tells the sender each change of the phase, and not the open of the dialog", () => {
+    const listener = vi.fn();
+    const stop = subscribeToSubtitlesWindowState(listener);
+    recognizeSpeechDialogStore.setState({ phase: RUNNING });
+    expect(listener).toHaveBeenCalledOnce();
+    recognizeSpeechDialogStore.setState({ open: true });
+    expect(listener).toHaveBeenCalledOnce();
+    stop();
+    recognizeSpeechDialogStore.setState({ phase: { kind: "idle" } });
+    expect(listener).toHaveBeenCalledOnce();
+  });
+});
+
 describe("nextSubtitleListRevision", () => {
   it("gives microseconds, and always rises", () => {
     const now = Date.now() + 60_000;
@@ -206,13 +263,23 @@ describe("subtitlesWindow", () => {
         },
       ],
       videos: [
-        { sourceId: "A", name: "a.mp4 (one)", hasSubtitles: true },
-        { sourceId: "B", name: "a.mp4 (two)", hasSubtitles: false },
+        { sourceId: "A", name: "a.mp4 (one)", hasSubtitles: true, canRecognize: true },
+        { sourceId: "B", name: "a.mp4 (two)", hasSubtitles: false, canRecognize: true },
       ],
     });
     // The preview shows no frame, so there is no current subtitle.
     expect(calls.slice(1)).toEqual([
-      ["set_current_subtitle", { current: { revision: list.revision, row: null } }],
+      [
+        "set_current_subtitle",
+        {
+          current: {
+            revision: list.revision,
+            row: null,
+            recognition: null,
+            sequence: 1,
+          },
+        },
+      ],
     ]);
     // The jump attaches the clip of the row (`SequencePlayback.seekToClipTime`).
     timelineStore.getState().setAttachedClip("b1");

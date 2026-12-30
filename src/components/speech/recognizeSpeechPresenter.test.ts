@@ -36,6 +36,7 @@ import {
   presentRecognitionProgress,
   presentRecognizeSpeechMenuItem,
   presentRecognizeSpeechOutcome,
+  recognitionStepOf,
   RECOGNITION_ERROR_KEYS,
   RECOGNITION_REPLACE_CHANGES_NOTE_KEY,
   RECOGNITION_REPLACE_NOTE_KEY,
@@ -473,6 +474,55 @@ const FINISHED = {
   language: "en",
   duration: "00:00:10",
 } as const;
+
+describe("recognitionStepOf (ADR 110, ADR 111)", () => {
+  const JOB = {
+    job: 1,
+    engine: "funAsrNano",
+    language: "en",
+    duration: "00:00:10",
+    before: { kind: "idle" },
+  } as const;
+  const stepOf = (
+    preparing: RecognitionProgress | null,
+    progress: RecognitionProgress | null,
+  ) =>
+    recognitionStepOf({
+      ...JOB,
+      kind: "running",
+      audioKey: "a",
+      replacesChanges: false,
+      preparing,
+      progress,
+    });
+
+  it("is null while no recognition runs", () => {
+    expect(recognitionStepOf({ kind: "idle" })).toBeNull();
+    expect(
+      recognitionStepOf({
+        kind: "ended",
+        outcome: { kind: "discarded", cause: "removal" },
+      }),
+    ).toBeNull();
+  });
+
+  it("gives a whole percent that rounds down, and never 100", () => {
+    expect(stepOf(null, null)).toEqual({ step: "starting", percent: null });
+    expect(stepOf({ doneSeconds: 9.27, totalSeconds: 32 }, null)).toEqual({
+      step: "checkingAudio",
+      percent: 28,
+    });
+    expect(stepOf(null, { doneSeconds: 42.9, totalSeconds: 100 })).toEqual({
+      step: "recognizing",
+      percent: 42,
+    });
+    expect(stepOf(null, { doneSeconds: 100, totalSeconds: 100 })?.percent).toBe(99);
+    expect(recognitionStepOf({ ...JOB, kind: "canceling", cause: "user" })).toEqual({
+      step: "canceling",
+      percent: null,
+    });
+  });
+});
 
 describe("footerOfPhase (ADR 110)", () => {
   const job = {

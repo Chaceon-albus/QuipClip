@@ -18,6 +18,7 @@ import {
   type InvokeFn,
 } from "@/lib/ipc";
 import {
+  encodeCurrentSubtitle,
   encodeSubtitleList,
   parseCurrentSubtitle,
   parseSubtitleList,
@@ -25,6 +26,7 @@ import {
 import {
   BACKEND_SUBTITLES_WINDOW_ERROR_CODES,
   type CurrentSubtitle,
+  type CurrentSubtitleMessage,
   type SubtitleJump,
   type SubtitleList,
   type SubtitlesShortcut,
@@ -151,14 +153,14 @@ export function updateSubtitlesWindow(
   );
 }
 
-/** Sends the row of the current subtitle to the open subtitle window. */
+/** Sends the row of the current subtitle and the recognition that runs to the open subtitle window. */
 export function setCurrentSubtitle(
-  { revision, row }: CurrentSubtitle,
+  current: CurrentSubtitleMessage,
   invoke?: InvokeFn,
 ): Promise<UpdateSubtitlesWindowResult> {
   return sendToOpenWindow(
     BACKEND_COMMANDS.SET_CURRENT_SUBTITLE,
-    { current: { revision, row } },
+    { current: encodeCurrentSubtitle(current) },
     invoke,
   );
 }

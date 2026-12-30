@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { EventSubscribe, UnlistenFn } from "@/lib/ipc";
+import type { StartTimer } from "@/lib/timers";
 import type { ReadCurrentSubtitleResult, ReadSubtitleListResult } from "./client";
 import {
+  LOOK_AGAIN_MS,
+  READ_WAIT_MS,
   startCurrentSubtitleListener,
   startSubtitleJumpListener,
   startSubtitleListListener,
@@ -74,17 +77,53 @@ function listAt(revision: number): ReadSubtitleListResult {
   return { kind: "list", list: { revision, truncated: false, groups: [], videos: [] } };
 }
 
+/** The timers that run. The test ends them. */
+function createTimers() {
+  const timers: { readonly run: () => void; readonly delayMs: number }[] = [];
+  const startTimer: StartTimer = (run, delayMs) => {
+    const timer = { run, delayMs };
+    timers.push(timer);
+    return () => {
+      const index = timers.indexOf(timer);
+      if (index >= 0) {
+        timers.splice(index, 1);
+      }
+    };
+  };
+  /** Ends the first timer with the delay `delayMs`. */
+  const endTimer = (delayMs: number) => {
+    const timer = timers.find((each) => each.delayMs === delayMs);
+    if (timer === undefined) {
+      throw new Error(`No timer of ${String(delayMs)} ms runs`);
+    }
+    timers.splice(timers.indexOf(timer), 1);
+    timer.run();
+  };
+  return { timers, startTimer, endTimer };
+}
+
 /** A started list listener, and the revisions that it gave. */
 function startList() {
+  const { timers, startTimer, endTimer } = createTimers();
+  const needs = { list: true };
   const event = createEvent();
   const source = createRead();
   const revisions: number[] = [];
+  const noList: string[] = [];
   const stop = startSubtitleListListener({
+    onNoList: (reason) => noList.push(reason),
     onList: (list) => revisions.push(list.revision),
     subscribe: event.subscribe,
     read: source.read,
+    needsList: () => needs.list,
+    startTimer,
   });
-  return { event, source, revisions, stop };
+  /** Lets the time of a look pass. */
+  const look = async () => {
+    endTimer(LOOK_AGAIN_MS);
+    await flush();
+  };
+  return { event, source, revisions, noList, needs, timers, endTimer, look, stop };
 }
 
 describe("startSubtitleListListener", () => {
@@ -129,6 +168,7 @@ describe("startSubtitleListListener", () => {
       onList,
       subscribe: event.subscribe,
       read: source.read,
+      needsList: () => false,
     });
     event.ready();
     await flush();
@@ -171,6 +211,72 @@ describe("startSubtitleListListener", () => {
     expect(revisions).toEqual([2]);
   });
 
+  it("looks again with no event while the page needs a list", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const h = startList();
+    h.event.ready();
+    await flush();
+    await h.source.answer({
+      kind: "failed",
+      failure: { code: "unknown", detail: null },
+    });
+    await h.look();
+    await h.source.answer(listAt(2));
+    expect(h.revisions).toEqual([2]);
+    // A list can be large, so the page reads it with no event only when it needs one.
+    h.needs.list = false;
+    await h.look();
+    expect(h.source.read).toHaveBeenCalledTimes(2);
+    h.needs.list = true;
+    await h.look();
+    expect(h.source.read).toHaveBeenCalledTimes(3);
+    // One read runs at a time.
+    await h.look();
+    expect(h.source.read).toHaveBeenCalledTimes(3);
+    await h.source.answer(listAt(3));
+    expect(h.source.read).toHaveBeenCalledTimes(3);
+    expect(h.revisions).toEqual([2, 3]);
+  });
+
+  it("looks again also when the subscription failed", async () => {
+    const { timers, startTimer } = createTimers();
+    const source = createRead();
+    const onList = vi.fn();
+    startSubtitleListListener({
+      onList,
+      subscribe: () => Promise.reject(new Error("no event")),
+      read: source.read,
+      needsList: () => true,
+      startTimer,
+    });
+    await flush();
+    await source.answer({ kind: "list", list: null });
+    timers.find(({ delayMs }) => delayMs === LOOK_AGAIN_MS)?.run();
+    await source.answer(listAt(1));
+    expect(onList).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not wait forever for an answer that got lost", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const h = startList();
+    h.event.ready();
+    await flush();
+    h.endTimer(READ_WAIT_MS);
+    await flush();
+    h.event.send();
+    expect(h.noList).toEqual(["failed"]);
+    // The late answer to the first read gives nothing.
+    await h.source.answer({ kind: "list", list: null });
+    expect(h.noList).toEqual(["failed"]);
+    await h.source.answer({ kind: "list", list: null });
+    expect(h.noList).toEqual(["failed", "empty"]);
+    await h.look();
+    await h.source.answer(listAt(2));
+    expect(h.revisions).toEqual([2]);
+    h.stop();
+    expect(h.timers).toEqual([]);
+  });
+
   it("keeps reading when a receiver throws", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const event = createEvent();
@@ -182,6 +288,7 @@ describe("startSubtitleListListener", () => {
       onList,
       subscribe: event.subscribe,
       read: source.read,
+      needsList: () => false,
     });
     event.ready();
     await flush();
@@ -227,20 +334,32 @@ describe("startCurrentSubtitleListener", () => {
     event.send();
     event.send();
     expect(source.read).toHaveBeenCalledTimes(2);
-    await source.answer({ kind: "current", current: { revision: 7, row: 3 } });
+    await source.answer({
+      kind: "current",
+      current: { revision: 7, row: 3, recognition: null },
+    });
     // The rows of one list have one revision, so the revision does not decide what is new.
-    await source.answer({ kind: "current", current: { revision: 7, row: 2 } });
+    await source.answer({
+      kind: "current",
+      current: { revision: 7, row: 2, recognition: null },
+    });
     expect(source.read).toHaveBeenCalledTimes(3);
     event.send();
-    await source.answer({ kind: "current", current: { revision: 7, row: null } });
+    await source.answer({
+      kind: "current",
+      current: { revision: 7, row: null, recognition: null },
+    });
     expect(onCurrent.mock.calls).toEqual([
-      [{ revision: 7, row: 3 }],
-      [{ revision: 7, row: 2 }],
-      [{ revision: 7, row: null }],
+      [{ revision: 7, row: 3, recognition: null }],
+      [{ revision: 7, row: 2, recognition: null }],
+      [{ revision: 7, row: null, recognition: null }],
     ]);
     event.send();
     stop();
-    await source.answer({ kind: "current", current: { revision: 7, row: 4 } });
+    await source.answer({
+      kind: "current",
+      current: { revision: 7, row: 4, recognition: null },
+    });
     expect(onCurrent).toHaveBeenCalledTimes(3);
   });
 });
@@ -311,6 +430,7 @@ describe("the events of the listeners", () => {
       startSubtitleListListener({
         onList: () => undefined,
         read: () => Promise.resolve(listAt(1)),
+        needsList: () => false,
       }),
       startCurrentSubtitleListener({
         onCurrent: () => undefined,

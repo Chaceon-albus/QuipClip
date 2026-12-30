@@ -230,8 +230,13 @@ describe("the question before a replacement", () => {
 
   it("has the name that the list shows for the video now", () => {
     const { current } = presentReplaceQuestion(question, [
-      { sourceId: "B", name: "a.mp4 (Tuesday)", hasSubtitles: false },
-      { sourceId: "A", name: "a.mp4 (Monday)", hasSubtitles: true },
+      {
+        sourceId: "B",
+        name: "a.mp4 (Tuesday)",
+        hasSubtitles: false,
+        canRecognize: true,
+      },
+      { sourceId: "A", name: "a.mp4 (Monday)", hasSubtitles: true, canRecognize: true },
     ]);
     expect(current.values).toEqual({ name: "a.mp4 (Monday)", count: 312 });
   });
@@ -240,13 +245,13 @@ describe("the question before a replacement", () => {
 describe("the catalogs of the import and the export (ADR 011)", () => {
   it("have a message for each text, each reason and each failure code", () => {
     const keys = [
+      "subtitlesWindow.recognize",
       "subtitlesWindow.import",
       "subtitlesWindow.export",
       "subtitlesWindow.exportMenu.editedVideo",
       "subtitlesWindow.exportMenu.originalVideoSrt",
       "subtitlesWindow.exportMenu.originalVideoJson",
       "subtitlesWindow.empty.noVideo",
-      "subtitlesWindow.empty.noSubtitles",
       "subtitlesWindow.replace.title",
       "subtitlesWindow.replace.current_other",
       "subtitlesWindow.replace.changes",
@@ -278,9 +283,9 @@ describe("the catalogs of the import and the export (ADR 011)", () => {
     }
   });
 
-  it("name the item of the video menu that recognizes speech as that menu does", () => {
+  it("name the button that recognizes speech as the item of the menu of a clip", () => {
     for (const catalog of [en, zhCN]) {
-      expect(catalog.subtitlesWindow.empty.noSubtitles).toContain(
+      expect(catalog.subtitlesWindow.recognize).toBe(
         catalog.timeline.clip.recognizeSpeech,
       );
     }

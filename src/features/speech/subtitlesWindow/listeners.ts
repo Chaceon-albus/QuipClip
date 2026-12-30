@@ -13,6 +13,7 @@ import {
   type BackendEvent,
   type EventSubscribe,
 } from "@/lib/ipc";
+import { startTimeout, withDeadline, type StartTimer } from "@/lib/timers";
 import {
   readCurrentSubtitle,
   readSubtitleList,
@@ -33,6 +34,15 @@ function subscribeTo(event: BackendEvent): EventSubscribe {
   return (handler) => listenWindowEvent<unknown>(event, handler);
 }
 
+/**
+ * The time between two looks at the stored values, in milliseconds. An event can get lost: Tauri reports no
+ * failure of the script that carries it, and the subscription can fail.
+ */
+export const LOOK_AGAIN_MS = 5_000;
+
+/** The longest wait for an answer to a read, in milliseconds. */
+export const READ_WAIT_MS = 15_000;
+
 /** What `startReader` reads and calls. */
 interface ReaderOptions<R extends { readonly kind: string }> {
   /** The name of the value, for the console. */
@@ -42,6 +52,11 @@ interface ReaderOptions<R extends { readonly kind: string }> {
   readonly read: () => Promise<R | SubtitlesWindowFailed>;
   /** Receives each answer that is not a failure. */
   readonly take: (answer: R) => void;
+  /** Hears of each read that failed. */
+  readonly onFailure?: () => void;
+  /** True when a look at the stored value is due with no event. The reader asks every `LOOK_AGAIN_MS`. */
+  readonly looksAgain: () => boolean;
+  readonly startTimer?: StartTimer;
 }
 
 /**
@@ -51,25 +66,38 @@ interface ReaderOptions<R extends { readonly kind: string }> {
  *
  * One read runs at a time. The events that come during a read ask for one more read after it, so a
  * quick row of new values does not read each of them. `take` gets nothing after the stop. A read
- * that fails goes to the console, and the next event reads again.
+ * that fails, or that has no answer in `READ_WAIT_MS`, goes to the console. The next event reads again, and
+ * so does the next look (`looksAgain`).
  */
 function startReader<R extends { readonly kind: string }>({
   name,
   subscribe,
   read,
   take,
+  onFailure,
+  looksAgain,
+  startTimer = startTimeout,
 }: ReaderOptions<R>): () => void {
   let active = true;
   let reading = false;
   let readAgain = false;
 
   const readOnce = async (): Promise<void> => {
-    const answer = await read();
+    const answer = await withDeadline<R | SubtitlesWindowFailed>(
+      read(),
+      READ_WAIT_MS,
+      () => ({
+        kind: "failed",
+        failure: { code: "unknown", detail: "The command gave no answer." },
+      }),
+      startTimer,
+    );
     if (!active) {
       return;
     }
     if (isFailed(answer)) {
       console.error(`Failed to read ${name}:`, answer.failure);
+      onFailure?.();
     } else {
       take(answer);
     }
@@ -92,6 +120,16 @@ function startReader<R extends { readonly kind: string }>({
     reading = false;
   };
 
+  let stopLook: () => void = () => undefined;
+  const lookLater = (): void => {
+    stopLook = startTimer(() => {
+      lookLater();
+      if (!reading && looksAgain()) {
+        void pull();
+      }
+    }, LOOK_AGAIN_MS);
+  };
+  lookLater();
   const release = startEventListener(
     subscribe,
     () => void pull(),
@@ -99,6 +137,7 @@ function startReader<R extends { readonly kind: string }>({
   );
   return () => {
     active = false;
+    stopLook();
     release();
   };
 }
@@ -111,28 +150,42 @@ function isFailed(answer: { readonly kind: string }): answer is SubtitlesWindowF
 export interface SubtitleListListenerOptions {
   /** Receives each list that is newer than the list before it. */
   readonly onList: (list: SubtitleList) => void;
+  /** Hears of each read that gave no list: Rust has none, or the read failed. */
+  readonly onNoList?: (reason: "empty" | "failed") => void;
   /** Subscribes to `subtitles-window:list-changed`. */
   readonly subscribe?: EventSubscribe;
   /** Reads the stored list. Defaults to `readSubtitleList`. */
   readonly read?: () => Promise<ReadSubtitleListResult>;
+  /** True while the page has no list, or knows that a newer one exists. */
+  readonly needsList: () => boolean;
+  readonly startTimer?: StartTimer;
 }
 
 /**
  * Follows the stored list (`startReader`), and returns the function that stops it. `onList` gets no
- * list that is not newer than the last one.
+ * list that is not newer than the last one. With no event, it reads again only while the page needs a
+ * list, because a list can be large.
  */
 export function startSubtitleListListener({
   onList,
+  onNoList,
   subscribe = subscribeTo(BACKEND_EVENTS.SUBTITLES_WINDOW_LIST_CHANGED),
   read = () => readSubtitleList(),
+  needsList,
+  startTimer,
 }: SubtitleListListenerOptions): () => void {
   let shown: number | null = null;
   return startReader<Exclude<ReadSubtitleListResult, SubtitlesWindowFailed>>({
     name: "the subtitle list",
     subscribe,
     read,
+    looksAgain: needsList,
+    startTimer,
+    onFailure: () => onNoList?.("failed"),
     take: ({ list }) => {
-      if (list !== null && (shown === null || list.revision > shown)) {
+      if (list === null) {
+        onNoList?.("empty");
+      } else if (shown === null || list.revision > shown) {
         onList(list);
         // Only after `onList`: when it throws, the next event gives this list again.
         shown = list.revision;
@@ -149,21 +202,27 @@ export interface CurrentSubtitleListenerOptions {
   readonly subscribe?: EventSubscribe;
   /** Reads the stored current row. Defaults to `readCurrentSubtitle`. */
   readonly read?: () => Promise<ReadCurrentSubtitleResult>;
+  readonly startTimer?: StartTimer;
 }
 
 /**
  * Follows the stored current row (`startReader`), and returns the function that stops it. The row
- * can come before or after its list, so the receiver compares the revisions.
+ * can come before or after its list, so the receiver compares the revisions. Each look reads again, so
+ * `onCurrent` also gets the same row again. The value is small, and its revision shows a list whose event
+ * got lost.
  */
 export function startCurrentSubtitleListener({
   onCurrent,
   subscribe = subscribeTo(BACKEND_EVENTS.SUBTITLES_WINDOW_CURRENT_CHANGED),
   read = () => readCurrentSubtitle(),
+  startTimer,
 }: CurrentSubtitleListenerOptions): () => void {
   return startReader<Exclude<ReadCurrentSubtitleResult, SubtitlesWindowFailed>>({
     name: "the current subtitle",
     subscribe,
     read,
+    looksAgain: () => true,
+    startTimer,
     take: ({ current }) => {
       if (current !== null) {
         onCurrent(current);

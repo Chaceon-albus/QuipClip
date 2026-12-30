@@ -4,7 +4,7 @@
 - Date: 2026-12-23
 - Deciders: capric98
 - Amends: ADR 038, ADR 085, ADR 091
-- Amended by: ADR 095, ADR 109
+- Amended by: ADR 095, ADR 109, ADR 111
 
 ## Context
 
@@ -41,6 +41,9 @@ The subtitle window has a bar above the list, with the buttons **Import…** and
 
 While an import or an export runs, the two buttons are disabled. The list and its keys work as
 before.
+
+(Changed on 2026-12-29.) ADR 111 adds the button **Recognize Speech…** before these two, the request
+`recognize` to `ask_main_window`, and the field `canRecognize` to `videos`.
 
 A notice between the bar and the list says how an import or an export ended. It gives the number of
 the imported subtitles, or the name of the file that QuipClip wrote, or the failure with its

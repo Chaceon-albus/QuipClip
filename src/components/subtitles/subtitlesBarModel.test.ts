@@ -1,13 +1,18 @@
-/** The two buttons of the bar of the subtitle window (ADR 094, "The bar of the subtitle window"). */
+/** The three buttons of the bar of the subtitle window (ADR 094, ADR 111). */
 
 import { describe, expect, it } from "vitest";
 import type { SubtitleVideo } from "@/features/speech/subtitlesWindow";
 import { nameParts, presentSubtitlesBar } from "./subtitlesBarModel";
 
-const video = (sourceId: string, hasSubtitles: boolean): SubtitleVideo => ({
+const video = (
+  sourceId: string,
+  hasSubtitles: boolean,
+  canRecognize = true,
+): SubtitleVideo => ({
   sourceId,
   name: `${sourceId}.mp4`,
   hasSubtitles,
+  canRecognize,
 });
 
 const A = video("a", true);
@@ -17,17 +22,19 @@ const C = video("c", true);
 describe("presentSubtitlesBar", () => {
   it("offers nothing with no video", () => {
     expect(presentSubtitlesBar([], false)).toEqual({
+      canRecognize: false,
       canImport: false,
-      importFrom: null,
+      videoChoice: null,
       canExport: false,
       originalVideos: [],
     });
   });
 
-  it("imports for the one video with a click, and shows no name in the export menu", () => {
+  it("acts on the one video with a click, and shows no name in the export menu", () => {
     expect(presentSubtitlesBar([A], false)).toEqual({
+      canRecognize: true,
       canImport: true,
-      importFrom: { kind: "video", video: A },
+      videoChoice: { kind: "video", video: A },
       canExport: true,
       originalVideos: [{ sourceId: "a", name: null }],
     });
@@ -40,10 +47,24 @@ describe("presentSubtitlesBar", () => {
     });
   });
 
+  it("offers a recognition while a video has an audio track, also when it has subtitles", () => {
+    const silent = video("d", true, false);
+    expect(presentSubtitlesBar([silent], false)).toMatchObject({
+      canRecognize: false,
+      canImport: true,
+    });
+    // The menu also has the video with no audio. Its item is disabled.
+    expect(presentSubtitlesBar([silent, A], false)).toMatchObject({
+      canRecognize: true,
+      videoChoice: { kind: "menu", videos: [silent, A] },
+    });
+  });
+
   it("lists each video for an import, and each one that has a subtitle for an export", () => {
     expect(presentSubtitlesBar([A, B, C], false)).toEqual({
+      canRecognize: true,
       canImport: true,
-      importFrom: { kind: "menu", videos: [A, B, C] },
+      videoChoice: { kind: "menu", videos: [A, B, C] },
       canExport: true,
       originalVideos: [
         { sourceId: "a", name: "a.mp4" },
@@ -58,9 +79,10 @@ describe("presentSubtitlesBar", () => {
     ]);
   });
 
-  it("disables the two buttons while a task runs, and keeps the form of the bar", () => {
+  it("disables the three buttons while a task runs, and keeps the form of the bar", () => {
     expect(presentSubtitlesBar([A, B], true)).toEqual({
       ...presentSubtitlesBar([A, B], false),
+      canRecognize: false,
       canImport: false,
       canExport: false,
     });

@@ -16,12 +16,15 @@ import {
   openSubtitlesWindow,
   setCurrentSubtitle,
   updateSubtitlesWindow,
+  type SubtitlesRecognition,
 } from "@/features/speech/subtitlesWindow";
 import { timelineStore } from "@/features/timeline/store";
 import { i18n } from "@/i18n";
 import { isSystemFileDialogOpen } from "@/lib/systemFileDialog";
 import { isPageOverlayOpen } from "@/components/layout/nativeContextMenuState";
 import { subtitleTextStore } from "@/components/preview/subtitleTextStore";
+import { recognizeSpeechDialogStore } from "./recognizeSpeechDialogController";
+import { recognitionStepOf } from "./recognizeSpeechPresenter";
 import {
   subtitleListFactsOf,
   type SubtitleListFacts,
@@ -86,14 +89,22 @@ export function subscribeToSubtitleListFacts(listener: () => void): () => void {
   };
 }
 
+/** The recognition that runs or ends now, for the subtitle window, or null with none (ADR 111). */
+export function readSubtitlesRecognition(): SubtitlesRecognition | null {
+  const { phase, target } = recognizeSpeechDialogStore.getState();
+  const step = recognitionStepOf(phase);
+  return step === null ? null : { name: target?.name ?? "", ...step };
+}
+
 /**
- * Calls `listener` after each change of the facts of the list and of the current cue. A frame with
- * the same cue is no change (`subtitleTextStore`).
+ * Calls `listener` after each change of the facts of the list, of the current cue and of the
+ * recognition. A frame with the same cue is no change (`subtitleTextStore`).
  */
 export function subscribeToSubtitlesWindowState(listener: () => void): () => void {
   const releases = [
     subscribeToSubtitleListFacts(listener),
     follow(subtitleTextStore, (state) => state.current, listener),
+    follow(recognizeSpeechDialogStore, (state) => state.phase, listener),
   ];
   return () => {
     for (const release of releases) {
@@ -126,6 +137,7 @@ export function takesSubtitlesWindowInput(): boolean {
 export const subtitlesWindow: SubtitlesWindowSender = createSubtitlesWindowSender({
   readFacts: readSubtitleListFacts,
   readCurrentCue: () => subtitleTextStore.getState().current,
+  readRecognition: readSubtitlesRecognition,
   subscribe: subscribeToSubtitlesWindowState,
   open: (list) => openSubtitlesWindow(list),
   update: (list) => updateSubtitlesWindow(list),

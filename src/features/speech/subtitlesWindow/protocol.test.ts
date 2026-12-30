@@ -6,7 +6,11 @@ import {
   parseSubtitleList,
   parseSubtitlesShortcut,
 } from "./protocol";
-import { SUBTITLES_SHORTCUT_ACTIONS, type SubtitleList } from "./types";
+import {
+  SUBTITLES_RECOGNITION_STEPS,
+  SUBTITLES_SHORTCUT_ACTIONS,
+  type SubtitleList,
+} from "./types";
 
 const LIST: SubtitleList = {
   revision: 1798020000000000,
@@ -29,8 +33,8 @@ const LIST: SubtitleList = {
     },
   ],
   videos: [
-    { sourceId: "source-1", name: "a.mp4", hasSubtitles: true },
-    { sourceId: "source-2", name: "b.mp4", hasSubtitles: false },
+    { sourceId: "source-1", name: "a.mp4", hasSubtitles: true, canRecognize: true },
+    { sourceId: "source-2", name: "b.mp4", hasSubtitles: false, canRecognize: false },
   ],
 };
 
@@ -56,8 +60,8 @@ const WIRE = {
     },
   ],
   videos: [
-    { sourceId: "source-1", name: "a.mp4", hasSubtitles: true },
-    { sourceId: "source-2", name: "b.mp4", hasSubtitles: false },
+    { sourceId: "source-1", name: "a.mp4", hasSubtitles: true, canRecognize: true },
+    { sourceId: "source-2", name: "b.mp4", hasSubtitles: false, canRecognize: false },
   ],
 };
 
@@ -141,10 +145,23 @@ describe("the JSON of a list", () => {
 describe("parseCurrentSubtitle", () => {
   it("takes a revision with the number of a row or with no row", () => {
     for (const row of [0, 99_999, null]) {
-      expect(parseCurrentSubtitle({ revision: 5, row })).toStrictEqual({
-        revision: 5,
-        row,
-      });
+      const current = { revision: 5, row, recognition: null };
+      expect(parseCurrentSubtitle(current)).toStrictEqual(current);
+    }
+  });
+
+  it("takes each step of a recognition, with a percent or with none", () => {
+    for (const step of SUBTITLES_RECOGNITION_STEPS) {
+      for (const percent of [null, 0, 100]) {
+        const recognition = { name: "a.mp4", step, percent };
+        expect(
+          parseCurrentSubtitle({
+            revision: 5,
+            row: null,
+            recognition: { ...recognition, job: 1 },
+          }),
+        ).toStrictEqual({ revision: 5, row: null, recognition });
+      }
     }
   });
 
@@ -152,13 +169,26 @@ describe("parseCurrentSubtitle", () => {
     for (const value of [
       null,
       [5, 0],
-      { revision: 5 },
-      { row: 0 },
-      { revision: 5, row: -1 },
-      { revision: 5, row: 0.5 },
-      { revision: 5, row: 100_000 },
-      { revision: -1, row: null },
-      { revision: "5", row: 0 },
+      { revision: 5, recognition: null },
+      { row: 0, recognition: null },
+      { revision: 5, row: -1, recognition: null },
+      { revision: 5, row: 0.5, recognition: null },
+      { revision: 5, row: 100_000, recognition: null },
+      { revision: -1, row: null, recognition: null },
+      { revision: "5", row: 0, recognition: null },
+      // The message always says whether a recognition runs.
+      { revision: 5, row: 0 },
+      ...[
+        "starting",
+        {},
+        { name: null, step: "starting", percent: null },
+        { name: "a.mp4", step: "finished", percent: null },
+        { name: "a.mp4", step: "recognizing" },
+        { name: "a.mp4", step: "recognizing", percent: 101 },
+        { name: "a.mp4", step: "recognizing", percent: 0.5 },
+        { name: "a.mp4", step: "recognizing", percent: -1 },
+        { name: "a.mp4", step: "recognizing", percent: "5" },
+      ].map((recognition) => ({ revision: 5, row: 0, recognition })),
     ]) {
       expect(parseCurrentSubtitle(value), JSON.stringify(value)).toBeNull();
     }

@@ -4,7 +4,7 @@
 - Date: 2026-12-21
 - Deciders: capric98
 - Amends: ADR 002, ADR 026, ADR 038, ADR 052, ADR 074, ADR 082, ADR 084, ADR 085
-- Amended by: ADR 092, ADR 094, ADR 095, ADR 096, ADR 109, ADR 110
+- Amended by: ADR 092, ADR 094, ADR 095, ADR 096, ADR 109, ADR 110, ADR 111
 
 ## Context
 
@@ -228,6 +228,11 @@ that pin its commands and its permissions. These rules differ:
 - Rust destroys it when the main window is destroyed, and when the page of the main window loads
   again.
 
+(Changed on 2026-12-29.) By ADR 111, a window with a clip and no subtitle shows the recognition that runs.
+With no such recognition, it offers one, or it names only the import when no file on the timeline has audio.
+With no clip on the timeline, it still asks for a file. The message of the current row also has that
+recognition.
+
 (Changed on 2026-12-23.) ADR 094 adds a bar above the list, with an import and an export of the
 subtitles. The page then asks the main window through three commands of that record.
 
@@ -376,13 +381,18 @@ These rules keep the order:
 
 - The main window sends no update while `open_subtitles_window` runs. When the command returns, it
   sends one update if the list changed in that time. A build that fails clears the stored list.
+  (Changed on 2026-12-29.) By ADR 111, the main window waits for 15 seconds at most. It then sends an
+  update also while the command runs, and a new list when the command answers later that it worked.
 - Rust stores a list only when its revision is higher than the revision of the stored list. The
   page of the subtitle window listens before its first read, and ignores a list that is not newer
   than the list that it shows.
 - After an update that returns false, the main window sends no more lists until the next open. It
   ignores that answer when a newer open started after the update.
 - When an update or the message of a current row fails, the main window sends the newest state again
-  after the next change of the list or of the current subtitle. (Added on 2026-12-21.)
+  after the next change of the list or of the current subtitle. (Added on 2026-12-21.) (Changed on
+  2026-12-29.) By ADR 111, a timer sends the newest state again after a failure. A change of the current
+  subtitle sends a failed current row at once, but not a failed list. The page also looks for a new value
+  with no event.
 - When the page of the main window loads again, Rust takes the time of the load as the floor,
   clears the list and destroys the window. It refuses each open and each update with a revision
   below the floor, as the other jobs do for a late request of the old page. An open also compares

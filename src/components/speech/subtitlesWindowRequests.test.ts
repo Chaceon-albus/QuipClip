@@ -20,6 +20,12 @@ import type {
   SubtitlesRequest,
   TakeSubtitlesRequestResult,
 } from "@/features/speech/subtitlesWindow";
+import {
+  createRecognizeSpeechDialogStore,
+  type RecognizeSpeechDialogState,
+  type RecognizeSpeechPhase,
+  type RecognizeSpeechTarget,
+} from "./recognizeSpeechDialogController";
 import type { EditedVideoChoice, SaveSubtitlesOffer } from "./saveSubtitlesModel";
 import {
   pts,
@@ -31,6 +37,7 @@ import {
 } from "./speechTestSupport";
 import {
   createSubtitlesWindowRequests,
+  type RecognizableVideo,
   type TimelineVideo,
 } from "./subtitlesWindowRequests";
 
@@ -88,7 +95,12 @@ function harness() {
   /** The clips of the timeline, each with its source. */
   const clips: Record<string, string> = { a1: "A", a2: "A" };
   let takesEdit = true;
+  let isOnTop = true;
   const results = createRecognitionResultStore();
+  const dialog = createRecognizeSpeechDialogStore();
+  const recognizable: Record<string, RecognizableVideo> = {};
+  /** What the open of the dialog and the main window did, in order. */
+  const effects: unknown[] = [];
   /** The texts of the video A at each call of `sendList`. The first of these lists has the revision 11. */
   const sentLists: (readonly string[] | undefined)[] = [];
   const loadSettings = vi.fn(() => Promise.resolve());
@@ -117,11 +129,25 @@ function harness() {
     readVideo: (sourceId) => videos[sourceId] ?? null,
     readClipVideo: (clipId) => videos[clips[clipId] ?? ""] ?? null,
     takesEdit: () => takesEdit,
+    isRecognizeSpeechOnTop: () => isOnTop,
     sendList: () => {
       const stored = results.getState().results.get(KEY_A);
       return 10 + sentLists.push(stored?.cues.map(({ text }) => text));
     },
     readRecognizedAudio,
+    recognizeSpeech: {
+      store: dialog,
+      open: (target) => {
+        effects.push(target);
+      },
+      show: () => {
+        effects.push("show");
+      },
+    },
+    readRecognizable: (sourceId) => recognizable[sourceId] ?? null,
+    bringForward: () => {
+      effects.push("forward");
+    },
     results,
   });
   return {
@@ -136,6 +162,14 @@ function harness() {
     answered,
     outcomes,
     videos,
+    recognizable,
+    effects,
+    setDialog: (next: Partial<RecognizeSpeechDialogState>) => {
+      dialog.setState(next);
+    },
+    setIsOnTop: (value: boolean) => {
+      isOnTop = value;
+    },
     setTakesEdit: (next: boolean) => {
       takesEdit = next;
     },
@@ -871,5 +905,182 @@ describe("an edit (ADR 095)", () => {
     await h.ask(h.request);
     const edited = { kind: "edited", revision: 11 };
     expect(h.answers).toEqual([edited, edited]);
+  });
+});
+
+describe("the request for the Recognize Speech dialog (ADR 111)", () => {
+  const TARGET_A: RecognizeSpeechTarget = {
+    sourceId: "A",
+    clipId: "a1",
+    name: "a.mp4",
+  };
+  const TARGET_B: RecognizeSpeechTarget = {
+    sourceId: "B",
+    clipId: "b1",
+    name: "b.mp4",
+  };
+  const JOB = {
+    job: 1,
+    engine: "funAsrNano",
+    language: "en",
+    duration: "00:00:10",
+    before: { kind: "idle" },
+  } as const;
+  const RUNNING: RecognizeSpeechPhase = {
+    ...JOB,
+    kind: "running",
+    audioKey: "a",
+    replacesChanges: false,
+    preparing: null,
+    progress: null,
+  };
+  const CANCELING: RecognizeSpeechPhase = { ...JOB, kind: "canceling", cause: "user" };
+  const ENDED: RecognizeSpeechPhase = {
+    kind: "ended",
+    outcome: { kind: "discarded", cause: "removal" },
+  };
+  const finishedWith = (cueCount: number): RecognizeSpeechPhase => ({
+    kind: "ended",
+    outcome: {
+      kind: "finished",
+      cueCount,
+      audioKey: "a",
+      engine: "funAsrNano",
+      language: "en",
+      duration: "00:00:10",
+    },
+  });
+  const OPENED = { kind: "opened" };
+  const refused = (reason: string) => ({ kind: "refused", reason });
+  const forSource = (sourceId: string | null): SubtitlesRequest => ({
+    kind: "recognize",
+    sourceId,
+  });
+
+  function asking() {
+    const h = harness();
+    h.recognizable.A = { target: TARGET_A, hasAudio: true };
+    h.recognizable.B = { target: TARGET_B, hasAudio: false };
+    return h;
+  }
+
+  it("opens the dialog for the file, and then brings the main window forward", async () => {
+    const h = asking();
+    expect(await h.ask(forSource("A"))).toEqual(OPENED);
+    expect(h.effects).toEqual([TARGET_A, "forward"]);
+  });
+
+  it("refuses a file that is not on the timeline, and one with no audio", async () => {
+    const h = asking();
+    expect(await h.ask(forSource("C"))).toEqual(refused("notOnTimeline"));
+    expect(await h.ask(forSource("B"))).toEqual(refused("noAudio"));
+    expect(h.effects).toEqual([]);
+  });
+
+  it("shows the recognition that runs or ends, for each file and for none", async () => {
+    for (const phase of [RUNNING, CANCELING]) {
+      const h = asking();
+      h.setDialog({ phase, target: TARGET_A });
+      for (const sourceId of ["A", "B", "C", null]) {
+        h.effects.length = 0;
+        expect(await h.ask(forSource(sourceId))).toEqual(OPENED);
+        expect(h.effects).toEqual(["show", "forward"]);
+      }
+    }
+  });
+
+  it("shows an outcome that waits and that gave no subtitles, before a new setup for each file", async () => {
+    // The subtitle window does not say why it has no subtitles.
+    for (const phase of [ENDED, finishedWith(0)]) {
+      const h = asking();
+      h.recognizable.B = { target: TARGET_B, hasAudio: true };
+      h.setDialog({ phase, target: TARGET_A });
+      for (const sourceId of [null, "A", "B"]) {
+        h.effects.length = 0;
+        expect(await h.ask(forSource(sourceId))).toEqual(OPENED);
+        expect(h.effects).toEqual(["show", "forward"]);
+      }
+    }
+  });
+
+  it("opens a new setup for a file after a recognition that gave subtitles", async () => {
+    const h = asking();
+    h.recognizable.B = { target: TARGET_B, hasAudio: true };
+    h.setDialog({ phase: finishedWith(1), target: TARGET_A });
+    expect(await h.ask(forSource(null))).toEqual(OPENED);
+    expect(await h.ask(forSource("A"))).toEqual(OPENED);
+    expect(await h.ask(forSource("B"))).toEqual(OPENED);
+    expect(h.effects).toEqual([
+      "show",
+      "forward",
+      TARGET_A,
+      "forward",
+      TARGET_B,
+      "forward",
+    ]);
+  });
+
+  it("refuses a file that it cannot recognize also while an outcome waits", async () => {
+    const h = asking();
+    h.setDialog({ phase: ENDED, target: TARGET_A });
+    delete h.recognizable.A;
+    expect(await h.ask(forSource("A"))).toEqual(refused("notOnTimeline"));
+    expect(await h.ask(forSource("B"))).toEqual(refused("noAudio"));
+    expect(h.effects).toEqual([]);
+  });
+
+  it("is refused with no recognition to show", async () => {
+    const h = asking();
+    expect(await h.ask(forSource(null))).toEqual(refused("notRunning"));
+    expect(h.effects).toEqual([]);
+  });
+
+  it("is refused while the page takes no edit, whatever it names", async () => {
+    const h = asking();
+    h.setTakesEdit(false);
+    for (const phase of [{ kind: "idle" } as const, RUNNING, ENDED]) {
+      h.setDialog({ phase });
+      for (const sourceId of ["A", "C", null]) {
+        expect(await h.ask(forSource(sourceId))).toEqual(refused("busy"));
+      }
+    }
+    expect(h.effects).toEqual([]);
+  });
+
+  it("only brings the main window forward while the dialog is open for the file or on the recognition", async () => {
+    const h = asking();
+    // The open dialog is the reason why the page takes no edit.
+    h.setTakesEdit(false);
+    h.setDialog({ open: true, phase: { kind: "idle" }, target: TARGET_A });
+    expect(await h.ask(forSource("A"))).toEqual(OPENED);
+    expect(await h.ask(forSource("B"))).toEqual(refused("busy"));
+    // The dialog is back at its setup after a cancel, so there is no recognition to show.
+    expect(await h.ask(forSource(null))).toEqual(refused("notRunning"));
+    h.setDialog({ phase: ENDED });
+    expect(await h.ask(forSource(null))).toEqual(OPENED);
+    h.setDialog({ phase: RUNNING });
+    expect(await h.ask(forSource("B"))).toEqual(OPENED);
+    expect(h.effects).toEqual(["forward", "forward", "forward"]);
+  });
+
+  it("is refused while another dialog is over the open one", async () => {
+    const h = asking();
+    h.setTakesEdit(false);
+    h.setIsOnTop(false);
+    for (const phase of [{ kind: "idle" } as const, RUNNING, ENDED]) {
+      h.setDialog({ open: true, phase, target: TARGET_A });
+      for (const sourceId of ["A", "B", null]) {
+        expect(await h.ask(forSource(sourceId))).toEqual(refused("busy"));
+      }
+    }
+    expect(h.effects).toEqual([]);
+  });
+
+  it("gets the same answer again after a call that failed, and opens the dialog one time", async () => {
+    const h = asking();
+    h.outcomes.push(FAILED_CALL);
+    await h.ask(forSource("A"));
+    expect(h.answers).toEqual([OPENED, OPENED]);
+    expect(h.effects).toEqual([TARGET_A, "forward"]);
   });
 });

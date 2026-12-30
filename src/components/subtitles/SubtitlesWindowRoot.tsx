@@ -12,8 +12,8 @@ import { SubtitlesWindow } from "./SubtitlesWindow";
  * (ADR 038). The main window owns the subtitles, the playback and the timeline, and this page
  * reaches it only through the commands of the subtitle window. An import and an export also go
  * through the main window, and Rust reads and writes the files (ADR 094). An edit and a deletion of a
- * subtitle are requests to the main window too (ADR 095). The page reads no settings file and starts no
- * capability probe, because it shows neither.
+ * subtitle are requests to the main window too (ADR 095), and so is the open of its Recognize Speech dialog
+ * (ADR 111). The page reads no settings file and starts no capability probe, because it shows neither.
  */
 export function SubtitlesWindowRoot() {
   // The web view opens no context menu of its own. The list opens the menu of a subtitle.

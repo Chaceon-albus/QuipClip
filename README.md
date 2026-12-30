@@ -269,6 +269,11 @@ lists the subtitles of the videos on the timeline, in the order of the timeline.
 window to any place, also to a different display. To go to the time of a subtitle, right-click the
 subtitle and select **Go to This Subtitle**, or double-click it.
 
+You can also start a recognition from the subtitle window. Click **Recognize Speech…** there. When the
+timeline has more than one video, then select the video in the menu. QuipClip opens the Recognize
+Speech dialog in the main window. While the timeline has a video and no subtitle, the subtitle window
+shows the progress of the recognition.
+
 The list marks the subtitle at the playhead, and scrolls to it during playback. After you scroll to
 a different part of the list, the list does not scroll automatically. To go back to the subtitle at
 the playhead, click **Show Current Subtitle**. The list then scrolls automatically again.

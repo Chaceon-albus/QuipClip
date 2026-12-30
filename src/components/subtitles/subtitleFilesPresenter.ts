@@ -43,7 +43,10 @@ export interface SubtitleFilesText {
   readonly values?: MessageValues;
 }
 
-/** What the notice shows. An edit has the same notice (`subtitleEditPresenter.ts`). */
+/**
+ * What the notice shows. An edit and a request for a recognition have the same notice
+ * (`subtitleEditPresenter.ts`, `subtitleRecognizePresenter.ts`).
+ */
 export interface SubtitlesNoticeView {
   /** `success` is a status, and `failure` is an alert. */
   readonly tone: "success" | "failure";

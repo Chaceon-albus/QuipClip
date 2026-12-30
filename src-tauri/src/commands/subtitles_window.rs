@@ -21,14 +21,15 @@
 //! The main window also decides which row is current, because it has the frame on the preview. It
 //! sends the number of that row with [`set_current_subtitle`]. Rust keeps the last one beside the
 //! list, and tells the page with [`CURRENT_CHANGED_EVENT`] to read it with
-//! [`read_current_subtitle`].
+//! [`read_current_subtitle`]. The same message has the recognition that runs, because the page of the
+//! subtitle window shows its progress in the place of an empty list (ADR 111).
 //!
 //! The page of the subtitle window has no permission to send an event, as the page of the Settings
 //! window has none. It calls [`jump_to_subtitle`] and [`run_subtitles_shortcut`], and Rust checks
 //! the input and sends [`JUMP_EVENT`] and [`SHORTCUT_EVENT`] to the main window.
 //!
-//! An import and an export of subtitles need an answer of the main window (ADR 094). The page of the
-//! subtitle window gets it with [`ask_main_window`]. Rust sends [`REQUEST_EVENT`] to the main window,
+//! An import, an export and an edit of subtitles, and the open of the Recognize Speech dialog, need an
+//! answer of the main window (ADR 094, ADR 095, ADR 111). The page of the subtitle window gets it with [`ask_main_window`]. Rust sends [`REQUEST_EVENT`] to the main window,
 //! which reads the request with [`take_subtitles_request`] and answers with
 //! [`answer_subtitles_request`]. [`requests`] holds the rules of these messages.
 //!
@@ -45,7 +46,7 @@
 //!   not write a request of 100,000 cues. The number of a request keeps its messages together, so
 //!   their threads need no order.
 //! - [`set_current_subtitle`] and [`read_current_subtitle`] are synchronous, because each one has
-//!   two numbers to check or to write. The main window does not wait for the answer of an update
+//!   only a few short values to check or to write. The main window does not wait for the answer of an update
 //!   before it sends the current row of that list. So the row can come here while another thread
 //!   still checks the list. Rust stores it all the same, and the page waits for the list.
 //! - [`jump_to_subtitle`] and [`run_subtitles_shortcut`] are synchronous. They run on the main
@@ -101,7 +102,7 @@ pub mod state;
 #[cfg(test)]
 mod tests;
 
-use self::list::{SubtitleList, MAX_ROWS, MAX_SAFE_INTEGER};
+use self::list::{check_length, SubtitleList, MAX_NAME_CHARS, MAX_ROWS, MAX_SAFE_INTEGER};
 use self::requests::{MainWindow, SubtitlesRequests, TAKE_LIMIT};
 use self::state::{ListWindow, SubtitlesWindowState};
 use super::audio_job::parse_object;
@@ -258,8 +259,9 @@ impl SubtitleJump {
 }
 
 /// The argument of [`set_current_subtitle`], and the answer of [`read_current_subtitle`]: the row
-/// of the subtitle at the frame on the preview (ADR 091, "The current subtitle").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+/// of the subtitle at the frame on the preview (ADR 091, "The current subtitle"), and the recognition
+/// that runs (ADR 111, "The progress goes with the current row").
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CurrentSubtitle {
     /// The revision of the list that has the row. The page marks the row only while it shows that
@@ -267,14 +269,55 @@ pub struct CurrentSubtitle {
     pub revision: u64,
     /// The number of the row, as [`list`] counts it, or `None` with no current subtitle.
     pub row: Option<usize>,
+    /// The recognition that runs, or `None` with none.
+    pub recognition: Option<SubtitlesRecognition>,
+    /// The number of the message, which rises with each one. See [`state`], "The current row".
+    pub sequence: u64,
 }
 
 impl CurrentSubtitle {
-    /// Accepts a revision and a row that a list can have. The list of that revision can come later,
-    /// so this does not look for the row in it.
-    fn check(self) -> Result<(), String> {
-        check_place(self.revision, self.row)
+    /// Accepts a revision and a row that a list can have, and a recognition within its limits. The
+    /// list of that revision can come later, so this does not look for the row in it.
+    fn check(&self) -> Result<(), String> {
+        check_place(self.revision, self.row)?;
+        self.recognition
+            .as_ref()
+            .map_or(Ok(()), SubtitlesRecognition::check)
     }
+}
+
+/// The recognition that runs, as the subtitle window shows it (ADR 111).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubtitlesRecognition {
+    /// The name of the file.
+    pub name: String,
+    pub step: SubtitlesRecognitionStep,
+    /// The whole percent of the step, or `None` for a step with no percent.
+    pub percent: Option<u8>,
+}
+
+impl SubtitlesRecognition {
+    /// Accepts a name of the length that a list permits, and a percent up to 100.
+    fn check(&self) -> Result<(), String> {
+        check_length(&self.name, MAX_NAME_CHARS)
+            .map_err(|fault| format!("the name of the file of the recognition {fault}"))?;
+        match self.percent {
+            Some(percent) if percent > 100 => Err(format!("the recognition has {percent} percent")),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The step of a recognition that runs. `src/features/speech/subtitlesWindow/types.ts` lists the same
+/// names in the same order, and its test reads this enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SubtitlesRecognitionStep {
+    Starting,
+    CheckingAudio,
+    Recognizing,
+    Canceling,
 }
 
 /// Accepts a revision and a row that a list can have.
@@ -415,8 +458,8 @@ pub async fn update_subtitles_window(
     )
 }
 
-/// Stores the current row and tells the page of the subtitle window. It returns false when no
-/// window is open. See the module comment for the thread.
+/// Stores the current row with the recognition that runs, and tells the page of the subtitle window. It
+/// returns false when no window is open. See the module comment for the thread.
 ///
 /// # Errors
 ///

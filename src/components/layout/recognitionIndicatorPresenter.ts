@@ -11,8 +11,8 @@ import type {
 } from "@/components/speech/recognizeSpeechDialogController";
 import {
   failedOutcomeMessage,
-  measureRecognitionProgress,
   presentRecognizeSpeechOutcome,
+  recognitionStepOf,
   type TranslateText,
 } from "@/components/speech/recognizeSpeechPresenter";
 import {
@@ -20,9 +20,6 @@ import {
   splitAtSlots,
   type IndicatorMessagePart,
 } from "./exportIndicatorPresenter";
-
-/** The highest percent of a recognition that runs. Only its end completes it, as for an export. */
-const LAST_RUNNING_PERCENT = 99;
 
 /** The text of a recognition that runs or ends: one catalog key, and the value of its percent. */
 export type RecognitionIndicatorLine =
@@ -63,44 +60,38 @@ export function presentRecognitionIndicator({
   RecognizeSpeechDialogState,
   "open" | "phase" | "target"
 >): RecognitionIndicatorView | null {
-  if (open || phase.kind === "idle") {
+  if (open) {
     return null;
   }
   const fileName = target?.name ?? null;
   if (phase.kind === "ended") {
     return { kind: phase.outcome.kind, outcome: phase.outcome, fileName };
   }
-  if (phase.kind === "canceling") {
-    return {
-      kind: "active",
-      barValue: null,
-      flowing: false,
-      line: { key: "statusBar.recognition.canceling", percentFraction: null },
-      fileName,
-    };
+  const running = recognitionStepOf(phase);
+  if (running === null) {
+    return null;
   }
-  const measure = measureRecognitionProgress(phase);
-  if (measure.step === "starting") {
-    return {
-      kind: "active",
-      barValue: null,
-      flowing: true,
-      line: { key: "statusBar.recognition.starting", percentFraction: null },
-      fileName,
-    };
-  }
-  const percent = Math.min(Math.floor(measure.percent), LAST_RUNNING_PERCENT);
+  const { step, percent } = running;
   return {
     kind: "active",
     barValue: percent,
-    flowing: true,
-    line: {
-      key:
-        measure.step === "checkingAudio"
-          ? "statusBar.recognition.checkingAudio"
-          : "statusBar.recognition.running",
-      percentFraction: percent / 100,
-    },
+    flowing: step !== "canceling",
+    line:
+      percent === null
+        ? {
+            key:
+              step === "canceling"
+                ? "statusBar.recognition.canceling"
+                : "statusBar.recognition.starting",
+            percentFraction: null,
+          }
+        : {
+            key:
+              step === "checkingAudio"
+                ? "statusBar.recognition.checkingAudio"
+                : "statusBar.recognition.running",
+            percentFraction: percent / 100,
+          },
     fileName,
   };
 }

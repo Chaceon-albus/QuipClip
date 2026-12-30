@@ -14,6 +14,9 @@ import type {
   SubtitleGroup,
   SubtitleJump,
   SubtitleList,
+  SubtitleRecognizeAnswer,
+  SubtitleRecognizeBlock,
+  SubtitleRecognizeRequest,
   SubtitlesShortcut,
   SubtitlesWindowCallResult,
   SubtitleVideo,
@@ -24,6 +27,7 @@ import { createSubtitleListViewport, SETTLE_MS } from "./subtitleListViewport";
 import {
   createSubtitlesWindowController,
   LIST_WAIT_MS,
+  RECOGNIZE_WAIT_MS,
   type SubtitlePress,
   type SubtitlesWindowController,
 } from "./subtitlesWindowController";
@@ -43,8 +47,8 @@ afterEach(() => {
 });
 
 const VIDEOS: readonly SubtitleVideo[] = [
-  { sourceId: "A", name: "a.mp4", hasSubtitles: true },
-  { sourceId: "B", name: "b.mp4", hasSubtitles: false },
+  { sourceId: "A", name: "a.mp4", hasSubtitles: true, canRecognize: true },
+  { sourceId: "B", name: "b.mp4", hasSubtitles: false, canRecognize: true },
 ];
 
 /** The height of a row on the page, and of the visible part, in pixels. Ten rows fit in it. */
@@ -82,6 +86,9 @@ function setUp(
   /** Each call to the main window and each task of the bar, in order. */
   const calls: unknown[] = [];
   const answers: ((answer: AskMainWindowResult<SubtitleEditAnswer>) => void)[] = [];
+  const recognizeAnswers: ((
+    answer: AskMainWindowResult<SubtitleRecognizeAnswer>,
+  ) => void)[] = [];
   const timers: { readonly callback: () => void; readonly delayMs: number }[] = [];
   const schedule = (callback: () => void, delayMs: number) => {
     const timer = { callback, delayMs };
@@ -116,6 +123,10 @@ function setUp(
     askEdit: (request: SubtitleEditRequest) => {
       calls.push(request);
       return new Promise((resolve) => answers.push(resolve));
+    },
+    askRecognize: (request: SubtitleRecognizeRequest) => {
+      calls.push(request);
+      return new Promise((resolve) => recognizeAnswers.push(resolve));
     },
     viewport,
     schedule,
@@ -235,6 +246,11 @@ function setUp(
       await new Promise((resolve) => setTimeout(resolve));
       draw();
     },
+    /** Gives the answer to the oldest request for a recognition, and lets the page act on it. */
+    answerRecognize: async (answer: AskMainWindowResult<SubtitleRecognizeAnswer>) => {
+      recognizeAnswers.shift()?.(answer);
+      await new Promise((resolve) => setTimeout(resolve));
+    },
     /** Shows the newest list, which is one after the list on screen when no answer named it. */
     show: (groups: readonly SubtitleGroup[], options: Partial<SubtitleList> = {}) => {
       newest = Math.max(newest, viewport.getView().model.revision + 1);
@@ -245,7 +261,11 @@ function setUp(
     },
     /** Gives the current row of the list on screen. */
     showCurrent: (row: number) => {
-      controller.showCurrent({ revision: viewport.getView().model.revision, row });
+      controller.showCurrent({
+        revision: viewport.getView().model.revision,
+        row,
+        recognition: null,
+      });
       draw();
     },
     /** Moves the list as the user does. */
@@ -793,7 +813,7 @@ describe("a new list while the field is open", () => {
     settle();
     expect(state()).toMatchObject({ follows: false, field: { row: 100 } });
     // The row that is current now comes before its list.
-    controller.showCurrent({ revision: 8, row: 10 });
+    controller.showCurrent({ revision: 8, row: 10, recognition: null });
     show([b, a]);
     expect(top()).toBe(0);
     expect(state()).toMatchObject({ current: 10, follows: false, field: { row: 0 } });
@@ -1240,7 +1260,7 @@ describe("a deletion", () => {
 
   it("puts the mark of the current subtitle on the right row before the list comes", async () => {
     const { controller, state, press, answer } = setUp();
-    controller.showCurrent({ revision: 7, row: 5 });
+    controller.showCurrent({ revision: 7, row: 5, recognition: null });
     controller.select(1);
     press("Delete");
     await answer("edited");
@@ -1248,11 +1268,11 @@ describe("a deletion", () => {
     await answer("edited");
     expect(state().current).toBe(3);
     // The number counts in the last list, which still has the two rows.
-    controller.showCurrent({ revision: 7, row: 6 });
+    controller.showCurrent({ revision: 7, row: 6, recognition: null });
     expect(state().current).toBe(4);
-    controller.showCurrent({ revision: 7, row: 0 });
+    controller.showCurrent({ revision: 7, row: 0, recognition: null });
     expect(state().current).toBe(0);
-    controller.showCurrent({ revision: 7, row: 2 });
+    controller.showCurrent({ revision: 7, row: 2, recognition: null });
     expect(state().current).toBeNull();
   });
 });
@@ -1294,7 +1314,7 @@ describe("a subtitle of a video with two clips", () => {
       [0, null],
       [3, 2],
     ] as const) {
-      controller.showCurrent({ revision: 7, row });
+      controller.showCurrent({ revision: 7, row, recognition: null });
       expect(state().current, String(row)).toBe(current);
     }
   });
@@ -1841,8 +1861,148 @@ describe("a menu that the user opens with the click that saves the field", () =>
       videos: VIDEOS.map((video) => ({ ...video })),
     });
     expect(state().barMenu).toBe("export");
-    show([B], { videos: [{ ...VIDEOS[0], hasSubtitles: false }, VIDEOS[1]] });
+    show([B], {
+      videos: [{ ...VIDEOS[0], hasSubtitles: false }, VIDEOS[1]],
+    });
     expect(state().barMenu).toBeNull();
+  });
+});
+
+describe("the request for a recognition (ADR 111)", () => {
+  const OPENED = { kind: "answer", answer: { kind: "opened" } } as const;
+  const refusedWith = (reason: SubtitleRecognizeBlock) =>
+    ({ kind: "answer", answer: { kind: "refused", reason } }) as const;
+  const FOR_A = { kind: "recognize", sourceId: "A" };
+
+  it("saves an open field first, and the later requests wait for its answer", async () => {
+    const { controller, calls, type, undo, answer, answerRecognize } = setUp();
+    type(1, "new");
+    controller.recognize("A");
+    undo();
+    expect(calls).toEqual([editOf("a", 2000, "new")]);
+    await answer("edited");
+    expect(calls.slice(1)).toEqual([FOR_A]);
+    await answerRecognize(OPENED);
+    expect(calls.slice(1)).toEqual([FOR_A, "undo"]);
+  });
+
+  it("names no source for the recognition that runs", () => {
+    const { controller, calls } = setUp();
+    controller.recognize(null);
+    expect(calls).toEqual([{ kind: "recognize", sourceId: null }]);
+  });
+
+  it("names the file of the click also while a recognition runs, because the main window decides", () => {
+    const { controller, calls } = setUp();
+    const recognition = { name: "b.mp4", step: "recognizing", percent: 9 } as const;
+    controller.showCurrent({ revision: 7, row: null, recognition });
+    controller.recognize("A");
+    expect(calls).toEqual([FOR_A]);
+  });
+
+  it("does not block the later requests when its answer gets lost", async () => {
+    const { controller, calls, state, undo, timers, answerRecognize } = setUp();
+    controller.recognize("A");
+    undo();
+    expect(calls).toEqual([FOR_A]);
+    const wait = timers.find(({ delayMs }) => delayMs === RECOGNIZE_WAIT_MS);
+    wait?.callback();
+    await vi.waitFor(() => {
+      expect(calls).toEqual([FOR_A, "undo"]);
+    });
+    expect(state().recognizeFailure).toEqual({ step: "wait" });
+    // A late answer says nothing about the notice.
+    await answerRecognize(refusedWith("busy"));
+    expect(state().recognizeFailure).toEqual({ step: "wait" });
+  });
+
+  it("does nothing while an import or an export runs, also when it starts during the wait", async () => {
+    const { controller, calls, type, answer } = setUp();
+    type(1, "new");
+    controller.exportAs({ kind: "export", form: "editedVideo" });
+    controller.recognize("A");
+    await answer("edited");
+    controller.recognize("A");
+    expect(calls.slice(1)).toEqual(["export editedVideo"]);
+  });
+
+  it("shows why it opened nothing in the place of each other notice, until one opens", async () => {
+    const { controller, state, files, type, press, answer, answerRecognize } = setUp();
+    type(1, "x");
+    press("Enter", "field");
+    await answer("gone");
+    expect(state().editFailure).toEqual({ step: "gone" });
+    controller.recognize("A");
+    await answerRecognize(refusedWith("busy"));
+    const busy = { step: "refused", reason: "busy" };
+    expect(state()).toMatchObject({ editFailure: null, recognizeFailure: busy });
+    // The notice stays during the next request, so it does not go away for a moment.
+    controller.recognize("A");
+    expect(state().recognizeFailure).toEqual(busy);
+    await answerRecognize({
+      kind: "failed",
+      failure: { code: "noAnswer", detail: "why" },
+    });
+    expect(state().recognizeFailure).toEqual({
+      step: "request",
+      code: "noAnswer",
+      detail: "why",
+    });
+    controller.recognize("A");
+    await answerRecognize({
+      kind: "answer",
+      answer: { kind: "failed", detail: "broken" },
+    });
+    expect(state().recognizeFailure).toEqual({ step: "work", detail: "broken" });
+    controller.recognize("A");
+    await answerRecognize(OPENED);
+    expect(state().recognizeFailure).toBeNull();
+    // The notice of a file goes away for the one of the recognition.
+    files.store.setState({ notice: { kind: "imported", count: 1, leftOut: 0 } });
+    controller.recognize("A");
+    await answerRecognize(refusedWith("noAudio"));
+    expect(files.store.getState().notice).toBeNull();
+    controller.closeNotice();
+    expect(state().recognizeFailure).toBeNull();
+  });
+
+  it("gives its place to the notice of an edit and to a new import", async () => {
+    const { controller, state, press, type, answer, answerRecognize } = setUp();
+    controller.recognize("A");
+    await answerRecognize(refusedWith("busy"));
+    type(1, "x");
+    press("Enter", "field");
+    await answer("gone");
+    expect(state()).toMatchObject({
+      editFailure: { step: "gone" },
+      recognizeFailure: null,
+    });
+    controller.recognize("A");
+    await answerRecognize(refusedWith("busy"));
+    controller.importFor(VIDEOS[0]);
+    expect(state().recognizeFailure).toBeNull();
+  });
+
+  it("shows no notice when the recognition ended just before the click", async () => {
+    const { controller, state, answerRecognize } = setUp();
+    controller.recognize(null);
+    await answerRecognize(refusedWith("notRunning"));
+    expect(state().recognizeFailure).toBeNull();
+  });
+
+  it("shows the failure of a call that throws", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const controller = createSubtitlesWindowController({
+      platform: "macos",
+      files: createSubtitleFilesController(),
+      askRecognize: () => Promise.reject(new Error("no shell")),
+    });
+    controller.recognize("A");
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(controller.store.getState().recognizeFailure).toMatchObject({
+      step: "work",
+      detail: expect.stringContaining("no shell") as string,
+    });
   });
 });
 

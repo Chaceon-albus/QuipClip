@@ -10,12 +10,16 @@
 
 import {
   MAX_SUBTITLE_ROWS,
+  SUBTITLES_RECOGNITION_STEPS,
   SUBTITLES_SHORTCUT_ACTIONS,
   type CurrentSubtitle,
+  type CurrentSubtitleMessage,
   type SubtitleGroup,
   type SubtitleJump,
   type SubtitleList,
   type SubtitleRow,
+  type SubtitlesRecognition,
+  type SubtitlesRecognitionStep,
   type SubtitlesShortcut,
   type SubtitlesShortcutAction,
   type SubtitleVideo,
@@ -43,6 +47,7 @@ export interface WireSubtitleList {
 }
 
 const ACTIONS: ReadonlySet<unknown> = new Set(SUBTITLES_SHORTCUT_ACTIONS);
+const RECOGNITION_STEPS: ReadonlySet<unknown> = new Set(SUBTITLES_RECOGNITION_STEPS);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -62,6 +67,10 @@ function isAction(value: unknown): value is SubtitlesShortcutAction {
   return ACTIONS.has(value);
 }
 
+function isRecognitionStep(value: unknown): value is SubtitlesRecognitionStep {
+  return RECOGNITION_STEPS.has(value);
+}
+
 /** The JSON of `list`. It takes only the named fields, because Rust refuses another key. */
 export function encodeSubtitleList(list: SubtitleList): WireSubtitleList {
   return {
@@ -78,11 +87,34 @@ export function encodeSubtitleList(list: SubtitleList): WireSubtitleList {
         text,
       ]),
     })),
-    videos: list.videos.map(({ sourceId, name, hasSubtitles }) => ({
+    videos: list.videos.map(({ sourceId, name, hasSubtitles, canRecognize }) => ({
       sourceId,
       name,
       hasSubtitles,
+      canRecognize,
     })),
+  };
+}
+
+/** The JSON of `current`. It takes only the named fields, as `encodeSubtitleList` does. */
+export function encodeCurrentSubtitle({
+  revision,
+  row,
+  recognition,
+  sequence,
+}: CurrentSubtitleMessage): CurrentSubtitleMessage {
+  return {
+    revision,
+    row,
+    recognition:
+      recognition === null
+        ? null
+        : {
+            name: recognition.name,
+            step: recognition.step,
+            percent: recognition.percent,
+          },
+    sequence,
   };
 }
 
@@ -130,12 +162,13 @@ function parseVideo(value: unknown): SubtitleVideo | null {
     !isRecord(value) ||
     typeof value.sourceId !== "string" ||
     typeof value.name !== "string" ||
-    typeof value.hasSubtitles !== "boolean"
+    typeof value.hasSubtitles !== "boolean" ||
+    typeof value.canRecognize !== "boolean"
   ) {
     return null;
   }
-  const { sourceId, name, hasSubtitles } = value;
-  return { sourceId, name, hasSubtitles };
+  const { sourceId, name, hasSubtitles, canRecognize } = value;
+  return { sourceId, name, hasSubtitles, canRecognize };
 }
 
 /** The list of the JSON `value`, or null when it does not have the shape of a list. */
@@ -168,7 +201,26 @@ export function parseSubtitleList(value: unknown): SubtitleList | null {
   return { revision: value.revision, truncated: value.truncated, groups, videos };
 }
 
-/** The answer of `read_current_subtitle`, or null when no list can have that row. */
+/** The recognition of the JSON `value`, or null when it does not have the shape of one. */
+function parseRecognition(value: unknown): SubtitlesRecognition | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+  const { name, step, percent } = value;
+  if (
+    typeof name !== "string" ||
+    !isRecognitionStep(step) ||
+    (percent !== null && (!isCount(percent) || percent > 100))
+  ) {
+    return null;
+  }
+  return { name, step, percent };
+}
+
+/**
+ * The answer of `read_current_subtitle`, or null when no list can have that row, or when the recognition
+ * has another shape.
+ */
 export function parseCurrentSubtitle(value: unknown): CurrentSubtitle | null {
   if (
     !isRecord(value) ||
@@ -177,7 +229,10 @@ export function parseCurrentSubtitle(value: unknown): CurrentSubtitle | null {
   ) {
     return null;
   }
-  return { revision: value.revision, row: value.row };
+  const recognition = parseRecognition(value.recognition);
+  return recognition === null && value.recognition !== null
+    ? null
+    : { revision: value.revision, row: value.row, recognition };
 }
 
 /** The payload of `subtitles-window:jump`, or null when no list can have that row. */

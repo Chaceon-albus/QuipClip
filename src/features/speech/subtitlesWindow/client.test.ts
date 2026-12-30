@@ -24,7 +24,9 @@ const LIST: SubtitleList = {
       rows: [{ startMs: 0, endMs: 900, label: "00:00:00:00", text: "a" }],
     },
   ],
-  videos: [{ sourceId: "source-1", name: "a.mp4", hasSubtitles: true }],
+  videos: [
+    { sourceId: "source-1", name: "a.mp4", hasSubtitles: true, canRecognize: true },
+  ],
 };
 
 const WIRE = {
@@ -38,7 +40,9 @@ const WIRE = {
       rows: [[0, 900, "00:00:00:00", "a"]],
     },
   ],
-  videos: [{ sourceId: "source-1", name: "a.mp4", hasSubtitles: true }],
+  videos: [
+    { sourceId: "source-1", name: "a.mp4", hasSubtitles: true, canRecognize: true },
+  ],
 };
 
 /**
@@ -66,7 +70,11 @@ const CLIENTS: readonly [string, (invoke: InvokeFn) => Promise<unknown>][] = [
   ["update_subtitles_window", (invoke) => updateSubtitlesWindow(LIST, invoke)],
   [
     "set_current_subtitle",
-    (invoke) => setCurrentSubtitle({ revision: 7, row: 0 }, invoke),
+    (invoke) =>
+      setCurrentSubtitle(
+        { revision: 7, row: 0, recognition: null, sequence: 1 },
+        invoke,
+      ),
   ],
   ["read_subtitle_list", (invoke) => readSubtitleList(invoke)],
   ["read_current_subtitle", (invoke) => readCurrentSubtitle(invoke)],
@@ -145,20 +153,42 @@ describe("updateSubtitlesWindow", () => {
 describe("setCurrentSubtitle", () => {
   it("sends the row or no row, and tells whether a window is open", async () => {
     const invoke = invokeWith(true);
-    const wide = { revision: 7, row: 3, clipId: "clip-1" };
+    const recognition = { name: "a.mp4", step: "recognizing", percent: 41 } as const;
+    const wide = {
+      revision: 7,
+      row: 3,
+      recognition: { ...recognition, job: 1 },
+      sequence: 1,
+      clipId: "clip-1",
+    };
     await expect(setCurrentSubtitle(wide, asInvoke(invoke))).resolves.toEqual({
       kind: "updated",
     });
-    await setCurrentSubtitle({ revision: 7, row: null }, asInvoke(invoke));
+    await setCurrentSubtitle(
+      { revision: 7, row: null, recognition: null, sequence: 2 },
+      asInvoke(invoke),
+    );
     expect(invoke.mock.calls).toEqual([
-      ["set_current_subtitle", { current: { revision: 7, row: 3 } }],
-      ["set_current_subtitle", { current: { revision: 7, row: null } }],
+      [
+        "set_current_subtitle",
+        { current: { revision: 7, row: 3, recognition, sequence: 1 } },
+      ],
+      [
+        "set_current_subtitle",
+        { current: { revision: 7, row: null, recognition: null, sequence: 2 } },
+      ],
     ]);
     await expect(
-      setCurrentSubtitle({ revision: 7, row: 0 }, asInvoke(invokeWith(false))),
+      setCurrentSubtitle(
+        { revision: 7, row: 0, recognition: null, sequence: 3 },
+        asInvoke(invokeWith(false)),
+      ),
     ).resolves.toEqual({ kind: "noWindow" });
     await expect(
-      setCurrentSubtitle({ revision: 7, row: 0 }, asInvoke(invokeWith(null))),
+      setCurrentSubtitle(
+        { revision: 7, row: 0, recognition: null, sequence: 3 },
+        asInvoke(invokeWith(null)),
+      ),
     ).resolves.toEqual({
       kind: "failed",
       failure: { code: "invalidResponse", detail: null },
@@ -168,7 +198,15 @@ describe("setCurrentSubtitle", () => {
 
 describe("readCurrentSubtitle", () => {
   it("reads the stored row, or null when there is none", async () => {
-    for (const current of [{ revision: 7, row: 3 }, { revision: 7, row: null }, null]) {
+    for (const current of [
+      { revision: 7, row: 3, recognition: null },
+      {
+        revision: 7,
+        row: null,
+        recognition: { name: "a.mp4", step: "starting", percent: null },
+      },
+      null,
+    ]) {
       await expect(readCurrentSubtitle(asInvoke(invokeWith(current)))).resolves.toEqual(
         { kind: "current", current },
       );

@@ -25,7 +25,6 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import {
-  readSubtitleList,
   startCurrentSubtitleListener,
   startSubtitleListListener,
 } from "@/features/speech/subtitlesWindow";
@@ -34,7 +33,10 @@ import { presentSubtitleEditFailure } from "./subtitleEditPresenter";
 import { createSubtitleFilesController } from "./subtitleFilesController";
 import { presentSubtitleFilesNotice } from "./subtitleFilesPresenter";
 import { SubtitleList } from "./SubtitleList";
+import { presentSubtitleRecognizeFailure } from "./subtitleRecognizePresenter";
 import { SubtitlesBar } from "./SubtitlesBar";
+import { presentSubtitlesContent } from "./subtitlesContentModel";
+import { SubtitlesGuide, SubtitlesRecognitionProgress } from "./SubtitlesGuide";
 import { SubtitlesNotice } from "./SubtitlesNotice";
 import {
   createSubtitlesWindowController,
@@ -180,8 +182,9 @@ function SubtitleRowMenu({
 }
 
 /**
- * The subtitle window (ADR 091): the bar with the import and the export (ADR 094), the notice of the
- * last one or of an edit that changed nothing (ADR 095), and the list, or a text in its place.
+ * The subtitle window (ADR 091): the bar with the recognition (ADR 111), the import and the export (ADR
+ * 094), the notice of the last one or of an edit that changed nothing (ADR 095), and the list. In the place
+ * of an empty list, it shows the guide or the recognition that runs (`presentSubtitlesContent`).
  * `SubtitlesWindowRoot` renders it as the whole page of the window that Rust builds with the label
  * `subtitles`. The window has the system title bar, so this view has no title and no close control. The
  * page has no part in the close of the window.
@@ -191,7 +194,8 @@ function SubtitleRowMenu({
  * and `startCurrentSubtitleListener`).
  *
  * After a menu, the question or the notice closes, an open field takes the focus, or else the list. With
- * no list, the first button of the bar that is enabled takes it. After the question, it does so only when
+ * no list, the button of the guide or the first button of the bar that is enabled takes it. After the
+ * question, it does so only when
  * the user started the import with the keyboard.
  */
 export function SubtitlesWindow() {
@@ -208,22 +212,29 @@ export function SubtitlesWindow() {
   const isRunning = useStore(files.store, (state) => state.isRunning);
   const filesNotice = useStore(files.store, (state) => state.notice);
   const editFailure = useStore(controller.store, (state) => state.editFailure);
-  // At most one of the two is there.
+  const recognizeFailure = useStore(
+    controller.store,
+    (state) => state.recognizeFailure,
+  );
+  // At most one of the three is there.
   const notice =
     editFailure !== null
       ? presentSubtitleEditFailure(editFailure)
-      : filesNotice !== null
-        ? presentSubtitleFilesNotice(filesNotice)
-        : null;
+      : recognizeFailure !== null
+        ? presentSubtitleRecognizeFailure(recognizeFailure)
+        : filesNotice !== null
+          ? presentSubtitleFilesNotice(filesNotice)
+          : null;
+  const recognition = useStore(controller.store, (state) => state.recognition);
   const rowCount = useSyncExternalStore(
     controller.viewport.subscribe,
     () => controller.viewport.getView().model.rowCount,
   );
-  // Before the first answer the window shows only the bar, so it does not say for a moment that
-  // there are no subtitles.
-  const content = phase !== "list" ? phase : rowCount > 0 ? "rows" : "empty";
+  const content = presentSubtitlesContent({ phase, rowCount, videos, recognition });
   const listRef = useRef<HTMLDivElement>(null);
   const fieldRef = useRef<HTMLTextAreaElement>(null);
+  const guideRef = useRef<HTMLButtonElement>(null);
+  const recognizeRef = useRef<HTMLButtonElement>(null);
   const importRef = useRef<HTMLButtonElement>(null);
   const exportRef = useRef<HTMLButtonElement>(null);
   /** The element that takes the focus when the element that has it goes away. */
@@ -232,9 +243,12 @@ export function SubtitlesWindow() {
       // The field takes no input during a save.
       (fieldRef.current?.readOnly === false ? fieldRef.current : null) ??
       listRef.current ??
-      [importRef.current, exportRef.current].find(
-        (button) => button !== null && !button.disabled,
-      ) ??
+      [
+        guideRef.current,
+        recognizeRef.current,
+        importRef.current,
+        exportRef.current,
+      ].find((button) => button !== null && !button.disabled) ??
       null,
     [],
   );
@@ -267,26 +281,20 @@ export function SubtitlesWindow() {
     () => listRef.current ?? (startedWithKeyboard.current ? focusTarget() : null),
     [focusTarget],
   );
+  // An element that had the focus can also go away with the content. The list takes the focus then.
   useEffect(() => {
     const active = document.activeElement;
     if (active === null || active === document.body || active.matches(":disabled")) {
       taskFocusTarget()?.focus({ preventScroll: true });
     }
-  }, [isRunning, taskFocusTarget]);
+  }, [isRunning, content.kind, taskFocusTarget]);
 
   useEffect(
     () =>
       startSubtitleListListener({
         onList: controller.showList,
-        read: async () => {
-          const result = await readSubtitleList();
-          if (result.kind === "failed") {
-            controller.readWithoutList("failed");
-          } else if (result.list === null) {
-            controller.readWithoutList("empty");
-          }
-          return result;
-        },
+        onNoList: controller.readWithoutList,
+        needsList: controller.needsList,
       }),
     [controller],
   );
@@ -346,6 +354,7 @@ export function SubtitlesWindow() {
       <SubtitlesBar
         controller={controller}
         files={files}
+        recognizeRef={recognizeRef}
         importRef={importRef}
         exportRef={exportRef}
         onMenuClosed={restoreFocus}
@@ -357,20 +366,34 @@ export function SubtitlesWindow() {
           onFocusLost={restoreFocus}
         />
       )}
-      {content === "rows" ? (
+      {content.kind === "rows" ? (
         <SubtitleList controller={controller} listRef={listRef} fieldRef={fieldRef} />
-      ) : null}
-      {content === "empty" || content === "unread" ? (
-        <p className="m-auto px-6 text-center text-sm text-balance text-muted-foreground">
-          {t(
-            content === "unread"
-              ? "subtitlesWindow.readFailed"
-              : videos.length === 0
-                ? "subtitlesWindow.empty.noVideo"
-                : "subtitlesWindow.empty.noSubtitles",
-          )}
-        </p>
-      ) : null}
+      ) : (
+        // In a low window with a notice, the content can be higher than the place for it.
+        <div className="relative flex min-h-0 flex-1 overflow-y-auto">
+          {content.kind === "text" ? (
+            <p className="m-auto px-6 text-center text-sm text-balance text-muted-foreground">
+              {t(content.key)}
+            </p>
+          ) : null}
+          {content.kind === "guide" ? (
+            <SubtitlesGuide
+              controller={controller}
+              files={files}
+              view={content}
+              buttonRef={guideRef}
+              onMenuClosed={restoreFocus}
+            />
+          ) : null}
+          {content.kind === "progress" ? (
+            <SubtitlesRecognitionProgress
+              controller={controller}
+              files={files}
+              recognition={content.recognition}
+            />
+          ) : null}
+        </div>
+      )}
       <SubtitleRowMenu
         controller={controller}
         isRunning={isRunning}

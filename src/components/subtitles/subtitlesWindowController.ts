@@ -1,6 +1,7 @@
 /**
  * The state of the subtitle window (ADR 091, "The subtitle window"): the list, the selection, the
- * current subtitle, the menu of a subtitle, the menus of the bar, and the field of a subtitle (ADR 095).
+ * current subtitle, the menu of a subtitle, the menus of the bar, the field of a subtitle (ADR 095), and
+ * the recognition that runs in the main window (ADR 111).
  *
  * The main window owns the subtitles and sends each list. This module keeps the selection, the field
  * and an open menu on the same cue when a new list comes.
@@ -8,10 +9,11 @@
  * # The requests
  *
  * The module asks the main window to go to a subtitle, to run the action of a key press, and to change
- * a subtitle. It also starts the import and the export of the bar, whose steps are in
- * `subtitleFilesController.ts`. Each of these goes through one queue (`subtitleRequestOrder.ts`). Each
- * one but the save of a field goes through the one function `request`, which saves an open field first.
- * A view calls only the methods of this module, so no request can go past the queue.
+ * a subtitle, and to open its Recognize Speech dialog. It also starts the import and the export of the
+ * bar, whose steps are in `subtitleFilesController.ts`. Each of these goes through one queue
+ * (`subtitleRequestOrder.ts`). Each one but the save of a field goes through the one function `request`,
+ * which saves an open field first. A view calls only the methods of this module, so no request can go past
+ * the queue.
  *
  * An edit, a deletion and the open of a field do nothing while an import or an export runs. The question
  * of an import is a part of that time. When the turn of a deletion comes in that time, the queue drops the
@@ -51,6 +53,10 @@
  * mark stays on the same cue until its row comes. A row number that its list does not have is no
  * current subtitle. `subtitleFollow.ts` decides when the list scrolls to the current row.
  *
+ * The same message has the recognition that runs. It applies to the list of its revision and to each newer
+ * one. So at the end of a recognition, the page shows the progress until the list with the new subtitles
+ * is there.
+ *
  * # The rows
  *
  * The rows on screen come from the view of `subtitleListViewport.ts`, which holds the model of the
@@ -77,12 +83,17 @@ import {
   type SubtitleExportRequest,
   type SubtitleJump,
   type SubtitleList,
+  type SubtitleRecognizeAnswer,
+  type SubtitleRecognizeBlock,
+  type SubtitleRecognizeRequest,
   type SubtitleVideo,
+  type SubtitlesRecognition,
   type SubtitlesShortcut,
   type SubtitlesWindowCallResult,
   type SubtitlesWindowFailure,
 } from "@/features/speech/subtitlesWindow";
 import { errorText } from "@/lib/errorText";
+import { withDeadline } from "@/lib/timers";
 import type { SubtitleFilesController } from "./subtitleFilesController";
 import { createSubtitleFollow } from "./subtitleFollow";
 import { LINE_HEIGHT, ROW_PADDING_Y } from "./subtitleItemLayout";
@@ -124,6 +135,14 @@ import {
  * come in this time.
  */
 export const LIST_WAIT_MS = 1000;
+
+/**
+ * The longest wait for the answer to a request for a recognition, in milliseconds. Rust gives the answer
+ * `noAnswer` after 10 seconds when the main window did not take the request. After a request that it took,
+ * the main window answers at once, so a longer wait means that the answer got lost. The later requests must
+ * not wait for it.
+ */
+export const RECOGNIZE_WAIT_MS = 15_000;
 
 /** The open menu of a subtitle. */
 export interface SubtitleMenu {
@@ -180,6 +199,19 @@ export type SubtitleEditFailure =
   /** The work of the main window failed. */
   | { readonly step: "work"; readonly detail: string | null };
 
+/** The reasons of a refused request for a recognition that the notice shows. */
+export type ShownRecognizeBlock = Exclude<SubtitleRecognizeBlock, "notRunning">;
+
+/** Why the main window did not open its Recognize Speech dialog (ADR 111). */
+export type SubtitleRecognizeFailure =
+  | { readonly step: "refused"; readonly reason: ShownRecognizeBlock }
+  /** The main window gave no answer that the page can read. */
+  | ({ readonly step: "request" } & SubtitlesWindowFailure)
+  /** The main window took the request, and its answer did not come in `RECOGNIZE_WAIT_MS`. */
+  | { readonly step: "wait" }
+  /** The work of the main window failed. */
+  | { readonly step: "work"; readonly detail: string | null };
+
 export interface SubtitlesWindowState {
   /**
    * `loading` until the first read ends, `list` while the window has a list, and `unread` after a
@@ -188,6 +220,11 @@ export interface SubtitlesWindowState {
   readonly phase: "loading" | "list" | "unread";
   /** The videos of the timeline, from the last list. Empty while the window has none. */
   readonly videos: readonly SubtitleVideo[];
+  /**
+   * The recognition that runs in the main window, or null with none. `unknown` before the first message of
+   * the main window.
+   */
+  readonly recognition: SubtitlesRecognition | "unknown" | null;
   /** The selected row, or null. */
   readonly selected: number | null;
   /** The row of the current subtitle, or null. */
@@ -196,15 +233,18 @@ export interface SubtitlesWindowState {
   readonly follows: boolean;
   /** The menu of a subtitle, or null while it is closed. */
   readonly menu: SubtitleMenu | null;
-  /** The open menu of the bar, or null. */
+  /** The open menu of the bar or of the guide, or null. */
   readonly barMenu: SubtitlesBarMenu | null;
   /** The field of a subtitle, or null while it is closed. */
   readonly field: SubtitleField | null;
   /**
    * Why the last edit or deletion changed nothing, or null. The notice of an import or an export is in
-   * the store of `subtitleFilesController.ts`. The page has one of the two at most.
+   * the store of `subtitleFilesController.ts`. The page has one of these two and of `recognizeFailure` at
+   * most.
    */
   readonly editFailure: SubtitleEditFailure | null;
+  /** Why the last request for a recognition opened no dialog, or null. */
+  readonly recognizeFailure: SubtitleRecognizeFailure | null;
 }
 
 /** What the controller calls. A test passes fakes. */
@@ -223,6 +263,10 @@ export interface SubtitlesWindowDependencies {
   readonly askEdit?: (
     request: SubtitleEditRequest,
   ) => Promise<AskMainWindowResult<SubtitleEditAnswer>>;
+  /** Asks the main window for its Recognize Speech dialog (`askMainWindow`). */
+  readonly askRecognize?: (
+    request: SubtitleRecognizeRequest,
+  ) => Promise<AskMainWindowResult<SubtitleRecognizeAnswer>>;
   readonly viewport?: SubtitleListViewport;
   /** Starts the timer of the wait after a move of the pointer, and of the wait of a jump. */
   readonly schedule?: ScheduleTimer;
@@ -233,8 +277,12 @@ export interface SubtitlesWindowController {
   readonly viewport: SubtitleListViewport;
   /** Shows a new list. The caller drops a list that is not newer than the one before it. */
   readonly showList: (list: SubtitleList) => void;
-  /** Marks the current row now, or when the list of its revision comes. */
+  /**
+   * Marks the current row and takes the recognition that runs, now or when the list of the revision comes.
+   */
   readonly showCurrent: (current: CurrentSubtitle) => void;
+  /** True while the page has no list, or has a message of the current row of a newer list. */
+  readonly needsList: () => boolean;
   /** The button Show Current Subtitle: scrolls to the current row, and follows from there. */
   readonly goToCurrent: () => void;
   /** Reports a move or a press of the pointer in the list, with its place in the window. */
@@ -281,18 +329,24 @@ export interface SubtitlesWindowController {
    * open of the field, it only closes the field. Nothing while no field is open, and during a save.
    */
   readonly saveField: () => void;
-  /** Opens or closes a menu of the bar. The open of one closes the other. */
+  /** Opens or closes a menu of the bar or of the guide. The open of one closes the other one. */
   readonly setBarMenu: (menu: SubtitlesBarMenu, isOpen: boolean) => void;
   /**
-   * Runs `action` for an item of the menu `menu` of the bar. Nothing while the menu is closed: its items
-   * stay on the page until it faded out, and a new list can put another item under the pointer.
+   * Runs `action` for an item of the menu `menu` of `setBarMenu`. Nothing while the menu is closed: its
+   * items stay on the page until it faded out, and a new list can put another item under the pointer.
    */
   readonly chooseFromBarMenu: (menu: SubtitlesBarMenu, action: () => void) => void;
+  /**
+   * Asks the main window for its Recognize Speech dialog, after the requests before it: for the video of
+   * `sourceId`, or with null on the recognition that runs. The main window decides by its own state, so the
+   * request is right also when that state changed after the click. Nothing while an import or an export runs.
+   */
+  readonly recognize: (sourceId: string | null) => void;
   /** Imports a file for `video`, after the requests before it (`SubtitleFilesController.importFor`). */
   readonly importFor: (video: Pick<SubtitleVideo, "sourceId" | "name">) => void;
   /** Exports what `request` names, after the requests before it (`SubtitleFilesController.exportAs`). */
   readonly exportAs: (request: SubtitleExportRequest) => void;
-  /** Closes the notice of an edit, of an import or of an export. */
+  /** Closes the notice, whatever it is about. */
   readonly closeNotice: () => void;
   /**
    * Acts on a key press while `focus` has the focus (`subtitlesKeyFocusOf`). Returns true when the
@@ -318,10 +372,11 @@ function areSameVideos(
   return (
     a.length === b.length &&
     a.every(
-      ({ sourceId, name, hasSubtitles }, index) =>
+      ({ sourceId, name, hasSubtitles, canRecognize }, index) =>
         sourceId === b[index].sourceId &&
         name === b[index].name &&
-        hasSubtitles === b[index].hasSubtitles,
+        hasSubtitles === b[index].hasSubtitles &&
+        canRecognize === b[index].canRecognize,
     )
   );
 }
@@ -333,12 +388,14 @@ export function createSubtitlesWindowController({
   jump: sendJump = (jump) => jumpToSubtitle(jump),
   runShortcut = (shortcut) => runSubtitlesShortcut(shortcut),
   askEdit = (request) => askMainWindow(request),
+  askRecognize = (request) => askMainWindow(request),
   viewport = createSubtitleListViewport(),
   schedule = defaultSchedule,
 }: SubtitlesWindowDependencies): SubtitlesWindowController {
   const store = createStore<SubtitlesWindowState>()(() => ({
     phase: "loading",
     videos: [],
+    recognition: "unknown",
     selected: null,
     current: null,
     follows: true,
@@ -346,11 +403,12 @@ export function createSubtitlesWindowController({
     barMenu: null,
     field: null,
     editFailure: null,
+    recognizeFailure: null,
   }));
 
   /** The number of the openings of a menu and of a field. */
   let openings = 0;
-  /** The last current row whose list did not come yet, or null. */
+  /** The last message of the current row whose list did not come yet, or null. */
   let waiting: CurrentSubtitle | null = null;
   /** The last place of the pointer in the list. */
   let pointer = { x: NaN, y: NaN };
@@ -547,12 +605,19 @@ export function createSubtitlesWindowController({
   /** Shows why an edit or a deletion changed nothing, in the place of each other notice. */
   const showFailure = (editFailure: SubtitleEditFailure): void => {
     files.closeNotice();
-    store.setState({ editFailure });
+    store.setState({ editFailure, recognizeFailure: null });
+  };
+
+  /** Shows why the main window opened no dialog, in the place of each other notice. */
+  const showRecognizeFailure = (recognizeFailure: SubtitleRecognizeFailure): void => {
+    files.closeNotice();
+    store.setState({ editFailure: null, recognizeFailure });
   };
 
   const clearFailure = (): void => {
-    if (store.getState().editFailure !== null) {
-      store.setState({ editFailure: null });
+    const { editFailure, recognizeFailure } = store.getState();
+    if (editFailure !== null || recognizeFailure !== null) {
+      store.setState({ editFailure: null, recognizeFailure: null });
     }
   };
 
@@ -754,6 +819,60 @@ export function createSubtitlesWindowController({
     });
   };
 
+  /** Shows the end of a request for a recognition. */
+  const takeRecognizeResult = (
+    result: AskMainWindowResult<SubtitleRecognizeAnswer>,
+  ): void => {
+    if (result.kind === "failed") {
+      showRecognizeFailure({ step: "request", ...result.failure });
+      return;
+    }
+    const { answer } = result;
+    switch (answer.kind) {
+      case "opened":
+        clearFailure();
+        break;
+      case "refused":
+        if (answer.reason === "notRunning") {
+          // The recognition ended just before the click. The next message of the main window takes the
+          // progress away.
+          clearFailure();
+        } else {
+          showRecognizeFailure({ step: "refused", reason: answer.reason });
+        }
+        break;
+      case "failed":
+        showRecognizeFailure({ step: "work", detail: answer.detail });
+        break;
+    }
+  };
+
+  /**
+   * Asks the main window for its Recognize Speech dialog. The later requests wait for the answer, for
+   * `RECOGNIZE_WAIT_MS` at most, so the page has one notice at most. They do not depend on the answer, so the
+   * promise always gives true.
+   */
+  const askRecognition = async (sourceId: string | null): Promise<boolean> => {
+    try {
+      const result =
+        await withDeadline<AskMainWindowResult<SubtitleRecognizeAnswer> | null>(
+          askRecognize({ kind: "recognize", sourceId }),
+          RECOGNIZE_WAIT_MS,
+          () => null,
+          schedule,
+        );
+      if (result === null) {
+        showRecognizeFailure({ step: "wait" });
+      } else {
+        takeRecognizeResult(result);
+      }
+    } catch (error) {
+      console.error("Failed to ask for a speech recognition:", error);
+      showRecognizeFailure({ step: "work", detail: errorText(error) });
+    }
+    return true;
+  };
+
   /** Goes to `cue` with a list that has each edit before it. */
   const requestJump = (cue: SubtitleCueName): void => {
     const send = (): void => {
@@ -850,8 +969,9 @@ export function createSubtitlesWindowController({
         deletions = deletions.filter((cue) => cue !== deleted);
       }
       if (waiting !== null && waiting.revision <= next.revision) {
-        const { revision, row } = waiting;
+        const { revision, row, recognition } = waiting;
         waiting = null;
+        store.setState({ recognition });
         if (revision === next.revision) {
           mark(row);
         }
@@ -869,12 +989,16 @@ export function createSubtitlesWindowController({
     },
     showCurrent: (message) => {
       const { revision } = model();
+      if (message.revision > revision) {
+        waiting = message;
+        return;
+      }
+      store.setState({ recognition: message.recognition });
       if (message.revision === revision) {
         mark(message.row === null ? null : rowOnScreen(message.row));
-      } else if (message.revision > revision) {
-        waiting = message;
       }
     },
+    needsList: () => store.getState().phase !== "list" || waiting !== null,
     goToCurrent: follow.show,
     pointerAt: (x, y, isPress) => {
       // A web view also reports a move when other rows come under a pointer that stands still.
@@ -978,6 +1102,13 @@ export function createSubtitlesWindowController({
       if (store.getState().barMenu === menu) {
         action();
       }
+    },
+    recognize: (sourceId) => {
+      if (isTaskRunning()) {
+        return;
+      }
+      // A task can have started while this request waited.
+      request(() => (isTaskRunning() ? null : askRecognition(sourceId)));
     },
     importFor: (video) => {
       request(() => {

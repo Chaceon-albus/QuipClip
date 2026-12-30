@@ -2,11 +2,12 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { SHORTCUT_ACTIONS } from "@/components/layout/shortcutBindings";
-import { encodeSubtitleList } from "./protocol";
+import { encodeCurrentSubtitle, encodeSubtitleList } from "./protocol";
 import {
   BACKEND_SUBTITLES_WINDOW_ERROR_CODES,
   MAX_SUBTITLE_ROWS,
   MAX_SUBTITLE_TEXT_CHARACTERS,
+  SUBTITLES_RECOGNITION_STEPS,
   SUBTITLES_SHORTCUT_ACTIONS,
   SUBTITLES_WINDOW_FAILURE_CODES,
 } from "./types";
@@ -32,10 +33,13 @@ function readRustEnum(name: string): string[] {
   return Array.from(variants, (match) => match[1][0].toLowerCase() + match[1].slice(1));
 }
 
-/** Reads the names of the fields of the Rust struct `name` of a list, in the camel case of the JSON. */
-function readRustFields(name: string): string[] {
+/** Reads the names of the fields of the Rust struct `name` of `file`, in the camel case of the JSON. */
+function readRustFields(
+  name: string,
+  file = "commands/subtitles_window/list.rs",
+): string[] {
   const body = new RegExp(`\\npub struct ${name} \\{\\n([\\s\\S]*?)\\n\\}\\n`).exec(
-    readRust("commands/subtitles_window/list.rs"),
+    readRust(file),
   );
   expect(body).not.toBeNull();
   return Array.from(body![1].matchAll(/^ {4}pub ([a-z_]+):/gm), (match) =>
@@ -68,6 +72,12 @@ describe("the types of the subtitle window (ADR 091)", () => {
     ]);
   });
 
+  it("names the steps of a recognition as the Rust enum does, in its order", () => {
+    expect(readRustEnum("SubtitlesRecognitionStep")).toEqual([
+      ...SUBTITLES_RECOGNITION_STEPS,
+    ]);
+  });
+
   it("names only actions of the key table of the main window", () => {
     // The main window runs the action by its name, so an unknown name would do nothing.
     const known: readonly string[] = SHORTCUT_ACTIONS;
@@ -82,11 +92,27 @@ describe("the types of the subtitle window (ADR 091)", () => {
       revision: 1,
       truncated: false,
       groups: [{ clipId: "a", subtitles: 1, videoName: null, rows: [] }],
-      videos: [{ sourceId: "a", name: "a.mp4", hasSubtitles: false }],
+      videos: [
+        { sourceId: "a", name: "a.mp4", hasSubtitles: false, canRecognize: true },
+      ],
     });
     expect(Object.keys(wire)).toEqual(readRustFields("SubtitleList"));
     expect(Object.keys(wire.groups[0])).toEqual(readRustFields("SubtitleGroup"));
     expect(Object.keys(wire.videos[0])).toEqual(readRustFields("SubtitleVideo"));
+  });
+
+  it("writes the fields of the current row that the Rust types have", () => {
+    const wire = encodeCurrentSubtitle({
+      revision: 1,
+      row: null,
+      recognition: { name: "a.mp4", step: "starting", percent: null },
+      sequence: 1,
+    });
+    const file = "commands/subtitles_window.rs";
+    expect(Object.keys(wire)).toEqual(readRustFields("CurrentSubtitle", file));
+    expect(Object.keys(wire.recognition ?? {})).toEqual(
+      readRustFields("SubtitlesRecognition", file),
+    );
   });
 
   it("has the limits that Rust checks", () => {

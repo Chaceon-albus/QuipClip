@@ -1,18 +1,20 @@
 /**
  * The side of the main window of the requests of the subtitle window (ADR 094, "The requests to the
- * main window"; ADR 095, "The change in the main window"): it takes each request, does its work, and
- * answers.
+ * main window"; ADR 095, "The change in the main window"; ADR 111, "The request `recognize`"): it takes
+ * each request, does its work, and answers.
  *
  * The rules:
  *
  * - Each request that the page took gets an answer, also when the work throws and when the request
- *   has another shape. The subtitle window waits for that answer with no limit of time. A take that
- *   failed gets an answer too, because Rust can have counted it.
- * - When the call of an answer fails, one more answer goes, and not a third one. For an import, an edit
- *   and the report of a file it is the same answer, because the change can be complete. The answer to an
- *   export can be large, so the second one is a short failure.
+ *   has another shape. The subtitle window waits for that answer with no limit of time, but for the one to
+ *   `recognize`. A take that failed gets an answer too, because Rust can have counted it.
+ * - When the call of an answer fails, one more answer goes, and not a third one. For each request but an
+ *   export it is the same answer, because the change can be complete. The answer to an export can be
+ *   large, so the second one is a short failure.
  * - A dialog, a menu or a file dialog of the main window does not stop an export or an import, as it
- *   stops a jump. It stops an edit, whose answer is then `busy` (`takesEdit`).
+ *   stops a jump. It stops an edit and the open of the Recognize Speech dialog, whose answer is then
+ *   `busy` (`takesEdit`). When that dialog itself is open for the same file with nothing over it, the
+ *   main window only comes forward.
  * - A recognition that runs stops an import and an edit of the subtitles of the same audio, with the
  *   answer `recognitionRuns` (ADR 110).
  * - Two requests have no order. Each one reads the stores at its own time.
@@ -29,8 +31,9 @@
  * during the first one and opened it again. No window gets the answer to the first one then, so it does
  * not take the place of the second one.
  *
- * An import and an edit run in one task from the first check to the store of the result, so nothing
- * changes between them. `handlers` has the work of each kind of request.
+ * An import and an edit run in one task from the first check to the store of the result, and the open of
+ * the Recognize Speech dialog runs in one task too. So nothing changes between their checks and their
+ * work. `handlers` has the work of each kind of request.
  *
  * All effects are injected, so the tests need no store and no Tauri shell.
  */
@@ -51,6 +54,9 @@ import type {
   SubtitleExportRequest,
   SubtitleImportAnswer,
   SubtitleImportRequest,
+  SubtitleRecognizeAnswer,
+  SubtitleRecognizeBlock,
+  SubtitleRecognizeRequest,
   SubtitlesAnswer,
   SubtitlesAnswers,
   SubtitlesExportedAnswer,
@@ -61,6 +67,11 @@ import type {
 } from "@/features/speech/subtitlesWindow";
 import { errorText } from "@/lib/errorText";
 import { importedSubtitlesOf, type SubtitledMedia } from "./importSubtitlesModel";
+import type {
+  RecognizeSpeechDialog,
+  RecognizeSpeechOutcome,
+  RecognizeSpeechTarget,
+} from "./recognizeSpeechDialogController";
 import {
   editedVideoRequest,
   exportedOriginalVideo,
@@ -73,6 +84,18 @@ import {
 export interface TimelineVideo {
   readonly media: SubtitledMedia;
   readonly override: AudioStreamOverride | undefined;
+}
+
+/** A file of the timeline that the Recognize Speech dialog can open for. */
+export interface RecognizableVideo {
+  readonly target: RecognizeSpeechTarget;
+  /** True when the file has an audio track that a recognition can read. */
+  readonly hasAudio: boolean;
+}
+
+/** True when the recognition gave subtitles, which the subtitle window lists. */
+function gaveSubtitles(outcome: RecognizeSpeechOutcome): boolean {
+  return outcome.kind === "finished" && outcome.cueCount > 0;
 }
 
 /** What `createSubtitlesWindowRequests` reads and calls. */
@@ -101,7 +124,7 @@ export interface SubtitlesWindowRequestsDependencies {
   readonly readClipVideo: (clipId: string) => TimelineVideo | null;
   /**
    * True while the page takes an edit (ADR 095, "When the main window takes an edit"). Undo of an
-   * edit must work at each such time.
+   * edit must work at each such time. The Recognize Speech dialog opens at the same times (ADR 111).
    */
   readonly takesEdit: () => boolean;
   /**
@@ -112,6 +135,17 @@ export interface SubtitlesWindowRequestsDependencies {
   readonly sendList: () => number;
   /** The key of the audio that a recognition reads now, or null (`recognizedAudioNow`). */
   readonly readRecognizedAudio: () => string | null;
+  /**
+   * True while nothing is over the open Recognize Speech dialog: no other dialog, no menu and no file
+   * dialog, and no quit that runs.
+   */
+  readonly isRecognizeSpeechOnTop: () => boolean;
+  /** The Recognize Speech dialog of the page. */
+  readonly recognizeSpeech: Pick<RecognizeSpeechDialog, "store" | "open" | "show">;
+  /** The file of a source now, or null when no clip on the timeline has the source. */
+  readonly readRecognizable: (sourceId: string) => RecognizableVideo | null;
+  /** Brings the main window forward, and gives it the focus. */
+  readonly bringForward: () => void;
   /** The results of the page. */
   readonly results: RecognitionResultStore;
 }
@@ -159,6 +193,10 @@ export function createSubtitlesWindowRequests({
   takesEdit,
   sendList,
   readRecognizedAudio,
+  isRecognizeSpeechOnTop,
+  recognizeSpeech,
+  readRecognizable,
+  bringForward,
   results,
 }: SubtitlesWindowRequestsDependencies): SubtitlesWindowRequests {
   /** The number of the export that started last. */
@@ -318,12 +356,68 @@ export function createSubtitlesWindowRequests({
     }
   };
 
+  /**
+   * Opens the Recognize Speech dialog for the source, or on the recognition that runs. Gives the reason
+   * when it does not, or null when the dialog is open.
+   */
+  const openRecognition = (sourceId: string | null): SubtitleRecognizeBlock | null => {
+    const { open, phase, target } = recognizeSpeech.store.getState();
+    const isRunning = phase.kind === "running" || phase.kind === "canceling";
+    if (open) {
+      if (!isRecognizeSpeechOnTop()) {
+        return "busy";
+      }
+      if (sourceId === null && phase.kind === "idle") {
+        return "notRunning";
+      }
+      return isRunning || sourceId === null || sourceId === target?.sourceId
+        ? null
+        : "busy";
+    }
+    if (!takesEdit()) {
+      return "busy";
+    }
+    if (isRunning || (sourceId === null && phase.kind === "ended")) {
+      recognizeSpeech.show();
+      return null;
+    }
+    if (sourceId === null) {
+      return "notRunning";
+    }
+    const video = readRecognizable(sourceId);
+    if (video === null) {
+      return "notOnTimeline";
+    }
+    if (!video.hasAudio) {
+      return "noAudio";
+    }
+    if (phase.kind === "ended" && !gaveSubtitles(phase.outcome)) {
+      // A new setup would drop the outcome, and the subtitle window does not say why it has no subtitles.
+      recognizeSpeech.show();
+      return null;
+    }
+    recognizeSpeech.open(video.target);
+    return null;
+  };
+
+  const recognize = ({
+    sourceId,
+  }: SubtitleRecognizeRequest): SubtitleRecognizeAnswer => {
+    const reason = openRecognition(sourceId);
+    if (reason !== null) {
+      return { kind: "refused", reason };
+    }
+    bringForward();
+    return { kind: "opened" };
+  };
+
   /** The work of each kind of request. */
   const handlers: Handlers = {
     export: { answer: exportSubtitles, secondAnswer: "short" },
     exported: { answer: noteExported, secondAnswer: "same" },
     import: { answer: importSubtitles, secondAnswer: "same" },
     edit: { answer: changeSubtitle, secondAnswer: "same" },
+    recognize: { answer: recognize, secondAnswer: "same" },
   };
 
   const answerTo = async (request: SubtitlesRequest): Promise<SubtitlesAnswer> => {

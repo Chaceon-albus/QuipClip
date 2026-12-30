@@ -1,8 +1,8 @@
 /**
  * The list of the subtitle window (ADR 091, "The list"): the clips of the timeline that have a
  * result with a cue, in the order of the timeline, and the rows of each clip. The list also names
- * each video of the timeline, also a video with no subtitle, for the import and the export of the
- * window (ADR 094).
+ * each video of the timeline, also a video with no subtitle, for the import, the export and the
+ * recognition of the window (ADR 094, ADR 111).
  *
  * - `subtitleListFactsOf` reads the facts that decide the list. `sameSubtitleListFacts` compares
  *   two of them, so the main window sends a list only after a change that the list shows, or after
@@ -28,7 +28,10 @@
  * The module has no React, DOM or store dependency.
  */
 
-import type { AudioStreamOverride } from "@/features/media/audioStream";
+import {
+  effectiveAudioStreamOf,
+  type AudioStreamOverride,
+} from "@/features/media/audioStream";
 import type { ImportMediaResult } from "@/features/media/types";
 import { numberOfSubtitles } from "@/features/speech/result/number";
 import { resultOfSource } from "@/features/speech/result/result";
@@ -104,9 +107,16 @@ export function subtitleListFactsOf(
   // The result of each video that has a cue, by source ID.
   const subtitles = new Map<string, SpeechRecognitionResult>();
   const names = new Map<string, string>();
+  // The videos that have an audio track, as the item Recognize Speech… of a clip needs one.
+  const withAudio = new Set<string>();
   for (const [sourceId, label] of videoLabelsOf({ clips, sources })) {
     names.set(sourceId, videoLabelText(label, translate));
-    const result = resultOfSource(results, sources[sourceId], audioOverrides[sourceId]);
+    const media = sources[sourceId];
+    const override = audioOverrides[sourceId];
+    if (effectiveAudioStreamOf(media.probe, override) !== null) {
+      withAudio.add(sourceId);
+    }
+    const result = resultOfSource(results, media, override);
     if (result !== null && result.cues.length > 0) {
       subtitles.set(sourceId, result);
     }
@@ -117,6 +127,7 @@ export function subtitleListFactsOf(
       sourceId,
       name,
       hasSubtitles: subtitles.has(sourceId),
+      canRecognize: withAudio.has(sourceId),
     })),
     clips: clips.flatMap(({ id, sourceId }): SubtitleClipFacts[] => {
       const media = sources[sourceId];
@@ -182,7 +193,8 @@ export function sameSubtitleListFacts(
         other !== undefined &&
         video.sourceId === other.sourceId &&
         video.name === other.name &&
-        video.hasSubtitles === other.hasSubtitles
+        video.hasSubtitles === other.hasSubtitles &&
+        video.canRecognize === other.canRecognize
       );
     })
   );

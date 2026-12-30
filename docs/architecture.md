@@ -133,6 +133,7 @@ document summarizes them and shows how the parts fit together.
 | [`108-show-the-right-pts-at-the-first-seek-behind-a-playback.md`](../.agents/decisions/108-show-the-right-pts-at-the-first-seek-behind-a-playback.md)                   | On macOS, the first seek behind a playback of an MP4 gives the right mark                  |
 | [`109-open-audio-files-in-projects-of-their-own.md`](../.agents/decisions/109-open-audio-files-in-projects-of-their-own.md)                                             | A project can have audio files in place of videos, with steps of 10 ms and its own player  |
 | [`110-let-a-recognition-run-behind-the-editor.md`](../.agents/decisions/110-let-a-recognition-run-behind-the-editor.md)                                                 | A recognition of speech continues while its dialog is closed, and the status bar shows it  |
+| [`111-offer-a-recognition-in-the-subtitle-window.md`](../.agents/decisions/111-offer-a-recognition-in-the-subtitle-window.md)                                           | The subtitle window opens the Recognize Speech dialog, and shows a recognition that runs   |
 
 ## Shape
 
@@ -876,7 +877,8 @@ The results have three uses:
   lists the subtitles of the timeline. A row goes to its time in the preview. The list marks the
   subtitle at the playhead and follows it. The user can change the text of a subtitle there, and delete
   a subtitle. The window also imports a subtitle file for a video, and exports the two forms of Save
-  Subtitles. It can export Original file as JSON.
+  Subtitles. It can export Original file as JSON. It can also open the Recognize Speech dialog of the
+  main window. While the timeline has a clip and no subtitle, it shows the recognition that runs (ADR 111).
 
 The subtitle window follows the rules of the Settings window (ADR 038), and ADR 091 lists the
 differences. It stays above the main window. On macOS, Rust sets its level from the focus. On
@@ -885,11 +887,15 @@ Windows, the main window owns it, and Windows keeps it there (ADR 092).
 Only the main window holds the results. It sends the complete list with a revision, and sends a
 new list after a change. Rust keeps the newest list, and the page of the subtitle window reads it.
 The main window also decides which row is current, and sends its number with the revision of the
-list. Rust keeps that beside the list. A jump sends the revision and the number of a row back, and
-the main window accepts it only for its last list. The page of the subtitle window takes the keys
-of the list itself, and its button takes Enter and Space while it has the focus. A text field takes
-each key press while the user types in it (ADR 095). The page matches each other key press against
-the key table, and sends the actions that ADR 091 names to the main window.
+list. Rust keeps that beside the list. The same message has the recognition that runs, with its step
+and its percent (ADR 111). A timer sends a message again after its failure, and the page also looks for
+a new value every 5 seconds.
+
+A jump sends the revision and the number of a row back, and the main window accepts it only for its
+last list. The page of the subtitle window takes the keys of the list itself, and its button takes
+Enter and Space while it has the focus. A text field takes each key press while the user types in it
+(ADR 095). The page matches each other key press against the key table, and sends the actions that ADR
+091 names to the main window.
 
 An import and an export need an answer from the main window (ADR 094). The page asks with the command
 `ask_main_window`, and Rust sends the number of the request to the main window. The main window takes
@@ -905,6 +911,9 @@ The edit and the deletion of a subtitle are requests too (ADR 095). The main win
 result in the place of the old one, as one step of the undo history of the timeline. So Undo and Redo
 go through the edits of the segments and of the subtitles in their order. While an edit runs, each
 later request of the page waits for its answer.
+
+The open of the Recognize Speech dialog is a request too (ADR 111). The main window opens the dialog and
+comes forward, or it refuses the request with a reason, for example while another dialog is open.
 
 The main window also keeps the state of each subtitle that an export covered: its text, or that the
 user deleted it. It compares a result with these states, and with the texts that the recognition or
@@ -936,6 +945,8 @@ holds the side of the main window of the subtitle window: the list, the messages
 answers to the requests (`subtitlesWindowRequests.ts`). The page of the subtitle window is in
 `src/components/subtitles/`. There, `subtitleFollow.ts` decides when the list scrolls to the current
 subtitle, and `subtitleFilesController.ts` has the steps of an import and of an export.
+`subtitlesContentModel.ts` decides what the window shows in the place of an empty list, and
+`SubtitlesGuide.tsx` draws it.
 `subtitleRequestOrder.ts` keeps the order of the requests, and `SubtitleTextField.tsx` is the field
 for the text of a subtitle.
 

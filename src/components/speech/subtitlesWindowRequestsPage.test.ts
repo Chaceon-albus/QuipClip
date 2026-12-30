@@ -26,6 +26,7 @@ import type {
   SubtitlesToReplace,
 } from "@/features/speech/subtitlesWindow";
 import { timelineStore } from "@/features/timeline/store";
+import { TEST_LINUX, TEST_MACOS } from "@/lib/platformTestSupport";
 import { trackSystemFileDialog } from "@/lib/systemFileDialog";
 import {
   recognizeSpeechDialogStore,
@@ -47,6 +48,8 @@ import { readSubtitleListFacts } from "./subtitlesWindowPage";
 import { subtitleGroupsOf } from "./subtitlesWindowList";
 import {
   readClipVideo,
+  isRecognizeSpeechOnTop,
+  readRecognizableVideo,
   readTimelineVideo,
   subtitlesWindowRequests,
 } from "./subtitlesWindowRequestsPage";
@@ -122,6 +125,109 @@ describe("readTimelineVideo", () => {
     expect(readTimelineVideo("C")).toBeNull();
     expect(readClipVideo("a1")).toBeNull();
     expect(readClipVideo("b1")).toEqual({ media: B, override: undefined });
+  });
+});
+
+describe("the Recognize Speech dialog for the subtitle window (ADR 111)", () => {
+  const recognize = async (sourceId: string | null): Promise<unknown> => {
+    const { answers } = await serve({ kind: "recognize", sourceId });
+    expect(answers).toHaveLength(1);
+    return (answers[0] as { answer: unknown }).answer;
+  };
+  const BUSY = { kind: "refused", reason: "busy" };
+
+  beforeEach(() => {
+    vi.stubGlobal("navigator", { userAgent: TEST_MACOS.userAgent });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    recognizeSpeechDialogStore.setState({ target: null });
+  });
+
+  it("is for the first clip of the file, and needs an audio track as the menu of the clip does", () => {
+    const [a1, b1] = TWO_CLIPS;
+    const loaded = timelineStore
+      .getState()
+      .loadSequence(
+        [a1, b1, { ...b1, id: "b2" }],
+        [testSource("A"), testSource("B")],
+        [],
+      );
+    expect(loaded.ok).toBe(true);
+    expect(readRecognizableVideo("B")).toEqual({
+      target: { sourceId: "B", clipId: "b1", name: B.fileName },
+      hasAudio: true,
+    });
+    mediaStore.setState({
+      sources: { A, B: { ...B, probe: { ...B.probe, audio: null } } },
+    });
+    expect(readRecognizableVideo("B")?.hasAudio).toBe(false);
+    vi.stubGlobal("navigator", { userAgent: TEST_LINUX.userAgent });
+    expect(readRecognizableVideo("A")?.hasAudio).toBe(false);
+    timelineStore.getState().removeClip(0);
+    expect(readRecognizableVideo("A")).toBeNull();
+    expect(readRecognizableVideo("C")).toBeNull();
+  });
+
+  it("opens for the file, and a second request for it finds it open", async () => {
+    expect(await recognize("B")).toEqual({ kind: "opened" });
+    const opened = recognizeSpeechDialogStore.getState();
+    expect(opened).toMatchObject({
+      open: true,
+      phase: { kind: "idle" },
+      target: { sourceId: "B", clipId: "b1", name: B.fileName },
+    });
+    expect(await recognize("B")).toEqual({ kind: "opened" });
+    expect(await recognize("A")).toEqual(BUSY);
+    expect(recognizeSpeechDialogStore.getState()).toBe(opened);
+  });
+
+  it("does not open while a menu is open, or from the start to the end of a flow of the quit guard", async () => {
+    const menu = nativeContextMenuState.open();
+    expect(await recognize("B")).toEqual(BUSY);
+    menu.close();
+    // The timeline has segments, so Clear Timeline asks.
+    quitGuard.requestClear();
+    expect(await recognize("B")).toEqual(BUSY);
+    quitGuard.cancel();
+    expect(recognizeSpeechDialogStore.getState().open).toBe(false);
+    expect(await recognize("B")).toEqual({ kind: "opened" });
+  });
+});
+
+describe("isRecognizeSpeechOnTop", () => {
+  /** The number of the dialogs and menus that the document has, with the open Recognize Speech dialog. */
+  const setLayers = (length: number) => {
+    vi.stubGlobal("document", { querySelectorAll: () => ({ length }) });
+  };
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("is true for the dialog alone, and false with another dialog or a menu over it", async () => {
+    setLayers(1);
+    expect(isRecognizeSpeechOnTop()).toBe(true);
+    setLayers(2);
+    expect(isRecognizeSpeechOnTop()).toBe(false);
+    setLayers(1);
+    const menu = nativeContextMenuState.open();
+    expect(isRecognizeSpeechOnTop()).toBe(false);
+    menu.close();
+    const dialog = trackSystemFileDialog(() => {
+      expect(isRecognizeSpeechOnTop()).toBe(false);
+      return Promise.resolve();
+    });
+    await dialog;
+    expect(isRecognizeSpeechOnTop()).toBe(true);
+  });
+
+  it("is false during a flow of the quit guard, also in a step with no dialog", () => {
+    setLayers(1);
+    const canOpen = vi.spyOn(quitGuard, "canOpen").mockReturnValue(false);
+    expect(isRecognizeSpeechOnTop()).toBe(false);
+    canOpen.mockRestore();
+    expect(isRecognizeSpeechOnTop()).toBe(true);
   });
 });
 

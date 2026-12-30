@@ -1510,6 +1510,7 @@ export const zhCN: TranslationCatalog = {
     delete: "删除",
     textField: "{{time}} 处字幕的文字",
     showCurrent: "显示当前字幕",
+    recognize: "识别语音…",
     import: "导入…",
     export: "导出",
     exportMenu: {
@@ -1519,7 +1520,18 @@ export const zhCN: TranslationCatalog = {
     },
     empty: {
       noVideo: "时间轴上没有素材。请先打开文件。",
-      noSubtitles: "暂无字幕。请导入字幕文件，或在时间轴的素材菜单中选择“识别语音…”。",
+    },
+    guide: {
+      title: "暂无字幕",
+      recognize: "识别素材中的语音可自动生成字幕，也可以导入已有的字幕文件。",
+      noAudio: "时间轴上的文件没有音频，因此无法识别语音。可以导入已有的字幕文件。",
+    },
+    recognition: {
+      starting: "正在启动语音识别",
+      checkingAudio: "正在检查音频",
+      recognizing: "正在识别语音",
+      canceling: "正在取消语音识别",
+      show: "显示识别窗口",
     },
     // Chinese selects the `other` plural category for every count, so it has no `_one` form.
     replace: {
@@ -1597,6 +1609,12 @@ export const zhCN: TranslationCatalog = {
     busy: "主窗口现在无法修改字幕。请关闭其中打开的对话框或菜单，然后重试。",
     recognitionRuns:
       "未修改字幕，因为正在识别此文件的语音，识别结果将替换这些字幕。要修改字幕，请先取消识别，然后重试。",
+  },
+  subtitleRecognizeError: {
+    title: "无法打开语音识别",
+    unconfirmed: "无法确认语音识别是否已打开",
+    busy: "主窗口现在无法打开语音识别。请关闭其中打开的对话框或菜单，然后重试。",
+    noAudio: "此文件没有可用的音轨，因此无法识别语音。",
   },
   pieceStartsError: {
     invalidRequest: "计算成片时间的请求无效。",

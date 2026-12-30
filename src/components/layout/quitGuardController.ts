@@ -441,7 +441,7 @@ export async function bringWindowForward(
  * Brings the current window forward (`bringWindowForward`). The missing Tauri shell of a test
  * changes nothing.
  */
-function focusCurrentWindow(): void {
+export function focusCurrentWindow(): void {
   let current: Window;
   try {
     current = getCurrentWindow();
