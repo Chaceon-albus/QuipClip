@@ -13,12 +13,14 @@ use crate::speech::model::completion::write_completion;
 use crate::speech::model::lock::LockError;
 use crate::speech::model::test_support::{model, MODEL_BYTES, VAD_BYTES};
 use crate::speech::model::ModelPaths;
-use crate::speech::recognition::job::{EndStatus, Recognized};
+use crate::speech::recognition::job::{EndStatus, PreparingStep, Recognized};
 use crate::time::Pts;
 use std::fs;
 use std::sync::mpsc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+mod copies;
 
 /// A request for one second of the source `path`, with a preset whose gain is -1.0 dB.
 fn request_of(path: &Path, engine: Engine) -> StartRecognitionRequest {
@@ -502,6 +504,7 @@ fn prepare(
     prepare_recognition_with(
         AudioPreparation {
             scope: request.plan_scope(),
+            copy_audio: None,
             app_data_directory: &directory.path,
             cache_directory: &directory.path.join("cache"),
             cancel: &AtomicBool::new(false),
@@ -568,6 +571,7 @@ fn a_recognition_sends_the_check_of_the_audio_in_seconds() {
     let prepared = prepare_and_report(&handle, &sink, each_report(), check_in_two_steps);
     assert!(prepared.is_ok(), "{prepared:?}");
     let preparing = |done_seconds| Preparing {
+        step: PreparingStep::CheckingAudio,
         done_seconds,
         total_seconds: 10.0,
     };
@@ -774,6 +778,7 @@ fn a_source_preset_checks_the_count_of_the_plan_and_fails_a_wav_of_another_count
     let prepared = prepare_recognition_with(
         AudioPreparation {
             scope: request.plan_scope(),
+            copy_audio: None,
             app_data_directory: &directory.path,
             cache_directory: &directory.path.join("cache"),
             cancel: &AtomicBool::new(false),
@@ -994,7 +999,8 @@ fn a_plan_that_the_starts_cannot_represent_is_an_invalid_segment() {
 /// preparation, FFmpeg and the real workers. It needs:
 ///
 /// - `QUIPCLIP_FFMPEG`: an `ffmpeg` with an `ffprobe` beside it;
-/// - `QUIPCLIP_SPEECH_MEDIA`: a file with video and speech, at least 70 s long;
+/// - `QUIPCLIP_SPEECH_MEDIA`: a file with video and speech, at least 70 s long, whose audio a copy keeps
+///   (ADR 112), such as an MP4 with AAC;
 /// - `QUIPCLIP_SPEECH_APP`: the executable of QuipClip, for the transcribe worker;
 /// - `QUIPCLIP_SPEECH_MODELS`: a folder with the model and the VAD of Fun-ASR-Nano;
 /// - `QUIPCLIP_SPEECH_APPLE`: the Apple worker (optional; without it, no Apple recognition);
@@ -1077,6 +1083,7 @@ fn a_real_recognition_with_each_engine() {
         let prepared = prepare_recognition_with(
             AudioPreparation {
                 scope: request.plan_scope(),
+                copy_audio: Some(&|request| audio_copy::copy_audio(request, &handle)),
                 app_data_directory: &directory.path.join("app"),
                 cache_directory: &directory.path.join("cache"),
                 cancel: &AtomicBool::new(false),
@@ -1097,6 +1104,9 @@ fn a_real_recognition_with_each_engine() {
             ffmpeg::probe_audio_sample_rate_at,
             ffmpeg::probe_audio_gaps,
         );
+        println!("{name}: prepared in {:.2?}", started.elapsed());
+        // The recognition reads the copy of the audio (ADR 112).
+        assert_eq!(prepared.as_ref().unwrap().copies.len(), 1);
         let held = held();
         let end = finish_recognition(&handle, prepared, count, worker, &held, &sink, job::run);
         let elapsed = started.elapsed();

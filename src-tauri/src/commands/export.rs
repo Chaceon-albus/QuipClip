@@ -73,6 +73,7 @@
 
 use crate::app_cache;
 use crate::app_cache::work::{remove_stale_work_directories, WorkDirectory, EXPORT_WORK_DIRECTORY};
+use crate::ffmpeg::audio_copy::{self, AudioCopy, CopyFailure, CopyRequest, Reached};
 use crate::ffmpeg::export::faults::{has_fault, Fault};
 use crate::ffmpeg::export::flv_input::{
     locate_flv_input, FlvInput, FlvInputFallback, FlvInputRequest, InputSlice, LocatedFlvInput,
@@ -88,6 +89,7 @@ use crate::ffmpeg::export::new_graph::{
     self, end_at_the_out, inputs_behind_ended_inputs, keeps_the_colors, new_graphs_in,
     pictures_in_front, NewGraph, NewGraphQuestion, PICTURES_AHEAD, PICTURES_OF_A_SHORT_INPUT,
 };
+use crate::ffmpeg::export::plan::source_path_is_valid;
 use crate::ffmpeg::export::{
     assign_inputs, build_arguments, build_audio_arguments, build_audio_graph, build_copy_arguments,
     build_plan, check_command_line, encoder_graph, front_graphs, input_seek_seconds, inspect_path,
@@ -102,9 +104,9 @@ use crate::ffmpeg::export::{
 use crate::ffmpeg::pictures::{colors_change_inside, ColorRun, PictureRun, Pictures, ReadTime};
 use crate::ffmpeg::preview::PreviewWindows;
 use crate::ffmpeg::{
-    self, AudioCheck, AudioCheckProgress, AudioFrames, AudioGapRead, AudioProbe, CheckedRanges,
-    FfmpegPaths, FirstAudioPacket, LocateError, MediaProbe, OutputAudioProbe, ProbeError,
-    SourceCheck,
+    self, AudioCheck, AudioCheckProgress, AudioFrames, AudioGapRead, AudioProbe, AudioReadStep,
+    CheckedRanges, FfmpegPaths, FirstAudioPacket, LocateError, MediaProbe, OutputAudioProbe,
+    ProbeError, SourceCheck,
 };
 use crate::flv::cache::Revision;
 use crate::flv::growth::{self, Verdict};
@@ -894,11 +896,33 @@ pub(super) struct PlanPreparation<'a> {
     /// ADR 101): for an export, and for the read of its output size (ADR 104). A measurement of the
     /// loudness and a recognition write no picture, so they do not wait for that read.
     pub(super) reads_pictures: bool,
+    /// Copies the audio of each source that allows it into the work directory, for a recognition of
+    /// speech (ADR 112). `None` for each other job, which reads the sources themselves.
+    pub(super) copy_audio: Option<&'a AudioCopier<'a>>,
     pub(super) app_data_directory: &'a Path,
     pub(super) cache_directory: &'a Path,
     pub(super) cancel: &'a AtomicBool,
     pub(super) preview_windows: &'a PreviewWindows,
     pub(super) stage: &'a PreparationStageCell,
+}
+
+/// Makes the copy of the audio of one source: [`audio_copy::copy_audio`], or a function of a test.
+pub(super) type AudioCopier<'a> =
+    dyn Fn(&CopyRequest<'_>) -> Result<AudioCopy, CopyFailure> + Sync + 'a;
+
+/// A source whose audio the job reads from a copy in its work directory (ADR 112).
+#[derive(Debug)]
+pub(super) struct CopiedSource {
+    /// The path in the request.
+    pub(super) path: String,
+    /// See [`ExportSourceWire::expected_revision`].
+    pub(super) expected_revision: Option<ExpectedSourceRevisionWire>,
+    /// The probe of the source itself.
+    pub(super) probe: MediaProbe,
+    /// The copy of its audio.
+    pub(super) copy: PathBuf,
+    /// The absolute index of the audio stream in the copy.
+    pub(super) copy_stream: u32,
 }
 
 /// What [`prepare_plan_with`] gives: the plan and what each later step of preparation reads.
@@ -919,8 +943,10 @@ pub(super) struct PreparedPlan {
     probes: Vec<MediaProbe>,
     /// The located `ffmpeg` and `ffprobe`.
     pub(super) executables: FfmpegPaths,
-    /// The work directory (ADR 055). It holds the FLV heads of the plan, and it removes itself
-    /// when it drops.
+    /// The sources whose audio the plan reads from a copy in [`Self::work`].
+    pub(super) copies: Vec<CopiedSource>,
+    /// The work directory (ADR 055). It holds the FLV heads of the plan and the copies of the audio,
+    /// and it removes itself when it drops.
     pub(super) work: WorkDirectory,
 }
 
@@ -932,7 +958,8 @@ pub(super) struct PreparedPlan {
 /// 2. A first pass over the sources, in the order of their first piece: the revision check, the
 ///    re-probe, and the two reads of [`correct_audio_probe`].
 /// 3. The assignment of the inputs ([`assign_inputs`]), which needs the time base of each source
-///    from its re-probe.
+///    from its re-probe. For a recognition of speech, the copy of the audio of each source follows
+///    ([`copy_audio_of_sources`], ADR 112), and the later steps read the copy.
 /// 4. A second pass over the sources: the FLV input of each source ([`flv_input_for`]).
 /// 5. The ranges that the read of the audio gaps of each source reads ([`gap_ranges`]), which need
 ///    to know which source has an FLV input. They give `stage` the total of the check of the audio
@@ -993,6 +1020,7 @@ where
         scope,
         destination,
         reads_pictures,
+        copy_audio,
         app_data_directory,
         cache_directory,
         cancel,
@@ -1027,7 +1055,7 @@ where
     // of the audio of each source, near its inputs (ADR 055, ADR 098). The fourth one reads where
     // the picture format of each source changes (ADR 101). `run_export_job` multiplies
     // the time limit of preparation by the number of sources (ADR 050).
-    let probed = probe_sources(
+    let mut probed = probe_sources(
         scope,
         &resolved,
         &executables.ffprobe,
@@ -1052,6 +1080,22 @@ where
         .map(|index| pieces_of_inputs(&inputs, &resolved.pieces, index))
         .collect();
 
+    // ADR 112: from here on, the path and the probe of a copied source are those of its copy.
+    let copies = match copy_audio {
+        Some(copy) => copy_audio_of_sources(
+            copy,
+            &executables,
+            &resolved,
+            &source_inputs,
+            &mut probed,
+            &work,
+            cancel,
+            stage,
+        )?,
+        None => Vec::new(),
+    };
+    let is_copied = |source: &Path| copies.iter().any(|copied| copied.copy == source);
+
     let writes_pictures = reads_pictures && scope.streams.writes_video();
     // The first read that needs the answer asks for it, and all later ones take it.
     let answer = std::cell::OnceCell::new();
@@ -1068,6 +1112,11 @@ where
         // spend tens of seconds.
         if canceled() {
             return Err(ExportCommandError::new(ExportErrorCode::Canceled));
+        }
+        // The copy of an FLV holds no keyframe, and none of its inputs needs a seek (ADR 112).
+        if is_copied(source) {
+            flv_inputs.push(None);
+            continue;
         }
         // ADR 046: an FLV source opens each input as a head and a slice from a keyframe, so the
         // reads of the export, the read of the audio gaps included, do not read it from its start.
@@ -1213,7 +1262,126 @@ where
         across_colors,
         probes: probed.probes,
         executables,
+        copies,
         work,
+    })
+}
+
+/// Copy the audio of each source that allows it into `work` (ADR 112), and put the path and the probe of
+/// the copy in the place of those of the source in `probed`. The answer names the copied sources.
+///
+/// A source without a copy keeps its place in `probed`, and the job reads it as each other job does. So a
+/// copy that fails never fails the job, and the reason goes to the log. A cancel ends the job as canceled.
+///
+/// The clock of `stage` runs during a copy, so the limit of preparation does not count it. The copy has the
+/// time of a read of the audio gaps ([`LongReadClock::limit`]), and that time starts again each time the
+/// copy gets further.
+///
+/// The later steps write their files into `work` too. A file of [`WORK_RESERVE_BYTES`] keeps their space while
+/// the copies run, so copies that fill the disk do not fail these steps.
+#[allow(clippy::too_many_arguments)]
+fn copy_audio_of_sources(
+    copy: &AudioCopier<'_>,
+    executables: &FfmpegPaths,
+    resolved: &ResolvedRequest<'_>,
+    source_inputs: &[Vec<Vec<SegmentBoundary>>],
+    probed: &mut ProbedSources,
+    work: &WorkDirectory,
+    cancel: &AtomicBool,
+    stage: &PreparationStageCell,
+) -> Result<Vec<CopiedSource>, ExportCommandError> {
+    let canceled = || cancel.load(Ordering::SeqCst);
+    let mut copies = Vec::new();
+    let mut has_reserve = false;
+    for (index, wire) in resolved.sources.iter().enumerate() {
+        let (source, probe) = (&probed.paths[index], &probed.probes[index]);
+        if !audio_copy::can_copy(probe) || copy_needs_a_seek(probe, &source_inputs[index]) {
+            continue;
+        }
+        // The plan refuses such a path, and it does not see the path of a copied source.
+        if !source_path_is_valid(source) {
+            continue;
+        }
+        if canceled() {
+            return Err(ExportCommandError::new(ExportErrorCode::Canceled));
+        }
+        stage.enter_for(PreparationStage::AudioCopy, Some(index));
+        if !has_reserve {
+            if let Err(error) = work.write(WORK_RESERVE_FILE, &vec![1; WORK_RESERVE_BYTES]) {
+                eprintln!(
+                    "speech: the work directory has no space for a copy of the audio: {error}"
+                );
+                break;
+            }
+            has_reserve = true;
+        }
+        let size_now = file_size(source);
+        let time_limit = stage.long_reads().most();
+        let started = Instant::now();
+        let running = stage.start_audio_copy(size_now, probe);
+        let answer = copy(&CopyRequest {
+            ffmpeg: &executables.ffmpeg,
+            ffprobe: &executables.ffprobe,
+            source,
+            probe,
+            size: wire.expected_revision.map(|revision| revision.size),
+            target: &work.file_path(&format!("audio-{index}")),
+            idle_limit: running.limit,
+            time_limit,
+            started,
+            cancel,
+            reached: &|reached| running.reached(reached),
+        });
+        drop(running);
+        match answer {
+            _ if canceled() => return Err(ExportCommandError::new(ExportErrorCode::Canceled)),
+            Err(CopyFailure::Canceled) => {
+                return Err(ExportCommandError::new(ExportErrorCode::Canceled))
+            }
+            Err(CopyFailure::Refused(reason)) => eprintln!(
+                "speech: the audio of a source has no copy, so the source is read again: {reason}"
+            ),
+            Ok(copied) => {
+                // The probe of a copy always has the audio that `copy_audio` checked.
+                let Some(copy_stream) = copied.probe.audio.as_ref().map(|audio| audio.index) else {
+                    continue;
+                };
+                probed.paths[index].clone_from(&copied.path);
+                copies.push(CopiedSource {
+                    path: wire.path.clone(),
+                    expected_revision: wire.expected_revision,
+                    probe: std::mem::replace(&mut probed.probes[index], copied.probe),
+                    copy: copied.path,
+                    copy_stream,
+                });
+            }
+        }
+    }
+    // Also after a write that failed, because it can leave a part of the file.
+    let _ = std::fs::remove_file(work.file_path(WORK_RESERVE_FILE));
+    Ok(copies)
+}
+
+/// The file in the work directory that keeps space for the later steps ([`copy_audio_of_sources`]).
+const WORK_RESERVE_FILE: &str = "reserve";
+/// The size of [`WORK_RESERVE_FILE`]. The filter graphs are much smaller.
+const WORK_RESERVE_BYTES: usize = 1024 * 1024;
+
+/// True when the copy of the audio of an FLV would open an input with a seek (ADR 112). FFmpeg reads such a
+/// copy up to the seek point and loses each configuration in front of it. The slice of the source itself has
+/// a head with the right configuration (ADR 098). `inputs` holds the pieces of each input of the source.
+///
+/// The copy never starts before its source, so an input that needs no seek in the source needs none there.
+fn copy_needs_a_seek(probe: &MediaProbe, inputs: &[Vec<SegmentBoundary>]) -> bool {
+    if !probe.format_names.iter().any(|name| name == "flv") {
+        return false;
+    }
+    let container_start = probe.format_start_time.or(Rational::new(0, 1));
+    !inputs.iter().flatten().all(|piece| {
+        pts_seconds(piece.in_pts, probe.video_time_base)
+            .zip(container_start)
+            .and_then(|(start, container_start)| input_seek_seconds(start, container_start))
+            == Some(None)
     })
 }
 
@@ -1892,12 +2060,14 @@ where
         across_colors,
         probes,
         executables,
+        copies: _,
         work,
     } = prepare_plan_with(
         PlanPreparation {
             scope: request.plan_scope(),
             destination: Some(&destination),
             reads_pictures: true,
+            copy_audio: None,
             app_data_directory,
             cache_directory,
             cancel,
@@ -3388,11 +3558,13 @@ pub(super) enum PreparationStage {
     /// The read of the pictures of an export with video ([`read_pictures`], ADR 101), and the one of
     /// [`settle_new_graphs`].
     PictureReads = 10,
+    /// The copy of the audio of a source for a recognition of speech ([`copy_audio_of_sources`]).
+    AudioCopy = 11,
 }
 
 impl PreparationStage {
     /// Every stage, in the order of its number.
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Discovery,
         Self::RevisionCheck,
         Self::ReProbe,
@@ -3404,6 +3576,7 @@ impl PreparationStage {
         Self::WorkDirectory,
         Self::GraphFile,
         Self::PictureReads,
+        Self::AudioCopy,
     ];
 
     /// The name of the stage in the detail of `preparationTimedOut`. It is a diagnostic for a
@@ -3421,6 +3594,7 @@ impl PreparationStage {
             Self::WorkDirectory => "workDirectory",
             Self::GraphFile => "graphFile",
             Self::PictureReads => "pictureReads",
+            Self::AudioCopy => "audioCopy",
         }
     }
 }
@@ -3437,8 +3611,9 @@ const LONG_READ_BYTES_PER_SECOND: u64 = 10_000_000;
 ///
 /// With it, a preparation of the most sources ends after less than 21 hours: each source adds
 /// [`PREPARATION_TIMEOUT`], and the first 30 s of its read of the audio gaps, of its scan (ADR 098),
-/// of its read of the pictures (ADR 101) and of the three reads of ADR 102. Another QuipClip process
-/// removes a work directory after 24 hours ([`remove_stale_work_directories`]).
+/// of its read of the pictures (ADR 101) and of the three reads of ADR 102. A recognition of speech has
+/// the copy of the audio (ADR 112) and no read of the pictures. Another QuipClip process removes a work
+/// directory after 24 hours ([`remove_stale_work_directories`]).
 const LONG_READ_EXTRA_TIME: Duration = Duration::from_secs(12 * 60 * 60);
 
 /// A read of preparation that can read a whole file, so its limit grows with the size of the file.
@@ -3450,6 +3625,8 @@ enum LongRead {
     FlvScan,
     /// A read of the pictures ([`read_pictures`], ADR 101, and [`settle_new_graphs`], ADR 102).
     Pictures,
+    /// A copy of the audio ([`copy_audio_of_sources`], ADR 112).
+    AudioCopy,
 }
 
 /// The time of the long reads of one preparation ([`LongRead`]): what each read can take, and what
@@ -3465,6 +3642,8 @@ struct LongReadClock {
     scans: Duration,
     /// The time of the reads of the pictures that ended.
     picture_reads: Duration,
+    /// The time of the copies of the audio that ended.
+    copies: Duration,
     /// What the long reads that ended took of [`LONG_READ_EXTRA_TIME`].
     extra: Duration,
     /// The kind, the start and the limit of the read that runs.
@@ -3491,14 +3670,30 @@ impl LongReadClock {
 
     /// The time of all long reads up to `now`.
     fn time(&self, now: Instant) -> Duration {
-        self.gap_reads + self.scans + self.picture_reads + self.running_time(now)
+        self.gap_reads + self.scans + self.picture_reads + self.copies + self.running_time(now)
     }
 
-    /// The time of the reads of the audio gaps alone up to `now`.
-    fn gap_read_time(&self, now: Instant) -> Duration {
+    /// The time of the reads that report progress up to `now`: the copies of the audio and the reads of
+    /// the audio gaps.
+    fn reported_read_time(&self, now: Instant) -> Duration {
+        let ended = self.copies + self.gap_reads;
         match self.running {
-            Some((LongRead::AudioGaps, ..)) => self.gap_reads + self.running_time(now),
-            _ => self.gap_reads,
+            Some((LongRead::AudioCopy | LongRead::AudioGaps, ..)) => ended + self.running_time(now),
+            _ => ended,
+        }
+    }
+
+    /// The most time of the next long read, whatever it reads.
+    fn most(&self) -> Duration {
+        ffmpeg::PROBE_TIMEOUT + LONG_READ_EXTRA_TIME.saturating_sub(self.extra)
+    }
+
+    /// The copy that runs got further at `now`, so it has `idle_limit` more from here. All long reads
+    /// together stay within [`LONG_READ_EXTRA_TIME`].
+    fn extend(&mut self, now: Instant, idle_limit: Duration) {
+        let most = self.most();
+        if let Some((_, start, limit)) = &mut self.running {
+            *limit = (now.saturating_duration_since(*start) + idle_limit).min(most);
         }
     }
 
@@ -3515,6 +3710,7 @@ impl LongReadClock {
             Some((LongRead::AudioGaps, ..)) => self.gap_reads += time,
             Some((LongRead::FlvScan, ..)) => self.scans += time,
             Some((LongRead::Pictures, ..)) => self.picture_reads += time,
+            Some((LongRead::AudioCopy, ..)) => self.copies += time,
             None => {}
         }
         self.extra += time.saturating_sub(ffmpeg::PROBE_TIMEOUT);
@@ -3522,16 +3718,74 @@ impl LongReadClock {
 }
 
 /// A long read that runs, from [`PreparationStageCell::start_gap_read`],
-/// [`PreparationStageCell::start_flv_scan`] or [`PreparationStageCell::start_picture_read`] to its
-/// drop.
+/// [`PreparationStageCell::start_flv_scan`], [`PreparationStageCell::start_picture_read`] or
+/// [`PreparationStageCell::start_audio_copy`] to its drop.
 struct RunningLongRead<'a> {
     stage: &'a PreparationStageCell,
     limit: Duration,
 }
 
+impl RunningLongRead<'_> {
+    /// Record how far the copy of the audio came. Each call gives the copy its limit again.
+    fn reached(&self, reached: Reached) {
+        self.stage.long_reads().extend(Instant::now(), self.limit);
+        if let Some(copy) = self.stage.copy().as_mut() {
+            copy.reach(reached);
+        }
+    }
+}
+
 impl Drop for RunningLongRead<'_> {
     fn drop(&mut self) {
         self.stage.long_reads().end(Instant::now());
+    }
+}
+
+/// The progress of the copy of the audio of a source, in microseconds of its length (ADR 112).
+#[derive(Debug, Clone, Copy)]
+struct CopyProgress {
+    /// Above 0.
+    total_us: u64,
+    read_us: u64,
+    /// The start of the container of the source.
+    start_us: u64,
+    /// The time that the times of FFmpeg count from: [`Self::start_us`] or 0.
+    origin_us: Option<u64>,
+}
+
+impl CopyProgress {
+    /// The start of a copy of the audio of `probe`, or `None` when the length of the video is not known.
+    fn new(probe: &MediaProbe) -> Option<Self> {
+        let microseconds = |seconds: f64| (seconds * 1_000_000.0) as u64;
+        let total_us = microseconds(probe.approximate_duration_seconds?);
+        (total_us > 0).then(|| Self {
+            total_us,
+            read_us: 0,
+            start_us: probe
+                .format_start_time
+                .map_or(0, |start| microseconds(start.to_f64())),
+            origin_us: None,
+        })
+    }
+
+    /// The value never gets smaller, and it stays below the total up to the end of the copy.
+    fn reach(&mut self, reached: Reached) {
+        let read_us = match reached {
+            Reached::Bytes(part) => (self.total_us as f64 * part) as u64,
+            // FFmpeg reports 0 before the first packet.
+            Reached::Time(0) => 0,
+            // Some versions of FFmpeg count from the start of the audio, and the others from 0. A first time
+            // in front of the start is one that counts from it. A wrong guess is off by the start at most.
+            Reached::Time(time) => {
+                let start = if time < self.start_us {
+                    0
+                } else {
+                    self.start_us
+                };
+                time.saturating_sub(*self.origin_us.get_or_insert(start))
+            }
+        };
+        self.read_us = self.read_us.max(read_us.min(self.total_us - 1));
     }
 }
 
@@ -3554,6 +3808,8 @@ pub(super) struct PreparationStageCell {
     stage: AtomicUsize,
     long_reads: Mutex<LongReadClock>,
     check: OnceLock<Arc<AudioCheck>>,
+    /// The copy of the audio that runs or that ran last.
+    copy: Mutex<Option<CopyProgress>>,
     /// See [`Self::has_unknown_pictures`].
     unknown_pictures: AtomicBool,
     /// How many calls of [`Self::check_progress`] read their value. A test waits for the next ones.
@@ -3638,15 +3894,26 @@ impl PreparationStageCell {
         self.start_long_read(LongRead::Pictures, limit)
     }
 
+    /// Record that a copy of the audio of the source with `probe` and `size` bytes starts now. It ends
+    /// when the answer drops.
+    fn start_audio_copy(&self, size: Option<u64>, probe: &MediaProbe) -> RunningLongRead<'_> {
+        *self.copy() = CopyProgress::new(probe);
+        self.start_long_read(LongRead::AudioCopy, self.long_read_limit(size))
+    }
+
+    fn copy(&self) -> MutexGuard<'_, Option<CopyProgress>> {
+        self.copy.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn start_long_read(&self, read: LongRead, limit: Duration) -> RunningLongRead<'_> {
         self.long_reads().running = Some((read, Instant::now(), limit));
         RunningLongRead { stage: self, limit }
     }
 
-    /// The time that the reads of the audio gaps took up to now, without the other long reads. The
-    /// first report of the check of the audio waits for it (ADR 097).
-    fn gap_read_time(&self) -> Duration {
-        self.long_reads().gap_read_time(Instant::now())
+    /// The time that the copies of the audio and the reads of the audio gaps took up to now, without the
+    /// other long reads. The first report waits for it (ADR 097).
+    fn reported_read_time(&self) -> Duration {
+        self.long_reads().reported_read_time(Instant::now())
     }
 
     /// The time that all long reads took up to now, which the limit of preparation does not count.
@@ -3672,10 +3939,18 @@ impl PreparationStageCell {
         debug_assert!(set.is_ok(), "a preparation has one check of the audio");
     }
 
-    /// How much of the audio the reads of the audio gaps read, or `None` before the ranges are known
-    /// and for a preparation that reads no audio for its gaps.
+    /// How much of the audio the reads of the audio gaps read. Before the ranges are known, this is how
+    /// far the copy of the audio came (ADR 112), or `None` without a copy. It is also `None` for a
+    /// preparation that reads no audio for its gaps.
     fn check_progress(&self) -> Option<AudioCheckProgress> {
-        let progress = self.check.get().and_then(|check| check.progress());
+        let progress = match self.check.get() {
+            Some(check) => check.progress(),
+            None => self.copy().map(|copy| AudioCheckProgress {
+                step: AudioReadStep::Copy,
+                read_us: copy.read_us,
+                total_us: copy.total_us,
+            }),
+        };
         // Behind the read of the value, so a look that counts has its value.
         #[cfg(test)]
         self.looks.fetch_add(1, Ordering::SeqCst);
@@ -3884,7 +4159,7 @@ where
 /// Sends the progress of the check of the audio from the thread that watches the preparation (ADR
 /// 097). The threads that read the audio only store it, so a slow page never holds a read.
 ///
-/// - The first report goes when the reads of the audio gaps took
+/// - The first report goes when the copies of the audio (ADR 112) and the reads of the audio gaps took
 ///   [`PreparationLimits::report_delay`] together, also when their value is 0.
 /// - After it, a report goes when the value changed, and at least
 ///   [`PreparationLimits::report_interval`] after the last one.
@@ -3917,7 +4192,7 @@ impl<Report: FnMut(AudioCheckProgress)> CheckReporter<Report> {
             return;
         };
         let due = match &self.last {
-            None => stage.gap_read_time() >= self.limits.report_delay,
+            None => stage.reported_read_time() >= self.limits.report_delay,
             Some((sent, at)) => *sent != progress && at.elapsed() >= self.limits.report_interval,
         };
         if due {
@@ -5825,7 +6100,7 @@ pub(crate) mod tests {
         // The time of the scan is not the time of a read of the gaps.
         assert!(stage.long_reads().scans > Duration::ZERO);
         assert!(stage.long_reads().running.is_none());
-        assert_eq!(stage.gap_read_time(), Duration::ZERO);
+        assert_eq!(stage.reported_read_time(), Duration::ZERO);
         assert_eq!(stage.long_read_time(), stage.long_reads().scans);
 
         // The next export knows the change from the sidecar, and each slice passes the first check.
@@ -6971,6 +7246,7 @@ pub(crate) mod tests {
                 scope: request.plan_scope(),
                 destination: None,
                 reads_pictures: false,
+                copy_audio: None,
                 app_data_directory: &directory.path,
                 cache_directory: &cache,
                 cancel: &AtomicBool::new(false),
@@ -9101,10 +9377,10 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        let time = stage.gap_read_time();
+        let time = stage.reported_read_time();
         assert!(time >= Duration::from_millis(20), "{time:?}");
         std::thread::sleep(Duration::from_millis(5));
-        assert_eq!(stage.gap_read_time(), time);
+        assert_eq!(stage.reported_read_time(), time);
     }
 
     #[test]
@@ -9167,12 +9443,12 @@ pub(crate) mod tests {
             ..LongReadClock::default()
         };
         assert_eq!(clock.time(at(50)), seconds(50));
-        assert_eq!(clock.gap_read_time(at(50)), Duration::ZERO);
+        assert_eq!(clock.reported_read_time(at(50)), Duration::ZERO);
         // A blocked call of the scan counts up to the limit.
         assert_eq!(clock.time(at(900)), seconds(200));
         clock.end(at(130));
         assert_eq!(clock.time(at(900)), seconds(130));
-        assert_eq!(clock.gap_read_time(at(900)), Duration::ZERO);
+        assert_eq!(clock.reported_read_time(at(900)), Duration::ZERO);
         // The scan took 100 s above its first 30 s.
         let twelve_hours = 12 * 60 * 60;
         assert_eq!(
@@ -9181,13 +9457,118 @@ pub(crate) mod tests {
         );
         clock.running = Some((LongRead::AudioGaps, at(1_000), seconds(200)));
         assert_eq!(clock.time(at(1_010)), seconds(140));
-        assert_eq!(clock.gap_read_time(at(1_010)), seconds(10));
+        assert_eq!(clock.reported_read_time(at(1_010)), seconds(10));
         clock.end(at(1_040));
         assert_eq!(clock.time(at(1_040)), seconds(170));
-        assert_eq!(clock.gap_read_time(at(1_040)), seconds(40));
+        assert_eq!(clock.reported_read_time(at(1_040)), seconds(40));
         assert_eq!(
             clock.limit(Some(u64::MAX)),
             seconds(30 + twelve_hours - 110)
+        );
+    }
+
+    #[test]
+    fn a_copy_of_the_audio_gets_its_limit_again_with_each_progress_within_the_12_hours() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let seconds = Duration::from_secs;
+        let mut clock = LongReadClock {
+            running: Some((LongRead::AudioCopy, at(0), seconds(40))),
+            ..LongReadClock::default()
+        };
+        // It counts for the report, as a read of the gaps does.
+        assert_eq!(clock.reported_read_time(at(5)), seconds(5));
+        assert_eq!(clock.time(at(100)), seconds(40));
+        clock.extend(at(35), seconds(40));
+        assert_eq!(clock.time(at(100)), seconds(75));
+        clock.extend(at(70), seconds(40));
+        clock.end(at(90));
+        assert_eq!(clock.time(at(500)), seconds(90));
+        assert_eq!(clock.reported_read_time(at(500)), seconds(90));
+        // The copy took 60 s of the 12 hours, and the check gets what is left.
+        let twelve_hours = 12 * 60 * 60;
+        assert_eq!(clock.limit(Some(u64::MAX)), seconds(30 + twelve_hours - 60));
+        clock.running = Some((LongRead::AudioGaps, at(600), seconds(40)));
+        assert_eq!(clock.reported_read_time(at(610)), seconds(100));
+        clock.end(at(610));
+        // A copy that always gets further ends with the 12 hours.
+        clock.running = Some((LongRead::AudioCopy, at(1_000), seconds(40)));
+        clock.extend(at(1_000 + 2 * twelve_hours), seconds(40));
+        assert_eq!(clock.running.unwrap().2, seconds(30 + twelve_hours - 60));
+        // Without a read, nothing gets a limit.
+        clock.end(at(1_010));
+        clock.extend(at(1_020), seconds(40));
+        assert!(clock.running.is_none());
+    }
+
+    #[test]
+    fn the_progress_of_a_copy_only_grows_and_stays_below_its_total() {
+        let mut probe = sample_probe();
+        probe.approximate_duration_seconds = Some(100.0);
+        probe.format_start_time = Rational::new(50, 1);
+        let of = |reached: &[Reached]| {
+            let mut progress = CopyProgress::new(&probe).unwrap();
+            for &reached in reached {
+                progress.reach(reached);
+            }
+            assert_eq!(progress.total_us, 100_000_000);
+            progress.read_us
+        };
+        assert_eq!(of(&[]), 0);
+        assert_eq!(of(&[Reached::Bytes(0.25)]), 25_000_000);
+        assert_eq!(of(&[Reached::Bytes(1.0)]), 99_999_999);
+        // The first time above 0 tells what the times count from.
+        assert_eq!(of(&[Reached::Time(20_000_000)]), 20_000_000);
+        assert_eq!(of(&[Reached::Time(70_000_000)]), 20_000_000);
+        let elapsed = [0, 49_000_000, 50_000_000, 90_000_000].map(Reached::Time);
+        assert_eq!(of(&elapsed), 90_000_000);
+        let absolute = [0, 51_000_000, 90_000_000].map(Reached::Time);
+        assert_eq!(of(&absolute), 40_000_000);
+        assert_eq!(of(&[Reached::Time(400_000_000)]), 99_999_999);
+        let back = [Reached::Time(30_000_000), Reached::Time(10_000_000)];
+        assert_eq!(of(&back), 30_000_000);
+        for unknown in [None, Some(0.0)] {
+            probe.approximate_duration_seconds = unknown;
+            assert!(CopyProgress::new(&probe).is_none());
+        }
+    }
+
+    #[test]
+    fn a_preparation_reports_its_copy_and_then_its_check() {
+        let mut reports = Vec::new();
+        let prepared = prepare_on_helper(
+            "copy-test",
+            &AtomicBool::new(false),
+            each_report(),
+            |progress| reports.push((progress.step, progress.read_us, progress.total_us)),
+            |_, stage| {
+                let mut probe = sample_probe();
+                probe.approximate_duration_seconds = Some(20.0);
+                let copy = stage.start_audio_copy(Some(1), &probe);
+                assert_eq!(copy.limit, Duration::from_secs(31));
+                wait_for_a_look(stage);
+                copy.reached(Reached::Bytes(0.5));
+                wait_for_a_look(stage);
+                drop(copy);
+                let check = check_of_ten_seconds(stage);
+                check.read_to(4);
+                wait_for_a_look(stage);
+                check.end();
+                Ok(())
+            },
+        );
+        prepared.unwrap();
+        let (copy, check) = (AudioReadStep::Copy, AudioReadStep::Check);
+        // A look between the start of the check and its first value can give one more report.
+        reports.retain(|report| *report != (check, 0, 10_000_000));
+        assert_eq!(
+            reports,
+            [
+                (copy, 0, 20_000_000),
+                (copy, 10_000_000, 20_000_000),
+                (check, 4_000_000, 10_000_000),
+                (check, 10_000_000, 10_000_000),
+            ]
         );
     }
 
@@ -14073,6 +14454,7 @@ pub(crate) mod tests {
             let audio = prepare_audio_with(
                 AudioPreparation {
                     scope: request.plan_scope(),
+                    copy_audio: None,
                     app_data_directory: &directory.path.join("app"),
                     cache_directory: &directory.path.join("cache"),
                     cancel: &AtomicBool::new(false),

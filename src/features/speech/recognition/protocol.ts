@@ -11,6 +11,7 @@
 
 import {
   RECOGNITION_END_ERROR_CODES,
+  RECOGNITION_PREPARING_STEPS,
   RECOGNITION_START_ERROR_CODES,
   RecognitionError,
   type RecognitionCue,
@@ -29,7 +30,7 @@ const END_ERROR_CODES: ReadonlySet<string> = new Set<string>(
   RECOGNITION_END_ERROR_CODES,
 );
 
-// The messages `preparing` and `progress` have the same keys.
+const PREPARING_KEYS = ["doneSeconds", "step", "totalSeconds", "type"];
 const PROGRESS_KEYS = ["doneSeconds", "totalSeconds", "type"];
 const END_KEYS = [
   "code",
@@ -77,15 +78,15 @@ function stringOrNull(value: unknown): string | null | undefined {
 }
 
 /**
- * A message of the preparation, or null when the message does not have its shape: two finite
- * numbers, with a total above 0 and the seconds done from 0 to the total.
+ * A message of the preparation, or null when the message does not have its shape: a known step and two
+ * finite numbers, with a total above 0 and the seconds done from 0 to the total.
  */
 export function parseRecognitionPreparing(
   message: unknown,
 ): RecognitionPreparing | null {
   if (
     !isRecord(message) ||
-    !hasKeys(message, PROGRESS_KEYS) ||
+    !hasKeys(message, PREPARING_KEYS) ||
     message.type !== "preparing" ||
     !isSeconds(message.doneSeconds) ||
     !isSeconds(message.totalSeconds) ||
@@ -94,7 +95,15 @@ export function parseRecognitionPreparing(
   ) {
     return null;
   }
-  return { doneSeconds: message.doneSeconds, totalSeconds: message.totalSeconds };
+  const step = RECOGNITION_PREPARING_STEPS.find((known) => known === message.step);
+  if (step === undefined) {
+    return null;
+  }
+  return {
+    step,
+    doneSeconds: message.doneSeconds,
+    totalSeconds: message.totalSeconds,
+  };
 }
 
 /**

@@ -260,6 +260,10 @@ click **Cancel**. The recognition also stops when you open another project or cl
 QuipClip recognizes one file at a time. During a recognition, you cannot correct or delete the
 subtitles of the audio track that QuipClip recognizes.
 
+At the start of a recognition, QuipClip normally copies the audio of the video into a temporary file,
+so that it reads the video only once. QuipClip normally also prepares the waveform from this copy.
+When the recognition ends, QuipClip deletes the copy.
+
 QuipClip recognizes the complete video, so you can mark the segments before or after this. The
 preview then shows the subtitle of the frame on the picture. The export does not write the
 subtitles into the video.

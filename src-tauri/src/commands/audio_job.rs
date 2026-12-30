@@ -11,9 +11,9 @@
 //!   of ADR 055, the graph file and the command of the process that writes the audio.
 
 use super::export::{
-    prepare_plan_with, probe_failure, settle_front_graphs, write_graph, ExportCommandError,
-    FrontGraphProbe, FrontGraphStep, GraphFileProbe, PlanPreparation, PlanScope, PreparationStage,
-    PreparationStageCell, PreparedPlan,
+    prepare_plan_with, probe_failure, settle_front_graphs, write_graph, AudioCopier, CopiedSource,
+    ExportCommandError, FrontGraphProbe, FrontGraphStep, GraphFileProbe, PlanPreparation,
+    PlanScope, PreparationStage, PreparationStageCell, PreparedPlan,
 };
 use crate::app_cache::work::WorkDirectory;
 use crate::ffmpeg::export::graph_file::{GraphFile, AUDIO_GRAPH_FILE};
@@ -205,6 +205,8 @@ pub(super) fn spawn_job<J, End, K, Deliver, Work>(
 #[derive(Clone, Copy)]
 pub(super) struct AudioPreparation<'a> {
     pub(super) scope: PlanScope<'a>,
+    /// See [`PlanPreparation::copy_audio`].
+    pub(super) copy_audio: Option<&'a AudioCopier<'a>>,
     pub(super) app_data_directory: &'a Path,
     pub(super) cache_directory: &'a Path,
     pub(super) cancel: &'a AtomicBool,
@@ -225,8 +227,10 @@ pub(super) struct PreparedAudio {
     /// `None` when no process filters audio: a plan with video in which no piece reads an audio
     /// stream, or a plan without audio.
     pub(super) arguments: Option<Vec<String>>,
-    /// The work directory, which holds the graph file and the FLV heads. It removes itself when it
-    /// drops, after the run.
+    /// The sources whose audio [`Self::arguments`] reads from a copy in [`Self::work`] (ADR 112).
+    pub(super) copies: Vec<CopiedSource>,
+    /// The work directory, which holds the graph file, the FLV heads and the copies of the audio. It
+    /// removes itself when it drops, after the run.
     pub(super) work: WorkDirectory,
 }
 
@@ -265,6 +269,7 @@ where
 {
     let AudioPreparation {
         scope,
+        copy_audio,
         app_data_directory,
         cache_directory,
         cancel,
@@ -279,6 +284,7 @@ where
         inputs,
         format_changes,
         executables,
+        copies,
         work,
         ..
     } = prepare_plan_with(
@@ -286,6 +292,7 @@ where
             scope,
             destination: None,
             reads_pictures: false,
+            copy_audio,
             app_data_directory,
             cache_directory,
             cancel,
@@ -307,6 +314,7 @@ where
             ffmpeg: executables.ffmpeg,
             plan,
             arguments: None,
+            copies,
             work,
         });
     }
@@ -355,6 +363,7 @@ where
         ffmpeg: executables.ffmpeg,
         plan,
         arguments: Some(arguments),
+        copies,
         work,
     })
 }

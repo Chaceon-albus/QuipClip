@@ -362,24 +362,23 @@ describe("Recognize", () => {
   });
 });
 
-describe("the check of the audio of a job (ADR 097)", () => {
-  const CHECK = { doneSeconds: 1, totalSeconds: 8 };
+describe("the preparation of a job (ADR 097, ADR 112)", () => {
+  const COPY = { step: "readingAudio", doneSeconds: 5, totalSeconds: 8 } as const;
+  const CHECK = { step: "checkingAudio", doneSeconds: 1, totalSeconds: 8 } as const;
 
   it("keeps the last value of its job, beside the progress of the recognition", () => {
     const h = harness();
     h.dialog.open(TARGET);
     h.dialog.recognize();
-    h.job(0).handlers.onPreparing(CHECK);
-    expect(h.phase()).toMatchObject({
-      kind: "running",
-      preparing: CHECK,
-      progress: null,
-    });
-    h.job(0).handlers.onPreparing({ doneSeconds: 8, totalSeconds: 8 });
+    for (const preparing of [COPY, CHECK]) {
+      h.job(0).handlers.onPreparing(preparing);
+      expect(h.phase()).toMatchObject({ kind: "running", preparing, progress: null });
+    }
+    h.job(0).handlers.onPreparing({ ...CHECK, doneSeconds: 8 });
     h.job(0).handlers.onProgress({ doneSeconds: 2, totalSeconds: 4 });
     expect(h.phase()).toMatchObject({
       kind: "running",
-      preparing: { doneSeconds: 8, totalSeconds: 8 },
+      preparing: { ...CHECK, doneSeconds: 8 },
       progress: { doneSeconds: 2, totalSeconds: 4 },
     });
   });

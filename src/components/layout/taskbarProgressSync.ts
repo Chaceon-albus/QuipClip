@@ -125,8 +125,8 @@ export function resolveTaskbarProgress(
 /**
  * Pure mapping from the phase of the speech recognition to the task bar state (ADR 110).
  *
- * As for an export, the check of the audio shows the Indeterminate state and no percent, so the bar
- * fills once. A recognition that ends after a cancel shows the Indeterminate state too. A failure shows
+ * As for an export, the steps in front of the recognition show the Indeterminate state and no percent, so
+ * the bar fills once. A recognition that ends after a cancel shows the Indeterminate state too. A failure shows
  * the error state until the user closes it. Each other outcome shows nothing.
  */
 export function resolveRecognitionTaskbarProgress(

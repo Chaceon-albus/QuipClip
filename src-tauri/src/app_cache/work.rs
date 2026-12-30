@@ -11,7 +11,10 @@
 //! An export creates `export-<pid>-<n>`. The `ffmpeg` processes of the export run in it, and
 //! their commands name its files by their names alone. It holds the graph files of
 //! [`crate::ffmpeg::export::graph_file`] and the heads of the slices of its FLV sources,
-//! `h<number>.flv` (ADR 046, ADR 098).
+//! `h<number>.flv` (ADR 046, ADR 098). A measurement of the loudness and a recognition of speech
+//! create the same directory. The one of a recognition also holds the copies of the audio of its
+//! sources, `audio-<number>` with the extension of the container, and the file `reserve` while it
+//! makes them (ADR 112).
 //!
 //! An install of `ffmpeg` creates `ffmpeg-install-<pid>-<n>` (ADR 059). It holds the downloaded
 //! zips and the extracted programs until they move into `<local_data>/bin`.

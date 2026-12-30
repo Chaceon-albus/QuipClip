@@ -22,6 +22,7 @@ import type {
 /** The title of the progress for each step of a recognition. */
 export const RECOGNITION_STEP_KEYS = {
   starting: "subtitlesWindow.recognition.starting",
+  readingAudio: "subtitlesWindow.recognition.readingAudio",
   checkingAudio: "subtitlesWindow.recognition.checkingAudio",
   recognizing: "subtitlesWindow.recognition.recognizing",
   canceling: "subtitlesWindow.recognition.canceling",

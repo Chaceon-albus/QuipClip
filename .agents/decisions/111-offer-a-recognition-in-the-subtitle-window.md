@@ -4,6 +4,7 @@
 - Date: 2026-12-29
 - Deciders: capric98
 - Amends: ADR 091, ADR 094, ADR 095, ADR 110
+- Amended by: ADR 112
 
 ## Context
 

@@ -1234,7 +1234,7 @@ fn round_even(value: Rational) -> Option<u32> {
 /// `OsStr::as_encoded_bytes` reports the platform-native byte representation without
 /// requiring the path to be valid Unicode, so this check works the same way on a Windows
 /// UTF-16 path and a Unix arbitrary-bytes path.
-fn source_path_is_valid(path: &Path) -> bool {
+pub(crate) fn source_path_is_valid(path: &Path) -> bool {
     !path.as_os_str().is_empty()
         && !path.as_os_str().as_encoded_bytes().contains(&0)
         && path.is_absolute()

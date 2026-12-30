@@ -10,7 +10,11 @@ import {
   parseRecognitionStarts,
   toRecognitionError,
 } from "./protocol";
-import { RECOGNITION_END_ERROR_CODES, RecognitionError } from "./types";
+import {
+  RECOGNITION_END_ERROR_CODES,
+  RECOGNITION_PREPARING_STEPS,
+  RecognitionError,
+} from "./types";
 
 const CUE = { startMs: 500, endMs: 1250, text: "你好" };
 
@@ -52,12 +56,19 @@ describe("recognition protocol (ADR 085)", () => {
     }
   });
 
-  it("reads a message of the check of the audio, and refuses another shape (ADR 097)", () => {
-    const message = { type: "preparing", doneSeconds: 1.5, totalSeconds: 3 };
-    expect(parseRecognitionMessage(message, 2)).toEqual({
-      kind: "preparing",
-      preparing: { doneSeconds: 1.5, totalSeconds: 3 },
-    });
+  it("reads a message of the preparation, and refuses another shape (ADR 097, ADR 112)", () => {
+    const message = {
+      type: "preparing",
+      step: "checkingAudio",
+      doneSeconds: 1.5,
+      totalSeconds: 3,
+    };
+    for (const step of RECOGNITION_PREPARING_STEPS) {
+      expect(parseRecognitionMessage({ ...message, step }, 2)).toEqual({
+        kind: "preparing",
+        preparing: { step, doneSeconds: 1.5, totalSeconds: 3 },
+      });
+    }
     expect(parseRecognitionPreparing({ ...message, doneSeconds: 0 })).not.toBeNull();
     expect(parseRecognitionPreparing({ ...message, doneSeconds: 3 })).not.toBeNull();
     for (const bad of [
@@ -69,17 +80,23 @@ describe("recognition protocol (ADR 085)", () => {
       { ...message, totalSeconds: Number.POSITIVE_INFINITY },
       { ...message, totalSeconds: null },
       { ...message, extra: 0 },
-      { type: "preparing", totalSeconds: 3 },
-      { type: "preparing", readUs: 1, totalUs: 3 },
+      { ...message, step: "starting" },
+      { ...message, step: null },
+      { type: "preparing", doneSeconds: 1.5, totalSeconds: 3 },
+      { type: "preparing", step: "checkingAudio", totalSeconds: 3 },
+      { type: "preparing", step: "checkingAudio", readUs: 1, totalUs: 3 },
       { ...message, type: "Preparing" },
     ]) {
       expect(parseRecognitionPreparing(bad)).toBeNull();
       expect(parseRecognitionMessage(bad, 2)).toEqual({ kind: "invalid" });
     }
-    expect(parseRecognitionPreparing({ ...message, type: "progress" })).toBeNull();
-    expect(parseRecognitionMessage({ ...message, type: "progress" }, 2).kind).toBe(
-      "progress",
-    );
+    const progress = { type: "progress", doneSeconds: 1.5, totalSeconds: 3 };
+    expect(parseRecognitionPreparing(progress)).toBeNull();
+    expect(parseRecognitionMessage(progress, 2).kind).toBe("progress");
+    // A progress of the recognition has no step.
+    expect(parseRecognitionMessage({ ...progress, step: "checkingAudio" }, 2)).toEqual({
+      kind: "invalid",
+    });
   });
 
   it("reads a cue of whole milliseconds that starts before its end and has text", () => {

@@ -84,7 +84,7 @@ use super::starts::{audio_length, PieceStarts};
 use super::SAMPLE_RATE;
 use crate::ffmpeg::export::ExportErrorCode;
 use crate::ffmpeg::waveform::registry::JobHandle;
-use crate::ffmpeg::AudioCheckProgress;
+use crate::ffmpeg::{AudioCheckProgress, AudioReadStep};
 use serde::Serialize;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::{Command, Stdio};
@@ -142,14 +142,26 @@ pub struct Progress {
     pub total_seconds: f64,
 }
 
-/// A message of the preparation: how much of the audio the check of the audio read (ADR 097). It
-/// comes only before the first [`Progress`].
+/// What the preparation reads while it reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PreparingStep {
+    /// The one read of the source, which copies its audio into the work directory (ADR 112).
+    ReadingAudio,
+    /// The check of the audio (ADR 097).
+    CheckingAudio,
+}
+
+/// A message of the preparation: how much of the audio its step read (ADR 097, ADR 112). It comes only
+/// before the first [`Progress`]. The steps come in the order of [`PreparingStep`], and each one can
+/// be missing.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(tag = "type", rename = "preparing", rename_all = "camelCase")]
 pub struct Preparing {
-    /// The seconds of the audio that the check read, from 0 to `total_seconds`.
+    pub step: PreparingStep,
+    /// The seconds of the audio that the step read, from 0 to `total_seconds`.
     pub done_seconds: f64,
-    /// The seconds of the audio that the check reads, above 0.
+    /// The seconds of the audio that the step reads, above 0.
     pub total_seconds: f64,
 }
 
@@ -158,6 +170,10 @@ impl From<AudioCheckProgress> for Preparing {
         // Both are whole microseconds below 2^53, so an equal pair stays equal.
         let seconds = |microseconds: u64| microseconds as f64 / 1_000_000.0;
         Self {
+            step: match progress.step {
+                AudioReadStep::Copy => PreparingStep::ReadingAudio,
+                AudioReadStep::Check => PreparingStep::CheckingAudio,
+            },
             done_seconds: seconds(progress.read_us),
             total_seconds: seconds(progress.total_us),
         }
@@ -1808,13 +1824,24 @@ mod tests {
             .unwrap(),
             serde_json::json!({ "type": "progress", "doneSeconds": 1.5, "totalSeconds": 3.0 })
         );
-        assert_eq!(
-            serde_json::to_value(Preparing::from(AudioCheckProgress {
-                read_us: 1_500_000,
-                total_us: 3_000_000,
-            }))
-            .unwrap(),
-            serde_json::json!({ "type": "preparing", "doneSeconds": 1.5, "totalSeconds": 3.0 })
-        );
+        for (step, name) in [
+            (AudioReadStep::Copy, "readingAudio"),
+            (AudioReadStep::Check, "checkingAudio"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(Preparing::from(AudioCheckProgress {
+                    step,
+                    read_us: 1_500_000,
+                    total_us: 3_000_000,
+                }))
+                .unwrap(),
+                serde_json::json!({
+                    "type": "preparing",
+                    "step": name,
+                    "doneSeconds": 1.5,
+                    "totalSeconds": 3.0
+                })
+            );
+        }
     }
 }

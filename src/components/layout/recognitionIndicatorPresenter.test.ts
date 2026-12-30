@@ -80,7 +80,7 @@ describe("presentRecognitionIndicator", () => {
     }
   });
 
-  it("shows the start, the check of the audio and the recognition, with a percent that rounds down", () => {
+  it("shows the start, the steps of the preparation and the recognition, with a percent that rounds down", () => {
     const view = (phase: RecognizeSpeechPhase) =>
       presentRecognitionIndicator(state(phase));
     expect(view(running())).toEqual({
@@ -90,12 +90,14 @@ describe("presentRecognitionIndicator", () => {
       line: { key: "statusBar.recognition.starting", percentFraction: null },
       fileName: "a.mp4",
     });
-    expect(
-      view(running({ preparing: { doneSeconds: 9.28, totalSeconds: 32 } })),
-    ).toMatchObject({
-      barValue: 29,
-      line: { key: "statusBar.recognition.checkingAudio", percentFraction: 0.29 },
-    });
+    for (const step of ["readingAudio", "checkingAudio"] as const) {
+      expect(
+        view(running({ preparing: { step, doneSeconds: 9.28, totalSeconds: 32 } })),
+      ).toMatchObject({
+        barValue: 29,
+        line: { key: `statusBar.recognition.${step}`, percentFraction: 0.29 },
+      });
+    }
     expect(
       view(running({ progress: { doneSeconds: 42.9, totalSeconds: 100 } })),
     ).toMatchObject({
@@ -169,6 +171,7 @@ describe("the texts of the indicator", () => {
   }
   const LINES: readonly RecognitionIndicatorLine[] = [
     { key: "statusBar.recognition.starting", percentFraction: null },
+    { key: "statusBar.recognition.readingAudio", percentFraction: 0.3 },
     { key: "statusBar.recognition.checkingAudio", percentFraction: 0.4 },
     { key: "statusBar.recognition.running", percentFraction: 0.42 },
     { key: "statusBar.recognition.canceling", percentFraction: null },
@@ -181,6 +184,7 @@ describe("the texts of the indicator", () => {
         "en",
         [
           "Starting speech recognition…",
+          "Speech · reading audio 30%",
           "Speech · checking audio 40%",
           "Recognizing speech 42%",
           "Stopping speech recognition…",
@@ -190,6 +194,7 @@ describe("the texts of the indicator", () => {
         "zh-CN",
         [
           "正在启动语音识别…",
+          "识别语音 · 读取音频 30%",
           "识别语音 · 检查音频 40%",
           "正在识别语音 42%",
           "正在停止语音识别…",
@@ -209,7 +214,7 @@ describe("the texts of the indicator", () => {
       }
       expect(
         lines.map((line) => line.parts.filter((part) => part.kind === "slot").length),
-      ).toEqual([0, 1, 1, 0]);
+      ).toEqual([0, 1, 1, 1, 0]);
     }
   });
 

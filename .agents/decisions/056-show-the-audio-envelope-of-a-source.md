@@ -4,7 +4,7 @@
 - Date: 2026-10-28
 - Deciders: capric98
 - Amends: ADR 007, ADR 017, ADR 038, ADR 046, ADR 052
-- Amended by: ADR 057, ADR 058, ADR 070, ADR 109
+- Amended by: ADR 057, ADR 058, ADR 070, ADR 109, ADR 112
 
 ## Context
 

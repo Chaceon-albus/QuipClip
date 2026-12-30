@@ -635,6 +635,37 @@ fn probe_media_and_flv_extent(
     cancel: Option<&AtomicBool>,
     size: u64,
 ) -> Result<(MediaProbe, Option<crate::flv::locate::Extent>), ProbeError> {
+    let run = run_first_probe(ffprobe_path, media_path, timeout, cancel)?;
+    let mut probe = finish_probe_run(run, timeout)?;
+    // The tags give the length of an FLV better than ffprobe does.
+    let extent = correct_flv_file(&mut probe, media_path, size);
+    Ok((probe, extent))
+}
+
+/// [`probe_media_until_canceled`] for the copy of the audio of a source (ADR 112), a file with one or
+/// more audio streams and no pictures.
+///
+/// An FLV with no video is no source (ADR 109), because the reader of an FLV finds each place at a video
+/// keyframe. The copy of an FLV is such a file, and its job reads it from the start, so this takes it.
+pub fn probe_audio_copy(
+    ffprobe_path: &Path,
+    copy_path: &Path,
+    cancel: &AtomicBool,
+) -> Result<MediaProbe, ProbeError> {
+    let run = run_first_probe(ffprobe_path, copy_path, PROBE_TIMEOUT, Some(cancel))?;
+    finish_probe_run_with(run, PROBE_TIMEOUT, |json| {
+        let raw: RawProbe = serde_json::from_slice(json)?;
+        normalize_with(raw, true).map_err(Into::into)
+    })
+}
+
+/// The run of ffprobe that lists the container and the streams of the file at `media_path`.
+fn run_first_probe(
+    ffprobe_path: &Path,
+    media_path: &Path,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<ProbeRun, ProbeError> {
     let arguments = [
         OsStr::new("-v"),
         OsStr::new("error"),
@@ -645,18 +676,14 @@ fn probe_media_and_flv_extent(
         OsStr::new("-i"),
         media_path.as_os_str(),
     ];
-    let run = run_probe_process(
+    run_probe_process(
         ffprobe_path,
         &arguments,
         timeout,
         PROBE_POLL_INTERVAL,
         cancel,
     )
-    .map_err(|source| ProbeError::Spawn { source })?;
-    let mut probe = finish_probe_run(run, timeout)?;
-    // The tags give the length of an FLV better than ffprobe does.
-    let extent = correct_flv_file(&mut probe, media_path, size);
-    Ok((probe, extent))
+    .map_err(|source| ProbeError::Spawn { source })
 }
 
 /// How one `ffprobe` run ended, and everything it wrote. `stdout` is what the reader of the stream
@@ -2617,9 +2644,13 @@ fn run_probe_process(
 /// Both pipes are drained on their own threads from the moment the child spawns. That is a
 /// correctness requirement, not an optimization: a child that fills either pipe's operating
 /// system buffer blocks in its own write and never exits, and an undrained pipe would then
-/// produce a false timeout. Killing the child closes both of its ends, so the two joins at
-/// the end are bounded on every path through the polling loop: `kill_and_reap` runs on each
-/// exit from that loop that did not already collect the child's status.
+/// produce a false timeout. Killing the child closes both of its ends: `kill_and_reap` runs on
+/// each exit from the polling loop that did not already collect the child's status.
+///
+/// A program that the child started can hold the pipes open after the child ended. So the polling
+/// loop also waits for the two threads, with the same deadline and the same flags. After a kill,
+/// the run waits [`READERS_WAIT`] for them. A thread that still reads then ends on its own at the
+/// end of its pipe, and the run has no output of it.
 ///
 /// A drain thread that the system does not start ends the run before the polling loop, with
 /// the error of the thread. The child is killed and reaped first, as `start_drain` states. A
@@ -2628,7 +2659,8 @@ fn run_probe_process(
 ///
 /// The flags `stops` are read at every poll, after the exit status and before the deadline. When
 /// one of them is set, it ends the child as the deadline does, and the run reports
-/// [`ProbeEnd::Canceled`]. A child that exited in the same poll still reports its exit.
+/// [`ProbeEnd::Canceled`]. A child that exited in the same poll, with its output read, still reports
+/// its exit.
 ///
 /// `read_stdout` runs on the drain thread of stdout and must read the pipe to its end, for the
 /// reason above. It gets a flag too. When it sets that flag, or panics, the run ends the child in
@@ -2673,15 +2705,17 @@ pub(super) fn run_probe_process_with<T: Send + 'static>(
     })?;
 
     // The polling below returns its `Result` rather than using `?` in this function, so that
-    // every path out of it -- the error paths included -- still ends the child and joins both
-    // drain threads before this function returns. A failed `try_wait` that returned early would
-    // leave a live, unreaped `ffprobe` holding both pipes open, and because both drains
-    // read until the pipe closes, the joins below would then wait for that child with no
-    // bound at all. On Unix, dropping a `Child` neither kills nor reaps it, so nothing later
-    // would end it.
+    // every path out of it -- the error paths included -- still ends the child before this function
+    // returns. A failed `try_wait` that returned early would leave a live, unreaped `ffprobe`. On
+    // Unix, dropping a `Child` neither kills nor reaps it, so nothing later would end it.
+    let readers_ended = || stdout_thread.is_finished() && stderr_thread.is_finished();
     let polled = (|| -> io::Result<Result<ExitStatus, ProbeEnd>> {
+        let mut exited = None;
         loop {
-            if let Some(status) = child.try_wait()? {
+            if exited.is_none() {
+                exited = child.try_wait()?;
+            }
+            if let Some(status) = exited.filter(|_| readers_ended()) {
                 return Ok(Ok(status));
             }
             if stops.iter().any(|flag| flag.load(Ordering::SeqCst)) {
@@ -2693,13 +2727,18 @@ pub(super) fn run_probe_process_with<T: Send + 'static>(
             if Instant::now() >= deadline {
                 return Ok(Err(ProbeEnd::TimedOut));
             }
-            thread::sleep(poll);
+            // The threads normally end some microseconds behind the child.
+            thread::sleep(if exited.is_some() {
+                poll.min(Duration::from_millis(1))
+            } else {
+                poll
+            });
         }
     })();
 
-    // Only the first arm has a child the polling already reaped. The deadline, the cancel, the
-    // refusal and the failed-`try_wait` arms all leave a process that may still be running, so each
-    // one ends it here, before the joins below.
+    // Only the first arm surely has a child the polling already reaped. The deadline, the cancel, the
+    // refusal and the failed-`try_wait` arms can leave a process that still runs, so each one ends it
+    // here, before the wait for the threads below.
     let end = match polled {
         Ok(Ok(status)) => Ok(ProbeEnd::Exited(ProbeExit {
             code: status.code(),
@@ -2707,21 +2746,33 @@ pub(super) fn run_probe_process_with<T: Send + 'static>(
         })),
         Ok(Err(end)) => kill_and_reap(&mut child).map(|()| end),
         Err(error) => {
-            // The polling failure is what this run reports. The kill runs only to bound the
-            // joins below, so its own result has nowhere to go.
+            // The polling failure is what this run reports, so the result of the kill has nowhere to
+            // go.
             let _ = kill_and_reap(&mut child);
             Err(error)
         }
     };
 
-    let stdout = stdout_thread.join().ok();
-    let stderr = stderr_thread.join().unwrap_or_default();
+    let waited = Instant::now();
+    while !readers_ended() && waited.elapsed() < READERS_WAIT {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let stdout = finished(stdout_thread);
+    let stderr = finished(stderr_thread).unwrap_or_default();
 
     Ok(ProbeRun {
         end: end?,
         stdout,
         stderr,
     })
+}
+
+/// How long a run waits for its two threads after it killed its child ([`run_probe_process_with`]).
+const READERS_WAIT: Duration = Duration::from_secs(2);
+
+/// What `thread` returned, or `None` when it panicked or still runs. It never waits.
+fn finished<T>(thread: thread::JoinHandle<T>) -> Option<T> {
+    thread.is_finished().then(|| thread.join().ok()).flatten()
 }
 
 /// Parse and normalize ffprobe JSON without invoking a process.
@@ -2874,6 +2925,11 @@ struct RawFormat {
 }
 
 fn normalize(raw: RawProbe) -> Result<MediaProbe, ProbeDataError> {
+    normalize_with(raw, false)
+}
+
+/// [`normalize`]. `takes_flv_audio` also takes an FLV with no video, which only [`probe_audio_copy`] does.
+fn normalize_with(raw: RawProbe, takes_flv_audio: bool) -> Result<MediaProbe, ProbeDataError> {
     let format = raw.format.as_ref();
     let format_names: Vec<String> = format
         .and_then(|value| value.format_name.as_deref())
@@ -2893,7 +2949,7 @@ fn normalize(raw: RawProbe) -> Result<MediaProbe, ProbeDataError> {
     // file with no pictures (ADR 109). The reader of an FLV finds each place at a video keyframe (ADR
     // 046), so an FLV needs a video. An error names the fields of the video in each case.
     let times = video
-        .or_else(|| audio.filter(|_| !has_format("flv")))
+        .or_else(|| audio.filter(|_| takes_flv_audio || !has_format("flv")))
         .ok_or(ProbeDataError::MissingVideo)?;
     required_text(
         format.and_then(|value| value.format_name.as_deref()),
@@ -4120,7 +4176,10 @@ mod tests {
         };
         let mut flv = audio_source();
         flv["format"]["format_name"] = serde_json::json!("flv");
-        assert!(refused(flv));
+        assert!(refused(flv.clone()));
+        // The copy of the audio of an FLV is such a file (ADR 112).
+        let copy = normalize_with(serde_json::from_value(flv).unwrap(), true).unwrap();
+        assert!(copy.audio.is_some());
         let mut cover_alone = audio_source();
         cover_alone["streams"].as_array_mut().unwrap().truncate(1);
         assert!(refused(cover_alone));
@@ -4798,8 +4857,8 @@ mod tests {
     #[test]
     fn a_stalled_probe_is_killed_at_the_deadline_instead_of_waited_on() {
         // One process, no shell. A shell that forked would die on `Child::kill` while `sleep`
-        // kept the inherited pipe write handles open, and the two drain joins would then block
-        // for the full ten seconds -- which the elapsed assertion below catches.
+        // kept the inherited pipe write handles open, and the run would then wait for its two
+        // threads for `READERS_WAIT` more, which the elapsed assertion below catches.
         let started = Instant::now();
 
         let run = run_probe_process(
@@ -4850,6 +4909,27 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "expected the deadline to fire well before ping finishes, took {elapsed:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_holds_the_pipes_of_a_probe_does_not_hold_the_run() {
+        // The shell ends at once, and `sleep` keeps the pipes that it inherited.
+        let arguments = ["-c", "sleep 30 & echo answer"].map(OsStr::new);
+        let started = Instant::now();
+        let run = run_probe_process(
+            Path::new("/bin/sh"),
+            &arguments,
+            Duration::from_millis(300),
+            Duration::from_millis(10),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(run.end, ProbeEnd::TimedOut), "{:?}", run.end);
+        let (end, canceled) = run_and_cancel(Path::new("/bin/sh"), &arguments);
+        assert!(matches!(end, ProbeEnd::Canceled), "{end:?}");
+        assert!(canceled < Duration::from_secs(10), "{canceled:?}");
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     /// Run `program` under a 30-second deadline, and set its cancel flag from another thread

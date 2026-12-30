@@ -30,9 +30,18 @@ export type RecognitionIndicatorLine =
     }
   | {
       readonly key:
-        "statusBar.recognition.checkingAudio" | "statusBar.recognition.running";
+        | "statusBar.recognition.readingAudio"
+        | "statusBar.recognition.checkingAudio"
+        | "statusBar.recognition.running";
       readonly percentFraction: number;
     };
+
+/** The key of the line for each step that has a percent. */
+const PERCENT_LINE_KEYS = {
+  readingAudio: "statusBar.recognition.readingAudio",
+  checkingAudio: "statusBar.recognition.checkingAudio",
+  recognizing: "statusBar.recognition.running",
+} as const;
 
 export type RecognitionIndicatorView =
   | {
@@ -77,7 +86,7 @@ export function presentRecognitionIndicator({
     barValue: percent,
     flowing: step !== "canceling",
     line:
-      percent === null
+      percent === null || step === "starting" || step === "canceling"
         ? {
             key:
               step === "canceling"
@@ -85,13 +94,7 @@ export function presentRecognitionIndicator({
                 : "statusBar.recognition.starting",
             percentFraction: null,
           }
-        : {
-            key:
-              step === "checkingAudio"
-                ? "statusBar.recognition.checkingAudio"
-                : "statusBar.recognition.running",
-            percentFraction: percent / 100,
-          },
+        : { key: PERCENT_LINE_KEYS[step], percentFraction: percent / 100 },
     fileName,
   };
 }

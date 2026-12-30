@@ -99,6 +99,7 @@ export interface SubtitleList {
  */
 export const SUBTITLES_RECOGNITION_STEPS = [
   "starting",
+  "readingAudio",
   "checkingAudio",
   "recognizing",
   "canceling",

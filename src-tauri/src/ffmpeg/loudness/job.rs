@@ -501,13 +501,7 @@ pub fn run(handle: &JobHandle, request: &RunRequest<'_>, sink: &dyn LoudnessSink
     };
     let stdout = child.stdout.take().expect("stdout was requested as piped");
     let stderr = child.stderr.take().expect("stderr was requested as piped");
-    let child = Arc::new(Mutex::new(child));
-    handle.adopt(child.clone());
-    let guard = ProcessGuard {
-        child: child.clone(),
-        handle,
-        done: false,
-    };
+    let guard = ProcessGuard::adopt(child, handle);
 
     let tail = Arc::new(Mutex::new(Vec::new()));
     let (tail_done, tail_ended) = mpsc::channel::<()>();
@@ -595,7 +589,7 @@ pub fn run(handle: &JobHandle, request: &RunRequest<'_>, sink: &dyn LoudnessSink
     // output. The run does not need its exit, so it kills it at once.
     let ended_on_its_own = matches!(read, Ok(_) | Err(ReadFailure::Invalid { ended: true, .. }));
     if !ended_on_its_own {
-        kill(&child);
+        guard.kill();
     }
     let exit = guard.wait(if ended_on_its_own {
         EXIT_WAIT
@@ -618,16 +612,41 @@ pub fn run(handle: &JobHandle, request: &RunRequest<'_>, sink: &dyn LoudnessSink
 }
 
 /// The process of a run, adopted by its job. When the guard drops before [`ProcessGuard::wait`],
-/// as on an early return or a panic, it kills and reaps the process and releases it from the job.
-struct ProcessGuard<'a> {
+/// as on an early return or a panic, it kills and reaps the process and releases it from the job. The
+/// copy of the audio of a source uses it too (`ffmpeg::audio_copy`).
+pub(in crate::ffmpeg) struct ProcessGuard<'a> {
     child: Arc<Mutex<Child>>,
     handle: &'a JobHandle,
     done: bool,
 }
 
-impl ProcessGuard<'_> {
+impl<'a> ProcessGuard<'a> {
+    /// Let `handle` adopt `child`, up to the end of the guard.
+    pub(in crate::ffmpeg) fn adopt(child: Child, handle: &'a JobHandle) -> Self {
+        let child = Arc::new(Mutex::new(child));
+        handle.adopt(child.clone());
+        Self {
+            child,
+            handle,
+            done: false,
+        }
+    }
+
+    /// Send the kill to the process, without waiting.
+    pub(in crate::ffmpeg) fn kill(&self) {
+        kill(&self.child);
+    }
+
+    /// The status of the process, or `None` while it runs.
+    pub(in crate::ffmpeg) fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
+        self.child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .try_wait()
+    }
+
     /// Wait up to `wait` for the exit of the process, then kill it and reap it.
-    fn wait(mut self, wait: Duration) -> Exit {
+    pub(in crate::ffmpeg) fn wait(mut self, wait: Duration) -> Exit {
         self.done = true;
         let handle = self.handle;
         let exit = wait_for_exit(&self.child, wait, &|| handle.is_canceled());
@@ -762,6 +781,7 @@ fn read_stderr_tail(mut stderr: impl Read, tail: &Mutex<Vec<u8>>) {
 mod tests {
     use super::*;
     use crate::ffmpeg::loudness::wav::tests::ffmpeg_header;
+    use crate::ffmpeg::AudioReadStep;
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
     #[cfg(windows)]
@@ -1239,6 +1259,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_value(Preparing::from(AudioCheckProgress {
+                step: AudioReadStep::Check,
                 read_us: 5,
                 total_us: 9,
             }))

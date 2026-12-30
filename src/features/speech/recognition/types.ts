@@ -159,14 +159,24 @@ export class RecognitionError extends Error {
 }
 
 /**
- * A message of the preparation: how much of the audio the check of the audio read (ADR 097). Rust
- * sends it only when the check takes long, before the first progress message, and at most 4 each
- * second and a last one.
+ * The steps that a preparation reports, in their order: the Rust `PreparingStep`. `readingAudio` is the
+ * one read of the source, which copies its audio (ADR 112). `checkingAudio` finds the gaps of the audio
+ * (ADR 097). Each one can be missing.
+ */
+export const RECOGNITION_PREPARING_STEPS = ["readingAudio", "checkingAudio"] as const;
+
+export type RecognitionPreparingStep = (typeof RECOGNITION_PREPARING_STEPS)[number];
+
+/**
+ * A message of the preparation: how much of the audio its step read (ADR 097, ADR 112). Rust sends it
+ * only when the steps take long, before the first progress message, and at most 4 each second and a last
+ * one.
  */
 export interface RecognitionPreparing {
-  /** The seconds of the audio that the check read, from 0 to `totalSeconds`. */
+  readonly step: RecognitionPreparingStep;
+  /** The seconds of the audio that the step read, from 0 to `totalSeconds`. */
   readonly doneSeconds: number;
-  /** The seconds of the audio that the check reads, above 0. */
+  /** The seconds of the audio that the step reads, above 0. */
   readonly totalSeconds: number;
 }
 

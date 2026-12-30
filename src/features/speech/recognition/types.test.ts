@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   RECOGNITION_PREPARATION_ERROR_CODES,
+  RECOGNITION_PREPARING_STEPS,
   RECOGNITION_RUN_ERROR_CODES,
   RECOGNITION_START_ERROR_CODES,
 } from "./types";
@@ -34,6 +35,12 @@ describe("recognition wire types (ADR 085)", () => {
   it("names the failures of the run as the Rust RunCode does, in its order", () => {
     expect(readRustEnum("speech/recognition/job.rs", "RunCode")).toEqual([
       ...RECOGNITION_RUN_ERROR_CODES,
+    ]);
+  });
+
+  it("names the steps of the preparation as the Rust PreparingStep does, in its order", () => {
+    expect(readRustEnum("speech/recognition/job.rs", "PreparingStep")).toEqual([
+      ...RECOGNITION_PREPARING_STEPS,
     ]);
   });
 

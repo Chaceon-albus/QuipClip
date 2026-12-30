@@ -293,6 +293,7 @@ fn run_measurement(handle: &JobHandle, job: MeasurementJob, sink: &dyn LoudnessS
         prepare_measurement_with(
             MeasurementPreparation {
                 scope: job.request.plan_scope(),
+                copy_audio: None,
                 app_data_directory: &app_data,
                 cache_directory: &cache,
                 cancel: stop,
@@ -379,6 +380,7 @@ where
         ffmpeg,
         plan,
         arguments,
+        copies: _,
         work,
     } = prepare_audio_with(
         preparation,
@@ -485,6 +487,7 @@ mod tests {
         prepare_measurement_with(
             MeasurementPreparation {
                 scope: request.plan_scope(),
+                copy_audio: None,
                 app_data_directory: &directory.path,
                 cache_directory: &directory.path.join("cache"),
                 cancel: &AtomicBool::new(false),
@@ -933,6 +936,7 @@ mod tests {
         let prepared = prepare_measurement_with(
             MeasurementPreparation {
                 scope: request.plan_scope(),
+                copy_audio: None,
                 app_data_directory: &directory.path.join("app"),
                 cache_directory: &directory.path.join("cache"),
                 cancel: &AtomicBool::new(false),
@@ -1028,6 +1032,7 @@ mod tests {
             let prepared = prepare_measurement_with(
                 MeasurementPreparation {
                     scope: request.plan_scope(),
+                    copy_audio: None,
                     app_data_directory: &directory.path.join("app"),
                     cache_directory: &directory.path.join("cache"),
                     cancel: &AtomicBool::new(false),

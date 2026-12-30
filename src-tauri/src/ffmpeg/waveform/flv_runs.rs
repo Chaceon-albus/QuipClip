@@ -24,7 +24,7 @@ use crate::flv::tag::{
 };
 
 /// The file header of an FLV that holds audio only, with its `PreviousTagSize0`.
-const AUDIO_ONLY_HEADER: [u8; FILE_HEADER_LEN + PREVIOUS_TAG_SIZE_LEN] =
+pub(crate) const AUDIO_ONLY_HEADER: [u8; FILE_HEADER_LEN + PREVIOUS_TAG_SIZE_LEN] =
     [b'F', b'L', b'V', 1, 0x04, 0, 0, 0, 9, 0, 0, 0, 0];
 
 /// The samples of one millisecond at [`SAMPLE_RATE`].

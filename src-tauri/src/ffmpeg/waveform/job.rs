@@ -308,7 +308,12 @@ pub fn run(
     sink.end(&message);
 }
 
-fn run_job(handle: &Arc<JobHandle>, request: JobRequest, sink: &dyn WaveformSink) -> EndMessage {
+/// The job itself, for a caller with a handle of its own (ADR 112). `sink` gets no end message.
+pub fn run_job(
+    handle: &Arc<JobHandle>,
+    request: JobRequest,
+    sink: &dyn WaveformSink,
+) -> EndMessage {
     let JobRequest {
         ffmpeg,
         path,

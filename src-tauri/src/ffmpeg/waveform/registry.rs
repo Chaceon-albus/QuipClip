@@ -9,12 +9,13 @@ use crate::procutil::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// One running job: its cancel flag and its processes.
+/// One running job: its cancel flag, its processes and its parts.
 #[derive(Debug)]
 pub struct JobHandle {
     pub id: u64,
     cancel: Arc<AtomicBool>,
     children: Mutex<Vec<Arc<Mutex<Child>>>>,
+    parts: Mutex<Vec<Arc<JobHandle>>>,
 }
 
 impl JobHandle {
@@ -23,7 +24,23 @@ impl JobHandle {
             id,
             cancel: Arc::new(AtomicBool::new(false)),
             children: Mutex::new(Vec::new()),
+            parts: Mutex::new(Vec::new()),
         }
+    }
+
+    /// A handle for a part of this job on another thread, with processes of its own (ADR 112).
+    /// [`JobHandle::signal`] of this job also ends the part. A signal of the part ends only the part.
+    #[must_use]
+    pub fn part(&self) -> Arc<Self> {
+        let part = Arc::new(Self::new(self.id));
+        self.parts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(part.clone());
+        if self.is_canceled() {
+            part.signal();
+        }
+        part
     }
 
     /// The cancel flag, for a reader that checks it between its reads.
@@ -85,6 +102,14 @@ impl JobHandle {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .kill();
+        }
+        let parts = self
+            .parts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for part in parts {
+            part.signal();
         }
     }
 }
@@ -259,6 +284,21 @@ mod tests {
         jobs.finish(handle.id);
         assert_eq!(jobs.begin(u64::MAX).unwrap_err(), Refusal::Closed);
         assert_eq!(jobs.admit(u64::MAX), Err(Refusal::Closed));
+    }
+
+    #[test]
+    fn a_signal_of_a_job_ends_its_parts_and_a_signal_of_a_part_ends_only_that_part() {
+        let jobs = WaveformJobs::default();
+        let handle = jobs.begin(10).unwrap();
+        let (first, second) = (handle.part(), handle.part());
+        first.signal();
+        assert!(first.is_canceled());
+        assert!(!handle.is_canceled());
+        assert!(!second.is_canceled());
+        jobs.close_for_exit();
+        assert!(second.is_canceled());
+        // A part that starts after the cancel is canceled from its start.
+        assert!(handle.part().is_canceled());
     }
 
     #[test]

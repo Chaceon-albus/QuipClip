@@ -127,6 +127,7 @@ fn prepare_audio_of(
     prepare_audio_with(
         AudioPreparation {
             scope: request.plan_scope(),
+            copy_audio: None,
             app_data_directory: &directory.path,
             cache_directory: &directory.path.join("cache"),
             cancel: &AtomicBool::new(false),

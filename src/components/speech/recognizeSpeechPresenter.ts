@@ -23,6 +23,7 @@ import type { MediaProbe } from "@/features/media/types";
 import type {
   RecognitionErrorCode,
   RecognitionPreparing,
+  RecognitionPreparingStep,
   RecognitionProgress,
 } from "@/features/speech/recognition/types";
 import type { SpeechEngine, SpeechLanguage } from "@/features/speech/types";
@@ -188,10 +189,13 @@ export const RECOGNITION_REPLACE_CHANGES_NOTE_KEY =
 
 /** How far a job that runs is, from its last messages. */
 export type RecognitionProgressMeasure =
-  /** The job reports no progress, or the check of the audio ended, or the total is not known. */
+  /** The job reports no progress, or its last step before it ended, or the total is not known. */
   | { readonly step: "starting"; readonly percent: null }
-  /** The job reads the audio to find its gaps (ADR 097). `percent` is a whole number. */
-  | { readonly step: "checkingAudio"; readonly percent: number }
+  /**
+   * The job reads the source and copies its audio (ADR 112), or it reads the audio to find its gaps (ADR
+   * 097). `percent` is a whole number.
+   */
+  | { readonly step: RecognitionPreparingStep; readonly percent: number }
   /** The job recognizes. `done` and `total` are seconds of the audio, with `done` in the total. */
   | {
       readonly step: "recognizing";
@@ -229,6 +233,12 @@ export function recognitionStepOf(phase: RecognizeSpeechPhase): RecognitionStep 
   }
 }
 
+/** The line under the bar for each step of the preparation. */
+const PREPARING_STEP_KEYS: Readonly<Record<RecognitionPreparingStep, string>> = {
+  readingAudio: "speechRecognition.readingAudio",
+  checkingAudio: "speechRecognition.checkingAudio",
+};
+
 /** What the dialog shows for the progress of a job that runs. */
 export interface RecognitionProgressView {
   /** 0 to 100, or null while the job reports no progress and while the total is not known. */
@@ -249,15 +259,15 @@ function percentOf(done: number, total: number): number {
   return Math.abs(percent - whole) < 1e-12 ? whole : percent;
 }
 
-/** `seconds` of the check of the audio, which are whole microseconds in Rust, in microseconds. */
+/** `seconds` of a message of the preparation, which are whole microseconds in Rust, in microseconds. */
 function microsecondsOf(seconds: number): number {
   return Math.round(seconds * 1_000_000);
 }
 
 /**
- * The measure of a job that runs, from the last progress of its check of the audio and of its
- * recognition. The seconds done are clamped to 0 and to the total, so no display passes the end.
- * Before the first progress of the recognition, the measure is the check of the audio while it reads.
+ * The measure of a job that runs, from the last progress of its preparation and of its recognition. The
+ * seconds done are clamped to 0 and to the total, so no display passes the end. Before the first progress
+ * of the recognition, the measure is the step of the preparation while it reads.
  */
 export function measureRecognitionProgress({
   preparing,
@@ -266,15 +276,15 @@ export function measureRecognitionProgress({
   readonly preparing: RecognitionPreparing | null;
   readonly progress: RecognitionProgress | null;
 }): RecognitionProgressMeasure {
-  const check =
+  const read =
     progress === null && preparing !== null
       ? presentAudioCheck(
           microsecondsOf(preparing.doneSeconds),
           microsecondsOf(preparing.totalSeconds),
         )
       : null;
-  if (check !== null) {
-    return { step: "checkingAudio", percent: check.barValue };
+  if (preparing !== null && read !== null) {
+    return { step: preparing.step, percent: read.barValue };
   }
   if (
     progress === null ||
@@ -291,9 +301,9 @@ export function measureRecognitionProgress({
 }
 
 /**
- * The view of a job that runs (`measureRecognitionProgress`). While the job checks the audio, the bar
- * has the whole percent of the line, which the number format of `locale` writes. Without a check, and
- * when the check ended, the bar has no value until the first progress of the recognition.
+ * The view of a job that runs (`measureRecognitionProgress`). While the job reads or checks the audio, the
+ * bar has the whole percent of the line, which the number format of `locale` writes. Without such a step,
+ * and when it ended, the bar has no value until the first progress of the recognition.
  */
 export function presentRecognitionProgress(
   job: Parameters<typeof measureRecognitionProgress>[0],
@@ -303,6 +313,7 @@ export function presentRecognitionProgress(
   switch (measure.step) {
     case "starting":
       return { percent: null, key: "speechRecognition.starting", values: {} };
+    case "readingAudio":
     case "checkingAudio": {
       const percent = new Intl.NumberFormat(locale, {
         style: "percent",
@@ -310,7 +321,7 @@ export function presentRecognitionProgress(
       }).format(measure.percent / 100);
       return {
         percent: measure.percent,
-        key: "speechRecognition.checkingAudio",
+        key: PREPARING_STEP_KEYS[measure.step],
         values: { percent },
       };
     }

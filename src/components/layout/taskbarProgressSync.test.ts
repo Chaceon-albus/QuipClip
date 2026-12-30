@@ -631,8 +631,16 @@ describe("the speech recognition (ADR 110)", () => {
   it.each([
     ["before the first progress", running()],
     [
+      "during the read of the source",
+      running({
+        preparing: { step: "readingAudio", doneSeconds: 40, totalSeconds: 100 },
+      }),
+    ],
+    [
       "during the check of the audio",
-      running({ preparing: { doneSeconds: 40, totalSeconds: 100 } }),
+      running({
+        preparing: { step: "checkingAudio", doneSeconds: 40, totalSeconds: 100 },
+      }),
     ],
     ["after a cancel", CANCELING],
   ] as [string, RecognizeSpeechPhase][])(

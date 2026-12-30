@@ -17,6 +17,8 @@ import {
   RECOGNITION_RUN_ERROR_CODES,
   RECOGNITION_START_ERROR_CODES,
   type RecognitionProgress,
+  RECOGNITION_PREPARING_STEPS,
+  type RecognitionPreparing,
 } from "@/features/speech/recognition/types";
 import { SPEECH_ENGINES, SPEECH_LANGUAGES } from "@/features/speech/types";
 import { isMacOSUserAgent, isSpeechPlatformUserAgent } from "@/lib/platform";
@@ -423,15 +425,16 @@ describe("presentRecognitionProgress", () => {
     ).toMatchObject({ percent: 0, values: { done: "0:00", total: "1:01:40" } });
   });
 
-  it("shows the check of the audio while it reads, before the recognition (ADR 097)", () => {
+  it("shows a step of the preparation while it reads, before the recognition (ADR 097, ADR 112)", () => {
     const present = (
       doneSeconds: number,
       progress: RecognitionProgress | null = null,
       locale = "en",
       totalSeconds = 100,
+      step: RecognitionPreparing["step"] = "checkingAudio",
     ) =>
       presentRecognitionProgress(
-        { preparing: { doneSeconds, totalSeconds }, progress },
+        { preparing: { step, doneSeconds, totalSeconds }, progress },
         locale,
       );
     // The bar has the whole percent of the line.
@@ -451,16 +454,24 @@ describe("presentRecognitionProgress", () => {
         values: { percent: `${percent}%` },
       });
     }
+    expect(present(42.5, null, "en", 100, "readingAudio")).toEqual({
+      percent: 42,
+      key: "speechRecognition.readingAudio",
+      values: { percent: "42%" },
+    });
     // The number format of the language writes the percent. French puts a space in it.
     const french = new Intl.NumberFormat("fr", { style: "percent" }).format(0.42);
     expect(french).not.toBe("42%");
     expect(present(42.5, null, "fr").values).toEqual({ percent: french });
-    // When the check ended, the dialog waits for the engine as before.
-    expect(present(100)).toEqual(presentProgress(null));
+    // When the step ended, the dialog waits for the next one or for the engine.
+    for (const step of RECOGNITION_PREPARING_STEPS) {
+      expect(present(100, null, "en", 100, step)).toEqual(presentProgress(null));
+    }
     // The first progress of the recognition replaces the check.
     const progress = { doneSeconds: 0, totalSeconds: 130 };
     expect(present(42.5, progress)).toEqual(presentProgress(progress));
     for (const catalog of [en, zhCN]) {
+      expect(catalog.speechRecognition.readingAudio).toContain("{{percent}}");
       expect(catalog.speechRecognition.checkingAudio).toContain("{{percent}}");
     }
   });
@@ -484,7 +495,7 @@ describe("recognitionStepOf (ADR 110, ADR 111)", () => {
     before: { kind: "idle" },
   } as const;
   const stepOf = (
-    preparing: RecognitionProgress | null,
+    preparing: RecognitionPreparing | null,
     progress: RecognitionProgress | null,
   ) =>
     recognitionStepOf({
@@ -508,10 +519,12 @@ describe("recognitionStepOf (ADR 110, ADR 111)", () => {
 
   it("gives a whole percent that rounds down, and never 100", () => {
     expect(stepOf(null, null)).toEqual({ step: "starting", percent: null });
-    expect(stepOf({ doneSeconds: 9.27, totalSeconds: 32 }, null)).toEqual({
-      step: "checkingAudio",
-      percent: 28,
-    });
+    for (const step of RECOGNITION_PREPARING_STEPS) {
+      expect(stepOf({ step, doneSeconds: 9.27, totalSeconds: 32 }, null)).toEqual({
+        step,
+        percent: 28,
+      });
+    }
     expect(stepOf(null, { doneSeconds: 42.9, totalSeconds: 100 })).toEqual({
       step: "recognizing",
       percent: 42,

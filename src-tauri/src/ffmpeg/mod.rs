@@ -1,6 +1,7 @@
 //! ffmpeg lifecycle support.
 
 pub mod audio_check;
+pub mod audio_copy;
 pub mod audio_formats;
 mod audio_source;
 pub mod capabilities;
@@ -13,7 +14,7 @@ pub mod preview;
 pub mod probe;
 pub mod waveform;
 
-pub use audio_check::{AudioCheck, AudioCheckProgress, CheckedRanges, SourceCheck};
+pub use audio_check::{AudioCheck, AudioCheckProgress, AudioReadStep, CheckedRanges, SourceCheck};
 pub use capabilities::{
     license_flags, parse_codec_list, parse_filter_list, parse_hwaccel_list, parse_program_version,
     parse_version, Candidate, CodecKind, EncoderStatus, LicenseFlags, ListedCodec, VersionInfo,

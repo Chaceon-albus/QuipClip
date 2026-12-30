@@ -528,6 +528,7 @@ impl Bench {
         let prepared = prepare_audio_with(
             AudioPreparation {
                 scope: request.plan_scope(),
+                copy_audio: None,
                 app_data_directory: &self.directory.path.join("app"),
                 cache_directory: &self.directory.path.join("cache"),
                 cancel: &AtomicBool::new(false),

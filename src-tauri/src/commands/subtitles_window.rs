@@ -315,6 +315,7 @@ impl SubtitlesRecognition {
 #[serde(rename_all = "camelCase")]
 pub enum SubtitlesRecognitionStep {
     Starting,
+    ReadingAudio,
     CheckingAudio,
     Recognizing,
     Canceling,

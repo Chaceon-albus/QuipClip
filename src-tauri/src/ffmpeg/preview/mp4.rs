@@ -261,6 +261,17 @@ fn tracks(moov: &[u8], movie: BoxPlace) -> impl Iterator<Item = BoxPlace> + '_ {
     boxes(moov, movie.body()).filter(|place| &place.kind == b"trak")
 }
 
+/// The number of the sample entries of the stream `stream` in the MP4 or MOV at `path`, or `None` when
+/// the file does not tell it. `stopped` ends the read. An audio track has more than one when its format
+/// changes, and the copy of the audio leaves such a track out (ADR 112).
+pub fn sample_entries(path: &Path, stream: usize, stopped: &dyn Fn() -> bool) -> Option<u32> {
+    let moov = read_movie(&mut File::open(path).ok()?, stopped)?;
+    let movie = find(&moov, 0..moov.len(), &[b"moov"])?;
+    let trak = tracks(&moov, movie).nth(stream)?;
+    let stsd = find(&moov, trak.body(), &[b"mdia", b"minf", b"stbl", b"stsd"])?;
+    u32_at(&moov, stsd.body + 4)
+}
+
 /// True when the pictures of the stream `stream` change and no audio track has a long hole beside them.
 /// `None` when the file does not tell it, when `ask` has no answer, and when `stopped` ends the check.
 fn look<F: Read + Seek>(
@@ -493,6 +504,8 @@ mod tests {
         be, boxed, ftyp, picture_unit, Shape, DEEPER, FIRST, TALLER,
     };
     use super::*;
+    use crate::flv::test_support::TestDirectory;
+    use std::fs;
     use std::io::{self, Cursor};
     use std::thread;
     use std::time::Instant;
@@ -635,6 +648,25 @@ mod tests {
             data.extend(boxed(b"moov", &[&moov.concat()]));
             data
         }
+    }
+
+    #[test]
+    fn the_sample_entries_of_a_stream_are_counted_and_an_unknown_count_is_none() {
+        let directory = TestDirectory::new();
+        let path = directory.path.join("source.mp4");
+        let movie = Movie::new(&[FIRST, TALLER], &[(1, None), (2, None)]);
+        fs::write(&path, movie.file()).unwrap();
+        // The track of the audio has no `stsd` here.
+        assert_eq!(sample_entries(&path, 0, &|| false), None);
+        assert_eq!(sample_entries(&path, 1, &|| false), Some(2));
+        assert_eq!(sample_entries(&path, 2, &|| false), None);
+        assert_eq!(sample_entries(&path, 1, &|| true), None);
+        assert_eq!(
+            sample_entries(&directory.path.join("none"), 1, &|| false),
+            None
+        );
+        fs::write(&path, b"no MP4").unwrap();
+        assert_eq!(sample_entries(&path, 1, &|| false), None);
     }
 
     /// A file that counts the bytes that were read.

@@ -239,6 +239,7 @@ fn output_size(
                         },
                         destination: None,
                         reads_pictures: true,
+                        copy_audio: None,
                         app_data_directory: &read.app_data_directory,
                         cache_directory: &read.cache_directory,
                         cancel: stop,

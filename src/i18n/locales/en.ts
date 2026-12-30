@@ -802,6 +802,9 @@ export const en = {
     // each line names the speech recognition.
     recognition: {
       starting: "Starting speech recognition…",
+      // The first step, which reads the whole file once and keeps a copy of its audio until the
+      // recognition ends (ADR 112). {{percent}} is as in `checkingAudio`.
+      readingAudio: "Speech · reading audio {{percent}}",
       // The step that reads the audio to find its gaps, before the recognition starts (ADR 097).
       // {{percent}} is a percent in the number format of the language, such as "40%".
       checkingAudio: "Speech · checking audio {{percent}}",
@@ -2169,12 +2172,15 @@ export const en = {
     hide: "Hide (recognition continues)",
     // It closes the dialog after a recognition that finished.
     done: "Done",
+    // Under the progress bar while QuipClip reads the whole video once and keeps a copy of its audio
+    // until the recognition ends (ADR 112). {{percent}} is as in `checkingAudio`.
+    readingAudio: "Reading the audio ({{percent}})…",
     // Under the progress bar while QuipClip reads the audio of the video to find its gaps, before
     // the recognition starts (ADR 097). {{percent}} is a percent in the number format of the
     // language, such as "40%".
     checkingAudio: "Checking the audio ({{percent}})…",
     // Under the progress bar before the first progress message of the recognition, while
-    // `checkingAudio` does not show.
+    // `readingAudio` and `checkingAudio` do not show.
     starting: "Starting the recognition…",
     // Under the progress bar. {{done}} and {{total}} are durations of the audio, such as "1:05"
     // and "12:30".
@@ -2334,11 +2340,12 @@ export const en = {
         "The files on the timeline have no audio, so QuipClip cannot recognize speech. You can import a subtitle file.",
     },
     // In place of the list, while no clip on the timeline has a subtitle and a recognition runs in the main
-    // window (ADR 111). The first four are the steps of the recognition, as a title. The name of the file,
+    // window (ADR 111). The first five are the steps of the recognition, as a title. The name of the file,
     // a progress bar and the button `show` follow. That button shows the dialog `speechRecognition` in the
     // main window.
     recognition: {
       starting: "Starting the recognition",
+      readingAudio: "Reading the audio",
       checkingAudio: "Checking the audio",
       recognizing: "Recognizing speech",
       canceling: "Canceling the recognition",

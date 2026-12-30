@@ -473,6 +473,7 @@ export const zhCN: TranslationCatalog = {
     },
     recognition: {
       starting: "正在启动语音识别…",
+      readingAudio: "识别语音 · 读取音频 {{percent}}",
       checkingAudio: "识别语音 · 检查音频 {{percent}}",
       running: "正在识别语音 {{percent}}",
       canceling: "正在停止语音识别…",
@@ -1449,6 +1450,7 @@ export const zhCN: TranslationCatalog = {
     runInBackground: "后台运行",
     hide: "隐藏（识别继续）",
     done: "完成",
+    readingAudio: "正在读取音频（{{percent}}）…",
     checkingAudio: "正在检查音频（{{percent}}）…",
     starting: "正在启动语音识别…",
     progress: "已识别 {{done}} / {{total}}",
@@ -1528,6 +1530,7 @@ export const zhCN: TranslationCatalog = {
     },
     recognition: {
       starting: "正在启动语音识别",
+      readingAudio: "正在读取音频",
       checkingAudio: "正在检查音频",
       recognizing: "正在识别语音",
       canceling: "正在取消语音识别",

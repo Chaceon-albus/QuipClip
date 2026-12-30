@@ -134,6 +134,7 @@ document summarizes them and shows how the parts fit together.
 | [`109-open-audio-files-in-projects-of-their-own.md`](../.agents/decisions/109-open-audio-files-in-projects-of-their-own.md)                                             | A project can have audio files in place of videos, with steps of 10 ms and its own player  |
 | [`110-let-a-recognition-run-behind-the-editor.md`](../.agents/decisions/110-let-a-recognition-run-behind-the-editor.md)                                                 | A recognition of speech continues while its dialog is closed, and the status bar shows it  |
 | [`111-offer-a-recognition-in-the-subtitle-window.md`](../.agents/decisions/111-offer-a-recognition-in-the-subtitle-window.md)                                           | The subtitle window opens the Recognize Speech dialog, and shows a recognition that runs   |
+| [`112-read-the-source-of-a-recognition-once.md`](../.agents/decisions/112-read-the-source-of-a-recognition-once.md)                                                     | A recognition copies the audio of a video once, and makes the envelope from the copy       |
 
 ## Shape
 
@@ -405,7 +406,8 @@ the envelope fills from left to right. An FLV goes to FFmpeg as runs of its audi
 read puts the audio at the wrong time after a changed AAC configuration, and it drops the
 recording after a restart of the timestamps. The result goes into a cache of at most 256 MiB in the application cache
 directory, and the Settings window can clear it. One canvas above the segments draws the
-envelope of each clip. See ADR 056.
+envelope of each clip. See ADR 056. A recognition of speech normally also writes the envelope of its
+video into the cache (ADR 112).
 
 ## Audio sources
 
@@ -674,7 +676,8 @@ The read of the audio gaps can take minutes. After 1 second of these reads, the 
 preparation that succeeds can come earlier. After the first event, the dialog shows the percent of the
 check until the check ends. While the dialog is hidden, the status bar normally shows it (ADR 097). The
 percent is the part of the time ranges that the check passed. The loudness measurement and the
-recognition send the progress of the check through their channels.
+recognition send the progress of the check through their channels. A recognition normally copies the
+audio before the check, and its channel also gives the progress of the copy (ADR 112).
 
 An FLV input normally does not use `-ss` (ADR 046). It opens a `concat` of a head and a `subfile`
 slice. The slice normally starts at the keyframe at or before the seek. For a seek at or before the
@@ -843,12 +846,20 @@ A recognition takes the request of the loudness measurement (ADR 061), with one 
 piece from the start to the end of the video. The preset is a fixed one in the code, so the
 export presets and the segments do not change a recognition:
 
-1. FFmpeg writes the audio of the piece at 16000 Hz. The job mixes the channels to mono and
+1. The preparation copies the audio stream of the video into the work directory, without a decode
+   (`src-tauri/src/ffmpeg/audio_copy.rs`, ADR 112). So it reads the source once, and the later steps
+   read the copy. The copy goes with the work directory. When QuipClip cannot make a copy with surely
+   the same audio, and for an audio file, the later steps read the source.
+2. FFmpeg writes the audio of the piece at 16000 Hz. The job mixes the channels to mono and
    writes the samples to the worker.
-2. The worker writes one JSON object on each line. A line is a segment of text with its times, a
+3. The worker writes one JSON object on each line. A line is a segment of text with its times, a
    report of the progress, or the end.
-3. The job makes the cues from the segments. The time of a cue counts from the start PTS of the
+4. The job makes the cues from the segments. The time of a cue counts from the start PTS of the
    video.
+
+While the worker runs, the job makes the audio envelope of ADR 056 from the copy, and writes it into
+the cache of the envelopes (`speech_recognition/envelopes.rs`). A failure of the envelope does not
+change the recognition.
 
 A close of the Recognize Speech dialog hides it, and the recognition continues (ADR 110). The
 status bar then shows its progress and its outcome, next to those of an export. One recognition runs

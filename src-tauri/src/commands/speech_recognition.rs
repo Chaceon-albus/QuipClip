@@ -6,8 +6,10 @@
 //! engine of the request ([`crate::speech::recognition::engine`]), and returns at once. The job
 //! then prepares the audio as the measurement of loudness prepares it (ADR 061), on a helper
 //! thread with the time limits of ADR 050 ([`prepare_on_helper`]), with the output option
-//! `-ar 16000`. It runs the audio process of FFmpeg and the worker ([`job::run`]). The progress
-//! and the end go to the page through the channel of the request.
+//! `-ar 16000`. The preparation first copies the audio of a video into the work directory, so it reads
+//! the source once ([`audio_copy`], ADR 112). The job runs the audio process of FFmpeg and the worker
+//! ([`job::run`]), and beside them it makes the envelope of the copied audio ([`envelopes`]). The
+//! progress and the end go to the page through the channel of the request.
 //!
 //! The start refuses a request, and holds no slot after the refusal:
 //!
@@ -34,6 +36,7 @@
 //! a close of the main window and the exit of the application cancel the running recognition
 //! (`lib.rs`).
 
+use self::envelopes::{envelopes_of, run_beside};
 use super::audio_job::{
     parse_object, prepare_audio_with, spawn_job, system_thread, AudioPreparation, JobEnds, Kept,
     Places, PreparedAudio, StartJobThread,
@@ -42,6 +45,7 @@ use super::export::{
     discover_for_export, prepare_on_helper, validate_request_preset, ExportCommandError,
     ExportPieceWire, ExportSourceWire, PlanScope, PreparationLimits, PreparationStageCell,
 };
+use crate::ffmpeg::audio_copy;
 use crate::ffmpeg::export::front_graph::probe_front_graphs;
 use crate::ffmpeg::export::graph_file::probe_graph_file_option;
 use crate::ffmpeg::export::{ExportAudioMode, ExportErrorCode, ExportPlan, ExportStreams};
@@ -486,12 +490,16 @@ fn run_recognition(
     let request = job.request;
     let places = job.places;
     let preview_windows = job.preview_windows;
+    let cache_root = places.cache.clone().ok();
+    // The exit of the application and a cancel end the process of the copy through this handle.
+    let copying = handle.part();
     let prepared = prepare_and_report(handle, sink, limits, move |stop, stage| {
         let app_data = places.app_data.clone().map_err(ExportCommandError::new)?;
         let cache = places.cache.clone().map_err(ExportCommandError::new)?;
         prepare_recognition_with(
             AudioPreparation {
                 scope: request.plan_scope(),
+                copy_audio: Some(&|request| audio_copy::copy_audio(request, &copying)),
                 app_data_directory: &app_data,
                 cache_directory: &cache,
                 cancel: stop,
@@ -507,6 +515,12 @@ fn run_recognition(
             ffmpeg::probe_audio_gaps,
         )
     });
+    let envelopes = prepared.as_ref().map_or_else(
+        |_| Vec::new(),
+        |prepared| envelopes_of(&prepared.ffmpeg, &prepared.copies),
+    );
+    // The work directory with the copies goes when `finish_recognition` returns, and the envelopes end
+    // inside its run.
     finish_recognition(
         handle,
         prepared,
@@ -514,13 +528,21 @@ fn run_recognition(
         || worker.command(),
         held,
         sink,
-        job::run,
+        |handle, run, hooks, unreaped, sink| {
+            run_beside(
+                handle,
+                envelopes,
+                cache_root,
+                |outcome| matches!(outcome, RunOutcome::Finished(_)),
+                || job::run(handle, run, hooks, unreaped, sink),
+            )
+        },
     )
 }
 
 /// Run `prepare` on the helper thread of preparation ([`prepare_on_helper`]), and send the progress
-/// of its check of the audio to `sink` (ADR 097). A page that is gone cancels the job, as for a
-/// progress message of the run.
+/// of its copy of the audio (ADR 112) and of its check of the audio (ADR 097) to `sink`. A page that
+/// is gone cancels the job, as for a progress message of the run.
 fn prepare_and_report<T: Send + 'static>(
     handle: &JobHandle,
     sink: &dyn RecognitionSink,
@@ -700,6 +722,8 @@ fn timing_failure(error: TimingError) -> StartsFailure {
         }
     }
 }
+
+mod envelopes;
 
 #[cfg(test)]
 mod tests;

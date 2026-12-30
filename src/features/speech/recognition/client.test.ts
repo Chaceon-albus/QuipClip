@@ -108,10 +108,9 @@ describe("the recognition client (ADR 085)", () => {
     const { started, channel, handlers, job } = setup();
     started.resolve({ jobId: 3 });
     await expect(job.started).resolves.toEqual({ jobId: 3 });
-    channel.onmessage({ type: "preparing", doneSeconds: 3, totalSeconds: 4 });
-    expect(handlers.onPreparing.mock.calls).toEqual([
-      [{ doneSeconds: 3, totalSeconds: 4 }],
-    ]);
+    const preparing = { step: "readingAudio", doneSeconds: 3, totalSeconds: 4 };
+    channel.onmessage({ type: "preparing", ...preparing });
+    expect(handlers.onPreparing.mock.calls).toEqual([[preparing]]);
     expect(handlers.onProgress).not.toHaveBeenCalled();
     channel.onmessage({ type: "progress", doneSeconds: 1, totalSeconds: 2 });
     expect(handlers.onPreparing).toHaveBeenCalledTimes(1);
@@ -228,7 +227,12 @@ describe("the recognition client (ADR 085)", () => {
       { cmd: BACKEND_COMMANDS.CANCEL_SPEECH_RECOGNITION, args: { jobId: 5 } },
     ]);
     // The messages that come late: no progress, and one end as `invalidResponse`.
-    channel.onmessage({ type: "preparing", doneSeconds: 1, totalSeconds: 2 });
+    channel.onmessage({
+      type: "preparing",
+      step: "readingAudio",
+      doneSeconds: 1,
+      totalSeconds: 2,
+    });
     expect(handlers.onPreparing).not.toHaveBeenCalled();
     channel.onmessage({ type: "progress", doneSeconds: 1, totalSeconds: 2 });
     expect(handlers.onProgress).not.toHaveBeenCalled();

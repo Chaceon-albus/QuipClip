@@ -130,6 +130,7 @@ fn prepare_recognition(
     prepare_audio_with(
         AudioPreparation {
             scope: request.plan_scope(),
+            copy_audio: None,
             app_data_directory: &directory.path,
             cache_directory: &directory.path.join("recognition-cache"),
             cancel: &AtomicBool::new(false),
@@ -700,6 +701,7 @@ fn the_starts_of_real_files_are_the_starts_of_a_recognition() {
     let prepared = prepare_audio_with(
         AudioPreparation {
             scope: request.plan_scope(),
+            copy_audio: None,
             app_data_directory: &directory.path,
             cache_directory: &directory.path.join("cache"),
             cancel: &AtomicBool::new(false),

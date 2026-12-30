@@ -1270,6 +1270,7 @@ fn picture_reads_without_a_destination(
             scope: request.plan_scope(),
             destination: None,
             reads_pictures: false,
+            copy_audio: None,
             app_data_directory: &directory.path.join("app"),
             cache_directory: &directory.path.join("cache"),
             cancel: &AtomicBool::new(false),

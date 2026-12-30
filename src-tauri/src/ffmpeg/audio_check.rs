@@ -18,9 +18,20 @@ const MICROSECONDS_PER_SECOND: i128 = 1_000_000;
 /// larger one.
 const JAVASCRIPT_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
+/// What a preparation reads while it reports progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioReadStep {
+    /// The copy of the audio of a source into the work directory (ADR 112). Only a recognition of
+    /// speech makes one.
+    Copy,
+    /// The check of the audio (ADR 097).
+    Check,
+}
+
 /// How much of the audio the reads read, in whole microseconds of the timelines of the sources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioCheckProgress {
+    pub step: AudioReadStep,
     /// From 0 to [`Self::total_us`]. It is equal to the total only when no read is left.
     pub read_us: u64,
     /// Above 0.
@@ -153,6 +164,7 @@ impl AudioCheck {
         }));
         let most = if each_ended { total_us } else { below_total };
         Some(AudioCheckProgress {
+            step: AudioReadStep::Check,
             read_us: read_us.min(most),
             total_us,
         })

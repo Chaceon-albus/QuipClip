@@ -348,8 +348,11 @@ const KILLED_POLL: std::time::Duration = std::time::Duration::from_millis(1);
 ///
 /// A child that ends by itself is reported at once, as by `std`.
 ///
-/// **On macOS and Linux this is a [`std::process::Child`] and no more.** A kill ends one process,
-/// and a drop neither kills nor reaps it.
+/// **On macOS and Linux this is a [`std::process::Child`] and one thing more.** A kill ends one
+/// process, and a drop neither kills nor reaps it. So the program behind a launcher runs on after a
+/// kill. But an `ffmpeg` with a pipe to its stdin stops by itself at the key `q`, and a launcher that
+/// runs it in the foreground passes its stdin on. So [`Child::kill`] first writes that key when the caller left the
+/// pipe in [`Child::stdin`] (ADR 112).
 #[derive(Debug)]
 pub struct Child {
     /// The pipe to the stdin of the process, when the command asked for one.
@@ -376,6 +379,11 @@ impl Child {
         #[cfg(windows)]
         if let Some(job) = &mut self.job {
             return job.kill();
+        }
+        // Nothing else wrote to a pipe that is still here, so it has space, and the write does not wait.
+        #[cfg(not(windows))]
+        if let Some(stdin) = &mut self.stdin {
+            let _ = std::io::Write::write_all(stdin, b"q");
         }
         self.process.kill()
     }
@@ -515,6 +523,41 @@ mod tests {
             EXPECTED_LINE,
             "the child's stdout must reach the parent through the pipe it was given"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kill_also_stops_the_program_behind_a_launcher_that_reads_the_key_q() {
+        let directory = crate::flv::test_support::TestDirectory::new();
+        let ended = directory.path.join("ended");
+        let program = directory.path.join("program.sh");
+        let launcher = directory.path.join("launcher.sh");
+        // The program ends at the key, and the launcher waits for it.
+        let key = "key=$(dd bs=1 count=1 2>/dev/null)";
+        let text = format!(
+            "echo ready\n{key}\n[ \"$key\" = q ] && : > '{}'\n",
+            ended.display()
+        );
+        std::fs::write(&program, text).unwrap();
+        let text = format!("/bin/sh '{}'\nexit 1\n", program.display());
+        std::fs::write(&launcher, text).unwrap();
+        let mut child = spawn(
+            command_without_console("/bin/sh")
+                .arg(&launcher)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped()),
+        )
+        .unwrap();
+        let mut ready = [0; 6];
+        let mut stdout = child.stdout.take().unwrap();
+        stdout.read_exact(&mut ready).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let deadline = std::time::Instant::now() + SOON;
+        while !ended.exists() {
+            assert!(std::time::Instant::now() < deadline, "the program runs on");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// A limit that no test waits for.
