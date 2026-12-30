@@ -48,7 +48,7 @@ use std::cmp::Reverse;
 /// ADR 046 with the widest numbers that the code can write and with a graph in front (ADR 098),
 /// every path of 259 characters, and every setting at its widest. The tests
 /// `max_export_inputs_fit_the_windows_budget_at_the_widest_settings` and
-/// `one_more_input_does_not_fit_the_windows_budget` in `arguments.rs` measure it and hold it
+/// `one_more_input_does_not_fit_the_windows_budget` in `windows_budget.rs` measure it and hold it
 /// maximal: a change that makes a command longer or shorter fails one of the two. The one process
 /// of an export without video sets the limit: it names the graphs in front, and it also has the
 /// options of the preset. The audio process of ADR 043 names these graphs without the options, and

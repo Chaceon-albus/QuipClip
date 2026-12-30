@@ -1,5 +1,5 @@
 {
-  "description": "Shared samples of the rule of a segment name (ADR 065). The vitest of isValidSegmentName in segmentName.test.ts and the test of the project loader in src-tauri/src/project/mod.rs run every case. A case gives its text as `text`, or as UTF-16 code units in `utf16` when the text holds a lone surrogate, which JSON parsers of Rust refuse. `repeat` repeats the text that many times.",
+  "description": "Shared samples of the rule of a segment name (ADR 065). The vitest of isValidSegmentName in segmentName.test.ts and the test of the project loader in src-tauri/src/project/tests.rs run every case. A case gives its text as `text`, or as UTF-16 code units in `utf16` when the text holds a lone surrogate, which JSON parsers of Rust refuse. `repeat` repeats the text that many times.",
   "cases": [
     { "name": "one letter", "text": "a", "valid": true },
     { "name": "a word", "text": "Intro", "valid": true },
