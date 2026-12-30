@@ -1265,7 +1265,7 @@ AGENTS.md              rules an agent follows here
 docs/architecture.md   this file
 docs/releasing.md      the steps of a release
 .agents/decisions/     one record per decision
-.agents/skills/        dev-workflow, and two skills as git submodules
+.agents/skills/        dev-workflow, architecture-decisions and two language submodules
 .claude/skills/        symlinks into .agents/skills, so Claude Code finds them
 scripts/               the version, the release assets, the FFmpeg manifest, the Vulkan SDK
 .cargo/                config.toml, which gives CMake the toolchain file (Windows)
@@ -1294,12 +1294,10 @@ registry now emits an import of an extra npm package, so a new primitive is buil
 ```bash
 pnpm install
 pnpm tauri dev
-pnpm format:check
-pnpm lint && pnpm typecheck && pnpm build && pnpm test
-cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
-The `dev-workflow` skill defines the local checks for each change (ADR 113).
+The [verification reference](../.agents/skills/dev-workflow/references/verification.md)
+in `dev-workflow` defines the local checks for each change (ADR 113).
 CI runs the full checks on `windows-latest` and `macos-latest` for pushes to `main`,
 pull requests and manual runs. The release workflow runs the same checks on each
 release tag.

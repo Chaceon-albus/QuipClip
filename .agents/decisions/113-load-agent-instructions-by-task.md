@@ -30,11 +30,9 @@ Use the repository and the architecture index to find the files and decisions th
 
 Keep one logical change in each commit (ADR 009). Keep independent review for all changes
 except mechanical edits to documentation. Resolve disputed findings with evidence.
-Select local checks by the impact of the change (ADR 033). The verification reference
+Select local checks by the impact of the change (ADR 033). The
+[verification reference](../skills/dev-workflow/references/verification.md)
 in `dev-workflow` defines the checks.
-
-Until the skills implement this decision, follow the existing procedures in
-`AGENTS.md` and `dev-workflow`.
 
 ## Consequences
 

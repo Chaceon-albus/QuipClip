@@ -265,7 +265,7 @@ pnpm tauri dev      # run
 pnpm tauri build    # package
 ```
 
-[`AGENTS.md`](AGENTS.md) 列出了检查代码的命令。
+各类改动需运行的检查命令见[本地检查](.agents/skills/dev-workflow/references/verification.md)。
 
 ## 文档
 

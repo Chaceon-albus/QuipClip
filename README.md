@@ -486,7 +486,8 @@ pnpm tauri dev      # run
 pnpm tauri build    # package
 ```
 
-[`AGENTS.md`](AGENTS.md) lists the commands that check the code.
+See [Local checks](.agents/skills/dev-workflow/references/verification.md) for the
+commands to run for each type of change.
 
 ## Documents
 
