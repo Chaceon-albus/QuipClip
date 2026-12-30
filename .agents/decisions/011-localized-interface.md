@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-08-29
 - Deciders: capric98
-- Amended by: ADR 033, ADR 038
+- Amended by: ADR 033, ADR 038, ADR 113
 
 ## Context
 
@@ -82,12 +82,11 @@ Translators must receive the complete source message, named placeholders such as
 positional placeholders such as `%s` or `{0}`. Components must not assemble sentences
 from translated fragments.
 
-ADR 033 requires an independent reviewer before each commit. Before a catalog commit, that
-reviewer must also check new or changed English and Simplified Chinese interface text. It
-proposes corrections. For each changed key, give the reviewer the English message, the
-Simplified Chinese message, placeholder definitions, and interface context. The reviewer
-uses the project's controlled-language skills when the text is technical. The main agent
-must check each proposed correction before it accepts it.
+Before each catalog commit, an independent reviewer checks the changed English and
+Simplified Chinese interface text (ADR 033, ADR 113). Give the reviewer both messages,
+the placeholder definitions and the interface context for each changed key. The reviewer
+proposes corrections. The main agent checks each proposal. Catalog review does not use
+the language skills.
 
 An earlier version of this record also required a Gemini language review through `agy`.
 ADR 033 removed that requirement. Run another agent tool for this check only when the user

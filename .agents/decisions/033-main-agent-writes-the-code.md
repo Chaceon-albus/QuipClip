@@ -5,6 +5,7 @@
 - Deciders: capric98
 - Supersedes: ADR 008
 - Amends: ADR 009, ADR 011
+- Amended by: ADR 113
 
 ## Context
 
@@ -17,9 +18,8 @@ On 2026-09-24 the user withdrew that working method. A task no longer requires `
 the frontend, and the main agent no longer only orchestrates. Another agent tool, such as
 `agy` or `codex`, runs only when the user asks for it.
 
-Some rules of ADR 008 do not depend on the routing: the independent review, the Opus tier,
-the location of the gate, and the `cargo test` rule. This record keeps them, so that
-ADR 008 can retire as a whole.
+This record retained the independent review, the Opus tier and the gate from ADR 008.
+ADR 113 later changed the scope of review and local checks.
 
 An agent that reviews its own work finds fewer faults than a second agent. The first agent
 already accepted every choice it made. That reason for the independent review still
@@ -43,10 +43,10 @@ for a tool:
 - Run the model that the user names. When the user names no model, run the newest model
   that the tool offers. When the tool offers more than one model family, ask the user
   which family to run.
-- A run failed when the command is missing, when it exits non-zero, **or when
-  `git status --porcelain` shows no change**. A command-line agent can exit zero and write
-  nothing.
-- On a failure, tell the user. Then the main agent writes the unit.
+- Check the result against the requested task. A read-only review can succeed without
+  edits. For a requested edit, compare the work before and after the run.
+- If the tool fails, tell the user. The main agent completes the task within the
+  scope that the user authorized.
 
 **The model tier.** A Claude subagent runs the newest Claude Opus model. A writer runs at
 medium reasoning. A reviewer starts at high reasoning. The user compared two candidates.
@@ -58,38 +58,21 @@ vendor publishes a new version every few months and a pinned version goes stale.
 commit trailer is the one exception. A trailer records what ran, so it names the exact
 model. See ADR 009.
 
-**The review.** The reviewing agent is never the writing agent. A subagent that did not
-write the diff reviews it. This rule applies when the main agent wrote the diff, and also
-when a subagent or another agent tool wrote it. The reviewer runs at a higher reasoning
-level than a writing subagent. It reads the diff against the ADRs and against the
-acceptance criteria. For a catalog change, it also checks the English and Simplified
-Chinese text. ADR 011 states that check.
+**The review.** An agent that did not write any part of the unit reviews it against
+the acceptance criteria and the relevant ADRs. Only mechanical edits to documentation
+can omit this review (ADR 113). For a catalog change, the reviewer also checks both
+languages (ADR 011).
 
-**The gate.** The `dev-workflow` skill states the gate, in section 5. It is the only
-normative copy. This record does not restate the commands. Four documents each carried a
-copy once, and the copies disagreed about `cargo test`.
+The main agent checks each blocking finding. Correct a confirmed fault. If the evidence
+contradicts a finding, explain why. Investigate a disputed finding before the commit.
 
-`cargo test` is required when the unit changed any file under `src-tauri/`. The main agent
-may skip it otherwise. Continuous integration runs `cargo test` and `pnpm test` on every
-push and every pull request, on both shipping platforms. A skipped local run therefore
-delays the signal. It does not lose it.
-
-**The operating detail.** The `dev-workflow` skill at
-`.agents/skills/dev-workflow/SKILL.md` holds the steps and the commands. `AGENTS.md` holds
-a short form only, because it loads on every turn. Claude Code reads skills from
-`.claude/skills/`, and symlinks there point to `.agents/skills/`.
+**The gate.** The `dev-workflow` skill defines the local checks in one place. Four
+copies of the gate once disagreed about `cargo test`. ADR 113 replaces the fixed gate
+with checks for the affected areas. CI still checks both platforms.
 
 ## Consequences
 
-- A unit needs no model list, no brief for a second tool, and no check that the second
-  tool wrote anything. That work returns only when the user asks for another tool.
-- The frontend and the Rust backend follow the same path.
-- The review stays independent. Each unit therefore still costs at least two agent runs.
-- A catalog commit needs no `agy`. The independent reviewer checks the catalog text.
-- This record supersedes ADR 008. The routing tables of ADR 008 no longer apply. Its
-  review rule, its model tier, its gate rule, and its `cargo test` rule continue in this
-  record.
-- The skill keeps a short section for a run that the user asks for, so that the failure
-  check survives.
-- The skill must stay in step with this record. This record states the decision. The skill
-  states the steps and the commands.
+- The frontend and the Rust backend use the same rules for authors and reviewers.
+- The user controls when another agent tool runs.
+- Independent review costs at least one extra agent run per reviewed unit.
+- A skill gives the steps. The ADRs record the decisions behind them.

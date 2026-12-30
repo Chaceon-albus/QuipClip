@@ -31,7 +31,7 @@ document summarizes them and shows how the parts fit together.
 | [`006-encoder-capability-probing.md`](../.agents/decisions/006-encoder-capability-probing.md)                                                                           | List the encoders, then smoke-test them, then cache                                        |
 | [`007-single-track-source-time-timeline.md`](../.agents/decisions/007-single-track-source-time-timeline.md)                                                             | One source-PTS timeline with ordered half-open segments                                    |
 | [`008-multi-agent-development-workflow.md`](../.agents/decisions/008-multi-agent-development-workflow.md)                                                               | Superseded by ADR 033                                                                      |
-| [`009-incremental-commit-policy.md`](../.agents/decisions/009-incremental-commit-policy.md)                                                                             | One reviewed unit, one commit, no push                                                     |
+| [`009-incremental-commit-policy.md`](../.agents/decisions/009-incremental-commit-policy.md)                                                                             | One logical change per commit, no push                                                     |
 | [`010-project-file-format.md`](../.agents/decisions/010-project-file-format.md)                                                                                         | Version 1 JSON with exact source-PTS boundaries                                            |
 | [`011-localized-interface.md`](../.agents/decisions/011-localized-interface.md)                                                                                         | English and Simplified Chinese interface with a saved setting                              |
 | [`012-macos-homebrew-path-discovery.md`](../.agents/decisions/012-macos-homebrew-path-discovery.md)                                                                     | Homebrew path fallback for macOS GUI applications                                          |
@@ -135,6 +135,7 @@ document summarizes them and shows how the parts fit together.
 | [`110-let-a-recognition-run-behind-the-editor.md`](../.agents/decisions/110-let-a-recognition-run-behind-the-editor.md)                                                 | A recognition of speech continues while its dialog is closed, and the status bar shows it  |
 | [`111-offer-a-recognition-in-the-subtitle-window.md`](../.agents/decisions/111-offer-a-recognition-in-the-subtitle-window.md)                                           | The subtitle window opens the Recognize Speech dialog, and shows a recognition that runs   |
 | [`112-read-the-source-of-a-recognition-once.md`](../.agents/decisions/112-read-the-source-of-a-recognition-once.md)                                                     | A recognition copies the audio of a video once, and makes the envelope from the copy       |
+| [`113-load-agent-instructions-by-task.md`](../.agents/decisions/113-load-agent-instructions-by-task.md)                                                                 | Load agent instructions by task and select local checks by impact                          |
 
 ## Shape
 
@@ -1298,11 +1299,10 @@ pnpm lint && pnpm typecheck && pnpm build && pnpm test
 cd src-tauri && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
-The `dev-workflow` skill states the commit gate, in section 5, and it is the only
-normative copy. `cargo test` is part of that gate when a unit changed any file under
-`src-tauri/`. Continuous integration runs every command above on `windows-latest` and
-`macos-latest`, for every push to `main` and every pull request. The release workflow runs
-the same checks on each release tag.
+The `dev-workflow` skill defines the local checks for each change (ADR 113).
+CI runs the full checks on `windows-latest` and `macos-latest` for pushes to `main`,
+pull requests and manual runs. The release workflow runs the same checks on each
+release tag.
 
 TypeScript is held at 6.0, because `typescript-eslint` caps its peer range below 6.1.
 

@@ -3,6 +3,7 @@
 - Status: Accepted
 - Date: 2026-08-29
 - Deciders: capric98
+- Amended by: ADR 113
 
 ## Context
 
@@ -42,5 +43,5 @@ commands and events.
 - The web view decodes different codec sets on each platform. ADR 003 handles this.
 - The team must maintain two languages and keep the shared data model in step. ADR 002
   defines the shared time type on both sides.
-- shadcn/ui source lands in `src/components/ui/`. It is generated code, so it commits
-  separately from hand-written code. See ADR 009.
+- shadcn/ui source lands in `src/components/ui/`. Keep independent changes to generated
+  files in separate commits (ADR 009, ADR 113).

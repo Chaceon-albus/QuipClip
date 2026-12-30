@@ -1,9 +1,9 @@
-# 009. Commit each reviewed unit, and never push
+# 009. Commit each logical change, and never push
 
 - Status: Accepted
 - Date: 2026-08-29
 - Deciders: capric98
-- Amended by: ADR 033
+- Amended by: ADR 033, ADR 113
 
 ## Context
 
@@ -16,66 +16,28 @@ batch many changes into one commit.
 
 ## Decision
 
-**Commit when all four conditions hold.** Do not wait for the end of the task.
+**One unit is one logical change.** A reviewer must be able to understand the change
+and a maintainer must be able to revert it independently. A unit can include an ADR,
+its implementation across several modules, tests and documentation. Separate unrelated
+refactors, renames, dependency updates and generated files.
 
-1. The unit is complete. It compiles, it does what it claims, and nothing else in the
-   repository points at a file that does not exist yet.
-2. The review passed. An independent agent read the diff and raised no blocking finding.
-3. The gate passed. Section 5 of the `dev-workflow` skill states it, and it is the only
-   normative copy. `cargo test` is part of it when the unit changed any file under
-   `src-tauri/`. ADR 033 records why the main agent may skip it otherwise. This condition
-   once read "at the strictest level available at that moment", which was written before
-   the scaffold existed and gave no way to tell whether a commit had met it.
-4. `git status --porcelain` lists only the files of this unit. If it lists more, stage by
-   name instead of staging everything.
+Commit each unit as soon as all four conditions hold (ADR 113).
 
-**One unit is one of these.**
+1. The unit is complete and works on its own.
+2. The required review is complete. No blocking finding remains unresolved (ADR 033).
+3. The checks that `dev-workflow` requires for this unit passed.
+4. The commit contains only the changes in this unit. Preserve unrelated changes,
+   including changes that the user already staged.
 
-| Unit                      | Example                                                                                                              |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| One decision record       | One ADR file, one commit. Reverting one decision must not disturb another.                                           |
-| One module or component   | `TimelineRuler.tsx` with its types and its test.                                                                     |
-| One configuration concern | All the lint and format configuration. Not lint plus a feature.                                                      |
-| One dependency change     | A version change and its lockfile, alone.                                                                            |
-| One generated output      | The `tauri icon` output, or a batch of `shadcn add` components. Generated code never travels with hand-written code. |
+**Message and attribution.** Use Conventional Commits. Choose a scope that describes
+the change. The scopes in `dev-workflow` are examples. State why the change matters.
+Reference the decisions that the change implements, amends or replaces. Include a
+`BREAKING CHANGE:` footer for changes to the project file schema (ADR 010) or the
+Tauri command surface.
 
-Never join a refactor to a behaviour change. Never join a rename to an edit. When a unit
-contains two units, commit twice.
-
-**Message format.**
-
-```
-<type>(<scope>): <subject>
-
-<why the change exists, wrapped at 72 columns>
-
-Refs: ADR-003
-```
-
-- Types: `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`,
-  `revert`.
-- Scopes: `timeline`, `preview`, `export`, `ffmpeg`, `project`, `settings`, `time`, `ui`,
-  `theme`, `icons`, `tauri`, `agents`, `adr`, `deps`.
-- Subject: imperative, lower case, no full stop, 72 characters or fewer. Write "add
-  rational time type", not "added" and not "adds".
-- Body: state why. The diff already states what. Omit the body only when the subject is
-  complete on its own.
-- `Refs: ADR-00N` whenever the commit implements, changes, or supersedes a decision.
-- `BREAKING CHANGE:` in the footer for a change to the project file schema (ADR 010) or to
-  the Tauri command surface.
-
-**Attribution trailers.** Record who wrote the code and who reviewed it. `Assisted-By`
-names a subagent or another agent tool that wrote the diff. Omit it when the main agent
-wrote the diff.
-
-```
-Assisted-By: <tool>/<model-id>
-Reviewed-By: subagent/<model-id>
-Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
-```
-
-Do not invent an email address for a tool that has no identity. The bare `tool/model`
-string is the point.
+Record the actual reviewer when a review took place. Credit a writing subagent or an
+external tool only if it contributed to the change. Never invent a model, a name or
+an email address. The commit procedure in `dev-workflow` gives the format.
 
 **Hard limits.**
 
@@ -93,7 +55,6 @@ by hand.
 ## Consequences
 
 - `git log --oneline` reads as a narrative of the work.
-- `git revert` removes one decision.
-- Each commit needs its own review pass, so a task produces more agent runs than one large
-  commit would.
+- `git revert` can remove one change with its tests and documentation.
+- Independent review costs an extra agent run for each unit that requires review.
 - The history stays local until the user pushes it. An agent never publishes anything.
