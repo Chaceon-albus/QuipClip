@@ -54,7 +54,7 @@ document summarizes them and shows how the parts fit together.
 | [`029-show-and-open-the-export-output.md`](../.agents/decisions/029-show-and-open-the-export-output.md)                                                                 | Show and open the export output through its run                                            |
 | [`030-trim-a-segment-edge-by-dragging.md`](../.agents/decisions/030-trim-a-segment-edge-by-dragging.md)                                                                 | Trim a segment edge by dragging it                                                         |
 | [`031-order-dialog-buttons-by-platform.md`](../.agents/decisions/031-order-dialog-buttons-by-platform.md)                                                               | Order dialog buttons by platform                                                           |
-| [`032-one-frontend-chunk-and-its-size-limit.md`](../.agents/decisions/032-one-frontend-chunk-and-its-size-limit.md)                                                     | One frontend chunk, with a size warning above 1700 kB                                      |
+| [`032-one-frontend-chunk-and-its-size-limit.md`](../.agents/decisions/032-one-frontend-chunk-and-its-size-limit.md)                                                     | One JavaScript entry chunk for all windows                                                 |
 | [`033-main-agent-writes-the-code.md`](../.agents/decisions/033-main-agent-writes-the-code.md)                                                                           | The main agent writes, and another tool runs only on request                               |
 | [`034-one-application-version-and-its-release-tag.md`](../.agents/decisions/034-one-application-version-and-its-release-tag.md)                                         | One version in `Cargo.toml`, and one `v` tag for each release                              |
 | [`035-keep-playback-across-a-pointer-seek.md`](../.agents/decisions/035-keep-playback-across-a-pointer-seek.md)                                                         | A click or a drag on the timeline during playback keeps playing                            |
@@ -136,6 +136,7 @@ document summarizes them and shows how the parts fit together.
 | [`111-offer-a-recognition-in-the-subtitle-window.md`](../.agents/decisions/111-offer-a-recognition-in-the-subtitle-window.md)                                           | The subtitle window opens the Recognize Speech dialog, and shows a recognition that runs   |
 | [`112-read-the-source-of-a-recognition-once.md`](../.agents/decisions/112-read-the-source-of-a-recognition-once.md)                                                     | A recognition copies the audio of a video once, and makes the envelope from the copy       |
 | [`113-load-agent-instructions-by-task.md`](../.agents/decisions/113-load-agent-instructions-by-task.md)                                                                 | Load agent instructions by task and select local checks by impact                          |
+| [`114-fix-the-chunk-warning-threshold.md`](../.agents/decisions/114-fix-the-chunk-warning-threshold.md)                                                                 | A fixed Vite warning threshold of 4096 kB                                                  |
 
 ## Shape
 
@@ -1301,6 +1302,9 @@ in `dev-workflow` defines the local checks for each change (ADR 113).
 CI runs the full checks on `windows-latest` and `macos-latest` for pushes to `main`,
 pull requests and manual runs. The release workflow runs the same checks on each
 release tag.
+
+All windows load one JavaScript entry chunk (ADR 032). Vite warns if a minified
+chunk exceeds 4096 kB before gzip compression (ADR 114).
 
 TypeScript is held at 6.0, because `typescript-eslint` caps its peer range below 6.1.
 
