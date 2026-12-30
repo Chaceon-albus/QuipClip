@@ -84,7 +84,8 @@
 //! [`super::progress::ProgressSnapshot::graph_frames`] of [`ExportProcessOutcome::last_progress`]
 //! against [`super::ExportPlan::expected_frames`] and report
 //! [`super::ExportErrorCode::FrameCountMismatch`] when they differ, or when ffmpeg dropped a
-//! frame** (ADR 014, "Progress", and ADR 100). `commands::export::verified_frame_count` does this.
+//! frame** (ADR 014, "Progress", and ADR 100).
+//! `commands::export::output_checks::verified_frame_count` does this.
 //! That comparison is the only thing standing between this failure and a destroyed source
 //! file, and it also catches the failure ADR 014 measurement 9 describes, where a seek that
 //! landed after its target silently dropped frames from the cut.

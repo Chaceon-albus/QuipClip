@@ -973,7 +973,8 @@ fn moved_to_zero(tick: i64) -> String {
 ///
 /// It drops the frames in front of the In point, which have negative numbers. Then a frame passes
 /// when it is frame 0, or when a frame passed before it. So a segment whose first picture comes too
-/// late writes no frame at all, and `commands::export::verified_frame_count` reports it.
+/// late writes no frame at all, and `commands::export::output_checks::verified_frame_count`
+/// reports it.
 ///
 /// A `trim=start_pts=0` would let the later frames pass, and that is not safe. When the pictures of a
 /// source change their size or their pixel format, ffmpeg builds the graph again in the middle of a

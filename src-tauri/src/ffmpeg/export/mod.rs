@@ -1038,18 +1038,19 @@ export_error_codes! {
     /// Produced by `commands::export::prepare_plan_with`: `ffmpeg` and `ffprobe` could not
     /// both be located, mirroring `CapabilityProbeErrorCode::FfmpegPairMissing`.
     FfmpegPairMissing => "ffmpegPairMissing",
-    /// Produced by `commands::export::map_reprobe_error`, for the mandatory re-probe (ADR
-    /// 014's "Other rules": the renderer re-probes the source when an export starts):
-    /// `ffprobe` failed to start.
+    /// Produced by `commands::export::source_probes::map_reprobe_error`, for the mandatory
+    /// re-probe (ADR 014's "Other rules": the renderer re-probes the source when an export
+    /// starts): `ffprobe` failed to start.
     FfprobeSpawnFailed => "ffprobeSpawnFailed",
-    /// Produced by `commands::export::map_reprobe_error`: `ffprobe` exited unsuccessfully.
+    /// Produced by `commands::export::source_probes::map_reprobe_error`: `ffprobe` exited
+    /// unsuccessfully.
     FfprobeProcessFailed => "ffprobeProcessFailed",
-    /// Produced by `commands::export::map_reprobe_error`: `ffprobe`'s output failed to
-    /// parse.
+    /// Produced by `commands::export::source_probes::map_reprobe_error`: `ffprobe`'s output
+    /// failed to parse.
     FfprobeParseFailed => "ffprobeParseFailed",
-    /// Produced by `commands::export::map_reprobe_error`: `ffprobe` was still running at
-    /// [`crate::ffmpeg::probe::PROBE_TIMEOUT`] and was killed. A stalled re-probe holds the
-    /// single export slot, so it is bounded rather than waited on.
+    /// Produced by `commands::export::source_probes::map_reprobe_error`: `ffprobe` was still
+    /// running at [`crate::ffmpeg::probe::PROBE_TIMEOUT`] and was killed. A stalled re-probe
+    /// holds the single export slot, so it is bounded rather than waited on.
     FfprobeTimedOut => "ffprobeTimedOut",
     /// Produced by `commands::export::run_export_job_with`: preparation, without the reads of the
     /// audio gaps and the scans of the FLV sources, did not end within
@@ -1058,21 +1059,23 @@ export_error_codes! {
     /// be interrupted, so the export thread stops waiting for it and releases the slot. The detail
     /// names the stage of preparation that was running.
     PreparationTimedOut => "preparationTimedOut",
-    /// Produced by [`plan::build_plan`] and `commands::export::resolve_request`: the request
-    /// carried zero pieces.
+    /// Produced by [`plan::build_plan`] and `commands::export::request::resolve_request`: the
+    /// request carried zero pieces.
     NoSegments => "noSegments",
-    /// Produced by [`plan::build_plan`] and `commands::export::resolve_request`: the request
-    /// carried more than [`MAX_EXPORT_PIECES`] pieces (ADR 053: the limit counts pieces; ADR 055
-    /// sets it).
+    /// Produced by [`plan::build_plan`] and `commands::export::request::resolve_request`: the
+    /// request carried more than [`MAX_EXPORT_PIECES`] pieces (ADR 053: the limit counts pieces;
+    /// ADR 055 sets it).
     TooManySegments => "tooManySegments",
-    /// Produced by `commands::export::resolve_request`: the list of sources of the request does
-    /// not match its pieces. The list is empty, an id is empty or appears twice, a piece names an
-    /// id that the list does not hold, or a source has no piece. Also an audio source in a request
-    /// that writes video (ADR 109). The detail names the fault and the id, as a diagnostic for a bug
-    /// report (ADR 011): the frontend builds the request, so only a fault there produces this code.
+    /// Produced by `commands::export::request::resolve_request`: the list of sources of the
+    /// request does not match its pieces. The list is empty, an id is empty or appears twice, a
+    /// piece names an id that the list does not hold, or a source has no piece. Also an audio
+    /// source in a request that writes video (ADR 109). The detail names the fault and the id, as
+    /// a diagnostic for a bug report (ADR 011): the frontend builds the request, so only a fault
+    /// there produces this code.
     InvalidSources => "invalidSources",
-    /// Produced by `commands::export::resolve_request`: the `segmentCount` of the request is 0 or
-    /// larger than the number of its pieces. Each segment gives at least one piece (ADR 052).
+    /// Produced by `commands::export::request::resolve_request`: the `segmentCount` of the request
+    /// is 0 or larger than the number of its pieces. Each segment gives at least one piece
+    /// (ADR 052).
     InvalidSegmentCount => "invalidSegmentCount",
     /// Produced by [`plan::build_plan`]: a segment's `in_pts` was not strictly before its
     /// `out_pts`, or an internal timestamp computation could not be represented exactly.
@@ -1172,34 +1175,34 @@ export_error_codes! {
     /// Until that unit lands, a bad encoder arrives as [`ExportErrorCode::FfmpegProcessFailed`]
     /// with the diagnostic text from `ffmpeg`.
     EncoderUnavailable => "encoderUnavailable",
-    /// Produced by `commands::export::run_export_with`: the `ffmpeg` child process failed
+    /// Produced by `commands::export::run::run_export_with`: the `ffmpeg` child process failed
     /// to start. Also produced by [`graph_file::probe_graph_file_option`], when the process of
     /// the option probe fails to start, and by `commands::export::prepare_export_with`, when a
     /// command is longer than the command-line budget of the platform
     /// ([`arguments::check_command_line`]), with the lengths in the detail (ADR 055).
     FfmpegSpawnFailed => "ffmpegSpawnFailed",
-    /// Produced by `commands::export::run_export_with`: `ffmpeg` exited unsuccessfully. Also
+    /// Produced by `commands::export::run::run_export_with`: `ffmpeg` exited unsuccessfully. Also
     /// produced by [`graph_file::probe_graph_file_option`], when the option probe fails for a
     /// reason other than an unrecognized option, or does not exit in time (ADR 055).
     FfmpegProcessFailed => "ffmpegProcessFailed",
-    /// Produced by `commands::export::verified_frame_count`: the number of frames of the graph
-    /// differed from [`ExportPlan::expected_frames`] (ADR 014's frame-count comparison), or ffmpeg
-    /// dropped a frame (ADR 100).
+    /// Produced by `commands::export::output_checks::verified_frame_count`: the number of frames
+    /// of the graph differed from [`ExportPlan::expected_frames`] (ADR 014's frame-count
+    /// comparison), or ffmpeg dropped a frame (ADR 100).
     FrameCountMismatch => "frameCountMismatch",
-    /// Produced by `commands::export::run_export_with`, for an export without video: the
+    /// Produced by `commands::export::run::run_export_with`, for an export without video: the
     /// finished file holds one audio stream, but ffprobe reports a duration outside
     /// [`verify`]'s tolerance of [`PlannedAudio::expected_duration`], or no duration at all. The
     /// failure carries the measured and the expected duration as named values.
     AudioDurationMismatch => "audioDurationMismatch",
-    /// Produced by `commands::export::run_export_with`, for an export without video: ffmpeg
+    /// Produced by `commands::export::run::run_export_with`, for an export without video: ffmpeg
     /// exited zero with no progress block at all, ffprobe could not read the finished file (it
     /// exited unsuccessfully, or its answer does not parse), or the file does not hold exactly
     /// one audio stream and no video stream.
     OutputStreamsMismatch => "outputStreamsMismatch",
-    /// Produced by `commands::export::run_export_with`: the renderer could not rename the
+    /// Produced by `commands::export::run::run_export_with`: the renderer could not rename the
     /// temporary file over the destination.
     OutputRenameFailed => "outputRenameFailed",
-    /// Produced by `commands::export::run_export_with`, on either of ADR 016's two cancel
+    /// Produced by `commands::export::run::run_export_with`, on either of ADR 016's two cancel
     /// tests: the user canceled an export in progress.
     ///
     /// Also produced for a cancel that arrives before `ffmpeg` starts:
@@ -1217,8 +1220,8 @@ export_error_codes! {
     /// it work through every remaining step and then start `ffmpeg`.
     Canceled => "canceled",
     /// Produced by `commands::export::run_export_job_with` when preparation panicked or its
-    /// helper thread could not be started, and by `commands::export::run_export_worker` when the
-    /// worker panicked or its thread could not be started, mirroring
+    /// helper thread could not be started, and by `commands::export::run::run_export_worker` when
+    /// the worker panicked or its thread could not be started, mirroring
     /// `ImportMediaErrorCode::CommandExecutionFailed`.
     CommandExecutionFailed => "commandExecutionFailed",
     /// Produced by `commands::export::start_export`, when the cache directory of the application
@@ -1235,19 +1238,21 @@ export_error_codes! {
     /// (ADR 098). FFmpeg 7.1 and later can. The detail is what `ffmpeg` wrote about the small
     /// command that asked it.
     AudioFormatChangeUnsupported => "audioFormatChangeUnsupported",
-    /// Produced by `commands::export::settle_new_graphs`: the format or the size of the pictures changes
-    /// in a source, and the installed `ffmpeg` can wait for ever at that change (ADR 102).
+    /// Produced by `commands::export::graph_support::settle_new_graphs`: the format or the size
+    /// of the pictures changes in a source, and the installed `ffmpeg` can wait for ever at that
+    /// change (ADR 102).
     PictureFormatChangeUnsupported => "pictureFormatChangeUnsupported",
-    /// Produced by `commands::export::resolve_request` and [`plan::build_plan`]: the pieces need
-    /// more runs in source order than [`inputs::MAX_EXPORT_INPUTS`] ([`inputs::check_runs`],
-    /// ADR 055). A run is the pieces of one source that one input can feed through `split` without
-    /// a piece that waits. The check comes after the checks of the sources and the segments,
-    /// because the count of runs needs valid source ids and In points before Out points.
+    /// Produced by `commands::export::request::resolve_request` and [`plan::build_plan`]: the
+    /// pieces need more runs in source order than [`inputs::MAX_EXPORT_INPUTS`]
+    /// ([`inputs::check_runs`], ADR 055). A run is the pieces of one source that one input can
+    /// feed through `split` without a piece that waits. The check comes after the checks of the
+    /// sources and the segments, because the count of runs needs valid source ids and In points
+    /// before Out points.
     PiecesOutOfOrder => "piecesOutOfOrder",
-    /// Produced by `commands::export::resolve_request` and [`plan::build_plan`]: the request
-    /// carried more sources than [`inputs::MAX_EXPORT_INPUTS`], because each source needs one
-    /// input (ADR 055). The check comes after the check of the list of sources, so the count is
-    /// the count of valid sources that the pieces name.
+    /// Produced by `commands::export::request::resolve_request` and [`plan::build_plan`]: the
+    /// request carried more sources than [`inputs::MAX_EXPORT_INPUTS`], because each source needs
+    /// one input (ADR 055). The check comes after the check of the list of sources, so the count
+    /// is the count of valid sources that the pieces name.
     TooManySources => "tooManySources",
 }
 

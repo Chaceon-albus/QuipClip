@@ -41,7 +41,7 @@ pub(crate) const SUBTITLES_WINDOW_LABEL: &str = commands::subtitles_window::SUBT
 /// How long an application exit waits for a running export to stop.
 ///
 /// The wait covers one poll of the cancel flag by the export supervisor
-/// (`commands::export::PROGRESS_POLL_INTERVAL`, a tenth of a second), the kill and reap of the
+/// (`commands::export::run::PROGRESS_POLL_INTERVAL`, a tenth of a second), the kill and reap of the
 /// `ffmpeg` child, the join of its two pipe reader threads, the deletion of the reserved
 /// temporary file, and the removal of the work directory (ADR 055), which waits at most
 /// `WORK_DIRECTORY_REMOVAL_BUDGET` on Windows. Five seconds is far above that sum and short

@@ -314,9 +314,9 @@ pub fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
 /// manufactures: [`create_temporary_file`] makes two more, for a `path` with no file name and for
 /// 100 straight name collisions, and on Windows `absolute_path_without_following_file` makes a
 /// third. The discipline below is the same for all four, and `create_temporary_file` states it
-/// for its own pair. That costs the diagnostic: `map_io_error` in
-/// `commands/settings.rs`, `commands/project.rs`, and the `commit` mapping in
-/// `commands/export.rs` all keep a detail only when the error carries a raw operating-system code
+/// for its own pair. That costs the diagnostic: `map_io_error` in `commands/settings.rs`,
+/// `commands/project.rs`, and the `commit` mapping in `commands/export/run.rs` all keep a detail
+/// only when the error carries a raw operating-system code
 /// (ADR 011), and this error carries none. The cost is accepted rather than papered over. Do not
 /// reach for `io::Error::from_raw_os_error(13)`: that would claim `EACCES` came from a `rename(2)`
 /// that never ran, and a reader following the code into a system-call trace would find no such
