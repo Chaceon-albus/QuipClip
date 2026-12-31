@@ -8,13 +8,7 @@
 import { useStore } from "zustand";
 import { createStore, type StoreApi } from "zustand/vanilla";
 import { getSourceRevisionKey, isPositiveRational } from "@/features/media";
-import {
-  audioStepPts,
-  audioStepSeconds,
-  capAudioStep,
-  lastAudioStep,
-  nominalFrameAt,
-} from "@/features/media/audioSource";
+import { audioStepPts, nominalFrameAt } from "@/features/media/audioSource";
 import {
   assertPositiveTimeBase,
   elapsedSecondsToPts,
@@ -25,16 +19,19 @@ import {
   ptsElapsedSeconds,
   ptsFromBigInt,
   ptsToMediaTime,
-  rationalsEqual,
 } from "@/lib/time";
-import {
-  frameBoundaryMarginSeconds,
-  frameIndexOfTicks,
-  isFrameGridExact,
-  lastFrameIndexOfExtent,
-} from "@/lib/timecode";
+import { frameBoundaryMarginSeconds } from "@/lib/timecode";
 import type { Pts, Rational } from "@/types/project";
 import { scrubCue } from "./cue";
+import {
+  extentLastFrameIndex,
+  frameAimSeconds,
+  getNominalFrameRate,
+  halfFrameSeconds,
+  hasExactFrameGrid,
+  latestFrameIndex,
+  nominalFrameMiddleSeconds,
+} from "./frameGrid";
 import {
   isLastFrame,
   realFrameStep,
@@ -42,6 +39,19 @@ import {
   type FrameTable,
 } from "./frameTable";
 import { isAtMediaEnd } from "./mediaEnd";
+import {
+  ANCHOR_TOLERANCE_SECONDS,
+  firstFrameToleranceSeconds,
+  NOMINAL_STEP_EDGE_TOLERANCE_SECONDS,
+  repairOffset,
+  SAME_PRESENTATION_TOLERANCE_SECONDS,
+  SEEK_REPAIR_MATCH_SECONDS,
+  SEEK_REPAIR_OFFSET_SECONDS,
+  seekAimSeconds,
+  SEEKED_FRAME_TOLERANCE_SECONDS,
+} from "./seekGeometry";
+import { createSegmentStop } from "./segmentStop";
+import { canPlaySegment, stopFrameIndexOfPts } from "./segmentStopTarget";
 import type {
   CalibrationStatus,
   FrameIndexSeekOptions,
@@ -57,33 +67,21 @@ import type {
   SeekOptions,
 } from "./types";
 
-/**
- * Chooses valid avgFrameRate then rFrameRate for nominal navigation hints.
- * Returns null when neither frame rate is valid (ADR 003).
- */
-export function getNominalFrameRate(
-  source: Pick<PlaybackSource, "avgFrameRate" | "rFrameRate">,
-): Rational | null {
-  if (
-    source.avgFrameRate &&
-    Number.isSafeInteger(source.avgFrameRate.n) &&
-    source.avgFrameRate.n > 0 &&
-    Number.isSafeInteger(source.avgFrameRate.d) &&
-    source.avgFrameRate.d > 0
-  ) {
-    return source.avgFrameRate;
-  }
-  if (
-    source.rFrameRate &&
-    Number.isSafeInteger(source.rFrameRate.n) &&
-    source.rFrameRate.n > 0 &&
-    Number.isSafeInteger(source.rFrameRate.d) &&
-    source.rFrameRate.d > 0
-  ) {
-    return source.rFrameRate;
-  }
-  return null;
-}
+// The pure rules that other modules read through the store.
+export {
+  getNominalFrameRate,
+  hasExactFrameGrid,
+  hasNominalFrameRate,
+  hasVariableFrameRate,
+} from "./frameGrid";
+export {
+  ANCHOR_TOLERANCE_SECONDS,
+  NOMINAL_STEP_EDGE_TOLERANCE_SECONDS,
+  SAME_PRESENTATION_TOLERANCE_SECONDS,
+  SEEK_AIM_SECONDS,
+  SEEK_REPAIR_OFFSET_SECONDS,
+} from "./seekGeometry";
+export { canPlaySegment, type PlaybackStopSource } from "./segmentStopTarget";
 
 /**
  * The media time of `videoStartPts` when the mapping of the source is known before its first
@@ -119,15 +117,6 @@ function isBufferedAt(element: PlaybackMediaElement, time: number): boolean {
 }
 
 /**
- * Half the nominal frame interval of the source, the tolerance of the self-check of a known
- * anchor (ADR 046). Without a nominal rate it is 20 ms, half a frame at 25 fps.
- */
-function halfFrameSeconds(source: PlaybackSource): number {
-  const rate = getNominalFrameRate(source);
-  return rate === null ? 0.02 : rate.d / rate.n / 2;
-}
-
-/**
  * The part around the target of a seek that waits for a remux window, in which a newer request
  * waits in the queue of ADR 022 (ADR 046). The window starts at the keyframe at or before the
  * waiting target, so a target a little before it arrives with the same window. The preview
@@ -140,378 +129,6 @@ const STARVING_SEEK_KEEP_BEHIND_SECONDS = 1;
 const STARVING_SEEK_KEEP_AHEAD_SECONDS = 10;
 
 /**
- * How far from its target `repairSeek` seeks. WKWebView ignores a seek 1 ms away from the
- * position and honors one 3 ms away (ADR 046, measurement 26). It hangs, though, on a seek back
- * to the target of a seek that it did not end, so the element stays 3 ms from the target.
- */
-export const SEEK_REPAIR_OFFSET_SECONDS = 0.003;
-
-/**
- * The offset of a repair by the nominal frame grid, or null when the nominal frame is too short
- * for one.
- *
- * On an exact frame grid (hasExactFrameGrid) the seek goes 3 ms toward the middle of the nominal
- * frame that holds the target, `elapsed` seconds after the frame of `videoStartPts`, so it stays
- * in that frame. A PTS can lie up to a tick before the nominal start of its frame, as when a
- * muxer rounds or truncates it to the millisecond, so the position inside the frame counts a tick
- * more: a seek to the start of a frame goes after it. The seek before the target then stays in
- * the frame only when the frame lasts more than 6 ms and four ticks, so a shorter frame is too
- * short. Off the grid the seek goes
- * after the target, and it can leave the frame when the target lies in the last 3 ms of a frame.
- * When no video follows the target, at the end of the file, it goes before.
- */
-function repairOffset(
-  source: PlaybackSource,
-  elapsed: number,
-  videoAfter: boolean,
-): number | null {
-  if (!videoAfter) {
-    return -SEEK_REPAIR_OFFSET_SECONDS;
-  }
-  const rate = getNominalFrameRate(source);
-  if (rate === null || !hasExactFrameGrid(source)) {
-    return SEEK_REPAIR_OFFSET_SECONDS;
-  }
-  const interval = rate.d / rate.n;
-  const tick = source.videoTimeBase.n / source.videoTimeBase.d;
-  if (interval <= 2 * SEEK_REPAIR_OFFSET_SECONDS + 4 * tick) {
-    return null;
-  }
-  const inFrame = (((elapsed + tick) % interval) + interval) % interval;
-  return inFrame < interval / 2
-    ? SEEK_REPAIR_OFFSET_SECONDS
-    : -SEEK_REPAIR_OFFSET_SECONDS;
-}
-
-/**
- * The element still aims at the target of `repairSeek` when its position lies this close to
- * it. A web view can read a position back rounded to the whole microsecond.
- */
-const SEEK_REPAIR_MATCH_SECONDS = 0.001;
-
-/**
- * True when the source reports a valid average frame rate and a valid real frame rate, and the
- * two differ. The source then has a variable frame rate: the frame timecode falls back to
- * milliseconds (ADR 028), and a nominal frame step does not use the frame grid (ADR 022).
- */
-export function hasVariableFrameRate(
-  source: Pick<PlaybackSource, "avgFrameRate" | "rFrameRate">,
-): boolean {
-  const { avgFrameRate, rFrameRate } = source;
-  return (
-    isPositiveRational(avgFrameRate) &&
-    isPositiveRational(rFrameRate) &&
-    !rationalsEqual(avgFrameRate, rFrameRate)
-  );
-}
-
-/** True when the source reports a frame rate the nominal step can use. */
-export function hasNominalFrameRate(
-  source: Pick<PlaybackSource, "avgFrameRate" | "rFrameRate"> | null | undefined,
-): boolean {
-  if (!source) {
-    return false;
-  }
-  return getNominalFrameRate(source) !== null;
-}
-
-/**
- * True when the source meets the two conditions of the frame grid that do not depend on the
- * calibration (ADR 022): the rate is constant, and the grid is exact on the video time base
- * (isFrameGridExact). A nominal step, and seekToFrameIndex, use the grid when this holds and the
- * calibration is also ready, because frame 0 of the grid starts at the calibrated first frame.
- */
-export function hasExactFrameGrid(
-  source: Pick<PlaybackSource, "avgFrameRate" | "rFrameRate" | "videoTimeBase">,
-): boolean {
-  const fps = getNominalFrameRate(source);
-  return (
-    fps !== null &&
-    !hasVariableFrameRate(source) &&
-    isFrameGridExact(fps, source.videoTimeBase)
-  );
-}
-
-/** The probe facts that the stop of a segment playback reads (canPlaySegment). */
-export type PlaybackStopSource = Pick<
-  PlaybackSource,
-  | "videoStartPts"
-  | "videoTimeBase"
-  | "videoDurationTicks"
-  | "avgFrameRate"
-  | "rFrameRate"
-  | "audioOnly"
->;
-
-/**
- * The last frame of a segment, where a segment playback stops (ADR 026).
- *
- * - `frame`: on the frame grid (hasExactFrameGrid), the ADR 028 index of the last frame, counted
- *   from the calibrated first frame.
- * - `tick`: off the grid no frame boundary is known. The last frame is the frame that holds the
- *   last tick before the Out, `outPts - 1`. `fps` is the nominal rate, or null without one.
- */
-type PlaybackStopTarget =
-  | { readonly kind: "frame"; readonly fps: Rational; readonly lastFrame: number }
-  | {
-      readonly kind: "tick";
-      readonly fps: Rational | null;
-      readonly out: bigint;
-      readonly lastTick: Pts;
-    };
-
-/**
- * The last frame of the half-open segment `[inPts, outPts)` (ADR 002), or null when the segment
- * holds no frame of the source: a PTS that does not parse, `inPts >= outPts`, an Out at or before
- * `videoStartPts`, an invalid time base, or an In at or after the end of the extent when the probe
- * gives the extent in ticks, `videoStartPts + videoDurationTicks`. An Out after that end is valid,
- * as long as the In lies before it: on the grid the stop is the last frame of the extent, and off
- * the grid the end of the media ends the playback. On the frame grid it is also null when the
- * last frame lies before the ADR 028 frame of the In, the frame that the seek to the In shows: an
- * extent that ends before the segment, or a segment that ends no more than the margin after a
- * frame start, such as a segment of one tick on a grid whose margin is one tick.
- *
- * On the frame grid the last frame is the last nominal frame whose start lies before the Out by
- * more than the frame boundary margin of ADR 028: `lastFrameIndexOfExtent` of the ticks from
- * `videoStartPts` to the Out, the rule that End uses for the extent (ADR 026). For an Out that a
- * frame presented, which lies within one tick of its nominal start, that is the index of the Out
- * minus one. For an Out at the end of the extent it is the frame that End goes to, also when that
- * frame is shorter than an interval, where the index of the Out minus one would name the frame
- * before it. An Out past the end of the extent in ticks stops on the last frame of the extent.
- * An index past the safe integers goes by the tick instead.
- */
-function playbackStopTarget(
-  source: PlaybackStopSource,
-  inPts: Pts,
-  outPts: Pts,
-): PlaybackStopTarget | null {
-  const { videoStartPts, videoTimeBase, videoDurationTicks } = source;
-  if (
-    !isPtsString(inPts) ||
-    !isPtsString(outPts) ||
-    !isPtsString(videoStartPts) ||
-    !isPositiveRational(videoTimeBase)
-  ) {
-    return null;
-  }
-  const start = BigInt(videoStartPts);
-  const inValue = BigInt(inPts);
-  const out = BigInt(outPts);
-  if (inValue >= out || out <= start) {
-    return null;
-  }
-  // A segment that starts at or after the end of the extent in ticks holds no frame of the
-  // extent, on the grid or off it.
-  if (
-    isTickCountString(videoDurationTicks) &&
-    inValue >= start + BigInt(videoDurationTicks)
-  ) {
-    return null;
-  }
-  const fps = getNominalFrameRate(source);
-  if (fps !== null && hasExactFrameGrid(source)) {
-    // An audio source always has a last step. A video that is not longer than the margin has no last
-    // frame.
-    const reachesEnd =
-      isTickCountString(videoDurationTicks) &&
-      out - start >= BigInt(videoDurationTicks);
-    let last =
-      (reachesEnd ? lastAudioStep(source) : null) ??
-      lastFrameIndexOfExtent(out - start, videoTimeBase, fps);
-    if (last === null) {
-      // No frame starts before the Out by more than the margin.
-      return null;
-    }
-    if (isTickCountString(videoDurationTicks)) {
-      const extentLast = lastFrameIndexOfExtent(
-        BigInt(videoDurationTicks),
-        videoTimeBase,
-        fps,
-      );
-      if (extentLast !== null && extentLast < last) {
-        last = extentLast;
-      }
-    }
-    // The last frame must not lie before the frame that the seek to the In shows. Otherwise the
-    // first frame of the playback would meet the stop, and the stop would seek out of the
-    // segment.
-    const inIndex =
-      inValue <= start
-        ? 0n
-        : frameIndexOfTicks(inValue - start, videoTimeBase, fps, videoTimeBase);
-    if (inIndex === null || last < capAudioStep(inIndex, source)) {
-      return null;
-    }
-    if (last <= BigInt(Number.MAX_SAFE_INTEGER)) {
-      return { kind: "frame", fps, lastFrame: Number(last) };
-    }
-  }
-  return { kind: "tick", fps, out, lastTick: (out - 1n).toString() as Pts };
-}
-
-/**
- * True when `playSegment` can play the segment `[inPts, outPts)` on the source: the segment holds
- * a frame (playbackStopTarget). The window keyboard layer tests the same rule (ADR 026). The
- * action also needs an attached, ready element and a ready calibration, which the caller tests.
- */
-export function canPlaySegment(
-  source: PlaybackStopSource,
-  inPts: Pts,
-  outPts: Pts,
-): boolean {
-  return playbackStopTarget(source, inPts, outPts) !== null;
-}
-
-/**
- * The prediction of the last frame off the frame grid: true when the Out lies less than one and
- * a half nominal intervals after the start of the frame at `pts`. The next frame is expected one
- * interval later, so it would then be the Out or a later frame. The comparison is exact:
- * `(out - pts) * timeBase < 3 / (2 * rate)`.
- *
- * On the frame grid the same rule would name the last frame exactly, because a real frame start
- * lies less than one tick, and so less than half an interval, from its nominal start. Off the grid
- * it is a prediction, and the store pauses on a predicted frame with no seek, as on a proven one:
- * when the prediction is right, which is the usual case, that frame already holds the last tick
- * before the Out, and a seek to that tick would land on the frame on screen (ADR 022). A late
- * prediction lets the playback reach the Out, and the store seeks back from the Out frame. An early
- * one pauses one frame or more before the last frame. When the element has moved on before the
- * pause took effect, the browser presents a later frame. A later frame before the Out lies in the
- * segment at or before the real last frame, and it keeps the stop; it can still lie before the
- * real last frame. A later frame in the seek-back window is pulled back. When the element has not
- * moved on, the playback rests on the early frame. The half interval splits the two errors: a
- * frame is taken as the last frame when the Out is nearer to one interval after it than to two.
- */
-function isPredictedLastFrame(
-  pts: bigint,
-  out: bigint,
-  timeBase: Rational,
-  fps: Rational,
-): boolean {
-  return (
-    2n * (out - pts) * BigInt(timeBase.n) * BigInt(fps.n) <
-    3n * BigInt(timeBase.d) * BigInt(fps.d)
-  );
-}
-
-/**
- * The least distance in seconds past the Out that two rules of a segment playback read (ADR 026).
- * Each rule also uses one nominal interval when that is longer (playbackStopWindowSeconds).
- *
- * - The seek-back window of the "stopped" phase. A frame callback runs after the browser
- *   presented the frame, and the pause runs later still, so the paused position can lie some
- *   frames past the last frame: at 50 or 60 fps the delay of a callback is close to one frame.
- *   When the browser then presents the frame at that position, a frame that lies at most this
- *   distance past the Out is a frame of that delay, and the store seeks back from it. When the
- *   element paused after the Out, the window can also end at the paused position plus this same
- *   distance (stopWindowEndSeconds).
- * - The backstop of syncBrowserTime. A window that is hidden or minimized presents no frames, so
- *   no frame callback comes, and the sound would play past the Out. The approximate clock stops
- *   the playback when its position lies this distance past the Out. On a visible window the frame
- *   callbacks come for every frame, and the distance keeps two or more of them between the Out
- *   and the backstop at the usual rates.
- *
- * The picture follows the element clock while the decoder keeps up. When decoding lags, as with a
- * heavy file that a web view decodes in software, the picture can trail the clock by more than
- * this distance.
- */
-const PLAYBACK_STOP_BACKSTOP_SECONDS = 0.1;
-
-/**
- * The distance in seconds after the position of the element past which a presented frame leads
- * the position, while a segment playback is not yet confirmed after a seek (ADR 074). A frame
- * leads the position when the position is a finite number and the media time of the frame lies
- * more than this distance after it. A position that is not a finite number never makes a frame
- * lead.
- *
- * WKWebView can run the frame callback of an earlier seek after the `seeked` of a later one (ADR
- * 022). After the seek to the In, a frame from before that seek can then meet the stop of a
- * segment that never played. The element of a segment playback plays forward from the In, so its
- * own frames do not lie far after the position. But a web view can also report a position that
- * trails the picture by more than this distance: a cached position, the first frames after a
- * seek, a gap of the media (ADR 046). So the position decides only for the first frame after a
- * seek, and only a frame callback tells which frame is on screen:
- *
- * - After each seek and for each new stop point, the playback is not confirmed.
- * - A settled frame that does not lead the position confirms it.
- * - A frame that leads the position, while no frame is in doubt or the frame in doubt has the
- *   same media time, is in doubt: it does nothing, also when it meets the stop.
- * - A frame that leads the position, while a frame with another media time is in doubt, confirms
- *   the playback. At most one callback of a frame from before the seek comes after the seek
- *   ended, so a second, different frame is a frame of the playback, whatever the clock says.
- * - Once the playback is confirmed, each frame is tested with no test of the position, so the
- *   stop on the last frame does not wait for a clock that trails.
- *
- * The clock does nothing with the frame in doubt.
- *
- * The distance covers how the web view samples and rounds the position that it reports. With the
- * media in another process, WKWebView reports that position as an estimate (see
- * stopWindowEndSeconds), so a tolerance at the microsecond, as SEEKED_FRAME_TOLERANCE_SECONDS, is
- * too tight. The value is that of PLAYBACK_STOP_BACKSTOP_SECONDS, the distance that the stop
- * already accepts between the picture and the clock.
- *
- * The limits:
- *
- * - A frame from before the seek that does not lead the position counts, and it confirms the
- *   playback. When it lies at most this distance after the position, it meets the stop only when
- *   the last frame of the segment lies at most this distance after the position too: with the
- *   position at the In, a segment shorter than this distance. When it lies before the position, as
- *   a frame of a seek toward an earlier time, it meets the stop only when the last frame of the
- *   segment lies before the position too: the playback has then passed the last frame, and the
- *   stop is due.
- * - After a frame that confirmed the playback, or after one frame in doubt, a second frame from
- *   before the seek counts, with no test of the position. When it meets the stop, the playback
- *   stops early.
- * - When the first frame after a seek leads the position and meets the stop, it does nothing. A
- *   second frame, the backstop of the clock, or the end of the media then stops the playback: one
- *   frame later, or up to the stop window later.
- */
-const PLAYBACK_STOP_FRAME_LEAD_SECONDS = 0.1;
-
-/** The distance past the Out of the seek-back window and of the backstop, in seconds. */
-function playbackStopWindowSeconds(fps: Rational | null): number {
-  return Math.max(PLAYBACK_STOP_BACKSTOP_SECONDS, fps === null ? 0 : fps.d / fps.n);
-}
-
-/**
- * Largest accepted distance in seconds, both between the start of the media timeline and the
- * position the attached element held at attach time, and between the position the element is
- * known to hold while nothing has moved it and the mediaTime of the first RVFC callback after
- * the attach (ADR 003 step 4).
- *
- * A first callback outside those bounds does not identify the frame that videoStartPts names.
- * It comes from an element that already played and was attached again, or from a loop that was
- * registered in a passive effect and missed the first presented frame. Calibration is refused
- * in that case, and the preview falls back to the approximate clock.
- *
- * The value is far above one frame interval, because the failure it rejects is tens of seconds.
- */
-export const ANCHOR_TOLERANCE_SECONDS = 1.0;
-
-/**
- * Largest distance in seconds between the mediaTime values of two successive frame callbacks
- * that the duplicate PTS rule of ADR 003 does not read as two distinct frames
- * (syncPresentedFrame, ADR 083). A pair that infers one PTS and lies this close does not deny
- * precise editing. Each callback still infers its own PTS, as before.
- *
- * WebKit on macOS can report one frame two times with two different values after a seek that
- * ends while the element plays. The first callback gives the target of the seek, cut down to
- * the time scale of WebKit, 1e-7 seconds. A later callback can give the time of the frame. When
- * the target is the start of the frame, and the double of the target lies just below it, the
- * two values are 1e-7 seconds apart, and they infer the same PTS. Before this tolerance, that
- * pair denied precise editing for the source until the page loaded again.
- *
- * The value is 0.1 ms. It is 1000 times the time scale of WebKit. It is also far below the
- * interval between two real frames: 1 ms at 1000 fps, and 4 ms for the shortest frames that
- * ADR 046 describes.
- *
- * The rule compares the difference of the two double values with the double of 0.1 ms. Two
- * decimal times that lie exactly 0.1 ms apart can lie a little more or a little less than that
- * as doubles, for example 0.08 and 0.0801, so such a pair can fall on either side. The measured
- * pairs lie 1e-7 seconds apart, far from this limit.
- */
-export const SAME_PRESENTATION_TOLERANCE_SECONDS = 1e-4;
-
-/**
  * The playback rate of the muted play that shows the first frame (`primeFirstFrame`).
  *
  * At a quarter of the normal rate, each frame stays on screen four times as long. A frame callback
@@ -521,128 +138,6 @@ export const SAME_PRESENTATION_TOLERANCE_SECONDS = 1e-4;
  * within 2 s.
  */
 export const FIRST_FRAME_PRIMING_RATE = 0.25;
-
-/**
- * Largest distance in seconds between the clamped target of a nominal step and the position the
- * step starts from, at which the step counts as a step that cannot move the source.
- *
- * The bounds are positions on the browser media timeline. The lower bound is its origin, or the
- * calibrated first frame when that lies later. The upper bound is the lower bound plus the
- * approximate duration, or the duration the element reports when that is smaller. At an edge
- * the clamp returns the bound itself, and the start position is that same bound read back from
- * the element or from the pending seek. The two values can differ by the aim of a seek to a PTS,
- * at most 3 microseconds (SEEK_AIM_SECONDS), and by the rounding of the position that the element
- * reports, 1 microsecond in Chromium. The value is 5 microseconds, which covers both. It is also
- * far below one frame interval (about 1 ms at 1000 fps, 33 ms at 30 fps), so a step that moves one
- * real frame never falls inside it.
- *
- * A start position outside the bounds needs no tolerance for a step further outward: a step
- * never moves against its direction, so its target is then the start position itself.
- */
-export const NOMINAL_STEP_EDGE_TOLERANCE_SECONDS = 5e-6;
-
-/**
- * How far behind the start of the target tick a seek to a PTS sends the element, in seconds
- * (seekAimSeconds, ADR 022).
- *
- * The PTS of a frame converts to a double, and the web view converts that double to its own time:
- * WebKit to 1e-7 seconds, and Chromium to whole microseconds. On a time base such as 1/90000 or
- * 1/15360 the result can lie just before the frame, and the web view then shows the frame before
- * it. In Chromium the start of the frame and the calibrated first frame can each be 0.5 µs off,
- * and the cut of the target takes up to 1 µs more, 2 µs in sum. The value lies above that sum.
- */
-export const SEEK_AIM_SECONDS = 3e-6;
-
-/**
- * The aim of a seek to a PTS of a source: SEEK_AIM_SECONDS, and at most 0.4 ticks.
- *
- * The target of a seek is not always the start of a frame. The seek to the last frame before an
- * Out goes to the tick before that Out, off the frame grid and across a join (ADR 026, ADR 052).
- * So the aim stays inside the tick: no frame starts between two ticks, and the frame that holds
- * the target tick is the frame that shows. Below half a tick, the target of the seek also rounds
- * back to the same PTS, as when WebKit reports it as the media time of a frame (ADR 083).
- *
- * On a time base finer than 1/133333 the aim is shorter than SEEK_AIM_SECONDS. That is enough for
- * WebKit. Chromium can still show the frame before the target there.
- *
- * The player of an audio source converts no position, so it gets no aim. With one, a playback from
- * a mark would leave out the first sample (ADR 109).
- */
-function seekAimSeconds({
-  audioOnly,
-  videoTimeBase: timeBase,
-}: Pick<PlaybackSource, "audioOnly" | "videoTimeBase">): number {
-  return audioOnly === true
-    ? 0
-    : Math.min(SEEK_AIM_SECONDS, (0.4 * timeBase.n) / timeBase.d);
-}
-
-/**
- * The tolerance in seconds of the test that `seeked` makes on the frame that RVFC reported last
- * (presentedFrameHoldsPosition, ADR 022). It compares three times that a web view can round to
- * the microsecond: the mediaTime of the frame, the calibrated first frame, which is itself such a
- * mediaTime, and the position that the element reads back after the seek. Each can be 0.5 µs
- * off, 1.5 µs in sum, and a web view that truncates can read the position 1 µs low. A test at
- * 1 µs would then miss the own frame of a seek in a few percent of seeks and keep the target.
- *
- * The test needs a tick of the video time base longer than twice this value. A frame one tick
- * behind the target then lies outside the tolerance, because the aim of the seek is at most 0.4 ticks
- * (seekAimSeconds).
- */
-const SEEKED_FRAME_TOLERANCE_SECONDS = 2e-6;
-
-/**
- * How far the first frame callback can lie from the expected first frame (ADR 046, ADR 107).
- *
- * A MediaSource source allows half a frame. The known anchor of a native source is the start of its
- * first picture. A time more than half a tick away gives another PTS, so it names another picture.
- * On a clock finer than 1/250000 the rounding of the web view needs more than half a tick.
- */
-function firstFrameToleranceSeconds(source: PlaybackSource): number {
-  return source.mediaSource === true
-    ? halfFrameSeconds(source)
-    : Math.max(
-        source.videoTimeBase.n / source.videoTimeBase.d / 2,
-        SEEKED_FRAME_TOLERANCE_SECONDS,
-      );
-}
-
-/**
- * Seconds from the start of nominal frame 0 to the middle of nominal frame `frameIndex`:
- * (frameIndex + 1/2) * frameRate.d / frameRate.n, written as
- * ((2 * frameIndex + 1) * frameRate.d) / (2 * frameRate.n).
- *
- * The numerator and the denominator are integers. While both are safe integers, both are exact
- * doubles, and the one division rounds the exact rational quotient once.
- */
-function nominalFrameMiddleSeconds(frameIndex: number, frameRate: Rational): number {
-  return ((2 * frameIndex + 1) * frameRate.d) / (2 * frameRate.n);
-}
-
-/**
- * Seconds from the start of frame 0 to the place in frame `frameIndex` where a step on the frame grid
- * puts the element: the middle of the frame, which no rounding of a container or of a web view moves
- * to another frame. An audio source has neither rounding. So a step there goes to the PTS of the step, and a
- * playback from it leaves nothing out (ADR 109).
- */
-function frameAimSeconds(
-  { audioOnly, videoTimeBase }: Pick<PlaybackSource, "audioOnly" | "videoTimeBase">,
-  frameIndex: number,
-  frameRate: Rational,
-): number {
-  return audioOnly === true
-    ? audioStepSeconds(frameIndex, videoTimeBase)
-    : nominalFrameMiddleSeconds(frameIndex, frameRate);
-}
-
-/**
- * The latest nominal frame of a position in a source: the last step of an audio source, or no limit for a
- * video (`lastAudioStep`).
- */
-function latestFrameIndex(source: PlaybackSource): number {
-  const last = lastAudioStep(source);
-  return last === null ? Number.POSITIVE_INFINITY : Number(last);
-}
 
 /**
  * The frame that a frame step goes to: a step of `deltaFrames` nominal frames from the frame it
@@ -733,15 +228,6 @@ export function createPlaybackStore(
   // The number of the last segment playback that the store accepted (ADR 074). It only goes up,
   // and no detach or reset sets it back, so the store never gives one number two times.
   let lastSegmentPlaybackId = initialState?.segmentPlayback?.id ?? 0;
-  // The stop point of the segment playback whose own frame the store saw since the last seek
-  // (PLAYBACK_STOP_FRAME_LEAD_SECONDS, ADR 074). It is keyed by the identity of the stop point
-  // object, so a new segment playback starts not confirmed. Each seek clears it.
-  let confirmedStop: PlaybackStop | null = null;
-  // The one frame in doubt of the stop point that is not confirmed: a frame that led the position
-  // (applyPlaybackStop, PLAYBACK_STOP_FRAME_LEAD_SECONDS). It is keyed by the identity of the stop
-  // point object, as the confirmation is, so a new segment playback starts with none.
-  let frameInDoubt: { readonly stop: PlaybackStop; readonly mediaTime: number } | null =
-    null;
   let calibratedMediaTime: number | null = null;
   let lastPresentedMediaTime: number | null = null;
   let lastInferredPts: Pts | null = null;
@@ -1772,31 +1258,6 @@ export function createPlaybackStore(
         target = Math.min(target, runtimeDuration);
       }
       return Number.isFinite(target) && target >= 0 ? target : null;
-    };
-
-    /**
-     * The index of the last nominal frame of the extent that the probe reports in ticks
-     * (`lastFrameIndexOfExtent`), the frame that End goes to on the frame grid (ADR 026), or null
-     * when the source reports no valid extent in ticks, or the index is not a safe integer.
-     *
-     * A frame step reads it so that the last frame a step reaches, and the frame that a step
-     * clamped at the end shows, are that frame, and not the nominal frame that holds the end
-     * position. The end position lies one interval after the start of the last frame, so the
-     * frame that holds it by the ADR 028 margin is the frame after the last one, which does not
-     * exist.
-     */
-    const extentLastFrameIndex = (
-      source: PlaybackSource,
-      fps: Rational,
-    ): number | null => {
-      const extent = source.videoDurationTicks;
-      if (!isTickCountString(extent)) {
-        return null;
-      }
-      const index = lastFrameIndexOfExtent(BigInt(extent), source.videoTimeBase, fps);
-      return index !== null && index <= BigInt(Number.MAX_SAFE_INTEGER)
-        ? Number(index)
-        : null;
     };
 
     /**
@@ -3020,610 +2481,31 @@ export function createPlaybackStore(
       }
     };
 
-    /**
-     * The ADR 028 index of the frame at a presented PTS on the frame grid, counted from
-     * videoStartPts, or -1 for a PTS before it. The index of a real frame is exact on the grid
-     * (ADR 022), and this is the rule that End reads for the frame on screen (ADR 026).
-     */
-    const stopFrameIndexOfPts = (
-      source: PlaybackSource,
-      fps: Rational,
-      pts: Pts,
-    ): number => {
-      const startPts = source.videoStartPts;
-      if (startPts === null || !isPtsString(startPts) || !isPtsString(pts)) {
-        return -1;
-      }
-      const index = frameIndexOfTicks(
-        BigInt(pts) - BigInt(startPts),
-        source.videoTimeBase,
-        fps,
-        source.videoTimeBase,
-      );
-      return index === null ? -1 : Number(index);
-    };
-
-    /**
-     * True when the playback rests with a pause alone on the frame at a presented PTS, once the
-     * stop is reached (applyPlaybackStop):
-     *
-     * - On the frame grid, the ADR 028 index of the frame is the index of the last frame.
-     * - Off the grid, the frame starts before the Out. The playback reaches the stop on such a
-     *   frame only when it starts at the last tick before the Out, which proves the last frame, or
-     *   when the prediction names it (isPredictedLastFrame).
-     *
-     * The position of the element does not count. A frame callback runs after the browser
-     * presented the frame, and the pause runs later still, so the paused position can lie past the
-     * last frame while the picture still shows it. A seek from there could land on the frame on
-     * screen, which can bring no frame callback (ADR 022). When the browser does present a later
-     * frame, its callback comes in the "stopped" phase (isInStopWindow).
-     */
-    const isRestFrame = (
-      source: PlaybackSource,
-      target: PlaybackStopTarget,
-      framePts: Pts,
-    ): boolean => {
-      if (target.kind === "frame") {
-        return stopFrameIndexOfPts(source, target.fps, framePts) === target.lastFrame;
-      }
-      return isPtsString(framePts) && BigInt(framePts) < target.out;
-    };
-
-    /**
-     * True when a settled frame in the "stopped" phase is a frame of the stop, which keeps it:
-     *
-     * - On the frame grid, the frame has the index of the last frame: the last frame shown again.
-     * - Off the grid, the frame starts at or after the frame that the stop rested on, and before
-     *   the Out. It is that frame shown again, or a later frame that the browser presents after the
-     *   pause. After an early prediction, such a later frame lies in the segment at or before the
-     *   real last frame, and it can still lie before it.
-     *
-     * A frame before the frame of the stop comes from a seek that the store did not make, as on
-     * the grid.
-     */
-    const keepsStop = (
-      source: PlaybackSource,
-      target: PlaybackStopTarget,
-      stop: Extract<PlaybackStop, { phase: "stopped" }>,
-      framePts: Pts,
-    ): boolean => {
-      if (target.kind === "frame") {
-        return stopFrameIndexOfPts(source, target.fps, framePts) === target.lastFrame;
-      }
-      if (!isPtsString(framePts) || !isPtsString(stop.restPts)) {
-        return false;
-      }
-      const pts = BigInt(framePts);
-      return pts >= BigInt(stop.restPts) && pts < target.out;
-    };
-
-    /**
-     * The end of the seek-back window of a stop that rests with a pause alone, in seconds from
-     * videoStartPts, or null when the Out has no safe elapsed time.
-     *
-     * The window reaches playbackStopWindowSeconds past the Out. When the element paused after
-     * outPts, after a stall of the page or with a decoder that lags, the window reaches the
-     * position where it paused, on the calibrated mapping, plus the same distance again, when that
-     * is later. The frame that holds that position then lies in it. The browser normally
-     * presents no later frame after the pause. The distance past the position allows for a
-     * position that the web view reports as an estimate: with the media in another process, as
-     * WKWebView runs it, `currentTime` right after a pause can lie a little before the position
-     * where the element stops.
-     */
-    const stopWindowEndSeconds = (
-      source: PlaybackSource,
-      target: PlaybackStopTarget,
-      outPts: Pts,
-      position: number,
-    ): number | null => {
-      const startPts = source.videoStartPts;
-      if (startPts === null || !isPtsString(startPts)) {
-        return null;
-      }
-      const outElapsed = ptsElapsedSeconds(outPts, startPts, source.videoTimeBase);
-      if (outElapsed === null) {
-        return null;
-      }
-      const windowSeconds = playbackStopWindowSeconds(target.fps);
-      const fromOut = outElapsed + windowSeconds;
-      if (
-        calibratedMediaTime === null ||
-        typeof position !== "number" ||
-        !Number.isFinite(position)
-      ) {
-        return fromOut;
-      }
-      return Math.max(fromOut, position - calibratedMediaTime + windowSeconds);
-    };
-
-    /**
-     * True when a settled frame in the "stopped" phase lies in the seek-back window: after the
-     * last frame, and at or before the frame that holds the end of the window
-     * (stopWindowEndSeconds).
-     *
-     * - On the frame grid, its ADR 028 index lies after the index of the last frame, and at or
-     *   before the index of the frame that holds the end of the window.
-     * - Off the grid, it starts at or after the Out, and at or before the end of the window.
-     *
-     * Such a frame is a frame that the browser presented after the pause, from a position that
-     * the element reached before the pause took effect. The seek back from it goes to another
-     * frame than the one on screen, so it brings a frame callback. A frame past the window comes
-     * from a seek that the store did not make, such as one from the media controls of the system.
-     */
-    const isInStopWindow = (
-      source: PlaybackSource,
-      target: PlaybackStopTarget,
-      stop: Extract<PlaybackStop, { phase: "stopped" }>,
-      framePts: Pts,
-    ): boolean => {
-      const startPts = source.videoStartPts;
-      const windowEnd = stop.windowEndSeconds;
-      if (
-        !isPtsString(framePts) ||
-        startPts === null ||
-        !isPtsString(startPts) ||
-        windowEnd === null
-      ) {
-        return false;
-      }
-      if (target.kind === "frame") {
-        const index = stopFrameIndexOfPts(source, target.fps, framePts);
-        if (index <= target.lastFrame) {
-          return false;
-        }
-        // The frame that holds the end of the window, by the ADR 028 rule.
-        const margin = frameBoundaryMarginSeconds(target.fps, source.videoTimeBase);
-        const windowEndFrame = Math.floor(
-          ((windowEnd + margin) * target.fps.n) / target.fps.d,
-        );
-        return index <= windowEndFrame;
-      }
-      if (BigInt(framePts) < target.out) {
-        return false;
-      }
-      const elapsed = ptsElapsedSeconds(framePts, startPts, source.videoTimeBase);
-      return elapsed !== null && elapsed <= windowEnd;
-    };
-
-    /**
-     * True when the last frame of the segment is the last frame of the video: the Out lies at or
-     * after the end of the extent in ticks, so no frame of the video follows the segment. On the
-     * frame grid, the last frame is the last frame of the extent (the rule of End, ADR 026). Off
-     * the grid, the Out lies at or after `videoStartPts + videoDurationTicks`. False when the probe
-     * gives no extent in ticks.
-     *
-     * The element can play on after that frame, because the audio can last longer than the video.
-     * The picture then keeps the last frame of the video, which is the last frame of the segment,
-     * so a seek to it would land on the frame on screen.
-     */
-    const endsWithVideo = (
-      source: PlaybackSource,
-      target: PlaybackStopTarget,
-    ): boolean => {
-      const extent = source.videoDurationTicks;
-      const startPts = source.videoStartPts;
-      if (!isTickCountString(extent) || startPts === null || !isPtsString(startPts)) {
-        return false;
-      }
-      if (target.kind === "frame") {
-        const extentLast = lastFrameIndexOfExtent(
-          BigInt(extent),
-          source.videoTimeBase,
-          target.fps,
-        );
-        return extentLast !== null && BigInt(target.lastFrame) >= extentLast;
-      }
-      return target.out >= BigInt(startPts) + BigInt(extent);
-    };
-
-    /**
-     * True when the element stands at least playbackStopWindowSeconds past the media time of the
-     * Out, on the calibrated mapping: the rule of the backstop (applyPlaybackStopBackstop).
-     */
-    const isPastStopWindow = (
-      source: PlaybackSource,
-      target: PlaybackStopTarget,
-      stop: PlaybackStop,
-      position: number,
-    ): boolean => {
-      const startPts = source.videoStartPts;
-      if (
-        calibratedMediaTime === null ||
-        startPts === null ||
-        typeof position !== "number" ||
-        !Number.isFinite(position)
-      ) {
-        return false;
-      }
-      const outTime = ptsToMediaTime(
-        stop.outPts,
-        startPts,
+    // The stop of a segment playback (segmentStop.ts, ADR 026, ADR 074).
+    const {
+      applyPlaybackStop,
+      applyPlaybackStopBackstop,
+      endPlaybackStopAtEnd,
+      stopAtStopPoint,
+      forgetStopConfirmation,
+    } = createSegmentStop({
+      get,
+      set,
+      attachment: () => ({
+        source: attachedSource,
+        element: attachedElement,
         calibratedMediaTime,
-        source.videoTimeBase,
-      );
-      return (
-        outTime !== null && position >= outTime + playbackStopWindowSeconds(target.fps)
-      );
-    };
-
-    /**
-     * Clears the stop point and seeks to the last frame of the segment: on the frame grid with
-     * the frame step to its index, which aims at the middle of the frame and shows its nominal
-     * start (seekToFrameIndex, ADR 022), and off the grid with seekToPts of the last tick, which
-     * the browser shows as the frame that holds it. Neither requests a cue (ADR 019).
-     *
-     * On the grid the step counts from the frame on screen, `framePts`, which always lies after
-     * the last frame. With no frame named, it counts from the position of the element: with no
-     * frame on screen, the frame step starts from the position (stepToFrame).
-     *
-     * Returns true when the seek back started or waits in the queue, as during the hold after a
-     * `seeked` (holdSeeks), or when the frame step found the last frame where it starts and needed
-     * no seek. Returns false when no seek back started (ADR 074): the store could not start it, or
-     * a listener of the write of the stop point set a new stop point.
-     */
-    const seekToStopFrame = (
-      target: PlaybackStopTarget,
-      framePts: Pts | null,
-    ): boolean => {
-      set({ playbackStop: null });
-      // A listener of that write can have started a new segment playback. Its stop point stays,
-      // and this seek back does not run (ADR 074).
-      if (get().playbackStop !== null) {
-        return false;
-      }
-      if (!attachedSource || !attachedElement) {
-        return false;
-      }
-      if (target.kind === "tick") {
-        // seekToPts reports a failed seek in the error, and a seek that started clears it.
-        get().seekToPts(target.lastTick);
-        return get().error !== "seekFailed";
-      }
-      const state = get();
-      return (
+      }),
+      pauseElement,
+      stepToFrameIndex: (frameIndex, state, source, element, fps) =>
         stepToFrame(
-          { kind: "absolute", frameIndex: target.lastFrame, keepPlaying: false },
-          framePts === null ? { ...state, presentedFrame: null } : state,
-          attachedSource,
-          attachedElement,
-          target.fps,
-        ) !== "none"
-      );
-    };
-
-    /**
-     * Runs `stop`, the steps of a handler that ends a segment playback because of its stop point,
-     * and then writes that the playback reached its stop (ADR 074). Each handler that makes such a
-     * stop puts all of its steps after its decision in `stop`: the frame test
-     * (applyPlaybackStop, the last step of syncPresentedFrame), the clock test
-     * (applyPlaybackStopBackstop, the last step of syncBrowserTime), and the end of the media
-     * (endPlaybackStopAtEnd, with the rest of syncPause or of syncEnded). A step that returns early
-     * from `stop` still comes back here, so no branch of a handler can miss the write, and the
-     * write comes after the pause and after the start of the seek back.
-     *
-     * `stop` returns true when it made the stop: it needed no seek back, or its seek back started.
-     * It returns false when its seek back did not start, or when a listener of one of its writes
-     * set a new stop point, and nothing is written then. The stop point is gone, and `reached`
-     * stays false.
-     *
-     * The number is read before `stop` runs, while the stop point of that playback is still set.
-     * The write happens only while the field still holds that number, not reached: a listener of
-     * a write in `stop` can have started a new segment playback, which keeps its own number.
-     */
-    const stopAtStopPoint = (stop: () => boolean): void => {
-      const accepted = get().segmentPlayback;
-      const made = stop();
-      const current = get().segmentPlayback;
-      if (
-        !made ||
-        accepted === null ||
-        current === null ||
-        current.id !== accepted.id ||
-        current.reached
-      ) {
-        return;
-      }
-      set({ segmentPlayback: { id: current.id, reached: true } });
-    };
-
-    /**
-     * True when the element is paused away from the end of the media while a segment playback is
-     * in the "playing" phase: something other than the stop paused it (ADR 074). The stop of the
-     * store moves the phase to "stopped", or drops the stop point, in the same call that pauses,
-     * and each other pause of the store drops the stop point or comes with an error. This is the
-     * fact that syncPause reads for a pause from the system. The frame test and the clock test
-     * then do nothing, and the `pause` event drops the stop point (syncPause). At the end of the
-     * media the browser pauses the element itself, and the element is at its end (isAtMediaEnd):
-     * the tests act there as before, and that end is a stop reached. An element that reports
-     * `ended` during a seek is not at its end: a scrub from the system pauses it so.
-     */
-    const isPausedFromOutside = (element: PlaybackMediaElement): boolean =>
-      element.paused === true && !isAtMediaEnd(element);
-
-    /**
-     * True when a frame at `frameMediaTime` leads the position of the element: the position is a
-     * finite number, and the frame lies more than PLAYBACK_STOP_FRAME_LEAD_SECONDS after it (ADR
-     * 074). Both times are on the timeline of the element.
-     */
-    const leadsPosition = (
-      frameMediaTime: number,
-      element: PlaybackMediaElement,
-    ): boolean => {
-      const position = element.currentTime;
-      return (
-        typeof position === "number" &&
-        Number.isFinite(position) &&
-        frameMediaTime > position + PLAYBACK_STOP_FRAME_LEAD_SECONDS
-      );
-    };
-
-    /**
-     * Opens the doubt of PLAYBACK_STOP_FRAME_LEAD_SECONDS again: no stop point is confirmed, and
-     * no frame is in doubt. Each seek, a detach and a reset call it (ADR 074).
-     */
-    const forgetStopConfirmation = (): void => {
-      confirmedStop = null;
-      frameInDoubt = null;
-    };
-
-    /**
-     * Tests a presented frame against the stop point of a segment playback (ADR 026).
-     * syncPresentedFrame calls it for a settled frame of a ready calibration: no seek runs or
-     * waits, so the frame comes from the playback and not from a seek that is still running.
-     *
-     * While the playback runs, the stop is reached at the first frame that is the last frame of
-     * the segment, or is predicted to be, or lies past it:
-     *
-     * - On the frame grid, the ADR 028 index of the frame is the index of the last frame or a
-     *   later one. The index is exact, so the rule finds the last frame itself.
-     * - Off the grid, the frame starts at or after the last tick before the Out, or the Out lies
-     *   less than one and a half nominal intervals after it (isPredictedLastFrame). Without a
-     *   nominal rate, only the first test applies.
-     *
-     * The store then pauses. When the frame is the last frame, or off the grid any frame before
-     * the Out (isRestFrame), the pause is the whole stop, and the phase becomes "stopped", with the
-     * frame and the end of the seek-back window (stopWindowEndSeconds). No seek lands on the frame
-     * on screen. When the frame lies past the last frame, because a callback came late or was
-     * skipped, the store seeks back from it (seekToStopFrame).
-     *
-     * In the "stopped" phase the element is paused. A frame of the stop keeps it (keepsStop). A
-     * frame in the seek-back window (isInStopWindow) gets one seek back. Any other frame comes from
-     * a seek that the store did not make, and the stop point goes with no seek.
-     *
-     * In the "playing" phase, while the playback is not confirmed after a seek, the first frame
-     * that leads the position at `frameMediaTime` is in doubt and does nothing, also when it meets
-     * the stop (ADR 074). A frame that does not lead the position, or a second frame with another
-     * media time, confirms the playback. A confirmed playback tests each frame with no test of the
-     * position (PLAYBACK_STOP_FRAME_LEAD_SECONDS).
-     */
-    const applyPlaybackStop = (framePts: Pts, frameMediaTime: number): void => {
-      const stop = get().playbackStop;
-      if (stop === null || !attachedSource || !attachedElement) {
-        return;
-      }
-      const target = playbackStopTarget(attachedSource, stop.inPts, stop.outPts);
-      if (target === null || !isPtsString(framePts)) {
-        set({ playbackStop: null });
-        return;
-      }
-
-      if (stop.phase === "stopped") {
-        // An element that plays again was started from outside the store, and its `play` event
-        // can run after this frame callback. The stop is over, as syncPlay would decide, and a
-        // seek back would pause the playback that the user started.
-        if (get().isPlaying || attachedElement.paused === false) {
-          set({ playbackStop: null });
-          return;
-        }
-        if (keepsStop(attachedSource, target, stop, framePts)) {
-          return;
-        }
-        if (isInStopWindow(attachedSource, target, stop, framePts)) {
-          seekToStopFrame(target, framePts);
-        } else {
-          set({ playbackStop: null });
-        }
-        return;
-      }
-
-      // The rest of the last step must still sound in an audio source, so its player tells when the
-      // position is at the Out (syncStopReached, ADR 109).
-      if (attachedSource.audioOnly === true) {
-        return;
-      }
-
-      // Something else paused the element away from the end of the media. That is no stop, and
-      // its `pause` event drops the stop point (syncPause, ADR 074).
-      if (isPausedFromOutside(attachedElement)) {
-        return;
-      }
-
-      const reached =
-        target.kind === "frame"
-          ? stopFrameIndexOfPts(attachedSource, target.fps, framePts) >=
-            target.lastFrame
-          : BigInt(framePts) >= target.out - 1n ||
-            (target.fps !== null &&
-              isPredictedLastFrame(
-                BigInt(framePts),
-                target.out,
-                attachedSource.videoTimeBase,
-                target.fps,
-              ));
-      if (confirmedStop !== stop) {
-        // The playback is not confirmed after a seek (ADR 074). The first frame that leads the
-        // position can come from before the seek to the In: it is in doubt, and it does nothing.
-        // The same frame reported again stays in doubt. A frame that does not lead the position
-        // confirms the playback, and so does a second frame with another media time: at most one
-        // callback of a frame from before the seek comes after the seek ended.
-        const doubt =
-          frameInDoubt !== null && frameInDoubt.stop === stop ? frameInDoubt : null;
-        if (
-          leadsPosition(frameMediaTime, attachedElement) &&
-          (doubt === null || doubt.mediaTime === frameMediaTime)
-        ) {
-          frameInDoubt = { stop, mediaTime: frameMediaTime };
-          return;
-        }
-        confirmedStop = stop;
-        frameInDoubt = null;
-      }
-      if (!reached) {
-        return;
-      }
-      const source = attachedSource;
-      const element = attachedElement;
-      // The playback reached its stop: stopAtStopPoint writes that after these steps (ADR 074).
-      stopAtStopPoint(() => {
-        pauseElement();
-        // A listener of the write of the pause can have replaced the stop point, as with a new
-        // segment playback. That stop point is not the one of this handler, which stops here.
-        if (get().playbackStop !== stop) {
-          return false;
-        }
-        if (!isRestFrame(source, target, framePts)) {
-          return seekToStopFrame(target, framePts);
-        }
-        // The phase changes in the call that pauses, before the `pause` event of this pause runs,
-        // so that event does not read as a pause from the system (syncPause). The position is
-        // read after the pause, where the element stopped.
-        set({
-          playbackStop: {
-            phase: "stopped",
-            inPts: stop.inPts,
-            outPts: stop.outPts,
-            restPts: framePts,
-            windowEndSeconds: stopWindowEndSeconds(
-              source,
-              target,
-              stop.outPts,
-              element.currentTime,
-            ),
-          },
-        });
-        return true;
-      });
-    };
-
-    /**
-     * The backstop of a segment playback on the approximate clock (ADR 026). syncBrowserTime
-     * calls it for each `timeupdate`.
-     *
-     * The stop reads frame callbacks, and a window that is hidden or minimized presents no
-     * frames, so the playback would run past the Out. While the phase is "playing" and no seek
-     * runs or waits, a position that lies playbackStopWindowSeconds or more past the Out
-     * (isPastStopWindow) pauses the element and seeks to the last frame, counted from the
-     * position (seekToStopFrame). When the last frame of the segment is the last frame of the
-     * video (endsWithVideo), the picture keeps that frame, and the pause is the whole stop.
-     *
-     * On a visible window the frame callbacks stop the playback first: the distance keeps two or
-     * more of them between the Out and the backstop. While the decoder keeps up, the picture
-     * follows the element clock, so a backstop that still fires there seeks to another frame than
-     * the one on screen. A decoder that lags can leave the last frame on screen, and the seek of
-     * the backstop can then land on it.
-     */
-    const applyPlaybackStopBackstop = (element: PlaybackMediaElement): void => {
-      const stop = get().playbackStop;
-      // An element that something else paused away from the end of the media is no stop, and its
-      // `pause` event drops the stop point (isPausedFromOutside, ADR 074). The `timeupdate` of an
-      // element at its end comes before its `pause` and `ended`, and it acts as before.
-      if (
-        stop === null ||
-        stop.phase !== "playing" ||
-        !attachedSource ||
-        element.seeking === true ||
-        queuedSeek !== null ||
-        isPausedFromOutside(element)
-      ) {
-        return;
-      }
-      const source = attachedSource;
-      const target = playbackStopTarget(source, stop.inPts, stop.outPts);
-      if (
-        target === null ||
-        !isPastStopWindow(source, target, stop, element.currentTime)
-      ) {
-        return;
-      }
-      // The playback reached its stop: stopAtStopPoint writes that after these steps (ADR 074).
-      stopAtStopPoint(() => {
-        pauseElement();
-        // A listener of the write of the pause can have replaced the stop point, as with a new
-        // segment playback. That stop point is not the one of this handler, which stops here.
-        if (get().playbackStop !== stop) {
-          return false;
-        }
-        if (endsWithVideo(source, target)) {
-          set({ playbackStop: null });
-          return true;
-        }
-        return seekToStopFrame(target, null);
-      });
-    };
-
-    /**
-     * Ends a segment playback when the element reaches the end of the media before the stop
-     * (ADR 026). The element sends `pause` and then `ended`, and the first of the two calls this.
-     * Both callers call it only while the element is at its end (isAtMediaEnd), so a late `ended`
-     * event of an earlier end does not end a segment playback that started after it, and neither
-     * does a pause during a seek whose target is the end.
-     *
-     * The stop point goes. The store seeks back to the last frame only when the playback passed
-     * the Out with no frame callback. It does not seek in two cases:
-     *
-     * - The last frame of the segment is the last frame of the video (endsWithVideo). The element
-     *   ends with the audio, which can last longer than the video, and the picture keeps the last
-     *   frame of the video. This is the case of an Out at the end of the extent (ADR 026), and of
-     *   an extent that ends after the last frame, where the last frame of the grid does not exist.
-     * - The Out lies at or after the position where the element ended. This test applies whenever
-     *   the first one does not, also when the probe gives no extent in ticks.
-     *
-     * Each end of it is a stop reached (ADR 074). Each caller runs it, with the rest of its
-     * handler, in stopAtStopPoint, so the write of "reached" is the last step of that handler.
-     * It returns true when it made the stop: it needed no seek back, or its seek back started. It
-     * returns false when it found no stop point in the "playing" phase, when a listener of its
-     * write set a new stop point, or when its seek back did not start.
-     */
-    const endPlaybackStopAtEnd = (element: PlaybackMediaElement): boolean => {
-      const stop = get().playbackStop;
-      if (stop === null || stop.phase !== "playing") {
-        return false;
-      }
-      set({ playbackStop: null });
-      // A listener of that write can have started a new segment playback. Its stop point stays,
-      // and this handler stops here (ADR 074).
-      if (get().playbackStop !== null) {
-        return false;
-      }
-      if (!attachedSource || calibratedMediaTime === null) {
-        return true;
-      }
-      const target = playbackStopTarget(attachedSource, stop.inPts, stop.outPts);
-      const startPts = attachedSource.videoStartPts;
-      const position = element.currentTime;
-      if (
-        target === null ||
-        startPts === null ||
-        endsWithVideo(attachedSource, target) ||
-        typeof position !== "number" ||
-        !Number.isFinite(position)
-      ) {
-        return true;
-      }
-      const outTime = ptsToMediaTime(
-        stop.outPts,
-        startPts,
-        calibratedMediaTime,
-        attachedSource.videoTimeBase,
-      );
-      if (
-        outTime === null ||
-        outTime >= position - NOMINAL_STEP_EDGE_TOLERANCE_SECONDS
-      ) {
-        return true;
-      }
-      return seekToStopFrame(target, null);
-    };
+          { kind: "absolute", frameIndex, keepPlaying: false },
+          state,
+          source,
+          element,
+          fps,
+        ),
+    });
 
     /**
      * True when `frame`, a frame that RVFC reported, holds the position of the element, on a
@@ -5685,7 +4567,7 @@ export function createPlaybackStore(
           return;
         }
         // A segment playback on a window that presents no frames stops here (ADR 026).
-        applyPlaybackStopBackstop(element);
+        applyPlaybackStopBackstop(element, queuedSeek !== null);
       },
 
       syncSeeking: (sourceRevisionKey: string, element: PlaybackMediaElement) => {
