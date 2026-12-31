@@ -60,6 +60,63 @@ fn a_cold_locate_on_realistic_tags_stays_bounded_and_a_table_hit_reads_nothing()
 }
 
 #[test]
+fn the_memory_of_a_source_counts_each_part_that_can_grow() {
+    const LIMIT: usize = 100 * ENTRY_BYTES;
+    let short = recording(&RecordingOptions::default());
+    let dir = TestDirectory::new();
+    let path = write(&dir, &short.bytes);
+    let open = || FlvSource::open(&path, None).unwrap();
+    assert!(open().holds_at_most(LIMIT));
+    assert!(!open().holds_at_most(ENTRY_BYTES));
+
+    // One configuration that comes again and again, and one that is large.
+    let config = open().head().configs[0].clone();
+    let repeated = open();
+    let large = open();
+    for offset in 1000..1100 {
+        let config = config.clone();
+        repeated.record_config(ConfigTag { offset, ..config });
+    }
+    assert!(!repeated.holds_at_most(LIMIT));
+    large.record_config(ConfigTag {
+        offset: 1000,
+        bytes: vec![0; LIMIT],
+        ..config
+    });
+    assert!(!large.holds_at_most(LIMIT));
+
+    let keyframes: Vec<KeyframeEntry> = (0..100)
+        .map(|number| KeyframeEntry {
+            offset: 1000 + number,
+            dts: number as i64,
+            pts: number as i64,
+        })
+        .collect();
+    let many = open();
+    many.record_run(&keyframes, false);
+    assert!(!many.holds_at_most(LIMIT));
+
+    let scattered = open();
+    for number in 0..100 {
+        let start = 1_000_000 + 10 * number;
+        scattered.record_walked(start, start + 5);
+    }
+    assert!(!scattered.holds_at_most(LIMIT));
+
+    let indexed = recording(&RecordingOptions {
+        seconds: 120,
+        gop_frames: 30,
+        index: true,
+        ..RecordingOptions::default()
+    });
+    let path = write(&dir, &indexed.bytes);
+    let indexed = FlvSource::open(&path, None).unwrap();
+    assert_eq!(indexed.head().index.as_ref().map(Vec::len), Some(120));
+    assert!(!indexed.holds_at_most(LIMIT));
+    assert!(indexed.holds_at_most(2 * LIMIT));
+}
+
+#[test]
 fn a_canceled_locate_reports_canceled() {
     let recording = recording(&RecordingOptions {
         seconds: 120,

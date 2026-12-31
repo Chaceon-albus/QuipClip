@@ -136,10 +136,18 @@ impl<'a> Stop<'a> {
     }
 
     pub(super) fn check(&self) -> Result<(), Failure> {
+        self.check_canceled()?;
+        if Instant::now() >= self.deadline {
+            Err(Failure::Timeout)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// [`Self::check`] without the time limit, for the steps that a request does also after its time.
+    pub(super) fn check_canceled(&self) -> Result<(), Failure> {
         if self.cancel.load(Ordering::SeqCst) || self.slot.is_closed() {
             Err(Failure::Canceled)
-        } else if Instant::now() >= self.deadline {
-            Err(Failure::Timeout)
         } else {
             Ok(())
         }

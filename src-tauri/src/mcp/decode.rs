@@ -11,6 +11,9 @@
 //! The file must hold the revision of the import before the first run and after the last one. FFmpeg
 //! opens only that file: it may use no network protocol, and no format that names other files, such
 //! as a playlist.
+//!
+//! No step starts to read the file after a cancel. A share that does not answer could hold such a read
+//! for a long time, and with it the one place of the decoder.
 
 mod arguments;
 mod process;
@@ -28,6 +31,7 @@ use crate::time::{pts_seconds, Pts, Rational};
 use arguments::Input;
 pub(super) use process::ProcessSlot;
 use process::Stop;
+pub(super) use recording::RecentRecording;
 use recording::Recording;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -116,16 +120,17 @@ pub(super) enum Failure {
 
 /// Read `request` from `source`. This blocks for [`TIME_LIMIT`] at most, apart from a file system that
 /// does not answer. A set `cancel` ends a run and starts no other one. The close of `slot`, which holds
-/// the process of each run, does the same.
+/// the process of each run, does the same. `recent` belongs to the grant of the client.
 pub(super) fn decode(
     app_data: &Path,
     source: &Source,
     request: Request,
+    recent: &RecentRecording,
     cancel: &AtomicBool,
     slot: &Arc<ProcessSlot>,
 ) -> Result<Output, Failure> {
     let stop = Stop::new(cancel, TIME_LIMIT).with_slot(Arc::clone(slot));
-    decode_with(source, &request, stop, || {
+    decode_with(source, &request, recent, stop, || {
         let configured = settings::configured_ffmpeg_path(app_data);
         let found = ffmpeg::discover(configured.as_deref(), app_data).ok()?;
         Some(found.ffmpeg)
@@ -136,40 +141,81 @@ pub(super) fn decode(
 fn decode_with(
     source: &Source,
     request: &Request,
+    recent: &RecentRecording,
     stop: Stop<'_>,
     find_ffmpeg: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<Output, Failure> {
     let plan = Plan::new(source, request)?;
     stop.check()?;
-    check_revision(source)?;
-    let ffmpeg = find_ffmpeg().ok_or(Failure::Unavailable)?;
-    let recording = Recording::open(Path::new(&source.path), source.size, &stop)?;
-    let decoder = Decoder {
-        ffmpeg,
-        source,
-        recording,
-        stop,
-    };
-    let output = decoder.run(&plan);
+    let revision = source.revision();
+    // Only `finish` puts it back, so each other way out forgets it.
+    let mut recording = recent.take(&revision);
+    check_revision(&revision, &stop)?;
+    let output = read(source, &plan, &mut recording, &stop, find_ffmpeg);
+    finish(revision, recording, recent, &stop, output)
+}
+
+/// End a request whose reads gave `output`: check the file again, and keep `recording` for the next
+/// request. A cancel does neither.
+fn finish(
+    revision: Revision,
+    recording: Option<Recording>,
+    recent: &RecentRecording,
+    stop: &Stop<'_>,
+    output: Result<Output, Failure>,
+) -> Result<Output, Failure> {
     // A file that changed explains each other failure, and it makes an answer worthless.
-    if !matches!(output, Err(Failure::Canceled)) {
-        check_revision(source)?;
+    check_revision(&revision, stop)?;
+    // The cancel can also come during the check.
+    stop.check_canceled()?;
+    // A request that ran out of time leaves its progress to the next one. After a read that failed, the
+    // next one starts again with the file, because a part of it can be damaged.
+    if !matches!(output, Err(Failure::DecodeFailed)) {
+        if let Some(recording) = recording {
+            recent.keep(revision, recording);
+        }
     }
     output
 }
 
+/// Read what `plan` names from a file that holds its revision. When the file is an FLV that `recording`
+/// does not hold yet, this opens it there.
+fn read(
+    source: &Source,
+    plan: &Plan,
+    recording: &mut Option<Recording>,
+    stop: &Stop<'_>,
+    find_ffmpeg: impl FnOnce() -> Option<PathBuf>,
+) -> Result<Output, Failure> {
+    stop.check()?;
+    let ffmpeg = find_ffmpeg().ok_or(Failure::Unavailable)?;
+    // The search can take long, and it does not look at the cancel.
+    stop.check()?;
+    if recording.is_none() {
+        *recording = Recording::open(Path::new(&source.path), source.size, stop)?;
+    }
+    let decoder = Decoder {
+        ffmpeg,
+        source,
+        recording: recording.as_ref(),
+        stop,
+    };
+    decoder.run(plan)
+}
+
 /// Check that the file is the one of the import, with the rules of an export (ADR 058, ADR 072). An FLV
 /// that a recorder still writes holds its revision in front of the new bytes.
-fn check_revision(source: &Source) -> Result<(), Failure> {
-    let media = validate_media(&source.path).map_err(|_| Failure::SourceChanged)?;
-    let revision = Revision {
-        path: source.path.clone(),
-        size: source.size,
-        mtime: source.mtime,
-    };
+///
+/// A cancel ends the check in front of its next step. The time limit does not, because the progress of a
+/// request that ran out of time is only good for a file that did not change.
+fn check_revision(revision: &Revision, stop: &Stop<'_>) -> Result<(), Failure> {
+    stop.check_canceled()?;
+    let media = validate_media(&revision.path).map_err(|_| Failure::SourceChanged)?;
+    // The verdict can read the file.
+    stop.check_canceled()?;
     // The path of the import is canonical. Another one means that a link replaced a part of it.
-    if media.path_text != source.path
-        || growth::verdict(&revision, &media.path, media.size, media.mtime) == Verdict::Changed
+    if media.path_text != revision.path
+        || growth::verdict(revision, &media.path, media.size, media.mtime) == Verdict::Changed
     {
         return Err(Failure::SourceChanged);
     }
@@ -236,6 +282,15 @@ impl Plan {
 }
 
 impl Source {
+    /// The file as the import read it.
+    fn revision(&self) -> Revision {
+        Revision {
+            path: self.path.clone(),
+            size: self.size,
+            mtime: self.mtime,
+        }
+    }
+
     /// The first PTS, or [`Failure::Unavailable`] when the times of a request have no origin.
     fn start(&self) -> Result<Pts, Failure> {
         self.start_pts
@@ -297,8 +352,8 @@ struct Decoder<'a> {
     ffmpeg: PathBuf,
     source: &'a Source,
     /// The source, when it is an FLV.
-    recording: Option<Recording>,
-    stop: Stop<'a>,
+    recording: Option<&'a Recording>,
+    stop: &'a Stop<'a>,
 }
 
 impl Decoder<'_> {
@@ -389,7 +444,7 @@ impl Decoder<'_> {
             Some(start) => start,
             None => Rational::new(0, 1).ok_or(Failure::OutOfRange)?,
         };
-        let Some(recording) = &self.recording else {
+        let Some(recording) = self.recording else {
             let seek = input_seek_seconds(at, start).ok_or(Failure::OutOfRange)?;
             let from = seek
                 .map_or(Some(start), |seek| start.add(seek))
@@ -398,7 +453,7 @@ impl Decoder<'_> {
             let input = Input::File { path, seek };
             return run(&Reading { input, from });
         };
-        let slice = recording.slice(at, &self.stop)?;
+        let slice = recording.slice(at, self.stop)?;
         let from = slice.start_ms.and_then(|ms| Rational::new(ms, 1000));
         run(&Reading {
             input: Input::Slice(&slice),
@@ -412,11 +467,13 @@ impl Decoder<'_> {
         arguments: &[String],
         limit: u64,
     ) -> Result<Vec<u8>, Failure> {
-        let feed = match (input, &self.recording) {
+        // The feed opens the file in front of the first check of the run.
+        self.stop.check()?;
+        let feed = match (input, self.recording) {
             (Input::Slice(slice), Some(recording)) => Some(recording.feed(slice)?),
             _ => None,
         };
-        process::run(&self.ffmpeg, arguments, feed, limit, &self.stop)
+        process::run(&self.ffmpeg, arguments, feed, limit, self.stop)
     }
 }
 

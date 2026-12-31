@@ -7,6 +7,7 @@
 use super::process::{Feed, Stop, POLL};
 use super::Failure;
 use crate::ffmpeg::SEEK_MARGIN_SECONDS;
+use crate::flv::cache::Revision;
 use crate::flv::locate::LocateMethod;
 use crate::flv::tag::TagKind;
 use crate::flv::{has_signature, FlvError, FlvSource};
@@ -17,7 +18,7 @@ use std::io::{Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 #[cfg(test)]
@@ -29,6 +30,64 @@ const KINDS: [TagKind; 2] = [TagKind::Video, TagKind::Audio];
 
 pub(super) struct Recording {
     source: FlvSource,
+}
+
+/// The FLV that the last request of a grant read, so that the next one goes on with its scan.
+///
+/// The scan of a long recording can take longer than a request (ADR 098). The reader keeps what a scan
+/// read in front of a timeout, and the next scan starts behind that. Only the scan for the
+/// configurations goes on like this. When the times of a recording decrease, the search for the keyframe
+/// reads the tags from the start of the file, and each request starts that search again.
+///
+/// It holds the head, the keyframes and the configurations of one recording at most, only in memory and
+/// only up to [`MAX_HELD_BYTES`]. It holds no open file, no picture and no sound.
+#[derive(Default)]
+pub(in crate::mcp) struct RecentRecording(Mutex<Place>);
+
+#[derive(Default)]
+struct Place {
+    /// Set by [`RecentRecording::clear`], and never taken back.
+    cleared: bool,
+    known: Option<(Revision, Recording)>,
+}
+
+/// The most memory that a recording can need to stay here, as [`FlvSource::holds_at_most`] counts it.
+/// 24 h with an index, a keyframe each second and both configurations again at each keyframe still fit.
+/// Each request reads a larger one from its start.
+const MAX_HELD_BYTES: usize = 64 * 1024 * 1024;
+
+impl RecentRecording {
+    /// Takes the recording of `revision` out. Another one stays.
+    pub(super) fn take(&self, revision: &Revision) -> Option<Recording> {
+        let known = self.lock().known.take_if(|(known, _)| *known == *revision);
+        known.map(|(_, recording)| recording)
+    }
+
+    /// Keeps `recording` in place of the last one. The caller checked that the file still holds
+    /// `revision`. Nothing changes when `recording` is too large, or after [`Self::clear`].
+    pub(super) fn keep(&self, revision: Revision, recording: Recording) {
+        if !recording.source.holds_at_most(MAX_HELD_BYTES) {
+            return;
+        }
+        let mut place = self.lock();
+        if !place.cleared {
+            place.known = Some((revision, recording));
+        }
+    }
+
+    /// Forgets the recording for good. A request that took it out before cannot put it back, and no
+    /// later one can keep another.
+    pub(in crate::mcp) fn clear(&self) {
+        let mut place = self.lock();
+        place.cleared = true;
+        place.known = None;
+    }
+
+    /// Locks the place, and never during a read. A panic cannot leave it half changed, so a poisoned
+    /// lock is still good.
+    fn lock(&self) -> MutexGuard<'_, Place> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// The file from the tag at `offset` on, with the head that goes in front of it.
@@ -75,8 +134,11 @@ impl Recording {
                 Err(FlvError::NoKeyframe) => file_start,
                 Err(error) => return Err(error),
             };
+            // Each step opens the file, and an open does not look at the flag.
+            let go_on = || stop.check().map_err(|_| FlvError::Canceled);
             // The head of the file has each configuration in front of the first frame.
             if start_ms.is_some() {
+                go_on()?;
                 let offsets = BTreeSet::from([offset]);
                 let scan = self
                     .source
@@ -85,6 +147,7 @@ impl Recording {
                     return Ok(None);
                 }
             }
+            go_on()?;
             Ok(Some(Slice {
                 head: self.source.window_head(offset, Some(cancel))?,
                 offset,

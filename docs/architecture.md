@@ -229,6 +229,12 @@ with external FFmpeg and checks the project again. The MCP client
 gets JPEG or WAV content. It cannot choose a file path or change the
 playhead with these tools.
 
+For one FLV recording, the server can keep the index and the ranges
+already checked for configuration changes (ADR 098). A later read of
+the same source revision can continue this check after a timeout.
+The index belongs to the project grant. It holds no open file or
+decoded media.
+
 The user can also enable playback control, segment edits and export
 setup independently (ADR 119). Rust checks the permission and the
 access at the handoff. The main window checks the project, revision

@@ -34,7 +34,7 @@ impl Drop for TestDirectory {
 }
 
 /// The reply of the main window for the file at `path`, in milliseconds from 10 s to 19 s.
-fn facts(path: &Path) -> Value {
+pub(super) fn facts(path: &Path) -> Value {
     let media = validate_media(path.to_str().unwrap()).unwrap();
     json!({
         "path": media.path_text,
@@ -49,12 +49,12 @@ fn facts(path: &Path) -> Value {
     })
 }
 
-fn source(facts: &Value) -> Source {
+pub(super) fn source(facts: &Value) -> Source {
     serde_json::from_value(facts.clone()).unwrap()
 }
 
 /// `facts` with the values of `changes`.
-fn changed(mut facts: Value, changes: &Value) -> Value {
+pub(super) fn changed(mut facts: Value, changes: &Value) -> Value {
     for (name, value) in changes.as_object().unwrap() {
         facts[name] = value.clone();
     }
@@ -94,10 +94,12 @@ fn audio(start_ms: u64, duration_ms: u32) -> Request {
 /// The failure of a request that must not come as far as the search for FFmpeg.
 fn refused(source: &Source, request: &Request) -> Failure {
     let cancel = AtomicBool::new(false);
-    decode_with(source, request, Stop::new(&cancel, LONG), || {
+    let recent = RecentRecording::default();
+    let stop = Stop::new(&cancel, LONG);
+    let output = decode_with(source, request, &recent, stop, || {
         panic!("the request came too far")
-    })
-    .unwrap_err()
+    });
+    output.unwrap_err()
 }
 
 #[test]
@@ -152,10 +154,50 @@ fn a_canceled_request_starts_nothing() {
     let failure = decode_with(
         &source,
         &frames(&[0], 512),
+        &RecentRecording::default(),
         Stop::new(&cancel, LONG),
         || panic!("the request came too far"),
     );
     assert_eq!(failure, Err(Failure::Canceled));
+}
+
+#[test]
+fn a_cancel_or_the_exit_ends_a_request_with_no_other_look_at_the_file() {
+    let directory = TestDirectory::new();
+    // The search for FFmpeg can also fail.
+    for (exits, found) in [
+        (false, None),
+        (false, Some("ffmpeg")),
+        (true, None),
+        (true, Some("ffmpeg")),
+    ] {
+        let path = directory.write("a.flv", b"FLV");
+        let film = source(&facts(&path));
+        let cancel = AtomicBool::new(false);
+        let slot: Arc<ProcessSlot> = Arc::default();
+        let stop = Stop::new(&cancel, LONG).with_slot(Arc::clone(&slot));
+        let recent = RecentRecording::default();
+        let output = decode_with(&film, &frames(&[0], 512), &recent, stop, || {
+            // A later look at the file would end with another failure.
+            fs::remove_file(&path).unwrap();
+            if exits {
+                slot.close();
+            } else {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            found.map(|name| directory.0.join(name))
+        });
+        assert_eq!(output, Err(Failure::Canceled));
+    }
+
+    // The check of the file runs also after the time limit, but not after a cancel.
+    let missing = source_with(json!({})).revision();
+    let cancel = AtomicBool::new(false);
+    let stop = Stop::new(&cancel, Duration::ZERO);
+    let checked = check_revision(&missing, &stop);
+    assert_eq!(checked, Err(Failure::SourceChanged));
+    cancel.store(true, Ordering::SeqCst);
+    assert_eq!(check_revision(&missing, &stop), Err(Failure::Canceled));
 }
 
 #[test]
@@ -209,9 +251,10 @@ fn a_missing_ffmpeg_is_unavailable() {
     let directory = TestDirectory::new();
     let source = source(&facts(&directory.write("a.mkv", b"not a video")));
     let cancel = AtomicBool::new(false);
+    let recent = RecentRecording::default();
     for found in [None, Some(directory.0.join("ffmpeg"))] {
         let stop = Stop::new(&cancel, LONG);
-        let output = decode_with(&source, &frames(&[0], 512), stop, || found);
+        let output = decode_with(&source, &frames(&[0], 512), &recent, stop, || found);
         assert_eq!(output, Err(Failure::Unavailable));
     }
 }
@@ -391,6 +434,8 @@ mod processes {
 struct Studio {
     ffmpeg: PathBuf,
     directory: TestDirectory,
+    /// All requests share it, as those of one grant do.
+    recent: RecentRecording,
 }
 
 /// 9 s with 10 pictures in each second.
@@ -417,7 +462,11 @@ impl Studio {
             pictures.extend([128; WIDTH * HEIGHT / 2]);
         }
         directory.write("pictures", &pictures);
-        Some(Self { ffmpeg, directory })
+        Some(Self {
+            ffmpeg,
+            directory,
+            recent: RecentRecording::default(),
+        })
     }
 
     fn ffmpeg(&self, arguments: &[&str]) -> std::process::Output {
@@ -480,7 +529,7 @@ impl Studio {
         let cancel = AtomicBool::new(false);
         let stop = Stop::new(&cancel, LONG);
         let ffmpeg = self.ffmpeg.clone();
-        decode_with(&source(facts), request, stop, || Some(ffmpeg))
+        decode_with(&source(facts), request, &self.recent, stop, || Some(ffmpeg))
     }
 
     fn pictures(&self, facts: &Value, request: &Request) -> Vec<Vec<u8>> {
@@ -770,6 +819,8 @@ fn an_flv_is_read_from_a_keyframe() {
     let path = studio.make("a.flv", 90, &options);
     let facts = facts(&path);
     assert_eq!(studio.numbers(&facts, &[8050, 0, 150]), [81, 0, 2]);
+    // This request reads with what the last one learned.
+    assert!(!studio.recent.is_empty());
     assert_levels(&studio.samples(&facts, &audio(8000, 500)), 80);
 
     let cancel = AtomicBool::new(false);

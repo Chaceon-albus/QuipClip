@@ -6,7 +6,7 @@
 //! The source has a path, which must never come to a client. Its type has no `Debug`, and no error
 //! of this file carries a text of the decoder, of FFmpeg or of the system.
 
-use super::decode::{Failure, Output, Request, Source};
+use super::decode::{Failure, Output, RecentRecording, Request, Source};
 use super::project::ProjectError;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -108,7 +108,9 @@ impl From<Failure> for MediaError {
     }
 }
 
-type Decode = dyn Fn(&Source, Request, &AtomicBool) -> Result<Output, Failure> + Send + Sync;
+type Decode = dyn Fn(&Source, Request, &RecentRecording, &AtomicBool) -> Result<Output, Failure>
+    + Send
+    + Sync;
 
 /// The decoder of this process. The clones share its one place.
 #[derive(Clone)]
@@ -135,6 +137,16 @@ impl Decoder {
             + Sync
             + 'static,
     ) -> Self {
+        Self::with_recent(move |source, request, _, cancel| decode(source, request, cancel))
+    }
+
+    /// [`Self::new`] for a decoder that also gets the place for the last recording of the grant.
+    pub(super) fn with_recent(
+        decode: impl Fn(&Source, Request, &RecentRecording, &AtomicBool) -> Result<Output, Failure>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
         Self {
             decode: Arc::new(decode),
             place: Arc::new(Semaphore::new(1)),
@@ -151,12 +163,14 @@ impl Decoder {
     }
 
     /// Runs the decoder on a thread that can block. The end of this future cancels it. `place` stays
-    /// taken until the decoder has returned, also when nobody waits for it any more.
+    /// taken until the decoder has returned, also when nobody waits for it any more. `recent` is the
+    /// one of the grant, and this keeps it only for the same time.
     pub(super) async fn decode(
         &self,
         place: OwnedSemaphorePermit,
         source: Source,
         request: Request,
+        recent: Arc<RecentRecording>,
     ) -> Result<Output, MediaError> {
         let frames = match &request {
             Request::Frames { times_ms, .. } => Some(times_ms.len()),
@@ -167,7 +181,7 @@ impl Decoder {
         let decode = Arc::clone(&self.decode);
         let work = tokio::task::spawn_blocking(move || {
             let _place = place;
-            decode(&source, request, &cancel)
+            decode(&source, request, &recent, &cancel)
         });
         let output = tokio::time::timeout(self.time_limit, work)
             .await
@@ -389,7 +403,9 @@ pub(super) mod tests {
 
             let place = decoder.reserve().expect("the place is free");
             tokio::select! {
-                _ = decoder.decode(place, a_source(), a_frame()) => panic!("it still works"),
+                _ = decoder.decode(place, a_source(), a_frame(), Arc::default()) => {
+                    panic!("it still works")
+                }
                 event = next_event(&mut events) => assert_eq!(event, "started"),
             }
             assert_eq!(next_event(&mut events).await, "cancelled");
@@ -411,8 +427,8 @@ pub(super) mod tests {
             let (mut decoder, mut events) = endless_decoder();
             decoder.time_limit = Duration::from_millis(20);
             let place = decoder.reserve().expect("the place is free");
-            let answer = decoder.decode(place, a_source(), a_frame()).await;
-            assert_eq!(answer.err(), Some(ProjectError::Timeout.into()));
+            let answer = decoder.decode(place, a_source(), a_frame(), Arc::default());
+            assert_eq!(answer.await.err(), Some(ProjectError::Timeout.into()));
             assert_eq!(next_event(&mut events).await, "started");
             assert_eq!(next_event(&mut events).await, "cancelled");
         });
@@ -441,8 +457,8 @@ pub(super) mod tests {
             ];
             for (decoder, error) in cases {
                 let place = decoder.reserve().expect("the place is free");
-                let answer = decoder.decode(place, a_source(), a_frame()).await;
-                assert_eq!(answer.err(), Some(error));
+                let answer = decoder.decode(place, a_source(), a_frame(), Arc::default());
+                assert_eq!(answer.await.err(), Some(error));
             }
         });
     }

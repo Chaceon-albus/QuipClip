@@ -514,8 +514,12 @@ set to 0 and `durationMs` set to 3000. These reads leave the playhead
 in place and do not start transcription or waveform generation.
 
 Near the end of a clip, there may be no frame at or after your time.
-Try an earlier time. A request near the end of a large FLV recording
-can time out while QuipClip checks for changes after a reconnect.
+Try an earlier time.
+
+A read near the end of a large FLV recording can time out while
+QuipClip checks for changes after a reconnect. Leave the server on
+and try the same read again. QuipClip can resume this check from
+the last part it verified.
 
 **Allow actions.** These permissions also start off. Choose each one
 separately. For example, you can let the client play a clip without

@@ -7,7 +7,7 @@
 
 use super::access::Access;
 use super::action::{ActionCall, ActionError, ActionTool, Outcome};
-use super::decode::{self, Failure, Output, ProcessSlot, Request, Source};
+use super::decode::{self, Failure, Output, ProcessSlot, RecentRecording, Request, Source};
 use super::media::{Decoder, MediaError};
 use super::pairing::{millis, unix_time_ms};
 use serde::{Deserialize, Serialize};
@@ -232,10 +232,13 @@ impl ProjectRequests {
     /// Decodes with FFmpeg, which the decoder finds with the settings in the directory `app_data`.
     fn with_ffmpeg(self, app_data: Option<PathBuf>) -> Self {
         let process = Arc::clone(&self.process);
-        let decoder = Decoder::new(move |source, request, cancel| match &app_data {
-            Some(app_data) => decode::decode(app_data, source, request, cancel, &process),
-            None => Err(Failure::Unavailable),
-        });
+        let decoder =
+            Decoder::with_recent(move |source, request, recent, cancel| match &app_data {
+                Some(app_data) => {
+                    decode::decode(app_data, source, request, recent, cancel, &process)
+                }
+                None => Err(Failure::Unavailable),
+            });
         self.with_decoder(decoder)
     }
 
@@ -266,6 +269,7 @@ impl ProjectRequests {
             requests: self.clone(),
             project_id: version.project_id.into(),
             permissions: McpPermissions::default(),
+            recent: Arc::default(),
         })
     }
 
@@ -405,6 +409,9 @@ pub(crate) struct ProjectGrant {
     requests: ProjectRequests,
     project_id: Arc<str>,
     permissions: McpPermissions,
+    /// What the decoder knows about the last FLV that this grant read. It is here and not beside the
+    /// decoder, which stays after the end of the service, so it ends with the last clone.
+    recent: Arc<RecentRecording>,
 }
 
 impl ProjectGrant {
@@ -467,7 +474,7 @@ impl ProjectGrant {
         let (version, value) = match self.requests.ask(Value::Object(request)).await {
             // The request named only the project, so the project is what changed.
             Err(ProjectError::StaleProject) if revision.is_none() => {
-                return Err(ProjectError::ProjectChanged);
+                return Err(self.project_changed());
             }
             answer => answer?,
         };
@@ -478,12 +485,19 @@ impl ProjectGrant {
     /// Checks that an answer is about the project of this grant, in the revision of the request.
     fn check(&self, version: &Version, revision: Option<u64>) -> Result<(), ProjectError> {
         if *version.project_id != *self.project_id {
-            return Err(ProjectError::ProjectChanged);
+            return Err(self.project_changed());
         }
         if revision.is_some_and(|revision| revision != version.revision) {
             return Err(ProjectError::StaleProject);
         }
         Ok(())
+    }
+
+    /// The error for a project that is gone. No later read of this grant can succeed, so the grant
+    /// forgets the recording.
+    fn project_changed(&self) -> ProjectError {
+        self.recent.clear();
+        ProjectError::ProjectChanged
     }
 
     /// Decodes pictures or sound of `clip`. The end of this future cancels the decoder.
@@ -502,7 +516,10 @@ impl ProjectGrant {
         if is_audio && source.audio_stream_index.is_none() {
             return Err(ProjectError::NoAudio.into());
         }
-        let output = decoder.decode(place, source.clone(), request).await?;
+        let recent = Arc::clone(&self.recent);
+        let output = decoder
+            .decode(place, source.clone(), request, recent)
+            .await?;
         // The user can edit the project while the decoder works. The client then must read it again.
         if self.resolve_media(clip).await? != source {
             return Err(MediaError::SourceChanged);
@@ -809,6 +826,55 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn the_last_recording_ends_with_its_grant_and_with_its_project() {
+        block_on(async {
+            let (requests, mut heard) = broker();
+            let decoder = Decoder::with_recent(|_, _, recent, _| {
+                let is_first = recent.is_empty();
+                recent.fill();
+                Err(if is_first {
+                    Failure::NoVideo
+                } else {
+                    Failure::TooLarge
+                })
+            });
+            let requests = requests.with_decoder(decoder);
+            let first = granted(&requests, &mut heard).await;
+            let first = first.with_permissions(MEDIA);
+            let second = granted(&requests, &mut heard).await;
+            let second = second.with_permissions(MEDIA);
+            let clip = clip_of("a");
+            for (grant, error) in [
+                (first.clone(), MediaError::NoVideo),
+                // The clones share one recording, and another grant does not see it.
+                (first.clone(), MediaError::TooLarge),
+                (second.clone(), MediaError::NoVideo),
+            ] {
+                let mut film = version("a", 1);
+                film["value"]["source"] = source("/private/film.mp4");
+                let (read, _) = tokio::join!(
+                    grant.read_media(&clip, a_frame()),
+                    reply(&requests, &mut heard, film)
+                );
+                assert_eq!(read.err(), Some(error));
+            }
+
+            let (read, _) = tokio::join!(
+                second.read(json!({ "tool": "get_project" })),
+                reply(&requests, &mut heard, version("b", 1))
+            );
+            assert_eq!(read, Err(ProjectError::ProjectChanged));
+            assert!(second.recent.is_empty());
+
+            // The requests and their decoder stay after the service stopped.
+            assert!(!first.recent.is_empty());
+            let recent = Arc::downgrade(&first.recent);
+            drop(first);
+            assert!(recent.upgrade().is_none());
+        });
+    }
+
+    #[test]
     fn sound_needs_an_audio_stream() {
         block_on(async {
             let (requests, mut heard) = broker();
@@ -1052,7 +1118,10 @@ pub(super) mod tests {
             let decode = || async {
                 let place = requests.decoder.reserve().expect("the place is free");
                 let film = serde_json::from_value(source("/missing/film.mp4")).expect("a source");
-                requests.decoder.decode(place, film, a_frame()).await.err()
+                let output = requests
+                    .decoder
+                    .decode(place, film, a_frame(), Arc::default());
+                output.await.err()
             };
             // It comes as far as the file, which is missing.
             assert_eq!(decode().await, Some(MediaError::SourceChanged));

@@ -63,6 +63,10 @@ pub const WINDOW_HEAD_TAGS: usize = 64;
 /// of the bounded steps of a preparation well below that limit.
 pub const SLICE_WALKS_TIME: Duration = Duration::from_secs(10);
 
+/// The bytes that [`FlvSource::holds_at_most`] counts for each keyframe, range and configuration, beside
+/// the tag of a configuration. That is about what the largest of these entries takes in its collection.
+const ENTRY_BYTES: usize = 128;
+
 /// A side of a tag in the order of the file ([`FlvSource::audio_beside`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -463,6 +467,25 @@ impl FlvSource {
             knowledge.state.non_monotonic = true;
             knowledge.state.sampled = true;
         }
+    }
+
+    /// True when this source holds about `limit` bytes of memory at most, for a caller that keeps it
+    /// for a later read. A large keyframe index, many keyframes, and a configuration that a recorder
+    /// writes again and again all make it larger. The count reads only the memory, copies nothing, and
+    /// ends at the limit.
+    pub(crate) fn holds_at_most(&self, limit: usize) -> bool {
+        let knowledge = self.knowledge();
+        let index = self.head.index.as_ref().map_or(0, Vec::len);
+        let entries = index + knowledge.table.len() + knowledge.walked.len();
+        let Some(left) = limit.checked_sub(entries.saturating_mul(ENTRY_BYTES)) else {
+            return false;
+        };
+        let mut configs = self.head.configs.iter().chain(knowledge.table.configs());
+        configs
+            .try_fold(left, |left, config| {
+                left.checked_sub(ENTRY_BYTES + config.bytes.len())
+            })
+            .is_some()
     }
 
     /// Find the keyframe whose presentation time is the latest at or before `target_pts`
