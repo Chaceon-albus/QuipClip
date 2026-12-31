@@ -179,6 +179,14 @@ export function presentCodeLine({
   };
 }
 
+/** Only file browsing lists paths. Saving and exporting alone do not give a client that list. */
+export function privacyDetailKey({ media, files }: McpGrants) {
+  if (media) {
+    return files ? "aiWindow.warning.mediaAndPaths" : "aiWindow.warning.media";
+  }
+  return files ? "aiWindow.warning.paths" : null;
+}
+
 /** The id of the text that tells what `grant` gives, in the section whose common text has `scopeId`. */
 export function grantDetailId(scopeId: string, grant: McpGrant): string {
   return `${scopeId}-${grant}`;

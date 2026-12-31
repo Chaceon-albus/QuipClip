@@ -21,6 +21,7 @@ import {
   accessTextIds,
   presentAiProblem,
   presentAiStatus,
+  privacyDetailKey,
   type AiStatusTone,
 } from "./aiWindowPresenter";
 
@@ -85,6 +86,9 @@ export function AiWindowView({ view, pairing, state, actions }: AiWindowViewProp
   // The texts are below the switch, so the focus alone must tell what the user allows. The texts of the
   // access are there only with the status of a server that is off.
   const hasChoices = status !== null && !isRunning;
+  // A running server can have different permissions from the next start.
+  const grants = isRunning ? mcpGrantsOf(status) : state.choices;
+  const privacyDetail = status === null ? null : privacyDetailKey(grants);
   const consentIds = [
     privacyId,
     ...(hasChoices ? accessTextIds(scopeId, state) : []),
@@ -183,7 +187,7 @@ export function AiWindowView({ view, pairing, state, actions }: AiWindowViewProp
         <p className="text-xs text-muted-foreground">{t("aiWindow.hint")}</p>
       )}
       {status === null ? null : isRunning ? (
-        <AiAccessSummary grants={mcpGrantsOf(status)} listId={accessListId} />
+        <AiAccessSummary grants={grants} listId={accessListId} />
       ) : (
         <AiAccessSection
           state={state}
@@ -212,7 +216,11 @@ export function AiWindowView({ view, pairing, state, actions }: AiWindowViewProp
       />
 
       <Notice tone="warning" icon={TriangleAlert} className={cn(isRunning && "py-2")}>
-        <p id={privacyId}>{t("aiWindow.warning.privacy")}</p>
+        <p id={privacyId} className="whitespace-pre-line">
+          {t("aiWindow.warning.privacy")}
+          {privacyDetail === null ? null : `\n${t(privacyDetail)}`}
+        </p>
+        {isRunning ? <p>{t("aiWindow.warning.switchProject")}</p> : null}
       </Notice>
 
       {/* The region exists before its text changes, so a screen reader speaks the change. */}

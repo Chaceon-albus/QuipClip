@@ -600,11 +600,11 @@ describe("the pairing", () => {
         en,
         ["Pairing code", "Paired clients", "No paired clients yet."],
         [
-          "previous one stops working",
+          "Each copy replaces the code",
           "once",
           "two minutes",
-          "access shown above",
-          "without asking you again",
+          "access above",
+          "without confirmation",
           "trust",
         ],
         /connection code/i,
@@ -612,14 +612,7 @@ describe("the pairing", () => {
       [
         zhCN,
         ["配对码", "已配对的客户端", "尚无已配对的客户端。"],
-        [
-          "之前的配对码随即失效",
-          "一次",
-          "两分钟",
-          "上方列出的权限",
-          "不会再次征求确认",
-          "信任",
-        ],
+        ["旧码失效", "一次", "两分钟", "上方权限", "无需确认", "信任"],
         /连接码/,
       ],
     ] as const) {
@@ -651,6 +644,13 @@ describe("the pairing", () => {
     const off = renderHttp(OFF);
     expect(manualOf(off).tag).not.toContain(" open");
     expect(methodsOf(off)).toEqual(methodsOf(render(OFF)));
+  });
+
+  it("says when to copy the HTTP configuration again, in both languages", () => {
+    expect(en.aiWindow.http.hint).toContain(
+      "Copy the configuration after each server start or token change",
+    );
+    expect(zhCN.aiWindow.http.hint).toContain("启动服务器或更换令牌后，请重新复制配置");
   });
 
   it("asks for the server in direct HTTP only with a status that says it is off", () => {
@@ -800,47 +800,49 @@ describe("the pairing", () => {
 });
 
 describe("the consent of the user", () => {
-  it("names the data, the limit, the provider and the next project, in both languages", () => {
-    for (const [{ aiWindow }, parts] of [
+  it("names project data and its recipient, and explains reconnection only when running", async () => {
+    for (const [language, { aiWindow }, data, reconnect] of [
       [
+        "zh-CN",
+        zhCN,
+        [
+          "当前项目",
+          "时间轴",
+          "媒体信息",
+          "播放状态",
+          "字幕",
+          "波形",
+          "发给 AI 服务商",
+        ],
+        ["手动切换项目后访问失效", "重启服务器", "新提示词", "HTTP 配置"],
+      ],
+      [
+        "en",
         en,
         [
+          "current project",
           "timeline",
           "media information",
           "playback state",
           "subtitles",
           "waveform levels",
-          "current project",
-          "read-only unless you allow more before the server starts",
           "AI provider",
-          // Only a switch by the user ends the access. A project that a client opens keeps it.
-          "If you open another project yourself, this access ends",
-          "off and on again",
-          "copy a new prompt",
-          "copy the new configuration",
         ],
-      ],
-      [
-        zhCN,
         [
-          "时间轴",
-          "媒体信息",
-          "播放状态",
-          "字幕",
-          "波形电平",
-          "当前项目",
-          "除非在服务器启动前允许更多权限，否则仅限读取",
-          "AI 服务提供商",
-          "如果您自行打开其他项目，上述访问权限随即失效",
-          "关闭服务器再重新开启",
-          "复制新提示词",
-          "复制新配置",
+          "switch projects yourself, access ends",
+          "Restart the server",
+          "new prompt",
+          "HTTP configuration",
         ],
       ],
     ] as const) {
-      for (const part of parts) {
-        expect(aiWindow.warning.privacy).toContain(part);
-      }
+      await showLanguage(language);
+      const { privacy, switchProject } = aiWindow.warning;
+      for (const part of data) expect(privacy).toContain(part);
+      for (const part of reconnect) expect(switchProject).toContain(part);
+      expect(render(OFF)).not.toContain(switchProject);
+      expect(render(ON)).toContain(switchProject);
+      expect(renderHttp(ON)).toContain(switchProject);
     }
   });
 
@@ -903,6 +905,50 @@ describe("the access of the AI tools", () => {
   /** The grants in the list of a server that runs. */
   const listedIn = (markup: string) =>
     [...markup.matchAll(/ data-grant="([^"]*)"/g)].map(([, grant]) => grant);
+
+  it("shows only the relevant privacy risks before and after starting, in both languages", async () => {
+    for (const [language, { aiWindow }, mediaTerms, pathTerm] of [
+      ["zh-CN", zhCN, ["整个源文件", "画面", "音频", "未标记部分"], "列出的绝对路径"],
+      [
+        "en",
+        en,
+        ["entire source files", "pictures", "audio", "unmarked parts"],
+        "absolute paths they list",
+      ],
+    ] as const) {
+      await showLanguage(language);
+      const { privacy, media, paths, mediaAndPaths } = aiWindow.warning;
+      for (const part of mediaTerms) {
+        expect(media).toContain(part);
+        expect(mediaAndPaths).toContain(part);
+      }
+      expect(paths).toContain(pathTerm);
+      expect(mediaAndPaths).toContain(pathTerm);
+      for (const [choices, extra] of [
+        [NO_MCP_GRANTS, null],
+        [AI_ACCESS_PRESETS.assist, media],
+        [ALL_GRANTS, mediaAndPaths],
+        [{ ...NO_MCP_GRANTS, files: true }, paths],
+        [{ ...NO_MCP_GRANTS, media: true }, media],
+        [{ ...NO_MCP_GRANTS, save: true, render: true, recognize: true }, null],
+      ] as const) {
+        const off = render(OFF, { choices });
+        // The next start can have different choices from the running server.
+        const current = running(...MCP_GRANTS.filter((grant) => choices[grant]));
+        const on = render(current, {
+          choices: extra === null ? ALL_GRANTS : NO_MCP_GRANTS,
+        });
+        const warning = extra === null ? privacy : `${privacy}\n${extra}`;
+        expect(describedBy(off, switchOf(off))[1]).toBe(warning);
+        for (const markup of [off, on]) {
+          expect(markup).toContain(warning);
+          for (const text of [media, paths, mediaAndPaths]) {
+            expect(markup.includes(text)).toBe(text === extra);
+          }
+        }
+      }
+    }
+  });
 
   it("has one switch and four modes, and read only is selected, in both languages", async () => {
     for (const [language, catalog, names] of [
@@ -1124,7 +1170,8 @@ describe("the access of the AI tools", () => {
         const descriptions = describedBy(markup, switchOf(markup));
         expect(descriptions).toHaveLength(2);
         expect(descriptions[0]).toBe(status[phase]);
-        expect(descriptions[1]).toContain(warning.privacy);
+        expect(descriptions[1]).toBe(warning.privacy);
+        expect(markup).not.toContain(warning.switchProject);
       }
     }
   });
@@ -1160,88 +1207,66 @@ describe("the access of the AI tools", () => {
     }
   });
 
-  it("names the clients, the reach, the provider, the limits and the end, in both languages", () => {
+  it("names the scope and limits of each grant in both languages", () => {
     for (const [{ aiWindow }, texts] of [
       [
         en,
         {
-          scope: ["paired or HTTP client", "until the server stops", "does not ask"],
-          media: ["Anywhere in the source files", "did not mark", "AI provider"],
-          control: ["Play", "pause", "seek", "select", "does not edit the project"],
-          edit: ["delete", "current project", "source files do not change"],
-          export: ["Only you can choose", "destination", "start the export"],
+          scope: ["All clients", "until the server stops", "No further confirmation"],
+          media: ["entire source", "unmarked parts"],
+          control: ["Play", "pause", "seek", "select", "without editing"],
+          edit: ["delete", "segments", "Source files stay intact"],
+          export: ["You choose", "destination", "start the export"],
           files: [
-            "import",
-            "anywhere on this computer",
-            "no folder limit",
-            "names and absolute paths they list to an AI provider",
-            "All clients keep their access",
-            "what any client opens",
-            "never replaced",
+            "any local folder",
+            "import media",
+            "All clients can read what any client opens",
+            "Unsaved work stays intact",
           ],
-          save: [
-            "new file",
-            "any folder on this computer",
-            "locations of the source files",
-          ],
+          save: ["new project file", "any local folder", "source paths"],
           recognize: [
-            "on this computer",
-            "whole source file",
-            "even outside marked segments",
-            "long time",
-            "read the subtitles",
-            "of the entire file",
+            "locally",
+            "whole file",
+            "unmarked parts",
+            "take time",
+            "read all subtitles",
           ],
           render: [
-            "list your export presets",
+            "presets",
             "settings",
             "cancel",
-            "new files",
-            "any folder on this computer",
-            "without you",
-            "can contain pictures and sound",
-            `“${en.aiWindow.access.grants.media.label}” is off`,
+            "any local folder",
+            "include video and audio",
+            `“${en.aiWindow.access.grants.media.label}” off`,
           ],
-          note: ["never replace existing files", "continue after the server stops"],
+          note: ["Existing files stay intact", "continue after the server stops"],
         },
       ],
       [
         zhCN,
         {
-          scope: ["已配对或通过 HTTP 连接的客户端", "服务器停止后", "不会逐次征求确认"],
-          media: ["任意位置", "未标记的部分", "AI 服务提供商"],
-          control: ["播放", "暂停", "跳转", "选择", "不会修改项目"],
-          edit: ["删除", "当前项目", "源文件不会改变"],
-          export: ["由您选择", "保存位置", "由您开始导出"],
+          scope: ["所有连接", "关闭服务器后权限失效", "无需再次确认"],
+          media: ["整份素材", "未标记部分"],
+          control: ["播放", "暂停", "跳转", "选择", "不修改项目"],
+          edit: ["增删", "片段", "源文件不变"],
+          export: ["由您选择位置并开始导出"],
           files: [
-            "导入",
             "本机任意文件夹",
-            "不限于特定文件夹",
-            "列出的名称和绝对路径发给 AI 服务提供商",
-            "所有客户端的访问权限保持有效",
-            "任一客户端打开的内容",
-            "不会替换未保存的项目",
+            "导入媒体",
+            "所有客户端可读取彼此打开的内容",
+            "不会覆盖未保存的项目",
           ],
-          save: ["新文件", "本机任意文件夹", "源文件在本机的位置"],
-          recognize: [
-            "本机",
-            "整个源文件",
-            "包括已标记片段以外的部分",
-            "较长时间",
-            "读取生成的字幕",
-            "字幕全文",
-          ],
+          save: ["新建项目文件", "本机任意文件夹", "源文件路径"],
+          recognize: ["本机", "整份素材", "未标记部分", "耗时较长", "读取全部字幕"],
           render: [
-            "列出您的导出预设",
-            "导出设置",
+            "查看预设",
+            "设置",
             "取消",
-            "新文件",
             "本机任意文件夹",
-            "无需您操作",
-            `即使未允许“${zhCN.aiWindow.access.grants.media.label}”`,
-            "可能包含画面和声音",
+            `即使关闭“${zhCN.aiWindow.access.grants.media.label}”`,
+            "仍可含画面和声音",
           ],
-          note: ["不会替换已有文件", "服务器停止后", "继续运行"],
+          note: ["不会覆盖已有文件", "关闭服务器后", "继续运行"],
         },
       ],
     ] as const) {
@@ -1267,56 +1292,46 @@ describe("the access of the AI tools", () => {
     }
   });
 
-  it("tells the reach and the risk of each preset, in both languages", () => {
+  it("distinguishes manual and automatic export in both languages", () => {
     for (const [{ aiWindow }, texts] of [
       [
         en,
         {
-          readOnly: [
-            "timeline, subtitles and waveforms",
-            "cannot read pictures or audio, or change the project",
-          ],
+          readOnly: ["project data only", "No access to pictures or audio", "no edits"],
           shared: [
-            "pictures and audio from entire source files",
-            "unmarked parts",
-            "AI provider",
             "control playback",
             "edit segments",
-            "recognize speech in entire files on this computer",
+            "transcribe whole files locally",
           ],
-          assist: ["export dialog", "only you can choose the destination and start"],
+          assist: [
+            "open export settings",
+            "You choose where to save and start the export",
+          ],
           full: [
-            "absolute paths they list to an AI provider",
-            "Without your confirmation",
-            "browse folders and open media and projects anywhere on this computer",
-            "read your export presets",
-            "save new projects and exports in any folder",
-            "Every client can read what any client opens",
-            "Saved projects contain the local paths of the source files",
+            "Browse any local folder",
+            "open media and projects",
+            "save projects and export automatically to any local folder",
+            "view presets, set export options",
+            "All clients can read what any client opens",
+            "Projects include source paths",
           ],
         },
       ],
       [
         zhCN,
         {
-          readOnly: ["时间轴、字幕和波形", "不能读取画面和音频", "不能修改项目"],
-          shared: [
-            "整个源文件的画面和音频",
-            "未标记部分",
-            "AI 服务提供商",
-            "控制播放",
-            "编辑片段",
-            "在本机识别整个源文件的语音",
-          ],
-          assist: ["导出对话框", "由您选择保存位置并开始导出"],
+          readOnly: ["只能查看项目信息", "无法读取画面和音频", "无法修改项目"],
+          shared: ["控制播放", "在本机转写整份素材"],
+          assist: ["编辑片段", "打开导出设置", "由您选择位置并开始导出"],
           full: [
-            "列出的绝对路径发给 AI 服务提供商",
-            "无需您确认",
-            "浏览本机任意文件夹并打开其中的媒体和项目",
-            "读取导出预设",
-            "在任意文件夹中新建项目文件和导出文件",
-            "所有客户端都能读取任一客户端打开的内容",
-            "项目文件包含源文件的本机路径",
+            "剪辑",
+            "本机任意文件夹",
+            "浏览和导入媒体",
+            "打开或保存项目",
+            "自动导出",
+            "查看预设并调整导出参数",
+            "各客户端共享打开的内容",
+            "项目含源文件路径",
           ],
         },
       ],

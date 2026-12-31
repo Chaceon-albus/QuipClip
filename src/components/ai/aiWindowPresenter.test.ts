@@ -436,10 +436,10 @@ This connection is read-only.`;
   });
 
   it("has a rule beside its button that tells of the path, in both languages", () => {
-    expect(en.aiWindow.pairing.rules).toContain(
-      "contains the location of QuipClip on this computer",
-    );
-    expect(zhCN.aiWindow.pairing.rules).toContain("包含 QuipClip 在本机的位置");
+    expect(en.aiWindow.pairing.rules).toContain("QuipClip path");
+    expect(en.aiWindow.pairing.rules).toContain("username");
+    expect(zhCN.aiWindow.pairing.rules).toContain("QuipClip 路径");
+    expect(zhCN.aiWindow.pairing.rules).toContain("用户名");
   });
 });
 

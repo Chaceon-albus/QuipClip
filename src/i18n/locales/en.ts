@@ -2406,37 +2406,36 @@ export const en = {
     // switch, so they say "the server" and not "this".
     enable: "Let AI tools connect to QuipClip",
     // Below the switch while the server is off.
-    hint: "QuipClip starts a server that only this computer can reach. The server stays on after you close this window, until you turn it off or quit QuipClip.",
+    hint: "Local connections only. Closing this window leaves the server running.",
     // What AI tools can do besides reading the project. The user selects one of `modes` before the start
     // of the server, and `readOnly` is selected again after each stop.
     access: {
       // The heading of the selector while the server is off.
       title: "AI tool access",
-      // Below the heading, true for each mode. "HTTP client" is an AI tool that connects as in the
-      // section `http`.
+      // Beside the heading. This applies to paired clients and direct HTTP connections.
       scope:
-        "For every paired or HTTP client until the server stops. QuipClip does not ask again.",
+        "All clients share access until the server stops. No further confirmation.",
       // `label` is one of four buttons in a row, which has space for about 16 characters each. `detail`
       // is below the row and tells what the selected mode allows and its risk. Keep it short, because the
-      // window is small. `readOnly.detail` names the main data, and `warning.privacy` at the end of the
-      // window names all of it. `assist` allows `media`, `control`,
+      // window is small. The privacy notice names the data for the selected permissions.
+      // `assist` allows `media`, `control`,
       // `edit`, `export` and `recognize` of `grants`, and `full` allows all of them. `note` shows below
       // the detail of both. `custom` shows a checkbox for each of `grants`.
       modes: {
         readOnly: {
           label: "Read only",
           detail:
-            "AI tools can view the timeline, subtitles and waveforms. They cannot read pictures or audio, or change the project.",
+            "View project data only. No access to pictures or audio, and no edits.",
         },
         assist: {
           label: "Assist editing",
           detail:
-            "AI tools can read pictures and audio from entire source files, even unmarked parts, and send them to an AI provider. They can control playback, edit segments, and recognize speech in entire files on this computer. They can open the export dialog, but only you can choose the destination and start the export.",
+            "Read pictures and audio, control playback, edit segments and transcribe whole files locally. AI can open export settings. You choose where to save and start the export.",
         },
         full: {
           label: "Full workflow",
           detail:
-            "AI tools can read pictures and audio from entire source files, even unmarked parts. They can send this data and the absolute paths they list to an AI provider. They can control playback, edit segments, and recognize speech in entire files on this computer. Without your confirmation, they can browse folders and open media and projects anywhere on this computer, read your export presets, and save new projects and exports in any folder. Every client can read what any client opens. Saved projects contain the local paths of the source files.",
+            "Browse any local folder, open media and projects, control playback, edit segments and transcribe whole files locally. AI can view presets, set export options, save projects and export automatically to any local folder. All clients can read what any client opens. Projects include source paths.",
         },
         // The first checkboxes of `custom` are those of the mode before it, so all of them can be on.
         // {{selected}} is the number of `grants` that are on, from 0, and {{total}} is the number of all
@@ -2444,7 +2443,7 @@ export const en = {
         custom: {
           label: "Custom",
           detail:
-            "Custom keeps your previous choices. You selected {{selected}} of {{total}} extra permissions. Check all four groups before starting.",
+            "You selected {{selected}} of {{total}} additional permissions. Review them before starting.",
         },
       },
       // The headings of the checkboxes of `custom`. Each one has two of `grants` below it: `media` and
@@ -2462,63 +2461,62 @@ export const en = {
         // "Mark" is to make a segment on the timeline.
         media: {
           label: "Read pictures and audio",
-          detail:
-            "Anywhere in the source files, even parts you did not mark. Clients can send this data to their AI provider.",
+          detail: "Read the entire source, including unmarked parts.",
         },
         // A clip is a file on the timeline.
         control: {
           label: "Control playback",
           detail:
-            "Play, pause, seek, step, and select clips and segments. This does not edit the project.",
+            "Play, pause, seek, step or select clips and segments without editing.",
         },
         edit: {
           label: "Edit segments",
           detail:
-            "Create, change, rename, reorder and delete segments in the current project. The source files do not change.",
+            "Create, edit, rename, reorder or delete segments. Source files stay intact.",
         },
         // The setup is the Export dialog.
         export: {
           label: "Open export setup",
           detail:
-            "Open the dialog for all or selected segments. Only you can choose the settings and destination and start the export in this dialog.",
+            "Open settings for all or selected segments. You choose the destination and start the export.",
         },
         // The client gives the path of each file, so no folder limits `files`, `save` and `render`. The
         // access of each client goes on in a project that one of them opens. It ends when the user opens
-        // a project, as `warning.privacy` says.
+        // a project, as `warning.switchProject` says.
         files: {
           label: "Open files and projects",
           detail:
-            "Browse folders, import media and open projects anywhere on this computer, with no folder limit. Clients can send the names and absolute paths they list to an AI provider. All clients keep their access and can read what any client opens. Unsaved work is never replaced.",
+            "Browse any local folder, import media or open projects. All clients can read what any client opens. Unsaved work stays intact.",
         },
         save: {
           label: "Save projects",
           detail:
-            "Save the current project as a new file in any folder on this computer. The file contains the locations of the source files.",
+            "Save a new project file in any local folder. It includes source paths.",
         },
         // The recognition runs on this computer and makes subtitles. It reads the whole source file of
         // the clip, and the clients can read each subtitle, also outside the marked segments.
         recognize: {
           label: "Recognize speech",
           detail:
-            "Start speech recognition for a clip on this computer. It covers the whole source file, even outside marked segments, and can take a long time. Clients can read the subtitles of the entire file.",
+            "Transcribe the whole file locally, even unmarked parts. This can take time. Clients can read all subtitles.",
         },
         // The clients do all that `export` leaves to the user. This choice works without that one. The
         // quoted text is `media.label`: an export has pictures and sound also while that choice is off.
         render: {
           label: "Run exports",
           detail:
-            "List your export presets, choose settings, start and cancel exports, and save new files in any folder on this computer without your confirmation. The files can contain pictures and sound even if “Read pictures and audio” is off.",
+            "View presets, choose settings, start or cancel exports to any local folder. Exports can include video and audio even with “Read pictures and audio” off.",
         },
       },
       // The last line of the choice, while the access has one of `files`, `save`, `recognize` and
       // `render`.
-      note: "AI tools never replace existing files. Any job QuipClip has accepted can continue after the server stops.",
+      note: "Existing files stay intact. Accepted jobs may continue after the server stops.",
       // The heading of the list of the access while the server runs. The items are `project`, which is
       // always there, and the label of each grant that is on.
-      active: "AI tools can",
+      active: "Current access",
       project: "Read the project",
-      // Below that list.
-      change: "To change this access, turn off the server first.",
+      // Beside the heading of that list.
+      change: "Turn off the server to change permissions.",
     },
     // The state of the server, between the label `enable` and its switch. That row has space for about
     // ten characters in the narrowest window, so keep these texts short. Only `regenerated` and
@@ -2648,11 +2646,10 @@ export const en = {
       // Below the button. A screen reader also says it as the description of `copyPrompt`. The access is
       // the list of `access.active`, which is above the code. The location is {{command}} of `prompt`.
       rules:
-        "Each copy makes a new pairing code, and the previous one stops working. A code works once, for up to two minutes, and gives the access shown above without asking you again. The prompt also contains the location of QuipClip on this computer, which can include your user name. Share it only with an AI tool you trust.",
+        "Paste only into a trusted AI tool. The prompt includes the QuipClip path, which may reveal your username. Each copy replaces the code. It works once for up to two minutes and grants the access above without confirmation.",
       // In the place of the code when the server runs but gives no codes. `http.title` names the
       // section below.
-      unavailable:
-        "Pairing codes are not available. Turn the server off and on again, or connect directly with the address and the token below.",
+      unavailable: "Pairing unavailable. Restart the server or use Direct HTTP below.",
       // Only a screen reader says these, after a press on `refresh` and on `connections.disconnect`.
       done: {
         newCode: "New pairing code ready",
@@ -2676,7 +2673,7 @@ export const en = {
       // Below the list. A client can give any name. `connectionId` is a name in the protocol, and an
       // AI tool can list its own ones.
       unverified:
-        "Clients choose their own names, and QuipClip does not verify them. To tell clients apart, compare the ID with the connectionId in your AI tool.",
+        "Client names are unverified. Match the ID ending to connectionId in your AI tool.",
     },
     // The section for a user who does not use `pairing.copyPrompt`. It starts closed. In it, the user
     // selects one of two ways to connect: `setup.title` or `http.title`. Only a screen reader says
@@ -2692,15 +2689,15 @@ export const en = {
     setup: {
       title: "stdio",
       steps:
-        "The AI tool connects through a local bridge with a pairing code. Set up each tool once: add this configuration, then restart the tool. It has no token and works for every project. If you move QuipClip, copy it again.",
+        "Add this configuration once per tool, restart the tool, then pair by code. It contains no token. Copy it again if you move QuipClip.",
       copy: "Copy stdio config",
     },
     // The second way: the AI tool connects to the server itself, with no code. HTTP is the protocol.
     // `off` shows in the place of the rows below while the server is off.
     http: {
       title: "Direct HTTP",
-      hint: "The AI tool connects directly to the server with a token, without a pairing code. The configuration changes each time you turn on the server.",
-      off: "Turn on the server to get its address, token and configuration.",
+      hint: "No pairing needed. Copy the configuration after each server start or token change.",
+      off: "Turn on the server to get the address, token and configuration.",
     },
     // The rows of that section. The token is a secret text that an AI tool sends with each request, and
     // it never shows: dots stand in its place, and assistive technology reads `tokenHidden`. The
@@ -2735,18 +2732,22 @@ export const en = {
         "In VS Code, run “MCP: Open User Configuration” and add the configuration there.",
       generic: "Add the configuration to the MCP settings of your AI tool.",
     },
-    // The warning at the end of the window. `privacy` always shows, so the user reads it before the
-    // server starts. It names all that an AI tool can read in the mode `access.modes.readOnly`. The access
-    // is to the project that was open at the start of the server, and it ends when the user opens
-    // another one. "Yourself" is important: a project that an AI tool opens keeps the access, as
-    // `access.grants.files` says. "Prompt" is `pairing.prompt`, and the configuration is the one of the
-    // HTTP section. `token` is at the end of that section, and a new token also ends the connections
-    // with a code. Keep both short, because the window is small.
+    // The notice always shows `privacy`. One of `media`, `paths` or `mediaAndPaths` follows it when
+    // the selected or active permissions allow reading media or listing files. While the server runs,
+    // `switchProject` explains how to reconnect. Only a manual switch ends access to the project.
+    // `token` is a separate notice in the HTTP panel.
     warning: {
       privacy:
-        "AI tools can read the timeline, media information, playback state, subtitles and waveform levels of the current project, and can send this data to their AI provider. Access is read-only unless you allow more before the server starts. If you open another project yourself, this access ends. To share that project, turn the server off and on again, then copy a new prompt. For HTTP, copy the new configuration.",
+        "AI tools may send the current project’s timeline, media information, playback state, subtitles and waveform levels to their AI provider.",
+      media:
+        "They may also send pictures and audio from entire source files, including unmarked parts.",
+      paths: "They may also send the absolute paths they list.",
+      mediaAndPaths:
+        "They may also send pictures and audio from entire source files, including unmarked parts, and the absolute paths they list.",
+      switchProject:
+        "If you switch projects yourself, access ends. Restart the server and copy a new prompt or HTTP configuration to reconnect.",
       token:
-        "Do not share the configuration. Its token works until you regenerate it, turn off the server or quit QuipClip. A new token also disconnects all paired clients.",
+        "Keep this configuration private. Stopping the server or quitting QuipClip invalidates the token. Regenerating it also disconnects all paired clients.",
     },
   },
   // The failures of Save Subtitles (ADR 085, ADR 011), in the Save Subtitles dialog and in the notice

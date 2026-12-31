@@ -46,7 +46,7 @@ export function AiAccessSection({
   const mode = accessModeOf(state);
   return (
     <div className="space-y-2 text-xs text-muted-foreground">
-      <div className="space-y-0.5">
+      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
         <h2 id={titleId} className="text-sm font-medium text-foreground">
           {t("aiWindow.access.title")}
         </h2>
@@ -213,8 +213,7 @@ export function AiAccessSummary({
   const itemClassName =
     "rounded-sm border border-border px-1 text-2xs tracking-tight text-foreground";
   return (
-    // The grid shows the last text beside the title. In the page it stays after the list, because the
-    // items complete the title.
+    // The grid puts the hint beside the title. Screen readers hear the permissions before the hint.
     <section
       aria-labelledby={titleId}
       className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs text-muted-foreground"
