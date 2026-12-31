@@ -6,6 +6,8 @@
  *
  * `seekQueue.ts` schedules the seeks of the element, `issuedSeek.ts` sends and repairs them,
  * `frameStep.ts` steps to a frame, and `segmentStop.ts` stops a segment playback.
+ * `navigationRequests.ts` keeps a navigation that waits for the calibration or for a new element,
+ * and `deferredNavigationRun.ts` runs it.
  */
 
 import { useStore } from "zustand";
@@ -14,7 +16,6 @@ import { getSourceRevisionKey, isPositiveRational } from "@/features/media";
 import { audioStepPts } from "@/features/media/audioSource";
 import {
   assertPositiveTimeBase,
-  elapsedSecondsToPts,
   isPtsString,
   mediaTimeToPts,
   ptsElapsedSeconds,
@@ -24,6 +25,15 @@ import {
 import { frameBoundaryMarginSeconds } from "@/lib/timecode";
 import type { Pts } from "@/types/project";
 import { scrubCue } from "./cue";
+import { createDeferredNavigationRun } from "./deferredNavigationRun";
+import {
+  approximateSeekTarget,
+  deferredDisplaySeconds,
+  deferredStepGeometry,
+  type DeferredNavigation,
+  type DeferredSeek,
+  type NavigationAttachment,
+} from "./deferredNavigationTarget";
 import {
   extentLastFrameIndex,
   getNominalFrameRate,
@@ -31,15 +41,17 @@ import {
   hasExactFrameGrid,
 } from "./frameGrid";
 import { createFrameStep, type StepToFrame } from "./frameStep";
-import {
-  uncalibratedStepGeometry,
-  type BrowserTimeline,
-  type UncalibratedStepGeometry,
-} from "./frameStepGeometry";
+import type { BrowserTimeline } from "./frameStepGeometry";
 import { isLastFrame, type FrameTable } from "./frameTable";
 import { createIssuedSeek, type SeekEntry } from "./issuedSeek";
 import { firstPictureSeek, knownAnchor } from "./knownAnchor";
 import { isAtMediaEnd } from "./mediaEnd";
+import { createNavigationRequests } from "./navigationRequests";
+import {
+  approximateReloadTarget,
+  exactNavigation,
+  replacementTarget,
+} from "./reloadTarget";
 import { createScrubBurst } from "./scrubBurst";
 import {
   ANCHOR_TOLERANCE_SECONDS,
@@ -95,57 +107,6 @@ export { canPlaySegment, type PlaybackStopSource } from "./segmentStopTarget";
 export const FIRST_FRAME_PRIMING_RATE = 0.25;
 
 /**
- * A seek to a PTS. `displaySeconds` is the display target while the seek runs, in place of the
- * elapsed seconds of `pts`. Only the replacement of an element sets it (replacePreviewElement,
- * ADR 070): it sends the new element to the destination of a frame seek, the middle of the frame,
- * and the playhead keeps the nominal start of that frame, as during the frame seek itself.
- */
-type PtsSeek = {
-  readonly kind: "pts";
-  readonly pts: Pts;
-  readonly scrub: boolean;
-  readonly displaySeconds?: number;
-  /** The direction of the frame step that the seek shows (`SeekOptions.stepCue`). */
-  readonly stepCue?: 1 | -1;
-};
-
-/**
- * The absolute seek of a navigation that the store deferred during calibration.
- * `keepBrowserTimeline` is the seek option of that name (see SeekOptions).
- */
-type DeferredSeek =
-  | {
-      readonly kind: "approximate";
-      readonly seconds: number;
-      readonly scrub: boolean;
-      readonly keepBrowserTimeline: boolean;
-    }
-  | PtsSeek;
-
-/**
- * The seek that a deferred seek runs as once the calibration settles: a PTS on the calibrated
- * mapping, or seconds from the start of the source on the approximate clock.
- */
-type SettledSeek =
-  | { readonly kind: "approximate"; readonly seconds: number; readonly scrub: boolean }
-  | PtsSeek;
-
-/**
- * A navigation request that arrived while the calibration anchor was still open (ADR 003).
- *
- * The latest absolute seek replaces every earlier request, as a queued seek does (ADR 022).
- * Nominal steps add up instead: ADR 021 makes each key press one step, so three presses are a
- * step of three frames, and the latest press alone would drop two of them. The steps count
- * from the seek, or from the position the element holds when there is no seek.
- */
-interface DeferredNavigation {
-  /** The latest absolute seek, or null when the steps count from the element position. */
-  readonly seek: DeferredSeek | null;
-  /** The net number of nominal frames of the steps after that seek. */
-  readonly frames: number;
-}
-
-/**
  * Factory function creating a vanilla Zustand store instance for playback state.
  *
  * The attached HTMLVideoElement/PlaybackMediaElement, active PlaybackSource, and calibration
@@ -190,7 +151,7 @@ export function createPlaybackStore(
   // the anchor guard then refuses the anchor.
   //
   // The store defers every navigation while the calibration is "calibrating"
-  // (deferredNavigation), so no action of the store can make this true in that state, and a
+  // (deferNavigation), so no action of the store can make this true in that state, and a
   // test calls every action before the anchor to hold that invariant. The flag stays as defence
   // in depth: issueSeek, where the store moves the element for a request, sets it whenever no
   // anchor exists (noteSeekBeforeAnchor), so a seek path that does not defer still cannot bind
@@ -211,30 +172,9 @@ export function createPlaybackStore(
   // True when a playback started before that first frame callback, which can then name a later
   // frame, so the check is skipped too.
   let playedBeforeFirstFrame = false;
-  // The navigation request that arrived while calibrationStatus was "calibrating", or null.
-  // Issuing it would move the element away from the anchor baseline before the first frame
-  // callback, and the attachment could then never calibrate (ADR 003). The store keeps the
-  // request here, shows its target as the display target (ADR 022), and runs it through the
-  // ordinary action when the calibration leaves "calibrating": on the calibrated path when it
-  // is ready, and on the approximate path when it is unavailable. It is only ever set while the
-  // status is "calibrating" and an element is attached and ready. A source change, a detach, a
-  // reset, a loss of readiness, a failed seek, play, and an element that starts to play on its
-  // own drop it. The public field hasDeferredNavigation reports it. The store has no timer:
-  // while that field is true, the preview bounds the wait for the first frame, and at the
-  // bound it reports the end of the wait (syncAnchorWaitExpired). The first time for a source
-  // the request then becomes the request of a recalibration (ADR 063).
-  let deferredNavigation: DeferredNavigation | null = null;
-  // The count of the navigations of the user: every navigation action of the store raises it
-  // first (beginNavigation), and so does a play that the element starts on its own. A deferred
-  // request that runDeferredNavigation took out stays replaceable until it reaches the element:
-  // the store publishes before it runs the request, and a listener that navigates on that
-  // publication sends the latest request, so the older one is dropped (ADR 022, ADR 063).
-  let navigationRevision = 0;
-  // The count of the attachments: every attach of an element, every detach and a reset raise
-  // it. runDeferredNavigation runs a request that it took out only on the attachment that it was
-  // taken for, so a listener that replaces the element on its publication does not move the new
-  // element with an old request.
-  let attachmentGeneration = 0;
+  // The navigation that waits for the calibration anchor, the reload of the preview, and the
+  // counts of the navigations and of the attachments (navigationRequests.ts).
+  const navigation = createNavigationRequests();
   // The muted play that shows the first frame of a native source (primeFirstFrame), or null.
   // WKWebView presents no frame of a paused element before a seek or a play, so the first frame
   // callback that takes the anchor (ADR 003) would wait for a play of the user. The record keeps
@@ -246,31 +186,6 @@ export function createPlaybackStore(
     readonly element: PlaybackMediaElement;
     readonly rate: number;
     readonly readMuted: () => boolean;
-  } | null = null;
-  // The reload of the preview after a decode stall (decodeStall, reloadGeneration), or of a
-  // recalibration (ADR 063), or null. A media element does not play or seek again after a
-  // decode error, so the preview replaces it with a new element for the same source. A
-  // recalibration replaces an element that can play, so that a new element calibrates from its
-  // own first frame. `request` is the latest navigation request, in the form of a deferred
-  // navigation, or null when the new element loads at the start. The phase follows the reload:
-  // - "requested": the generation rose for this reload. The old element is still attached, or
-  //   the detach of that element kept the reload for the new element. While the old element is
-  //   attached in this phase, it is either stalled or it waits for its replacement by a
-  //   recalibration (replacesElement).
-  // - "loading": the new element of the same source is attached, and the request waits for its
-  //   metadata. syncReady then moves the request into deferredNavigation, so it runs at the
-  //   calibration anchor (ADR 003, ADR 022), or at once when the calibration is unavailable.
-  // An attach of another source, a detach of an element with no reload, a reset, a loss of
-  // readiness and a failed seek drop the reload or its request.
-  // `recalibration` is true for the reload of a recalibration, and the public field
-  // isRecalibrating reports it until the new element is ready. The replacement of an element for
-  // a new audio stream (replacePreviewElement, ADR 070) takes that path too. A failed seek drops
-  // the request of a reload, and the reload continues: the new element then loads at the start.
-  let reload: {
-    readonly sourceRevisionKey: string;
-    readonly request: DeferredNavigation | null;
-    readonly phase: "requested" | "loading";
-    readonly recalibration: boolean;
   } | null = null;
   // Source revision keys that lost precise editing. ADR 003 denies precision per source, so the
   // denial must outlive the attachment that detected it. No recalibration removes a denial: each
@@ -292,9 +207,6 @@ export function createPlaybackStore(
   // The real video frames of the attached element of a MediaSource source (syncFrameTable), or
   // null. A relative frame step moves by them (ADR 022, ADR 046).
   let frameTable: FrameTable | null = null;
-  // True while runDeferredNavigation runs the steps of a deferred navigation. They count nominal
-  // frames, as a deferred frame index does, so they keep the grid.
-  let deferredStepsRunning = false;
 
   return createStore<PlaybackStoreState>()((setState, get) => {
     /**
@@ -347,6 +259,7 @@ export function createPlaybackStore(
       const isReady = partial.isReady ?? state.isReady;
       const decodeStall =
         partial.decodeStall === undefined ? state.decodeStall : partial.decodeStall;
+      const reload = navigation.reload();
       const canRecalibrate =
         isRecoverable(calibrationStatus) &&
         isReady &&
@@ -376,8 +289,7 @@ export function createPlaybackStore(
      */
     const isRetired = (): boolean =>
       attachedElement !== null &&
-      reload !== null &&
-      reload.phase === "requested" &&
+      navigation.reload()?.phase === "requested" &&
       get().decodeStall === null;
 
     /**
@@ -395,23 +307,11 @@ export function createPlaybackStore(
      * takes its entry out before it calls the actions, so its own calls drop nothing.
      */
     const dropWaitingNavigation = (): void => {
-      beginNavigation();
-      deferredNavigation = null;
+      navigation.beginNavigation();
+      navigation.dropWaiting();
       if (get().hasDeferredNavigation) {
         set({ hasDeferredNavigation: false });
       }
-    };
-
-    /**
-     * Marks a navigation of the user (navigationRevision). It runs only when the store accepts a
-     * request or drops one on purpose, before it publishes anything: in deferNavigation,
-     * requestReload, startRecalibration and dropWaitingNavigation, in a failed seek, and where
-     * play and a play of the element drop the deferred navigation. A command that the store
-     * refuses, such as a frame index that is not a frame, therefore leaves a waiting request
-     * alone.
-     */
-    const beginNavigation = (): void => {
-      navigationRevision++;
     };
 
     /**
@@ -444,7 +344,7 @@ export function createPlaybackStore(
      * the attach of an element that already has its metadata, or syncReady. The request of the
      * reload becomes the deferred navigation before the caller publishes `isReady`, and the reload
      * ends. Returns the fields that the caller writes together with `isReady`, and whether the
-     * request runs at once after that write (runReloadRequest).
+     * request runs at once after that write (runDeferredNavigation).
      *
      * The request runs at the calibration anchor exactly as a request that arrived before the
      * anchor (ADR 022): the element stays at the start until the first frame callback, and a
@@ -458,12 +358,7 @@ export function createPlaybackStore(
     const handOffReload = (
       calibrationStatus: CalibrationStatus,
     ): { readonly fields: Partial<PlaybackState>; readonly runsNow: boolean } => {
-      if (reload === null || reload.phase !== "loading") {
-        return { fields: {}, runsNow: false };
-      }
-      const request = reload.request;
-      reload = null;
-      deferredNavigation = request;
+      const request = navigation.handOffReload();
       if (request === null) {
         return { fields: {}, runsNow: false };
       }
@@ -473,7 +368,7 @@ export function createPlaybackStore(
         return {
           fields: {
             hasDeferredNavigation: true,
-            seekTargetSeconds: deferredDisplaySeconds(request),
+            seekTargetSeconds: deferredDisplaySeconds(request, navigationAttachment()),
           },
           runsNow: false,
         };
@@ -539,8 +434,8 @@ export function createPlaybackStore(
       // navigation that waits for the attach (ADR 052). That seek is the latest request, so it
       // replaces the request of the reload (ADR 022, ADR 063).
       const handoff = handOffReload(calibrationStatus);
-      const attachment = attachmentGeneration;
-      const request = deferredNavigation;
+      const handedOff = navigation.mark();
+      const request = navigation.waiting();
       set({
         ...fields,
         isReady: true,
@@ -549,11 +444,11 @@ export function createPlaybackStore(
       });
       // A listener of that write can replace the element, or send a newer request. The request
       // of the reload then belongs to nobody, and runDeferredNavigation must not take the request
-      // of the listener in its place (attachmentGeneration).
+      // of the listener in its place (isSameAttachment).
       if (
         handoff.runsNow &&
-        attachmentGeneration === attachment &&
-        deferredNavigation === request
+        navigation.isSameAttachment(handedOff) &&
+        navigation.waiting() === request
       ) {
         runDeferredNavigation();
       }
@@ -670,122 +565,13 @@ export function createPlaybackStore(
       durationSeconds: get().runtimeBrowserDurationSeconds,
     });
 
-    /**
-     * The position on the browser media timeline that seekApproximate moves the element to, or
-     * null when there is none.
-     *
-     * The caller passes seconds elapsed from the start of the source, the axis the ruler and the
-     * approximate clock both use, so the origin of the browser media timeline goes back on. The
-     * element stops a seek at its own duration.
-     */
-    const approximateSeekTarget = (seconds: number): number | null => {
-      let target = seconds + browserTimelineOriginSeconds;
-      const runtimeDuration = get().runtimeBrowserDurationSeconds;
-      if (runtimeDuration !== null) {
-        target = Math.min(target, runtimeDuration);
-      }
-      return Number.isFinite(target) && target >= 0 ? target : null;
-    };
-
-    /**
-     * The frames that the steps of a deferred navigation can reach, and where they are, or null
-     * when the source gives no step.
-     *
-     * The anchor is not known yet, so the frames are counted on the nominal grid from the lower
-     * bound of a step without a calibration, the start of the browser media timeline, where ADR
-     * 003 expects the first frame. The steps start from the target of the deferred seek, or
-     * from the position the element holds when there is no seek. A PTS goes through the same
-     * start. These values serve the display target and the edge rule of the deferred steps
-     * only. The steps themselves run through seekNominal when the calibration settles, and it
-     * applies its own grid, clamps and edges then (ADR 022).
-     */
-    const deferredStepGeometry = (
-      seek: DeferredSeek | null,
-    ): UncalibratedStepGeometry | null => {
-      if (!attachedSource || !attachedElement) {
-        return null;
-      }
-      const fps = getNominalFrameRate(attachedSource);
-      if (fps === null) {
-        return null;
-      }
-      let start: number | null;
-      if (seek === null) {
-        start = attachedElement.currentTime;
-      } else if (seek.kind === "approximate") {
-        start = approximateSeekTarget(seek.seconds);
-      } else {
-        const elapsed =
-          attachedSource.videoStartPts === null
-            ? null
-            : ptsElapsedSeconds(
-                seek.pts,
-                attachedSource.videoStartPts,
-                attachedSource.videoTimeBase,
-              );
-        start = elapsed === null ? null : browserTimelineOriginSeconds + elapsed;
-      }
-      if (typeof start !== "number" || !Number.isFinite(start)) {
-        return null;
-      }
-      return uncalibratedStepGeometry(attachedSource, fps, start, browserTimeline());
-    };
-
-    /**
-     * The display target of a deferred navigation, in seconds from the start of the source, or
-     * null when it moves nothing (ADR 022).
-     *
-     * A deferred seek alone shows its target as seekApproximate and seekToPts show it. A step
-     * shows the nominal start of its target frame on a source where the step uses the frame
-     * grid, and its relative target elsewhere, as seekNominal shows it. The target frame is
-     * counted from the start of the timeline. When the calibrated first frame lies there, as it
-     * does for most sources, the playhead does not move when the request runs.
-     *
-     * The grid display assumes that the calibration becomes ready. When it becomes unavailable
-     * instead, the step runs off the grid, as the start position plus its intervals, and the
-     * playhead moves when it runs. It moves by the part of a frame at which the deferred seek
-     * lies, so by less than one frame, and not at all for a step from the element position,
-     * which stands at the start of a frame.
-     */
-    const deferredDisplaySeconds = (entry: DeferredNavigation): number | null => {
-      const { seek, frames } = entry;
-      if (frames === 0) {
-        if (seek === null) {
-          return null;
-        }
-        if (seek.kind === "approximate") {
-          const target = approximateSeekTarget(seek.seconds);
-          return target === null
-            ? null
-            : Math.max(0, target - browserTimelineOriginSeconds);
-        }
-        if (seek.displaySeconds !== undefined) {
-          return seek.displaySeconds;
-        }
-        const elapsed =
-          attachedSource?.videoStartPts == null
-            ? null
-            : ptsElapsedSeconds(
-                seek.pts,
-                attachedSource.videoStartPts,
-                attachedSource.videoTimeBase,
-              );
-        return elapsed === null ? null : Math.max(0, elapsed);
-      }
-      const geometry = deferredStepGeometry(seek);
-      if (geometry === null) {
-        return null;
-      }
-      const { fps, lower, upper, stepStart, startFrame, onGrid } = geometry;
-      if (onGrid) {
-        return Math.max(0, ((startFrame + frames) * fps.d) / fps.n);
-      }
-      const target = Math.max(
-        Math.min(stepStart + (frames * fps.d) / fps.n, upper),
-        lower,
-      );
-      return Math.max(0, target - lower);
-    };
+    /** What a request that waits is placed on, at the moment of the call. */
+    const navigationAttachment = (): NavigationAttachment => ({
+      source: attachedSource,
+      element: attachedElement,
+      calibratedMediaTime,
+      timeline: browserTimeline(),
+    });
 
     /**
      * Keeps a navigation request while the calibration anchor is open, in place of a seek.
@@ -806,7 +592,7 @@ export function createPlaybackStore(
       if (!attachedElement) {
         return;
       }
-      beginNavigation();
+      navigation.beginNavigation();
       playSessionId++;
       if (priming?.element !== attachedElement) {
         try {
@@ -815,14 +601,13 @@ export function createPlaybackStore(
           // Ignore DOM exception
         }
       }
-      // A step back to the position the element holds leaves nothing to do.
-      deferredNavigation = entry.seek === null && entry.frames === 0 ? null : entry;
+      const waits = navigation.defer(entry);
       set({
         isPlaying: false,
         error: null,
         presentedFrame: null,
-        seekTargetSeconds: deferredDisplaySeconds(entry),
-        hasDeferredNavigation: deferredNavigation !== null,
+        seekTargetSeconds: deferredDisplaySeconds(entry, navigationAttachment()),
+        hasDeferredNavigation: waits,
       });
     };
 
@@ -843,18 +628,12 @@ export function createPlaybackStore(
       if (activeSourceRevisionKey === null) {
         return;
       }
-      beginNavigation();
-      const raises = reload === null;
-      reload = {
-        sourceRevisionKey: activeSourceRevisionKey,
-        request: entry,
-        phase: "requested",
-        recalibration: reload?.recalibration === true,
-      };
+      navigation.beginNavigation();
+      const starts = navigation.requestReload(activeSourceRevisionKey, entry);
       set({
         error: null,
-        seekTargetSeconds: deferredDisplaySeconds(entry),
-        ...(raises ? { reloadGeneration: get().reloadGeneration + 1 } : {}),
+        seekTargetSeconds: deferredDisplaySeconds(entry, navigationAttachment()),
+        ...(starts ? { reloadGeneration: get().reloadGeneration + 1 } : {}),
       });
     };
 
@@ -880,20 +659,15 @@ export function createPlaybackStore(
       if (activeSourceRevisionKey === null || element === null) {
         return;
       }
-      beginNavigation();
+      navigation.beginNavigation();
       scrubCue.stop();
       scrubBurst.forget();
       seekQueue.dropRequests();
       issuedSeek.forgetRepairLanding();
-      deferredNavigation = null;
+      navigation.dropWaiting();
       endPriming(true);
       pausePlaySession(element);
-      reload = {
-        sourceRevisionKey: activeSourceRevisionKey,
-        request,
-        phase: "requested",
-        recalibration: true,
-      };
+      navigation.startRecalibration(activeSourceRevisionKey, request);
       set({
         isPlaying: false,
         error: null,
@@ -903,389 +677,6 @@ export function createPlaybackStore(
         seekTargetSeconds: request === null ? null : displaySeconds,
         reloadGeneration: get().reloadGeneration + 1,
       });
-    };
-
-    /**
-     * The position that the replacement of a ready element goes back to (replacePreviewElement,
-     * ADR 070), as the request of the reload and its display target in seconds from the start of
-     * the source. The latest request of the user wins, as at each reload (ADR 022, ADR 063):
-     *
-     * 1. A navigation that waits for the calibration anchor, with its seek and its steps. A scrub
-     *    seek becomes an exact seek, as in syncAnchorWaitExpired: the timeline ends a scrub
-     *    gesture when the element goes, so no exact seek at its release would follow a keyframe.
-     * 2. A seek that is pending, on a ready calibration: the PTS of its destination, with its
-     *    display target. Without a calibration, or with no destination recorded: its display
-     *    target in seconds, as recalibrate takes it.
-     * 3. On a ready calibration, the confirmed frame. Its PTS goes back to that frame exactly, and
-     *    the display target is the start of that frame, where the playhead stands.
-     * 4. The position of the approximate clock, as recalibrate takes it, or null.
-     *
-     * The PTS and the seconds are positions of the source, so no time of the old element enters
-     * the calibration of the new one.
-     */
-    const replacementTarget = (
-      state: PlaybackState,
-    ): {
-      readonly request: DeferredNavigation | null;
-      readonly displaySeconds: number | null;
-    } => {
-      const entry = deferredNavigation;
-      if (entry !== null) {
-        return {
-          request:
-            entry.seek?.scrub === true
-              ? { seek: { ...entry.seek, scrub: false }, frames: entry.frames }
-              : entry,
-          displaySeconds: state.seekTargetSeconds,
-        };
-      }
-      const frame = state.presentedFrame;
-      const startPts = attachedSource?.videoStartPts ?? null;
-      // A pending seek on a ready calibration: its destination, the media time that the element
-      // was sent to, or that waits in the queue behind a running seek. For a frame seek that is
-      // the middle of the frame, while the display target is the nominal start of the frame, and
-      // that start can convert to a PTS one tick before the real start of the frame. The
-      // calibration of the old element maps the destination to a PTS, as it maps a presented
-      // frame, and the new element presents the frame that the seek named. The playhead keeps
-      // the display target.
-      const destinationTime = seekQueue.seekDestination();
-      if (
-        state.seekTargetSeconds !== null &&
-        state.calibrationStatus === "ready" &&
-        calibratedMediaTime !== null &&
-        destinationTime !== null &&
-        Number.isFinite(destinationTime) &&
-        attachedSource !== null &&
-        startPts !== null
-      ) {
-        const pts = mediaTimeToPts(
-          destinationTime,
-          calibratedMediaTime,
-          startPts,
-          attachedSource.videoTimeBase,
-        );
-        if (pts !== null) {
-          return {
-            request: {
-              seek: {
-                kind: "pts",
-                pts,
-                scrub: false,
-                displaySeconds: state.seekTargetSeconds,
-              },
-              frames: 0,
-            },
-            displaySeconds: state.seekTargetSeconds,
-          };
-        }
-      }
-      if (
-        state.seekTargetSeconds === null &&
-        state.calibrationStatus === "ready" &&
-        frame !== null &&
-        attachedSource !== null &&
-        startPts !== null
-      ) {
-        const elapsed = ptsElapsedSeconds(
-          frame.inferredSourcePts,
-          startPts,
-          attachedSource.videoTimeBase,
-        );
-        if (elapsed !== null) {
-          return {
-            request: {
-              seek: { kind: "pts", pts: frame.inferredSourcePts, scrub: false },
-              frames: 0,
-            },
-            displaySeconds: Math.max(0, elapsed),
-          };
-        }
-      }
-      const position = state.seekTargetSeconds ?? state.approximateBrowserTimeSeconds;
-      const seconds =
-        position !== null && Number.isFinite(position) ? Math.max(0, position) : null;
-      return seconds === null
-        ? { request: null, displaySeconds: null }
-        : {
-            request: {
-              seek: {
-                kind: "approximate",
-                seconds,
-                scrub: false,
-                keepBrowserTimeline: false,
-              },
-              frames: 0,
-            },
-            displaySeconds: seconds,
-          };
-    };
-
-    /**
-     * True when a seek to the PTS shows the frame that the anchor presented, on a calibrated
-     * source whose element has not moved since the anchor.
-     *
-     * A target at or before videoStartPts shows the first frame. On the frame grid (ADR 022), a
-     * target inside nominal frame 0, counted from the calibrated first frame by the ADR 028 rule,
-     * shows it too. Off the grid no frame boundary is known, so only the first test applies.
-     *
-     * Only the first test applies to an audio source too (ADR 109). Its player ends each seek with a
-     * report, and a playback starts at the exact place of the seek.
-     */
-    const ptsShowsAnchorFrame = (pts: Pts): boolean => {
-      if (!attachedSource || !isPtsString(pts)) {
-        return false;
-      }
-      const startPts = attachedSource.videoStartPts;
-      const timeBase = attachedSource.videoTimeBase;
-      if (startPts === null || !isPtsString(startPts)) {
-        return false;
-      }
-      if (BigInt(pts) <= BigInt(startPts)) {
-        return true;
-      }
-      const fps = getNominalFrameRate(attachedSource);
-      if (
-        attachedSource.audioOnly === true ||
-        fps === null ||
-        !hasExactFrameGrid(attachedSource)
-      ) {
-        return false;
-      }
-      const elapsed = ptsElapsedSeconds(pts, startPts, timeBase);
-      if (elapsed === null) {
-        return false;
-      }
-      const marginSeconds = frameBoundaryMarginSeconds(fps, timeBase);
-      return Math.floor(((elapsed + marginSeconds) * fps.n) / fps.d) <= 0;
-    };
-
-    /**
-     * The seek that a deferred seek runs as once the calibration has left "calibrating", or
-     * null when it is dropped.
-     *
-     * Ready:
-     * - A seek with `keepBrowserTimeline`, End on the approximate clock (ADR 026), stays on the
-     *   browser media timeline, as the same call runs after the anchor. A target at or before
-     *   the anchor frame is dropped for the reason below.
-     * - Any other ruler position becomes the PTS that the same position names on a calibrated
-     *   source: videoStartPts plus its seconds in ticks, the conversion of a click on the ruler
-     *   once the calibration holds (calculatePtsFromClientX). The deferred seconds count from the
-     *   start of the browser timeline, and the ruler of a calibrated source counts from the
-     *   calibrated first frame. Without the conversion, an audio-first lead would move the
-     *   playhead back by that lead when the seek runs, and the steps after it would jump by the
-     *   lead times the frame rate. The seconds are the ones the display target showed, clamped
-     *   to the element duration as seekApproximate clamps them.
-     * - A seek to the frame that the anchor presented is dropped (ptsShowsAnchorFrame). That
-     *   frame is on screen, and a seek to it can bring no frame callback (ADR 022), which would
-     *   leave presentedFrame null and the edit actions disabled. During playback the frame on
-     *   screen changes, so nothing is dropped.
-     *
-     * Unavailable: the approximate path. A PTS goes to its elapsed seconds on the approximate
-     * clock, because seekToPts has no mapping there.
-     */
-    const settleDeferredSeek = (
-      seek: DeferredSeek,
-      state: PlaybackState,
-    ): SettledSeek | null => {
-      if (!attachedSource) {
-        return null;
-      }
-      const startPts = attachedSource.videoStartPts;
-      const timeBase = attachedSource.videoTimeBase;
-      if (
-        state.calibrationStatus !== "ready" ||
-        calibratedMediaTime === null ||
-        startPts === null ||
-        !isPtsString(startPts)
-      ) {
-        if (seek.kind === "approximate") {
-          return seek;
-        }
-        const elapsed =
-          startPts === null ? null : ptsElapsedSeconds(seek.pts, startPts, timeBase);
-        return elapsed === null
-          ? null
-          : { kind: "approximate", seconds: Math.max(0, elapsed), scrub: seek.scrub };
-      }
-      let pts: Pts;
-      if (seek.kind === "approximate") {
-        const target = approximateSeekTarget(seek.seconds);
-        if (target === null) {
-          return null;
-        }
-        if (seek.keepBrowserTimeline) {
-          // Before or at the anchor frame, the browser shows that frame, which is on screen.
-          return !state.isPlaying &&
-            target <= calibratedMediaTime + NOMINAL_STEP_EDGE_TOLERANCE_SECONDS
-            ? null
-            : seek;
-        }
-        const converted = elapsedSecondsToPts(
-          Math.max(0, target - browserTimelineOriginSeconds),
-          startPts,
-          timeBase,
-        );
-        if (converted === null) {
-          // No safe PTS for the position: it stays on the browser timeline.
-          return seek;
-        }
-        pts = converted;
-      } else {
-        pts = seek.pts;
-      }
-      if (!state.isPlaying && ptsShowsAnchorFrame(pts)) {
-        return null;
-      }
-      return {
-        kind: "pts",
-        pts,
-        scrub: seek.scrub,
-        ...(seek.kind === "pts" && seek.displaySeconds !== undefined
-          ? { displaySeconds: seek.displaySeconds }
-          : {}),
-        ...(seek.kind === "pts" && seek.stepCue !== undefined
-          ? { stepCue: seek.stepCue }
-          : {}),
-      };
-    };
-
-    /**
-     * Runs the deferred navigation once the calibration has left "calibrating", through the
-     * ordinary actions, so every rule of those actions applies: the coalesced seeks, the frame
-     * grid, the clamps and the edges of a step (ADR 022). The seek goes first, and the steps
-     * count from it (settleDeferredSeek).
-     *
-     * The executed step requests the cue once, as every step does (ADR 019), and the deferred
-     * presses requested none. The scrub audio element mounts only after the calibration leaves
-     * "calibrating", which happens in this same call, and the PCM cue of a native source on
-     * macOS is installed after it. So the element cue keeps the request until its element
-     * mounts, and the router hands it to a cue that it installs in that time (ADR 078).
-     *
-     * A seek with steps after it gives the element one seek, not two. Its target goes in as the
-     * queued seek, the pending target that seekNominal counts from (ADR 022), and the step
-     * replaces it. A step that cannot move from that target, at an edge, leaves it queued; the
-     * seek then runs alone. A dropped seek leaves the steps to count from the frame on screen.
-     */
-    const runDeferredNavigation = (): void => {
-      const entry = deferredNavigation;
-      if (entry === null) {
-        return;
-      }
-      deferredNavigation = null;
-      const revision = navigationRevision;
-      const attachment = attachmentGeneration;
-      // The deferred request and its display target go. The action that runs sets its own.
-      set({ hasDeferredNavigation: false, seekTargetSeconds: null });
-      // A listener of that write that navigated sent a newer request, which replaces this one
-      // (navigationRevision). A listener that replaced the element took the attachment that the
-      // request belongs to (attachmentGeneration).
-      if (navigationRevision !== revision || attachmentGeneration !== attachment) {
-        return;
-      }
-      const state = get();
-      if (
-        !attachedSource ||
-        !attachedElement ||
-        !state.isReady ||
-        state.calibrationStatus === "calibrating"
-      ) {
-        return;
-      }
-      const seek = entry.seek === null ? null : settleDeferredSeek(entry.seek, state);
-      // A step across a join to the first frame of a source lands on the frame that the anchor
-      // shows, so it needs no seek (settleDeferredSeek), but it is still a frame step and its
-      // cue plays (ADR 078).
-      if (
-        seek === null &&
-        entry.frames === 0 &&
-        entry.seek !== null &&
-        entry.seek.kind === "pts" &&
-        entry.seek.stepCue !== undefined &&
-        state.calibrationStatus === "ready" &&
-        calibratedMediaTime !== null &&
-        !state.isPlaying &&
-        ptsShowsAnchorFrame(entry.seek.pts)
-      ) {
-        scrubCue.request(calibratedMediaTime, entry.seek.stepCue);
-      }
-      const runSeek = (settled: SettledSeek): void => {
-        if (settled.kind === "pts") {
-          const before = navigationRevision;
-          get().seekToPts(settled.pts, {
-            scrub: settled.scrub,
-            ...(settled.stepCue === undefined ? {} : { stepCue: settled.stepCue }),
-          });
-          // A seek that seekToPts sent shows the display target of the request until its frame
-          // comes, so the playhead does not move to the middle of the frame and back (ADR 070).
-          // An accepted seek raises the revision once. A listener of its write that navigated
-          // raised it again, and its own target then stays.
-          if (
-            settled.displaySeconds !== undefined &&
-            navigationRevision === before + 1 &&
-            get().seekTargetSeconds !== null
-          ) {
-            set({ seekTargetSeconds: settled.displaySeconds });
-          }
-        } else {
-          get().seekApproximate(settled.seconds, { scrub: settled.scrub });
-        }
-      };
-      const runSteps = (frames: number): void => {
-        deferredStepsRunning = true;
-        try {
-          get().seekNominal(frames);
-        } finally {
-          deferredStepsRunning = false;
-        }
-      };
-      if (entry.frames === 0) {
-        if (seek !== null) {
-          runSeek(seek);
-        }
-        return;
-      }
-      if (seek === null) {
-        runSteps(entry.frames);
-        return;
-      }
-      const startPts = attachedSource.videoStartPts;
-      const seekMediaTime =
-        seek.kind === "approximate"
-          ? approximateSeekTarget(seek.seconds)
-          : calibratedMediaTime === null || startPts === null
-            ? null
-            : ptsToMediaTime(
-                seek.pts,
-                startPts,
-                calibratedMediaTime,
-                attachedSource.videoTimeBase,
-              );
-      // An action that accepts the request raises the revision once. Any other count after it
-      // means that a listener of its write navigated, or that the action refused the request,
-      // and the rest of the request does not run. Nor does it run on another attachment.
-      if (seekMediaTime === null) {
-        runSeek(seek);
-        if (
-          navigationRevision === revision + 1 &&
-          attachmentGeneration === attachment
-        ) {
-          runSteps(entry.frames);
-        }
-        return;
-      }
-      const seekStaysQueued = seekQueue.runWithQueuedTarget(
-        { mediaTime: seekMediaTime, scrub: seek.scrub },
-        () => {
-          runSteps(entry.frames);
-        },
-      );
-      if (
-        seekStaysQueued &&
-        navigationRevision === revision + 1 &&
-        attachmentGeneration === attachment
-      ) {
-        runSeek(seek);
-      }
     };
 
     /**
@@ -1407,6 +798,16 @@ export function createPlaybackStore(
       }),
       seekKeepsPlaying,
       issuedSeek,
+      seekQueue,
+    });
+
+    // The run of the deferred navigation once the calibration settles (deferredNavigationRun.ts,
+    // ADR 003, ADR 022).
+    const runDeferredNavigation = createDeferredNavigationRun({
+      get,
+      set,
+      attachment: navigationAttachment,
+      navigation,
       seekQueue,
     });
 
@@ -1598,7 +999,7 @@ export function createPlaybackStore(
         }
 
         playSessionId++;
-        attachmentGeneration++;
+        navigation.noteAttachmentChange();
         activeSourceRevisionKey = newIdentity;
         attachedSource = source;
         attachedElement = element;
@@ -1631,7 +1032,6 @@ export function createPlaybackStore(
           source.audioOnly !== true && knownAnchor(source) !== null;
         movedBeforeFirstFrame = false;
         playedBeforeFirstFrame = false;
-        deferredNavigation = null;
         seekQueue.dropRequests();
         scrubBurst.forget();
         // A new attachment has no loss of its own yet. An attach that starts unavailable has no
@@ -1642,21 +1042,13 @@ export function createPlaybackStore(
         if (automaticRecalibrationSpent !== newIdentity) {
           automaticRecalibrationSpent = null;
         }
-        // The new element of a reload after a decode stall or of a recalibration keeps the
-        // request of the reload and its display target, and the request waits for the metadata
-        // of the element (syncReady). The element calibrates from the start, as for a new
-        // source. Any other attach drops the reload.
-        let keptTarget: number | null = null;
-        if (
-          reload !== null &&
-          reload.phase === "requested" &&
-          reload.sourceRevisionKey === newIdentity
-        ) {
-          reload = { ...reload, phase: "loading" };
-          keptTarget = reload.request === null ? null : get().seekTargetSeconds;
-        } else {
-          reload = null;
-        }
+        // A deferred navigation goes with the attachment before. The new element of a reload
+        // after a decode stall or of a recalibration keeps the request of the reload and its
+        // display target, and the request waits for the metadata of the element (syncReady).
+        // The element calibrates from the start, as for a new source. Any other attach drops
+        // the reload.
+        const keepsRequest = navigation.attachElement(newIdentity);
+        const keptTarget = keepsRequest ? get().seekTargetSeconds : null;
 
         const fields: Partial<PlaybackState> = {
           presentedFrame: null,
@@ -1702,7 +1094,7 @@ export function createPlaybackStore(
         endPriming(true);
 
         pausePlaySession(attachedElement);
-        attachmentGeneration++;
+        navigation.noteAttachmentChange();
         attachedSource = null;
         attachedElement = null;
         frameTable = null;
@@ -1721,23 +1113,11 @@ export function createPlaybackStore(
         firstFrameCheckPending = false;
         movedBeforeFirstFrame = false;
         playedBeforeFirstFrame = false;
-        deferredNavigation = null;
         seekQueue.dropRequests();
         waitExpiredLoss = false;
-        // Two detaches keep the reload and its display target for the next attach of the same
-        // source, and every other detach drops the reload:
-        // - The detach of a stalled element whose reload started, or of an element that a
-        //   recalibration retired (ADR 063). The preview attaches the new element next. While
-        //   an element is attached, a reload in the "requested" phase exists only in these two
-        //   cases.
-        // - The detach of the new element of a reload before its metadata loads. React in
-        //   StrictMode detaches and attaches again the ref of a node that it has just placed, and
-        //   the request would be lost there.
-        // An attach of another source, a loss of readiness and a reset still drop the reload.
-        const keepsReload =
-          reload !== null && reload.sourceRevisionKey === currentIdentity;
-        reload =
-          keepsReload && reload !== null ? { ...reload, phase: "requested" } : null;
+        // A deferred navigation goes. The reload of this source stays with its display target
+        // for the next attach of the same source (detachElement).
+        const keepsReload = navigation.detachElement(currentIdentity);
 
         set({
           presentedFrame: null,
@@ -1869,8 +1249,7 @@ export function createPlaybackStore(
         scrubBurst.forget();
         // A deferred navigation needs a ready element to run on, and so does the request of a
         // reload.
-        deferredNavigation = null;
-        reload = null;
+        navigation.clear();
         endPriming(true);
         pausePlaySession(attachedElement);
 
@@ -1911,8 +1290,7 @@ export function createPlaybackStore(
         scrubCue.stop();
         scrubBurst.forget();
         seekQueue.dropRequests();
-        deferredNavigation = null;
-        reload = null;
+        navigation.clear();
         endPriming(true);
         pausePlaySession(element);
 
@@ -1942,18 +1320,13 @@ export function createPlaybackStore(
       reloadStalledPreview: (sourceRevisionKey: string) => {
         if (
           get().decodeStall === null ||
-          reload !== null ||
+          navigation.reload() !== null ||
           activeSourceRevisionKey === null ||
           activeSourceRevisionKey !== sourceRevisionKey
         ) {
           return;
         }
-        reload = {
-          sourceRevisionKey,
-          request: null,
-          phase: "requested",
-          recalibration: false,
-        };
+        navigation.startStallReload(sourceRevisionKey);
         set({ reloadGeneration: get().reloadGeneration + 1 });
       },
 
@@ -1969,7 +1342,7 @@ export function createPlaybackStore(
           activeSourceRevisionKey === null ||
           activeSourceRevisionKey !== sourceRevisionKey ||
           attachedElement === null ||
-          reload !== null
+          navigation.reload() !== null
         ) {
           return;
         }
@@ -1977,23 +1350,8 @@ export function createPlaybackStore(
         // display target while a seek is pending, otherwise the approximate clock. The
         // calibration is unavailable, so both count on the axis of that clock. The request is an
         // exact seek, and it runs at the anchor of the new element (syncReady).
-        const position = state.seekTargetSeconds ?? state.approximateBrowserTimeSeconds;
-        const seconds =
-          position !== null && Number.isFinite(position) ? Math.max(0, position) : null;
-        startRecalibration(
-          seconds === null
-            ? null
-            : {
-                seek: {
-                  kind: "approximate",
-                  seconds,
-                  scrub: false,
-                  keepBrowserTimeline: false,
-                },
-                frames: 0,
-              },
-          seconds,
-        );
+        const target = approximateReloadTarget(state);
+        startRecalibration(target.request, target.displaySeconds);
       },
 
       replacePreviewElement: (sourceRevisionKey: string) => {
@@ -2008,10 +1366,8 @@ export function createPlaybackStore(
         // A stalled element is replaced at the next seek, and an element whose replacement
         // started is retired. The preview reads the source again for the element that it
         // attaches next, so neither needs another reload (ADR 039, ADR 063).
-        if (
-          state.decodeStall !== null ||
-          (reload !== null && reload.phase === "requested")
-        ) {
+        const reload = navigation.reload();
+        if (state.decodeStall !== null || reload?.phase === "requested") {
           return;
         }
         if (reload !== null) {
@@ -2026,7 +1382,12 @@ export function createPlaybackStore(
           startRecalibration(null, null);
           return;
         }
-        const target = replacementTarget(state);
+        const target = replacementTarget(
+          state,
+          navigation.waiting(),
+          seekQueue.seekDestination(),
+          navigationAttachment(),
+        );
         startRecalibration(target.request, target.displaySeconds);
       },
 
@@ -2036,14 +1397,15 @@ export function createPlaybackStore(
         isRetired(),
 
       refusesTransportForReload: () =>
-        (attachedElement !== null && isElementGone()) || reload?.recalibration === true,
+        (attachedElement !== null && isElementGone()) ||
+        navigation.reload()?.recalibration === true,
 
       syncAnchorWaitExpired: (
         sourceRevisionKey: string,
         element: PlaybackMediaElement,
       ) => {
         const state = get();
-        const entry = deferredNavigation;
+        const entry = navigation.waiting();
         if (
           !attachedSource ||
           attachedElement !== element ||
@@ -2068,14 +1430,9 @@ export function createPlaybackStore(
         if (automaticRecalibrationSpent !== sourceRevisionKey) {
           // The first wait that runs out for the source loads a new element, and the deferred
           // navigation goes with it, with its seek and its steps (ADR 063). The allowance goes
-          // in the same step. The request is an exact seek: the timeline ends a scrub gesture
-          // when the element goes, so no exact seek at its release would follow a keyframe.
+          // in the same step. The request is an exact seek (exactNavigation).
           automaticRecalibrationSpent = sourceRevisionKey;
-          const request: DeferredNavigation =
-            entry.seek?.scrub === true
-              ? { seek: { ...entry.seek, scrub: false }, frames: entry.frames }
-              : entry;
-          startRecalibration(request, state.seekTargetSeconds);
+          startRecalibration(exactNavigation(entry), state.seekTargetSeconds);
           return;
         }
         // The source has no automatic recalibration left. The element showed no frame, and
@@ -2140,9 +1497,8 @@ export function createPlaybackStore(
         // the deferred request asked for, however long it waited: no deferred request moved the
         // element, so playback starts from the position it held when the request arrived. The
         // first frames of the playback can then take the anchor.
-        beginNavigation();
-        const droppedDeferred = deferredNavigation !== null;
-        deferredNavigation = null;
+        navigation.beginNavigation();
+        const droppedDeferred = navigation.dropWaiting();
 
         const currentSession = ++playSessionId;
         const currentIdentity = getSourceRevisionKey(attachedSource);
@@ -2237,7 +1593,7 @@ export function createPlaybackStore(
           !attachedElement ||
           !state.isReady ||
           state.isPlaying ||
-          deferredNavigation !== null
+          navigation.waiting() !== null
         ) {
           return;
         }
@@ -2329,14 +1685,11 @@ export function createPlaybackStore(
         // seek, a navigation deferred during calibration (ADR 022), and the request of a reload
         // after a decode stall. A reload that started still loads the new element, at the start.
         const failSeek = (): void => {
-          beginNavigation();
+          navigation.beginNavigation();
           seekQueue.dropRequests();
           scrubBurst.forget();
-          deferredNavigation = null;
           // The reload itself continues, also the reload of a recalibration (ADR 063).
-          if (reload !== null) {
-            reload = { ...reload, request: null };
-          }
+          navigation.dropRequests();
           playSessionId++;
           // The priming play goes on to its first frame, which pauses it, as in deferNavigation.
           if (priming === null || priming.element !== attachedElement) {
@@ -2535,8 +1888,8 @@ export function createPlaybackStore(
           // takes one frame for each press (ADR 021), inside the frames that the deferred steps
           // can reach. A press past the first or the last of them is a press at an edge, which
           // moves nothing, as below: it keeps the deferred request, and it still pauses.
-          const entry = deferredNavigation ?? { seek: null, frames: 0 };
-          const geometry = deferredStepGeometry(entry.seek);
+          const entry = navigation.waiting() ?? { seek: null, frames: 0 };
+          const geometry = deferredStepGeometry(entry.seek, navigationAttachment());
           if (geometry === null) {
             return "none";
           }
@@ -2566,7 +1919,7 @@ export function createPlaybackStore(
             kind: "relative",
             deltaFrames,
             held: options?.held === true,
-            nominalFrames: deferredStepsRunning,
+            nominalFrames: navigation.runsDeferredSteps(),
           },
           state,
           attachedSource,
@@ -2629,7 +1982,7 @@ export function createPlaybackStore(
             return;
           }
           const seek: DeferredSeek = { kind: "pts", pts: startPts, scrub: false };
-          const geometry = deferredStepGeometry(seek);
+          const geometry = deferredStepGeometry(seek, navigationAttachment());
           if (geometry === null) {
             return;
           }
@@ -2687,7 +2040,7 @@ export function createPlaybackStore(
         // The caller passes seconds elapsed from the start of the source, the axis the ruler and
         // the approximate clock both use, so the origin of the browser media timeline goes back
         // on before the element is moved.
-        const target = approximateSeekTarget(seconds);
+        const target = approximateSeekTarget(seconds, browserTimeline());
         if (target === null) {
           return;
         }
@@ -2939,7 +2292,7 @@ export function createPlaybackStore(
           //
           // The element can also leave the start before the first callback arrives. The ruler
           // and the step keys act as soon as metadata loads, which is before the anchor. The
-          // store defers their seeks until the anchor is taken (deferredNavigation), so they
+          // store defers their seeks until the anchor is taken (deferNavigation), so they
           // leave the element where it is. A seek that still reaches the element before the
           // anchor is recorded, because the browser moves currentTime on its own when metadata
           // loads and a position alone cannot separate the two.
@@ -3375,7 +2728,7 @@ export function createPlaybackStore(
           }
         } else if (
           seekQueue.lastAcceptedSeek()?.scrub !== true &&
-          deferredNavigation === null &&
+          navigation.waiting() === null &&
           get().seekTargetSeconds !== null
         ) {
           // The seek settled. A scrub seek keeps the display target because fastSeek lands on a
@@ -3481,9 +2834,8 @@ export function createPlaybackStore(
         // The element started to play without the store, for example from a media key. A
         // navigation deferred during calibration is dropped, as play drops it: the element now
         // moves on its own, so the deferred target no longer shows where it goes.
-        beginNavigation();
-        const droppedDeferred = deferredNavigation !== null;
-        deferredNavigation = null;
+        navigation.beginNavigation();
+        const droppedDeferred = navigation.dropWaiting();
         // A segment playback that the store stopped on its last frame is over. A play that
         // starts from the element plays with no stop point (ADR 026). The `play` event of the
         // play that started the segment playback finds the "playing" phase and keeps it.
@@ -3633,7 +2985,7 @@ export function createPlaybackStore(
             // Ignore DOM exception
           }
         }
-        attachmentGeneration++;
+        navigation.noteAttachmentChange();
         attachedSource = null;
         attachedElement = null;
         frameTable = null;
@@ -3649,9 +3001,8 @@ export function createPlaybackStore(
         firstFrameCheckPending = false;
         movedBeforeFirstFrame = false;
         playedBeforeFirstFrame = false;
-        deferredNavigation = null;
+        navigation.clear();
         seekQueue.dropRequests();
-        reload = null;
         waitExpiredLoss = false;
         // A reset permits a new automatic recalibration of every source (ADR 063).
         automaticRecalibrationSpent = null;
