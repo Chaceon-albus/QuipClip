@@ -8,22 +8,26 @@
  * `frameStep.ts` steps to a frame, and `segmentStop.ts` stops a segment playback.
  * `navigationRequests.ts` keeps a navigation that waits for the calibration or for a new element,
  * and `deferredNavigationRun.ts` runs it.
+ *
+ * `calibrationAnchor.ts` keeps the anchor and its guard, `firstFrameCheck.ts` checks a known anchor,
+ * and `calibrationRecovery.ts` keeps the denials and decides whether a new element can calibrate a
+ * source. `firstFramePriming.ts` plays a paused element to its first frame, and
+ * `framePresentation.ts` publishes what each presented frame does to the calibration.
  */
 
 import { useStore } from "zustand";
 import { createStore, type StoreApi } from "zustand/vanilla";
-import { getSourceRevisionKey, isPositiveRational } from "@/features/media";
+import { getSourceRevisionKey } from "@/features/media";
 import { audioStepPts } from "@/features/media/audioSource";
 import {
-  assertPositiveTimeBase,
   isPtsString,
-  mediaTimeToPts,
   ptsElapsedSeconds,
   ptsFromBigInt,
   ptsToMediaTime,
 } from "@/lib/time";
-import { frameBoundaryMarginSeconds } from "@/lib/timecode";
 import type { Pts } from "@/types/project";
+import { createCalibrationAnchor } from "./calibrationAnchor";
+import { createCalibrationRecovery } from "./calibrationRecovery";
 import { scrubCue } from "./cue";
 import { createDeferredNavigationRun } from "./deferredNavigationRun";
 import {
@@ -34,17 +38,15 @@ import {
   type DeferredSeek,
   type NavigationAttachment,
 } from "./deferredNavigationTarget";
-import {
-  extentLastFrameIndex,
-  getNominalFrameRate,
-  halfFrameSeconds,
-  hasExactFrameGrid,
-} from "./frameGrid";
+import { createFirstFrameCheck } from "./firstFrameCheck";
+import { createFirstFramePriming } from "./firstFramePriming";
+import { getNominalFrameRate, hasExactFrameGrid } from "./frameGrid";
+import { createFramePresentation } from "./framePresentation";
 import { createFrameStep, type StepToFrame } from "./frameStep";
 import type { BrowserTimeline } from "./frameStepGeometry";
-import { isLastFrame, type FrameTable } from "./frameTable";
-import { createIssuedSeek, type SeekEntry } from "./issuedSeek";
-import { firstPictureSeek, knownAnchor } from "./knownAnchor";
+import type { FrameTable } from "./frameTable";
+import { createIssuedSeek } from "./issuedSeek";
+import { knownAnchor } from "./knownAnchor";
 import { isAtMediaEnd } from "./mediaEnd";
 import { createNavigationRequests } from "./navigationRequests";
 import {
@@ -53,17 +55,10 @@ import {
   replacementTarget,
 } from "./reloadTarget";
 import { createScrubBurst } from "./scrubBurst";
-import {
-  ANCHOR_TOLERANCE_SECONDS,
-  firstFrameToleranceSeconds,
-  NOMINAL_STEP_EDGE_TOLERANCE_SECONDS,
-  SAME_PRESENTATION_TOLERANCE_SECONDS,
-  seekAimSeconds,
-  SEEKED_FRAME_TOLERANCE_SECONDS,
-} from "./seekGeometry";
+import { NOMINAL_STEP_EDGE_TOLERANCE_SECONDS, seekAimSeconds } from "./seekGeometry";
 import { createSeekQueue } from "./seekQueue";
 import { createSegmentStop } from "./segmentStop";
-import { canPlaySegment, stopFrameIndexOfPts } from "./segmentStopTarget";
+import { canPlaySegment } from "./segmentStopTarget";
 import type {
   CalibrationStatus,
   FrameIndexSeekOptions,
@@ -75,11 +70,11 @@ import type {
   PlaybackState,
   PlaybackStop,
   PlaybackStoreState,
-  PresentedFrame,
   SeekOptions,
 } from "./types";
 
 // The pure rules that other modules read through the store.
+export { FIRST_FRAME_PRIMING_RATE } from "./firstFramePriming";
 export {
   getNominalFrameRate,
   hasExactFrameGrid,
@@ -94,17 +89,6 @@ export {
   SEEK_REPAIR_OFFSET_SECONDS,
 } from "./seekGeometry";
 export { canPlaySegment, type PlaybackStopSource } from "./segmentStopTarget";
-
-/**
- * The playback rate of the muted play that shows the first frame (`primeFirstFrame`).
- *
- * At a quarter of the normal rate, each frame stays on screen four times as long. A frame callback
- * that a busy main thread delays is then less likely to report the second frame as the first one,
- * and the pause in that callback lands on the first frame. A source whose first frame starts one
- * frame interval after 0 shows it within about 70 ms at 60 fps, and one that starts 0.5 s after 0
- * within 2 s.
- */
-export const FIRST_FRAME_PRIMING_RATE = 0.25;
 
 /**
  * Factory function creating a vanilla Zustand store instance for playback state.
@@ -125,143 +109,48 @@ export function createPlaybackStore(
   // The number of the last segment playback that the store accepted (ADR 074). It only goes up,
   // and no detach or reset sets it back, so the store never gives one number two times.
   let lastSegmentPlaybackId = initialState?.segmentPlayback?.id ?? 0;
-  let calibratedMediaTime: number | null = null;
-  let lastPresentedMediaTime: number | null = null;
-  let lastInferredPts: Pts | null = null;
-  // Position the attached element held when it was attached, or null when it reported no
-  // finite position. An element React has just created reports 0, and an element that already
-  // played reports the position it reached, so the value separates the two whether or not
-  // metadata has loaded. Used only by the anchor guard.
-  let attachedStartTime: number | null = null;
-  // Position the element is known to hold while nothing has moved it since the attach. It
-  // starts at attachedStartTime and is taken again when metadata loads, because that is the
-  // first moment the browser reports the true start of the media timeline, which ADR 003 does
-  // not require to be 0. Used only by the anchor guard.
-  let anchorBaselineTime: number | null = null;
-  // Start of the browser media timeline, which ADR 003 does not require to be 0. It is taken
-  // when metadata loads, the one moment the browser reports that start and nothing has moved
-  // the element, and it is the same reading the anchor guard takes as its baseline. The
-  // approximate clock subtracts it and seekApproximate adds it, so the browser clock and the
-  // inferred source PTS report one axis: seconds elapsed from the start of the source. It
-  // stays 0 until metadata loads, and it never reads seekable.start(0), which ADR 003 refuses
-  // as a timestamp origin.
-  let browserTimelineOriginSeconds = 0;
-  // True when the store sent a seek to the element after the attach and before the calibration
-  // anchor was taken. The frame such a seek presents is not the frame videoStartPts names, so
-  // the anchor guard then refuses the anchor.
-  //
-  // The store defers every navigation while the calibration is "calibrating"
-  // (deferNavigation), so no action of the store can make this true in that state, and a
-  // test calls every action before the anchor to hold that invariant. The flag stays as defence
-  // in depth: issueSeek, where the store moves the element for a request, sets it whenever no
-  // anchor exists (noteSeekBeforeAnchor), so a seek path that does not defer still cannot bind
-  // videoStartPts to a wrong frame. repairSeek moves the element only 3 ms from a target that
-  // issueSeek sent. A seek that the store does not send, such as the browser moving currentTime
-  // on its own when metadata loads, is not recorded here; the position tests of the anchor guard
-  // cover it.
-  let seekedBeforeCalibration = false;
-  // The media time of the first frame that the first remux window of a MediaSource source
-  // presents (syncExpectedFirstFrame), or the known anchor of a native source (ADR 107), and
-  // whether the first frame callback still has to be compared with it (ADR 046). Only a source
-  // with a known anchor runs the check.
-  let expectedFirstFrame: number | null = null;
-  let firstFrameCheckPending = false;
-  // True when a seek of the store before that first frame callback makes the callback name
-  // another frame, so the check is skipped.
-  let movedBeforeFirstFrame = false;
-  // True when a playback started before that first frame callback, which can then name a later
-  // frame, so the check is skipped too.
-  let playedBeforeFirstFrame = false;
   // The navigation that waits for the calibration anchor, the reload of the preview, and the
   // counts of the navigations and of the attachments (navigationRequests.ts).
   const navigation = createNavigationRequests();
-  // The muted play that shows the first frame of a native source (primeFirstFrame), or null.
-  // WKWebView presents no frame of a paused element before a seek or a play, so the first frame
-  // callback that takes the anchor (ADR 003) would wait for a play of the user. The record keeps
-  // what the priming changed on the element, to give it back when the priming ends:
-  // - `rate`: the playback rate before the priming.
-  // - `readMuted`: reads the mute preference of the user at that moment. The preference can
-  //   change while the priming runs, so the value from before the priming can be out of date.
-  let priming: {
-    readonly element: PlaybackMediaElement;
-    readonly rate: number;
-    readonly readMuted: () => boolean;
-  } | null = null;
-  // Source revision keys that lost precise editing. ADR 003 denies precision per source, so the
-  // denial must outlive the attachment that detected it. No recalibration removes a denial: each
-  // one is evidence against the mapping of the source (ADR 063).
-  const precisionDeniedSources = new Set<string>();
-  // True while the calibration of the attachment is unavailable because the wait for the first
-  // frame ran out and the source had no automatic recalibration left (syncAnchorWaitExpired,
-  // ADR 063). That is the one recoverable cause: the element showed no frame, and nothing else is
-  // known. Every other loss of the calibration is evidence against the anchor or the mapping, or
-  // a property of the source or the web view, and it makes this false. So do an attach, a detach
-  // and a reset. canRecalibrate reads it, together with the source and its denial
-  // (isRecoverable).
-  let waitExpiredLoss = false;
-  // The source revision key that used its one automatic recalibration (syncAnchorWaitExpired),
-  // or null. A calibration that becomes ready, the attach of a different source and a reset
-  // permit one more. A manual recalibration does not, so no sequence of events reloads the
-  // preview in a loop (ADR 063).
-  let automaticRecalibrationSpent: string | null = null;
   // The real video frames of the attached element of a MediaSource source (syncFrameTable), or
   // null. A relative frame step moves by them (ADR 022, ADR 046).
   let frameTable: FrameTable | null = null;
+  // The media time of videoStartPts, its guard, the start of the browser media timeline and the
+  // last confirmed frame (calibrationAnchor.ts, ADR 003).
+  const anchor = createCalibrationAnchor();
+  // The self-check of a known anchor at the first frame callback (firstFrameCheck.ts, ADR 046).
+  const firstFrameCheck = createFirstFrameCheck();
+  // The denials of precise editing, the cause of the last loss of the calibration and the automatic
+  // recalibration of the source (calibrationRecovery.ts, ADR 003, ADR 063).
+  const recovery = createCalibrationRecovery();
 
   return createStore<PlaybackStoreState>()((setState, get) => {
-    /**
-     * True when the calibration of the attachment is recoverable (ADR 063): it is unavailable
-     * because the element never took an anchor, the source has a valid videoStartPts and time
-     * base, and the store holds no denial of the source.
-     */
-    const isRecoverable = (calibrationStatus: CalibrationStatus): boolean =>
-      calibrationStatus === "unavailable" &&
-      waitExpiredLoss &&
-      attachedSourceCanCalibrate();
-
-    /**
-     * True when the source that is attached now can calibrate at all: it has a valid
-     * videoStartPts and a valid time base, and the store holds no denial of it (ADR 003, ADR
-     * 063). isRecoverable, recalibrate and syncAnchorWaitExpired read this one rule, so a reload
-     * never starts for a source that a new element cannot calibrate.
-     */
-    const attachedSourceCanCalibrate = (): boolean => {
-      const source = attachedSource;
-      return (
-        source !== null &&
-        source.videoStartPts !== null &&
-        isPtsString(source.videoStartPts) &&
-        isPositiveRational(source.videoTimeBase) &&
-        !precisionDeniedSources.has(getSourceRevisionKey(source))
-      );
-    };
-
     /**
      * Writes a partial state, together with the two fields that follow from it and from the
      * closure (ADR 063):
      *
      * - `canRecalibrate`: a recoverable calibration, a ready element, no decode stall and no
-     *   reload (isRecoverable).
+     *   reload (CalibrationRecovery.isRecoverable).
      * - `isRecalibrating`: the reload of a recalibration is in progress.
      *
      * Each of them goes into the write only when it changes, because syncPresentedFrame writes
      * once for each frame. A write that changes nothing at all is skipped. A calibration that
      * becomes ready also permits one more automatic recalibration of the source (see
-     * automaticRecalibrationSpent). Every change of the closure that these fields read is
+     * CalibrationRecovery.noteReady). Every change of the closure that these fields read is
      * followed by a write.
      */
     const set = (partial: Partial<PlaybackState>): void => {
       const state = get();
       const calibrationStatus = partial.calibrationStatus ?? state.calibrationStatus;
       if (calibrationStatus === "ready") {
-        automaticRecalibrationSpent = null;
+        recovery.noteReady();
       }
       const isReady = partial.isReady ?? state.isReady;
       const decodeStall =
         partial.decodeStall === undefined ? state.decodeStall : partial.decodeStall;
       const reload = navigation.reload();
       const canRecalibrate =
-        isRecoverable(calibrationStatus) &&
+        recovery.isRecoverable(attachedSource, calibrationStatus) &&
         isReady &&
         decodeStall === null &&
         reload === null;
@@ -328,18 +217,6 @@ export function createPlaybackStore(
     };
 
     /**
-     * True when the priming play moved `element` further than the anchor guard permits, and no
-     * frame came (primeFirstFrame). The guard would refuse a first frame from there, so the
-     * calibration cannot take its anchor on this element. syncBrowserTime and
-     * syncAnchorWaitExpired test the same rule.
-     */
-    const primingDrifted = (element: PlaybackMediaElement): boolean =>
-      priming?.element === element &&
-      anchorBaselineTime !== null &&
-      typeof element.currentTime === "number" &&
-      element.currentTime - anchorBaselineTime > ANCHOR_TOLERANCE_SECONDS;
-
-    /**
      * The handoff of a reload to its new element once that element is ready (ADR 039, ADR 063):
      * the attach of an element that already has its metadata, or syncReady. The request of the
      * reload becomes the deferred navigation before the caller publishes `isReady`, and the reload
@@ -381,13 +258,9 @@ export function createPlaybackStore(
      * runs it at `loadedmetadata`, and attach runs it for an element that already has its
      * metadata, because no `loadedmetadata` follows for such an element. In order:
      *
-     * 1. The baseline of the anchor guard and the origin of the browser media timeline. Loaded
-     *    metadata is the first moment the browser reports the true start of that timeline, so
-     *    the position of the element is taken while the anchor is still open and nothing has
-     *    moved the element. No seek can precede this point, because every seek action requires
-     *    isReady, and this routine grants it. An element that stood past the tolerance of the
-     *    anchor guard at its attach already played, so its position is not the start of its
-     *    timeline: it keeps the baseline of the attach, and the guard refuses its first frame.
+     * 1. The baseline of the anchor guard and the origin of the browser media timeline
+     *    (CalibrationAnchor.takeTimelineStart). No seek can precede this point, because every seek
+     *    action requires isReady, and this routine grants it.
      * 2. The known anchor of a MediaSource source (ADR 046): the calibration does not wait for a
      *    first frame.
      * 3. The handoff of a reload (handOffReload), before the write.
@@ -402,18 +275,7 @@ export function createPlaybackStore(
       status: CalibrationStatus,
       fields: Partial<PlaybackState>,
     ): void => {
-      const movedBeforeAttach =
-        attachedStartTime !== null && attachedStartTime > ANCHOR_TOLERANCE_SECONDS;
-      if (
-        calibratedMediaTime === null &&
-        !seekedBeforeCalibration &&
-        !movedBeforeAttach &&
-        typeof element.currentTime === "number" &&
-        Number.isFinite(element.currentTime)
-      ) {
-        anchorBaselineTime = element.currentTime;
-        browserTimelineOriginSeconds = Math.max(0, element.currentTime);
-      }
+      anchor.takeTimelineStart(element);
 
       // ADR 046: the remux windows of a MediaSource source keep the absolute source timestamps,
       // and the page sets `timestampOffset` so that this media time is videoStartPts. The anchor
@@ -421,11 +283,11 @@ export function createPlaybackStore(
       // frame of such a source need not be the frame of videoStartPts: FFmpeg and MSE drop the
       // frames before the first keyframe. The import reads the known anchor of an MP4 from the
       // file (ADR 107, ADR 108).
-      const anchor = knownAnchor(attachedSource);
+      const known = knownAnchor(attachedSource);
       const anchorsNow =
-        anchor !== null && calibratedMediaTime === null && status === "calibrating";
+        known !== null && anchor.mediaTime() === null && status === "calibrating";
       if (anchorsNow) {
-        takeKnownAnchor(anchor);
+        anchor.takeKnown(known);
       }
       const calibrationStatus: CalibrationStatus = anchorsNow ? "ready" : status;
 
@@ -455,91 +317,6 @@ export function createPlaybackStore(
     };
 
     /**
-     * True when a seek before the first frame callback still shows the expected first frame
-     * (ADR 046): an exact seek into that frame, such as the seek over a start gap. The frame
-     * starts at the expected time and lasts one nominal interval. The bounds lie a quarter of an
-     * interval away from the start of the frame and from the start of the next frame, where the
-     * seeks of the store aim, so the rounding of the times never decides. A real frame of a
-     * source on milliseconds can start before its nominal start, so a seek to the next frame
-     * must fall outside. A scrub seek lands on a keyframe, so it shows another frame.
-     *
-     * The check of a native source allows for half a tick only, and its second frame can start one tick
-     * behind the first one, also when the two frame rates of the probe are equal. So only a seek to the
-     * first PTS keeps that check (ADR 107).
-     */
-    const seekShowsExpectedFrame = (entry: SeekEntry): boolean => {
-      if (entry.scrub || expectedFirstFrame === null || attachedSource === null) {
-        return false;
-      }
-      const first = firstPictureSeek(attachedSource);
-      if (first !== null) {
-        return entry.mediaTime === first.mediaTime;
-      }
-      const half = halfFrameSeconds(attachedSource);
-      return (
-        entry.mediaTime > expectedFirstFrame - half / 2 &&
-        entry.mediaTime < expectedFirstFrame + (3 * half) / 2
-      );
-    };
-
-    /**
-     * Skips the check of the first frame when a seek or the repair of a seek goes to another frame
-     * before the first frame callback (movedBeforeFirstFrame).
-     */
-    const noteMoveBeforeFirstFrame = (entry: SeekEntry): void => {
-      if (firstFrameCheckPending && !movedBeforeFirstFrame) {
-        movedBeforeFirstFrame = !seekShowsExpectedFrame(entry);
-      }
-    };
-
-    /** Refuses the first-frame anchor behind a seek that the element got before it. */
-    const noteSeekBeforeAnchor = (): void => {
-      if (calibratedMediaTime === null) {
-        // The element left the baseline of the anchor guard before any anchor, so a later first
-        // callback cannot identify videoStartPts. Defence in depth: while the calibration is
-        // open, no action reaches this line (see seekedBeforeCalibration).
-        seekedBeforeCalibration = true;
-      }
-    };
-
-    /**
-     * Takes the known anchor of a source (knownAnchor): the calibration of ADR 003 with the anchor
-     * at `anchor`, which is also the origin of the browser media timeline.
-     */
-    const takeKnownAnchor = (anchor: number): void => {
-      calibratedMediaTime = anchor;
-      anchorBaselineTime = anchor;
-      browserTimelineOriginSeconds = Math.max(0, anchor);
-      lastPresentedMediaTime = null;
-      lastInferredPts = null;
-    };
-
-    /**
-     * The pending display target to keep when the calibration stops holding, or undefined to
-     * keep the current one (ADR 022).
-     *
-     * While the calibration holds, seekToPts and a nominal step report their display target
-     * from the calibrated first frame, and a step reports the nominal start of its target
-     * frame. Without a calibration, the playhead counts from the start of the timeline, the
-     * axis of the approximate clock. A target that is still pending when the calibration
-     * stops holding therefore moves to that axis: the position of the last accepted request,
-     * measured from the start of the timeline. After play there is no such request; the
-     * target then stays until the next seeked event or frame callback clears it.
-     */
-    const timelineAxisTargetOnCalibrationLoss = (): number | undefined => {
-      const state = get();
-      const accepted = seekQueue.lastAcceptedSeek();
-      if (
-        state.calibrationStatus !== "ready" ||
-        state.seekTargetSeconds === null ||
-        accepted === null
-      ) {
-        return undefined;
-      }
-      return Math.max(0, accepted.mediaTime - browserTimelineOriginSeconds);
-    };
-
-    /**
      * True when a seek keeps the playback running (SeekOptions.keepPlaying): the caller asked for
      * it, the seek is not a scrub seek, the store plays, and the element does not report that it
      * is paused. A scrub seek always pauses, because the picture of a drag samples the pointer
@@ -561,7 +338,7 @@ export function createPlaybackStore(
 
     /** The browser media timeline of the attached element, at the moment of the call. */
     const browserTimeline = (): BrowserTimeline => ({
-      originSeconds: browserTimelineOriginSeconds,
+      originSeconds: anchor.timelineOriginSeconds(),
       durationSeconds: get().runtimeBrowserDurationSeconds,
     });
 
@@ -569,7 +346,7 @@ export function createPlaybackStore(
     const navigationAttachment = (): NavigationAttachment => ({
       source: attachedSource,
       element: attachedElement,
-      calibratedMediaTime,
+      calibratedMediaTime: anchor.mediaTime(),
       timeline: browserTimeline(),
     });
 
@@ -594,7 +371,7 @@ export function createPlaybackStore(
       }
       navigation.beginNavigation();
       playSessionId++;
-      if (priming?.element !== attachedElement) {
+      if (!priming.runsOn(attachedElement)) {
         try {
           attachedElement.pause();
         } catch {
@@ -665,7 +442,7 @@ export function createPlaybackStore(
       seekQueue.dropRequests();
       issuedSeek.forgetRepairLanding();
       navigation.dropWaiting();
-      endPriming(true);
+      priming.end(true);
       pausePlaySession(element);
       navigation.startRecalibration(activeSourceRevisionKey, request);
       set({
@@ -708,30 +485,6 @@ export function createPlaybackStore(
       set({ isPlaying: false });
     };
 
-    /**
-     * Ends the priming play (primeFirstFrame) and gives the element back its rate and the sound
-     * that the user chose. `pause` first pauses the element, so the sound does not come back on a
-     * playing element. Without `pause`, the element plays on, as the playback of the user. Does
-     * nothing when no priming runs.
-     */
-    const endPriming = (pause: boolean): void => {
-      const current = priming;
-      if (current === null) {
-        return;
-      }
-      priming = null;
-      const element = current.element;
-      try {
-        if (pause) {
-          element.pause();
-        }
-        element.playbackRate = current.rate;
-        element.muted = current.readMuted();
-      } catch {
-        // Ignore DOM exception
-      }
-    };
-
     // The stop of a segment playback (segmentStop.ts, ADR 026, ADR 074).
     const {
       applyPlaybackStop,
@@ -745,7 +498,7 @@ export function createPlaybackStore(
       attachment: () => ({
         source: attachedSource,
         element: attachedElement,
-        calibratedMediaTime,
+        calibratedMediaTime: anchor.mediaTime(),
       }),
       pauseElement,
       stepToFrameIndex: (frameIndex, state, source, element, fps) =>
@@ -767,12 +520,14 @@ export function createPlaybackStore(
       repairGeometry: () => ({
         source: attachedSource,
         calibratedOrigin:
-          get().calibrationStatus === "ready" ? calibratedMediaTime : null,
+          get().calibrationStatus === "ready" ? anchor.mediaTime() : null,
         frameTable,
       }),
       forgetStopConfirmation,
-      noteMoveBeforeFirstFrame,
-      noteSeekBeforeAnchor,
+      noteMoveBeforeFirstFrame: (entry) => {
+        firstFrameCheck.noteMove(attachedSource, entry);
+      },
+      noteSeekBeforeAnchor: anchor.noteSeek,
     });
 
     // The requests, of which the element gets one at a time (seekQueue.ts, ADR 022).
@@ -785,6 +540,12 @@ export function createPlaybackStore(
       scrubBurst,
     });
 
+    // The muted play to the first frame (firstFramePriming.ts, ADR 003).
+    const priming = createFirstFramePriming({
+      notePlay: seekQueue.notePlay,
+      isPastBaseline: anchor.isPastBaseline,
+    });
+
     // The frame step of seekNominal and seekToFrameIndex (frameStep.ts, ADR 022). The type is
     // written out, because the stop of a segment playback calls the step, and the step uses the
     // seeks, which use that stop: TypeScript cannot infer a type in that circle.
@@ -792,7 +553,7 @@ export function createPlaybackStore(
       get,
       set,
       attachment: () => ({
-        calibratedMediaTime,
+        calibratedMediaTime: anchor.mediaTime(),
         timeline: browserTimeline(),
         frameTable,
       }),
@@ -811,111 +572,35 @@ export function createPlaybackStore(
       seekQueue,
     });
 
+    // The frame callbacks, and the end of the calibration (framePresentation.ts, ADR 003).
+    const framePresentation = createFramePresentation({
+      get,
+      set,
+      attachment: () => ({ source: attachedSource, frameTable }),
+      anchor,
+      firstFrameCheck,
+      recovery,
+      seekQueue,
+      repairedPosition: issuedSeek.repairedPosition,
+      runDeferredNavigation,
+      applyPlaybackStop,
+    });
+
     /**
-     * True when `frame`, a frame that RVFC reported, holds the position of the element, on a
-     * calibrated source (ADR 022). syncSeeked reads it in the "ready" state, for presentedFrame,
-     * and, when that is null, for the last frame that a frame callback confirmed. The HTML
-     * specification does not order the frame callback of a seek against the end of the seek, so
-     * the only callback of a paused seek can run while the element still reports `seeking`. That
-     * callback sets presentedFrame and keeps the display target, and a paused element may present
-     * no later frame to clear it. A seek that lands on the frame on screen may bring no callback
-     * at all, and every seek sets presentedFrame to null.
-     *
-     * The test reads the position, not the order of the callbacks. After the seek the browser
-     * shows the frame that holds the position, so a frame that holds it is the frame on screen,
-     * whether its callback came from this seek or from an earlier one. A late callback of a frame
-     * from before the seek therefore counts only when the seek landed on that same frame, and
-     * then no later callback may come. syncSeeked applies the same test to the last frame that a
-     * callback confirmed when presentedFrame is null, and a frame that passes becomes
-     * presentedFrame again. Each wrong result below then also enables the edit actions on a frame
-     * that is not on screen, until the callback of the frame on screen arrives.
-     *
-     * The times carry the rounding of the web view (SEEKED_FRAME_TOLERANCE_SECONDS). The result
-     * is false when one tick of the video time base is not longer than twice the tolerance: a
-     * frame one tick before or after the position is then within the rounding, and a seek to the
-     * last tick before a frame, as the seek back of a segment playback to `outPts - 1` makes
-     * (ADR 026), would take the late callback of that frame. Otherwise the frame must not start
-     * after the position by more than the tolerance, so a frame one tick or more after the
-     * position does not count. The last frame of the file, when the frame table knows it
-     * (isLastFrame), then holds the position, because no frame follows it. For every other frame:
-     *
-     * - On the frame grid, the ADR 028 index of the frame is the index of the position, by the
-     *   rule of the frame step (stepToFrame), with the tolerance added to the position for its
-     *   rounding. A real frame start lies less than one tick from its nominal start, and less
-     *   than the margin before it, so the index of the position is never below the index of the
-     *   frame that holds it, and an earlier frame has a lower index. The middle target of a step
-     *   and the stored PTS of a boundary both have the index of their frame. Seconds alone cannot
-     *   tell this: a container that rounds each PTS can start the next frame less than one
-     *   interval after a frame start, so the late callback of the frame before a stored PTS would
-     *   count.
-     *
-     *   The last frame of the extent in ticks also holds the positions of the next index, the
-     *   index of the end of the extent. Three seeks land on that index or on the next one and show
-     *   that frame: a step that the end position clamped, Go to Out on an Out at the end of the
-     *   extent, and a click at the right end of the ruler. When the last frame is shorter than an
-     *   interval, the end position has the index of the last frame itself, and the equality above
-     *   holds. A position of a later index does not count: the extent can
-     *   leave out frames of the source (isLastFrameOnScreen), and a seek past the extent can show
-     *   one of them. Such a frame in the index after the extent is the one case left where the
-     *   late callback of the last frame of the extent clears the target, or where that frame is
-     *   restored as the last confirmed frame, on a frame that is not on screen. The callback of
-     *   the frame that the seek shows then comes, because it is another frame, and it corrects
-     *   presentedFrame.
-     * - Off the grid no frame boundary is known, and a frame can be shorter than the nominal
-     *   interval: at a variable rate, and on a coarse time base, where two frames can start one
-     *   tick apart. Every frame starts on a tick of the video time base, and no two frames start
-     *   less than one tick apart, so the frame holds the position when it starts less than one
-     *   tick minus the tolerance before it. A seek to the PTS of a frame lands on its start, and
-     *   the late callback of the frame before it lies one tick or more before that position. A
-     *   step and End off the grid land later in their frame, so their target stays until the
-     *   next frame, as before.
-     *
-     * Without a nominal rate the result is false, as before.
+     * Forgets the attachment and what the store knows of it, for a detach and a reset. It touches no
+     * element and publishes nothing. The caller ends the element first, decides about the reload of
+     * the source (navigationRequests.ts), and then writes its own fields.
      */
-    const presentedFrameHoldsPosition = (
-      state: PlaybackState,
-      frame: PresentedFrame | null,
-      source: PlaybackSource,
-      position: number,
-    ): boolean => {
-      const origin = calibratedMediaTime;
-      const fps = getNominalFrameRate(source);
-      const tolerance = SEEKED_FRAME_TOLERANCE_SECONDS;
-      const tickSeconds = source.videoTimeBase.n / source.videoTimeBase.d;
-      if (
-        frame === null ||
-        origin === null ||
-        fps === null ||
-        state.calibrationStatus !== "ready" ||
-        typeof position !== "number" ||
-        !Number.isFinite(position) ||
-        !(tickSeconds > 2 * tolerance) ||
-        frame.mediaTime > position + tolerance
-      ) {
-        return false;
-      }
-      if (isLastFrame(frameTable, frame.mediaTime, tolerance)) {
-        return true;
-      }
-      if (!hasExactFrameGrid(source)) {
-        return position - frame.mediaTime < tickSeconds - tolerance;
-      }
-      const frameIndex = stopFrameIndexOfPts(source, fps, frame.inferredSourcePts);
-      if (frameIndex < 0) {
-        return false;
-      }
-      const marginSeconds = frameBoundaryMarginSeconds(fps, source.videoTimeBase);
-      const positionIndex = Math.floor(
-        ((position - origin + marginSeconds + tolerance) * fps.n) / fps.d,
-      );
-      if (positionIndex === frameIndex) {
-        return true;
-      }
-      // The last frame of the extent, and a position of the index after it only.
-      return (
-        positionIndex === frameIndex + 1 &&
-        frameIndex === extentLastFrameIndex(source, fps)
-      );
+    const forgetAttachment = (): void => {
+      navigation.noteAttachmentChange();
+      attachedSource = null;
+      attachedElement = null;
+      activeSourceRevisionKey = null;
+      frameTable = null;
+      anchor.forget();
+      firstFrameCheck.forget();
+      seekQueue.dropRequests();
+      recovery.detachSource();
     };
 
     return {
@@ -951,21 +636,11 @@ export function createPlaybackStore(
           return;
         }
 
-        let hasValidTimeBase = true;
-        try {
-          assertPositiveTimeBase(source.videoTimeBase);
-        } catch {
-          hasValidTimeBase = false;
-        }
-
         const newIdentity = getSourceRevisionKey(source);
-        const isPrecisionDenied = precisionDeniedSources.has(newIdentity);
-        const hasValidStartPts =
-          source.videoStartPts !== null && isPtsString(source.videoStartPts);
-        const initialCalibrationStatus: CalibrationStatus =
-          hasValidStartPts && hasValidTimeBase && !isPrecisionDenied
-            ? "calibrating"
-            : "unavailable";
+        const canCalibrate = recovery.canCalibrate(source);
+        const initialCalibrationStatus: CalibrationStatus = canCalibrate
+          ? "calibrating"
+          : "unavailable";
 
         const isElementReady =
           typeof element.readyState === "number" &&
@@ -989,7 +664,7 @@ export function createPlaybackStore(
         }
 
         // The priming belongs to the attachment that this attach replaces.
-        endPriming(true);
+        priming.end(true);
         if (attachedElement !== null && attachedElement !== element) {
           try {
             attachedElement.pause();
@@ -1007,41 +682,13 @@ export function createPlaybackStore(
         frameTable = null;
         issuedSeek.forget();
         seekQueue.forgetElement();
-        calibratedMediaTime = null;
-        lastPresentedMediaTime = null;
-        lastInferredPts = null;
-        // Record where the element stands, so the first RVFC callback can be checked against it.
-        // The application reaches attach from the ref callback of a node React has just created,
-        // which reports readyState 0, so the guard must have a baseline for that element too.
-        const startTime =
-          typeof element.currentTime === "number" &&
-          Number.isFinite(element.currentTime)
-            ? element.currentTime
-            : null;
-        attachedStartTime = startTime;
-        anchorBaselineTime = startTime;
-        // The position an element holds before its metadata loads does not report the start of
-        // the media timeline, so the origin waits for syncReady.
-        browserTimelineOriginSeconds = 0;
-        seekedBeforeCalibration = false;
-        // A native source starts with the picture of its known anchor. The first remux window of a
-        // MediaSource source names its first frame later (syncExpectedFirstFrame).
-        expectedFirstFrame = source.mediaSource === true ? null : knownAnchor(source);
-        // The player of an audio source knows its position, so its first report needs no check.
-        firstFrameCheckPending =
-          source.audioOnly !== true && knownAnchor(source) !== null;
-        movedBeforeFirstFrame = false;
-        playedBeforeFirstFrame = false;
+        // The guard of the anchor starts from the position that the element holds now, also for an
+        // element with no metadata. Its timeline starts at becomeReady.
+        anchor.attachElement(element);
+        firstFrameCheck.attachSource(source);
         seekQueue.dropRequests();
         scrubBurst.forget();
-        // A new attachment has no loss of its own yet. An attach that starts unavailable has no
-        // valid start, no valid time base, or a denied source, and none of those is recoverable.
-        waitExpiredLoss = false;
-        // A different source gets its own automatic recalibration (ADR 063). The new element of
-        // a reload of the same source does not.
-        if (automaticRecalibrationSpent !== newIdentity) {
-          automaticRecalibrationSpent = null;
-        }
+        recovery.attachSource(source);
         // A deferred navigation goes with the attachment before. The new element of a reload
         // after a decode stall or of a recalibration keeps the request of the reload and its
         // display target, and the request waits for the metadata of the element (syncReady).
@@ -1091,30 +738,13 @@ export function createPlaybackStore(
 
         scrubCue.stop();
         scrubBurst.forget();
-        endPriming(true);
+        priming.end(true);
 
         pausePlaySession(attachedElement);
-        navigation.noteAttachmentChange();
-        attachedSource = null;
-        attachedElement = null;
-        frameTable = null;
         forgetStopConfirmation();
         issuedSeek.forget();
         seekQueue.forgetElement();
-        activeSourceRevisionKey = null;
-        calibratedMediaTime = null;
-        lastPresentedMediaTime = null;
-        lastInferredPts = null;
-        attachedStartTime = null;
-        anchorBaselineTime = null;
-        browserTimelineOriginSeconds = 0;
-        seekedBeforeCalibration = false;
-        expectedFirstFrame = null;
-        firstFrameCheckPending = false;
-        movedBeforeFirstFrame = false;
-        playedBeforeFirstFrame = false;
-        seekQueue.dropRequests();
-        waitExpiredLoss = false;
+        forgetAttachment();
         // A deferred navigation goes. The reload of this source stays with its display target
         // for the next attach of the same source (detachElement).
         const keepsReload = navigation.detachElement(currentIdentity);
@@ -1193,40 +823,13 @@ export function createPlaybackStore(
         // Only the open first-frame anchor of a native source waits for a frame. A seek before the
         // anchor and a known anchor (ADR 046) each leave nothing to show.
         if (
-          priming !== null ||
           state.calibrationStatus !== "calibrating" ||
-          calibratedMediaTime !== null ||
-          seekedBeforeCalibration ||
-          knownAnchor(attachedSource) !== null ||
-          typeof element.muted !== "boolean" ||
-          typeof element.playbackRate !== "number"
+          !anchor.awaitsFirstFrame() ||
+          knownAnchor(attachedSource) !== null
         ) {
           return;
         }
-
-        const record = { element, rate: element.playbackRate, readMuted };
-        priming = record;
-        let result: Promise<void> | void;
-        try {
-          // Muted before the play: a muted play needs no user activation, and the start of the
-          // source is not heard.
-          element.muted = true;
-          element.playbackRate = FIRST_FRAME_PRIMING_RATE;
-          seekQueue.notePlay();
-          result = element.play();
-        } catch {
-          endPriming(true);
-          return;
-        }
-        if (result && typeof result.then === "function") {
-          result.catch(() => {
-            // A play that fails shows no frame. The pause that ends the priming at its first
-            // frame also rejects the play, and then a newer priming may run.
-            if (priming === record) {
-              endPriming(true);
-            }
-          });
-        }
+        priming.start(element, readMuted);
       },
 
       syncUnready: (sourceRevisionKey: string, element: PlaybackMediaElement) => {
@@ -1250,7 +853,7 @@ export function createPlaybackStore(
         // A deferred navigation needs a ready element to run on, and so does the request of a
         // reload.
         navigation.clear();
-        endPriming(true);
+        priming.end(true);
         pausePlaySession(attachedElement);
 
         set({
@@ -1291,7 +894,7 @@ export function createPlaybackStore(
         scrubBurst.forget();
         seekQueue.dropRequests();
         navigation.clear();
-        endPriming(true);
+        priming.end(true);
         pausePlaySession(element);
 
         // The position where the element stopped, on the axis of the approximate clock, which
@@ -1302,7 +905,7 @@ export function createPlaybackStore(
         const time = step?.mediaTime ?? element.currentTime;
         const atSeconds =
           typeof time === "number" && Number.isFinite(time) && time >= 0
-            ? Math.max(0, time - browserTimelineOriginSeconds)
+            ? Math.max(0, time - anchor.timelineOriginSeconds())
             : (get().approximateBrowserTimeSeconds ?? 0);
 
         set({
@@ -1336,7 +939,7 @@ export function createPlaybackStore(
         // flag that a write has not refreshed yet cannot start a reload (ADR 063).
         if (
           !state.canRecalibrate ||
-          !isRecoverable(state.calibrationStatus) ||
+          !recovery.isRecoverable(attachedSource, state.calibrationStatus) ||
           !state.isReady ||
           state.decodeStall !== null ||
           activeSourceRevisionKey === null ||
@@ -1422,34 +1025,23 @@ export function createPlaybackStore(
         // late, so the calibration becomes unavailable as syncBrowserTime makes it, with no
         // recalibration and no use of the allowance (ADR 063). A source that the same element
         // attached again with metadata that cannot calibrate, such as no valid start PTS, takes
-        // the same path: a new element would give nothing (attachedSourceCanCalibrate).
-        if (primingDrifted(element) || !attachedSourceCanCalibrate()) {
+        // the same path: a new element would give nothing (CalibrationRecovery.canCalibrate).
+        if (priming.hasDrifted(element) || !recovery.canCalibrate(attachedSource)) {
           get().syncPresentationUnavailable(sourceRevisionKey, element);
           return;
         }
-        if (automaticRecalibrationSpent !== sourceRevisionKey) {
+        if (recovery.takeAutomatic(attachedSource)) {
           // The first wait that runs out for the source loads a new element, and the deferred
           // navigation goes with it, with its seek and its steps (ADR 063). The allowance goes
           // in the same step. The request is an exact seek (exactNavigation).
-          automaticRecalibrationSpent = sourceRevisionKey;
           startRecalibration(exactNavigation(entry), state.seekTargetSeconds);
           return;
         }
         // The source has no automatic recalibration left. The element showed no frame, and
         // nothing else is known, so the cause is recoverable: the user can start a recalibration
         // (canRecalibrate). The deferred navigation runs on the approximate path.
-        endPriming(true);
-        calibratedMediaTime = null;
-        lastPresentedMediaTime = null;
-        lastInferredPts = null;
-        waitExpiredLoss = true;
-        set({
-          calibrationStatus: "unavailable",
-          presentedFrame: null,
-          hasDeferredNavigation: false,
-          playbackStop: null,
-        });
-        runDeferredNavigation();
+        priming.end(true);
+        framePresentation.loseCalibration(true);
       },
 
       togglePlayback: () => {
@@ -1476,14 +1068,12 @@ export function createPlaybackStore(
         // A play during the priming play keeps the element playing. It becomes the playback of
         // the user, with the normal rate and the sound that the user chose, and its first frames
         // can take the anchor as before (primeFirstFrame).
-        endPriming(false);
+        priming.end(false);
 
         // A playing element reports to its frame callback only the latest frame since the last
         // callback, so the first callback can name a later frame than the expected first frame
         // (ADR 046).
-        if (firstFrameCheckPending) {
-          playedBeforeFirstFrame = true;
-        }
+        firstFrameCheck.notePlay();
 
         // A pending seek starts at once, so the playback starts at its target (ADR 022).
         if (!seekQueue.flushSeekForPlay(attachedSource, attachedElement)) {
@@ -1582,7 +1172,7 @@ export function createPlaybackStore(
       pause: () => {
         // Space, the pause button and a second Play Segment end a segment playback (ADR 026).
         dropPlaybackStop();
-        endPriming(true);
+        priming.end(true);
         pauseElement();
       },
 
@@ -1645,7 +1235,7 @@ export function createPlaybackStore(
           !state.isReady ||
           isElementGone() ||
           state.calibrationStatus !== "ready" ||
-          calibratedMediaTime === null ||
+          anchor.mediaTime() === null ||
           !canPlaySegment(attachedSource, inPts, outPts)
         ) {
           return;
@@ -1692,7 +1282,7 @@ export function createPlaybackStore(
           navigation.dropRequests();
           playSessionId++;
           // The priming play goes on to its first frame, which pauses it, as in deferNavigation.
-          if (priming === null || priming.element !== attachedElement) {
+          if (!priming.runsOn(attachedElement)) {
             try {
               attachedElement?.pause();
             } catch {
@@ -1723,7 +1313,7 @@ export function createPlaybackStore(
           attachedSource.videoStartPts === null ||
           (!deferring &&
             !retired &&
-            (state.calibrationStatus !== "ready" || calibratedMediaTime === null))
+            (state.calibrationStatus !== "ready" || anchor.mediaTime() === null))
         ) {
           failSeek();
           return;
@@ -1776,6 +1366,8 @@ export function createPlaybackStore(
         }
         dropWaitingNavigation();
 
+        // Read after the write above, whose listener can change the anchor.
+        const calibratedMediaTime = anchor.mediaTime();
         const tickStart =
           calibratedMediaTime === null
             ? null
@@ -2114,7 +1706,7 @@ export function createPlaybackStore(
         // Do not update the approximate clock optimistically after assigning currentTime, for
         // the same reason the inferred PTS waits for RVFC: the element's own `seeked` event
         // reports the position it reached.
-        const seekTargetSeconds = Math.max(0, target - browserTimelineOriginSeconds);
+        const seekTargetSeconds = Math.max(0, target - anchor.timelineOriginSeconds());
         set({
           isPlaying: keepsPlaying,
           error: null,
@@ -2152,7 +1744,7 @@ export function createPlaybackStore(
         // The priming play has shown its first frame (primeFirstFrame). The element pauses on
         // that frame before the anchor below takes it, so a navigation that the anchor runs
         // finds a paused element and does not keep it playing.
-        endPriming(true);
+        priming.end(true);
 
         // A scrub seek (fastSeek) lands on a keyframe rather than the target frame.
         // Clearing seekTargetSeconds when it settles would jump the playhead and timecode
@@ -2161,240 +1753,19 @@ export function createPlaybackStore(
         // pendingSeek also returns, as it does a queued one (ADR 022). The target is
         // then cleared when the exact seek at release settles. Failure and reset paths
         // still clear it unconditionally.
+        //
+        // The end of the priming reads the mute preference, and that read can replace the
+        // attached element and seek the new one. The display target then belongs to the new
+        // element, so this reads the element that is attached now, not the one of the callback.
         const settled =
           attachedElement.seeking !== true && seekQueue.pendingSeek() === null;
-
-        // Write the unavailable state only when it is not already the state, or when
-        // clearing a non-null seek target once settled (ADR 022). RVFC fires for every
-        // presented frame, and an unchanged partial still allocates a state and notifies everyone.
-        //
-        // `evidence` is true when the callback gave evidence against the mapping of the source,
-        // or the source cannot calibrate. The calibration is then not recoverable, so
-        // canRecalibrate goes false, also when the state was already unavailable (ADR 063).
-        const markUnavailable = (evidence: boolean) => {
-          if (evidence) {
-            waitExpiredLoss = false;
-          }
-          const state = get();
-          const shouldClearTarget = settled && state.seekTargetSeconds !== null;
-          // A target that stays pending moves to the axis of the approximate clock. The write
-          // happens only on the change from ready, which the first test below already covers.
-          const retarget = settled ? undefined : timelineAxisTargetOnCalibrationLoss();
-          if (
-            state.calibrationStatus !== "unavailable" ||
-            state.presentedFrame !== null ||
-            shouldClearTarget ||
-            (evidence && state.canRecalibrate)
-          ) {
-            set({
-              calibrationStatus: "unavailable",
-              presentedFrame: null,
-              // The flag is true only while calibrating. runDeferredNavigation below reads the
-              // request itself, not this flag.
-              hasDeferredNavigation: false,
-              // Without the calibration no presented frame names the last frame of a segment,
-              // so a segment playback goes on as a normal playback (ADR 026).
-              playbackStop: null,
-              ...(settled
-                ? { seekTargetSeconds: null }
-                : retarget !== undefined
-                  ? { seekTargetSeconds: retarget }
-                  : {}),
-            });
-          }
-          // A navigation deferred while the anchor was open now runs on the approximate path.
-          runDeferredNavigation();
-        };
-
-        if (
-          typeof mediaTime !== "number" ||
-          !Number.isFinite(mediaTime) ||
-          mediaTime < 0
-        ) {
-          // An RVFC callback that reports no usable mediaTime is a property of the source,
-          // so the denial holds for every later attachment of it (ADR 003).
-          precisionDeniedSources.add(sourceRevisionKey);
-          calibratedMediaTime = null;
-          lastPresentedMediaTime = null;
-          lastInferredPts = null;
-          markUnavailable(true);
-          return;
-        }
-
-        // If source does not have videoStartPts, precision is unavailable
-        if (
-          attachedSource.videoStartPts === null ||
-          !isPtsString(attachedSource.videoStartPts) ||
-          get().calibrationStatus === "unavailable"
-        ) {
-          // An attach with no valid start already made the calibration final. An unavailable
-          // state keeps the kind of its cause.
-          markUnavailable(false);
-          return;
-        }
-
-        // A source with a known anchor (ADR 046, ADR 107) takes it at the first callback too, if that
-        // callback comes before the metadata granted it, and then infers this frame as every
-        // later one.
-        const anchor = knownAnchor(attachedSource);
-        if (anchor !== null && calibratedMediaTime === null) {
-          takeKnownAnchor(anchor);
-          if (get().calibrationStatus === "calibrating") {
-            set({ calibrationStatus: "ready", hasDeferredNavigation: false });
-            runDeferredNavigation();
-          }
-        }
-
-        // The self-check of a known anchor: the first frame callback reports the frame that the
-        // first window presents first, whose media time the page read from its first moof. In a
-        // native source it reports the picture of the anchor (primeFirstFrame). A play, or a seek to
-        // another frame, before that callback can make it name another time, and the check is then
-        // skipped (playedBeforeFirstFrame, movedBeforeFirstFrame).
-        if (anchor !== null && firstFrameCheckPending) {
-          firstFrameCheckPending = false;
-          if (
-            !movedBeforeFirstFrame &&
-            !playedBeforeFirstFrame &&
-            expectedFirstFrame !== null &&
-            Math.abs(mediaTime - expectedFirstFrame) >
-              firstFrameToleranceSeconds(attachedSource)
-          ) {
-            // The calibration becomes unavailable for this attachment only. A reload after a
-            // decode stall checks the first frame of its new element again. The mismatch is
-            // evidence against the mapping, so no recalibration follows it (ADR 063).
-            console.warn(
-              `preview: the first frame shows at media time ${mediaTime}, not at the expected ${expectedFirstFrame}; the calibration is unavailable for this element`,
-            );
-            calibratedMediaTime = null;
-            lastPresentedMediaTime = null;
-            lastInferredPts = null;
-            markUnavailable(true);
-            return;
-          }
-          // Behind a play that starts during the first seek, WebKit can report the position of the
-          // clock of a native source in place of a frame (ADR 107). So this callback gives no PTS. The
-          // next one names its frame.
-          if (playedBeforeFirstFrame && attachedSource.mediaSource !== true) {
-            if (settled && get().seekTargetSeconds !== null) {
-              set({ seekTargetSeconds: null });
-            }
-            return;
-          }
-        }
-
-        const isFirstCallback = calibratedMediaTime === null;
-
-        if (isFirstCallback) {
-          // ADR 003 step 4 anchors videoStartPts on the first frame the element presents after it
-          // loads at the beginning of the source. An element that already played and was attached
-          // again presents another frame first, and binding videoStartPts to that frame offsets
-          // every later inferred PTS. Refuse the anchor and fall back to the approximate clock.
-          //
-          // The element can also leave the start before the first callback arrives. The ruler
-          // and the step keys act as soon as metadata loads, which is before the anchor. The
-          // store defers their seeks until the anchor is taken (deferNavigation), so they
-          // leave the element where it is. A seek that still reaches the element before the
-          // anchor is recorded, because the browser moves currentTime on its own when metadata
-          // loads and a position alone cannot separate the two.
-          const hasMovedBeforeAttach =
-            attachedStartTime !== null && attachedStartTime > ANCHOR_TOLERANCE_SECONDS;
-          const hasMovedAfterAttach =
-            anchorBaselineTime !== null &&
-            Math.abs(mediaTime - anchorBaselineTime) > ANCHOR_TOLERANCE_SECONDS;
-
-          // A refused first callback is evidence that the first callback can come late on this
-          // source, so no recalibration follows it (ADR 063).
-          if (hasMovedBeforeAttach || hasMovedAfterAttach || seekedBeforeCalibration) {
-            markUnavailable(true);
-            return;
-          }
-
-          // First presented frame establishes calibration anchor
-          calibratedMediaTime = mediaTime;
-          const initialPts = attachedSource.videoStartPts;
-          lastInferredPts = initialPts;
-          lastPresentedMediaTime = mediaTime;
-
-          set({
-            calibrationStatus: "ready",
-            presentedFrame: { mediaTime, inferredSourcePts: initialPts },
-            hasDeferredNavigation: false,
-            ...(settled ? { seekTargetSeconds: null } : {}),
-          });
-          // A navigation deferred while the anchor was open now runs on the calibrated path.
-          runDeferredNavigation();
-          return;
-        }
-
-        // Subsequent frame presentation
-        if (get().calibrationStatus !== "ready") {
-          if (settled && get().seekTargetSeconds !== null) {
-            set({ seekTargetSeconds: null });
-          }
-          return;
-        }
-
-        const calibrationAnchor = calibratedMediaTime;
-        if (calibrationAnchor === null) {
-          markUnavailable(true);
-          return;
-        }
-
-        const inferredPts = mediaTimeToPts(
+        framePresentation.presentFrame(
+          sourceRevisionKey,
+          attachedSource,
+          element,
           mediaTime,
-          calibrationAnchor,
-          attachedSource.videoStartPts,
-          attachedSource.videoTimeBase,
+          settled,
         );
-
-        if (inferredPts === null) {
-          // The mapping of this source cannot be converted safely, which no later attachment
-          // of the same file changes (ADR 003).
-          precisionDeniedSources.add(sourceRevisionKey);
-          markUnavailable(true);
-          return;
-        }
-
-        // Detect duplicate inferred PTS on a distinct presented frame. Two callbacks that are not
-        // further apart than the tolerance are not distinct frames for this rule: WebKit can
-        // report one frame two times with two values after a seek that ends while the element
-        // plays (ADR 083).
-        const isDistinctPresentation =
-          lastPresentedMediaTime !== null &&
-          Math.abs(mediaTime - lastPresentedMediaTime) >
-            SAME_PRESENTATION_TOLERANCE_SECONDS;
-
-        if (isDistinctPresentation && inferredPts === lastInferredPts) {
-          // Distinct RVFC presented frames inferred the same source PTS -> disable precision.
-          // ADR 003 disables it for that source, so record it against the source revision key.
-          precisionDeniedSources.add(sourceRevisionKey);
-          markUnavailable(true);
-          return;
-        }
-
-        lastPresentedMediaTime = mediaTime;
-        lastInferredPts = inferredPts;
-
-        // The last frame of a playback can come while the seek behind that playback waits
-        // (waitsToSettle, ADR 108). The element is about to leave this frame, so no edit action may
-        // read it. The two lines above keep it for a seek that lands on it: that seek may bring no
-        // callback, and syncSeeked then restores the frame.
-        if (seekQueue.isSettling(element)) {
-          return;
-        }
-
-        set({
-          presentedFrame: { mediaTime, inferredSourcePts: inferredPts },
-          ...(settled ? { seekTargetSeconds: null } : {}),
-        });
-
-        // A frame that arrives while a seek runs or waits can come from before that seek, such as
-        // the seek to the In of a segment playback, so only a settled frame meets the stop. Its
-        // media time and the position of the element are on the same timeline, so the stop
-        // compares them as they are (ADR 074).
-        if (settled) {
-          applyPlaybackStop(inferredPts, mediaTime);
-        }
       },
 
       syncStopReached: (sourceRevisionKey: string, element: PlaybackMediaElement) => {
@@ -2414,14 +1785,15 @@ export function createPlaybackStore(
           if (get().playbackStop !== stop) {
             return false;
           }
+          const lastFrame = anchor.lastFrame();
           const stopped: PlaybackStop | null =
-            lastInferredPts === null
+            lastFrame === null
               ? null
               : {
                   phase: "stopped",
                   inPts: stop.inPts,
                   outPts: stop.outPts,
-                  restPts: lastInferredPts,
+                  restPts: lastFrame.inferredSourcePts,
                   // The player never passes the Out, so no frame needs a seek back.
                   windowEndSeconds: null,
                 };
@@ -2446,26 +1818,11 @@ export function createPlaybackStore(
         }
 
         // No frame callback will take the anchor, so the priming play has nothing to wait for.
-        endPriming(true);
+        priming.end(true);
         // The web view has no frame callbacks, the first frame of a MediaSource source did not
         // match its first window, the priming play moved too far with no frame, or the timestamps
         // of the source decrease: a new element gives nothing safe (ADR 063).
-        waitExpiredLoss = false;
-        // Read before the status changes: a pending target moves to the axis of the approximate
-        // clock only when the calibration held until now.
-        const retarget = timelineAxisTargetOnCalibrationLoss();
-        calibratedMediaTime = null;
-        lastPresentedMediaTime = null;
-        lastInferredPts = null;
-        set({
-          calibrationStatus: "unavailable",
-          presentedFrame: null,
-          hasDeferredNavigation: false,
-          playbackStop: null,
-          ...(retarget !== undefined ? { seekTargetSeconds: retarget } : {}),
-        });
-        // A navigation deferred while the anchor was open now runs on the approximate path.
-        runDeferredNavigation();
+        framePresentation.loseCalibration(false);
       },
 
       syncExpectedFirstFrame: (
@@ -2482,11 +1839,7 @@ export function createPlaybackStore(
         ) {
           return;
         }
-        // Only the first window names the first frame. A later call, after the first frame
-        // callback or after a seek, has nothing to check.
-        if (firstFrameCheckPending && expectedFirstFrame === null) {
-          expectedFirstFrame = mediaTime;
-        }
+        firstFrameCheck.expectFrame(mediaTime);
       },
 
       denySourcePrecision: (
@@ -2503,8 +1856,8 @@ export function createPlaybackStore(
         }
         // The denial is a property of the source, so it holds for every later attachment of it
         // (ADR 003).
-        precisionDeniedSources.add(sourceRevisionKey);
-        firstFrameCheckPending = false;
+        recovery.deny(sourceRevisionKey);
+        firstFrameCheck.cancel();
         get().syncPresentationUnavailable(sourceRevisionKey, element);
       },
 
@@ -2649,7 +2002,7 @@ export function createPlaybackStore(
         // origin is 0 until metadata loads, which leaves the raw position unchanged.
         const next =
           typeof time === "number" && Number.isFinite(time) && time >= 0
-            ? Math.max(0, time - browserTimelineOriginSeconds)
+            ? Math.max(0, time - anchor.timelineOriginSeconds())
             : null;
         // `timeupdate` fires while the element is paused on some browsers, so an identical
         // write would notify every subscriber for nothing.
@@ -2661,7 +2014,7 @@ export function createPlaybackStore(
         // priming stops and the calibration becomes unavailable for this attachment. That is
         // evidence that the first callback can come late, so no recalibration follows it (ADR
         // 063).
-        if (primingDrifted(element)) {
+        if (priming.hasDrifted(element)) {
           get().syncPresentationUnavailable(sourceRevisionKey, element);
           return;
         }
@@ -2734,59 +2087,7 @@ export function createPlaybackStore(
           // The seek settled. A scrub seek keeps the display target because fastSeek lands on a
           // keyframe (ADR 022). A deferred navigation has not reached the element, so no seeked
           // event answers it, and its target stays until it runs.
-          //
-          // In non-ready calibration states, seeked clears the target. In the ready state the
-          // frame callback clears it, because a callback for an intermediate frame of a queued
-          // seek can still arrive, and a cleared target would move the playhead back. When the
-          // callback of the seek ran while the element still reported seeking, it kept the
-          // target, and a paused element may present no later frame. seeked then clears the
-          // target when the frame that the callback reported holds the position that the seek
-          // reached (presentedFrameHoldsPosition). A frame from before the seek that lies
-          // elsewhere keeps it, and the callback of the frame of the seek clears it later.
-          const state = get();
-          if (
-            state.calibrationStatus !== "ready" ||
-            presentedFrameHoldsPosition(
-              state,
-              state.presentedFrame,
-              attachedSource,
-              issuedSeek.repairedPosition(element),
-            )
-          ) {
-            set({ seekTargetSeconds: null });
-          } else if (
-            state.presentedFrame === null &&
-            !state.isPlaying &&
-            element.paused !== false &&
-            lastPresentedMediaTime !== null &&
-            lastInferredPts !== null
-          ) {
-            // A paused seek that lands on the frame on screen may bring no frame callback, and
-            // the seek set presentedFrame to null, so the edit actions would stay disabled until
-            // the next seek. The last frame that a frame callback confirmed is restored when it
-            // holds the position that the seek reached, by the same rule. After the seek the
-            // browser shows the frame that holds the position, so that frame is the frame on
-            // screen. Its PTS was inferred from its mediaTime when its callback ran, and nothing
-            // here infers a PTS from currentTime (ADR 003). The bookkeeping of the distinct
-            // frames is not touched: a later callback of the same frame repeats its mediaTime and
-            // is not a distinct frame. Neither the store nor the element may report playback:
-            // during playback the frame on screen moves on, and the callbacks of the playback
-            // report it.
-            const lastFrame: PresentedFrame = {
-              mediaTime: lastPresentedMediaTime,
-              inferredSourcePts: lastInferredPts,
-            };
-            if (
-              presentedFrameHoldsPosition(
-                state,
-                lastFrame,
-                attachedSource,
-                issuedSeek.repairedPosition(element),
-              )
-            ) {
-              set({ presentedFrame: lastFrame, seekTargetSeconds: null });
-            }
-          }
+          framePresentation.settleSeekTarget(element);
         }
       },
 
@@ -2807,7 +2108,7 @@ export function createPlaybackStore(
 
         // The `play` event of the priming play is not a playback of the user (primeFirstFrame).
         // It keeps the deferred navigation, and the play button stays at Play.
-        if (priming?.element === element) {
+        if (priming.runsOn(element)) {
           return;
         }
 
@@ -2820,9 +2121,7 @@ export function createPlaybackStore(
 
         // A play that the store did not start, such as from a media key, can also make the first
         // frame callback name a later frame (ADR 046).
-        if (firstFrameCheckPending) {
-          playedBeforeFirstFrame = true;
-        }
+        firstFrameCheck.notePlay();
 
         // A stalled element does not play again, so a late `play` event changes nothing
         // (decodeStall). Neither does the `play` event of an element that a recalibration
@@ -2927,7 +2226,7 @@ export function createPlaybackStore(
         }
 
         // A priming play that reached the end of the media shows no frame any more.
-        endPriming(false);
+        priming.end(false);
 
         const endSession = (): void => {
           playSessionId++;
@@ -2968,7 +2267,7 @@ export function createPlaybackStore(
       },
 
       calibrationAnchorMediaTime: () =>
-        get().calibrationStatus === "ready" ? calibratedMediaTime : null,
+        get().calibrationStatus === "ready" ? anchor.mediaTime() : null,
 
       reset: () => {
         forgetStopConfirmation();
@@ -2976,7 +2275,7 @@ export function createPlaybackStore(
         seekQueue.forgetElement();
         scrubCue.stop();
         scrubBurst.forget();
-        endPriming(true);
+        priming.end(true);
         playSessionId++;
         if (attachedElement) {
           try {
@@ -2985,30 +2284,13 @@ export function createPlaybackStore(
             // Ignore DOM exception
           }
         }
-        navigation.noteAttachmentChange();
-        attachedSource = null;
-        attachedElement = null;
-        frameTable = null;
-        activeSourceRevisionKey = null;
-        calibratedMediaTime = null;
-        lastPresentedMediaTime = null;
-        lastInferredPts = null;
-        attachedStartTime = null;
-        anchorBaselineTime = null;
-        browserTimelineOriginSeconds = 0;
-        seekedBeforeCalibration = false;
-        expectedFirstFrame = null;
-        firstFrameCheckPending = false;
-        movedBeforeFirstFrame = false;
-        playedBeforeFirstFrame = false;
+        forgetAttachment();
         navigation.clear();
-        seekQueue.dropRequests();
-        waitExpiredLoss = false;
-        // A reset permits a new automatic recalibration of every source (ADR 063).
-        automaticRecalibrationSpent = null;
-        // precisionDeniedSources is kept: ADR 003 denies precise editing for the source, and a
-        // source keeps the same revision key until the file on disk changes. reloadGeneration is
-        // kept too: it only goes up, so a key of the preview elements is never used twice.
+        // A reset permits a new automatic recalibration of every source (ADR 063). The denials of
+        // precise editing are kept: ADR 003 denies it for the source, and a source keeps the same
+        // revision key until the file on disk changes. reloadGeneration is kept too: it only goes
+        // up, so a key of the preview elements is never used twice.
+        recovery.reset();
 
         set({
           presentedFrame: null,
