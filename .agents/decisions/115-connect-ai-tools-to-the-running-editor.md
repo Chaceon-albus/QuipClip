@@ -4,7 +4,7 @@
 - Date: 2026-12-30
 - Deciders: capric98
 - Amends: ADR 038, ADR 084
-- Amended by: ADR 117
+- Amended by: ADR 117, ADR 120
 
 ## Context
 
@@ -33,6 +33,7 @@ windows (ADR 032). Keep the command permissions of ADR 038. Only the main
 window can open the AI window. Both windows can read the server status.
 Only the AI window can start or stop the server, read or replace the token,
 or request its own close through the application command.
+ADR 120 also lets this window request a change to its own height.
 
 The server starts only when the user enables it. Bind to `127.0.0.1` with
 port zero. The operating system assigns a free port to that listener.

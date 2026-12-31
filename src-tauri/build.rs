@@ -85,6 +85,7 @@ const APP_COMMANDS: &[&str] = &[
     "answer_subtitles_request",
     "close_subtitles_window",
     "open_ai_window",
+    "fit_ai_window",
     "close_ai_window",
     "read_mcp_status",
     "set_mcp_enabled",

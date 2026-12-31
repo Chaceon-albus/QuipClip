@@ -453,6 +453,7 @@ pub fn run() {
             commands::subtitles_window::answer_subtitles_request,
             commands::subtitles_window::close_subtitles_window,
             commands::ai_window::open_ai_window,
+            commands::ai_window::fit_ai_window,
             commands::ai_window::close_ai_window,
             commands::mcp::read_mcp_status,
             commands::mcp::set_mcp_enabled,
@@ -1658,7 +1659,8 @@ mod tests {
 
     /// The commands that the page of the AI window calls: the status, the switch and the token of
     /// the MCP service, the code and the clients of its pairing, the program that a client starts
-    /// to pair, and its own close. Only this window can give a program access to QuipClip.
+    /// to pair, its own height (ADR 120), and its own close. Only this window can give a program
+    /// access to QuipClip.
     const AI_WINDOW_COMMANDS: &[&str] = &[
         "read_mcp_status",
         "set_mcp_enabled",
@@ -1668,6 +1670,7 @@ mod tests {
         "refresh_mcp_code",
         "revoke_mcp_connection",
         "mcp_bridge_command",
+        "fit_ai_window",
         "close_ai_window",
     ];
 

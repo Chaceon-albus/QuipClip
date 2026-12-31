@@ -319,7 +319,7 @@ fn measure_placement<R: Runtime>(
 /// scale of the window that it moves, which can differ from the scale of the monitor that the
 /// numbers came from. The position therefore goes as points, converted with that monitor's
 /// scale.
-fn platform_position(x: i32, y: i32, monitor_scale: f64) -> Position {
+pub(super) fn platform_position(x: i32, y: i32, monitor_scale: f64) -> Position {
     let position = PhysicalPosition::new(x, y);
     if cfg!(target_os = "macos") {
         Position::Logical(position.to_logical(monitor_scale))

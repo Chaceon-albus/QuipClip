@@ -9,9 +9,8 @@ import type { McpStatusView } from "@/features/mcp/statusMonitor";
 import { MCP_GRANTS, mcpGrantsOf } from "@/features/mcp/types";
 import { cn } from "@/lib/utils";
 import { AiAccessSection, AiAccessSummary } from "./AiAccessSection";
-import { AiHttpSection } from "./AiHttpSection";
+import { AiManualSection } from "./AiManualSection";
 import { AiPairingSection } from "./AiPairingSection";
-import { AiSetupSection } from "./AiSetupSection";
 import {
   isAiCopyLocked,
   isGrantChoiceLocked,
@@ -52,14 +51,13 @@ export interface AiWindowViewProps {
 }
 
 /**
- * The content of the AI window: the switch with the status, the problem of the last action, the access
- * of the AI tools, the pairing code with the paired clients, and the sections for the setup and for
- * direct HTTP. The code and direct HTTP show only while the server runs. The access is a list while the
- * server runs, and switches while it is off. It shows only with a status: without one, the server can
- * still give an access that the window does not know of.
+ * The content of the AI window: the switch with the status beside it, the problem of the last action,
+ * the access of the AI tools, the pairing code with the paired clients, and the section for the manual
+ * setup. The code shows only while the server runs. The access is a list while the server runs, and
+ * switches while it is off. It shows only with a status: without one, the server can still give an
+ * access that the window does not know of.
  *
- * At its initial size (`ai_window.rs`), the window shows all that the user needs before the start with
- * no scrolling, in both languages. Check this again after a change of a text or of the layout.
+ * The view has the height of its content. The window around it owns the size and the scrolling.
  *
  * The switch and Regenerate stay enabled while an action runs, because a disabled control loses the
  * keyboard focus. The controller ignores a second press. They also stay enabled during a copy, so the
@@ -100,6 +98,10 @@ export function AiWindowView({ view, pairing, state, actions }: AiWindowViewProp
     ]),
   ].join(" ");
   const line = presentAiStatus(view, action, state.hasNewToken);
+  // These texts are too long for the row of the switch, so they have a line of their own below it.
+  const isNotice =
+    line.key === "aiWindow.status.regenerated" ||
+    line.key === "aiWindow.status.unreadable";
   const problem = presentAiProblem(view, state, pairing.phase);
   // The text belongs to the error of the status. While the server runs, a problem is another one.
   const detail = problem !== null && !isRunning ? status?.detail : undefined;
@@ -120,40 +122,55 @@ export function AiWindowView({ view, pairing, state, actions }: AiWindowViewProp
         : t(`aiWindow.pairing.done.${pairingDone}`);
 
   return (
-    // `relative` makes the page the containing block of its `sr-only` elements. Without it, such an
-    // element is outside the scroll container, and the document can grow.
-    <main className="relative flex h-screen w-screen flex-col gap-3 overflow-y-auto bg-background p-4 text-sm text-foreground select-none">
-      <div className="space-y-1.5">
-        <div className="flex items-center justify-between gap-4">
+    // `relative` makes the view the containing block of its `sr-only` elements. Without it, such an
+    // element is outside the scroll container of the window, and the document can grow.
+    // The gaps are smaller while the server runs, because the window then has the most content. The top
+    // stays the same, so the switch does not move when the user presses it.
+    <main
+      className={cn(
+        "relative flex w-full flex-col bg-background p-4 text-sm text-foreground select-none",
+        isRunning ? "gap-2 pb-3" : "gap-3",
+      )}
+    >
+      {/* All parts align with the first line of the label, so the switch does not move when the label
+          wraps in a narrow window. */}
+      <div className="flex flex-wrap items-start gap-1.5">
+        {/* This box takes the free space, and not the label: a press there must not start the server. */}
+        <div className="min-w-0 flex-1">
           <label htmlFor={switchId} className="font-medium">
             {t("aiWindow.enable")}
           </label>
-          <Switch
-            id={switchId}
-            checked={isOn}
-            disabled={status === null}
-            aria-busy={action === "enabling" || action === "disabling"}
-            aria-describedby={isOn ? statusId : `${statusId} ${consentIds}`}
-            onCheckedChange={(checked) => {
-              void actions.setEnabled(checked);
-            }}
-          />
         </div>
+        <span
+          aria-hidden="true"
+          className={cn(
+            "mt-1.5 size-2 shrink-0 rounded-full",
+            STATUS_DOT_CLASSES[line.tone],
+          )}
+        />
+        {/* One element has the short texts and the notices, so a screen reader speaks each change. */}
         <p
           id={statusId}
           role="status"
           data-tone={line.tone}
-          className="flex items-center gap-2 text-xs text-muted-foreground"
+          className={cn(
+            "text-xs text-muted-foreground",
+            isNotice ? "order-last basis-full" : "shrink-0 leading-5 whitespace-nowrap",
+          )}
         >
-          <span
-            aria-hidden="true"
-            className={cn(
-              "size-2 shrink-0 rounded-full",
-              STATUS_DOT_CLASSES[line.tone],
-            )}
-          />
           {t(line.key)}
         </p>
+        <Switch
+          id={switchId}
+          checked={isOn}
+          disabled={status === null}
+          aria-busy={action === "enabling" || action === "disabling"}
+          aria-describedby={isOn ? statusId : `${statusId} ${consentIds}`}
+          onCheckedChange={(checked) => {
+            void actions.setEnabled(checked);
+          }}
+          className="mt-px ml-1.5"
+        />
       </div>
 
       {problem !== null ? (
@@ -192,25 +209,16 @@ export function AiWindowView({ view, pairing, state, actions }: AiWindowViewProp
         />
       ) : null}
 
-      <div className="space-y-2">
-        <AiSetupSection
-          state={state}
-          isRunning={isRunning}
-          isLocked={isLocked}
-          actions={actions}
-        />
-        {isRunning ? (
-          <AiHttpSection
-            url={status.url}
-            state={state}
-            isLocked={isLocked}
-            isPreferred={pairing.phase === "unavailable"}
-            actions={actions}
-          />
-        ) : null}
-      </div>
+      <AiManualSection
+        url={status?.url ?? null}
+        state={state}
+        isRunning={status?.running}
+        isLocked={isLocked}
+        isHttpPreferred={isRunning && pairing.phase === "unavailable"}
+        actions={actions}
+      />
 
-      <Notice tone="warning" icon={TriangleAlert}>
+      <Notice tone="warning" icon={TriangleAlert} className={cn(isRunning && "py-2")}>
         <p id={privacyId}>{t("aiWindow.warning.privacy")}</p>
       </Notice>
 

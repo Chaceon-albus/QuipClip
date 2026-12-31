@@ -90,14 +90,20 @@ export function AiAccessSummary({
 }) {
   const { t } = useTranslation();
   const titleId = useId();
-  const itemClassName = "rounded-md border border-border px-1.5 py-0.5 text-foreground";
+  // The small, tight text keeps all the items on one line at the initial width of the window.
+  const itemClassName =
+    "rounded-sm border border-border px-1 text-2xs tracking-tight text-foreground";
   return (
+    // The grid shows the last text beside the title. In the page it stays after the list, because the
+    // items complete the title.
     <section
       aria-labelledby={titleId}
-      className="space-y-1 text-xs text-muted-foreground"
+      className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs text-muted-foreground"
     >
-      <h2 id={titleId}>{t("aiWindow.access.active")}</h2>
-      <ul id={listId} className="flex flex-wrap gap-1">
+      <h2 id={titleId} className="font-medium text-foreground">
+        {t("aiWindow.access.active")}
+      </h2>
+      <ul id={listId} className="col-span-2 row-start-2 flex flex-wrap gap-1">
         <li className={itemClassName}>{t("aiWindow.access.project")}</li>
         {MCP_GRANTS.filter((grant) => grants[grant]).map((grant) => (
           <li key={grant} data-grant={grant} className={itemClassName}>
@@ -105,7 +111,9 @@ export function AiAccessSummary({
           </li>
         ))}
       </ul>
-      <p>{t("aiWindow.access.change")}</p>
+      <p className="col-start-2 row-start-1 text-right">
+        {t("aiWindow.access.change")}
+      </p>
     </section>
   );
 }

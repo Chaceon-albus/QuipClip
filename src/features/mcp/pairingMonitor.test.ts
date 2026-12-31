@@ -367,6 +367,54 @@ describe("the check of a code", () => {
     await expect(harness.monitor.checkCode(FIRST_CODE)).resolves.toBe(false);
   });
 
+  it("does not trust a read from before it, whichever answer comes first", async () => {
+    const used = pairingOf({ code: null, remainingMs: 0, connections: [CODEX] });
+    for (const first of ["poll", "check"] as const) {
+      const harness = createHarness();
+      harness.monitor.follow(3);
+      await settle();
+      const poll = defer<McpPairing | null>();
+      const fresh = defer<McpPairing | null>();
+      harness.read
+        .mockImplementationOnce(() => poll.promise)
+        .mockImplementationOnce(() => fresh.promise);
+      await harness.tick();
+      const ended = vi.fn();
+      const check = harness.monitor.checkCode(FIRST_CODE).finally(ended);
+      expect(harness.read).toHaveBeenCalledTimes(3);
+
+      // Rust answered the poll before the client used the code.
+      if (first === "poll") {
+        poll.answer(pairingOf());
+        await settle();
+        expect(ended).not.toHaveBeenCalled();
+        fresh.answer(used);
+      } else {
+        fresh.answer(used);
+        await settle();
+        poll.answer(pairingOf());
+      }
+      await expect(check).resolves.toBe(false);
+      await settle();
+      expect(harness.state()).toMatchObject({ code: null, connections: [CODEX] });
+    }
+  });
+
+  it("belongs to the server of its start", async () => {
+    const harness = createHarness();
+    harness.monitor.follow(3);
+    await settle();
+    const late = defer<McpPairing | null>();
+    harness.read.mockImplementationOnce(() => late.promise);
+    const check = harness.monitor.checkCode(FIRST_CODE);
+    harness.rust.pairing = pairingOf({ code: NEXT_CODE });
+    harness.monitor.follow(5);
+    await settle();
+    late.answer(pairingOf());
+    await expect(check).resolves.toBe(false);
+    expect(harness.state().code).toBe(NEXT_CODE);
+  });
+
   it("ends without an answer, and then follows the clock", async () => {
     const harness = createHarness();
     harness.monitor.follow(3);

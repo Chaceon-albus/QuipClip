@@ -35,7 +35,7 @@ export async function setAiWindowTitle(
 
 /**
  * Shows the window, which starts hidden, and gives it the focus, so Escape and Tab reach the page at
- * once. Call it after the first render.
+ * once. `startAiWindowSize` calls it after the first fit of the height.
  */
 export async function showAiWindow(
   nativeWindow: AiNativeWindow | null = getAiNativeWindow(),

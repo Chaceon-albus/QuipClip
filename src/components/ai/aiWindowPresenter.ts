@@ -1,6 +1,11 @@
 /** What the AI window says about the local MCP server and about its actions. */
 
-import { MCP_CLIENT_FILES, type McpClientId } from "@/features/mcp/clientConfig";
+import {
+  BRIDGE_ARGS,
+  BRIDGE_NAME,
+  MCP_CLIENT_FILES,
+  type McpClientId,
+} from "@/features/mcp/clientConfig";
 import type { McpPairingState } from "@/features/mcp/pairingMonitor";
 import type { McpStatusView } from "@/features/mcp/statusMonitor";
 import {
@@ -11,7 +16,7 @@ import {
 } from "@/features/mcp/types";
 import type { AiAction, AiCopyFailure, AiWindowState } from "./aiWindowController";
 
-/** The colour of the dot beside the status. */
+/** The colour of the dot beside the switch of the server. */
 export type AiStatusTone = "off" | "on" | "busy" | "error";
 
 export interface AiStatusLine {
@@ -28,9 +33,10 @@ export interface AiStatusLine {
 }
 
 /**
- * The line below the switch. `busy` is a change of the server that this page did not start, such as
- * one that was in progress when the window opened. The status does not say which change it is. The
- * confirmation of Regenerate takes the place of the line of a server that runs.
+ * The status of the server: a short text beside the switch, or a notice on the line below it
+ * (`regenerated` and `unreadable`). `busy` is a change of the server that this page did not start, such
+ * as one that was in progress when the window opened. The status does not say which change it is. The
+ * confirmation of Regenerate takes the place of the text of a server that runs.
  */
 export function presentAiStatus(
   { phase, status }: McpStatusView,
@@ -181,15 +187,46 @@ export function grantLabelId(scopeId: string, grant: McpGrant): string {
 }
 
 /**
- * The text that connects an AI tool with `code`. It names the access of the server that made the code, so
- * the tool neither tries an action that the user did not allow nor takes an allowed one for a request.
+ * Stands for the path in the translated prompt. i18next can replace a placeholder inside a value that it
+ * put in before, so a path with the text "{{code}}" must not go through it. No message contains this
+ * character of the Unicode private use area.
+ */
+const COMMAND_SLOT = "\uE000";
+
+/** A control character, such as a line break, or another character that ends a line. */
+const UNSAFE_IN_CODE = /[\p{Cc}\u2028\u2029]/u;
+
+/**
+ * `text` as a code span of Markdown, which keeps each character as it is. The span needs more backticks
+ * around it than `text` has in a row. A reader takes one space away at each end when both have one, so
+ * the added spaces keep a backtick or a space at an end of `text`.
+ */
+function toCodeSpan(text: string): string {
+  const runs = text.match(/`+/g) ?? [];
+  const fence = "`".repeat(Math.max(0, ...runs.map((run) => run.length)) + 1);
+  const pad = /^[` ]|[` ]$/.test(text) ? " " : "";
+  return `${fence}${pad}${text}${pad}${fence}`;
+}
+
+/**
+ * The text that adds the bridge at `command` to an AI tool, if necessary, and connects the tool with
+ * `code`. It names the access of the server that made the code, so the tool neither tries an action that
+ * the user did not allow nor takes an allowed one for a request.
+ *
+ * `command` is the absolute path of QuipClip. It is data for the settings of the tool, so it has no
+ * quotes and no escapes of a shell. The answer is null for a path that does not fit in one line, because
+ * the rest of such a path would be a text of its own in the prompt.
  */
 export function formatConnectionPrompt(
   translate: (key: string, values?: Record<string, string>) => string,
   language: string | undefined,
   code: string,
   grants: McpGrants,
-): string {
+  command: string,
+): string | null {
+  if (UNSAFE_IN_CODE.test(command)) {
+    return null;
+  }
   const names = MCP_GRANTS.filter((grant) => grants[grant]).map((grant) =>
     translate("aiWindow.pairing.promptGrant", {
       name: translate(`aiWindow.access.grants.${grant}.label`),
@@ -201,7 +238,15 @@ export function formatConnectionPrompt(
       : translate("aiWindow.pairing.promptGrants", {
           grants: new Intl.ListFormat(language, { type: "conjunction" }).format(names),
         });
-  return translate("aiWindow.pairing.prompt", { code, access });
+  const prompt = translate("aiWindow.pairing.prompt", {
+    server: BRIDGE_NAME,
+    command: COMMAND_SLOT,
+    args: JSON.stringify(BRIDGE_ARGS),
+    code,
+    access,
+  });
+  // `split` and `join` read no pattern, so a "$&" in the path stays as it is.
+  return prompt.split(COMMAND_SLOT).join(toCodeSpan(command));
 }
 
 /** Where the configuration of `client` goes. */

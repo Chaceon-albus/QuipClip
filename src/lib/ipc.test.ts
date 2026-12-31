@@ -137,9 +137,10 @@ describe("Backend command parity", () => {
     expect(readRustRegisteredCommands()).toEqual(expect.arrayContaining(commands));
   });
 
-  it("names the six commands of the AI window and of its server", () => {
+  it("names the seven commands of the AI window and of its server", () => {
     const commands = [
       BACKEND_COMMANDS.OPEN_AI_WINDOW,
+      BACKEND_COMMANDS.FIT_AI_WINDOW,
       BACKEND_COMMANDS.CLOSE_AI_WINDOW,
       BACKEND_COMMANDS.READ_MCP_STATUS,
       BACKEND_COMMANDS.SET_MCP_ENABLED,
@@ -148,6 +149,7 @@ describe("Backend command parity", () => {
     ];
     expect(commands).toEqual([
       "open_ai_window",
+      "fit_ai_window",
       "close_ai_window",
       "read_mcp_status",
       "set_mcp_enabled",

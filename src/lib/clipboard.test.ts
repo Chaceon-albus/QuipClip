@@ -125,6 +125,50 @@ describe("copyTextWhenReady", () => {
     expect(refused.written).toEqual(["b"]);
   });
 
+  it("checks a late second way just before its write, and not the first way", async () => {
+    for (const isStillCurrent of [true, false]) {
+      const clipboard = createClipboard();
+      let refuse: () => void = () => {};
+      clipboard.write.mockImplementationOnce(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            refuse = () => {
+              reject(new DOMException("No", "NotAllowedError"));
+            };
+          }),
+      );
+      const isCurrent = vi.fn(() => true);
+      const older = copyTextWhenReady(
+        Promise.resolve("old"),
+        clipboard,
+        createItem,
+        isCurrent,
+      );
+      expect(clipboard.write).toHaveBeenCalledTimes(1);
+      await copyTextWhenReady(Promise.resolve("new"), clipboard, createItem);
+      expect(isCurrent).not.toHaveBeenCalled();
+
+      isCurrent.mockReturnValue(isStillCurrent);
+      refuse();
+      await expect(older).resolves.toBe(isStillCurrent ? "copied" : "failed");
+      expect(clipboard.written).toEqual(isStillCurrent ? ["new", "old"] : ["new"]);
+    }
+  });
+
+  it("checks the text that waited for a web view without items", async () => {
+    const clipboard = createClipboard();
+    let resolve: (text: string) => void = () => {};
+    const text = new Promise<string>((resolveText) => {
+      resolve = resolveText;
+    });
+    let isCurrent = true;
+    const outcome = copyTextWhenReady(text, clipboard, null, () => isCurrent);
+    isCurrent = false;
+    resolve("late");
+    await expect(outcome).resolves.toBe("failed");
+    expect(clipboard.writeText).not.toHaveBeenCalled();
+  });
+
   it("writes nothing and answers failed when the text does not come", async () => {
     const clipboard = createClipboard();
     await expect(

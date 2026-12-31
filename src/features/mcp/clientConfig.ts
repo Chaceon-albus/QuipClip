@@ -92,10 +92,10 @@ export function mcpClientConfig(
 }
 
 /** The name of the bridge in the configuration of a tool. One bridge reaches each running editor. */
-const BRIDGE_NAME = "quipclip";
+export const BRIDGE_NAME = "quipclip";
 
 /** The arguments that start QuipClip as the bridge. */
-const BRIDGE_ARGS = ["--mcp-stdio"] as const;
+export const BRIDGE_ARGS = ["--mcp-stdio"] as const;
 
 /**
  * `value` as a basic string of TOML. JSON has the same escapes, but it keeps DEL as it is, and TOML

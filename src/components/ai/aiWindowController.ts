@@ -21,6 +21,7 @@ import {
 } from "@/features/mcp/clientConfig";
 import {
   createMcpPairingMonitor,
+  MCP_ANSWER_WAIT_MS,
   type McpPairingMonitor,
 } from "@/features/mcp/pairingMonitor";
 import {
@@ -41,7 +42,7 @@ import {
   copyTextWhenReady,
   type CopyOutcome,
 } from "@/lib/clipboard";
-import { startTimeout, type StartTimer } from "@/lib/timers";
+import { startTimeout, withDeadline, type StartTimer } from "@/lib/timers";
 
 /** The change of the server that runs. */
 export type AiAction = "enabling" | "disabling" | "rotating";
@@ -61,7 +62,8 @@ export type AiCopyTarget = AiDirectTarget | "prompt" | "setup";
  * - `tokenChanged`: the clipboard has a token that stopped working during the copy.
  * - `codeUnavailable`: Rust gave no new pairing code. A press on New Code can also end so.
  * - `codeChanged`: the clipboard has a pairing code that stopped working during the copy.
- * - `setupUnavailable`: Rust gave no path of QuipClip. Nothing was copied.
+ * - `setupUnavailable`: Rust gave no path of QuipClip, or the prompt cannot hold the path. Nothing was
+ *   copied.
  */
 export type AiCopyFailure =
   | "clipboard"
@@ -162,9 +164,23 @@ export interface AiWindowControllerOptions {
   readonly readToken?: () => Promise<string | null>;
   readonly readBridgeCommand?: () => Promise<string | null>;
   readonly copy?: (text: string) => Promise<CopyOutcome>;
-  readonly copyWhenReady?: (text: Promise<string>) => Promise<CopyOutcome>;
+  /** `isCurrent` tells whether a late write can still replace what the clipboard has. */
+  readonly copyWhenReady?: (
+    text: Promise<string>,
+    isCurrent: () => boolean,
+  ) => Promise<CopyOutcome>;
   readonly startTimer?: StartTimer;
 }
+
+/**
+ * Makes the connection prompt from a new pairing code, the grants of its server and the path of
+ * QuipClip. Null means that the prompt cannot hold the path.
+ */
+export type FormatPrompt = (
+  code: string,
+  grants: McpGrants,
+  command: string,
+) => string | null;
 
 export interface AiWindowController {
   readonly store: StoreApi<AiWindowState>;
@@ -178,13 +194,8 @@ export interface AiWindowController {
   readonly rotateToken: () => Promise<void>;
   // Call each copy in the click handler, before any `await` (`copyTextWhenReady`).
   readonly copy: (target: AiDirectTarget) => Promise<void>;
-  /**
-   * Copies the text that `format` makes from a new pairing code and the grants of its server. The old
-   * code stops working.
-   */
-  readonly copyPrompt: (
-    format: (code: string, grants: McpGrants) => string,
-  ) => Promise<void>;
+  /** Copies the prompt that `format` makes with a new pairing code. The old code stops working. */
+  readonly copyPrompt: (format: FormatPrompt) => Promise<void>;
   /** Copies the configuration that starts the bridge. The server can be off. */
   readonly copySetup: () => Promise<void>;
   /** Replaces the pairing code. */
@@ -203,7 +214,8 @@ export function createAiWindowController({
   readToken = () => readMcpToken(),
   readBridgeCommand = () => readMcpBridgeCommand(),
   copy: writeText = (text) => copyText(text),
-  copyWhenReady = (text) => copyTextWhenReady(text),
+  copyWhenReady = (text, isCurrent) =>
+    copyTextWhenReady(text, undefined, undefined, isCurrent),
   startTimer = startTimeout,
 }: AiWindowControllerOptions = {}): AiWindowController {
   const store = createStore<AiWindowState>()(() => INITIAL_AI_WINDOW_STATE);
@@ -344,8 +356,18 @@ export function createAiWindowController({
     target: "token" | "config",
     url: string,
     revision: number,
+    isCurrent: () => boolean,
   ): Promise<AiCopyFailure | null> => {
     const { client } = store.getState();
+    /** True while the server of the click runs with the same token, and no action changes it. */
+    const isSameServer = () => {
+      const status = statusOf();
+      return (
+        store.getState().action === null &&
+        status?.url === url &&
+        status.revision === revision
+      );
+    };
     const read: { token: string | null; failure: AiCopyFailure } = {
       token: null,
       failure: "tokenUnavailable",
@@ -365,24 +387,24 @@ export function createAiWindowController({
       read.token = token;
       return content;
     });
-    const outcome = await copyWhenReady(text);
+    const outcome = await copyWhenReady(text, () => isCurrent() && isSameServer());
     if (read.token === null) {
       return read.failure;
     }
     if (outcome === "failed") {
-      return "clipboard";
+      return isSameServer() ? "clipboard" : "serverChanged";
     }
     // The server can stop, or its token can change, between the read and the write. While Regenerate
     // runs, Rust can still give the token that stops working a moment later. That answer can also
     // arrive after Regenerate ended, and then only the revision tells of the new token.
     const lastToken = await readToken();
     const now = statusOf();
-    const isCurrent =
+    const isUsable =
       lastToken === read.token &&
       store.getState().action !== "rotating" &&
       now?.url === url &&
       now.revision === revision;
-    return isCurrent ? null : "tokenChanged";
+    return isUsable ? null : "tokenChanged";
   };
 
   /**
@@ -430,51 +452,77 @@ export function createAiWindowController({
       return;
     }
     const { revision } = status;
-    await runCopy(target, async () => {
+    await runCopy(target, async (isCurrent) => {
       if (target !== "address") {
-        return await copySecret(target, url, revision);
+        return await copySecret(target, url, revision, isCurrent);
       }
       return (await writeText(url)) === "copied" ? null : "clipboard";
     });
   };
 
-  const copyPrompt = async (format: (code: string, grants: McpGrants) => string) => {
+  const copyPrompt = async (format: FormatPrompt) => {
     const status = statusOf();
     if (isLocked() || status?.running !== true) {
       return;
     }
     // A code of another server is `replaced`, so these grants belong to the server of the code.
     const grants = mcpGrantsOf(status);
+    /** True while the server of the click runs with the same token. An action ends its codes. */
+    const isSameServer = () =>
+      store.getState().action === null && statusOf()?.revision === status.revision;
     await runCopy("prompt", async (isCurrent) => {
       const made: { code: string | null; failure: AiCopyFailure } = {
         code: null,
         failure: "codeUnavailable",
       };
-      const text = pairing.refreshCode().then((result) => {
-        if (result.kind === "code" && isCurrent()) {
-          made.code = result.code;
-          return format(result.code, grants);
-        }
-        if (result.kind !== "failed") {
+      // Both commands start in the click, so the code comes from the server of the click. A path that
+      // takes too long fails, because the time of the code already runs.
+      const refreshed = pairing.refreshCode();
+      const located = withDeadline(
+        readBridgeCommand(),
+        MCP_ANSWER_WAIT_MS,
+        () => null,
+        startTimer,
+      );
+      const text = Promise.all([refreshed, located]).then(([result, command]) => {
+        // The server can change, and a client can use the code that shows, during the wait for the path.
+        if (result.kind === "replaced" || !isCurrent() || !isSameServer()) {
           made.failure = "serverChanged";
+        } else if (
+          result.kind === "code" &&
+          pairing.store.getState().code === result.code
+        ) {
+          const prompt = command === null ? null : format(result.code, grants, command);
+          if (prompt !== null) {
+            made.code = result.code;
+            return prompt;
+          }
+          made.failure = "setupUnavailable";
         }
-        throw new Error("There is no code to copy.");
+        throw new Error("There is no prompt to copy.");
       });
-      const outcome = await copyWhenReady(text);
+      const hasCode = () => pairing.store.getState().code === made.code;
+      const outcome = await copyWhenReady(
+        text,
+        () => isCurrent() && isSameServer() && hasCode(),
+      );
       if (made.code === null) {
         return made.failure;
       }
       if (outcome === "failed") {
-        return "clipboard";
+        if (!isSameServer()) {
+          return "serverChanged";
+        }
+        return hasCode() ? "clipboard" : "codeUnavailable";
+      }
+      // An old copy must not read the pairing of a newer server, which can be making its own code.
+      if (!isCurrent() || !isSameServer()) {
+        return "codeChanged";
       }
       // During a slow write, the time of the code can end and a client can use it. Neither one changes
-      // the revision of the server. Regenerate also ends the code, and it can start during the write.
+      // the revision of the server. Regenerate also ends the code, and it can start during the check.
       const isUsable = await pairing.checkCode(made.code);
-      return isUsable &&
-        store.getState().action !== "rotating" &&
-        statusOf()?.revision === status.revision
-        ? null
-        : "codeChanged";
+      return isUsable && isSameServer() ? null : "codeChanged";
     });
   };
 
@@ -493,7 +541,7 @@ export function createAiWindowController({
         made.hasText = true;
         return mcpBridgeConfig(client, command);
       });
-      const outcome = await copyWhenReady(text);
+      const outcome = await copyWhenReady(text, isCurrent);
       if (!made.hasText) {
         return "setupUnavailable";
       }

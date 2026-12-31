@@ -74,12 +74,17 @@ export async function copyText(
  * a wait for the text would end that time. So the write starts at once with an item that holds the
  * promise of the text. A web view without such items gets the text when it is ready (`copyText`).
  *
- * Answers `"failed"` when `text` rejects, and nothing is then written.
+ * The web view can refuse the item long after the click, when the clipboard already has a newer copy or
+ * the text is no longer valid. `isCurrent` runs just before the text is written that second way, and
+ * false stops the write. It does not delay the first write.
+ *
+ * Answers `"failed"` when `text` rejects or `isCurrent` gives false, and nothing is then written.
  */
 export async function copyTextWhenReady(
   text: Promise<string>,
   clipboard: ClipboardItemWriter | null = defaultClipboard(),
   createItem: CreateClipboardItem | null = defaultCreateItem(),
+  isCurrent: () => boolean = () => true,
 ): Promise<CopyOutcome> {
   if (typeof clipboard?.write === "function" && createItem !== null) {
     const content = text.then((value) => new Blob([value], { type: "text/plain" }));
@@ -93,7 +98,9 @@ export async function copyTextWhenReady(
     }
   }
   try {
-    return await copyText(await text, clipboard);
+    const value = await text;
+    // No `await` can come between the check and the write.
+    return isCurrent() ? await copyText(value, clipboard) : "failed";
   } catch {
     return "failed";
   }

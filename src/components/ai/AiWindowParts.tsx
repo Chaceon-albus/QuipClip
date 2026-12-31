@@ -1,8 +1,8 @@
 /** The parts that the sections of the AI window share. */
 
-import type { ComponentProps, ReactNode } from "react";
+import { useId, type ComponentProps, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { Check, ChevronRight, Copy } from "lucide-react";
+import { Check, Copy } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -17,6 +17,7 @@ import {
   type McpClientId,
 } from "@/features/mcp/clientConfig";
 import { cn } from "@/lib/utils";
+import { presentClientLocation } from "./aiWindowPresenter";
 
 /** The fade of a locked button. It starts late, so a copy that ends at once shows no flicker. */
 const COPY_LOCK_CLASSES =
@@ -54,11 +55,8 @@ export function CopyButton({
   );
 }
 
-/**
- * The menu of the AI tools. Both sections that have one show the same tool, because the user connects
- * one tool at a time.
- */
-export function ClientSelect({
+/** The menu of the AI tools. */
+function ClientSelect({
   id,
   describedBy,
   client,
@@ -102,29 +100,43 @@ export function ClientSelect({
 }
 
 /**
- * A section behind its title. It starts closed, and the user opens and closes it. A change of `open`
- * also does, but another render with the same `open` leaves it as the user set it.
+ * The row that selects the AI tool, with the button that copies its configuration, and the place of that
+ * configuration below. Both ways of the manual setup have this row, and they show the same tool, because
+ * the user connects one tool at a time.
  */
-export function Disclosure({
-  title,
-  open = false,
+export function ClientRow({
+  client,
+  isLocked,
+  onSelect,
   children,
 }: {
-  title: string;
-  open?: boolean;
+  client: McpClientId;
+  isLocked: boolean;
+  onSelect: (client: McpClientId) => void;
+  /** The copy button. */
   children: ReactNode;
 }) {
+  const { t } = useTranslation();
+  const translate = t as (key: string, options?: Record<string, string>) => string;
+  const clientId = useId();
+  const locationId = useId();
+  const location = presentClientLocation(client);
   return (
-    <details open={open} className="group text-xs">
-      <summary className="flex w-fit list-none items-center gap-1 rounded-sm text-muted-foreground focus-ring outline-none select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
-        <ChevronRight
-          aria-hidden="true"
-          className="size-3.5 transition-transform group-open:rotate-90 motion-reduce:transition-none"
+    <>
+      <Row label={t("aiWindow.client")} htmlFor={clientId}>
+        <ClientSelect
+          id={clientId}
+          describedBy={locationId}
+          client={client}
+          isLocked={isLocked}
+          onSelect={onSelect}
         />
-        {title}
-      </summary>
-      <div className="mt-2 space-y-1.5">{children}</div>
-    </details>
+        {children}
+      </Row>
+      <p id={locationId} className="wrap-break-word text-muted-foreground select-text">
+        {translate(location.key, location.values)}
+      </p>
+    </>
   );
 }
 

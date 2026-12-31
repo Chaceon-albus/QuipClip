@@ -455,24 +455,34 @@ is the macOS key. On Windows, use `Ctrl`.
 Use a local Model Context Protocol (MCP) client on the same computer
 and under the same user account as QuipClip. The server starts off.
 
-**Set up once.** Click **AI** at the right end of the playback controls. Under
-**First-time setup**, select your client and click **Copy Setup**.
-Add the `quipclip` entry to the client's private MCP configuration.
-Keep your other entries. Reload the client if necessary. This entry
-starts QuipClip with `--mcp-stdio` as a bridge. It contains no port or
-secret. If you move the application, update the executable path.
+**Share a project.** Open the project and click **AI** at the right
+end of the playback controls. Choose any extra permissions, then enable
+the server. Click **Copy connection prompt** and paste the prompt into
+a client you trust. You can add a request such as “Find the first
+mention of the interview date in the subtitles.”
 
-**Share a project.** Open the project. In **AI**, choose any extra
-permissions before you enable the server. Click **Copy connection
-prompt**. Paste the prompt into the client you
-trust. You can add a request such as “Find the first mention of the
-interview date in the subtitles.”
+The prompt includes the path to QuipClip and a one-time pairing code.
+On first use, it asks the client to get your permission to add the
+`quipclip` entry to your personal MCP settings. Check the path before
+you agree. Save only the bridge settings. Keep the code out of the
+settings. If the client needs a restart and the code expires, copy
+and paste a new prompt.
 
 Each copy of the prompt creates a new pairing code for this editor and
 cancels the previous code. The first local client to use the code
 within two minutes gets the access you chose without a second confirmation.
-A code can appear in chat history. Keep the prompt private. Your
+The path and code can appear in chat history. Keep the prompt private. Your
 client may send project data to its model provider.
+
+**Manual setup with stdio.** If your client cannot add the entry,
+expand **Manual setup** in **AI** and select **stdio**. Choose your
+client and copy the configuration. Add the `quipclip` entry to your
+personal MCP settings and keep the other entries. Reload the client
+if necessary. You can do this before you enable the server.
+
+The entry starts QuipClip with `--mcp-stdio` as a bridge. It contains
+no port or secret. If you move the application, update the executable
+path. To pair, enable the server and copy the connection prompt.
 
 The client calls `connect` with the code and uses the returned
 `connectionId` for each read or action. You can pair with several editors or
@@ -551,10 +561,10 @@ If the bridge exits, pair again. To share another project, open it,
 turn the server off and on again, and copy a new prompt.
 
 **Direct HTTP connection.** For a client that uses Streamable HTTP
-and a bearer token, enable the server in **AI**. Under **Advanced / HTTP**,
-select your client and click **Copy Configuration**. Each editor
-has its own server name, port and token. Anyone on this computer with
-the token can use the server. Keep this configuration out of shared
+and a bearer token, enable the server in **AI**. Expand **Manual setup**
+and select **Direct HTTP**. Choose your client and copy the configuration.
+Each editor has its own server name, port and token. Anyone on this
+computer with the token can use the server. Keep this configuration out of shared
 files and repositories. A restart changes the token and can change
 the port. Regenerating the token keeps the port and disconnects paired
 clients. In either case, replace the direct HTTP entry. The stdio

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { InvokeFn } from "@/lib/ipc";
 import {
   closeAiWindow,
+  fitAiWindow,
   openAiWindow,
   readMcpBridgeCommand,
   readMcpPairing,
@@ -65,6 +66,20 @@ describe("the commands of the AI window", () => {
     await expect(openAiWindow(asInvoke(rejectWith("no")))).resolves.toBe(false);
     await expect(closeAiWindow(asInvoke(rejectWith("no")))).resolves.toBe(false);
     expect(consoleError).toHaveBeenCalledTimes(2);
+  });
+
+  it("fit the window with the height alone, and tell whether it has the height", async () => {
+    const fit = invokeWith(true);
+    await expect(fitAiWindow(410, asInvoke(fit))).resolves.toBe(true);
+    expect(fit.mock.calls).toEqual([["fit_ai_window", { height: 410 }]]);
+
+    // A minimized window keeps its height. That is no error.
+    await expect(fitAiWindow(410, asInvoke(invokeWith(false)))).resolves.toBe(false);
+    await expect(fitAiWindow(410, asInvoke(invokeWith(null)))).resolves.toBe(false);
+    expect(consoleError).not.toHaveBeenCalled();
+
+    await expect(fitAiWindow(410, asInvoke(rejectWith("no")))).resolves.toBe(false);
+    expect(consoleError).toHaveBeenCalledTimes(1);
   });
 });
 

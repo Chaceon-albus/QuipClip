@@ -105,8 +105,8 @@ export interface McpPairingMonitor {
   /** Replaces the code. It starts the command before it returns. */
   readonly refreshCode: () => Promise<McpCodeResult>;
   /**
-   * Reads the pairing, and tells whether a client can still use `code`. When Rust is slow, the clock
-   * and the last read decide.
+   * Reads the pairing again, also during another read, and tells whether a client can still use `code`.
+   * When Rust is slow, the clock and the last answer decide.
    */
   readonly checkCode: (code: string) => Promise<boolean>;
   /** Ends the access of a client, which stays in the list until Rust confirms the end. */
@@ -342,6 +342,9 @@ export function createMcpPairingMonitor({
       if (server === null) {
         return false;
       }
+      // Rust can have answered the read in progress before a client used the code. A new read takes its
+      // place, and the answer of the old one then changes nothing.
+      reading = null;
       await withDeadline(read(), MCP_CODE_CHECK_MS, () => {}, startTimer);
       age();
       return store.getState().code === code;

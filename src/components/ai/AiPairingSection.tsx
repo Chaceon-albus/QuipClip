@@ -63,29 +63,30 @@ export function AiPairingSection({
   }
 
   const line = presentCodeLine(pairing);
-  const codeClassName =
-    "font-mono text-2xl font-semibold tracking-wide whitespace-nowrap";
+  const codeClassName = "font-mono text-xl font-bold tracking-wide whitespace-nowrap";
   return (
     <>
       <section
         aria-labelledby={codeLabelId}
-        className="flex flex-col gap-2 rounded-lg border border-border bg-card p-3 text-center text-xs text-muted-foreground"
+        className="flex flex-col gap-1.5 rounded-lg border border-border bg-card px-3 py-2.5 text-xs text-muted-foreground"
       >
-        <h2 id={codeLabelId}>{t("aiWindow.pairing.title")}</h2>
-        {code === null ? (
-          <span aria-hidden="true" className={cn(codeClassName, "opacity-50")}>
-            {CODE_MASK}
+        {/* The button is at the end, so a change of the text before it does not move it. In a narrow
+            window, the title always has its own line, because only some of the texts fit beside it. */}
+        <div className="flex flex-wrap items-center gap-x-2">
+          <h2
+            id={codeLabelId}
+            className="mr-auto font-medium text-foreground max-[420px]:basis-full"
+          >
+            {t("aiWindow.pairing.title")}
+          </h2>
+          <span className="tabular-nums max-[420px]:mr-auto">
+            {translate(line.key, line.values)}
           </span>
-        ) : (
-          <code className={cn(codeClassName, "text-foreground select-all")}>
-            {code}
-          </code>
-        )}
-        <div className="flex flex-wrap items-center justify-center gap-x-2">
-          <span className="tabular-nums">{translate(line.key, line.values)}</span>
           <LockableButton
             variant="ghost"
             size="xs"
+            // The label of the button, and not its hover fill, ends at the edge of the copy button.
+            className="-mr-2"
             isLocked={isLocked}
             aria-busy={isRefreshing}
             onClick={() => {
@@ -99,19 +100,36 @@ export function AiPairingSection({
             {t("aiWindow.pairing.refresh")}
           </LockableButton>
         </div>
-        <CopyButton
-          isCopied={isPromptCopied}
-          isLocked={isLocked}
-          // The rules say "shown above", so the focus alone must also tell the access.
-          aria-describedby={`${accessListId} ${rulesId}`}
-          onClick={() => {
-            void actions.copyPrompt((newCode, grants) =>
-              formatConnectionPrompt(translate, i18n.resolvedLanguage, newCode, grants),
-            );
-          }}
-        >
-          {t("aiWindow.pairing.copyPrompt")}
-        </CopyButton>
+        <div className="flex items-center justify-between gap-x-3 gap-y-1.5 max-[500px]:flex-col max-[500px]:items-stretch">
+          {code === null ? (
+            <span aria-hidden="true" className={cn(codeClassName, "opacity-50")}>
+              {CODE_MASK}
+            </span>
+          ) : (
+            <code className={cn(codeClassName, "text-foreground select-all")}>
+              {code}
+            </code>
+          )}
+          <CopyButton
+            isCopied={isPromptCopied}
+            isLocked={isLocked}
+            // The rules say "shown above", so the focus alone must also tell the access.
+            aria-describedby={`${accessListId} ${rulesId}`}
+            onClick={() => {
+              void actions.copyPrompt((newCode, grants, command) =>
+                formatConnectionPrompt(
+                  translate,
+                  i18n.resolvedLanguage,
+                  newCode,
+                  grants,
+                  command,
+                ),
+              );
+            }}
+          >
+            {t("aiWindow.pairing.copyPrompt")}
+          </CopyButton>
+        </div>
         <p id={rulesId}>{t("aiWindow.pairing.rules")}</p>
       </section>
       {phase === "ready" ? (

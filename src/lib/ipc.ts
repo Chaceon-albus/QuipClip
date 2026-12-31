@@ -114,6 +114,7 @@ export const BACKEND_COMMANDS = {
    * others. `read_mcp_token` is the only one whose answer holds the token.
    */
   OPEN_AI_WINDOW: "open_ai_window",
+  FIT_AI_WINDOW: "fit_ai_window",
   CLOSE_AI_WINDOW: "close_ai_window",
   READ_MCP_STATUS: "read_mcp_status",
   SET_MCP_ENABLED: "set_mcp_enabled",

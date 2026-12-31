@@ -142,6 +142,7 @@ document summarizes them and shows how the parts fit together.
 | [`117-pair-an-ai-client-with-one-editor.md`](../.agents/decisions/117-pair-an-ai-client-with-one-editor.md)                                                             | A local bridge pairs an AI client with one or more editors                                 |
 | [`118-read-pictures-and-sound-with-mcp.md`](../.agents/decisions/118-read-pictures-and-sound-with-mcp.md)                                                               | An optional permission lets a client read pictures and sound from a clip                   |
 | [`119-let-an-mcp-client-control-the-editor.md`](../.agents/decisions/119-let-an-mcp-client-control-the-editor.md)                                                       | The user can allow playback control, segment edits and export setup separately             |
+| [`120-set-up-the-bridge-from-the-connection-prompt.md`](../.agents/decisions/120-set-up-the-bridge-from-the-connection-prompt.md)                                       | The prompt includes bridge settings and the AI window fits its content                     |
 
 ## Shape
 
@@ -209,6 +210,12 @@ in memory for each connection. The bridge uses the connection ID in a
 tool call to select the editor and the bearer token for its HTTP request.
 Closing the channel revokes that token. A direct HTTP client can still
 use the server address and token from the AI window.
+
+The connection prompt includes the bridge settings and a separate
+one-time code (ADR 120). It asks the client to get permission before
+adding the bridge. Manual setup offers both stdio and direct HTTP.
+Only the AI window can call `fit_ai_window` to adjust its height
+within the work area of its display.
 
 The service in `src-tauri/src/mcp/` asks the main window for the ID of
 the current project when it starts (ADR 116). It keeps this ID until it

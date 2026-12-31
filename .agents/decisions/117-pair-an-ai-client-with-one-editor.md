@@ -4,7 +4,7 @@
 - Date: 2026-12-30
 - Deciders: capric98
 - Amends: ADR 038, ADR 115, ADR 116
-- Amended by: ADR 118, ADR 119
+- Amended by: ADR 118, ADR 119, ADR 120
 
 ## Context
 
@@ -25,6 +25,8 @@ bridge. Its configuration contains the executable path and the argument.
 It needs no port or secret. It starts without a window or a project.
 
 The AI window can show a code and copy a prompt with a new code.
+ADR 120 adds the bridge settings to the prompt. The client can save
+these settings with permission from the user. The code stays separate.
 The code has an instance ID and eight random digits. Use the ID to
 address only that instance. Use a Unix domain socket on macOS and
 a named pipe on Windows. Restrict the channel to the same local user.

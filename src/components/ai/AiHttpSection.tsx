@@ -1,45 +1,65 @@
-import { useId } from "react";
 import { useTranslation } from "react-i18next";
 import { RefreshCw, TriangleAlert } from "lucide-react";
 import { Notice } from "@/components/common/Notice";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import type { AiWindowController, AiWindowState } from "./aiWindowController";
-import { presentClientLocation } from "./aiWindowPresenter";
-import { ClientSelect, CopyButton, Disclosure, Row } from "./AiWindowParts";
+import { ClientRow, CopyButton, Row } from "./AiWindowParts";
 
 /** The dots in the place of the token. Their number says nothing about its length. */
 const TOKEN_MASK = "•".repeat(12);
 
 /**
  * The rows of a direct HTTP connection (ADR 115), for an AI tool that does not use the bridge. The
- * page has no token to show, so dots stand in its place.
+ * page has no token to show, so dots stand in its place. Each start of the server makes a new address
+ * and a new token, so there is nothing to copy while the server is off. Without a status, the switch of
+ * the server is disabled, so the section does not ask the user to turn it on.
  *
  * Regenerate stays enabled during a copy, so the user can end the access of the old token at once.
  */
 export function AiHttpSection({
   url,
   state,
+  isRunning,
   isLocked,
-  isPreferred,
   actions,
 }: {
   url: string | null;
   state: AiWindowState;
+  /** Undefined while the window has no status. */
+  isRunning: boolean | undefined;
   isLocked: boolean;
-  /** Opens the section, because no client can pair. */
-  isPreferred: boolean;
   actions: Pick<AiWindowController, "copy" | "rotateToken" | "setClient">;
 }) {
   const { t } = useTranslation();
-  const translate = t as (key: string, options?: Record<string, string>) => string;
-  const clientId = useId();
-  const locationId = useId();
   const { action, client, copied } = state;
-  const location = presentClientLocation(client);
+  const hint = <p className="text-muted-foreground">{t("aiWindow.http.hint")}</p>;
+  if (!isRunning) {
+    return (
+      <>
+        {hint}
+        {isRunning === false ? <p>{t("aiWindow.http.off")}</p> : null}
+      </>
+    );
+  }
   return (
-    <Disclosure title={t("aiWindow.http.title")} open={isPreferred}>
-      <p className="text-muted-foreground">{t("aiWindow.http.hint")}</p>
+    <>
+      {hint}
+      {/* The menu comes first, so it stays in its place when the user selects the other way. */}
+      <ClientRow client={client} isLocked={isLocked} onSelect={actions.setClient}>
+        <CopyButton
+          variant="outline"
+          size="sm"
+          isCopied={copied === "config"}
+          isLocked={isLocked}
+          onClick={() => {
+            void actions.copy("config");
+          }}
+        >
+          {t("aiWindow.copyConfig")}
+        </CopyButton>
+      </ClientRow>
+
       <Row label={t("aiWindow.address")}>
         <code className="min-w-0 flex-1 font-mono text-xs wrap-break-word select-text">
           {url}
@@ -92,33 +112,9 @@ export function AiHttpSection({
         </Button>
       </Row>
 
-      <Row label={t("aiWindow.client")} htmlFor={clientId}>
-        <ClientSelect
-          id={clientId}
-          describedBy={locationId}
-          client={client}
-          isLocked={isLocked}
-          onSelect={actions.setClient}
-        />
-        <CopyButton
-          variant="outline"
-          size="sm"
-          isCopied={copied === "config"}
-          isLocked={isLocked}
-          onClick={() => {
-            void actions.copy("config");
-          }}
-        >
-          {t("aiWindow.copyConfig")}
-        </CopyButton>
-      </Row>
-
-      <p id={locationId} className="wrap-break-word text-muted-foreground select-text">
-        {translate(location.key, location.values)}
-      </p>
       <Notice tone="warning" icon={TriangleAlert}>
         {t("aiWindow.warning.token")}
       </Notice>
-    </Disclosure>
+    </>
   );
 }

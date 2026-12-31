@@ -32,6 +32,25 @@ export async function openAiWindow(invoke?: InvokeFn): Promise<boolean> {
   }
 }
 
+/**
+ * Gives the AI window that calls it the height of its content, in logical pixels (ADR 120). Rust keeps
+ * the window in the work area, so the window can stay lower. Resolves false when the window kept its
+ * height, for example while it is minimized.
+ */
+export async function fitAiWindow(height: number, invoke?: InvokeFn): Promise<boolean> {
+  try {
+    const fitted = await invokeCommand<unknown>(
+      BACKEND_COMMANDS.FIT_AI_WINDOW,
+      { height },
+      invoke,
+    );
+    return fitted === true;
+  } catch (error) {
+    console.error("Failed to fit the AI window:", error);
+    return false;
+  }
+}
+
 /** Closes the AI window that calls it. The server continues to run. */
 export async function closeAiWindow(invoke?: InvokeFn): Promise<boolean> {
   try {

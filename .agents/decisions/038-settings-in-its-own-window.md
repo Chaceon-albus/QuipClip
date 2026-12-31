@@ -4,7 +4,7 @@
 - Date: 2026-10-02
 - Deciders: capric98
 - Amends: ADR 006, ADR 011, ADR 013, ADR 020, ADR 021, ADR 024, ADR 026, ADR 027, ADR 031, ADR 032
-- Amended by: ADR 041, ADR 047, ADR 056, ADR 059, ADR 072, ADR 085, ADR 090, ADR 091, ADR 094, ADR 115, ADR 117
+- Amended by: ADR 041, ADR 047, ADR 056, ADR 059, ADR 072, ADR 085, ADR 090, ADR 091, ADR 094, ADR 115, ADR 117, ADR 120
 
 ## Context
 
@@ -95,6 +95,7 @@ one window does not change the other window.
 ADR 115 adds the AI window and the controls for the local MCP server.
 It retains the permission check for each command and each window.
 ADR 117 adds the pairing commands to the AI window only.
+ADR 120 lets only the AI window request a change to its own height.
 
 The build now declares an app manifest with every command. Tauri then checks each command of
 the application against the capability of the window that calls it. Before this record, no

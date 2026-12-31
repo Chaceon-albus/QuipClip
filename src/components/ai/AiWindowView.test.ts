@@ -1,6 +1,6 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { MCP_CLIENT_FILES, MCP_CLIENT_IDS } from "@/features/mcp/clientConfig";
 import { MCP_PAIRING_OFF, type McpPairingState } from "@/features/mcp/pairingMonitor";
 import type { McpStatusView } from "@/features/mcp/statusMonitor";
@@ -12,8 +12,19 @@ import {
   type McpStatus,
 } from "@/features/mcp/types";
 import { en, initI18n, zhCN } from "@/i18n";
+import type * as AiManualView from "./aiManualView";
 import { INITIAL_AI_WINDOW_STATE, type AiWindowState } from "./aiWindowController";
 import { AiWindowView } from "./AiWindowView";
+
+// A static render takes no press, so a test sets here what the user selected in the manual setup.
+const manual = vi.hoisted(() => ({ selected: null as AiManualView.ManualView | null }));
+
+vi.mock("./aiManualView", async (importOriginal) => {
+  const original = await importOriginal<typeof AiManualView>();
+  const settleManualView: typeof original.settleManualView = (...args) =>
+    manual.selected ?? original.settleManualView(...args);
+  return { ...original, settleManualView };
+});
 
 /** The addresses of two running copies of QuipClip. */
 const SERVER_URL = "http://127.0.0.1:49152/mcp";
@@ -64,9 +75,49 @@ function render(
   );
 }
 
+const UNAVAILABLE: McpPairingState = { ...MCP_PAIRING_OFF, phase: "unavailable" };
+
+/** The window of a server that no client can pair with, so direct HTTP shows with nothing to select. */
+const renderHttp = (view: McpStatusView, change: Partial<AiWindowState> = {}) =>
+  render(view, change, UNAVAILABLE);
+
+/**
+ * The section of the manual setup: its tag, its content and all that follows it. `summary` is its title
+ * in the language of `markup`.
+ */
+const manualOf = (markup: string, summary: string = en.aiWindow.manual.title) => {
+  const start = markup.lastIndexOf("<details", markup.indexOf(`${summary}</summary>`));
+  const end = markup.indexOf("</details>", start);
+  const section = markup.slice(start, end);
+  return {
+    start,
+    tag: section.slice(0, section.indexOf(">")),
+    section,
+    after: markup.slice(end),
+  };
+};
+
+/** The two ways of the manual setup, each with its name and whether it is selected. */
+const methodsOf = (markup: string) =>
+  [...markup.matchAll(/<button([^>]*role="tab"[^>]*)>([^<]*)<\/button>/g)].map(
+    ([, tag, name]) => [name, tag?.includes('aria-selected="true"')],
+  );
+
 /** The tag of the switch of the server, which comes first. */
 const switchOf = (markup: string) =>
   /<button[^>]*role="switch"[^>]*>/.exec(markup)?.[0];
+
+/**
+ * The status of the server: the classes of its dot, and the tag and the text of its element. All are
+ * empty unless the label, the dot, the text and the switch follow each other in this order.
+ */
+const statusOf = (markup: string) => {
+  const [, dot = "", tag = "", text = ""] =
+    /<\/label><\/div><span aria-hidden="true" class="([^"]*)"><\/span><p([^>]*)>([^<]*)<\/p><button[^>]*role="switch"/.exec(
+      markup,
+    ) ?? [];
+  return { dot, tag, text };
+};
 
 /** The tags of the switches of the grants, in the order of `MCP_GRANTS`. */
 const grantSwitchesOf = (markup: string) =>
@@ -90,6 +141,9 @@ async function showLanguage(language: "en" | "zh-CN"): Promise<void> {
 
 beforeAll(() => showLanguage("en"));
 afterAll(() => showLanguage("en"));
+afterEach(() => {
+  manual.selected = null;
+});
 
 describe("AiWindowView", () => {
   it("offers only the switch while the server is off, and names the risk before it starts", () => {
@@ -101,11 +155,19 @@ describe("AiWindowView", () => {
     expect(markup).not.toContain("127.0.0.1");
   });
 
-  it("shows the address, the masked token and both warnings while the server runs", () => {
-    const markup = render(ON);
+  it("leaves the height and the scrolling to the window around it", () => {
+    for (const view of [OFF, ON]) {
+      const tag = /<main[^>]*>/.exec(render(view))?.[0];
+      expect(tag).toContain("relative");
+      expect(tag).not.toMatch(/h-screen|w-screen|overflow/);
+    }
+  });
+
+  it("shows the address, the masked token and both warnings in direct HTTP", () => {
+    const markup = renderHttp(ON);
     expect(switchOf(markup)).toContain('aria-checked="true"');
     expect(markup).toContain(SERVER_URL);
-    expect(render(on(OTHER_URL))).toContain(OTHER_URL);
+    expect(renderHttp(on(OTHER_URL))).toContain(OTHER_URL);
     expect(markup).toContain("••••");
     for (const text of [
       en.aiWindow.tokenHidden,
@@ -147,9 +209,9 @@ describe("AiWindowView", () => {
       /<button[^>]*role="combobox"[^>]*>/.exec(markup)?.[0];
 
     for (const markup of [
-      render(ON, { isCopying: true }),
-      render(ON, { action: "rotating" }),
-      render(on(SERVER_URL, true)),
+      renderHttp(ON, { isCopying: true }),
+      renderHttp(ON, { action: "rotating" }),
+      renderHttp(on(SERVER_URL, true)),
     ]) {
       for (const text of copies) {
         // `disabled` would drop the focus of the button that the user pressed.
@@ -164,41 +226,94 @@ describe("AiWindowView", () => {
       }
     }
 
-    const free = render(ON);
-    expect(free).not.toContain('aria-disabled="true"');
-    expect(selectOf(free)).toBeDefined();
-    expect(selectOf(free)).not.toContain(' disabled=""');
+    for (const free of [render(ON), renderHttp(ON)]) {
+      expect(free).not.toContain('aria-disabled="true"');
+      expect(selectOf(free)).toBeDefined();
+      expect(selectOf(free)).not.toContain(' disabled=""');
+    }
+
+    // The copy for stdio needs no server, so it waits only for another copy.
+    const { copy } = en.aiWindow.setup;
+    for (const view of [OFF, ON]) {
+      const copying = render(view, { isCopying: true });
+      expect(buttonOf(copying, copy)).toContain('aria-disabled="true"');
+      expect(selectOf(copying)).toContain(' disabled=""');
+    }
+    const rotating = render(ON, { action: "rotating" });
+    expect(buttonOf(rotating, copy)).not.toContain('aria-disabled="true"');
+    expect(selectOf(rotating)).toContain(' disabled=""');
   });
 
-  it("has one status line, and says there that the server changes", () => {
-    for (const [view, text] of [
-      [ON, en.aiWindow.status.on],
-      [on(SERVER_URL, true), en.aiWindow.status.busy],
+  it("shows the dot and a short status between the label and the switch, in both languages", async () => {
+    const failed: McpStatusView = {
+      phase: "ready",
+      status: { revision: 3, running: false, url: null, busy: false, error: "stopped" },
+    };
+    const offDot = "bg-muted-foreground";
+    const busyDot = "bg-info motion-safe:animate-pulse";
+    for (const [language, catalog, onText, offText] of [
+      ["zh-CN", zhCN, "已开启", "未开启"],
+      ["en", en, "On", "Off"],
     ] as const) {
-      const markup = render(view);
-      expect(markup.match(/role="status"/g)).toHaveLength(1);
-      expect(markup.split(text)).toHaveLength(2);
+      await showLanguage(language);
+      const { busy, loading, starting, stopping } = catalog.aiWindow.status;
+      for (const [markup, text, tone, dot] of [
+        [render({ phase: "loading", status: null }), loading, "off", offDot],
+        [render(OFF), offText, "off", offDot],
+        [render(OFF, { action: "enabling" }), starting, "busy", busyDot],
+        [render(ON), onText, "on", "bg-success"],
+        [render(on(SERVER_URL, true)), busy, "busy", busyDot],
+        [render(ON, { action: "disabling" }), stopping, "busy", busyDot],
+        [render(failed), offText, "error", "bg-destructive"],
+      ] as const) {
+        const shown = statusOf(markup);
+        expect(shown.text).toBe(text);
+        expect(shown.dot, text).toContain(dot);
+        expect(shown.tag, text).toContain(`data-tone="${tone}"`);
+        // It stays in the row of the switch.
+        expect(shown.tag, text).not.toContain("basis-full");
+        expect(markup.match(/role="status"/g), text).toHaveLength(1);
+      }
     }
   });
 
-  it("confirms a new token in the status line, which a screen reader speaks", () => {
-    const markup = render(ON, { hasNewToken: true });
-    const start = markup.indexOf('role="status"');
-    expect(markup.slice(start, markup.indexOf("</p>", start))).toContain(
-      en.aiWindow.status.regenerated,
-    );
-    expect(markup.match(/role="status"/g)).toHaveLength(1);
-    expect(markup).not.toContain(en.aiWindow.status.on);
+  it("puts a long notice below the switch, and keeps the dot beside the switch", () => {
+    const { regenerated, unreadable } = en.aiWindow.status;
+    for (const [markup, text, tone, dot] of [
+      [render(ON, { hasNewToken: true }), regenerated, "on", "bg-success"],
+      [
+        render({ phase: "unreadable", status: null }),
+        unreadable,
+        "error",
+        "bg-destructive",
+      ],
+    ] as const) {
+      // The element is the one of the short texts, so a screen reader speaks the notice.
+      const shown = statusOf(markup);
+      expect(shown.text).toBe(text);
+      expect(shown.dot).toContain(dot);
+      expect(shown.tag).toContain(`data-tone="${tone}"`);
+      expect(shown.tag).toMatch(/order-last basis-full/);
+      expect(shown.tag).not.toMatch(/nowrap|truncate/);
+      expect(markup.match(/role="status"/g)).toHaveLength(1);
+      expect(describedBy(markup, switchOf(markup))[0]).toBe(text);
+    }
   });
 
   it("does not cut the address or the name of the AI tool", () => {
-    const markup = render(ON);
-    expect(/<code[^>]*>/.exec(markup)?.[0]).not.toContain("truncate");
-    expect(/<button[^>]*role="combobox"[^>]*>/.exec(markup)?.[0]).toContain(
-      "min-w-max",
-    );
-    // The row of the setup and the three rows of HTTP put the label above the value in a narrow window.
-    expect(markup.match(/max-\[420px\]:flex-col/g)).toHaveLength(4);
+    const http = renderHttp(ON);
+    expect(/<code[^>]*>/.exec(http)?.[0]).toContain("wrap-break-word");
+    expect(/<code[^>]*>/.exec(http)?.[0]).not.toContain("truncate");
+    // Each row puts its label above the value in a narrow window. stdio has one row, and HTTP has three.
+    for (const [markup, rows] of [
+      [render(ON), 1],
+      [http, 3],
+    ] as const) {
+      expect(/<button[^>]*role="combobox"[^>]*>/.exec(markup)?.[0]).toContain(
+        "min-w-max",
+      );
+      expect(markup.match(/max-\[420px\]:flex-col/g)).toHaveLength(rows);
+    }
   });
 
   it("has no switch to press before the status is there", () => {
@@ -293,13 +408,15 @@ describe("AiWindowView", () => {
   });
 
   it("names the place of the configuration for the selected tool", () => {
-    expect(render(ON, { client: "geminiCli" })).toContain("~/.gemini/settings.json");
-    expect(render(ON, { client: "generic" })).toContain(en.aiWindow.location.generic);
+    for (const show of [render, renderHttp]) {
+      expect(show(ON, { client: "geminiCli" })).toContain("~/.gemini/settings.json");
+      expect(show(ON, { client: "generic" })).toContain(en.aiWindow.location.generic);
+    }
   });
 
   it("speaks Chinese", async () => {
     await showLanguage("zh-CN");
-    const markup = render(ON);
+    const markup = renderHttp(ON);
     expect(markup).toContain(zhCN.aiWindow.enable);
     expect(markup).toContain(zhCN.aiWindow.warning.token);
     expect(markup).toContain(zhCN.aiWindow.warning.privacy);
@@ -488,44 +605,84 @@ describe("the pairing", () => {
     }
     expect(en.aiWindow.pairing.copyPrompt).toBe("Copy connection prompt");
     expect(zhCN.aiWindow.pairing.copyPrompt).toBe("复制连接提示词");
-    expect(en.aiWindow.setup.title).toBe("First-time setup");
-    expect(zhCN.aiWindow.setup.title).toBe("首次使用配置");
   });
 
-  it("opens the direct connection when no client can pair", () => {
-    const { http, pairing } = en.aiWindow;
-    /** The tag of the section with the title of HTTP. */
-    const sectionOf = (markup: string) => {
-      const start = markup.lastIndexOf("<details", markup.indexOf(http.title));
-      return markup.slice(start, markup.indexOf(">", start));
-    };
-    expect(sectionOf(render(ON))).not.toContain("open");
-    const markup = render(ON, {}, { ...MCP_PAIRING_OFF, phase: "unavailable" });
-    expect(sectionOf(markup)).toContain(' open=""');
+  it("opens direct HTTP when no client can pair, and only while the server runs", () => {
+    const { http, pairing, setup } = en.aiWindow;
+    const markup = renderHttp(ON);
+    const { tag, section } = manualOf(markup);
+    expect(tag).toContain(' open=""');
+    expect(methodsOf(markup)).toEqual([
+      [setup.title, false],
+      [http.title, true],
+    ]);
+    expect(section).toContain(SERVER_URL);
+    expect(section).not.toContain(setup.copy);
     expect(markup).toContain(pairing.unavailable);
     expect(markup).not.toContain(pairing.copyPrompt);
-    expect(markup).toContain(SERVER_URL);
+
+    const off = renderHttp(OFF);
+    expect(manualOf(off).tag).not.toContain(" open");
+    expect(methodsOf(off)).toEqual(methodsOf(render(OFF)));
   });
 
-  it("offers the setup at each time, with its own failure", () => {
-    const { copyFailure, http, setup } = en.aiWindow;
-    for (const view of [OFF, ON]) {
-      expect(render(view)).toContain(setup.title);
-      expect(render(view)).toContain(setup.copy);
+  it("asks for the server in direct HTTP only with a status that says it is off", () => {
+    const { http } = en.aiWindow;
+    manual.selected = { isOpen: true, method: "http", isHttpPreferred: false };
+    for (const [view, isKnownOff] of [
+      [OFF, true],
+      [{ phase: "loading", status: null }, false],
+      [{ phase: "unreadable", status: null }, false],
+    ] as const) {
+      const { section } = manualOf(render(view));
+      expect(section, view.phase).toContain(http.hint);
+      expect(section.includes(http.off), view.phase).toBe(isKnownOff);
+      // The two tabs are the only controls.
+      expect(section.match(/<button/g), view.phase).toHaveLength(2);
     }
-    expect(render(OFF)).not.toContain(http.title);
-    expect(render(OFF, { setupFailure: "setupUnavailable" })).toContain(
-      copyFailure.setupUnavailable,
-    );
   });
 
-  it("shows the complete setup and the risks before the start, with nothing to open first", async () => {
+  it("has one closed section with both ways, and stdio is selected, in both languages", async () => {
+    for (const [language, catalog, title, names, copy] of [
+      ["zh-CN", zhCN, "手动配置", ["stdio", "HTTP 直连"], "复制 stdio 配置"],
+      ["en", en, "Manual setup", ["stdio", "Direct HTTP"], "Copy stdio config"],
+    ] as const) {
+      await showLanguage(language);
+      const { http, manual, pairing, setup, tokenHidden } = catalog.aiWindow;
+      expect(manual.title).toBe(title);
+      expect(setup.copy).toBe(copy);
+      for (const view of [OFF, ON]) {
+        const markup = render(view);
+        const { start, tag, section } = manualOf(markup, title);
+        expect(markup.match(/<details/g)).toHaveLength(1);
+        expect(tag).not.toContain(" open");
+        expect(start).toBeGreaterThan(markup.indexOf(pairing.copyPrompt));
+        expect(/<div[^>]*role="tablist"[^>]*>/.exec(section)?.[0]).toContain(
+          `aria-label="${manual.method}"`,
+        );
+        expect(methodsOf(section)).toEqual([
+          [names[0], true],
+          [names[1], false],
+        ]);
+        // Only the selected way is in the page, so there is one menu of the AI tools.
+        expect(section).toContain(setup.steps);
+        expect(section).toContain(copy);
+        expect(markup.match(/role="combobox"/g)).toHaveLength(1);
+        for (const text of [http.hint, http.off, tokenHidden, SERVER_URL]) {
+          expect(markup).not.toContain(text);
+        }
+      }
+    }
+  });
+
+  it("has the complete setup and the risks before the start", async () => {
     for (const [language, catalog] of [
       ["zh-CN", zhCN],
       ["en", en],
     ] as const) {
       await showLanguage(language);
-      const { clients, enable, hint, location, setup, warning } = catalog.aiWindow;
+      const { clients, enable, hint, location, manual, setup, warning } =
+        catalog.aiWindow;
       for (const client of MCP_CLIENT_IDS) {
         const place =
           MCP_CLIENT_FILES[client] ??
@@ -536,116 +693,64 @@ describe("the pairing", () => {
           { phase: "unreadable", status: null },
         ] as const) {
           const markup = render(view, { client });
-          expect(markup).not.toContain("<details");
+          for (const text of [enable, hint, warning.privacy]) {
+            expect(markup, `${client}, ${view.phase}`).toContain(text);
+          }
+          const { section } = manualOf(markup, manual.title);
           for (const text of [
-            enable,
-            hint,
-            `>${setup.title}</h2>`,
             setup.steps,
             `>${clients[client]}</span>`,
             setup.copy,
             place,
-            warning.privacy,
           ]) {
-            expect(markup, `${client}, ${view.phase}`).toContain(text);
+            expect(section, `${client}, ${view.phase}`).toContain(text);
           }
-          expect(markup.match(/role="combobox"/g)).toHaveLength(1);
         }
       }
-      // The start keeps the layout until the server runs.
-      expect(render(OFF, { action: "enabling" })).not.toContain("<details");
     }
   });
 
-  it("puts the setup behind its title below the code while the server runs", async () => {
-    for (const [language, catalog] of [
-      ["zh-CN", zhCN],
-      ["en", en],
-    ] as const) {
-      await showLanguage(language);
-      const { pairing, setup } = catalog.aiWindow;
-      const markup = render(ON);
-      const start = markup.lastIndexOf("<details", markup.indexOf(setup.title));
-      expect(start).toBeGreaterThan(markup.indexOf(pairing.copyPrompt));
-      expect(markup.slice(start, markup.indexOf(">", start))).not.toContain(" open");
-      const section = markup.slice(start, markup.indexOf("</details>", start));
-      for (const text of [setup.title, setup.steps, setup.copy, 'role="combobox"']) {
-        expect(section).toContain(text);
-      }
-      // The setup shows one time.
-      expect(markup.split(setup.steps)).toHaveLength(2);
-    }
-  });
-
-  describe("the failure of the setup", () => {
+  describe("the failure of the copy for stdio", () => {
     const FAILURES = ["clipboard", "setupUnavailable"] as const;
     const { copyFailure, setup } = en.aiWindow;
 
-    /** The closed section of the setup, and what is between it and the next section. */
-    const partsOf = (markup: string) => {
-      const start = markup.lastIndexOf("<details", markup.indexOf(setup.title));
-      const end = markup.indexOf("</details>", start);
-      const section = markup.slice(start, end);
-      return {
-        tag: section.slice(0, section.indexOf(">")),
-        section,
-        after: markup.slice(end, markup.indexOf("<details", end)),
-      };
-    };
-
-    it("shows one time below the closed section while the server runs", () => {
-      // A copy from before the start can end after it, and the section is closed then.
-      for (const failure of FAILURES) {
-        const markup = render(ON, { setupFailure: failure });
-        const { tag, section, after } = partsOf(markup);
-        expect(tag).not.toContain(" open");
-        expect(section).not.toContain('role="alert"');
-        expect(section).not.toContain(copyFailure[failure]);
-        expect(after).toContain('role="alert"');
-        expect(after).toContain(copyFailure[failure]);
-        expect(markup.match(/role="alert"/g)).toHaveLength(1);
-        expect(markup.split(copyFailure[failure])).toHaveLength(2);
+    it("shows one time below the section, also while the section is closed", () => {
+      for (const view of [OFF, ON]) {
+        for (const failure of FAILURES) {
+          const markup = render(view, { setupFailure: failure });
+          const { tag, section, after } = manualOf(markup);
+          expect(tag).not.toContain(" open");
+          expect(section).not.toContain('role="alert"');
+          expect(section).not.toContain(copyFailure[failure]);
+          expect(after).toContain('role="alert"');
+          expect(after).toContain(copyFailure[failure]);
+          expect(markup.match(/role="alert"/g)).toHaveLength(1);
+          expect(markup.split(copyFailure[failure])).toHaveLength(2);
+        }
       }
 
       // The failure of another copy has its own place.
-      const other = partsOf(render(ON, { copyFailure: "clipboard" }));
+      const other = manualOf(render(ON, { copyFailure: "clipboard" }));
       expect(other.section).not.toContain('role="alert"');
       expect(other.after).not.toContain('role="alert"');
     });
 
     it("never opens or closes the section, so a new try leaves it as the user set it", () => {
-      // React writes `open` only when its value changes.
-      const normal = partsOf(render(ON));
-      expect(normal.tag).not.toContain(" open");
       const steps: Partial<AiWindowState>[] = [
         { setupFailure: "clipboard" },
         { setupFailure: null, isCopying: true },
         { setupFailure: null, copied: "setup" },
         { setupFailure: null, client: "geminiCli" },
       ];
-      for (const step of steps) {
-        const { tag, section } = partsOf(render(ON, step));
-        expect(tag).toBe(normal.tag);
-        for (const text of [setup.steps, setup.copy, 'role="combobox"']) {
-          expect(section).toContain(text);
+      for (const show of [render, renderHttp]) {
+        const normal = show(ON);
+        for (const step of steps) {
+          const markup = show(ON, step);
+          expect(manualOf(markup).tag).toBe(manualOf(normal).tag);
+          expect(methodsOf(markup)).toEqual(methodsOf(normal));
         }
       }
-    });
-
-    it("shows one time in the section, which is in full view, while the server is off", () => {
-      for (const failure of FAILURES) {
-        const markup = render(OFF, { setupFailure: failure });
-        expect(markup).not.toContain("<details");
-        const start = markup.lastIndexOf(
-          "<section",
-          markup.indexOf(`>${setup.title}</h2>`),
-        );
-        const section = markup.slice(start, markup.indexOf("</section>", start));
-        expect(section).toContain('role="alert"');
-        expect(section).toContain(copyFailure[failure]);
-        expect(markup.match(/role="alert"/g)).toHaveLength(1);
-        expect(markup.split(copyFailure[failure])).toHaveLength(2);
-      }
+      expect(manualOf(render(ON, { copied: "setup" })).section).toContain(setup.copy);
     });
   });
 
@@ -715,7 +820,7 @@ describe("the consent of the user", () => {
 
     const off = descriptionsOf(render(OFF));
     expect(off).toHaveLength(2);
-    expect(off[0]).toContain(status.off);
+    expect(off[0]).toBe(status.off);
     expect(off[1]).toContain(warning.privacy);
 
     // The start also gives these now, and the user hears of nothing else.
@@ -729,9 +834,7 @@ describe("the consent of the user", () => {
       access.grants.edit.detail,
     ]);
 
-    const running = descriptionsOf(render(ON));
-    expect(running).toHaveLength(1);
-    expect(running[0]).toContain(status.on);
+    expect(descriptionsOf(render(ON))).toEqual([status.on]);
   });
 
   it("shows one time, before the start and while the server runs", () => {
@@ -899,7 +1002,7 @@ describe("the access of the AI tools", () => {
         }
         const descriptions = describedBy(markup, switchOf(markup));
         expect(descriptions).toHaveLength(2);
-        expect(descriptions[0]).toContain(status[phase]);
+        expect(descriptions[0]).toBe(status[phase]);
         expect(descriptions[1]).toContain(warning.privacy);
       }
     }
