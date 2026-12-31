@@ -6,68 +6,36 @@ import {
   useRef,
   useState,
 } from "react";
-import { Trans, useTranslation } from "react-i18next";
+import { useTranslation } from "react-i18next";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { AlertCircle, AudioLines, Film, Loader2 } from "lucide-react";
+import { AudioLines, Loader2 } from "lucide-react";
 import { SHORT_STATE_INDICATOR_DELAY_MS } from "@/components/common/delayedIndicator";
-import { DiagnosticDetails } from "@/components/common/DiagnosticDetails";
 import { useDelayedVisibility } from "@/components/common/useDelayedIndicator";
 import { useOpenMediaAction } from "@/components/common/useOpenMediaAction";
 import { useShortcutLabels } from "@/components/common/useShortcutLabels";
-import { Button } from "@/components/ui/button";
 import {
-  audioOverrideStore,
-  getGeneratedSourceId,
   getSourceRevisionKey,
   mediaStore,
-  nativeAudioTrackStore,
-  previewAudioStreamOf,
   useAudioOverrides,
   useMediaStore,
-  AUDIO_FILE_EXTENSIONS,
-  VIDEO_FILE_EXTENSIONS,
-  type AudioProbe,
-  type AudioStreamOverride,
-  type ImportMediaResult,
   type MediaStoreState,
 } from "@/features/media";
 import { useWaveformStore, type WaveformStoreState } from "@/features/waveform";
 import { waveformController } from "@/features/waveform/instance";
-import {
-  attachedMediaStore,
-  useAttachedMediaStore,
-} from "@/features/sequence/attachedMedia";
+import { useAttachedMediaStore } from "@/features/sequence/attachedMedia";
 import { useSequenceMediaStore } from "@/features/sequence/media";
-import { sequencePlayback } from "@/features/sequence/playback";
-import { timelineStore, useTimelineStore } from "@/features/timeline";
+import { useTimelineStore } from "@/features/timeline";
 import {
-  clearScrubCue,
-  createVideoRefCallback,
   playbackStore,
   resolveTimecodeDisplay,
-  scrubAudioController,
-  setScrubCue,
   usePlaybackStore,
-  type PlaybackSource,
 } from "@/features/playback";
-import {
-  CHROMIUM_SEEK_TAIL_SECONDS,
-  createMseController,
-  type MseEnvironment,
-  type MseFailure,
-  type MseSource,
-} from "@/features/playback/mse/controller";
 import type { AudioPlayer } from "@/features/playback/audio/audioPlayer";
-import { createPcmCue } from "@/features/playback/mse/pcmCue";
-import { ANCHOR_MEDIA_TIME, videoStartSeconds } from "@/features/playback/mse/timeline";
+import { videoStartSeconds } from "@/features/playback/mse/timeline";
 import { cueTrace } from "@/features/playback/cueTrace";
-import { createWebAudioOutput } from "@/features/playback/mse/webAudio";
-import { openPreviewWindow } from "@/features/playback/mse/windowClient";
-import { pcmWindowRequest } from "@/features/playback/mse/windowRequests";
 import {
   previewCueGain,
   previewElementVolume,
-  previewMutePreferenceStore,
   usePreviewMutePreference,
 } from "@/features/settings/previewMutePreference";
 import { useTimecodePreference } from "@/features/settings/timecodePreference";
@@ -77,29 +45,11 @@ import {
 } from "@/lib/timecode";
 import { isMacOS } from "@/lib/platform";
 import { cn } from "@/lib/utils";
-import {
-  PICTURE_CHECK_INTERVAL_MS,
-  presentDecodeFailure,
-  resolvePictureCheck,
-  type DecodeFailureReason,
-  type DecodeFailureTrigger,
-  type PictureCheckEvent,
-  type PictureCheckState,
-} from "./decodeFailure";
-import {
-  createAnchorWaitController,
-  followDeferredNavigation,
-  reportAnchorWaitExpired,
-} from "./anchorWait";
-import {
-  classifyDecodeFailure,
-  describeMediaError,
-  NO_DECODE_EVIDENCE,
-  presentDecodeStall,
-  provesPartialDecode,
-  stepDecodeEvidence,
-  type DecodeEvidence,
-} from "./decodeRecovery";
+import { presentDecodeFailure, type DecodeFailureTrigger } from "./decodeFailure";
+import { DecodeFailureContent } from "./DecodeFailureContent";
+import { createDecodeRecord } from "./decodeRecord";
+import { presentDecodeStall } from "./decodeRecovery";
+import { EmptyPreview } from "./EmptyPreview";
 import {
   INITIAL_PREVIEW_FRAME_RATIO_STATE,
   previewFrameAspectRatio,
@@ -109,44 +59,18 @@ import {
   previewVideoObjectFit,
   stepPreviewFrameRatio,
 } from "./previewAspectRatio";
-import { formatSupportedFormats } from "./previewEmptyState";
 import { PreviewBoundaryBadges } from "./PreviewBoundaryBadges";
 import { PreviewBufferingIndicator } from "./PreviewBufferingIndicator";
+import type { MediaSourceOwner } from "./mediaSourceOwner";
+import type { NativeCueOwner } from "./nativeCueOwner";
+import { nativeAudioTrackRuleApplies } from "./nativeAudioTrack";
+import { currentPreviewPlatform } from "./previewPath";
+import type { HeldAudioStream } from "./audioStreamChange";
+import type { FirstPictureWait } from "./firstPictureWait";
 import {
-  createMediaSourceOwner,
-  createMediaSourceStoreActions,
-  type MediaSourceOwner,
-  type MediaSourcePaneReports,
-} from "./mediaSourceOwner";
-import { browserAudioParts, startAudioPreview } from "./audioPreview";
-import {
-  createNativeCueOwner,
-  nativeMediaTimeOrigin,
-  type NativeCueElement,
-  type NativeCueOwner,
-} from "./nativeCueOwner";
-import {
-  followEffectiveAudioTrack,
-  nativeAudioTrackRuleApplies,
-} from "./nativeAudioTrack";
-import {
-  currentPreviewPlatform,
-  previewPathOfMedia,
-  type PreviewPath,
-} from "./previewPath";
-import { audioStreamChangeEffect, type HeldAudioStream } from "./audioStreamChange";
-import { createFirstPictureWait, type FirstPictureWait } from "./firstPictureWait";
-import { createSettleWait } from "./settleWait";
-import { dispatchEndedEvent, dispatchPauseEvent } from "./pauseEndedEvents";
-import {
-  addMediaSourceNotice,
-  clearMediaSourceNotice,
   dismissMediaSourceNotice,
   mediaSourceNoticesFor,
-  mediaSourcePanelTrigger,
   NO_MEDIA_SOURCE_NOTICES,
-  rescansAtAttach,
-  resolveMediaSourceFailure,
   shownMediaSourceNotices as noticesShownFor,
 } from "./mediaSourceRules";
 import {
@@ -167,29 +91,23 @@ import {
   type FrameExportState,
 } from "@/features/frameExport";
 import { createSourceLifecycleGuard, formatPreviewTotalDuration } from "./previewFrame";
+import { previewPathOf, previewStreamOf } from "./previewSource";
 import { SubtitleOverlay } from "./SubtitleOverlay";
 import { PreviewTimecode } from "./PreviewTimecode";
 import { previewElementKey, previewSequenceGeneration } from "./previewElementKey";
+import { useAnchorWait } from "./useAnchorWait";
+import { useAudioSourcePlayer } from "./useAudioSourcePlayer";
+import { useAudioStreamChange } from "./useAudioStreamChange";
+import { useFrameCallbacks } from "./useFrameCallbacks";
+import { useNativeAudioTrack } from "./useNativeAudioTrack";
+import { useNativePcmCue } from "./useNativePcmCue";
+import { useScrubAudioRef } from "./useScrubAudioRef";
+import { useVideoEvents } from "./useVideoEvents";
+import { useVideoRefCallback } from "./useVideoRefCallback";
 
 // The playback store actions never change, so they are read once instead of through a
 // subscription for each one.
 const {
-  syncReady,
-  primeFirstFrame,
-  syncUnready,
-  syncPresentedFrame,
-  syncPresentationUnavailable,
-  syncBrowserDuration,
-  syncBrowserTime,
-  holdSeeks,
-  releaseSeekHold,
-  setSeekSettler,
-  syncSeeking,
-  syncSeeked,
-  syncPlay,
-  syncPause,
-  syncEnded,
-  syncDecodeStall,
   reloadStalledPreview,
   reset: resetPlayback,
   dismissError: dismissPlaybackError,
@@ -198,325 +116,12 @@ const {
 // The media store actions never change either.
 const { dismissError: dismissImportError } = mediaStore.getState();
 
-// The format names in the empty state come from the list the file dialog filters on, so the
-// two cannot disagree.
-const SUPPORTED_VIDEO_FORMATS = formatSupportedFormats(VIDEO_FILE_EXTENSIONS);
-const SUPPORTED_AUDIO_FORMATS = formatSupportedFormats(AUDIO_FILE_EXTENSIONS);
-
-/**
- * True when the preview must play a native source muted to show its first frame (ADR 003).
- * WKWebView, the web view of macOS, presents no frame of a paused element that loaded only its
- * metadata, and no frame at position 0 when the first frame starts after 0. The first frame
- * callback then waits for a play of the user, the status bar says "Preparing the preview…", and
- * a navigation before that play makes the calibration unavailable. WebView2 presents the first
- * frame of a paused element.
- */
-const PRIMES_FIRST_FRAME = isMacOS();
-
-/** The picture check of one mounted video element (see `resolvePictureCheck`). */
-interface PictureCheck {
-  readonly element: HTMLVideoElement;
-  readonly state: PictureCheckState;
-  /** The current wait for a picture, while the check is pending. */
-  readonly timer: number | null;
-  /** `performance.now()` when the check started to wait, or null before the first wait. */
-  readonly waitStartedAt: number | null;
-}
-
-/** Stops the wait of a picture check, so that its timer can no longer act. */
-function stopPictureCheckTimer(check: PictureCheck | null): void {
-  if (check !== null && check.timer !== null) {
-    window.clearTimeout(check.timer);
-  }
-}
-
-/**
- * The audio stream of `media` that the preview reads: its effective stream under `overrides`
- * (ADR 070). The default reads the override store now, as the ref callback of an element does
- * when it starts the windows.
- */
-function previewStreamOf(
-  media: ImportMediaResult,
-  overrides: Readonly<
-    Record<string, AudioStreamOverride>
-  > = audioOverrideStore.getState().overrides,
-): AudioProbe | null {
-  const sourceId = getGeneratedSourceId(media);
-  return previewAudioStreamOf(
-    media.probe,
-    sourceId === null ? undefined : overrides[sourceId],
-  );
-}
-
-/**
- * How the preview plays a source: the element opens it, or a MediaSource plays it (ADR 046).
- * `stream` is the audio stream that the windows read, whose codec decides between a copy and a
- * transcode of the audio.
- */
-function previewPathOf(
-  media: ImportMediaResult,
-  stream: AudioProbe | null = previewStreamOf(media),
-): PreviewPath {
-  return previewPathOfMedia(media, stream);
-}
-
-/**
- * The source as the remux windows of a MediaSource source need it (ADR 046). `stream` is the
- * stream whose codec chose `path.audio`, and the windows map it (ADR 070).
- */
-function toMseSource(
-  media: ImportMediaResult,
-  path: Extract<PreviewPath, { kind: "mediaSource" }>,
-  stream: AudioProbe | null,
-  rescanConfig: boolean,
-): MseSource {
-  return {
-    path: media.path,
-    size: media.size,
-    mtime: media.mtime,
-    container: path.container,
-    formatStartTime: media.probe.formatStartTime ?? null,
-    videoStartSeconds: path.videoStartSeconds,
-    durationSeconds: path.durationSeconds,
-    audio: path.audio,
-    audioCodec: stream?.codec ?? null,
-    audioStreamIndex: stream?.index ?? null,
-    videoStreamIndex: media.probe.videoStreamIndex,
-    pcm: stream !== null,
-    rescanConfig,
-  };
-}
-
-/** The browser side of the MediaSource controller. */
-const BROWSER_MSE_ENVIRONMENT: MseEnvironment = {
-  createMediaSource: () => {
-    const source = new MediaSource();
-    return { source, url: URL.createObjectURL(source) };
-  },
-  revokeObjectUrl: (url) => URL.revokeObjectURL(url),
-  isTypeSupported: (type) => MediaSource.isTypeSupported(type),
-  openWindow: (request, listener) => openPreviewWindow(request, listener),
-  // WebView2 is Chromium, which completes no seek just before a hole of the buffered data.
-  // WKWebView, the web view of macOS, does (ADR 046).
-  seekTailSeconds: isMacOS() ? 0 : CHROMIUM_SEEK_TAIL_SECONDS,
-};
-
-/**
- * Calls `callback` at each pointer and key gesture of the document, so a Web Audio cue can
- * start its AudioContext there. Returns a function that stops the calls.
- */
-function listenForPreviewGestures(callback: () => void): () => void {
-  const options = { capture: true };
-  document.addEventListener("pointerdown", callback, options);
-  document.addEventListener("keydown", callback, options);
-  return () => {
-    document.removeEventListener("pointerdown", callback, options);
-    document.removeEventListener("keydown", callback, options);
-  };
-}
-
 /**
  * True when a native source plays its frame step cue through Web Audio (ADR 062). In WKWebView
  * the hidden audio element of ADR 019 stops each single burst before its sound starts.
  * WebView2 is Chromium, whose element clock waits for the sound, so Windows keeps the element.
  */
 const NATIVE_SOURCE_PCM_CUE = isMacOS();
-
-/** The audio output of a Web Audio cue, which reports the state of its context to the trace. */
-function createTracedWebAudioOutput(gain: number) {
-  return createWebAudioOutput(gain, (state) => {
-    cueTrace("context", { state });
-  });
-}
-
-/**
- * Starts the Web Audio cue of `element`, which plays `stream` of `media` (ADR 062). `originSeconds` is
- * the source time of media time 0 of that element.
- */
-function attachNativeCue(
-  owner: NativeCueOwner,
-  element: NativeCueElement,
-  media: ImportMediaResult,
-  stream: AudioProbe,
-  originSeconds: number,
-): void {
-  owner.attach(
-    element,
-    {
-      sourceRevisionKey: getSourceRevisionKey(media),
-      source: {
-        path: media.path,
-        size: media.size,
-        mtime: media.mtime,
-        formatStartTime: media.probe.formatStartTime ?? null,
-        audioCodec: stream.codec,
-        audioStreamIndex: stream.index,
-      },
-      originSeconds,
-    },
-    previewCueGain(previewMutePreferenceStore.getState()),
-  );
-}
-
-/** The owner of the Web Audio cue of a native source (ADR 062) and of an audio source (ADR 109). */
-function createPreviewNativeCueOwner(): NativeCueOwner {
-  return createNativeCueOwner({
-    createCue: (target, gain) =>
-      createPcmCue({
-        videoStartSeconds: target.originSeconds,
-        createOutput: createTracedWebAudioOutput,
-        gain,
-        trace: cueTrace,
-        openPcmWindow: (startSeconds, listener) =>
-          openPreviewWindow(
-            pcmWindowRequest({ ...target.source, container: "native" }, startSeconds),
-            listener,
-          ),
-      }),
-    setScrubCue,
-    clearScrubCue,
-    listenForGestures: listenForPreviewGestures,
-    trace: cueTrace,
-  });
-}
-
-/**
- * The owner of the MediaSource controller and the Web Audio cue of the preview (ADR 046), with
- * the browser, the window client and the playback store behind it. `pane` receives what the
- * pane shows.
- */
-function createPreviewMediaSourceOwner(pane: MediaSourcePaneReports): MediaSourceOwner {
-  return createMediaSourceOwner({
-    createController: (element, source, events) =>
-      createMseController(element, source, BROWSER_MSE_ENVIRONMENT, events),
-    createCue: (source, gain) =>
-      createPcmCue({
-        videoStartSeconds: source.videoStartSeconds,
-        createOutput: createTracedWebAudioOutput,
-        gain,
-        trace: cueTrace,
-        // On FLV the PCM comes with the video windows. Each other source reads its own PCM windows
-        // of the audio lane.
-        openPcmWindow:
-          source.container === "flv"
-            ? undefined
-            : (startSeconds, listener) =>
-                openPreviewWindow(pcmWindowRequest(source, startSeconds), listener),
-      }),
-    setScrubCue,
-    listenForGestures: listenForPreviewGestures,
-    trace: cueTrace,
-    store: createMediaSourceStoreActions(playbackStore),
-    pane,
-    // WKWebView, the web view of macOS, completes a seek whose data arrived late on the wrong
-    // frame (ADR 046). WebView2 does not.
-    repairsLateSeeks: isMacOS(),
-    // WKWebView sometimes never ends a seek that starts a few milliseconds after a `seeked`, so
-    // the seeks of the store wait a little after each one (ADR 046).
-    holdsSeeksAfterSeeked: isMacOS(),
-    warn: (message) => {
-      console.warn(message);
-    },
-  });
-}
-
-/**
- * Builds the timing descriptor the playback store attaches, or null when no media is open.
- */
-function toPlaybackSource(media: ImportMediaResult | null): PlaybackSource | null {
-  if (!media) {
-    return null;
-  }
-  // The anchor of a MediaSource source is known before its first frame (ADR 046), and so is the anchor
-  // of an audio source (ADR 109), and of an MP4 whose import gives the time of its first picture (ADR
-  // 107, ADR 108).
-  const path = previewPathOf(media).kind;
-  const first = media.firstPictureTime;
-  return {
-    path: media.path,
-    size: media.size,
-    mtime: media.mtime,
-    videoTimeBase: media.probe.videoTimeBase,
-    videoStartPts: media.probe.videoStartPts,
-    videoDurationTicks: media.probe.videoDurationTicks,
-    approximateDurationSeconds: media.probe.approximateDurationSeconds,
-    avgFrameRate: media.probe.avgFrameRate,
-    rFrameRate: media.probe.rFrameRate,
-    reportedFrameCount: media.probe.reportedFrameCount,
-    mediaSource: path === "mediaSource",
-    audioOnly: path === "audio",
-    anchorMediaTime:
-      path !== "native"
-        ? ANCHOR_MEDIA_TIME
-        : first === undefined
-          ? null
-          : first.n / first.d,
-  };
-}
-
-/** The tags of the decode-failure reason messages. `<mono>` wraps a technical value. */
-const REASON_COMPONENTS = {
-  mono: <span className="font-mono text-preview-foreground" />,
-};
-
-/**
- * The reason line of the decode-failure panel.
- *
- * `Trans` types its values from the key. For a union of keys it requires the placeholders of
- * every member, so each case narrows the reason to one placeholder shape and its values.
- */
-function DecodeFailureReasonText({ reason }: { reason: DecodeFailureReason }) {
-  const { t } = useTranslation();
-  switch (reason.shape) {
-    case "full":
-      return (
-        <Trans
-          t={t}
-          i18nKey={reason.key}
-          values={reason.values}
-          components={REASON_COMPONENTS}
-        />
-      );
-    case "noProfile":
-      return (
-        <Trans
-          t={t}
-          i18nKey={reason.key}
-          values={reason.values}
-          components={REASON_COMPONENTS}
-        />
-      );
-    case "noPixelFormat":
-      return (
-        <Trans
-          t={t}
-          i18nKey={reason.key}
-          values={reason.values}
-          components={REASON_COMPONENTS}
-        />
-      );
-    case "codecOnly":
-      return (
-        <Trans
-          t={t}
-          i18nKey={reason.key}
-          values={reason.values}
-          components={REASON_COMPONENTS}
-        />
-      );
-    case "container":
-      return (
-        <Trans
-          t={t}
-          i18nKey={reason.key}
-          values={reason.values}
-          components={REASON_COMPONENTS}
-        />
-      );
-    case "plain":
-      return t(reason.key);
-  }
-}
 
 const selectMediaSources = (state: MediaStoreState) => state.sources;
 const selectWaveformSources = (state: WaveformStoreState) => state.sources;
@@ -564,6 +169,22 @@ function WaveformNotices({ onReturnFocus }: { onReturnFocus: () => void }) {
   ));
 }
 
+/**
+ * The preview of the attached clip, with its notices and the timecode row.
+ *
+ * The pane holds the state, the conditions of each part, and each ref that more than one part
+ * reads. The hooks beside it do the work on the media:
+ *
+ * - `useVideoRefCallback`, `useVideoEvents` and `useFrameCallbacks`: the video element.
+ * - `useAnchorWait`: the bounded wait for the calibration anchor.
+ * - `useAudioSourcePlayer`: the player of an audio source, in place of a video element.
+ * - `useNativePcmCue` and `useScrubAudioRef`: the two cues of a frame step.
+ * - `useNativeAudioTrack` and `useAudioStreamChange`: the effective audio stream.
+ *
+ * Within each effect phase, React runs the effects, and their cleanups, in the order of the calls
+ * below. Layout effects run before passive effects, even when a passive hook appears first. Keep
+ * the order of the calls.
+ */
 export function PreviewPane() {
   const { t } = useTranslation();
   const mediaSources = useMediaStore(selectMediaSources);
@@ -659,36 +280,11 @@ export function PreviewPane() {
   // the failure renders, so the follower of the native audio track leaves that element alone
   // (ADR 070). A new element clears it.
   const failedElementRef = useRef<HTMLVideoElement | null>(null);
-  // What each video element has shown of its source, and the revision keys of the sources that
-  // an element proved to decode in part (`provesPartialDecode`). A decode error of such a source
-  // stops a file that decodes in part (`classifyDecodeFailure`). The record holds for the
-  // source, not for one element: the new element of a reload can seek before its own first
-  // frame, when the calibration is unavailable, and an error of that seek is a stall too. A new
-  // media object, also a new import of the same file, starts the record again.
-  const [decodeEvidence] = useState(
-    () => new WeakMap<HTMLVideoElement, DecodeEvidence>(),
-  );
-  const [decodedSources] = useState(() => new Set<string>());
-  // For each MediaSource FLV source, the reload generation whose element scans for decoder
-  // configurations before the window at the place of a decode error (ADR 046, "Failures"). A
-  // stall reloads the element at the next seek, and that element asks for the scan.
-  const [rescanGenerations] = useState(() => new Map<string, number>());
+  // What the elements showed of their sources, which tells a stall from a failure (ADR 039).
+  const [decodeRecord] = useState(createDecodeRecord);
   // The notices about a video that plays through FFmpeg (ADR 046), for the source revision they
   // belong to, and the ones that the user dismissed.
   const [mediaSourceNotices, setMediaSourceNotices] = useState(NO_MEDIA_SOURCE_NOTICES);
-  const recordDecodeEvidence = useCallback(
-    (element: HTMLVideoElement, revisionKey: string, event: "frame" | "seeking") => {
-      const next = stepDecodeEvidence(
-        decodeEvidence.get(element) ?? NO_DECODE_EVIDENCE,
-        event,
-      );
-      decodeEvidence.set(element, next);
-      if (provesPartialDecode(next)) {
-        decodedSources.add(revisionKey);
-      }
-    },
-    [decodeEvidence, decodedSources],
-  );
 
   // The focus target when a notice that held the focus leaves: the user closed it, or the
   // store removed it. The section holds the notices, so the focus stays where the user was,
@@ -699,37 +295,6 @@ export function PreviewPane() {
     sectionRef.current?.focus({ preventScroll: true });
   }, []);
   const [sourceGuard] = useState(() => createSourceLifecycleGuard());
-
-  // The bounded wait for the calibration anchor while a navigation waits for it (see
-  // `anchorWait.ts`). It runs only while the store reports a deferred navigation. When a visible
-  // element presents no frame for the whole wait, the pane reports it. The first time for a
-  // source the store loads a new element (ADR 063), and the wait arms again for it. The next
-  // time the calibration leaves `calibrating` and the navigation runs on the approximate path.
-  // With nothing deferred, the calibration stays open until a frame comes.
-  const [anchorWait] = useState(() =>
-    createAnchorWaitController<HTMLVideoElement>(
-      {
-        setTimer: (callback, milliseconds) => window.setTimeout(callback, milliseconds),
-        clearTimer: (handle) => window.clearTimeout(handle),
-      },
-      (element) => {
-        reportAnchorWaitExpired(playbackStore, element, (key) =>
-          sourceGuard.isActive(key),
-        );
-      },
-    ),
-  );
-
-  // The failure handler of the latest render. The MediaSource controller outlives the render that
-  // started it, so it reports through this ref.
-  const mediaSourceFailureRef = useRef<
-    | ((
-        sourceRevisionKey: string,
-        element: HTMLVideoElement,
-        failure: MseFailure,
-      ) => void)
-    | null
-  >(null);
 
   // The MediaSource controller and the Web Audio cue of the element of a MediaSource source
   // (ADR 046). The video ref callback below builds the owner at its first call, starts them
@@ -764,26 +329,8 @@ export function PreviewPane() {
     audioPlayerRef.current?.setGain(gain);
   }, [isMuted, volumePercent]);
 
-  // The wait follows the deferred navigation of the store, and it counts only while the
-  // document is visible, because a hidden window presents no frames.
-  useEffect(() => {
-    const isVisible = () => document.visibilityState !== "hidden";
-    const stopFollowing = followDeferredNavigation(
-      playbackStore,
-      anchorWait,
-      () => videoRef.current,
-      isVisible,
-    );
-    const onVisibilityChange = () => {
-      anchorWait.visibility(isVisible());
-    };
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => {
-      stopFollowing();
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-      anchorWait.disarm();
-    };
-  }, [anchorWait]);
+  // The wait follows the deferred navigation of the store (`anchorWait.ts`).
+  const anchorWait = useAnchorWait(videoRef, sourceGuard);
 
   // The trace of the frame step cue records each change of the visibility of the page, because
   // a hidden window can stop the audio of the cue (ADR 077).
@@ -829,8 +376,7 @@ export function PreviewPane() {
     setPreviousSequenceGeneration(sequenceGeneration);
     setFailureTrigger(null);
     setMediaSourceNotices({ ...NO_MEDIA_SOURCE_NOTICES, sourceRevisionKey });
-    decodedSources.clear();
-    rescanGenerations.clear();
+    decodeRecord.restart();
   }
 
   // Reset playback store if media disappears
@@ -849,12 +395,11 @@ export function PreviewPane() {
   // element, at the start of the source. Without a stall, and for another file, the reload does
   // nothing.
   useEffect(() => {
-    decodedSources.clear();
-    rescanGenerations.clear();
+    decodeRecord.restart();
     if (media) {
       reloadStalledPreview(getSourceRevisionKey(media));
     }
-  }, [media, decodedSources, rescanGenerations]);
+  }, [media, decodeRecord]);
 
   // Synchronously activate / deactivate source identity before browser paint (ADR 003)
   useLayoutEffect(() => {
@@ -918,125 +463,18 @@ export function PreviewPane() {
   // conditions that `previewVideoObjectFit` names. It keeps its shape with bars otherwise.
   const videoObjectFit = previewVideoObjectFit(shownRatio, frameAspectRatio);
 
-  // The picture check of the mounted video element. The ref callback clears it when the
-  // element leaves the tree: on a source change, on the decode-failure panel, and on unmount.
-  const pictureCheckRef = useRef<PictureCheck | null>(null);
   // The wait for the first frame callback of an MP4 whose import gives the time of its first
   // picture, or null for each other source (ADR 107). The frame callback loop starts and ends it.
   const firstPictureWaitRef = useRef<FirstPictureWait | null>(null);
-  // The picture check runner of the latest render. The frame callback loop and the wait
-  // timer outlive the render that started them, so they call the runner through this ref.
-  const runPictureCheckRef = useRef<
-    ((element: HTMLVideoElement, event: PictureCheckEvent) => void) | null
-  >(null);
 
   const videoSrc = useMemo(
     () => (mediaPath === undefined ? undefined : convertFileSrc(mediaPath)),
     [mediaPath],
   );
 
-  // Registers and unregisters the video element in the playback store with exact ownership.
-  //
-  // The callback identity must stay stable for the whole life of the component. It must not
-  // follow the media object: a re-import of the file that is already open builds a new media
-  // object with the same revision key, so React would detach and re-attach the same element
-  // against the same node, and the store would re-anchor calibration at the position that
-  // element had already reached (ADR 003). Mark In would then write a wrong PTS while the
-  // store still reports `ready`. The source and the store actions are therefore read when the
-  // callback runs, not captured when it is built.
-  const ownerRef = useRef<((element: HTMLVideoElement | null) => void) | null>(null);
-
-  // The owner is built on the first invocation, which React makes while it attaches the node.
-  // Do not move this factory into useMemo: a useMemo body is inlined into render, so the
-  // accessors below would count as a ref reaching a function during render and
-  // `react-hooks/refs` would reject it. A useCallback body runs only when React invokes the
-  // callback, which is also the only time the accessors read or write videoRef.current.
-  const videoRefCallback = useCallback(
-    (element: HTMLVideoElement | null) => {
-      ownerRef.current ??= createVideoRefCallback<HTMLVideoElement>({
-        getElement: () => videoRef.current,
-        setElement: (node) => {
-          videoRef.current = node;
-        },
-        getSource: () => toPlaybackSource(attachedMediaStore.getState().media),
-        attach: (source, node) => playbackStore.getState().attach(source, node),
-        detach: (sourceRevisionKey, node) =>
-          playbackStore.getState().detach(sourceRevisionKey, node),
-      });
-      ownerRef.current(element);
-      if (element === null) {
-        // A removed element ends its picture check and its wait for the anchor, so a pending
-        // wait cannot act on it. Its MediaSource stops with it.
-        stopPictureCheckTimer(pictureCheckRef.current);
-        pictureCheckRef.current = null;
-        anchorWait.disarm();
-        const owner = mediaSourceOwnerRef.current;
-        const held = owner?.element() ?? null;
-        if (owner && held !== null) {
-          owner.detach(held);
-        }
-        return;
-      }
-      failedElementRef.current = null;
-      const audioLevel = previewMutePreferenceStore.getState();
-      element.volume = previewElementVolume(audioLevel.volumePercent);
-      // A MediaSource source starts its controller after the store attached the element, so
-      // the first reports find the attachment (ADR 046). The windows map the effective audio
-      // stream at this moment, and a later change replaces the element (ADR 070).
-      const current = attachedMediaStore.getState().media;
-      const stream = current === null ? null : previewStreamOf(current);
-      const path = current === null ? null : previewPathOf(current, stream);
-      if (current !== null && path?.kind === "mediaSource") {
-        const key = getSourceRevisionKey(current);
-        mediaSourceOwnerRef.current ??= createPreviewMediaSourceOwner({
-          onNonMonotonic: (sourceKey) =>
-            setMediaSourceNotices((notices) =>
-              addMediaSourceNotice(
-                notices,
-                sourceKey,
-                "preview.mediaSource.timestampsDecrease",
-              ),
-            ),
-          onAudioOmitted: (sourceKey) =>
-            setMediaSourceNotices((notices) =>
-              addMediaSourceNotice(notices, sourceKey, "preview.mediaSource.noSound"),
-            ),
-          onFailure: (sourceKey, node, failure) => {
-            mediaSourceFailureRef.current?.(sourceKey, node, failure);
-          },
-        });
-        mediaSourceOwnerRef.current.attach(
-          element,
-          {
-            sourceRevisionKey: key,
-            source: toMseSource(
-              current,
-              path,
-              stream,
-              rescansAtAttach(
-                rescanGenerations,
-                key,
-                playbackStore.getState().reloadGeneration,
-              ),
-            ),
-            hasAudio: stream !== null,
-          },
-          previewCueGain(audioLevel),
-        );
-      }
-    },
-    [anchorWait, rescanGenerations],
-  );
-
-  // The Web Audio cue of a native source on macOS (ADR 062). It needs the source time of media
-  // time 0. A native source has that time only after the calibration of ADR 003, so the cue
-  // starts when the calibration is ready. The hidden audio element below stays out of the tree
-  // while this flag holds, and it is the cue in every other case, such as a calibration that is
-  // unavailable. A new element (`elementKey`), a new source or a lost calibration stops the cue.
-  // A recalibration stops it too, and it starts again when the new element calibrates (ADR 063).
-  // A change of the effective audio stream replaces the cue, with its PCM and its windows, and the
-  // element and its calibration stay (ADR 070): the effect depends on `previewStreamIndex`, and
-  // the owner takes a cue of another stream for a new attachment.
+  // True while the Web Audio cue is the cue of a native source on macOS (ADR 062), from a ready
+  // calibration on. The hidden audio element below stays out of the tree while this flag holds,
+  // and it is the cue in every other case, such as a calibration that is unavailable.
   const usesNativePcmCue =
     NATIVE_SOURCE_PCM_CUE &&
     media !== null &&
@@ -1047,89 +485,31 @@ export function PreviewPane() {
     attachedSourceRevisionKey === sourceRevisionKey &&
     calibrationStatus === "ready" &&
     videoStartSeconds(media.probe.videoStartPts, media.probe.videoTimeBase) !== null;
-  useEffect(() => {
-    if (!usesNativePcmCue) {
-      return;
-    }
-    // The media and the anchor are read here, so a re-import of the open file, which keeps the
-    // key, keeps the cue that runs. The stream is read from the override store now, as the
-    // windows of a MediaSource element read it at their start.
-    const current = attachedMediaStore.getState().media;
-    const element = videoRef.current;
-    const stream = current === null ? null : previewStreamOf(current);
-    if (
-      current === null ||
-      element === null ||
-      stream === null ||
-      getSourceRevisionKey(current) !== sourceRevisionKey
-    ) {
-      return;
-    }
-    // The anchor, and not the frame on screen: a navigation that waited for the anchor clears
-    // the frame in the same update that makes the calibration ready.
-    const originSeconds = nativeMediaTimeOrigin(
-      playbackStore.getState().calibrationAnchorMediaTime(),
-      current.probe.videoStartPts,
-      current.probe.videoTimeBase,
-    );
-    if (originSeconds === null) {
-      return;
-    }
-    const owner = (nativeCueOwnerRef.current ??= createPreviewNativeCueOwner());
-    attachNativeCue(owner, element, current, stream, originSeconds);
-    return () => {
-      owner.detach(element);
-    };
-  }, [usesNativePcmCue, sourceRevisionKey, elementKey, previewStreamIndex]);
+  useNativePcmCue({
+    usesNativePcmCue,
+    sourceRevisionKey,
+    elementKey,
+    previewStreamIndex,
+    videoRef,
+    nativeCueOwnerRef,
+  });
 
-  // The player of an audio source and its step cue (ADR 109). A new element key replaces both, as it
-  // replaces a video element. As in the ref callback of that element, the media, the stream and the
-  // level are read here, so a new import of the open file keeps the player.
+  // An audio source plays in a player of its own, with its step cue (ADR 109).
   const playsAudio = isAudio && !decodeFailed;
-  useLayoutEffect(() => {
-    const current = attachedMediaStore.getState().media;
-    const source = toPlaybackSource(current);
-    if (!playsAudio || current === null || source === null) {
-      return;
-    }
-    const stream = previewStreamOf(current);
-    const path = previewPathOf(current, stream);
-    if (stream === null || path.kind !== "audio") {
-      return;
-    }
-    const { player, stop } = startAudioPreview({
-      source,
-      timeline: path.timeline,
-      parts: browserAudioParts(current, stream, path.timeline),
-      level: previewCueGain(previewMutePreferenceStore.getState()),
-      store: playbackStore,
-      sequence: sequencePlayback,
-      decodedSources,
-      onFailure: setFailureTrigger,
-    });
-    audioPlayerRef.current = player;
-    audioPlayerStreamRef.current = {
-      sourceRevisionKey: getSourceRevisionKey(source),
-      audioStreamIndex: stream.index,
-    };
-    const cueOwner = (nativeCueOwnerRef.current ??= createPreviewNativeCueOwner());
-    attachNativeCue(cueOwner, player, current, stream, path.timeline.originSeconds);
-    return () => {
-      audioPlayerRef.current = null;
-      audioPlayerStreamRef.current = null;
-      cueOwner.detach(player);
-      stop();
-    };
-  }, [playsAudio, elementKey, decodedSources]);
+  useAudioSourcePlayer({
+    playsAudio,
+    elementKey,
+    decodedSources: decodeRecord.decodedSources,
+    nativeCueOwnerRef,
+    audioPlayerRef,
+    audioPlayerStreamRef,
+    setFailureTrigger,
+  });
 
-  // The audio track of a native element on macOS (ADR 070, "The native preview"). The preview
-  // turns on the track of the effective stream when the tracks of the element match the streams
-  // of the probe, reads the tracks back, and records for the source the stream that it checked
-  // and whether the element plays it, which decides the note of the submenu. Each attachment of a
-  // new element, a new source and a change of the effective stream apply the rule again. An
-  // element that does not play again is left alone: a stalled one (ADR 039), one that failed to
-  // decode, and one that a recalibration retired (ADR 063). A MediaSource element is never
-  // touched: its windows map the effective stream.
+  // The audio track of a native element on macOS follows the effective stream (ADR 070, "The
+  // native preview"). An element that does not play again is left alone: a stalled one (ADR 039),
+  // one that failed to decode, and one that a recalibration retired (ADR 063). A MediaSource
+  // element is never touched: its windows map the effective stream.
   const followsNativeAudioTrack =
     media !== null &&
     previewPath !== null &&
@@ -1143,543 +523,67 @@ export function PreviewPane() {
       pathKind: previewPath.kind,
       probe: media.probe,
     });
-  useEffect(() => {
-    if (!followsNativeAudioTrack) {
-      return;
-    }
-    // The media, the element and the stream are read here, as the effect of the cue above reads
-    // them, so the rule acts on the element of this key with the stream of the override store.
-    const current = attachedMediaStore.getState().media;
-    const element = videoRef.current;
-    const sourceId = current === null ? null : getGeneratedSourceId(current);
-    const streamIndex =
-      current === null ? null : (previewStreamOf(current)?.index ?? null);
-    if (
-      current === null ||
-      element === null ||
-      sourceId === null ||
-      streamIndex === null ||
-      getSourceRevisionKey(current) !== sourceRevisionKey
-    ) {
-      return;
-    }
-    // A late `addtrack` can come after the element, the source or the stream changed and before
-    // the cleanup ran, so each run checks again that this element still plays this source and
-    // stream.
-    const isCurrent = () => {
-      const playback = playbackStore.getState();
-      const now = attachedMediaStore.getState().media;
-      return (
-        videoRef.current === element &&
-        element.isConnected &&
-        element.error === null &&
-        failedElementRef.current !== element &&
-        playback.decodeStall === null &&
-        !playback.isRecalibrating &&
-        playback.attachedSourceRevisionKey === sourceRevisionKey &&
-        now !== null &&
-        getSourceRevisionKey(now) === sourceRevisionKey &&
-        previewStreamOf(now)?.index === streamIndex
-      );
-    };
-    const stop = followEffectiveAudioTrack(
-      element,
-      current.probe.audioStreams ?? [],
-      streamIndex,
-      {
-        isCurrent,
-        onResult: (result) =>
-          nativeAudioTrackStore
-            .getState()
-            .record(sourceId, streamIndex, result === "follows"),
-      },
-    );
-    return () => {
-      stop();
-      // An element that stalled, failed or was retired by a recalibration no longer plays, so its
-      // result says nothing about the next element: the note shows until a live element applies
-      // the rule again. A switch to another clip or source keeps the record.
-      const playback = playbackStore.getState();
-      if (
-        playback.decodeStall !== null ||
-        playback.isRecalibrating ||
-        failedElementRef.current === element
-      ) {
-        nativeAudioTrackStore.getState().forget(sourceId);
-      }
-    };
-  }, [followsNativeAudioTrack, sourceRevisionKey, elementKey, previewStreamIndex]);
+  useNativeAudioTrack({
+    followsNativeAudioTrack,
+    sourceRevisionKey,
+    elementKey,
+    previewStreamIndex,
+    videoRef,
+    failedElementRef,
+  });
 
-  // A change of the effective audio stream (ADR 070). The windows of a MediaSource element and of the
-  // audio player map the stream that they read when the element started, so a change replaces the
-  // element through the reload of ADR 039, with no stall, as a recalibration does (ADR 063). The new
-  // element reads the stream again in the ref callback above, and the new player reads it in the
-  // layout effect above. The listener reads the media and the owners when the override changes, so
-  // the replacement starts in the task of the choice of the user, and the mark of the submenu and
-  // the stream of the new windows come from one state.
-  useEffect(
-    () =>
-      audioOverrideStore.subscribe((state, previous) => {
-        if (state.overrides === previous.overrides) {
-          return;
-        }
-        const current = attachedMediaStore.getState().media;
-        if (current === null) {
-          return;
-        }
-        const key = getSourceRevisionKey(current);
-        const stream = previewStreamOf(current, state.overrides);
-        const path = previewPathOf(current, stream);
-        const effect = audioStreamChangeEffect({
-          path: path.kind,
-          sourceRevisionKey: key,
-          previousStreamIndex:
-            previewStreamOf(current, previous.overrides)?.index ?? null,
-          effectiveStreamIndex: stream?.index ?? null,
-          // The failure of the render that the user sees: the render-phase reset clears it for
-          // a new media object, so it belongs to the attached source.
-          showsFailure: decodeFailedRef.current,
-          held:
-            path.kind === "audio"
-              ? audioPlayerStreamRef.current
-              : path.kind === "mediaSource"
-                ? (mediaSourceOwnerRef.current?.held() ?? null)
-                : (nativeCueOwnerRef.current?.held() ?? null),
-          // Step 8 of an open changes the overrides after the new sequence (ADR 072).
-          isNewSequence:
-            previewSequenceGeneration(timelineStore.getState()) !==
-            committedSequenceGenerationRef.current,
-        });
-        // A cue to replace needs nothing here: the effect of the cue above depends on the stream
-        // index, so the render that this change starts replaces the cue.
-        if (effect !== "reloadElement" && effect !== "retryFailed") {
-          return;
-        }
-        // The notice that the preview plays no sound was about the stream of the old windows.
-        setMediaSourceNotices((notices) =>
-          clearMediaSourceNotice(notices, key, "preview.mediaSource.noSound"),
-        );
-        if (effect === "retryFailed") {
-          // The element mounts again, as for a new import of the open file. Its ref callback
-          // attaches it to the store, which detached the failed element, and starts a new
-          // controller that reads the new stream. The picture check of the failed element ended
-          // when that element left the tree, and the new element starts its own. A navigation
-          // that waits for the attach, as a playback that crossed into this clip, keeps its seek
-          // and loses its play first, so the playback does not start again on the new element.
-          sequencePlayback.dropPlayIntent();
-          setFailureTrigger(null);
-          return;
-        }
-        sequencePlayback.store.getState().replacePreviewElement(key);
-      }),
-    [],
-  );
+  // A change of the effective audio stream replaces the reader of the old one (ADR 070).
+  useAudioStreamChange({
+    committedSequenceGenerationRef,
+    decodeFailedRef,
+    audioPlayerStreamRef,
+    mediaSourceOwnerRef,
+    nativeCueOwnerRef,
+    setMediaSourceNotices,
+    setFailureTrigger,
+  });
 
-  // Registers and unregisters the hidden scrub audio element with exact ownership (ADR 019).
-  // The callback identity is stable for the life of the component. The closure holds the element
-  // it attached, and the controller's own `attached !== element` guard rejects a detach for an
-  // element it does not hold.
-  const scrubOwnerRef = useRef<((element: HTMLAudioElement | null) => void) | null>(
-    null,
-  );
-
-  const scrubAudioRefCallback = useCallback((element: HTMLAudioElement | null) => {
-    scrubOwnerRef.current ??= (() => {
-      let ownedElement: HTMLAudioElement | null = null;
-      return (node: HTMLAudioElement | null) => {
-        if (node) {
-          ownedElement = node;
-          scrubAudioRef.current = node;
-          node.volume = previewElementVolume(
-            previewMutePreferenceStore.getState().volumePercent,
-          );
-          scrubAudioController.attach(node);
-        } else {
-          const elToDetach = ownedElement;
-          ownedElement = null;
-          if (scrubAudioRef.current === elToDetach) {
-            scrubAudioRef.current = null;
-          }
-          if (elToDetach) {
-            scrubAudioController.detach(elToDetach);
-          }
-        }
-      };
-    })();
-    scrubOwnerRef.current(element);
-  }, []);
-
-  // Register requestVideoFrameCallback lifecycle loop (ADR 003). The loop starts again for each
-  // new video element: a new source, a reload after a decode stall or of a recalibration, and a
-  // new sequence from an open, which replace the element with no change of the source. Without
-  // `elementKey` the new element of a reload or of an open would get no frame callback and never
-  // calibrate.
-  useEffect(() => {
-    const video = videoRef.current;
-    if (!video || !media || decodeFailed) {
-      return;
-    }
-
-    const expectedRevisionKey = sourceRevisionKey;
-    let cancelled = false;
-    let handle: number | null = null;
-    // Requests the frame callback again, which drops the request that waits.
-    let requestAgain: (() => void) | null = null;
-    // The wait of the first paused seek behind a playback (ADR 108). An element that plays again
-    // brings its callbacks, so it needs no new request.
-    const settleWait = createSettleWait(() => {
-      if (video.paused) {
-        requestAgain?.();
-      }
-      releaseSeekHold(expectedRevisionKey, video);
+  const { videoEvents, provePicture, stopPictureCheck, reportMediaSourceFailure } =
+    useVideoEvents({
+      sourceRevisionKey,
+      media,
+      previewPath,
+      sourceGuard,
+      decodeRecord,
+      failedElementRef,
+      firstPictureWaitRef,
+      setFrameRatio,
+      setFailureTrigger,
     });
-    // Gives the store the `seeked` that waited for the first picture (ADR 107). A seek that waits
-    // for the element to settle keeps its hold up to the end of that wait.
-    const endSeekedWait = () => {
-      syncSeeked(expectedRevisionKey, video);
-      if (!settleWait.runs()) {
-        releaseSeekHold(expectedRevisionKey, video);
-      }
-    };
+  // Publish the failure state of this render for the listener of the audio-stream overrides.
+  useLayoutEffect(() => {
+    decodeFailedRef.current = decodeFailed;
+  });
 
-    const hasRvfc =
-      "requestVideoFrameCallback" in video &&
-      typeof (
-        video as HTMLVideoElement & {
-          requestVideoFrameCallback?: (
-            callback: (
-              now: DOMHighResTimeStamp,
-              metadata: { mediaTime: number; presentedFrames?: number },
-            ) => void,
-          ) => number;
-          cancelVideoFrameCallback?: (handle: number) => void;
-        }
-      ).requestVideoFrameCallback === "function";
+  const videoRefCallback = useVideoRefCallback({
+    videoRef,
+    failedElementRef,
+    mediaSourceOwnerRef,
+    anchorWait,
+    rescanGenerations: decodeRecord.rescanGenerations,
+    stopPictureCheck,
+    reportMediaSourceFailure,
+    setMediaSourceNotices,
+  });
+  const scrubAudioRefCallback = useScrubAudioRef(scrubAudioRef);
 
-    if (hasRvfc) {
-      const onFrame = (
-        _now: DOMHighResTimeStamp,
-        metadata: { mediaTime: number; presentedFrames?: number },
-      ) => {
-        // Guard against late callbacks from unmounted or replaced sources
-        if (cancelled || !sourceGuard.isActive(expectedRevisionKey)) {
-          return;
-        }
-        // A recalibration retired the element (ADR 063): its frames belong to nobody, and the
-        // loop stops. The new element runs its own loop.
-        if (playbackStore.getState().isRetiredElement(expectedRevisionKey, video)) {
-          return;
-        }
-
-        // A second frame proves that the source decodes in part.
-        recordDecodeEvidence(video, expectedRevisionKey, "frame");
-
-        // A presented frame proves a picture. A pending picture check takes the ready path
-        // before the store sees the frame, so the calibration anchor is checked against the
-        // position that `syncReady` reads, not the one saved at attach (ADR 003).
-        if (pictureCheckRef.current?.state === "pending") {
-          runPictureCheckRef.current?.(video, { type: "frame" });
-        }
-
-        syncPresentedFrame(
-          expectedRevisionKey,
-          metadata.mediaTime,
-          metadata.presentedFrames,
-          video,
-        );
-        if (firstPictureWaitRef.current?.endsAtFrame()) {
-          endSeekedWait();
-        }
-
-        // Re-register the one-shot callback while the video remains active
-        const videoElement = video as HTMLVideoElement & {
-          requestVideoFrameCallback: (
-            callback: (
-              now: DOMHighResTimeStamp,
-              metadata: { mediaTime: number; presentedFrames?: number },
-            ) => void,
-          ) => number;
-        };
-        handle = videoElement.requestVideoFrameCallback(onFrame);
-      };
-
-      const videoElement = video as HTMLVideoElement & {
-        requestVideoFrameCallback: (
-          callback: (
-            now: DOMHighResTimeStamp,
-            metadata: { mediaTime: number; presentedFrames?: number },
-          ) => void,
-        ) => number;
-      };
-      handle = videoElement.requestVideoFrameCallback(onFrame);
-      requestAgain = () => {
-        video.cancelVideoFrameCallback(handle ?? 0);
-        handle = videoElement.requestVideoFrameCallback(onFrame);
-      };
-      // Only the import on macOS gives this time, and only a native element needs the wait.
-      if (media.firstPictureTime !== undefined && !isMediaSource) {
-        firstPictureWaitRef.current = createFirstPictureWait(() => {
-          requestAgain?.();
-          endSeekedWait();
-        });
-      }
-      // Only WKWebView loses the callback of a seek behind a playback, and only on a native element.
-      if (PRIMES_FIRST_FRAME && !isMediaSource) {
-        setSeekSettler(expectedRevisionKey, video, settleWait.start);
-      }
-    } else {
-      syncPresentationUnavailable(expectedRevisionKey, video);
-    }
-
-    return () => {
-      cancelled = true;
-      // The element can stay, as after a new import of the same file. The store refuses one that is
-      // gone. The function goes first, so a seek that waited starts now.
-      setSeekSettler(expectedRevisionKey, video, null);
-      if (settleWait.cancel()) {
-        releaseSeekHold(expectedRevisionKey, video);
-      }
-      if (firstPictureWaitRef.current?.cancel()) {
-        endSeekedWait();
-      }
-      firstPictureWaitRef.current = null;
-      if (handle !== null) {
-        const videoElement = video as HTMLVideoElement & {
-          cancelVideoFrameCallback?: (handle: number) => void;
-        };
-        if (typeof videoElement.cancelVideoFrameCallback === "function") {
-          videoElement.cancelVideoFrameCallback(handle);
-        }
-      }
-    };
-  }, [
+  // The frame callbacks of the video element calibrate the source and report its frames (ADR 003).
+  useFrameCallbacks({
     sourceRevisionKey,
     elementKey,
     media,
     isMediaSource,
     decodeFailed,
     sourceGuard,
-    recordDecodeEvidence,
-  ]);
-
-  // True when an event of `element` may reach the sequence playback and the store: its source
-  // is the active one, and no recalibration retired the element (ADR 063). A retired element
-  // stays in the tree until React replaces it, and its late events, frames and errors belong to
-  // nobody. The store refuses them too, but the sequence playback acts on `pause` and `ended`
-  // before the store sees them.
-  const acceptsEventsOf = (element: HTMLVideoElement, key = sourceRevisionKey) =>
-    sourceGuard.isActive(key) &&
-    !playbackStore.getState().isRetiredElement(key, element);
-
-  const handleTimeUpdate = (e: React.SyntheticEvent<HTMLVideoElement>) => {
-    if (!acceptsEventsOf(e.currentTarget) || !media) {
-      return;
-    }
-    syncBrowserTime(sourceRevisionKey, e.currentTarget);
-  };
-
-  // Takes the picture ratio from the size the element reports, at `loadedmetadata` and at each
-  // `resize`. A zero size, such as that of a web view that decodes no picture, gives the
-  // default ratio. React renders again only when the ratio changes.
-  const syncPictureRatio = (element: HTMLVideoElement) => {
-    if (!acceptsEventsOf(element)) {
-      return;
-    }
-    // The size is read now, because React can run the updater later.
-    const { videoWidth: width, videoHeight: height } = element;
-    setFrameRatio((current) =>
-      stepPreviewFrameRatio(current, { type: "pictureSize", width, height }),
-    );
-  };
-
-  // An `error` event and a failed picture check take the same path. The element leaves the
-  // tree on the next render, and its ref callback detaches it from the playback store.
-  const handleDecodeFailure = (
-    element: HTMLVideoElement,
-    trigger: DecodeFailureTrigger,
-  ) => {
-    // An element that a recalibration retired is already being replaced (ADR 063). Its error is
-    // not a failure of the source, so it shows no panel and leaves the store ready for the new
-    // element.
-    if (!acceptsEventsOf(element)) {
-      return;
-    }
-    const check = pictureCheckRef.current;
-    if (check !== null) {
-      stopPictureCheckTimer(check);
-      pictureCheckRef.current = { ...check, state: "failed", timer: null };
-    }
-    // The failed element is marked before the failure renders, so a queued `addtrack` cannot
-    // switch its audio track or record a result for it (ADR 070).
-    failedElementRef.current = element;
-    syncUnready(sourceRevisionKey, element);
-    sequencePlayback.notePreviewFailure(sourceRevisionKey);
-    setFailureTrigger(trigger);
-  };
-
-  // A decode error of a source that decodes in part stops the preview in the middle of the file:
-  // the store keeps the timeline and the element, the notice says where the preview stopped, and
-  // the next seek replaces the element (`decodeStall`). Every other error, and a stall that the
-  // store refuses, takes the path of a failure.
-  const handleMediaError = (element: HTMLVideoElement) => {
-    if (!acceptsEventsOf(element)) {
-      return;
-    }
-    const code = element.error?.code ?? null;
-    console.warn(describeMediaError(code, element.error?.message));
-    const decodesInPart =
-      decodedSources.has(sourceRevisionKey) ||
-      provesPartialDecode(decodeEvidence.get(element) ?? NO_DECODE_EVIDENCE);
-    const trigger: DecodeFailureTrigger = { kind: "mediaError", code };
-    if (
-      classifyDecodeFailure(trigger, decodesInPart) === "stall" &&
-      syncDecodeStall(sourceRevisionKey, element)
-    ) {
-      // A window of an FLV that fails to decode can lack a decoder configuration that its
-      // head does not hold. The element of the reload scans for one first (ADR 046).
-      if (previewPath?.kind === "mediaSource" && previewPath.container === "flv") {
-        rescanGenerations.set(
-          sourceRevisionKey,
-          playbackStore.getState().reloadGeneration + 1,
-        );
-      }
-      return;
-    }
-    handleDecodeFailure(
-      element,
-      isMediaSource ? mediaSourcePanelTrigger(code) : trigger,
-    );
-  };
-
-  // A MediaSource controller that stopped (ADR 046): see `resolveMediaSourceFailure`. A stall
-  // that the store refuses takes the panel.
-  const handleMediaSourceFailure = (
-    key: string,
-    element: HTMLVideoElement,
-    failure: MseFailure,
-  ) => {
-    if (key !== sourceRevisionKey || !acceptsEventsOf(element, key)) {
-      return;
-    }
-    if (failure.kind === "windowFailed") {
-      console.warn(
-        `preview: a remux window failed (${failure.code})`,
-        failure.detail ?? "",
-      );
-    }
-    const decodesInPart =
-      decodedSources.has(key) ||
-      provesPartialDecode(decodeEvidence.get(element) ?? NO_DECODE_EVIDENCE);
-    const outcome = resolveMediaSourceFailure(failure, decodesInPart);
-    if (outcome.stall !== null && syncDecodeStall(key, element, outcome.stall.cause)) {
-      return;
-    }
-    handleDecodeFailure(element, outcome.trigger);
-  };
-
-  // The duration of the element of each source of the session, the last extent fallback of a
-  // clip on the sequence (ADR 007, ADR 052). The timeline keeps it after the attach changes.
-  const recordBrowserDuration = (element: HTMLVideoElement) => {
-    const sourceId = media === null ? null : getGeneratedSourceId(media);
-    if (sourceId !== null) {
-      timelineStore.getState().setBrowserDuration(sourceId, element.duration);
-    }
-  };
-
-  // The ready path of a loaded element. `loadedmetadata` takes it at once when the element
-  // reports a picture size. Otherwise the picture check takes it when a size arrives.
-  const takeReadyPath = (element: HTMLVideoElement) => {
-    if (!acceptsEventsOf(element)) {
-      return;
-    }
-    syncReady(sourceRevisionKey, element);
-    syncBrowserDuration(sourceRevisionKey, element);
-    recordBrowserDuration(element);
-    syncBrowserTime(sourceRevisionKey, element);
-    // The store leaves a MediaSource source, which shows its first frame alone, and a source that
-    // cannot calibrate as they are.
-    if (PRIMES_FIRST_FRAME) {
-      primeFirstFrame(
-        sourceRevisionKey,
-        element,
-        () => previewMutePreferenceStore.getState().muted,
-      );
-    }
-  };
-
-  // Feeds an element event, or the end of a wait, to the picture check, and performs the
-  // action that `resolvePictureCheck` returns.
-  const runPictureCheck = (element: HTMLVideoElement, event: PictureCheckEvent) => {
-    if (!acceptsEventsOf(element)) {
-      return;
-    }
-    let check = pictureCheckRef.current;
-    if (check === null || check.element !== element) {
-      // Only `loadedmetadata` starts the check of an element. A later event of an element
-      // without a check, such as a late event of a replaced element, does nothing.
-      if (event.type !== "loadedMetadata") {
-        return;
-      }
-      stopPictureCheckTimer(check);
-      check = { element, state: "idle", timer: null, waitStartedAt: null };
-    }
-
-    const result = resolvePictureCheck(check.state, event);
-    if (result.action === "none") {
-      if (result.state !== check.state || pictureCheckRef.current !== check) {
-        pictureCheckRef.current = { ...check, state: result.state };
-      }
-      return;
-    }
-    stopPictureCheckTimer(check);
-
-    if (result.action === "wait") {
-      // A new `loadedmetadata` starts the total wait again. A repeated wait keeps its start.
-      const waitStartedAt =
-        event.type === "loadedMetadata" || check.waitStartedAt === null
-          ? performance.now()
-          : check.waitStartedAt;
-      const timer = window.setTimeout(() => {
-        const current = pictureCheckRef.current;
-        // A replaced or removed element, or a newer wait, owns the record now.
-        if (
-          current === null ||
-          current.element !== element ||
-          current.timer !== timer
-        ) {
-          return;
-        }
-        pictureCheckRef.current = { ...current, timer: null };
-        runPictureCheckRef.current?.(element, {
-          type: "timeout",
-          videoWidth: element.videoWidth,
-          readyState: element.readyState,
-          elapsedMs: performance.now() - waitStartedAt,
-        });
-      }, PICTURE_CHECK_INTERVAL_MS);
-      pictureCheckRef.current = { element, state: result.state, timer, waitStartedAt };
-      return;
-    }
-
-    pictureCheckRef.current = {
-      element,
-      state: result.state,
-      timer: null,
-      waitStartedAt: check.waitStartedAt,
-    };
-    if (result.action === "ready") {
-      takeReadyPath(element);
-    } else {
-      handleDecodeFailure(element, { kind: "pictureMissing" });
-    }
-  };
-
-  // Publish the runner of this render for the frame callback loop and the wait timer, and the
-  // failure handler for the MediaSource controller.
-  useLayoutEffect(() => {
-    runPictureCheckRef.current = runPictureCheck;
-    mediaSourceFailureRef.current = handleMediaSourceFailure;
-    decodeFailedRef.current = decodeFailed;
+    decodeRecord,
+    provePicture,
+    videoRef,
+    firstPictureWaitRef,
   });
 
   // The format of the open source: the user's preference, with milliseconds for a source
@@ -1783,44 +687,14 @@ export function PreviewPane() {
                     // its controls has the focus (`SCROLL_KEYS_ATTRIBUTE`).
                     data-scroll-keys
                   >
-                    <AlertCircle
-                      aria-hidden="true"
-                      className="size-6 shrink-0 text-warning"
+                    <DecodeFailureContent
+                      failure={decodeFailure}
+                      onOpenMedia={openMedia}
+                      openMediaKeys={openMediaShortcut?.aria}
                     />
-                    <h2 className="text-sm font-medium text-preview-foreground">
-                      {t("preview.decodeFailure.title")}
-                    </h2>
-                    {decodeFailure && (
-                      <div className="flex w-full flex-col gap-1 text-xs text-preview-muted">
-                        {/* The values are identifiers a user can copy into a search. */}
-                        <p className="select-text">
-                          <DecodeFailureReasonText reason={decodeFailure.reason} />
-                        </p>
-                        {decodeFailure.hintKey !== null && (
-                          <p>{t(decodeFailure.hintKey)}</p>
-                        )}
-                        {/* The diagnostic text of a failure of FFmpeg, which is not
-                            translated (ADR 011). */}
-                        {decodeFailure.detail !== undefined && (
-                          <DiagnosticDetails
-                            className="mt-1 w-full text-left"
-                            summary={t("preview.decodeFailure.details.show")}
-                            openSummary={t("preview.decodeFailure.details.hide")}
-                            text={decodeFailure.detail}
-                          />
-                        )}
-                      </div>
-                    )}
-                    <Button
-                      className="mt-1"
-                      onClick={openMedia}
-                      aria-keyshortcuts={openMediaShortcut?.aria}
-                    >
-                      {t("preview.decodeFailure.openAnother")}
-                    </Button>
                   </div>
                 ) : isAudio ? (
-                  /* An audio source has no picture (ADR 109). The layout effect above plays it. */
+                  /* An audio source has no picture (ADR 109). `useAudioSourcePlayer` plays it. */
                   <div
                     role="img"
                     aria-label={t("preview.audioLabel", { fileName: media.fileName })}
@@ -1859,86 +733,7 @@ export function PreviewPane() {
                       "h-full w-full",
                       videoObjectFit === "fill" ? "object-fill" : "object-contain",
                     )}
-                    onPlay={(e) => {
-                      if (acceptsEventsOf(e.currentTarget)) {
-                        syncPlay(sourceRevisionKey, e.currentTarget);
-                      }
-                    }}
-                    onPause={(e) => {
-                      if (acceptsEventsOf(e.currentTarget)) {
-                        const element = e.currentTarget;
-                        // The element pauses before it ends, and the sequence needs to know that
-                        // it was playing then (ADR 052). A pause during a seek is no pause at
-                        // the end (ADR 074).
-                        dispatchPauseEvent(element, {
-                          notePause: sequencePlayback.notePause,
-                          syncPause: () => syncPause(sourceRevisionKey, element),
-                        });
-                      }
-                    }}
-                    onEnded={(e) => {
-                      if (acceptsEventsOf(e.currentTarget)) {
-                        const element = e.currentTarget;
-                        // At the end of a clip that another clip follows, playback goes on at
-                        // the first frame of that clip (ADR 052), and the end of this element is
-                        // no end of the playback. An event that finds the element away from its
-                        // end is late, and neither consumer reads it (ADR 074).
-                        dispatchEndedEvent(element, {
-                          handleEnded: sequencePlayback.handleEnded,
-                          syncEnded: () => syncEnded(sourceRevisionKey, element),
-                          dropEnded: sequencePlayback.forgetPauseAtEnd,
-                        });
-                      }
-                    }}
-                    onTimeUpdate={handleTimeUpdate}
-                    onSeeking={(e) => {
-                      if (acceptsEventsOf(e.currentTarget)) {
-                        // A seek after the first frame moves the element away from a part
-                        // that decoded.
-                        recordDecodeEvidence(
-                          e.currentTarget,
-                          sourceRevisionKey,
-                          "seeking",
-                        );
-                        syncSeeking(sourceRevisionKey, e.currentTarget);
-                      }
-                    }}
-                    onSeeked={(e) => {
-                      handleTimeUpdate(e);
-                      if (acceptsEventsOf(e.currentTarget)) {
-                        if (firstPictureWaitRef.current?.holdsSeeked()) {
-                          holdSeeks(sourceRevisionKey, e.currentTarget);
-                        } else {
-                          syncSeeked(sourceRevisionKey, e.currentTarget);
-                        }
-                      }
-                    }}
-                    onDurationChange={(e) => {
-                      if (acceptsEventsOf(e.currentTarget)) {
-                        syncBrowserDuration(sourceRevisionKey, e.currentTarget);
-                        recordBrowserDuration(e.currentTarget);
-                      }
-                    }}
-                    onLoadedMetadata={(e) => {
-                      syncPictureRatio(e.currentTarget);
-                      // A zero picture width here is only a suspicion. The picture check
-                      // holds the ready path until a size arrives, or it reports a failure.
-                      runPictureCheck(e.currentTarget, {
-                        type: "loadedMetadata",
-                        videoWidth: e.currentTarget.videoWidth,
-                        probeWidth: media.probe.width,
-                      });
-                    }}
-                    onResize={(e) => {
-                      syncPictureRatio(e.currentTarget);
-                      runPictureCheck(e.currentTarget, {
-                        type: "resize",
-                        videoWidth: e.currentTarget.videoWidth,
-                      });
-                    }}
-                    onError={(e) => {
-                      handleMediaError(e.currentTarget);
-                    }}
+                    {...videoEvents}
                   />
                 )}
 
@@ -2001,34 +796,12 @@ export function PreviewPane() {
                     the actions, in the layout of the empty state. */}
                 {hasImportError && <ImportErrorEmptyState error={error} />}
 
-                {/* Empty state: it says what to do, offers the File menu's Open Media action,
-                    and names the drop on the window as the other way to open a file. In a low
-                    preview, the texts and the button take the place of the icon. The panel
-                    scrolls when the preview is too small to hold them
-                    (`SCROLL_KEYS_ATTRIBUTE`). */}
+                {/* Empty state: what to do, and the ways to open a file. */}
                 {status === "idle" && (
-                  <div
-                    className="flex max-h-full flex-col items-center gap-3 overflow-y-auto p-4 text-center"
-                    data-scroll-keys
-                  >
-                    <div className="grid size-12 shrink-0 place-items-center rounded-xl border border-preview-border bg-preview-background text-preview-muted [@container(max-height:15rem)]:hidden">
-                      <Film className="size-6" />
-                    </div>
-                    <h2 className="text-sm font-medium text-preview-foreground">
-                      {t("preview.empty.title")}
-                    </h2>
-                    <Button
-                      onClick={openMedia}
-                      aria-keyshortcuts={openMediaShortcut?.aria}
-                    >
-                      {t("preview.empty.openVideo")}
-                    </Button>
-                    <div className="flex flex-col items-center gap-1 text-xs text-preview-muted">
-                      <p>{t("preview.empty.dropHint")}</p>
-                      <p>{SUPPORTED_VIDEO_FORMATS}</p>
-                      <p>{SUPPORTED_AUDIO_FORMATS}</p>
-                    </div>
-                  </div>
+                  <EmptyPreview
+                    onOpenMedia={openMedia}
+                    openMediaKeys={openMediaShortcut?.aria}
+                  />
                 )}
               </>
             )}
