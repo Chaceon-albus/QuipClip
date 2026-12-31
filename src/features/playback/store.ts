@@ -4,38 +4,39 @@
  *
  * Implements ADR 002, ADR 003, and ADR 007 with strict source-element concurrency guards.
  *
- * `seekQueue.ts` schedules the seeks of the element, `issuedSeek.ts` sends and repairs them, and
- * `segmentStop.ts` stops a segment playback.
+ * `seekQueue.ts` schedules the seeks of the element, `issuedSeek.ts` sends and repairs them,
+ * `frameStep.ts` steps to a frame, and `segmentStop.ts` stops a segment playback.
  */
 
 import { useStore } from "zustand";
 import { createStore, type StoreApi } from "zustand/vanilla";
 import { getSourceRevisionKey, isPositiveRational } from "@/features/media";
-import { audioStepPts, nominalFrameAt } from "@/features/media/audioSource";
+import { audioStepPts } from "@/features/media/audioSource";
 import {
   assertPositiveTimeBase,
   elapsedSecondsToPts,
-  I64_MAX,
   isPtsString,
-  isTickCountString,
   mediaTimeToPts,
   ptsElapsedSeconds,
   ptsFromBigInt,
   ptsToMediaTime,
 } from "@/lib/time";
 import { frameBoundaryMarginSeconds } from "@/lib/timecode";
-import type { Pts, Rational } from "@/types/project";
+import type { Pts } from "@/types/project";
 import { scrubCue } from "./cue";
 import {
   extentLastFrameIndex,
-  frameAimSeconds,
   getNominalFrameRate,
   halfFrameSeconds,
   hasExactFrameGrid,
-  latestFrameIndex,
-  nominalFrameMiddleSeconds,
 } from "./frameGrid";
-import { isLastFrame, realFrameStep, type FrameTable } from "./frameTable";
+import { createFrameStep, type StepToFrame } from "./frameStep";
+import {
+  uncalibratedStepGeometry,
+  type BrowserTimeline,
+  type UncalibratedStepGeometry,
+} from "./frameStepGeometry";
+import { isLastFrame, type FrameTable } from "./frameTable";
 import { createIssuedSeek, type SeekEntry } from "./issuedSeek";
 import { firstPictureSeek, knownAnchor } from "./knownAnchor";
 import { isAtMediaEnd } from "./mediaEnd";
@@ -92,25 +93,6 @@ export { canPlaySegment, type PlaybackStopSource } from "./segmentStopTarget";
  * within 2 s.
  */
 export const FIRST_FRAME_PRIMING_RATE = 0.25;
-
-/**
- * The frame that a frame step goes to: a step of `deltaFrames` nominal frames from the frame it
- * starts from (seekNominal), or nominal frame `frameIndex` of the grid (seekToFrameIndex).
- * `held` is the option of seekNominal: the step repeats a held key or a held step button
- * (FrameStepOptions). `keepPlaying` is the option of seekToFrameIndex (SeekOptions). A relative
- * step always pauses, because a frame step means that the user stops to look at frames.
- */
-type FrameStepRequest =
-  | {
-      readonly kind: "relative";
-      readonly deltaFrames: number;
-      readonly held: boolean;
-    }
-  | {
-      readonly kind: "absolute";
-      readonly frameIndex: number;
-      readonly keepPlaying: boolean;
-    };
 
 /**
  * A seek to a PTS. `displaySeconds` is the display target while the seek runs, in place of the
@@ -682,47 +664,11 @@ export function createPlaybackStore(
     ): boolean =>
       keepPlaying === true && !scrub && get().isPlaying && element.paused !== true;
 
-    /**
-     * The bounds of a nominal step, as positions on the browser media timeline, the axis of
-     * currentTime, which ADR 003 does not require to start at 0.
-     *
-     * The lower bound is the start of that timeline, or the calibrated first frame when it lies
-     * later, because no frame precedes the one videoStartPts names. A target below the start
-     * would never equal the position the next press reads back, because the browser moves it to
-     * the start, so each press would seek again.
-     *
-     * The probe prefers the duration of the video stream, which counts from the first video
-     * frame, so the approximate duration goes on the lower bound. The element stops a seek at
-     * its own duration, an end position that caps any overshoot of that sum and that can be
-     * rounded to the clock of the web view. Clamp to it as seekApproximate does, so that the
-     * element reports back exactly the clamp value and the edge check of the step fires on the
-     * next step. When the stream duration is invalid, the probe falls back to the container
-     * duration, which counts from the container start, so the sum can overshoot by the distance
-     * from the origin to the first frame; the element duration caps that overshoot when the
-     * element reports one. Without either duration there is no upper bound.
-     */
-    const nominalStepBounds = (
-      source: PlaybackSource,
-      calibratedOrigin: number | null,
-    ): { readonly lower: number; readonly upper: number } => {
-      const lower =
-        calibratedOrigin === null
-          ? browserTimelineOriginSeconds
-          : Math.max(browserTimelineOriginSeconds, calibratedOrigin);
-      const approximateDuration = source.approximateDurationSeconds;
-      const approximateEnd =
-        typeof approximateDuration === "number" &&
-        Number.isFinite(approximateDuration) &&
-        approximateDuration > 0
-          ? lower + approximateDuration
-          : Number.POSITIVE_INFINITY;
-      const runtimeDuration = get().runtimeBrowserDurationSeconds;
-      const upper =
-        runtimeDuration === null
-          ? approximateEnd
-          : Math.min(approximateEnd, runtimeDuration);
-      return { lower, upper };
-    };
+    /** The browser media timeline of the attached element, at the moment of the call. */
+    const browserTimeline = (): BrowserTimeline => ({
+      originSeconds: browserTimelineOriginSeconds,
+      durationSeconds: get().runtimeBrowserDurationSeconds,
+    });
 
     /**
      * The position on the browser media timeline that seekApproximate moves the element to, or
@@ -755,15 +701,7 @@ export function createPlaybackStore(
      */
     const deferredStepGeometry = (
       seek: DeferredSeek | null,
-    ): {
-      readonly fps: Rational;
-      readonly lower: number;
-      readonly upper: number;
-      readonly stepStart: number;
-      readonly startFrame: number;
-      readonly lastFrame: number;
-      readonly onGrid: boolean;
-    } | null => {
+    ): UncalibratedStepGeometry | null => {
       if (!attachedSource || !attachedElement) {
         return null;
       }
@@ -790,36 +728,7 @@ export function createPlaybackStore(
       if (typeof start !== "number" || !Number.isFinite(start)) {
         return null;
       }
-      const { lower, upper } = nominalStepBounds(attachedSource, null);
-      const stepStart = Math.max(Math.min(start, upper), lower);
-      // The ADR 028 rule: the nominal frame that contains a position, rounded down after the
-      // frame boundary margin, as the step on the grid names frames.
-      const startFrame = nominalFrameAt(attachedSource, stepStart - lower, fps);
-      // The frame that contains the end position is the last frame a step reaches: a step past
-      // it clamps to the end, inside that same frame. With the extent in ticks, the last frame
-      // of the extent comes first, as it bounds a step after the anchor
-      // (startsAtLastFrameOfExtent): the frame that holds the end position by the margin is
-      // then the frame after it, which does not exist.
-      const endFrame = Number.isFinite(upper)
-        ? nominalFrameAt(attachedSource, upper - lower, fps)
-        : Number.POSITIVE_INFINITY;
-      const extentLast = extentLastFrameIndex(attachedSource, fps);
-      const lastFrame = Math.max(
-        startFrame,
-        extentLast === null ? endFrame : Math.min(endFrame, extentLast),
-      );
-      if (!Number.isSafeInteger(startFrame)) {
-        return null;
-      }
-      return {
-        fps,
-        lower,
-        upper,
-        stepStart,
-        startFrame,
-        lastFrame,
-        onGrid: hasExactFrameGrid(attachedSource),
-      };
+      return uncalibratedStepGeometry(attachedSource, fps, start, browserTimeline());
     };
 
     /**
@@ -1380,513 +1289,6 @@ export function createPlaybackStore(
     };
 
     /**
-     * True when a frame step starts at or after the last frame of the extent that
-     * `videoDurationTicks` reports, on a calibrated source (ADR 026). stepToFrame reads it for a
-     * forward step that the end position clamped, which then cannot show a later frame.
-     *
-     * - On the frame grid, the start frame is at or after the last nominal frame of the extent,
-     *   `lastFrameIndexOfExtent`, the frame that End goes to.
-     * - Off the grid, no frame boundary is known. The start position is at or after the media
-     *   time of the last tick of the extent, the target of End. The frame that holds that tick
-     *   holds every later position, so the step would show the same frame.
-     *
-     * False without a calibration or without a valid extent in ticks: the edge rule then keeps
-     * its other tests only.
-     *
-     * @param startFrame The frame the step starts from on the grid, or null off the grid.
-     * @param startPosition The position the step starts from on the browser media timeline.
-     */
-    const startsAtLastFrameOfExtent = (
-      source: PlaybackSource,
-      fps: Rational,
-      calibratedOrigin: number | null,
-      startFrame: number | null,
-      startPosition: number,
-    ): boolean => {
-      const extent = source.videoDurationTicks;
-      const startPts = source.videoStartPts;
-      if (
-        calibratedOrigin === null ||
-        !isTickCountString(extent) ||
-        startPts === null ||
-        !isPtsString(startPts)
-      ) {
-        return false;
-      }
-      if (startFrame !== null) {
-        const lastFrame = extentLastFrameIndex(source, fps);
-        return lastFrame !== null && startFrame >= lastFrame;
-      }
-      const extentTicks = BigInt(extent);
-      if (extentTicks < 1n) {
-        return false;
-      }
-      const lastTick = BigInt(startPts) + extentTicks - 1n;
-      if (lastTick > I64_MAX) {
-        return false;
-      }
-      const lastTickTime = ptsToMediaTime(
-        lastTick.toString() as Pts,
-        startPts,
-        calibratedOrigin,
-        source.videoTimeBase,
-      );
-      return (
-        lastTickTime !== null &&
-        startPosition >= lastTickTime - NOMINAL_STEP_EDGE_TOLERANCE_SECONDS
-      );
-    };
-
-    /**
-     * The frame step of seekNominal and seekToFrameIndex once the calibration has left
-     * "calibrating", on the frame grid or off it (ADR 022). The caller checks the source, the
-     * element, the readiness and the nominal rate, and passes them.
-     *
-     * A relative request steps `deltaFrames` frames from the frame the step starts from. An
-     * absolute request goes to nominal frame `frameIndex` of the grid, and only on the grid; off
-     * it the request does nothing. Both share every rule below: the start frame, the aim in the
-     * target frame, the clamps, the edge no-op and the display target. The absolute request takes
-     * its direction from the start frame, so a target that is the start frame is the edge no-op of
-     * ADR 022 and ADR 026: a seek to the frame on screen, or to the frame of the pending exact
-     * seek, does nothing. During playback that rule still holds while the element is inside the
-     * start frame, and the request only pauses. Once the element has left the start frame, an
-     * absolute request seeks back to it.
-     *
-     * An audio source is always on the grid, with its steps as the frames (ADR 109). Its first and
-     * its last step are exact. So its clamps and its edge compare steps, and no position of the
-     * element. After a segment, the player stands at the Out, which can be the start of the step
-     * behind the one on screen. A step forward goes there, though the position does not change. An
-     * absolute request does not come here: `seekToFrameIndex` seeks to the PTS of the step.
-     *
-     * An absolute request with `keepPlaying`, while the store plays, never pauses: its seek plays
-     * on, and its edge no-op does nothing at all (seekKeepsPlaying). A relative step always
-     * pauses.
-     */
-    const stepToFrame = (
-      request: FrameStepRequest,
-      state: PlaybackState,
-      source: PlaybackSource,
-      element: PlaybackMediaElement,
-      fps: Rational,
-    ): FrameStepOutcome => {
-      const pending = seekQueue.pendingSeek();
-      const currentBrowserTime =
-        pending?.mediaTime ?? issuedSeek.repairedPosition(element);
-      if (
-        typeof currentBrowserTime !== "number" ||
-        !Number.isFinite(currentBrowserTime)
-      ) {
-        return "none";
-      }
-
-      // The calibrated first frame, while the calibration holds. It is the frame videoStartPts
-      // names, so it is the start of nominal frame 0 and of the axis on which an inferred PTS
-      // reports elapsed seconds.
-      const calibratedOrigin =
-        state.calibrationStatus === "ready" ? calibratedMediaTime : null;
-
-      // The bounds on the browser media timeline (see nominalStepBounds). The edge check below
-      // relies on the element reporting back exactly a clamp value.
-      const { lower: lowerBound, upper: upperBound } = nominalStepBounds(
-        source,
-        calibratedOrigin,
-      );
-
-      // The step starts from the start position moved into the bounds. A step forward from a
-      // position before the calibrated first frame therefore reaches the frame after it, and
-      // not the frame already on screen, which can produce no RVFC callback (ADR 022). Each
-      // clamp applies the lower bound last, so a step never seeks before the start of the
-      // media when bad metadata puts the upper bound below it.
-      const stepStart = Math.max(Math.min(currentBrowserTime, upperBound), lowerBound);
-
-      // The step names frames on the nominal grid only when three conditions hold:
-      // - A calibration holds. Frame 0 of the grid then starts at the calibrated first frame,
-      //   the origin of the elapsed seconds that the timecode shows for the presented frame
-      //   (videoStartPts), so the step and the timecode count the same frames (ADR 028).
-      //   Without a calibration no frame boundary is known: the start of the timeline is not
-      //   one when the audio starts before the video.
-      // - The frame rate is constant: the average and the real frame rate do not differ, the
-      //   test the timecode uses. At a variable rate the real frames do not follow the nominal
-      //   grid, and a grid target skips a frame after a dropped or a longer frame.
-      // - The grid is exact on the video time base (isFrameGridExact): the interval is a whole
-      //   number of ticks, or one tick is less than half the interval minus 1 us. A real frame
-      //   start lies less than one tick from its nominal start on every time base, so only
-      //   then does the frame on screen round to its own nominal frame. On a coarser time
-      //   base, such as 1/24 at 23.976 fps, one tick is almost a whole frame.
-      //
-      // On the grid, a video aims at the middle of the target frame, not at its nominal start.
-      // A container such as Matroska stores each PTS rounded to the millisecond, so a real frame
-      // can start after its nominal start, and a seek to the nominal start then presents the
-      // frame before it again. The middle lies half an interval from both ends of the frame.
-      //
-      // Off the grid, the step moves the start position by the nominal interval, as it did
-      // before the grid existed.
-      //
-      // A step of ten frames (ADR 026) is one request with ten frames, so it is one target and
-      // one cue.
-      const gridOrigin =
-        calibratedOrigin !== null && hasExactFrameGrid(source)
-          ? calibratedOrigin
-          : null;
-      let grid: {
-        readonly startFrame: number;
-        readonly targetFrame: number;
-        readonly frameIndexAt: (browserTime: number) => number;
-      } | null = null;
-      // A source that plays through a MediaSource knows where each frame of its buffered data
-      // starts (syncFrameTable, ADR 046). While a calibration holds, a relative step moves by
-      // those frames and not by the nominal grid. A live recording can change its frame rate,
-      // and its timestamps can drift from the grid, so a grid target can lie inside the frame on
-      // screen, and the next press would then aim at the same place and do nothing (ADR 022). The
-      // step counts from the frame on screen when no seek is pending, no display target is set
-      // and a frame is on screen, as on the grid, and otherwise from the start position. It aims
-      // inside the frame it reaches, at most half a nominal interval after its start. Where the
-      // table does not know the frame it counts from or the frame it reaches, as beyond the
-      // appended data, the step keeps the grid or the relative target below. So does a step to a
-      // frame outside the bounds, as a frame that the extent leaves out: the clamp, the edge rules
-      // and the display of the grid then apply (ADR 026). The steps of a deferred navigation count
-      // nominal frames (DeferredNavigation), so they keep the grid too.
-      const onScreen = state.presentedFrame;
-      const realCandidate =
-        request.kind === "relative" &&
-        calibratedOrigin !== null &&
-        frameTable !== null &&
-        !deferredStepsRunning
-          ? realFrameStep(
-              frameTable.frameStarts(),
-              pending === null && state.seekTargetSeconds === null && onScreen !== null
-                ? onScreen.mediaTime
-                : stepStart,
-              request.deltaFrames,
-              fps.d / (2 * fps.n),
-            )
-          : null;
-      const real =
-        realCandidate !== null &&
-        realCandidate.target >= lowerBound &&
-        realCandidate.target <= upperBound
-          ? realCandidate
-          : null;
-      const isAudio = source.audioOnly === true;
-      let unclampedTarget: number;
-      // The sign of the step: the sign of the relative step, or for an absolute target the side
-      // of the start frame on which the target frame lies, and 0 when it is the start frame.
-      let direction: number;
-      if (real !== null && request.kind === "relative") {
-        unclampedTarget = real.target;
-        direction = Math.sign(request.deltaFrames);
-      } else if (gridOrigin === null) {
-        // An absolute target needs the grid (seekToFrameIndex checks it first).
-        if (request.kind === "absolute") {
-          return "none";
-        }
-        unclampedTarget = stepStart + (request.deltaFrames * fps.d) / fps.n;
-        direction = Math.sign(request.deltaFrames);
-      } else {
-        // The nominal frame that contains a browser position. The position is converted once, to
-        // elapsed seconds on the grid.
-        //
-        // The frame boundary margin of the timecode (ADR 028) comes from the same rate and time
-        // base, so the step and the timecode name the same frame for the same position. It is
-        // one tick when the interval is not a whole number of ticks, so a frame start that the
-        // container rounded early, also against a rounded first PTS, still counts as its own
-        // frame. On an exact grid it is less than half an interval minus 1 us, so the target of
-        // the step before never reads as the next frame.
-        const frameIndexAt = (browserTime: number): number =>
-          nominalFrameAt(source, browserTime - gridOrigin, fps);
-
-        // The start frame:
-        // - With no seek pending, no display target and a frame on screen, it is that frame.
-        //   RVFC reports the real start of the frame, which lies less than one tick from its
-        //   nominal start, and on an exact grid one tick is less than half an interval, so
-        //   rounding to the nearest frame is exact. currentTime can instead stand anywhere in
-        //   the frame after a click, a drag or a pause, up to a tick before the next real start,
-        //   where the rule below would name the next frame.
-        // - A display target that is still set means that the last seek has not reported its
-        //   frame. The frame on screen can then be the frame from before that seek: its late
-        //   callback can arrive while the seek runs. Starting from it would aim at the frame of
-        //   the pending target, and the edge rule would drop the press.
-        // - Otherwise it is the frame of the start position. A pending or reached target of an
-        //   earlier step on a video is the middle of its frame, half an interval from each
-        //   boundary, so a held key advances exactly one frame for each press and never drifts
-        //   (ADR 021). Each target comes from a whole frame index and not from the earlier target
-        //   plus an interval, so no rounding error accumulates. A frame start from seekToPts, or
-        //   from a step on an audio source, lies within one tick of its nominal start, which the
-        //   margin covers.
-        const presented = state.presentedFrame;
-        let startFrame: number;
-        if (
-          pending === null &&
-          state.seekTargetSeconds === null &&
-          presented !== null
-        ) {
-          const exactFrame = ((presented.mediaTime - gridOrigin) * fps.n) / fps.d;
-          // A tie breaks away from zero (ADR 002).
-          startFrame =
-            exactFrame < 0 ? -Math.round(-exactFrame) : Math.round(exactFrame);
-        } else {
-          startFrame = frameIndexAt(stepStart);
-        }
-        const wantedFrame =
-          request.kind === "absolute"
-            ? request.frameIndex
-            : startFrame + request.deltaFrames;
-        direction = Math.sign(wantedFrame - startFrame);
-        if (!Number.isSafeInteger(startFrame) || !Number.isSafeInteger(wantedFrame)) {
-          return "none";
-        }
-        const targetFrame = isAudio
-          ? Math.max(0, Math.min(wantedFrame, latestFrameIndex(source)))
-          : wantedFrame;
-        unclampedTarget = gridOrigin + frameAimSeconds(source, targetFrame, fps);
-        grid = { startFrame, targetFrame, frameIndexAt };
-      }
-      if (!Number.isFinite(unclampedTarget)) {
-        return "none";
-      }
-      // The clamp can pull the target to a bound: the calibrated first frame or the start of
-      // the timeline, or the end position. The target of an audio source is a step inside it.
-      let targetTime = isAudio
-        ? unclampedTarget
-        : Math.max(Math.min(unclampedTarget, upperBound), lowerBound);
-      // A step never moves against its direction when it starts outside the bounds. The rule
-      // compares against the real start position, currentBrowserTime (the pending target when
-      // one exists, and currentTime when none exists), not against stepStart. The element can
-      // stand outside the bounds: the probe reports the duration of the video stream, and the
-      // element plays to the end of the container, which can lie later. A forward step from
-      // there would otherwise seek back, and a backward step from a position before the
-      // calibrated first frame would seek forward. Inside the bounds only a step from the frame
-      // on screen can aim behind currentTime, when playback moved currentTime past that frame
-      // before its callback, and the frame on screen is then the right start.
-      if (
-        !isAudio &&
-        currentBrowserTime !== stepStart &&
-        ((direction > 0 && targetTime < currentBrowserTime) ||
-          (direction < 0 && targetTime > currentBrowserTime))
-      ) {
-        targetTime = currentBrowserTime;
-      }
-
-      // WKWebView can end the last seek of a quick series of steps back on the frame of the seek
-      // before it. currentTime reports the new target, but the picture and the frame callback
-      // keep the frame before, with no later callback. That callback clears the display target,
-      // so the frame on screen starts after the element. A step back from that frame then aims
-      // at the position of the element. The first edge test below reads that target as an edge,
-      // for this press and for each later one, though the picture did not move. A seek to the
-      // position of the element, or 3 ms from it, leaves that picture in place.
-      //
-      // The step therefore aims at the frame before the frame of the element. It sends one
-      // ordinary seek to another frame, which moves the picture. The picture skips the frame of
-      // the element once. The frame callback still names the frame that the seek shows, so a
-      // mark stays exact (ADR 003, ADR 026). If the picture showed the frame of the element and
-      // only its callback was lost, a step of one frame goes one frame back from that picture.
-      //
-      // The rule takes only that case, so every other step keeps its edge rules:
-      // - A relative step back. A step forward can aim past the last video frame. When the video
-      //   ends before the audio and the probe gives no extent in ticks, the element stands after
-      //   that frame while it is rightly on screen. There the edge no-op must stay. A typed frame
-      //   (seekToFrameIndex) keeps it too.
-      // - A native source on the frame grid. Off the grid no frame boundary is known. A source
-      //   that plays through a MediaSource has its own repair (ADR 046). Its real frames can be
-      //   longer than the grid, so a target at the element can lie in the frame on screen.
-      // - A target that no bound and no direction rule moved, an element inside the bounds, and a
-      //   frame before the frame of the element inside the bounds. At the first frame the edge
-      //   rule stays, and a step forward moves the picture.
-      // - A paused element that does not seek, with no pending seek and no display target, so the
-      //   step starts from the frame on screen.
-      // - A frame on screen that starts after the position of the element, so the picture and the
-      //   element disagree. A file can report a constant rate while its frames are uneven. A
-      //   frame that starts in the middle of a nominal frame then rounds to the next nominal
-      //   frame, and a step back from it aims at its own start. That frame holds the position of
-      //   the element, so the edge no-op stays there, as before.
-      if (
-        grid !== null &&
-        gridOrigin !== null &&
-        request.kind === "relative" &&
-        direction < 0 &&
-        source.mediaSource !== true &&
-        targetTime === unclampedTarget &&
-        currentBrowserTime === stepStart &&
-        Math.abs(targetTime - currentBrowserTime) <
-          NOMINAL_STEP_EDGE_TOLERANCE_SECONDS &&
-        !state.isPlaying &&
-        element.paused !== false &&
-        element.seeking !== true &&
-        pending === null &&
-        state.seekTargetSeconds === null &&
-        state.presentedFrame !== null &&
-        state.presentedFrame.mediaTime >
-          currentBrowserTime + SEEKED_FRAME_TOLERANCE_SECONDS
-      ) {
-        const frameBefore = grid.targetFrame - 1;
-        const targetBefore = gridOrigin + nominalFrameMiddleSeconds(frameBefore, fps);
-        if (
-          Number.isSafeInteger(frameBefore) &&
-          Number.isFinite(targetBefore) &&
-          targetBefore >= lowerBound &&
-          targetBefore <= upperBound
-        ) {
-          grid = { ...grid, targetFrame: frameBefore };
-          unclampedTarget = targetBefore;
-          targetTime = targetBefore;
-        }
-      }
-
-      // A step at the first or the last frame of the source cannot move it. Such a step does
-      // nothing to the position. It dispatches no seek, keeps presentedFrame and
-      // seekTargetSeconds, and requests no cue. A seek that lands on the frame already on
-      // screen can produce no RVFC callback (ADR 022), so dispatching it would leave
-      // presentedFrame null and the edit actions disabled, and each press would play the
-      // ADR 019 cue again at the same position. Before the anchor is taken, the step does not
-      // reach this line: its action defers it, with the same edge rule on the frames it counts.
-      // ADR 021 makes each key press one step; at an edge there is no frame to step to, so a
-      // press that does not move keeps that rule.
-      //
-      // For an audio source, that step goes to the frame that it starts from. On a video, three
-      // tests find it:
-      // - The target is the position the step starts from: the rules above return it at a
-      //   bound, and the no-backward rule returns it outside the bounds. The comparison uses
-      //   the real start position, currentBrowserTime, and not stepStart: the pending target
-      //   when one exists, and currentTime when none exists. A pending exact seek to the edge
-      //   therefore absorbs each later press toward that edge, and the element still receives
-      //   that one seek.
-      // - On the frame grid, the clamped target lies in the frame the step starts from. A step
-      //   back from the middle of the first frame clamps to the start of that same frame, which
-      //   is a different position and the same picture. The same holds for a step forward that
-      //   the end position clamps inside the frame it starts from. Without a clamp, the target
-      //   is the middle of another frame and never matches.
-      // - A forward step that the end position clamped starts from the last frame of the extent
-      //   (startsAtLastFrameOfExtent). The end position lies one interval after the start of the
-      //   last frame, so on the grid the clamp lands in the nominal frame after it, which does
-      //   not exist, and the second test misses it. The seek would show the same frame. End goes
-      //   to the last frame (ADR 026), so a step forward after End reaches this test.
-      // A pending scrub target does not count: fastSeek lands on a keyframe and not on its
-      // target, so an exact seek is still required (ADR 022).
-      // An absolute target during playback does not count once the element has left the start
-      // frame. The start frame is then the frame last reported, and the picture has already moved
-      // past it, so a typed frame seeks back to it. While the element is still inside the start
-      // frame, the edge rule applies: the step only pauses, the picture stays on that frame, and
-      // presentedFrame stays valid, where a seek onto the frame on screen could bring no frame
-      // callback and leave presentedFrame null (ADR 022).
-      const leftStartFrameDuringPlayback =
-        request.kind === "absolute" &&
-        state.isPlaying &&
-        grid !== null &&
-        grid.frameIndexAt(currentBrowserTime) !== grid.startFrame;
-      const clampedAtEnd = direction > 0 && unclampedTarget > upperBound;
-      const movesNothing = isAudio
-        ? grid !== null && grid.targetFrame === grid.startFrame
-        : Math.abs(targetTime - currentBrowserTime) <
-            NOMINAL_STEP_EDGE_TOLERANCE_SECONDS ||
-          (grid !== null && grid.frameIndexAt(targetTime) === grid.startFrame) ||
-          (clampedAtEnd &&
-            startsAtLastFrameOfExtent(
-              source,
-              fps,
-              calibratedOrigin,
-              grid === null ? null : grid.startFrame,
-              currentBrowserTime,
-            ));
-      // A held backward step plays no cue, and it stops the cue that sounds (FrameStepOptions).
-      // Audio does not play backwards, so each backward request would seek the cue and play a
-      // forward snippet over the frame just left, with no fade, and a held key or a held step
-      // button would sound as a stutter. A single backward step, and the first step of a hold,
-      // keep their cue (ADR 019).
-      const silencesCue = request.kind === "relative" && request.held && direction < 0;
-      // A jump with keepPlaying while the store plays seeks and plays on (seekKeepsPlaying). A
-      // jump is an exact seek, never a scrub seek.
-      const keepsPlaying =
-        request.kind === "absolute" &&
-        seekKeepsPlaying(element, false, request.keepPlaying);
-      if (pending?.scrub !== true && !leftStartFrameDuringPlayback && movesNothing) {
-        // A frame step means that the user stops to look at frames (ADR 019, ADR 022), so an
-        // edge press during playback still pauses, as the seek path does. pause stops the cue
-        // and invalidates a pending play promise, and it does not touch presentedFrame. A held
-        // backward press at the first frame also stops the cue: the step that reached that
-        // frame can still sound. A jump that keeps playing moves nothing here, so the playback
-        // goes on: the element is still inside the frame that the jump names.
-        if (keepsPlaying) {
-          return "edge";
-        }
-        if (state.isPlaying) {
-          get().pause();
-        } else if (silencesCue) {
-          scrubCue.stop();
-        }
-        return "edge";
-      }
-
-      // The step stays exact: it assigns currentTime through the helper with scrub false
-      // (ADR 019, ADR 022).
-      if (!seekQueue.dispatchSeek(element, targetTime, false, keepsPlaying)) {
-        return "none";
-      }
-
-      // A relative step is a frame step, and it requests the cue (ADR 019), except a held
-      // backward step, which stops it (silencesCue). An absolute target is a jump, as a click on
-      // the ruler is, and it requests none: seekToFrameIndex stopped the cue as seekToPts does.
-      if (silencesCue) {
-        scrubCue.stop();
-      } else if (request.kind === "relative") {
-        // A frame step: the default kind of the request, whose long lag limit keeps a held key
-        // continuous (ADR 019).
-        scrubCue.request(targetTime, direction > 0 ? 1 : -1);
-      }
-
-      // Do not update inferred PTS optimistically after assigning currentTime.
-      //
-      // On the frame grid, the display target is the nominal start of the target frame, while
-      // a video element seeks to its middle. The presented frame then reports its real start, which
-      // lies within one tick of that nominal start, so the playhead and the pending In region
-      // do not move back when the frame arrives, and a held key moves them one frame for each
-      // press (ADR 022). The timecode names the target frame from its nominal start (ADR 028).
-      // A target that the end position pulled back shows the nominal start of the frame that
-      // contains it, or of the last frame of the extent when that is earlier, for the same
-      // reason. A target that the lower bound raised shows as it is.
-      //
-      // Off the grid, the target shows as it is. It counts from the calibrated first frame
-      // while a calibration holds, the origin of the elapsed seconds of the presented frame and
-      // of seekToPts, and from the start of the timeline, the origin of the approximate clock,
-      // without one.
-      //
-      // A step by real frames shows the start of the frame it reaches, which the frame callback
-      // then reports, so the playhead does not move when the frame arrives.
-      let seekTargetSeconds: number;
-      if (
-        real !== null &&
-        calibratedOrigin !== null &&
-        targetTime === unclampedTarget
-      ) {
-        seekTargetSeconds = Math.max(0, real.start - calibratedOrigin);
-      } else if (grid !== null && targetTime === unclampedTarget) {
-        seekTargetSeconds = Math.max(0, (grid.targetFrame * fps.d) / fps.n);
-      } else if (grid !== null && targetTime < unclampedTarget) {
-        // The end position lies one interval after the start of the last frame, so the frame
-        // that holds it by the margin is the frame after the last one. With the extent in ticks,
-        // the display names the last frame of the extent instead, the frame that arrives, and the
-        // playhead does not move back when it arrives.
-        const extentLast = extentLastFrameIndex(source, fps);
-        const shownFrame =
-          extentLast === null
-            ? grid.frameIndexAt(targetTime)
-            : Math.min(grid.frameIndexAt(targetTime), extentLast);
-        seekTargetSeconds = Math.max(0, (shownFrame * fps.d) / fps.n);
-      } else {
-        seekTargetSeconds = Math.max(
-          0,
-          targetTime - (calibratedOrigin ?? browserTimelineOriginSeconds),
-        );
-      }
-      set({
-        isPlaying: keepsPlaying,
-        error: null,
-        presentedFrame: null,
-        seekTargetSeconds,
-      });
-      return "stepped";
-    };
-
-    /**
      * Clears the stop point of a segment playback (ADR 026). Every action that the user starts,
      * and every change of the source or of the calibration, calls it, so a playback that starts
      * later plays with no stop point. It writes only when a stop point is set.
@@ -1990,6 +1392,22 @@ export function createPlaybackStore(
       pausePlaySession,
       issuedSeek,
       scrubBurst,
+    });
+
+    // The frame step of seekNominal and seekToFrameIndex (frameStep.ts, ADR 022). The type is
+    // written out, because the stop of a segment playback calls the step, and the step uses the
+    // seeks, which use that stop: TypeScript cannot infer a type in that circle.
+    const stepToFrame: StepToFrame = createFrameStep({
+      get,
+      set,
+      attachment: () => ({
+        calibratedMediaTime,
+        timeline: browserTimeline(),
+        frameTable,
+      }),
+      seekKeepsPlaying,
+      issuedSeek,
+      seekQueue,
     });
 
     /**
@@ -3144,7 +2562,12 @@ export function createPlaybackStore(
         // no cue when the store accepts it, held or not. It runs at the anchor as one step that
         // is not held, and that step requests its one cue (ADR 019, ADR 022).
         return stepToFrame(
-          { kind: "relative", deltaFrames, held: options?.held === true },
+          {
+            kind: "relative",
+            deltaFrames,
+            held: options?.held === true,
+            nominalFrames: deferredStepsRunning,
+          },
           state,
           attachedSource,
           attachedElement,
