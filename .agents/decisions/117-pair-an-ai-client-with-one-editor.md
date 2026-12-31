@@ -4,7 +4,7 @@
 - Date: 2026-12-30
 - Deciders: capric98
 - Amends: ADR 038, ADR 115, ADR 116
-- Amended by: ADR 118
+- Amended by: ADR 118, ADR 119
 
 ## Context
 
@@ -30,6 +30,9 @@ address only that instance. Use a Unix domain socket on macOS and
 a named pipe on Windows. Restrict the channel to the same local user.
 
 The first successful use gives read access without a second confirmation.
+(Changed on 2026-12-30.) The same code also gives the permissions
+that the user chose for this start (ADR 118, ADR 119). Require the
+connection ID for the actions too.
 Accept a code once, for at most two minutes. Include time in sleep mode.
 Check the elapsed time and the system clock. Limit the rate of attempts.
 Discard the code after five wrong guesses or when the user requests a

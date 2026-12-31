@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { InvokeFn, UnlistenFn } from "@/lib/ipc";
+import type { McpActionRunner } from "./action";
 import { startMcpReadBridge } from "./bridge";
 import { createMcpProjectReader, type McpProjectReader } from "./reader";
 import { createFixture, mediaFile, segment } from "./testSupport";
@@ -388,5 +389,156 @@ describe("the bridge of the MCP reads", () => {
     expect(handlers.size).toBe(1);
     expect(await ask(CURRENT)).toHaveLength(1);
     expect(createReader).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the actions of the bridge", () => {
+  const OWNER = "0123456789abcdef0123456789abcdef";
+  const EXPIRES = 5000;
+  const VERSION = { projectId: "open-1", revision: 1 };
+  const HEAD = { ...VERSION, owner: OWNER, expiresAtMs: EXPIRES };
+  const PLAY = { ...HEAD, tool: "control_playback", action: "play" };
+  const RENAME = {
+    ...HEAD,
+    tool: "edit_segment",
+    action: "update",
+    segmentId: "s1",
+    name: "Intro",
+  };
+
+  /** A bridge with a fake runner and a clock that the test moves. */
+  function createActionHarness() {
+    const harness = createHarness();
+    const act = vi.fn<McpActionRunner>(() => ({ ok: true }));
+    const clock = { now: EXPIRES - 1 };
+    const start = () =>
+      startMcpReadBridge({
+        ...harness.options,
+        createReader: harness.createReader,
+        act,
+        now: () => clock.now,
+      });
+    return { ...harness, act, clock, start };
+  }
+
+  it("does an action one time, and answers with the same revision", async () => {
+    const { act, ask, send, start } = createActionHarness();
+    start();
+    await ask(CURRENT);
+    expect(await ask(PLAY)).toEqual([
+      { ok: true, value: { ...VERSION, accepted: true } },
+    ]);
+    // The event of the same request again: Rust gave it before.
+    send({ id: idOf(2) });
+    await settle();
+    expect(act).toHaveBeenCalledExactlyOnceWith(
+      { tool: "control_playback", control: { action: "play" } },
+      OWNER,
+    );
+  });
+
+  it("answers an edit with the revision after it, and refuses the old one", async () => {
+    const { act, ask, start, stores } = createActionHarness();
+    act.mockImplementation(() => {
+      stores.timeline.getState().renameSegment("s1", "Intro");
+      return { ok: true, changed: true, segmentId: "s1" };
+    });
+    start();
+    await ask(CURRENT);
+    const value = {
+      projectId: "open-1",
+      revision: 2,
+      accepted: true,
+      changed: true,
+      segmentId: "s1",
+    };
+    expect(await ask(RENAME)).toEqual([{ ok: true, value }]);
+    expect(await ask(RENAME)).toEqual([STALE]);
+    expect(act).toHaveBeenCalledTimes(1);
+    act.mockReturnValue({ ok: true, changed: false, segmentId: "s1" });
+    expect(await ask({ ...RENAME, revision: 2 })).toEqual([
+      { ok: true, value: { ...value, changed: false } },
+    ]);
+  });
+
+  it("gives the name of a refusal and nothing more", async () => {
+    const { act, ask, start } = createActionHarness();
+    start();
+    await ask(CURRENT);
+    act.mockReturnValue({ ok: false, error: "busy", detail: PRIVATE } as never);
+    expect(await ask(PLAY)).toEqual([{ ok: false, error: "busy" }]);
+    act.mockImplementation(() => {
+      throw new Error(PRIVATE);
+    });
+    expect(await ask(PLAY)).toEqual([{ ok: false, error: "actionUnavailable" }]);
+  });
+
+  it("does nothing for a request that is not valid, not current or too late", async () => {
+    const { act, ask, clock, start } = createActionHarness();
+    start();
+    // From before a reload of the page.
+    expect(await ask(PLAY)).toEqual([STALE]);
+    await ask(CURRENT);
+    for (const [request, refusal] of [
+      [{ ...PLAY, owner: undefined }, INVALID],
+      [{ ...PLAY, clipId: "c1" }, INVALID],
+      [{ ...PLAY, projectId: "open-2" }, STALE],
+      [{ ...PLAY, revision: 0 }, STALE],
+      [{ ...PLAY, revision: 2 }, STALE],
+    ] as const) {
+      expect(await ask(request)).toEqual([refusal]);
+    }
+    clock.now = EXPIRES;
+    expect(await ask(PLAY)).toEqual([{ ok: false, error: "timeout" }]);
+    expect(act).not.toHaveBeenCalled();
+  });
+
+  it("tests the project and the time after the take", async () => {
+    const { act, ask, clock, holdTake, invoke, send, start, stores } =
+      createActionHarness();
+    start();
+    await ask(CURRENT);
+    const late = holdTake();
+    send({ id: idOf(7) });
+    clock.now = EXPIRES;
+    late(PLAY);
+    await settle();
+    expect(invoke).toHaveBeenLastCalledWith("answer_mcp_read", {
+      id: idOf(7),
+      result: { ok: false, error: "timeout" },
+    });
+
+    clock.now = 0;
+    const old = holdTake();
+    send({ id: idOf(8) });
+    stores.timeline.getState().clearTimeline();
+    old(PLAY);
+    await settle();
+    expect(invoke).toHaveBeenLastCalledWith("answer_mcp_read", {
+      id: idOf(8),
+      result: STALE,
+    });
+    expect(act).not.toHaveBeenCalled();
+  });
+
+  it("does nothing when the take ends after the release", async () => {
+    const { act, ask, holdTake, send, start } = createActionHarness();
+    const release = start();
+    await ask(CURRENT);
+    const give = holdTake();
+    send({ id: idOf(7) });
+    release();
+    give(PLAY);
+    await settle();
+    expect(act).not.toHaveBeenCalled();
+  });
+
+  it("has no action without a runner", async () => {
+    const { ask, start } = createHarness();
+    start();
+    await ask(CURRENT);
+    expect(await ask({ ...PLAY, expiresAtMs: Date.now() + 60_000 })).toEqual([
+      { ok: false, error: "actionUnavailable" },
+    ]);
   });
 });

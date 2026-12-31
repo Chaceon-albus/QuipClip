@@ -28,7 +28,13 @@ import {
   type McpStatusMonitor,
   type McpStatusView,
 } from "@/features/mcp/statusMonitor";
-import type { McpStatus } from "@/features/mcp/types";
+import {
+  mcpGrantsOf,
+  NO_MCP_GRANTS,
+  type McpGrant,
+  type McpGrants,
+  type McpStatus,
+} from "@/features/mcp/types";
 import {
   COPIED_FEEDBACK_MS,
   copyText,
@@ -91,10 +97,10 @@ export interface AiWindowState {
   /** The AI tool whose setup and configuration the window copies. */
   readonly client: McpClientId;
   /**
-   * True when the next start also gives pictures and audio of the source files. Each start ends the
-   * choice, except one that Rust refused (`isStartRefused`). The status tells what a server gives.
+   * What the next start gives besides the read of the project. Each start ends the choices, except one
+   * that Rust refused (`isStartRefused`). The status tells what a server gives (`mcpGrantsOf`).
    */
-  readonly allowsMedia: boolean;
+  readonly choices: McpGrants;
 }
 
 export const INITIAL_AI_WINDOW_STATE: AiWindowState = {
@@ -107,11 +113,11 @@ export const INITIAL_AI_WINDOW_STATE: AiWindowState = {
   setupFailure: null,
   pairingDone: null,
   client: DEFAULT_MCP_CLIENT,
-  allowsMedia: false,
+  choices: NO_MCP_GRANTS,
 };
 
-/** True while the access to pictures and audio cannot change: from a start until the end of the stop. */
-export function isMediaChoiceLocked(
+/** True while the grants cannot change: from a start until the end of the stop. */
+export function isGrantChoiceLocked(
   { status }: McpStatusView,
   { action }: Pick<AiWindowState, "action">,
 ): boolean {
@@ -120,7 +126,7 @@ export function isMediaChoiceLocked(
 
 /**
  * True when `status`, read after a start, proves that no server ran. After each other end, a server can
- * have used the choice of the user and stopped before the window saw it run.
+ * have used the choices of the user and stopped before the window saw it run.
  */
 function isStartRefused(status: McpStatus | null): boolean {
   return (
@@ -148,7 +154,10 @@ export function isAiCopyLocked(
 export interface AiWindowControllerOptions {
   readonly monitor?: McpStatusMonitor;
   readonly pairing?: McpPairingMonitor;
-  readonly setEnabled?: (enabled: boolean, media: boolean) => Promise<McpStatus | null>;
+  readonly setEnabled?: (
+    enabled: boolean,
+    grants: McpGrants,
+  ) => Promise<McpStatus | null>;
   readonly rotateToken?: () => Promise<McpStatus | null>;
   readonly readToken?: () => Promise<string | null>;
   readonly readBridgeCommand?: () => Promise<string | null>;
@@ -164,13 +173,18 @@ export interface AiWindowController {
   /** Keeps the status and the pairing current, and returns the function that stops it. */
   readonly start: () => () => void;
   readonly setEnabled: (enabled: boolean) => Promise<void>;
-  /** Chooses whether the next start gives pictures and audio. Nothing while `isMediaChoiceLocked`. */
-  readonly setMediaAccess: (allowed: boolean) => void;
+  /** Chooses whether the next start gives `grant`. It does nothing while `isGrantChoiceLocked`. */
+  readonly setGrant: (grant: McpGrant, allowed: boolean) => void;
   readonly rotateToken: () => Promise<void>;
   // Call each copy in the click handler, before any `await` (`copyTextWhenReady`).
   readonly copy: (target: AiDirectTarget) => Promise<void>;
-  /** Copies the text that `format` makes from a new pairing code. The old code stops working. */
-  readonly copyPrompt: (format: (code: string) => string) => Promise<void>;
+  /**
+   * Copies the text that `format` makes from a new pairing code and the grants of its server. The old
+   * code stops working.
+   */
+  readonly copyPrompt: (
+    format: (code: string, grants: McpGrants) => string,
+  ) => Promise<void>;
   /** Copies the configuration that starts the bridge. The server can be off. */
   readonly copySetup: () => Promise<void>;
   /** Replaces the pairing code. */
@@ -184,7 +198,7 @@ export interface AiWindowController {
 export function createAiWindowController({
   monitor = mcpStatusMonitor,
   pairing = createMcpPairingMonitor(),
-  setEnabled: sendEnabled = (enabled, media) => setMcpEnabled(enabled, media),
+  setEnabled: sendEnabled = (enabled, grants) => setMcpEnabled(enabled, grants),
   rotateToken: sendRotation = () => rotateMcpToken(),
   readToken = () => readMcpToken(),
   readBridgeCommand = () => readMcpBridgeCommand(),
@@ -276,13 +290,13 @@ export function createAiWindowController({
       monitor.adopt(answer);
     }
     const worked = hasWorked(answer !== null);
-    const endsMediaChoice = action === "enabling" && !isStartRefused(statusOf());
+    const endsChoices = action === "enabling" && !isStartRefused(statusOf());
     store.setState({
       action: null,
       failedAction: worked ? null : action,
       hasNewToken: worked && action === "rotating",
-      // In the same change as the end of the action, so no other start can use the choice again.
-      ...(endsMediaChoice ? { allowsMedia: false } : {}),
+      // In the same change as the end of the action, so no other start can use the choices again.
+      ...(endsChoices ? { choices: NO_MCP_GRANTS } : {}),
     });
   };
 
@@ -295,17 +309,18 @@ export function createAiWindowController({
     ) {
       return;
     }
-    const media = enabled && store.getState().allowsMedia;
+    const grants = enabled ? store.getState().choices : NO_MCP_GRANTS;
     await run(
       enabled ? "enabling" : "disabling",
-      () => sendEnabled(enabled, media),
+      () => sendEnabled(enabled, grants),
       () => statusOf()?.running === enabled,
     );
   };
 
-  const setMediaAccess = (allowed: boolean) => {
-    if (!isMediaChoiceLocked(monitor.store.getState(), store.getState())) {
-      store.setState({ allowsMedia: allowed });
+  const setGrant = (grant: McpGrant, allowed: boolean) => {
+    const state = store.getState();
+    if (!isGrantChoiceLocked(monitor.store.getState(), state)) {
+      store.setState({ choices: { ...state.choices, [grant]: allowed } });
     }
   };
 
@@ -423,11 +438,13 @@ export function createAiWindowController({
     });
   };
 
-  const copyPrompt = async (format: (code: string) => string) => {
+  const copyPrompt = async (format: (code: string, grants: McpGrants) => string) => {
     const status = statusOf();
     if (isLocked() || status?.running !== true) {
       return;
     }
+    // A code of another server is `replaced`, so these grants belong to the server of the code.
+    const grants = mcpGrantsOf(status);
     await runCopy("prompt", async (isCurrent) => {
       const made: { code: string | null; failure: AiCopyFailure } = {
         code: null,
@@ -436,7 +453,7 @@ export function createAiWindowController({
       const text = pairing.refreshCode().then((result) => {
         if (result.kind === "code" && isCurrent()) {
           made.code = result.code;
-          return format(result.code);
+          return format(result.code, grants);
         }
         if (result.kind !== "failed") {
           made.failure = "serverChanged";
@@ -519,7 +536,7 @@ export function createAiWindowController({
     monitor,
     pairing,
     setEnabled,
-    setMediaAccess,
+    setGrant,
     rotateToken,
     copy,
     copyPrompt,
@@ -537,9 +554,9 @@ export function createAiWindowController({
       const unsubscribe = monitor.store.subscribe(({ status }) => {
         if (status?.running !== true) {
           clearResult();
-        } else if (store.getState().allowsMedia) {
-          // The start used the choice. The next one must not repeat it without the user.
-          store.setState({ allowsMedia: false });
+        } else if (store.getState().choices !== NO_MCP_GRANTS) {
+          // The start used the choices. The next one must not repeat them without the user.
+          store.setState({ choices: NO_MCP_GRANTS });
         }
         // A read that failed says nothing about the server, so it does not unlock.
         if (status?.running === false) {

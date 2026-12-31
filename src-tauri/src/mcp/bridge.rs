@@ -7,16 +7,20 @@
 //! # A connection
 //!
 //! The code names the QuipClip that shows it. The bridge finds that one through `local`, sends the
-//! code, and gets an ID, a port and a token. A client sees the ID alone. Each read needs it, so a
-//! read never goes to another QuipClip than the client named.
+//! code, and gets an ID, a port and a token. A client sees the ID alone. Each call needs it, so a
+//! call never goes to another QuipClip than the client named.
 //!
 //! The local stream stays open for as long as the connection. Its end, from either side, ends the
 //! connection, and an answer that is still on its way goes to nobody. The end of the standard input
 //! ends all connections and the process.
 //!
 //! A client can cancel a call. The protocol then drops its answer but not its work, so the pairing
-//! and the reads watch the signal of their call. That signal also comes after each answer, so a
-//! connection never depends on it.
+//! and the calls of the service watch the signal of their call. That signal also comes after each
+//! answer, so a connection never depends on it.
+//!
+//! The bridge sends each call one time and never again. An action can have run in QuipClip although no
+//! answer came, also when its connection ended in the meantime. Such a call has an error of its own,
+//! `actionUnconfirmed`.
 //!
 //! # What stays inside
 //!
@@ -75,7 +79,7 @@ const MAX_CLIENT_CHARS: usize = 64;
 const CONNECTION_ID: &str = "connectionId";
 
 /// What a client reads first, in front of the text of the service.
-const CONNECTION_INSTRUCTIONS: &str = "Each read needs a connection to one QuipClip. Call connect \
+const CONNECTION_INSTRUCTIONS: &str = "Each call needs a connection to one QuipClip. Call connect \
     with the code that the user copied from the AI window of QuipClip, and give the connectionId \
     of the answer to each other tool. Only list_connections needs none. A code works once and for \
     two minutes. When a connection has ended, ask the user for a new code. Do not use another \
@@ -170,8 +174,15 @@ enum BridgeError {
     InvalidConnectionId,
     /// This process has no such connection, or it has ended.
     ConnectionNotFound,
+    /// The connection ended during a call, whose request can have come to QuipClip. The client of a
+    /// read needs no other code for it.
+    #[serde(rename = "connectionNotFound")]
+    ConnectionLost,
     InvalidArguments,
     RequestFailed,
+    /// [`Self::RequestFailed`] or [`Self::ConnectionLost`] for a tool that acts: QuipClip can have
+    /// done the action.
+    ActionUnconfirmed,
     /// The client cancelled the call, so the protocol does not send this answer.
     Cancelled,
 }
@@ -195,7 +206,7 @@ impl BridgeError {
                 "Give the connectionId from the answer of connect. Call connect first if you have \
                  none."
             }
-            Self::ConnectionNotFound => {
+            Self::ConnectionNotFound | Self::ConnectionLost => {
                 "This connection has ended or was never open. Ask the user for a new code and call \
                  connect. Do not use another connection in its place."
             }
@@ -203,6 +214,11 @@ impl BridgeError {
                 "The arguments are not valid. Compare them with the input schema of the tool."
             }
             Self::RequestFailed => "QuipClip gave no valid answer. Try again.",
+            Self::ActionUnconfirmed => {
+                "QuipClip gave no valid answer, and the action can still have run. Call get_project \
+                 to see the state before you ask for it again. If the connection has ended, first \
+                 ask the user for a new code and call connect."
+            }
             Self::Cancelled => "The client cancelled the call.",
         }
     }
@@ -334,6 +350,9 @@ impl Bridge {
             http: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
+                // The client can send a request again when a connection from its pool was closed. With
+                // no pool, each call has a new connection and goes out once.
+                .pool_max_idle_per_host(0)
                 .timeout(CALL_TIME)
                 .build()?,
             end,
@@ -345,8 +364,9 @@ impl Bridge {
         name = "connect",
         description = "Connects to the QuipClip that shows the code. The user copies the code from \
                        the AI window of QuipClip. It works once and for two minutes. The answer \
-                       has the connectionId that each other tool needs. It gives read access to \
-                       the project of that QuipClip alone.",
+                       has the connectionId that each other tool needs. It gives access to the \
+                       project of that QuipClip alone, with what the user allowed there: \
+                       get_status tells which groups of tools work.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -425,7 +445,7 @@ impl Bridge {
         Ok(result_of(answer))
     }
 
-    // The reads. `new` gives them the definitions of the service.
+    // The tools of the service. `new` gives them its definitions.
 
     #[tool(name = "get_status")]
     async fn get_status(
@@ -495,10 +515,50 @@ impl Bridge {
     ) -> Result<CallToolResult, ErrorData> {
         Ok(self.forward("read_audio", arguments, &cancel).await)
     }
+
+    #[tool(name = "control_playback")]
+    async fn control_playback(
+        &self,
+        cancel: CancellationToken,
+        Parameters(arguments): Parameters<Map<String, Value>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let answer = self.forward_action("control_playback", arguments, &cancel);
+        Ok(answer.await)
+    }
+
+    #[tool(name = "select_segment")]
+    async fn select_segment(
+        &self,
+        cancel: CancellationToken,
+        Parameters(arguments): Parameters<Map<String, Value>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let answer = self.forward_action("select_segment", arguments, &cancel);
+        Ok(answer.await)
+    }
+
+    #[tool(name = "edit_segment")]
+    async fn edit_segment(
+        &self,
+        cancel: CancellationToken,
+        Parameters(arguments): Parameters<Map<String, Value>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let answer = self.forward_action("edit_segment", arguments, &cancel);
+        Ok(answer.await)
+    }
+
+    #[tool(name = "open_export")]
+    async fn open_export(
+        &self,
+        cancel: CancellationToken,
+        Parameters(arguments): Parameters<Map<String, Value>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let answer = self.forward_action("open_export", arguments, &cancel);
+        Ok(answer.await)
+    }
 }
 
 impl Bridge {
-    /// The tools whose definitions the macro cannot give: the reads of the service with the
+    /// The tools whose definitions the macro cannot give: the tools of the service with the
     /// connection beside their own arguments, and the tools of `router` that take one argument.
     fn definitions(router: &ToolRouter<Self>) -> Vec<Tool> {
         let code = json!({
@@ -519,8 +579,8 @@ impl Bridge {
             tool.input_schema = Arc::new(schema_with_one(argument, schema));
             Some(tool)
         });
-        let reads = QuipClipTools::definitions().map(with_connection_id);
-        own.chain(reads).collect()
+        let service = QuipClipTools::definitions().map(with_connection_id);
+        own.chain(service).collect()
     }
 
     /// Opens a connection with the code in `arguments`. After `cancel` it opens none: the end of the
@@ -621,6 +681,26 @@ impl Bridge {
             .unwrap_or_else(|error| result_of(Err(error)))
     }
 
+    /// [`Bridge::forward`] for a tool that acts. A failure of the request and an end of the connection
+    /// during the call do not tell whether the action ran, so the client must not simply try again.
+    async fn forward_action(
+        &self,
+        tool: &str,
+        arguments: Map<String, Value>,
+        cancel: &CancellationToken,
+    ) -> CallToolResult {
+        self.call(tool, arguments, cancel)
+            .await
+            .unwrap_or_else(|error| {
+                result_of(Err(match error {
+                    BridgeError::RequestFailed | BridgeError::ConnectionLost => {
+                        BridgeError::ActionUnconfirmed
+                    }
+                    error => error,
+                }))
+            })
+    }
+
     /// As [`Bridge::forward`]. `cancel` ends the request and leaves the connection open.
     async fn call(
         &self,
@@ -632,17 +712,18 @@ impl Bridge {
         let connection = self.find(&id)?;
         let answer = tokio::select! {
             biased;
-            () = connection.end.cancelled() => Err(BridgeError::ConnectionNotFound),
+            () = connection.end.cancelled() => Err(BridgeError::ConnectionLost),
             () = cancel.cancelled() => Err(BridgeError::Cancelled),
             answer = self.post(&connection, tool, arguments) => answer,
         };
-        // An answer that comes with the end of the connection goes to nobody.
-        if connection.end.is_cancelled() {
-            return Err(BridgeError::ConnectionNotFound);
-        }
-        // QuipClip no longer takes the token, so the connection is of no use.
+        // QuipClip no longer takes the token, so it did nothing and the connection is of no use.
         if matches!(answer, Err(BridgeError::ConnectionNotFound)) {
             self.close(&id);
+            return answer;
+        }
+        // An answer that comes with the end of the connection goes to nobody.
+        if connection.end.is_cancelled() {
+            return Err(BridgeError::ConnectionLost);
         }
         answer
     }

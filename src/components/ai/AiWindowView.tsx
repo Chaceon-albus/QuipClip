@@ -6,18 +6,21 @@ import { Notice } from "@/components/common/Notice";
 import { Switch } from "@/components/ui/switch";
 import type { McpPairingState } from "@/features/mcp/pairingMonitor";
 import type { McpStatusView } from "@/features/mcp/statusMonitor";
+import { MCP_GRANTS, mcpGrantsOf } from "@/features/mcp/types";
 import { cn } from "@/lib/utils";
+import { AiAccessSection, AiAccessSummary } from "./AiAccessSection";
 import { AiHttpSection } from "./AiHttpSection";
-import { AiMediaSection } from "./AiMediaSection";
 import { AiPairingSection } from "./AiPairingSection";
 import { AiSetupSection } from "./AiSetupSection";
 import {
   isAiCopyLocked,
-  isMediaChoiceLocked,
+  isGrantChoiceLocked,
   type AiWindowController,
   type AiWindowState,
 } from "./aiWindowController";
 import {
+  grantDetailId,
+  grantLabelId,
   presentAiProblem,
   presentAiStatus,
   type AiStatusTone,
@@ -37,7 +40,7 @@ export interface AiWindowViewProps {
   readonly actions: Pick<
     AiWindowController,
     | "setEnabled"
-    | "setMediaAccess"
+    | "setGrant"
     | "rotateToken"
     | "copy"
     | "copyPrompt"
@@ -50,9 +53,13 @@ export interface AiWindowViewProps {
 
 /**
  * The content of the AI window: the switch with the status, the problem of the last action, the access
- * to pictures and audio, the pairing code with the paired clients, and the sections for the setup and
- * for direct HTTP. The code and direct HTTP show only while the server runs. The access shows only with
- * a status: without one, the server can still give an access that the window does not know of.
+ * of the AI tools, the pairing code with the paired clients, and the sections for the setup and for
+ * direct HTTP. The code and direct HTTP show only while the server runs. The access is a list while the
+ * server runs, and switches while it is off. It shows only with a status: without one, the server can
+ * still give an access that the window does not know of.
+ *
+ * At its initial size (`ai_window.rs`), the window shows all that the user needs before the start with
+ * no scrolling, in both languages. Check this again after a change of a text or of the layout.
  *
  * The switch and Regenerate stay enabled while an action runs, because a disabled control loses the
  * keyboard focus. The controller ignores a second press. They also stay enabled during a copy, so the
@@ -67,7 +74,8 @@ export function AiWindowView({ view, pairing, state, actions }: AiWindowViewProp
   const switchId = useId();
   const statusId = useId();
   const privacyId = useId();
-  const mediaId = useId();
+  const scopeId = useId();
+  const accessListId = useId();
   const problemRef = useRef<HTMLDivElement>(null);
 
   const { status } = view;
@@ -76,11 +84,21 @@ export function AiWindowView({ view, pairing, state, actions }: AiWindowViewProp
   const isLocked = isAiCopyLocked(view, state);
   const isOn =
     action === "enabling" ? true : action === "disabling" ? false : isRunning;
-  const allowsMedia = isRunning ? status.media === true : state.allowsMedia;
-  // The texts are below the switch, so the focus alone must tell what the user allows. The text of the
-  // access is not there without a status.
-  const consentIds =
-    status !== null && allowsMedia ? `${privacyId} ${mediaId}` : privacyId;
+  // The texts are below the switch, so the focus alone must tell what the user allows. The texts of the
+  // choices are there only with the status of a server that is off.
+  const chosen =
+    status === null || isRunning
+      ? []
+      : MCP_GRANTS.filter((grant) => state.choices[grant]);
+  const consentIds = [
+    privacyId,
+    ...(chosen.length === 0 ? [] : [scopeId]),
+    // A detail does not name its access, so the label comes first.
+    ...chosen.flatMap((grant) => [
+      grantLabelId(scopeId, grant),
+      grantDetailId(scopeId, grant),
+    ]),
+  ].join(" ");
   const line = presentAiStatus(view, action, state.hasNewToken);
   const problem = presentAiProblem(view, state, pairing.phase);
   // The text belongs to the error of the status. While the server runs, a problem is another one.
@@ -154,12 +172,13 @@ export function AiWindowView({ view, pairing, state, actions }: AiWindowViewProp
       {isRunning ? null : (
         <p className="text-xs text-muted-foreground">{t("aiWindow.hint")}</p>
       )}
-      {status === null ? null : (
-        <AiMediaSection
-          isAllowed={allowsMedia}
-          isRunning={isRunning}
-          isLocked={isMediaChoiceLocked(view, state)}
-          warningId={mediaId}
+      {status === null ? null : isRunning ? (
+        <AiAccessSummary grants={mcpGrantsOf(status)} listId={accessListId} />
+      ) : (
+        <AiAccessSection
+          choices={state.choices}
+          isLocked={isGrantChoiceLocked(view, state)}
+          scopeId={scopeId}
           actions={actions}
         />
       )}
@@ -168,12 +187,18 @@ export function AiWindowView({ view, pairing, state, actions }: AiWindowViewProp
           pairing={pairing}
           isLocked={isLocked}
           isPromptCopied={copied === "prompt"}
+          accessListId={accessListId}
           actions={actions}
         />
       ) : null}
 
       <div className="space-y-2">
-        <AiSetupSection state={state} isLocked={isLocked} actions={actions} />
+        <AiSetupSection
+          state={state}
+          isRunning={isRunning}
+          isLocked={isLocked}
+          actions={actions}
+        />
         {isRunning ? (
           <AiHttpSection
             url={status.url}

@@ -129,8 +129,8 @@ export function Disclosure({
 }
 
 /**
- * One row: a label of a fixed width, a value and its buttons. In a window that is narrower than the
- * initial one, the label is above the others. A button that does not fit goes to the next line, so no
+ * One row: a label of a fixed width, a value and its buttons. In a window that the user made much
+ * narrower, the label is above the others. A button that does not fit goes to the next line, so no
  * value is cut.
  */
 export function Row({

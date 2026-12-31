@@ -141,6 +141,7 @@ document summarizes them and shows how the parts fit together.
 | [`116-give-an-mcp-client-read-access-to-one-project.md`](../.agents/decisions/116-give-an-mcp-client-read-access-to-one-project.md)                                     | An MCP client reads one project from the main window                                       |
 | [`117-pair-an-ai-client-with-one-editor.md`](../.agents/decisions/117-pair-an-ai-client-with-one-editor.md)                                                             | A local bridge pairs an AI client with one or more editors                                 |
 | [`118-read-pictures-and-sound-with-mcp.md`](../.agents/decisions/118-read-pictures-and-sound-with-mcp.md)                                                               | An optional permission lets a client read pictures and sound from a clip                   |
+| [`119-let-an-mcp-client-control-the-editor.md`](../.agents/decisions/119-let-an-mcp-client-control-the-editor.md)                                                       | The user can allow playback control, segment edits and export setup separately             |
 
 ## Shape
 
@@ -227,6 +228,13 @@ of the clip in a private answer to Rust. Rust decodes bounded samples
 with external FFmpeg and checks the project again. The MCP client
 gets JPEG or WAV content. It cannot choose a file path or change the
 playhead with these tools.
+
+The user can also enable playback control, segment edits and export
+setup independently (ADR 119). Rust checks the permission and the
+access at the handoff. The main window checks the project, revision
+and time limit before it runs an action. A client can undo or redo
+only its own next step. The editor keeps that information in memory.
+Only the user can choose an output path and start the export.
 
 ## Localization
 

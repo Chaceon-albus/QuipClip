@@ -1,7 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 import { createMcpPairingMonitor } from "@/features/mcp/pairingMonitor";
 import { createMcpStatusMonitor } from "@/features/mcp/statusMonitor";
-import type { McpPairing, McpStatus } from "@/features/mcp/types";
+import {
+  MCP_GRANTS,
+  mcpGrantsOf,
+  NO_MCP_GRANTS,
+  type McpGrant,
+  type McpGrants,
+  type McpPairing,
+  type McpStatus,
+} from "@/features/mcp/types";
 import { COPIED_FEEDBACK_MS, type CopyOutcome } from "@/lib/clipboard";
 import { createAiWindowController } from "./aiWindowController";
 
@@ -23,6 +31,19 @@ const on = (revision: number, url = SERVER_URL): McpStatus => ({
   busy: false,
   error: null,
 });
+
+const ALL_GRANTS: McpGrants = { media: true, control: true, edit: true, export: true };
+
+/** The fields of a status that gives `grants`, as `parseMcpStatus` makes them. */
+function grantFields(grants: McpGrants): Partial<Record<McpGrant, true>> {
+  const fields: Partial<Record<McpGrant, true>> = {};
+  for (const grant of MCP_GRANTS) {
+    if (grants[grant]) {
+      fields[grant] = true;
+    }
+  }
+  return fields;
+}
 
 /**
  * A controller on a fake server. `server.token` is null while no token can be read, and
@@ -69,10 +90,10 @@ function createHarness(initial: McpStatus) {
   const clipboard = { text: null as string | null, outcome: "copied" as CopyOutcome };
   const timers: { callback: () => void; delayMs: number }[] = [];
   const setEnabled = vi.fn(
-    (enabled: boolean, media: boolean): Promise<McpStatus | null> => {
+    (enabled: boolean, grants: McpGrants): Promise<McpStatus | null> => {
       const revision = server.status.revision + 1;
       server.status = enabled
-        ? { ...on(revision), ...(media ? { media: true as const } : {}) }
+        ? { ...on(revision), ...grantFields(grants) }
         : { ...OFF, revision };
       return Promise.resolve(server.status);
     },
@@ -235,6 +256,23 @@ describe("the prompt", () => {
     expect(harness.pairingState().code).toBe("QC-K7MX-0000-0002");
     expect(harness.state().copied).toBe("prompt");
     expect(harness.readToken).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("gets the grants of the server that runs, and not the choices of an older start", async () => {
+    const harness = createHarness(OFF);
+    const stop = harness.controller.start();
+    const format = vi.fn((code: string, _grants: McpGrants) => promptOf(code));
+    harness.controller.setGrant("edit", true);
+    await harness.controller.setEnabled(true);
+    await harness.controller.copyPrompt(format);
+    await harness.controller.setEnabled(false);
+    await harness.controller.setEnabled(true);
+    await harness.controller.copyPrompt(format);
+    expect(format.mock.calls.map(([, grants]) => grants)).toEqual([
+      { ...NO_MCP_GRANTS, edit: true },
+      NO_MCP_GRANTS,
+    ]);
     stop();
   });
 
@@ -512,8 +550,8 @@ describe("the switch", () => {
 
     await harness.controller.setEnabled(false);
     expect(harness.setEnabled.mock.calls).toEqual([
-      [true, false],
-      [false, false],
+      [true, NO_MCP_GRANTS],
+      [false, NO_MCP_GRANTS],
     ]);
     expect(harness.monitor.store.getState().status?.running).toBe(false);
   });
@@ -543,44 +581,70 @@ describe("the switch", () => {
   });
 });
 
-describe("the access to pictures and audio", () => {
-  const mediaOf = ({ monitor }: ReturnType<typeof createHarness>) =>
-    monitor.store.getState().status?.media;
+describe("the grants", () => {
+  const grantsOf = ({ monitor }: ReturnType<typeof createHarness>) =>
+    mcpGrantsOf(monitor.store.getState().status);
 
-  it("goes with one start, stays with a new token, and needs a new choice after the stop", async () => {
+  /** Presses the switch of each grant. */
+  const allowAll = ({ controller }: ReturnType<typeof createHarness>) => {
+    for (const grant of MCP_GRANTS) {
+      controller.setGrant(grant, true);
+    }
+  };
+
+  it("are chosen one by one, and each one changes no other", async () => {
+    for (const grant of MCP_GRANTS) {
+      const only = { ...NO_MCP_GRANTS, [grant]: true };
+      const harness = createHarness(OFF);
+      const stop = harness.controller.start();
+      expect(harness.state().choices).toEqual(NO_MCP_GRANTS);
+      harness.controller.setGrant(grant, true);
+      expect(harness.state().choices).toEqual(only);
+      await harness.controller.setEnabled(true);
+      expect(harness.setEnabled.mock.calls).toEqual([[true, only]]);
+      expect(grantsOf(harness)).toEqual(only);
+      stop();
+
+      const other = createHarness(OFF);
+      allowAll(other);
+      other.controller.setGrant(grant, false);
+      expect(other.state().choices).toEqual({ ...ALL_GRANTS, [grant]: false });
+    }
+  });
+
+  it("go with one start, stay with a new token, and need new choices after the stop", async () => {
     const harness = createHarness(OFF);
     const stop = harness.controller.start();
-    expect(harness.state().allowsMedia).toBe(false);
-    harness.controller.setMediaAccess(true);
+    allowAll(harness);
     await harness.controller.setEnabled(true);
-    expect(mediaOf(harness)).toBe(true);
+    expect(grantsOf(harness)).toEqual(ALL_GRANTS);
     // The status tells of the access now.
-    expect(harness.state().allowsMedia).toBe(false);
+    expect(harness.state().choices).toEqual(NO_MCP_GRANTS);
 
     await harness.controller.rotateToken();
-    expect(mediaOf(harness)).toBe(true);
+    expect(grantsOf(harness)).toEqual(ALL_GRANTS);
     await harness.controller.setEnabled(false);
     await harness.controller.setEnabled(true);
-    expect(mediaOf(harness)).toBeUndefined();
+    expect(grantsOf(harness)).toEqual(NO_MCP_GRANTS);
     expect(harness.setEnabled.mock.calls).toEqual([
-      [true, true],
-      [false, false],
-      [true, false],
+      [true, ALL_GRANTS],
+      [false, NO_MCP_GRANTS],
+      [true, NO_MCP_GRANTS],
     ]);
     stop();
   });
 
-  it("does not come back after a server that stopped by itself", async () => {
+  it("do not come back after a server that stopped by itself", async () => {
     const harness = createHarness(OFF);
     const stop = harness.controller.start();
-    harness.controller.setMediaAccess(true);
+    allowAll(harness);
     await harness.controller.setEnabled(true);
     harness.monitor.adopt({ ...OFF, revision: 9, error: "stopped" });
-    expect(harness.state().allowsMedia).toBe(false);
+    expect(harness.state().choices).toEqual(NO_MCP_GRANTS);
     stop();
   });
 
-  it("is not used again when the server stopped before the window saw it run", async () => {
+  it("are not used again when the server stopped before the window saw it run", async () => {
     const harness = createHarness(OFF);
     const stop = harness.controller.start();
     let answer: (status: McpStatus) => void = () => {};
@@ -590,42 +654,42 @@ describe("the access to pictures and audio", () => {
           answer = resolve;
         }),
     );
-    harness.controller.setMediaAccess(true);
+    allowAll(harness);
     const start = harness.controller.setEnabled(true);
     harness.server.status = { ...OFF, revision: 4, error: "stopped" };
     await harness.monitor.refresh();
     // The answer of the start is older than the stop.
-    answer({ ...on(3), media: true });
+    answer({ ...on(3), ...grantFields(ALL_GRANTS) });
     await start;
     expect(harness.monitor.store.getState().status?.error).toBe("stopped");
     expect(harness.state()).toMatchObject({
       action: null,
       failedAction: "enabling",
-      allowsMedia: false,
+      choices: NO_MCP_GRANTS,
     });
     await harness.controller.setEnabled(true);
-    expect(harness.setEnabled).toHaveBeenLastCalledWith(true, false);
+    expect(harness.setEnabled).toHaveBeenLastCalledWith(true, NO_MCP_GRANTS);
     stop();
   });
 
   it("can be chosen again after a server that stopped by itself", async () => {
     const harness = createHarness({ ...OFF, revision: 4, error: "stopped" });
     const stop = harness.controller.start();
-    harness.controller.setMediaAccess(true);
+    allowAll(harness);
     // Later reads tell of the same old stop, also after one that failed.
     for (const isReadable of [true, false, true]) {
       harness.server.isReadable = isReadable;
       await harness.monitor.refresh();
-      expect(harness.state().allowsMedia).toBe(true);
+      expect(harness.state().choices).toEqual(ALL_GRANTS);
     }
     await harness.controller.setEnabled(true);
-    expect(harness.setEnabled).toHaveBeenLastCalledWith(true, true);
-    expect(mediaOf(harness)).toBe(true);
+    expect(harness.setEnabled).toHaveBeenLastCalledWith(true, ALL_GRANTS);
+    expect(grantsOf(harness)).toEqual(ALL_GRANTS);
     stop();
   });
 
-  it("ends with each start that has no known refusal", async () => {
-    for (const [end, allowsMedia] of [
+  it("end with each start that has no known refusal", async () => {
+    for (const [end, staysChosen] of [
       [{ error: "projectUnavailable" }, true],
       [{ error: "startFailed" }, true],
       [{ error: "startFailed", busy: true }, false],
@@ -641,44 +705,62 @@ describe("the access to pictures and audio", () => {
         harness.server.status = { ...OFF, revision: 1, ...end };
         return Promise.resolve(null);
       });
-      harness.controller.setMediaAccess(true);
+      allowAll(harness);
       await harness.controller.setEnabled(true);
-      expect(harness.state()).toMatchObject({ failedAction: "enabling", allowsMedia });
+      expect(harness.state()).toMatchObject({
+        failedAction: "enabling",
+        choices: staysChosen ? ALL_GRANTS : NO_MCP_GRANTS,
+      });
       stop();
     }
   });
 
-  it("can be taken back before the start, and stays in view after a start that failed", async () => {
+  it("can be taken back before the start, and stay in view after a start that failed", async () => {
     const harness = createHarness(OFF);
     const stop = harness.controller.start();
     harness.setEnabled.mockImplementationOnce(() => {
       harness.server.status = { ...OFF, revision: 1, error: "projectUnavailable" };
       return Promise.resolve(harness.server.status);
     });
-    harness.controller.setMediaAccess(true);
+    allowAll(harness);
     await harness.controller.setEnabled(true);
     expect(harness.state()).toMatchObject({
       failedAction: "enabling",
-      allowsMedia: true,
+      choices: ALL_GRANTS,
     });
-    harness.controller.setMediaAccess(false);
+    harness.controller.setGrant("edit", false);
     await harness.controller.setEnabled(true);
-    expect(harness.setEnabled).toHaveBeenLastCalledWith(true, false);
+    expect(harness.setEnabled).toHaveBeenLastCalledWith(true, {
+      ...ALL_GRANTS,
+      edit: false,
+    });
     stop();
   });
 
   it("cannot change while the server runs or changes", async () => {
     for (const status of [on(1), { ...OFF, busy: true }]) {
-      const { controller, state } = createHarness(status);
-      controller.setMediaAccess(true);
-      expect(state().allowsMedia).toBe(false);
+      const harness = createHarness(status);
+      allowAll(harness);
+      expect(harness.state().choices).toEqual(NO_MCP_GRANTS);
     }
     const harness = createHarness(OFF);
     const start = harness.controller.setEnabled(true);
-    harness.controller.setMediaAccess(true);
-    expect(harness.state().allowsMedia).toBe(false);
+    allowAll(harness);
+    expect(harness.state().choices).toEqual(NO_MCP_GRANTS);
     await start;
-    expect(harness.setEnabled.mock.calls).toEqual([[true, false]]);
+    expect(harness.setEnabled.mock.calls).toEqual([[true, NO_MCP_GRANTS]]);
+  });
+
+  it("cannot change while the status is unknown", async () => {
+    const harness = createHarness(OFF);
+    const stop = harness.controller.start();
+    harness.server.isReadable = false;
+    await harness.monitor.refresh();
+    allowAll(harness);
+    await harness.controller.setEnabled(true);
+    expect(harness.state().choices).toEqual(NO_MCP_GRANTS);
+    expect(harness.setEnabled).not.toHaveBeenCalled();
+    stop();
   });
 });
 

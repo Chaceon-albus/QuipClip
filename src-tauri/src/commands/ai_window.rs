@@ -26,10 +26,11 @@ pub const AI_WINDOW_LABEL: &str = "ai";
 /// The title until the page sets the localized one.
 const INITIAL_TITLE: &str = "AI";
 
-/// The size of the web view when the window opens, in logical pixels.
+/// The size of the web view when the window opens, in logical pixels. All that the page shows before
+/// the start of the server fits in it with no scrolling, in each language.
 const INITIAL_INNER_SIZE: LogicalSize<f64> = LogicalSize {
-    width: 420.0,
-    height: 520.0,
+    width: 556.0,
+    height: 592.0,
 };
 
 /// The smallest size of the web view, in logical pixels.

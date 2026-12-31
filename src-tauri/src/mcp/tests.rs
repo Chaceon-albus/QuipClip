@@ -3,8 +3,8 @@
 
 use super::http::{Limits, MAX_REQUEST_BYTES};
 use super::media::tests::{endless_decoder, next_event, sample_decoder, source, wav, SAMPLE_MS};
-use super::project::tests::{broker, reply, take_next};
-use super::project::ProjectRequests;
+use super::project::tests::{broker, next_id, reply, take_next};
+use super::project::{McpPermissions, ProjectRequests};
 use super::service::{McpService, McpStatus};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -36,8 +36,24 @@ pub(super) const LONG: Limits = Limits {
 /// The system gives a free port to each start, so the tests can run at the same time.
 pub(super) const FREE_PORT: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
 
+/// The media alone.
+pub(super) const MEDIA: McpPermissions = McpPermissions {
+    media: true,
+    control: false,
+    edit: false,
+    export: false,
+};
+
+/// All that acts on the editor, and no media.
+pub(super) const ACTIONS: McpPermissions = McpPermissions {
+    media: false,
+    control: true,
+    edit: true,
+    export: true,
+};
+
 /// The page of a main window. It answers each request at once, with the project that it shows or
-/// with a refusal, as `src/features/mcpProject/reader.ts` does.
+/// with a refusal, as `src/features/mcpProject/reader.ts` does. It accepts each action.
 pub(super) struct Page {
     /// The project and its revision, or `None` for a page that cannot read its project.
     project: Mutex<Option<(&'static str, u64)>>,
@@ -57,7 +73,7 @@ impl Page {
         *self.project.lock().expect("no test panicked") = project;
     }
 
-    fn take_heard(&self) -> Vec<Value> {
+    pub(super) fn take_heard(&self) -> Vec<Value> {
         std::mem::take(&mut self.heard.lock().expect("no test panicked"))
     }
 
@@ -81,6 +97,16 @@ impl Page {
                 "ok": true,
                 "value": { "projectId": id, "revision": revision, "source": source },
             });
+        }
+        // Only an action has an owner. An edit of this page always changes something.
+        if request["owner"].is_string() {
+            let mut value = json!({ "projectId": id, "revision": revision, "accepted": true });
+            if request["tool"] == "edit_segment" {
+                self.show(Some((id, revision + 1)));
+                value["revision"] = json!(revision + 1);
+                value["changed"] = json!(true);
+            }
+            return json!({ "ok": true, "value": value });
         }
         json!({
             "ok": true,
@@ -131,13 +157,16 @@ pub(super) fn service_on_a_free_port() -> (Arc<McpService>, Arc<AtomicUsize>) {
     service_at(FREE_PORT, LONG)
 }
 
-/// Starts `service` without the media, and gives its URL and its token.
+/// Starts `service` with the reads of the project alone, and gives its URL and its token.
 pub(super) async fn start(service: &Arc<McpService>) -> (String, String) {
-    start_with(service, false).await
+    start_with(service, McpPermissions::default()).await
 }
 
-async fn start_with(service: &Arc<McpService>, media: bool) -> (String, String) {
-    let status = service.set_enabled_with(true, media).await;
+pub(super) async fn start_with(
+    service: &Arc<McpService>,
+    permissions: McpPermissions,
+) -> (String, String) {
+    let status = service.set_enabled_with(true, permissions).await;
     let status = status.expect("it starts");
     let url = status.url.expect("a service that runs has an address");
     let token = service.token().expect("a service that runs has a token");
@@ -450,17 +479,42 @@ fn a_client_of_the_protocol_with_sessions_lists_and_calls_the_status_tool() {
         assert_eq!(
             names,
             [
+                Some("control_playback"),
+                Some("edit_segment"),
                 Some("get_frame"),
                 Some("get_project"),
                 Some("get_status"),
                 Some("get_waveform"),
+                Some("open_export"),
                 Some("read_audio"),
                 Some("read_transcript"),
                 Some("sample_frames"),
+                Some("select_segment"),
             ]
         );
         for tool in tools {
-            assert_eq!(tool["annotations"]["readOnlyHint"], true, "{tool}");
+            // The client finds the tools that act also without a permission for them.
+            let action = [
+                "control_playback",
+                "edit_segment",
+                "open_export",
+                "select_segment",
+            ]
+            .into_iter()
+            .find(|name| tool["name"] == *name);
+            let is_read_only = action.is_none();
+            assert_eq!(tool["annotations"]["readOnlyHint"], is_read_only, "{tool}");
+            if let Some(name) = action {
+                // Without this hint, a client takes a tool that is not read-only as destructive.
+                let is_destructive = name == "edit_segment";
+                let hint = &tool["annotations"]["destructiveHint"];
+                assert_eq!(*hint, is_destructive, "{tool}");
+                assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{tool}");
+                let fields = tool["inputSchema"]["properties"].as_object();
+                let fields = fields.expect("the arguments");
+                assert!(fields.contains_key("projectId") && fields.contains_key("revision"));
+                assert!(!fields.contains_key("owner") && !fields.contains_key("expiresAtMs"));
+            }
             assert_eq!(tool["annotations"]["openWorldHint"], false, "{tool}");
             assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
             // The values of the page have no schema here that could refuse one of them.
@@ -677,11 +731,11 @@ fn a_client_reads_media_only_when_the_user_allowed_it_at_the_start() {
         }
         assert!(page.take_heard().is_empty());
         // Only a new start can allow it.
-        let same = service.set_enabled_with(true, true).await;
+        let same = service.set_enabled_with(true, MEDIA).await;
         assert_eq!(media_of(&same.expect("it runs")), None);
         service.set_enabled(false).await.expect("it stops");
 
-        let (url, _) = start_with(&service, true).await;
+        let (url, _) = start_with(&service, MEDIA).await;
         // The new token has the same rights as the old one.
         let rotated = service.rotate().await.expect("it runs");
         assert_eq!(media_of(&rotated), Some(json!(true)));
@@ -729,6 +783,223 @@ fn a_client_reads_media_only_when_the_user_allowed_it_at_the_start() {
     });
 }
 
+/// The arguments of an action in `revision` of the project `one`.
+fn of_project(revision: u64, own: &Value) -> Value {
+    let mut arguments = json!({ "projectId": "one", "revision": revision });
+    for (name, value) in own.as_object().expect("an object") {
+        arguments[name] = value.clone();
+    }
+    arguments
+}
+
+#[test]
+fn a_client_acts_only_with_the_permission_that_the_user_gave_at_the_start() {
+    block_on(async {
+        let page = Page::new("one");
+        let (service, _) = service_beside(&page, FREE_PORT, LONG);
+        let permissions_of = |status: &McpStatus| -> Vec<&'static str> {
+            let status = serde_json::to_value(status).expect("a status serializes");
+            let names = ["media", "control", "edit", "export"];
+            let given = names.into_iter().filter(|name| {
+                let permission = status.get(*name);
+                // One that is off is absent and not false.
+                assert!(permission.is_none_or(|value| *value == true), "{status}");
+                permission.is_some()
+            });
+            given.collect()
+        };
+        let calls = [
+            (
+                "control_playback",
+                json!({ "action": "seek", "clipId": "clip", "atMs": 5 }),
+                "controlDisabled",
+            ),
+            (
+                "select_segment",
+                json!({ "segmentId": "segment" }),
+                "controlDisabled",
+            ),
+            (
+                "edit_segment",
+                json!({ "action": "update", "segmentId": "segment", "name": "" }),
+                "editDisabled",
+            ),
+            (
+                "open_export",
+                json!({ "scope": "selected" }),
+                "exportDisabled",
+            ),
+        ];
+        let none = McpPermissions::default();
+        for (permissions, name, capability) in [
+            (none, None, None),
+            (
+                McpPermissions {
+                    control: true,
+                    ..none
+                },
+                Some("control"),
+                Some("playbackControl"),
+            ),
+            (
+                McpPermissions { edit: true, ..none },
+                Some("edit"),
+                Some("segmentEdit"),
+            ),
+            (
+                McpPermissions {
+                    export: true,
+                    ..none
+                },
+                Some("export"),
+                Some("exportSetup"),
+            ),
+        ] {
+            page.show(Some(("one", 1)));
+            let (url, _) = start_with(&service, permissions).await;
+            assert_eq!(permissions_of(&service.status()), Vec::from_iter(name));
+            // Another choice needs a new start, and a new token has the same rights.
+            let same = service.set_enabled_with(true, ACTIONS).await;
+            assert_eq!(
+                permissions_of(&same.expect("it runs")),
+                Vec::from_iter(name)
+            );
+            let rotated = service.rotate().await.expect("it runs");
+            assert_eq!(permissions_of(&rotated), Vec::from_iter(name));
+            let token = service.token().expect("it runs");
+            let status = read(&url, &token, "get_status", json!({})).await;
+            let mut capabilities = vec!["status", "projectRead"];
+            capabilities.extend(capability);
+            assert_eq!(status["capabilities"], json!(capabilities));
+            page.take_heard();
+
+            for (tool, own, error) in &calls {
+                let arguments = of_project(1, own);
+                if name.is_none_or(|name| *error != format!("{name}Disabled")) {
+                    assert_eq!(refusal(&url, &token, tool, arguments).await, *error);
+                    assert!(page.take_heard().is_empty(), "{tool}");
+                    continue;
+                }
+                let value = read(&url, &token, tool, arguments.clone()).await;
+                let mut expected = json!({ "projectId": "one", "revision": 1, "accepted": true });
+                if *tool == "edit_segment" {
+                    expected["revision"] = json!(2);
+                    expected["changed"] = json!(true);
+                }
+                assert_eq!(value, expected);
+
+                // The page gets the arguments, and the two fields that no client can send.
+                let mut heard = page.take_heard();
+                assert_eq!(heard.len(), 1, "{tool}");
+                let owner = heard[0]["owner"].take();
+                let owner = owner.as_str().expect("an owner");
+                assert!(owner.len() == 32 && !token.contains(owner));
+                assert!(heard[0]["expiresAtMs"].take().is_u64());
+                let mut asked = arguments;
+                asked["tool"] = json!(tool);
+                asked["owner"] = Value::Null;
+                asked["expiresAtMs"] = Value::Null;
+                assert_eq!(heard, [asked]);
+            }
+            let stopped = service.set_enabled(false).await.expect("it stops");
+            assert!(permissions_of(&stopped).is_empty());
+        }
+
+        // The next start does not remember the choice.
+        start(&service).await;
+        assert!(permissions_of(&service.status()).is_empty());
+        service.set_enabled(false).await.expect("it stops");
+    });
+}
+
+#[test]
+fn an_action_with_other_arguments_or_for_another_revision_does_nothing() {
+    block_on(async {
+        let page = Page::new("one");
+        let (service, _) = service_beside(&page, FREE_PORT, LONG);
+        let (url, token) = start_with(&service, ACTIONS).await;
+        page.take_heard();
+
+        let play = json!({ "action": "play" });
+        for own in [
+            json!({ "action": "secret" }),
+            json!({ "action": "play", "owner": "secret" }),
+            json!({ "action": "play", "expiresAtMs": 1 }),
+            json!({ "action": "play", "connectionId": "secret" }),
+            json!({ "action": "play", "path": "/secret/film.mp4" }),
+            json!({ "action": "play", "projectId": ["secret"] }),
+            json!({ "action": "play", "revision": "secret" }),
+        ] {
+            let call = tool_call(&url, &token, "control_playback", &of_project(1, &own));
+            let (_, body) = answer(call).await;
+            assert_eq!(content_of(&body, true)["error"], "invalidRequest");
+            assert!(!body.to_string().contains("secret"), "{body}");
+        }
+        let mut other = of_project(1, &play);
+        other["projectId"] = json!("two");
+        assert_eq!(
+            refusal(&url, &token, "control_playback", other).await,
+            "staleProject"
+        );
+        assert!(page.take_heard().is_empty());
+
+        // An edit makes a new revision, so the same edit cannot run again by accident.
+        let undo = of_project(1, &json!({ "action": "undo" }));
+        let done = read(&url, &token, "edit_segment", undo.clone()).await;
+        assert_eq!(done["revision"], 2);
+        assert_eq!(
+            refusal(&url, &token, "edit_segment", undo).await,
+            "staleProject"
+        );
+        read(&url, &token, "control_playback", of_project(2, &play)).await;
+
+        // Another project is not part of the access.
+        page.show(Some(("two", 2)));
+        assert_eq!(
+            refusal(&url, &token, "control_playback", of_project(2, &play)).await,
+            "staleProject"
+        );
+        service.set_enabled(false).await.expect("it stops");
+    });
+}
+
+#[test]
+fn an_action_of_a_client_that_went_away_is_not_handed_over() {
+    block_on(async {
+        // This main window takes a request only when the test does.
+        let (requests, mut heard) = broker();
+        let service = McpService::with_options(FREE_PORT, LONG, requests.clone(), || {});
+        let service = Arc::new(service);
+        let project = json!({ "ok": true, "value": { "projectId": "one", "revision": 1 } });
+        let ((url, token), _) = tokio::join!(
+            start_with(&service, ACTIONS),
+            reply(&requests, &mut heard, project)
+        );
+        let arguments = of_project(1, &json!({ "action": "undo" }));
+        let call = || tokio::spawn(tool_call(&url, &token, "edit_segment", &arguments).send());
+
+        // The service sees the end of a connection a moment later, but before the time of the request
+        // is over.
+        let gone = call();
+        let id = next_id(&mut heard).await;
+        gone.abort();
+        let ended = Instant::now() + Duration::from_secs(3);
+        while requests.is_waiting(&id) {
+            assert!(Instant::now() < ended, "the request goes in time");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(requests.take(&id).is_none());
+
+        // A stop ends the access at once, with no wait for the task of the call.
+        let stopped = call();
+        let id = next_id(&mut heard).await;
+        service.close_for_exit();
+        assert!(requests.take(&id).is_none());
+        let _ = stopped.await;
+        assert!(heard.try_recv().is_err());
+    });
+}
+
 #[test]
 fn a_client_that_goes_away_stops_the_decoder() {
     block_on(async {
@@ -736,7 +1007,7 @@ fn a_client_that_goes_away_stops_the_decoder() {
         let requests = Page::new("one").requests().with_decoder(decoder);
         let service = McpService::with_options(FREE_PORT, LONG, requests, || {});
         let service = Arc::new(service);
-        let (url, token) = start_with(&service, true).await;
+        let (url, token) = start_with(&service, MEDIA).await;
         let arguments = of_clip(json!({ "atMs": 5 }));
         let call = tokio::spawn(tool_call(&url, &token, "get_frame", &arguments).send());
         assert_eq!(next_event(&mut events).await, "started");

@@ -3,7 +3,12 @@
 import { MCP_CLIENT_FILES, type McpClientId } from "@/features/mcp/clientConfig";
 import type { McpPairingState } from "@/features/mcp/pairingMonitor";
 import type { McpStatusView } from "@/features/mcp/statusMonitor";
-import type { McpErrorCode } from "@/features/mcp/types";
+import {
+  MCP_GRANTS,
+  type McpErrorCode,
+  type McpGrant,
+  type McpGrants,
+} from "@/features/mcp/types";
 import type { AiAction, AiCopyFailure, AiWindowState } from "./aiWindowController";
 
 /** The colour of the dot beside the status. */
@@ -163,6 +168,40 @@ export function presentCodeLine({
         ? "aiWindow.pairing.ended"
         : "aiWindow.pairing.loading",
   };
+}
+
+/** The id of the text that tells what `grant` gives, in the section whose common text has `scopeId`. */
+export function grantDetailId(scopeId: string, grant: McpGrant): string {
+  return `${scopeId}-${grant}`;
+}
+
+/** The id of the name of `grant` in the same section. The detail alone does not name the access. */
+export function grantLabelId(scopeId: string, grant: McpGrant): string {
+  return `${grantDetailId(scopeId, grant)}-label`;
+}
+
+/**
+ * The text that connects an AI tool with `code`. It names the access of the server that made the code, so
+ * the tool neither tries an action that the user did not allow nor takes an allowed one for a request.
+ */
+export function formatConnectionPrompt(
+  translate: (key: string, values?: Record<string, string>) => string,
+  language: string | undefined,
+  code: string,
+  grants: McpGrants,
+): string {
+  const names = MCP_GRANTS.filter((grant) => grants[grant]).map((grant) =>
+    translate("aiWindow.pairing.promptGrant", {
+      name: translate(`aiWindow.access.grants.${grant}.label`),
+    }),
+  );
+  const access =
+    names.length === 0
+      ? translate("aiWindow.pairing.promptReadOnly")
+      : translate("aiWindow.pairing.promptGrants", {
+          grants: new Intl.ListFormat(language, { type: "conjunction" }).format(names),
+        });
+  return translate("aiWindow.pairing.prompt", { code, access });
 }
 
 /** Where the configuration of `client` goes. */

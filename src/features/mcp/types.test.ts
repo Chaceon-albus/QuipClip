@@ -2,7 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   isMcpToken,
   MCP_ERROR_CODES,
+  MCP_GRANTS,
+  mcpGrantsOf,
   mcpServerPort,
+  NO_MCP_GRANTS,
   parseMcpPairing,
   parseMcpStatus,
 } from "./types";
@@ -140,17 +143,29 @@ describe("parseMcpStatus", () => {
     expect(parseMcpStatus({ ...ON, token: "secret" })).toEqual(ON);
   });
 
-  it("tells of the access to pictures and audio only while a server gives it", () => {
-    const shared = { ...ON, media: true };
-    expect(parseMcpStatus(shared)).toStrictEqual(shared);
-    // A change of the token keeps the access.
-    expect(parseMcpStatus({ ...shared, busy: true })).toHaveProperty("media", true);
-    for (const status of [ON, { ...ON, media: false }]) {
-      expect(parseMcpStatus(status)).toStrictEqual(ON);
+  it("tells of each grant on its own, and only while a server gives it", () => {
+    for (const grant of MCP_GRANTS) {
+      const granted = { ...ON, [grant]: true };
+      expect(parseMcpStatus(granted), grant).toStrictEqual(granted);
+      // A change of the token keeps the access.
+      expect(parseMcpStatus({ ...granted, busy: true })).toHaveProperty(grant, true);
+      expect(parseMcpStatus({ ...ON, [grant]: false })).toStrictEqual(ON);
+      expect(parseMcpStatus({ ...OFF, [grant]: true })).toStrictEqual(OFF);
     }
-    expect(parseMcpStatus({ ...OFF, media: true })).toStrictEqual(OFF);
-    for (const media of [null, 1, "true", {}]) {
-      expect(parseMcpStatus({ ...ON, media }), JSON.stringify(media)).toBeNull();
+    const all = { ...ON, media: true, control: true, edit: true, export: true };
+    expect(parseMcpStatus(all)).toStrictEqual(all);
+  });
+
+  it("refuses a malformed grant, because the page must not hide an access", () => {
+    for (const grant of MCP_GRANTS) {
+      for (const value of [null, 0, 1, "true", {}]) {
+        for (const status of [ON, OFF]) {
+          expect(
+            parseMcpStatus({ ...status, [grant]: value }),
+            `${grant}: ${JSON.stringify(value)}`,
+          ).toBeNull();
+        }
+      }
     }
   });
 
@@ -215,6 +230,23 @@ describe("parseMcpStatus", () => {
     ]) {
       expect(parseMcpStatus(value)).toBeNull();
     }
+  });
+});
+
+describe("mcpGrantsOf", () => {
+  it("has the grants of the server that runs, and none for another status", () => {
+    const status = parseMcpStatus({ ...ON, control: true, export: true });
+    expect(mcpGrantsOf(status)).toEqual({
+      ...NO_MCP_GRANTS,
+      control: true,
+      export: true,
+    });
+    for (const other of [ON, OFF, null]) {
+      expect(mcpGrantsOf(other)).toEqual(NO_MCP_GRANTS);
+    }
+    expect(mcpGrantsOf({ ...OFF, edit: true })).toEqual(NO_MCP_GRANTS);
+    expect(Object.keys(NO_MCP_GRANTS)).toEqual([...MCP_GRANTS]);
+    expect(Object.values(NO_MCP_GRANTS)).not.toContain(true);
   });
 });
 

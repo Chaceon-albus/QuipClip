@@ -1562,11 +1562,35 @@ export const zhCN: TranslationCatalog = {
     title: "AI",
     enable: "允许 AI 工具连接 QuipClip",
     hint: "QuipClip 会启动一个仅限本机访问的服务器。关闭此窗口后，服务器会继续运行，直到关闭服务器或退出 QuipClip。",
-    media: {
-      allow: "允许 AI 工具读取画面和音频",
-      warning:
-        "开启后，任何已配对或通过 HTTP 连接的客户端都可以读取项目源文件中任意位置的画面和音频，包括未标记的部分。读取时不会逐次征求确认，读取的内容可能会发送给其 AI 服务提供商。服务器停止后，此权限随即失效。",
-      locked: "仅可在服务器关闭时更改此权限。",
+    access: {
+      title: "额外允许 AI 工具",
+      scope:
+        "适用于所有已配对或通过 HTTP 连接的客户端，使用时不会逐次征求确认，服务器停止后失效。",
+      grants: {
+        media: {
+          label: "读取画面和音频",
+          detail:
+            "可读取源文件中的任意位置，包括未标记的部分。读取的内容可能会发送给其 AI 服务提供商。",
+        },
+        control: {
+          label: "控制播放",
+          detail:
+            "播放、暂停、跳转、逐步前进或后退，以及选择素材和片段。不会修改项目。",
+        },
+        edit: {
+          label: "编辑片段",
+          detail:
+            "在当前项目中创建、修改、重命名、删除片段，以及调整片段顺序。源文件不会改变。",
+        },
+        export: {
+          label: "打开导出设置",
+          detail:
+            "用于全部片段或选中的片段。导出设置和保存位置仍由您选择，并由您开始导出。",
+        },
+      },
+      active: "AI 工具可以",
+      project: "读取项目",
+      change: "如需更改权限，请先关闭服务器。",
     },
     status: {
       loading: "正在读取状态…",
@@ -1607,9 +1631,13 @@ export const zhCN: TranslationCatalog = {
       refresh: "更换配对码",
       copyPrompt: "复制连接提示词",
       prompt:
-        "请使用配对码 {{code}} 调用 QuipClip MCP 的 connect 工具，再用返回的 connectionId 调用 get_project。概述项目内容，然后等待我的下一步指示。",
+        "请使用配对码 {{code}} 调用 QuipClip MCP 的 connect 工具，再用返回的 connectionId 调用 get_project。概述项目内容，然后等待我的下一步指示。{{access}}",
+      promptReadOnly: "此连接为只读。",
+      promptGrants:
+        "除读取项目外，此连接还允许{{grants}}。请仅在我要求时使用这些权限。",
+      promptGrant: "“{{name}}”",
       rules:
-        "每次复制都会生成新的配对码，之前的配对码随即失效。配对码仅可使用一次，有效期最长两分钟，使用后直接授予只读权限，不会再次征求确认。请仅提供给可信任的 AI 工具。",
+        "每次复制都会生成新的配对码，之前的配对码随即失效。配对码仅可使用一次，有效期最长两分钟，使用后直接授予上方列出的权限，不会再次征求确认。请仅提供给可信任的 AI 工具。",
       unavailable:
         "配对码不可用。请关闭服务器再重新开启，或使用下方的地址和令牌直接连接。",
       done: {
@@ -1622,7 +1650,7 @@ export const zhCN: TranslationCatalog = {
       none: "尚无已配对的客户端。",
       unnamed: "未命名的客户端",
       id: "ID 尾号 {{id}}",
-      access: "只读 · 连接于 {{time}}",
+      access: "连接于 {{time}}",
       disconnect: "断开",
       disconnecting: "正在断开…",
       unverified:
@@ -1662,7 +1690,7 @@ export const zhCN: TranslationCatalog = {
     },
     warning: {
       privacy:
-        "AI 工具可以读取当前项目的时间轴、媒体信息、播放状态、字幕和波形电平，但不能修改项目。读取的内容可能会发送给其 AI 服务提供商。要共享其他项目，请关闭服务器再重新开启，然后复制新提示词。使用 HTTP 直接连接时，请复制新配置。",
+        "AI 工具可以读取当前项目的时间轴、媒体信息、播放状态、字幕和波形电平，读取的内容可能会发送给其 AI 服务提供商。除非在服务器启动前允许更多权限，否则仅限读取。要共享其他项目，请关闭服务器再重新开启，然后复制新提示词。使用 HTTP 直接连接时，请复制新配置。",
       token:
         "请勿分享配置。重新生成令牌、关闭服务器或退出 QuipClip 后，配置中的令牌即失效。重新生成令牌还会断开所有已配对的客户端。",
     },

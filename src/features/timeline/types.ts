@@ -164,6 +164,52 @@ export interface TimelineState extends TimelineTruth {
 export type ReorderExportSegmentsResult = "reordered" | "unchanged" | "refused";
 
 /**
+ * One explicit edit of the segments (`editSegment`). Each bound is a clip and an exact source PTS
+ * (ADR 052): `start` is the inclusive In, and `end` is the exclusive Out (ADR 002), which can be the
+ * known end of a clip.
+ */
+export type SegmentEdit =
+  | {
+      readonly action: "create";
+      readonly start: EditPoint;
+      readonly end: EditPoint;
+      readonly name?: string;
+    }
+  | {
+      readonly action: "update";
+      readonly segmentId: string;
+      /** The new In, or absent to keep it. */
+      readonly start?: EditPoint;
+      /** The new Out, or absent to keep it. */
+      readonly end?: EditPoint;
+      /** The new name, null to remove the name, or absent to keep it. */
+      readonly name?: string | null;
+    }
+  | { readonly action: "delete"; readonly segmentId: string }
+  | {
+      readonly action: "reorder";
+      /** The ids of the segments of the export, each one time, in the new order (ADR 066). */
+      readonly segmentIds: readonly string[];
+    }
+  | { readonly action: "undo" | "redo" };
+
+/**
+ * What `editSegment` did. `changed` is false for an edit that asks for what the timeline has
+ * already. `segmentId` names the segment of a create, an update or a delete.
+ *
+ * - `invalidEdit`: the bounds, the name, the order or the owner are not valid.
+ * - `segmentNotFound`: an identifier names no segment on the sequence.
+ * - `historyUnavailable`: the next step is not an edit of this owner, or it holds a pending In.
+ * - `busy`: an In is pending, or a clear of the timeline runs now.
+ */
+export type SegmentEditResult =
+  | { readonly ok: true; readonly changed: boolean; readonly segmentId?: string }
+  | {
+      readonly ok: false;
+      readonly error: "invalidEdit" | "segmentNotFound" | "historyUnavailable" | "busy";
+    };
+
+/**
  * Public actions exposed by the timeline store.
  */
 export interface TimelineActions {
@@ -395,6 +441,26 @@ export interface TimelineActions {
    *   of the array. `reordered` after the edit.
    */
   reorderExportSegments: (ids: readonly string[]) => ReorderExportSegmentsResult;
+
+  /**
+   * Makes one explicit edit of the segments for `owner`, in one change of the state and with at
+   * most one history entry. It reads neither the playhead nor the attached clip.
+   *
+   * A refused edit and an edit that changes nothing add no history entry and keep the steps of
+   * Redo. The clip of each new bound must have a known end, and a bound on the wrong side of a
+   * junction is refused. A new segment goes to the end of the array and is not selected. The
+   * selection stays, and only a deleted segment leaves it. While an In is pending, each edit is
+   * refused as `busy`, because an Undo of the edit could lose the mark.
+   *
+   * The history entry keeps the owner, and the state does not show it. `undo` and `redo` of an
+   * owner act only when the next step is an edit of the same owner, and never pass another step.
+   * They restore the segments and keep the selection that the user has now. The Undo and the Redo
+   * of the user (`undo`, `redo`) act on these steps as on each other step.
+   *
+   * @param owner An opaque name of the caller that is not empty.
+   * @param edit The edit. The caller has checked its shape.
+   */
+  editSegment: (owner: string, edit: SegmentEdit) => SegmentEditResult;
 
   /**
    * Removes every selected segment on the sequence, with one history entry, and leaves

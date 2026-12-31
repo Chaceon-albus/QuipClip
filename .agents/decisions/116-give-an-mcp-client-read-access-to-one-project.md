@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-30
 - Deciders: capric98
-- Amended by: ADR 117, ADR 118
+- Amended by: ADR 117, ADR 118, ADR 119
 
 ## Context
 
@@ -55,6 +55,9 @@ point and the progress of a waveform job do not change it.
 Require the project ID and revision for a transcript or waveform request.
 Check them on a request for a project page if the client gives them.
 Reject a read of another project or of an old revision.
+
+(Added on 2026-12-30.) ADR 119 uses the same check for actions.
+Each action needs its own permission.
 
 ## Consequences
 

@@ -3,9 +3,10 @@
 //! The main window and the AI window read the status. Only the AI window turns the service on or
 //! off, rotates the token and reads it, and only it reads and replaces the code of the pairing and
 //! ends the access of a paired client: `capabilities/ai.json` alone grants those commands. Only the
-//! main window takes and answers the reads of the project, which it alone holds.
+//! main window takes and answers the reads and the actions of the clients, because it alone holds the
+//! project.
 
-use crate::mcp::{McpError, McpService, McpStatus, PairingView, ProjectRequests};
+use crate::mcp::{McpError, McpPermissions, McpService, McpStatus, PairingView, ProjectRequests};
 use std::path::Path;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, Runtime, State, WebviewWindow};
@@ -36,16 +37,25 @@ pub fn read_mcp_status(service: State<'_, Arc<McpService>>) -> McpStatus {
 /// Starts or stops the service, and answers with the new status. After a rejection, the status
 /// holds the cause.
 ///
-/// With `media`, a start also lets the clients read pictures and sound of the project. Without the
-/// argument they cannot.
+/// The other arguments are what a start allows the clients beside the reads of the project
+/// ([`McpPermissions`]). Each one is independent, and without it the clients cannot do that. A service
+/// that runs already does not change them.
 #[tauri::command]
 pub async fn set_mcp_enabled(
     service: State<'_, Arc<McpService>>,
     enabled: bool,
     media: Option<bool>,
+    control: Option<bool>,
+    edit: Option<bool>,
+    export: Option<bool>,
 ) -> Result<McpStatus, McpError> {
-    let media = media.unwrap_or(false);
-    service.inner().set_enabled_with(enabled, media).await
+    let permissions = McpPermissions {
+        media: media.unwrap_or(false),
+        control: control.unwrap_or(false),
+        edit: edit.unwrap_or(false),
+        export: export.unwrap_or(false),
+    };
+    service.inner().set_enabled_with(enabled, permissions).await
 }
 
 /// Replaces the token of the service that runs, and answers with the new status.
@@ -139,6 +149,9 @@ fn without_verbatim_prefix(path: String) -> String {
 /// Gives the request of the read `id` of the project to the page of the main window, once. The ID
 /// came to the page as an event, which has nothing else because each window can hear it. The answer
 /// is null when no such read waits, for example after its time limit.
+///
+/// An action of a client comes the same way. The answer is also null when the access or the connection
+/// of its client has ended. The page can act on a request that it got, but only one time.
 ///
 /// `capabilities/default.json` alone grants this command. The check of the label is a second guard:
 /// another window gets null, and the request still waits.

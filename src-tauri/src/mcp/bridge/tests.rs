@@ -5,8 +5,9 @@ use super::*;
 use crate::mcp::http::Limits;
 use crate::mcp::local::tests::new_instance;
 use crate::mcp::local::Listener;
+use crate::mcp::project::McpPermissions;
 use crate::mcp::service::McpService;
-use crate::mcp::tests::{service_beside, Page};
+use crate::mcp::tests::{service_beside, Page, ACTIONS, MEDIA};
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use tauri::async_runtime::block_on;
@@ -22,7 +23,8 @@ const TEST_LIMIT: Duration = Duration::from_secs(20);
 
 const CODE: &str = "QC-K7MX-8256-3941";
 
-const READS: [&str; 7] = [
+/// The tools of the service. The last four act on the editor.
+const TOOLS: [&str; 11] = [
     "get_status",
     "get_project",
     "read_transcript",
@@ -30,6 +32,10 @@ const READS: [&str; 7] = [
     "get_frame",
     "sample_frames",
     "read_audio",
+    "control_playback",
+    "select_segment",
+    "edit_segment",
+    "open_export",
 ];
 
 fn id_of(digit: char) -> String {
@@ -263,14 +269,14 @@ impl QuipClip {
 
     /// A QuipClip with the real HTTP service, beside a main window that shows `project`.
     async fn with_project(project: &'static str) -> (Self, Arc<McpService>) {
-        Self::with_access(project, false).await
+        Self::with_access(&Page::new(project), McpPermissions::default()).await
     }
 
-    /// [`Self::with_project`], also with the media of the project.
-    async fn with_access(project: &'static str, media: bool) -> (Self, Arc<McpService>) {
+    /// [`Self::with_project`] beside a main window with `page`, and with `permissions`.
+    async fn with_access(page: &Arc<Page>, permissions: McpPermissions) -> (Self, Arc<McpService>) {
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-        let (service, _) = service_beside(&Page::new(project), address, Limits::DEFAULT);
-        let status = service.set_enabled_with(true, media).await;
+        let (service, _) = service_beside(page, address, Limits::DEFAULT);
+        let status = service.set_enabled_with(true, permissions).await;
         let status = status.expect("it starts");
         let url = status.url.expect("it has an address");
         let port = url
@@ -375,10 +381,10 @@ fn the_tools_are_those_of_the_service_with_a_connection_and_four_more() {
             let tool = tools.iter().find(|tool| tool["name"] == name);
             tool.unwrap_or_else(|| panic!("no tool {name}"))
         };
-        assert_eq!(tools.len(), 11, "{list}");
+        assert_eq!(tools.len(), 15, "{list}");
 
         let definitions = QuipClipTools::definitions();
-        assert_eq!(definitions.each_ref().map(|tool| &*tool.name), READS);
+        assert_eq!(definitions.each_ref().map(|tool| &*tool.name), TOOLS);
         for definition in definitions {
             let mut expected = serde_json::to_value(&definition).expect("a tool serializes");
             let schema = &mut expected["inputSchema"];
@@ -415,7 +421,7 @@ fn nothing_can_be_read_without_an_open_connection() {
     block_on(async {
         let mut client = Client::start().await;
         let unknown = json!({ CONNECTION_ID: id_of('a') });
-        for tool in READS {
+        for tool in TOOLS {
             assert_eq!(client.refusal(tool, json!({})).await, "invalidConnectionId");
             for id in [
                 Value::Null,
@@ -536,8 +542,10 @@ fn each_connection_reads_its_own_quipclip_and_ends_alone() {
 fn the_files_of_an_answer_come_through_the_bridge() {
     block_on(async {
         let mut client = Client::start().await;
-        for (media, digit) in [(false, '1'), (true, '2')] {
-            let (mut quipclip, service) = QuipClip::with_access("one", media).await;
+        for (permissions, digit) in [(ACTIONS, '1'), (MEDIA, '2')] {
+            let media = permissions.media;
+            let page = Page::new("one");
+            let (mut quipclip, service) = QuipClip::with_access(&page, permissions).await;
             let id = id_of(digit);
             let _stream = quipclip.connect(&mut client, &id).await;
             let mut arguments = json!({
@@ -577,20 +585,126 @@ fn the_files_of_an_answer_come_through_the_bridge() {
 }
 
 #[test]
+fn an_action_goes_through_the_bridge_with_its_permission_alone() {
+    block_on(async {
+        let mut client = Client::start().await;
+        let calls = [
+            ("control_playback", json!({ "action": "pause" })),
+            ("select_segment", json!({ "segmentId": "segment" })),
+            ("open_export", json!({ "scope": "all" })),
+            // It comes last, because it makes a new revision.
+            (
+                "edit_segment",
+                json!({
+                    "action": "create",
+                    "start": { "clipId": "clip", "pts": "9007199254740993" },
+                    "end": { "clipId": "clip", "pts": "9007199254740995" },
+                }),
+            ),
+        ];
+        for (permissions, digit) in [(MEDIA, '1'), (ACTIONS, '2')] {
+            let page = Page::new("one");
+            let (mut quipclip, service) = QuipClip::with_access(&page, permissions).await;
+            let id = id_of(digit);
+            let _stream = quipclip.connect(&mut client, &id).await;
+            page.take_heard();
+            for (tool, own) in &calls {
+                let mut arguments = own.clone();
+                arguments["projectId"] = json!("one");
+                arguments["revision"] = json!(1);
+                let mut asked = arguments.clone();
+                arguments[CONNECTION_ID] = json!(id);
+                if !permissions.control {
+                    let refusal = client.refusal(tool, arguments).await;
+                    let refusal = refusal.as_str().expect("a code");
+                    assert!(refusal.ends_with("Disabled"), "{tool} {refusal}");
+                    assert!(page.take_heard().is_empty(), "{tool}");
+                    continue;
+                }
+
+                // The refusals of the service keep their codes and quote nothing.
+                let mut other = arguments.clone();
+                other["owner"] = json!("secret");
+                let result = client.call(tool, other).await;
+                assert_eq!(error_of(&result), "invalidRequest", "{tool}");
+                assert!(!result.to_string().contains("secret"), "{result}");
+                assert!(page.take_heard().is_empty(), "{tool}");
+
+                let value = client.read(tool, arguments).await;
+                assert_eq!(value["accepted"], true, "{tool}");
+                let is_edit = *tool == "edit_segment";
+                assert_eq!(value["revision"], if is_edit { 2 } else { 1 }, "{tool}");
+                let mut heard = page.take_heard();
+                assert_eq!(heard.len(), 1, "{tool}");
+                let owner = heard[0]["owner"].take();
+                assert!(!value
+                    .to_string()
+                    .contains(owner.as_str().expect("an owner")));
+                // The connection stays in the bridge, and an exact PTS stays a text.
+                asked["tool"] = json!(tool);
+                asked["owner"] = Value::Null;
+                asked["expiresAtMs"] = heard[0]["expiresAtMs"].clone();
+                assert_eq!(heard, [asked]);
+            }
+            service.set_enabled(false).await.expect("it stops");
+        }
+    });
+}
+
+#[test]
+fn an_action_with_no_answer_goes_out_once_and_is_not_called_a_failure() {
+    block_on(async {
+        let (service, port) = listen().await;
+        let mut quipclip = QuipClip::new(port, token());
+        let mut client = Client::start().await;
+        let id = id_of('1');
+        let _stream = quipclip.connect(&mut client, &id).await;
+        let arguments = json!({ CONNECTION_ID: id });
+        for (tool, error) in [
+            ("control_playback", "actionUnconfirmed"),
+            ("select_segment", "actionUnconfirmed"),
+            ("edit_segment", "actionUnconfirmed"),
+            ("open_export", "actionUnconfirmed"),
+            // A read changes nothing, so a client can simply try it again.
+            ("get_project", "requestFailed"),
+        ] {
+            for is_answered in [false, true] {
+                let call = client.begin_call(tool, arguments.clone()).await;
+                let (request, _) = next_request(&service).await;
+                if is_answered {
+                    respond(request, "500 Internal Server Error", "secret").await;
+                } else {
+                    drop(request);
+                }
+                let result = client.answer(call).await;
+                assert_eq!(error_of(&result), error, "{tool}");
+                assert!(!result.to_string().contains("secret"), "{result}");
+                // A second request would be there before the next answer of the bridge.
+                assert_eq!(client.open_ids().await, [json!(id)], "{tool}");
+                let again = timeout(Duration::from_millis(50), service.accept()).await;
+                assert!(again.is_err(), "{tool} came twice");
+            }
+        }
+    });
+}
+
+#[test]
 fn a_token_that_quipclip_no_longer_takes_ends_the_connection() {
     block_on(async {
         let (mut quipclip, service) = QuipClip::with_project("one").await;
         let mut client = Client::start().await;
-        let id = id_of('1');
-        let mut stream = quipclip.connect(&mut client, &id).await;
-        service.rotate().await.expect("it runs");
-        let arguments = json!({ CONNECTION_ID: id });
-        assert_eq!(
-            client.refusal("get_project", arguments).await,
-            "connectionNotFound"
-        );
-        wait_for_end(&mut stream).await;
-        assert!(client.open_ids().await.is_empty());
+        // QuipClip refuses the token before it reads the call, so an action did not run either.
+        for (digit, tool) in [('1', "get_project"), ('2', "edit_segment")] {
+            let id = id_of(digit);
+            quipclip.token = service.token().expect("it runs");
+            let mut stream = quipclip.connect(&mut client, &id).await;
+            service.rotate().await.expect("it runs");
+            let arguments = json!({ CONNECTION_ID: id });
+            let refusal = client.refusal(tool, arguments).await;
+            assert_eq!(refusal, "connectionNotFound", "{tool}");
+            wait_for_end(&mut stream).await;
+            assert!(client.open_ids().await.is_empty());
+        }
         service.set_enabled(false).await.expect("it stops");
     });
 }
@@ -603,21 +717,32 @@ fn the_end_of_the_stream_or_of_the_input_ends_a_call_under_way() {
         let mut quipclip = QuipClip::new(port, token());
         let mut client = Client::start().await;
 
-        let id = id_of('1');
-        let stream = quipclip.connect(&mut client, &id).await;
-        let arguments = json!({ CONNECTION_ID: id });
-        let call = client.begin_call("get_project", arguments.clone()).await;
-        let _first_request = next_request(&silent).await;
-        drop(stream);
-        assert_eq!(error_of(&client.answer(call).await), "connectionNotFound");
-        let status = client.read("get_connection_status", arguments).await;
-        assert_eq!(status["connected"], false);
+        for (digit, tool, error) in [
+            ('1', "get_project", "connectionNotFound"),
+            // QuipClip has the request, so the action can have run.
+            ('2', "edit_segment", "actionUnconfirmed"),
+        ] {
+            let id = id_of(digit);
+            let stream = quipclip.connect(&mut client, &id).await;
+            let arguments = json!({ CONNECTION_ID: id });
+            let call = client.begin_call(tool, arguments.clone()).await;
+            let _request = next_request(&silent).await;
+            drop(stream);
+            assert_eq!(error_of(&client.answer(call).await), error, "{tool}");
+            let status = client
+                .read("get_connection_status", arguments.clone())
+                .await;
+            assert_eq!(status["connected"], false);
+            // A call after the end goes nowhere, so nothing is left to confirm.
+            let refusal = client.refusal(tool, arguments).await;
+            assert_eq!(refusal, "connectionNotFound", "{tool}");
+        }
 
-        let id = id_of('2');
+        let id = id_of('3');
         let mut stream = quipclip.connect(&mut client, &id).await;
         let arguments = json!({ CONNECTION_ID: id });
         client.begin_call("get_project", arguments).await;
-        let _second_request = next_request(&silent).await;
+        let _last_request = next_request(&silent).await;
         client.output.shutdown().await.expect("the input closes");
         wait_for_end(&mut stream).await;
         let is_complete = timeout(TEST_LIMIT, client.bridge).await;
@@ -677,7 +802,7 @@ fn a_cancelled_read_ends_its_request_and_keeps_the_connection() {
         let id = id_of('1');
         let _stream = quipclip.connect(&mut client, &id).await;
         let arguments = json!({ CONNECTION_ID: id });
-        for tool in READS {
+        for tool in TOOLS {
             let call = client.begin_call(tool, arguments.clone()).await;
             let (mut request, _) = next_request(&service).await;
             client.cancel(call).await;

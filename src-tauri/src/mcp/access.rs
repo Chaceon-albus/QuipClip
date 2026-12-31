@@ -6,6 +6,9 @@ use tokio_util::sync::CancellationToken;
 /// The number of random bytes of a token: 256 bits.
 const TOKEN_BYTES: usize = 32;
 
+/// The number of random bytes of the name of an access. The page takes no other length.
+const OWNER_BYTES: usize = 16;
+
 /// The access that one token gives.
 ///
 /// It begins at a start of the service or at a rotation of the token, and it ends at the next
@@ -19,6 +22,7 @@ const TOKEN_BYTES: usize = 32;
 pub(super) struct Access {
     token: String,
     digest: [u8; 32],
+    owner: String,
     end: CancellationToken,
 }
 
@@ -46,8 +50,16 @@ impl Access {
         Ok(Self {
             digest: Sha256::digest(token.as_bytes()).into(),
             token,
+            owner: random_hex::<OWNER_BYTES>()?,
             end,
         })
+    }
+
+    /// The name of this access for the page of the main window alone, which keeps the steps of each
+    /// client apart with it. It opens nothing and has no relation to the token or to the ID of a paired
+    /// client. No client learns it, and no status, event or log has it.
+    pub(super) fn owner(&self) -> &str {
+        &self.owner
     }
 
     /// The token, for the AI window alone, or for the one client that paired.
@@ -99,6 +111,22 @@ mod tests {
         }
         assert_ne!(first.token(), second.token());
         assert!(!first.admits(second.token().as_bytes()));
+    }
+
+    #[test]
+    fn each_access_has_an_owner_of_its_own_that_opens_nothing() {
+        let parent = Access::new().expect("the system gives random bytes");
+        let child = Access::within(&parent.end_signal()).expect("the system gives random bytes");
+        for access in [&parent, &child] {
+            let owner = access.owner();
+            assert_eq!(owner.len(), 32);
+            assert!(owner
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+            assert!(!access.token().contains(owner));
+            assert!(!access.admits(owner.as_bytes()));
+        }
+        assert_ne!(parent.owner(), child.owner());
     }
 
     #[test]

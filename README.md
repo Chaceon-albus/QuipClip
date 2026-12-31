@@ -455,33 +455,34 @@ is the macOS key. On Windows, use `Ctrl`.
 Use a local Model Context Protocol (MCP) client on the same computer
 and under the same user account as QuipClip. The server starts off.
 
-**Set up once.** Click **AI** to the right of the volume slider. Under
+**Set up once.** Click **AI** at the right end of the playback controls. Under
 **First-time setup**, select your client and click **Copy Setup**.
 Add the `quipclip` entry to the client's private MCP configuration.
 Keep your other entries. Reload the client if necessary. This entry
 starts QuipClip with `--mcp-stdio` as a bridge. It contains no port or
 secret. If you move the application, update the executable path.
 
-**Share a project.** Open the project, enable the server in **AI** and
-click **Copy connection prompt**. Paste the prompt into the client you
+**Share a project.** Open the project. In **AI**, choose any extra
+permissions before you enable the server. Click **Copy connection
+prompt**. Paste the prompt into the client you
 trust. You can add a request such as “Find the first mention of the
 interview date in the subtitles.”
 
 Each copy of the prompt creates a new pairing code for this editor and
 cancels the previous code. The first local client to use the code
-within two minutes gets read access without a second confirmation.
+within two minutes gets the access you chose without a second confirmation.
 A code can appear in chat history. Keep the prompt private. Your
 client may send project data to its model provider.
 
 The client calls `connect` with the code and uses the returned
-`connectionId` for each read. You can pair with several editors or
+`connectionId` for each read or action. You can pair with several editors or
 give another client a fresh code. Use `list_connections` to find the
 connections of this bridge, `get_connection_status` to check one and
 `disconnect` to end it. Chats that share a bridge can use the same
 connections.
 
-The tools have read-only access to the open project, including unsaved
-edits. Try asking your client to list the segments in export order, find
+By default, clients can read the open project, including unsaved edits.
+Try asking your client to list the segments in export order, find
 a phrase in the subtitles or compare the audio levels around a cut.
 
 | Tool              | What it returns                                                     |
@@ -499,7 +500,7 @@ returned `projectId` and `revision`. Use the `id` of the clip as
 `clipId`. After an edit, call `get_project` again to get the new revision.
 
 **Share pictures and sound.** The last three tools are off by default.
-In **AI**, turn on **Let AI tools read pictures and audio** before you
+In **AI**, turn on **Read pictures and audio** before you
 start the server. This applies to every client of this server, including direct
 HTTP clients. Check for `mediaRead` in `get_status`. QuipClip uses
 external FFmpeg. For `read_audio`, use FFmpeg 7.1 or later. Your client
@@ -515,6 +516,29 @@ in place and do not start transcription or waveform generation.
 Near the end of a clip, there may be no frame at or after your time.
 Try an earlier time. A request near the end of a large FLV recording
 can time out while QuipClip checks for changes after a reconnect.
+
+**Allow actions.** These permissions also start off. Choose each one
+separately. For example, you can let the client play a clip without
+letting it read the pictures or edit the project. Each choice applies
+to all clients until you stop the server.
+
+| Permission            | Tools                                | What the client can do                                                                                    |
+| --------------------- | ------------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| **Control playback**  | `control_playback`, `select_segment` | Play, pause, step, jump to a clip or time, or select one segment                                          |
+| **Edit segments**     | `edit_segment`                       | Create, trim, rename, delete and reorder segments, or undo and redo its own edits                         |
+| **Open export setup** | `open_export`                        | Open settings for all segments or the selected segments. You choose the destination and start the export. |
+
+For each action, pass the current `projectId` and `revision`. A seek
+uses `clipId` and `atMs` from the start of the source. A segment uses
+exact source timestamps. Each of `start` and `end` has a `clipId` and
+a `pts` value in that source's time base, written as a decimal string.
+The segment includes its start and excludes its end.
+
+Edits take effect immediately. The client can undo only the latest
+step, and only if it belongs to the same connection. Direct HTTP
+clients with the same token share that history. You can undo a
+client's edits in QuipClip. If a call loses its reply, check the
+project before trying again. The action may already have taken effect.
 
 Each editor accepts up to eight paired connections. Closing the AI
 window or letting a code expire leaves connections open. Disconnect

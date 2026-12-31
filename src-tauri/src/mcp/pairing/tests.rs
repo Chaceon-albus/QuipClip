@@ -6,7 +6,8 @@ use crate::mcp::local;
 use crate::mcp::project::tests::{broker, reply, take_next};
 use crate::mcp::service::McpService;
 use crate::mcp::tests::{
-    read, running, service_beside, start, status_with, tool_call, Page, FREE_PORT, LONG, TEST_LIMIT,
+    read, running, service_beside, start, start_with, status_with, tool_call, Page, ACTIONS,
+    FREE_PORT, LONG, TEST_LIMIT,
 };
 use reqwest::StatusCode;
 use serde_json::{json, Value};
@@ -768,6 +769,101 @@ fn a_revoke_ends_the_stream_and_the_calls_of_one_client_alone() {
         requests.answer(&id, project);
         assert_eq!(in_time(late).await.expect("the call ends"), "");
         assert!(has_ended(&mut other.stream).await);
+        service.set_enabled(false).await.expect("it stops");
+    });
+}
+
+/// The arguments of an edit that only its own access can ask for.
+fn undo(revision: u64) -> Value {
+    json!({ "projectId": "one", "revision": revision, "action": "undo" })
+}
+
+#[test]
+fn each_paired_client_acts_under_an_owner_of_its_own_that_nobody_else_learns() {
+    block_on(async {
+        let page = Page::new("one");
+        let (service, _) = service_beside(&page, FREE_PORT, LONG);
+        let (url, token) = start_with(&service, ACTIONS).await;
+        let first = pair(&code_of(&service), "First").await;
+        let second = pair(&new_code_of(&service), "Second").await;
+        page.take_heard();
+
+        let mut owners = Vec::new();
+        let mut answers = String::new();
+        // Two programs with the token of the service share its access.
+        for (index, token) in [&token, &token, &first.token, &second.token]
+            .into_iter()
+            .enumerate()
+        {
+            let revision = u64::try_from(index).expect("a small number") + 1;
+            let value = read(&url, token, "edit_segment", undo(revision)).await;
+            assert_eq!(value["revision"], revision + 1);
+            answers += &value.to_string();
+            let heard = page.take_heard();
+            assert_eq!(heard.len(), 1, "each call comes to the page once");
+            owners.push(heard[0]["owner"].as_str().expect("an owner").to_owned());
+        }
+        assert_eq!(owners[0], owners[1]);
+        owners.remove(0);
+        let view = service.pairing().expect("a client can pair");
+        assert_eq!(view.connections.len(), 2);
+        answers += &serde_json::to_string(&view).expect("a view serializes");
+        answers += &serde_json::to_string(&service.status()).expect("a status serializes");
+
+        // A new token is a new access, which does not reach the edits of the old one.
+        service.rotate().await.expect("it runs");
+        let rotated = service.token().expect("it runs");
+        read(&url, &rotated, "edit_segment", undo(5)).await;
+        let heard = page.take_heard();
+        owners.push(heard[0]["owner"].as_str().expect("an owner").to_owned());
+
+        let secrets = [&token, &first.token, &second.token, &first.id, &second.id];
+        for (index, owner) in owners.iter().enumerate() {
+            assert!(!owners[..index].contains(owner));
+            assert!(!answers.contains(owner));
+            assert!(secrets.iter().all(|secret| !secret.contains(owner)));
+            // The name opens nothing.
+            assert_eq!(status_with(&url, owner).await, StatusCode::UNAUTHORIZED);
+        }
+        service.set_enabled(false).await.expect("it stops");
+    });
+}
+
+#[test]
+fn a_revoke_takes_back_the_waiting_action_of_one_client_alone() {
+    block_on(async {
+        // This main window takes a request only when the test does.
+        let (requests, mut heard) = broker();
+        let service = McpService::with_options(FREE_PORT, LONG, requests.clone(), || {});
+        let service = Arc::new(service);
+        let project = json!({ "ok": true, "value": { "projectId": "one", "revision": 1 } });
+        let ((url, _), _) = tokio::join!(
+            start_with(&service, ACTIONS),
+            reply(&requests, &mut heard, project)
+        );
+        let revoked = pair(&code_of(&service), "Revoked").await;
+        let other = pair(&new_code_of(&service), "Other").await;
+        let mut calls = Vec::new();
+        for client in [&revoked, &other] {
+            let call = tool_call(&url, &client.token, "edit_segment", &undo(1));
+            let call = tokio::spawn(call.send());
+            let event = in_time(heard.recv()).await.expect("an event");
+            calls.push((event.id, call));
+        }
+
+        assert!(service.revoke_connection(&revoked.id));
+        assert!(requests.take(&calls[0].0).is_none());
+        assert!(requests.take(&calls[1].0).is_some());
+        let done = json!({
+            "ok": true,
+            "value": { "projectId": "one", "revision": 2, "accepted": true, "changed": true },
+        });
+        assert!(!requests.answer(&calls[0].0, done.clone()));
+        assert!(requests.answer(&calls[1].0, done));
+        let (_, call) = calls.remove(1);
+        let response = in_time(call).await.expect("no panic");
+        let text = response.expect("the service answers").text().await;
+        assert!(text.expect("the answer is complete").contains("accepted"));
         service.set_enabled(false).await.expect("it stops");
     });
 }

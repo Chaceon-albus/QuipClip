@@ -648,7 +648,7 @@ fn clean_name(name: &str) -> String {
     short.trim_end().to_owned()
 }
 
-fn unix_time_ms() -> u64 {
+pub(super) fn unix_time_ms() -> u64 {
     millis(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -656,7 +656,7 @@ fn unix_time_ms() -> u64 {
     )
 }
 
-fn millis(time: Duration) -> u64 {
+pub(super) fn millis(time: Duration) -> u64 {
     u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
 }
 

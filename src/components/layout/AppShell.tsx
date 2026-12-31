@@ -7,6 +7,7 @@ import { ProjectSaveErrorDialog } from "@/components/layout/ProjectSaveErrorDial
 import { QuitGuardDialog } from "@/components/layout/QuitGuardDialog";
 import { MatchPromptDialog } from "@/components/layout/MatchPromptDialog";
 import { startMatchPrompt } from "@/components/layout/matchPromptController";
+import { runMcpAction } from "@/components/layout/mcpActionsPage";
 import { StatusBar } from "@/components/layout/StatusBar";
 import { TimelineArea } from "@/components/layout/TimelineArea";
 import { TitleBar } from "@/components/layout/TitleBar";
@@ -82,8 +83,9 @@ export function AppShell() {
   // `speech:engines-changed`. The Recognize Speech dialog reads it. Only macOS and Windows
   // recognize speech (ADR 092), so another platform starts nothing.
   useEffect(() => (isSpeechPlatform() ? startSpeechEngineSync() : undefined), []);
-  // Answer the reads of the MCP server (ADR 115). Only this window has the project.
-  useEffect(() => startMcpReadBridge(), []);
+  // Answer the reads of the MCP server (ADR 115), and do the actions that the user allowed at its start.
+  // Only this window has the project.
+  useEffect(() => startMcpReadBridge({ act: runMcpAction }), []);
 
   const runtimeBrowserDurationSeconds = useSequencePlaybackStore(
     (state) => state.runtimeBrowserDurationSeconds,

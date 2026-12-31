@@ -22,6 +22,12 @@ import { createStore, type StoreApi } from "zustand/vanilla";
 import { isPtsString } from "@/lib/time";
 import type { Clip, EditPoint, Pts, Segment, SequenceSegment } from "@/types/project";
 import { exportSegmentIds } from "./exportSegments";
+import {
+  planSegmentCreate,
+  planSegmentUpdate,
+  sameEditPoint,
+  withSegmentName,
+} from "./segmentEdit";
 import { isValidSegmentName } from "./segmentName";
 import {
   canonicalIn,
@@ -42,6 +48,7 @@ import type {
   HistoryStepKind,
   OutsideChange,
   OutsideStep,
+  ReorderExportSegmentsResult,
   SegmentEdge,
   TimelineState,
   TimelineStoreState,
@@ -99,6 +106,11 @@ interface TimelineHistoryEntry {
    * Clear Timeline has one.
    */
   readonly joined: readonly OutsideChange[];
+  /**
+   * The owner of an explicit segment edit (`editSegment`), or null for each other edit. The entry
+   * that an Undo or a Redo makes keeps it. It stays in the history and is never in the state.
+   */
+  readonly owner: string | null;
 }
 
 /** A step of the history. The kinds are those of `HistoryStepKind`. */
@@ -112,6 +124,7 @@ type HistoryStep =
 function historyEntry(
   state: TimelineTruth & TimelineState,
   joined: readonly OutsideChange[],
+  owner: string | null = null,
 ): TimelineHistoryEntry {
   return {
     kind: "timeline",
@@ -120,6 +133,7 @@ function historyEntry(
     pendingIn: state.pendingIn,
     selectedSegmentIds: state.selectedSegmentIds,
     joined,
+    owner,
   };
 }
 
@@ -166,21 +180,6 @@ type LiveTruth = Pick<TimelineTruth, "clips" | "sequenceSegments" | "sequenceSou
 /** True when a segment lies on the sequence and keeps every rule of ADR 052. */
 function isLive(segment: SequenceSegment, truth: LiveTruth): boolean {
   return isValidSequenceSegment(segment, truth.clips, sourcesOf(truth));
-}
-
-function sameEditPoint(a: EditPoint, b: EditPoint): boolean {
-  return a.clipId === b.clipId && a.pts === b.pts;
-}
-
-/**
- * The segment with the name, or with no `name` field for null (ADR 065). Every other field stays.
- */
-function withSegmentName(
-  segment: SequenceSegment,
-  name: string | null,
-): SequenceSegment {
-  const { name: _previous, ...rest } = segment;
-  return name === null ? rest : { ...rest, name };
 }
 
 /**
@@ -408,9 +407,12 @@ export function createTimelineStore(
       set({ ...patch, ...shareDerived(state, derive(next)) });
     };
 
-    /** Pushes the state before an edit, and clears the redo stack. */
-    const pushHistory = (): void => {
-      undoStack.push(historyEntry(get(), clearJoins ?? []));
+    /**
+     * Pushes the state before an edit, and clears the redo stack. Only an edit of `editSegment` has
+     * an owner.
+     */
+    const pushHistory = (owner: string | null = null): void => {
+      undoStack.push(historyEntry(get(), clearJoins ?? [], owner));
       redoStack = [];
     };
 
@@ -585,6 +587,88 @@ export function createTimelineStore(
             : state.generation,
         ...historyState(),
       });
+    };
+
+    /** The rule of `reorderExportSegments`, which the reorder of `editSegment` shares. */
+    const reorderExport = (
+      ids: readonly string[],
+      owner: string | null,
+    ): ReorderExportSegmentsResult => {
+      const state = get();
+      const current = exportSegmentIds(state);
+      // The ids must be the segments of the export, each one time (ADR 066).
+      const exported = new Set(current);
+      const seen = new Set<string>();
+      for (const id of ids) {
+        if (!exported.has(id) || seen.has(id)) {
+          return "refused";
+        }
+        seen.add(id);
+      }
+      if (seen.size !== exported.size) {
+        return "refused";
+      }
+      // The order of the array is no edit.
+      if (ids.every((id, index) => id === current[index])) {
+        return "unchanged";
+      }
+      const byId = new Map(
+        state.sequenceSegments.map((segment) => [segment.id, segment]),
+      );
+      // The segments of the export take the places that they hold now, in the new order. Each
+      // other segment keeps its place.
+      let next = 0;
+      const sequenceSegments = state.sequenceSegments.map((segment) => {
+        if (!exported.has(segment.id)) {
+          return segment;
+        }
+        const id = ids[next];
+        next += 1;
+        return (id === undefined ? undefined : byId.get(id)) ?? segment;
+      });
+      // The same selected segments, in the order of the new array (ADR 045).
+      const selected = new Set(state.selectedSegmentIds);
+      const selection = sequenceSegments
+        .filter((segment) => selected.has(segment.id))
+        .map((segment) => segment.id);
+      pushHistory(owner);
+      write({
+        sequenceSegments,
+        ...selectionOf(selection),
+        ...historyState(),
+      });
+      return "reordered";
+    };
+
+    /**
+     * Takes back or makes again the next step, only when it is an edit of `owner`. Returns false,
+     * with no change, for each other step. It also refuses a step that holds a pending In: the user
+     * marked it around an Undo or a Redo of the edit, and only the Undo and the Redo of the user
+     * bring it back. Such an edit changes only segments, so nothing else is restored, and the
+     * selection of the user stays as far as its segments are live.
+     */
+    const stepOwnEdit = (owner: string, action: "undo" | "redo"): boolean => {
+      const [from, to] =
+        action === "undo" ? [undoStack, redoStack] : [redoStack, undoStack];
+      const entry = from[from.length - 1];
+      if (
+        entry?.kind !== "timeline" ||
+        entry.owner !== owner ||
+        entry.pendingIn !== null
+      ) {
+        return false;
+      }
+      const state = get();
+      const { sequenceSegments } = entry;
+      const next: TimelineTruth = { ...truthOf(state), sequenceSegments };
+      from.pop();
+      to.push(historyEntry(state, entry.joined, owner));
+      write({
+        sequenceSegments,
+        ...selectionOf(liveSelection(next, state.selectedSegmentIds)),
+        ...historyState(),
+      });
+      return true;
     };
 
     const initial: TimelineTruth = { ...emptyTruth, ...initialTruth };
@@ -987,51 +1071,94 @@ export function createTimelineStore(
         });
       },
 
-      reorderExportSegments: (ids: readonly string[]) => {
+      reorderExportSegments: (ids: readonly string[]) => reorderExport(ids, null),
+
+      editSegment: (owner, edit) => {
+        // The entries of the user have a null owner, so a null that gets past the types would match
+        // them in `stepOwnEdit`.
+        if (typeof owner !== "string" || owner === "") {
+          return { ok: false, error: "invalidEdit" };
+        }
         const state = get();
-        const current = exportSegmentIds(state);
-        // The ids must be the segments of the export, each one time (ADR 066).
-        const exported = new Set(current);
-        const seen = new Set<string>();
-        for (const id of ids) {
-          if (!exported.has(id) || seen.has(id)) {
-            return "refused";
+        // An Undo of the edit restores the pending In of its entry, so a mark that the user makes
+        // or changes around the edit could go. A step made during a clear would join its changes.
+        if (state.pendingIn !== null || clearJoins !== null) {
+          return { ok: false, error: "busy" };
+        }
+        switch (edit.action) {
+          case "create": {
+            const planned = planSegmentCreate(edit, state);
+            if (planned === null) {
+              return { ok: false, error: "invalidEdit" };
+            }
+            // The identifier comes after the checks, so a refused edit uses none (ADR 007).
+            const created: SequenceSegment = { ...planned, id: generateId() };
+            pushHistory(owner);
+            write({
+              sequenceSegments: [...state.sequenceSegments, created],
+              ...historyState(),
+            });
+            return { ok: true, changed: true, segmentId: created.id };
           }
-          seen.add(id);
-        }
-        if (seen.size !== exported.size) {
-          return "refused";
-        }
-        // The order of the array is no edit.
-        if (ids.every((id, index) => id === current[index])) {
-          return "unchanged";
-        }
-        const byId = new Map(
-          state.sequenceSegments.map((segment) => [segment.id, segment]),
-        );
-        // The segments of the export take the places that they hold now, in the new order. Each
-        // other segment keeps its place.
-        let next = 0;
-        const sequenceSegments = state.sequenceSegments.map((segment) => {
-          if (!exported.has(segment.id)) {
-            return segment;
+          case "update": {
+            const target = findLiveSegment(state, edit.segmentId);
+            if (target === null) {
+              return { ok: false, error: "segmentNotFound" };
+            }
+            const { index, segment } = target;
+            const updated = planSegmentUpdate(segment, edit, state);
+            if (updated === null) {
+              return { ok: false, error: "invalidEdit" };
+            }
+            if (updated === segment) {
+              return { ok: true, changed: false, segmentId: segment.id };
+            }
+            pushHistory(owner);
+            write({
+              sequenceSegments: replaceSegmentAt(
+                state.sequenceSegments,
+                index,
+                updated,
+              ),
+              ...historyState(),
+            });
+            return { ok: true, changed: true, segmentId: segment.id };
           }
-          const id = ids[next];
-          next += 1;
-          return (id === undefined ? undefined : byId.get(id)) ?? segment;
-        });
-        // The same selected segments, in the order of the new array (ADR 045).
-        const selected = new Set(state.selectedSegmentIds);
-        const selection = sequenceSegments
-          .filter((segment) => selected.has(segment.id))
-          .map((segment) => segment.id);
-        pushHistory();
-        write({
-          sequenceSegments,
-          ...selectionOf(selection),
-          ...historyState(),
-        });
-        return "reordered";
+          case "delete": {
+            const target = findLiveSegment(state, edit.segmentId);
+            if (target === null) {
+              return { ok: false, error: "segmentNotFound" };
+            }
+            const { id } = target.segment;
+            pushHistory(owner);
+            write({
+              sequenceSegments: state.sequenceSegments.filter(
+                (_segment, index) => index !== target.index,
+              ),
+              ...selectionOf(state.selectedSegmentIds.filter((each) => each !== id)),
+              ...historyState(),
+            });
+            return { ok: true, changed: true, segmentId: id };
+          }
+          case "reorder": {
+            const result = reorderExport(edit.segmentIds, owner);
+            if (result !== "refused") {
+              return { ok: true, changed: result === "reordered" };
+            }
+            const exported = new Set(exportSegmentIds(state));
+            return {
+              ok: false,
+              error: edit.segmentIds.every((id) => exported.has(id))
+                ? "invalidEdit"
+                : "segmentNotFound",
+            };
+          }
+          case "undo":
+          case "redo":
+            return stepOwnEdit(owner, edit.action)
+              ? { ok: true, changed: true }
+              : { ok: false, error: "historyUnavailable" };
+        }
       },
 
       deleteSelectedSegments: () => {
@@ -1102,7 +1229,7 @@ export function createTimelineStore(
           previous.step.undo();
           return;
         }
-        redoStack.push(historyEntry(get(), previous.joined));
+        redoStack.push(historyEntry(get(), previous.joined, previous.owner));
         // The changes that joined a clear come first. So the listeners of the timeline find the clips
         // and what belongs to them in one change.
         for (const change of previous.joined) {
@@ -1122,7 +1249,7 @@ export function createTimelineStore(
           next.step.redo();
           return;
         }
-        undoStack.push(historyEntry(get(), next.joined));
+        undoStack.push(historyEntry(get(), next.joined, next.owner));
         restore(next);
         for (const change of next.joined) {
           change.redo();

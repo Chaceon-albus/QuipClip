@@ -1,9 +1,16 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { MCP_CLIENT_FILES, MCP_CLIENT_IDS } from "@/features/mcp/clientConfig";
 import { MCP_PAIRING_OFF, type McpPairingState } from "@/features/mcp/pairingMonitor";
 import type { McpStatusView } from "@/features/mcp/statusMonitor";
-import type { McpStatus } from "@/features/mcp/types";
+import {
+  MCP_GRANTS,
+  NO_MCP_GRANTS,
+  type McpGrant,
+  type McpGrants,
+  type McpStatus,
+} from "@/features/mcp/types";
 import { en, initI18n, zhCN } from "@/i18n";
 import { INITIAL_AI_WINDOW_STATE, type AiWindowState } from "./aiWindowController";
 import { AiWindowView } from "./AiWindowView";
@@ -24,7 +31,7 @@ const ON = on(SERVER_URL);
 
 const actions = {
   setEnabled: () => Promise.resolve(),
-  setMediaAccess: () => {},
+  setGrant: () => {},
   rotateToken: () => Promise.resolve(),
   copy: () => Promise.resolve(),
   copyPrompt: () => Promise.resolve(),
@@ -61,15 +68,20 @@ function render(
 const switchOf = (markup: string) =>
   /<button[^>]*role="switch"[^>]*>/.exec(markup)?.[0];
 
-/** The tag of the switch for pictures and audio. */
-const mediaSwitchOf = (markup: string) =>
-  [...markup.matchAll(/<button[^>]*role="switch"[^>]*>/g)][1]?.[0];
+/** The tags of the switches of the grants, in the order of `MCP_GRANTS`. */
+const grantSwitchesOf = (markup: string) =>
+  [...markup.matchAll(/<button[^>]*role="switch"[^>]*>/g)].slice(1).map(([tag]) => tag);
 
-/** The markup of each element that describes the control with `tag`, in order. */
+const ALL_GRANTS: McpGrants = { media: true, control: true, edit: true, export: true };
+
+/**
+ * The content of each element that describes the control with `tag`, in order. It is empty for an id that
+ * no element has.
+ */
 const describedBy = (markup: string, tag = "") =>
   (/aria-describedby="([^"]*)"/.exec(tag)?.[1] ?? "").split(" ").map((id) => {
-    const start = markup.indexOf(` id="${id}"`);
-    return markup.slice(start, markup.indexOf("</p>", start));
+    const element = new RegExp(`<(\\w+)[^>]* id="${id}"[^>]*>(.*?)</\\1>`, "s");
+    return element.exec(markup)?.[2] ?? "";
   });
 
 async function showLanguage(language: "en" | "zh-CN"): Promise<void> {
@@ -438,29 +450,32 @@ describe("the pairing", () => {
     );
   });
 
-  it("describes the copy of the prompt with the rules of the code", () => {
-    const { copyPrompt, rules } = en.aiWindow.pairing;
-    const markup = render(ON);
-    const start = markup.lastIndexOf(
-      "<button",
-      markup.indexOf(`${copyPrompt}</button>`),
-    );
-    const tag = markup.slice(start, markup.indexOf(">", start));
-    expect(descriptionsOf(markup, tag)).toEqual([rules]);
-  });
-
   it("uses one name for the code and the clients, and tells each rule, in both languages", () => {
     for (const [{ aiWindow }, texts, parts, oldName] of [
       [
         en,
         ["Pairing code", "Paired clients", "No paired clients yet."],
-        ["previous one stops working", "once", "two minutes", "read-only", "trust"],
+        [
+          "previous one stops working",
+          "once",
+          "two minutes",
+          "access shown above",
+          "without asking you again",
+          "trust",
+        ],
         /connection code/i,
       ],
       [
         zhCN,
         ["配对码", "已配对的客户端", "尚无已配对的客户端。"],
-        ["之前的配对码随即失效", "一次", "两分钟", "只读", "信任"],
+        [
+          "之前的配对码随即失效",
+          "一次",
+          "两分钟",
+          "上方列出的权限",
+          "不会再次征求确认",
+          "信任",
+        ],
         /连接码/,
       ],
     ] as const) {
@@ -504,9 +519,145 @@ describe("the pairing", () => {
     );
   });
 
+  it("shows the complete setup and the risks before the start, with nothing to open first", async () => {
+    for (const [language, catalog] of [
+      ["zh-CN", zhCN],
+      ["en", en],
+    ] as const) {
+      await showLanguage(language);
+      const { clients, enable, hint, location, setup, warning } = catalog.aiWindow;
+      for (const client of MCP_CLIENT_IDS) {
+        const place =
+          MCP_CLIENT_FILES[client] ??
+          (client === "vsCode" ? location.vsCode : location.generic);
+        for (const view of [
+          OFF,
+          { phase: "loading", status: null },
+          { phase: "unreadable", status: null },
+        ] as const) {
+          const markup = render(view, { client });
+          expect(markup).not.toContain("<details");
+          for (const text of [
+            enable,
+            hint,
+            `>${setup.title}</h2>`,
+            setup.steps,
+            `>${clients[client]}</span>`,
+            setup.copy,
+            place,
+            warning.privacy,
+          ]) {
+            expect(markup, `${client}, ${view.phase}`).toContain(text);
+          }
+          expect(markup.match(/role="combobox"/g)).toHaveLength(1);
+        }
+      }
+      // The start keeps the layout until the server runs.
+      expect(render(OFF, { action: "enabling" })).not.toContain("<details");
+    }
+  });
+
+  it("puts the setup behind its title below the code while the server runs", async () => {
+    for (const [language, catalog] of [
+      ["zh-CN", zhCN],
+      ["en", en],
+    ] as const) {
+      await showLanguage(language);
+      const { pairing, setup } = catalog.aiWindow;
+      const markup = render(ON);
+      const start = markup.lastIndexOf("<details", markup.indexOf(setup.title));
+      expect(start).toBeGreaterThan(markup.indexOf(pairing.copyPrompt));
+      expect(markup.slice(start, markup.indexOf(">", start))).not.toContain(" open");
+      const section = markup.slice(start, markup.indexOf("</details>", start));
+      for (const text of [setup.title, setup.steps, setup.copy, 'role="combobox"']) {
+        expect(section).toContain(text);
+      }
+      // The setup shows one time.
+      expect(markup.split(setup.steps)).toHaveLength(2);
+    }
+  });
+
+  describe("the failure of the setup", () => {
+    const FAILURES = ["clipboard", "setupUnavailable"] as const;
+    const { copyFailure, setup } = en.aiWindow;
+
+    /** The closed section of the setup, and what is between it and the next section. */
+    const partsOf = (markup: string) => {
+      const start = markup.lastIndexOf("<details", markup.indexOf(setup.title));
+      const end = markup.indexOf("</details>", start);
+      const section = markup.slice(start, end);
+      return {
+        tag: section.slice(0, section.indexOf(">")),
+        section,
+        after: markup.slice(end, markup.indexOf("<details", end)),
+      };
+    };
+
+    it("shows one time below the closed section while the server runs", () => {
+      // A copy from before the start can end after it, and the section is closed then.
+      for (const failure of FAILURES) {
+        const markup = render(ON, { setupFailure: failure });
+        const { tag, section, after } = partsOf(markup);
+        expect(tag).not.toContain(" open");
+        expect(section).not.toContain('role="alert"');
+        expect(section).not.toContain(copyFailure[failure]);
+        expect(after).toContain('role="alert"');
+        expect(after).toContain(copyFailure[failure]);
+        expect(markup.match(/role="alert"/g)).toHaveLength(1);
+        expect(markup.split(copyFailure[failure])).toHaveLength(2);
+      }
+
+      // The failure of another copy has its own place.
+      const other = partsOf(render(ON, { copyFailure: "clipboard" }));
+      expect(other.section).not.toContain('role="alert"');
+      expect(other.after).not.toContain('role="alert"');
+    });
+
+    it("never opens or closes the section, so a new try leaves it as the user set it", () => {
+      // React writes `open` only when its value changes.
+      const normal = partsOf(render(ON));
+      expect(normal.tag).not.toContain(" open");
+      const steps: Partial<AiWindowState>[] = [
+        { setupFailure: "clipboard" },
+        { setupFailure: null, isCopying: true },
+        { setupFailure: null, copied: "setup" },
+        { setupFailure: null, client: "geminiCli" },
+      ];
+      for (const step of steps) {
+        const { tag, section } = partsOf(render(ON, step));
+        expect(tag).toBe(normal.tag);
+        for (const text of [setup.steps, setup.copy, 'role="combobox"']) {
+          expect(section).toContain(text);
+        }
+      }
+    });
+
+    it("shows one time in the section, which is in full view, while the server is off", () => {
+      for (const failure of FAILURES) {
+        const markup = render(OFF, { setupFailure: failure });
+        expect(markup).not.toContain("<details");
+        const start = markup.lastIndexOf(
+          "<section",
+          markup.indexOf(`>${setup.title}</h2>`),
+        );
+        const section = markup.slice(start, markup.indexOf("</section>", start));
+        expect(section).toContain('role="alert"');
+        expect(section).toContain(copyFailure[failure]);
+        expect(markup.match(/role="alert"/g)).toHaveLength(1);
+        expect(markup.split(copyFailure[failure])).toHaveLength(2);
+      }
+    });
+  });
+
   it("gives the AI tool the names of the protocol and the code, in both languages", () => {
     for (const { aiWindow } of [en, zhCN]) {
-      for (const part of ["{{code}}", "connect", "connectionId", "get_project"]) {
+      for (const part of [
+        "{{code}}",
+        "connect",
+        "connectionId",
+        "get_project",
+        "{{access}}",
+      ]) {
         expect(aiWindow.pairing.prompt).toContain(part);
       }
       expect(aiWindow.pairing.prompt).not.toMatch(/token|令牌|127\.0\.0\.1/i);
@@ -528,7 +679,7 @@ describe("the consent of the user", () => {
           "subtitles",
           "waveform levels",
           "current project",
-          "read-only",
+          "read-only unless you allow more before the server starts",
           "AI provider",
           "another project",
           "off and on again",
@@ -544,7 +695,7 @@ describe("the consent of the user", () => {
           "字幕",
           "波形电平",
           "当前项目",
-          "不能修改",
+          "除非在服务器启动前允许更多权限，否则仅限读取",
           "AI 服务提供商",
           "其他项目",
           "关闭服务器再重新开启",
@@ -560,17 +711,23 @@ describe("the consent of the user", () => {
 
   it("describes the switch while it is off, after the status", () => {
     const descriptionsOf = (markup: string) => describedBy(markup, switchOf(markup));
-    const { media, status, warning } = en.aiWindow;
+    const { access, status, warning } = en.aiWindow;
 
     const off = descriptionsOf(render(OFF));
     expect(off).toHaveLength(2);
     expect(off[0]).toContain(status.off);
     expect(off[1]).toContain(warning.privacy);
 
-    // The start also gives the pictures and the audio now.
-    const shared = descriptionsOf(render(OFF, { allowsMedia: true }));
-    expect(shared).toHaveLength(3);
-    expect(shared[2]).toContain(media.warning);
+    // The start also gives these now, and the user hears of nothing else.
+    const choices = { ...NO_MCP_GRANTS, media: true, edit: true };
+    const more = descriptionsOf(render(OFF, { choices }));
+    expect(more.slice(2)).toEqual([
+      access.scope,
+      access.grants.media.label,
+      access.grants.media.detail,
+      access.grants.edit.label,
+      access.grants.edit.detail,
+    ]);
 
     const running = descriptionsOf(render(ON));
     expect(running).toHaveLength(1);
@@ -584,65 +741,160 @@ describe("the consent of the user", () => {
   });
 });
 
-describe("the access to pictures and audio", () => {
-  /** A server that gives the access. */
-  const SHARED: McpStatusView = {
-    phase: "ready",
-    status: {
-      revision: 2,
-      running: true,
-      url: SERVER_URL,
-      busy: false,
-      error: null,
-      media: true,
-    },
+describe("the access of the AI tools", () => {
+  /** A server that gives `grants` and no others. */
+  const running = (...grants: McpGrant[]): McpStatusView => {
+    const given: Partial<Record<McpGrant, true>> = {};
+    for (const grant of grants) {
+      given[grant] = true;
+    }
+    return {
+      phase: "ready",
+      status: {
+        revision: 2,
+        running: true,
+        url: SERVER_URL,
+        busy: false,
+        error: null,
+        ...given,
+      },
+    };
   };
 
-  it("is off at first, and warns before the choice, in both languages", async () => {
+  /** The grants in the list of a server that runs. */
+  const listedIn = (markup: string) =>
+    [...markup.matchAll(/ data-grant="([^"]*)"/g)].map(([, grant]) => grant);
+
+  it("has four switches that are off, each with its name and its risk, in both languages", async () => {
     for (const [language, catalog] of [
       ["zh-CN", zhCN],
       ["en", en],
     ] as const) {
       await showLanguage(language);
-      const { allow, locked, warning } = catalog.aiWindow.media;
+      const { active, change, grants, scope, title } = catalog.aiWindow.access;
       const markup = render(OFF);
-      const tag = mediaSwitchOf(markup);
-      expect(tag).toContain('aria-checked="false"');
-      expect(tag).not.toContain(' disabled=""');
-      expect(markup).toContain(allow);
-      const descriptions = describedBy(markup, tag);
-      expect(descriptions).toHaveLength(1);
-      expect(descriptions[0]).toContain(warning);
-      expect(markup).not.toContain(locked);
-      expect(mediaSwitchOf(render(OFF, { allowsMedia: true }))).toContain(
-        'aria-checked="true"',
+      const tags = grantSwitchesOf(markup);
+      expect(tags).toHaveLength(MCP_GRANTS.length);
+      for (const [index, grant] of MCP_GRANTS.entries()) {
+        const tag = tags[index] ?? "";
+        expect(tag, grant).toContain('aria-checked="false"');
+        expect(tag, grant).not.toContain(' disabled=""');
+        const id = / id="([^"]*)"/.exec(tag)?.[1] ?? "";
+        const label = markup.slice(markup.indexOf(`<label for="${id}"`));
+        expect(label.slice(0, label.indexOf("</label>")), grant).toContain(
+          `>${grants[grant].label}`,
+        );
+        const descriptions = describedBy(markup, tag);
+        expect(descriptions).toHaveLength(1);
+        expect(descriptions[0]).toContain(grants[grant].detail);
+      }
+      // What is true for each switch shows one time.
+      expect(markup.split(scope)).toHaveLength(2);
+      expect(markup).toContain(title);
+      expect(markup).toContain('role="group"');
+      // Other texts of the window start with the words of this heading.
+      expect(markup).not.toContain(`>${active}</h2>`);
+      expect(markup).not.toContain(change);
+    }
+  });
+
+  it("shows each choice in its own switch", () => {
+    for (const grant of MCP_GRANTS) {
+      const choices = { ...NO_MCP_GRANTS, [grant]: true };
+      const tags = grantSwitchesOf(render(OFF, { choices }));
+      expect(tags.map((tag) => tag.includes('aria-checked="true"'))).toEqual(
+        MCP_GRANTS.map((item) => item === grant),
       );
     }
   });
 
-  it("shows the access of the server that runs, and not the choice of the window", () => {
-    const { locked, warning } = en.aiWindow.media;
-    // A window that opens again has the first state.
-    const shared = render(SHARED);
-    expect(mediaSwitchOf(shared)).toContain('aria-checked="true"');
-    expect(shared).toContain(warning);
-    expect(shared).toContain(locked);
+  it("names each choice before its risk at the switch of the server, in both languages", async () => {
+    for (const [language, catalog] of [
+      ["zh-CN", zhCN],
+      ["en", en],
+    ] as const) {
+      await showLanguage(language);
+      const { grants, scope } = catalog.aiWindow.access;
+      for (const grant of MCP_GRANTS) {
+        const markup = render(OFF, { choices: { ...NO_MCP_GRANTS, [grant]: true } });
+        // The status and the privacy come first.
+        expect(describedBy(markup, switchOf(markup)).slice(2), grant).toEqual([
+          scope,
+          grants[grant].label,
+          grants[grant].detail,
+        ]);
+      }
+    }
+  });
 
-    const without = render(ON, { allowsMedia: true });
-    expect(mediaSwitchOf(without)).toContain('aria-checked="false"');
-    expect(without).not.toContain(warning);
-    expect(without).toContain(locked);
+  it("describes the copy of the prompt with the access of the server and the rules, in both languages", async () => {
+    for (const [language, catalog] of [
+      ["zh-CN", zhCN],
+      ["en", en],
+    ] as const) {
+      await showLanguage(language);
+      const { access, pairing } = catalog.aiWindow;
+      for (const given of [[], ["edit"], [...MCP_GRANTS]] as McpGrant[][]) {
+        // The choices of the window can differ from the access of the server.
+        for (const choices of [NO_MCP_GRANTS, ALL_GRANTS]) {
+          const markup = render(running(...given), { choices });
+          const start = markup.lastIndexOf(
+            "<button",
+            markup.indexOf(`${pairing.copyPrompt}</button>`),
+          );
+          const tag = markup.slice(start, markup.indexOf(">", start));
+          const [list = "", ...others] = describedBy(markup, tag);
+          const items = [...list.matchAll(/<li[^>]*>([^<]*)<\/li>/g)];
+          expect(items.map(([, text]) => text)).toEqual([
+            access.project,
+            ...given.map((grant) => access.grants[grant].label),
+          ]);
+          expect(others).toEqual([pairing.rules]);
+        }
+      }
+    }
+  });
+
+  it("lists the access of the server that runs, and not the choices of the window", () => {
+    const { active, change, grants, project, scope } = en.aiWindow.access;
+    for (const given of [
+      [],
+      ...MCP_GRANTS.map((grant) => [grant]),
+      [...MCP_GRANTS],
+    ] as McpGrant[][]) {
+      // A window that opens again has the first state.
+      for (const choices of [NO_MCP_GRANTS, ALL_GRANTS]) {
+        const markup = render(running(...given), { choices });
+        expect(listedIn(markup)).toEqual(given);
+        expect(markup).toContain(`>${active}</h2>`);
+        expect(markup).toContain(project);
+        expect(markup.split(change)).toHaveLength(2);
+        // The switches and their long texts are gone, so the code stays near the top.
+        expect(grantSwitchesOf(markup)).toEqual([]);
+        expect(markup).not.toContain(scope);
+        for (const grant of MCP_GRANTS) {
+          expect(markup).not.toContain(grants[grant].detail);
+        }
+        expect(markup.indexOf(change)).toBeLessThan(markup.indexOf(CODE));
+      }
+    }
   });
 
   it("does not show while the status is unknown, also after a server that gave the access", () => {
-    const { media, status, warning } = en.aiWindow;
-    expect(mediaSwitchOf(render(SHARED))).toContain('aria-checked="true"');
+    const { access, status, warning } = en.aiWindow;
+    expect(listedIn(render(running(...MCP_GRANTS)))).toHaveLength(4);
     for (const phase of ["unreadable", "loading"] as const) {
       // A choice from before the failed read is still in the state.
-      for (const allowsMedia of [false, true]) {
-        const markup = render({ phase, status: null }, { allowsMedia });
-        expect(mediaSwitchOf(markup)).toBeUndefined();
-        for (const text of [media.allow, media.warning, media.locked]) {
+      for (const choices of [NO_MCP_GRANTS, ALL_GRANTS]) {
+        const markup = render({ phase, status: null }, { choices });
+        expect(grantSwitchesOf(markup)).toEqual([]);
+        expect(listedIn(markup)).toEqual([]);
+        for (const text of [
+          access.title,
+          access.scope,
+          `>${access.active}</h2>`,
+          access.change,
+        ]) {
           expect(markup).not.toContain(text);
         }
         const descriptions = describedBy(markup, switchOf(markup));
@@ -658,52 +910,65 @@ describe("the access to pictures and audio", () => {
       phase: "ready",
       status: { revision: 1, running: false, url: null, busy: true, error: null },
     };
-    for (const markup of [
-      render(ON),
-      render(SHARED),
-      render(SHARED, { action: "disabling" }),
-      render(SHARED, { action: "rotating" }),
-      render(OFF, { action: "enabling", allowsMedia: true }),
-      render(busy),
-    ]) {
-      expect(mediaSwitchOf(markup)).toContain(' disabled=""');
-    }
     // The access that the user just allowed stays in view during the start.
-    expect(
-      mediaSwitchOf(render(OFF, { action: "enabling", allowsMedia: true })),
-    ).toContain('aria-checked="true"');
+    const starting = render(OFF, { action: "enabling", choices: ALL_GRANTS });
+    for (const [markup, checked] of [
+      [starting, "true"],
+      [render(busy), "false"],
+    ] as const) {
+      const tags = grantSwitchesOf(markup);
+      expect(tags).toHaveLength(MCP_GRANTS.length);
+      for (const tag of tags) {
+        expect(tag).toContain(' disabled=""');
+        expect(tag).toContain(`aria-checked="${checked}"`);
+      }
+    }
+    for (const action of ["disabling", "rotating"] as const) {
+      const markup = render(running("edit"), { action });
+      expect(grantSwitchesOf(markup)).toEqual([]);
+      expect(listedIn(markup)).toEqual(["edit"]);
+    }
   });
 
-  it("names the clients, the reach, the provider and the end, in both languages", () => {
-    for (const [{ aiWindow }, parts] of [
+  it("names the clients, the reach, the provider, the limits and the end, in both languages", () => {
+    for (const [{ aiWindow }, texts] of [
       [
         en,
-        [
-          "paired or HTTP client",
-          "anywhere in the source files",
-          "did not mark",
-          "does not ask each time",
-          "AI provider",
-          "ends when the server stops",
-        ],
+        {
+          scope: ["paired or HTTP client", "until the server stops", "does not ask"],
+          media: ["Anywhere in the source files", "did not mark", "AI provider"],
+          control: ["Play", "pause", "seek", "select", "does not edit the project"],
+          edit: ["delete", "current project", "source files do not change"],
+          export: ["Only you can choose", "destination", "start the export"],
+        },
       ],
       [
         zhCN,
-        [
-          "已配对或通过 HTTP 连接的客户端",
-          "任意位置",
-          "未标记的部分",
-          "不会逐次征求确认",
-          "AI 服务提供商",
-          "服务器停止后",
-        ],
+        {
+          scope: ["已配对或通过 HTTP 连接的客户端", "服务器停止后", "不会逐次征求确认"],
+          media: ["任意位置", "未标记的部分", "AI 服务提供商"],
+          control: ["播放", "暂停", "跳转", "选择", "不会修改项目"],
+          edit: ["删除", "当前项目", "源文件不会改变"],
+          export: ["由您选择", "保存位置", "由您开始导出"],
+        },
       ],
     ] as const) {
-      for (const part of parts) {
-        expect(aiWindow.media.warning).toContain(part);
+      const { grants, scope } = aiWindow.access;
+      for (const part of texts.scope) {
+        expect(scope).toContain(part);
       }
-      // The window has two switches, so "this switch" would name none of them.
+      for (const grant of MCP_GRANTS) {
+        for (const part of texts[grant]) {
+          expect(grants[grant].detail.toLowerCase()).toContain(part.toLowerCase());
+        }
+      }
+      const labels = MCP_GRANTS.map((grant) => grants[grant].label);
+      expect(new Set(labels).size).toBe(MCP_GRANTS.length);
+      // The window has more than one switch, so "this switch" would name none of them.
       expect(JSON.stringify(aiWindow)).not.toMatch(/turn this o|此开关/i);
+      // The clients of one server can have more than the read, so no fixed text says "read-only".
+      expect(aiWindow.connections.access).not.toMatch(/read-only|只读/i);
+      expect(aiWindow.pairing.rules).not.toMatch(/read-only|只读/i);
     }
   });
 });

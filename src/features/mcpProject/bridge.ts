@@ -8,7 +8,13 @@
  *
  * The first request is `current_project`: a start of the server asks for the project that it gives
  * access to. `resolve_media` asks for the source file of a clip, for the media decoder of Rust, and only
- * its answer has a path. No client can send these two. The other requests are the reads of the clients.
+ * its answer has a path. No client can send these two. The other requests are the reads and the actions of
+ * the clients.
+ *
+ * An action has a route of its own (`action.ts`), and the shell gives the function that does it. After the
+ * take, the tests of the project, of the revision and of the time and the call of that function run with no
+ * wait between them. So nothing can change the project after the tests, and a request acts one time at
+ * most. The action stays done when the client does not wait for its answer any more.
  *
  * One reader answers all requests until the release, because a new reader gives the open project a new
  * identifier. A new token therefore keeps the access to the project. Nothing follows the stores before
@@ -24,12 +30,20 @@ import {
   type EventSubscribe,
   type InvokeFn,
 } from "@/lib/ipc";
+import {
+  isMcpActionTool,
+  parseMcpActionRequest,
+  type McpActionOutcome,
+  type McpActionResult,
+  type McpActionRunner,
+} from "./action";
 import { RESOLVE_MEDIA, type McpResolvedMedia } from "./mediaSource";
 import { createMcpProjectReader, type McpProjectReader } from "./reader";
 import { parseMcpReadRequest, parseResolveMediaRequest } from "./request";
 import type { McpProjectVersion, McpReadResult, McpReadValue } from "./types";
 
-type BridgeResult = McpReadResult<McpReadValue | McpProjectVersion | McpResolvedMedia>;
+type BridgeResult =
+  McpReadResult<McpReadValue | McpProjectVersion | McpResolvedMedia> | McpActionResult;
 
 /** The form of an ID of Rust: 16 random bytes. */
 const READ_ID = /^[0-9a-f]{32}$/;
@@ -65,6 +79,10 @@ export interface McpReadBridgeOptions {
   readonly subscribe?: EventSubscribe;
   readonly createReader?: () => McpProjectReader;
   readonly invoke?: InvokeFn;
+  /** Does the actions of the clients. Without it, no action is available. */
+  readonly act?: McpActionRunner;
+  /** The Unix time in milliseconds, the clock of `expiresAtMs`. Defaults to `Date.now`. */
+  readonly now?: () => number;
 }
 
 /**
@@ -75,6 +93,8 @@ export function startMcpReadBridge({
   subscribe = (handler) => listenWindowEvent<unknown>(BACKEND_EVENTS.MCP_READ, handler),
   createReader = () => createMcpProjectReader(),
   invoke,
+  act = () => ({ ok: false, error: "actionUnavailable" }),
+  now = () => Date.now(),
 }: McpReadBridgeOptions = {}): () => void {
   let reader: McpProjectReader | null = null;
   let released = false;
@@ -92,10 +112,50 @@ export function startMcpReadBridge({
     }
   };
 
+  /** Tests the request of an action and does the action, in one synchronous step. */
+  const actionResultOf = (request: unknown): McpActionResult => {
+    const parsed = parseMcpActionRequest(request);
+    if (parsed === null) {
+      return { ok: false, error: "invalidRequest" };
+    }
+    const { projectId, revision, owner, expiresAtMs, action } = parsed;
+    // With no reader, the access is from before a reload of the page, as for a read.
+    if (reader === null || !reader.isCurrent({ projectId, revision })) {
+      return { ok: false, error: "staleProject" };
+    }
+    if (now() >= expiresAtMs) {
+      return { ok: false, error: "timeout" };
+    }
+    let outcome: McpActionOutcome;
+    try {
+      outcome = act(action, owner);
+    } catch {
+      return { ok: false, error: "actionUnavailable" };
+    }
+    if (!outcome.ok) {
+      return { ok: false, error: outcome.error };
+    }
+    const { changed, segmentId } = outcome;
+    // Only an edit makes a new revision, which the client needs for its next request.
+    const isEdit = action.tool === "edit_segment";
+    return {
+      ok: true,
+      value: {
+        ...(isEdit ? reader.current() : { projectId, revision }),
+        accepted: true,
+        ...(isEdit && changed !== undefined ? { changed } : {}),
+        ...(segmentId === undefined ? {} : { segmentId }),
+      },
+    };
+  };
+
   const resultOf = (request: unknown): BridgeResult => {
     if (isCurrentProjectRequest(request)) {
       reader ??= createReader();
       return { ok: true, value: reader.current() };
+    }
+    if (isMcpActionTool(toolOf(request))) {
+      return actionResultOf(request);
     }
     const isMedia = toolOf(request) === RESOLVE_MEDIA;
     if (reader !== null) {

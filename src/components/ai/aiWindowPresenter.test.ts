@@ -2,8 +2,14 @@ import { describe, expect, it } from "vitest";
 import { MCP_CLIENT_IDS } from "@/features/mcp/clientConfig";
 import { MCP_PAIRING_OFF, type McpPairingState } from "@/features/mcp/pairingMonitor";
 import type { McpStatusView } from "@/features/mcp/statusMonitor";
-import { MCP_ERROR_CODES, type McpErrorCode } from "@/features/mcp/types";
-import { createI18nInstance } from "@/i18n";
+import {
+  MCP_ERROR_CODES,
+  MCP_GRANTS,
+  NO_MCP_GRANTS,
+  type McpErrorCode,
+  type McpGrants,
+} from "@/features/mcp/types";
+import { createI18nInstance, en, zhCN } from "@/i18n";
 import {
   INITIAL_AI_WINDOW_STATE,
   type AiAction,
@@ -11,6 +17,7 @@ import {
 } from "./aiWindowController";
 import {
   formatCodeTime,
+  formatConnectionPrompt,
   isCloseKey,
   presentAiProblem,
   presentAiStatus,
@@ -179,6 +186,73 @@ describe("the line of the pairing code", () => {
     ] as const) {
       expect(presentCodeLine(waiting).key).toBe("aiWindow.pairing.loading");
     }
+  });
+});
+
+describe("formatConnectionPrompt", () => {
+  const CODE = "QC-K7MX-8256-3941";
+
+  /** Makes the prompt for a server with `grants`. */
+  async function prompter(language: "en" | "zh-CN") {
+    const instance = await createI18nInstance({
+      initialPreference: language,
+      systemLanguages: [],
+    });
+    const translate = instance.t as (
+      key: string,
+      options?: Record<string, string>,
+    ) => string;
+    return (grants: McpGrants) =>
+      formatConnectionPrompt(translate, language, CODE, grants);
+  }
+
+  it("says that a server without grants is read-only", async () => {
+    for (const [language, { aiWindow }] of [
+      ["en", en],
+      ["zh-CN", zhCN],
+    ] as const) {
+      const prompt = (await prompter(language))(NO_MCP_GRANTS);
+      expect(prompt).toContain(CODE);
+      expect(prompt.endsWith(aiWindow.pairing.promptReadOnly)).toBe(true);
+      for (const grant of MCP_GRANTS) {
+        expect(prompt).not.toContain(aiWindow.access.grants[grant].label);
+      }
+    }
+  });
+
+  it("names exactly the grants of the server, and asks to wait for the user", async () => {
+    for (const [language, { aiWindow }, wait] of [
+      ["en", en, "only when I ask"],
+      ["zh-CN", zhCN, "仅在我要求时"],
+    ] as const) {
+      const promptOf = await prompter(language);
+      for (const grants of [
+        ...MCP_GRANTS.map((grant) => ({ ...NO_MCP_GRANTS, [grant]: true })),
+        { ...NO_MCP_GRANTS, media: true, edit: true },
+        { media: true, control: true, edit: true, export: true },
+      ]) {
+        const prompt = promptOf(grants);
+        for (const grant of MCP_GRANTS) {
+          const isNamed = prompt.includes(`“${aiWindow.access.grants[grant].label}”`);
+          expect(isNamed, `${language} ${grant}`).toBe(grants[grant]);
+        }
+        expect(prompt).toContain(CODE);
+        expect(prompt).toContain(wait);
+        expect(prompt).not.toContain(aiWindow.pairing.promptReadOnly);
+        // One line without an open value and without a secret.
+        expect(prompt).not.toMatch(/\{\{|\n|token|令牌|127\.0\.0\.1/i);
+      }
+    }
+  });
+
+  it("joins the grants as the language does", async () => {
+    const grants = { ...NO_MCP_GRANTS, control: true, edit: true };
+    expect((await prompter("en"))(grants)).toContain(
+      "this connection allows “Control playback” and “Edit segments”.",
+    );
+    expect((await prompter("zh-CN"))(grants)).toContain(
+      "此连接还允许“控制播放”和“编辑片段”。",
+    );
   });
 });
 

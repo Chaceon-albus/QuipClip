@@ -1,22 +1,33 @@
-//! The reads of the project for the tools. The main window owns the project, so each read asks its page.
+//! The reads and the actions of the tools. The main window owns the project, so each of them asks its
+//! page.
+//!
+//! An action changes something, so its request has a [`Gate`] that a read does not need. The page gets
+//! it one time at most, and only while its client still has the access and waits for the answer. Nothing
+//! here asks again. After the page took the request, nothing can call it back.
 
+use super::access::Access;
+use super::action::{ActionCall, ActionError, ActionTool, Outcome};
 use super::decode::{self, Failure, Output, ProcessSlot, Request, Source};
 use super::media::{Decoder, MediaError};
+use super::pairing::{millis, unix_time_ms};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::sync::oneshot;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 /// The event that tells the main window to take a request. Its payload is a [`ReadEvent`]. The
 /// frontend holds the same name.
 pub const READ_EVENT: &str = "mcp:read";
 
 /// The reads of a client. `current_project` and `resolve_media` are not among them, because only this
-/// file asks for them. The answer to the second one has the path of a file.
+/// file asks for them. The answer to the second one has the path of a file. The actions are not among
+/// them either, because each one needs a permission ([`ProjectGrant::act`]).
 const READ_TOOLS: [&str; 3] = ["get_project", "read_transcript", "get_waveform"];
 
 /// The requests that can wait at a time.
@@ -114,10 +125,49 @@ pub(super) struct ClipVersion {
     pub(super) clip_id: String,
 }
 
+/// Until when the main window may take the request of an action.
+///
+/// The call that waits for the answer ends for the same reasons, but only when its task runs again.
+/// [`ProjectRequests::take`] asks the gate itself, so it does not depend on that.
+struct Gate {
+    /// The access of the client. A stop, a rotation and a revoke end it.
+    access: Arc<Access>,
+    /// Comes when the connection of the client closes.
+    closed: CancellationToken,
+    /// The end of the wait for the answer.
+    deadline: Instant,
+    /// The same end by the clock of the system, which the page can read. That clock also runs while
+    /// the computer sleeps, and a user can change it, so the gate looks at both.
+    expires_at_ms: u64,
+}
+
+impl Gate {
+    fn new(access: &Arc<Access>, closed: &CancellationToken, time_limit: Duration) -> Self {
+        // The order matters: the time for the page must not be later than the end of the wait.
+        let expires_at_ms = unix_time_ms().saturating_add(millis(time_limit));
+        let deadline = Instant::now() + time_limit;
+        Self {
+            access: Arc::clone(access),
+            closed: closed.clone(),
+            deadline,
+            expires_at_ms,
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        !self.access.has_ended()
+            && !self.closed.is_cancelled()
+            && Instant::now() < self.deadline
+            && unix_time_ms() < self.expires_at_ms
+    }
+}
+
 /// A request that has no answer yet.
 struct Pending {
     /// The request, until the main window takes it.
     request: Option<Value>,
+    /// Only an action has one.
+    gate: Option<Gate>,
     sender: oneshot::Sender<Value>,
 }
 
@@ -205,8 +255,8 @@ impl ProjectRequests {
         self.process.close();
     }
 
-    /// Gives access to the project that is open now, and to no later one. The access does not include
-    /// the media ([`ProjectGrant::with_media`]).
+    /// Gives access to the project that is open now, and to no later one. The access has only the reads
+    /// of the project, until [`ProjectGrant::with_permissions`] adds more.
     pub(crate) async fn grant(&self) -> Result<ProjectGrant, ProjectError> {
         let (version, _) = self.ask(json!({ "tool": "current_project" })).await?;
         if version.project_id.is_empty() {
@@ -215,14 +265,24 @@ impl ProjectRequests {
         Ok(ProjectGrant {
             requests: self.clone(),
             project_id: version.project_id.into(),
-            media: false,
+            permissions: McpPermissions::default(),
         })
     }
 
-    /// Gives the request `id` to the main window, once. It gives none when no such request waits.
-    /// Only the page of the main window may reach this.
+    /// Gives the request `id` to the main window, once. It gives none when no such request waits, and
+    /// when the gate of an action is closed. Only the page of the main window may reach this.
     pub(crate) fn take(&self, id: &str) -> Option<Value> {
-        lock(&self.waiting).get_mut(id)?.request.take()
+        let mut waiting = lock(&self.waiting);
+        let pending = waiting.get_mut(id)?;
+        let request = pending.request.take()?;
+        if pending.gate.as_ref().is_none_or(Gate::is_open) {
+            return Some(request);
+        }
+        // A closed gate never opens again. The drop tells the caller, if one still waits.
+        let refused = waiting.remove(id);
+        drop(waiting);
+        drop(refused);
+        None
     }
 
     /// Ends the request `id` with the result of the main window. It gives false when no such request
@@ -238,7 +298,7 @@ impl ProjectRequests {
         read.is_some_and(|read| read.sender.send(result).is_ok())
     }
 
-    fn begin(&self, request: Value) -> Result<Waiter, ProjectError> {
+    fn begin(&self, request: Value, gate: Option<Gate>) -> Result<Waiter, ProjectError> {
         let mut bytes = [0_u8; 16];
         getrandom::fill(&mut bytes).map_err(|_| ProjectError::Unavailable)?;
         let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -247,8 +307,12 @@ impl ProjectRequests {
         if waiting.len() >= MAX_WAITING {
             return Err(ProjectError::Busy);
         }
-        let request = Some(request);
-        waiting.insert(id.clone(), Pending { request, sender });
+        let pending = Pending {
+            request: Some(request),
+            gate,
+            sender,
+        };
+        waiting.insert(id.clone(), pending);
         drop(waiting);
         Ok(Waiter {
             waiting: Arc::clone(&self.waiting),
@@ -257,8 +321,29 @@ impl ProjectRequests {
         })
     }
 
+    /// Asks the main window for an action, one time, and gives its answer with no check. The end of this
+    /// future takes a request back that the main window did not take yet.
+    async fn ask_for_action(&self, request: Value, gate: Gate) -> Result<Value, ActionError> {
+        let deadline = gate.deadline;
+        let mut waiter = self
+            .begin(request, Some(gate))
+            .map_err(|error| match error {
+                ProjectError::Busy => ActionError::Busy,
+                _ => ActionError::Unavailable,
+            })?;
+        let id = waiter.id.clone();
+        if !(self.emit)(ReadEvent { id }) {
+            return Err(ActionError::Unavailable);
+        }
+        match tokio::time::timeout_at(deadline, &mut waiter.answer).await {
+            Ok(Ok(answer)) => Ok(answer),
+            // The time is over, or `take` found the gate closed.
+            Ok(Err(_)) | Err(_) => Err(ActionError::Timeout),
+        }
+    }
+
     async fn ask(&self, request: Value) -> Result<(Version, Value), ProjectError> {
-        let mut waiter = self.begin(request)?;
+        let mut waiter = self.begin(request, None)?;
         let id = waiter.id.clone();
         if !(self.emit)(ReadEvent { id }) {
             return Err(ProjectError::Unavailable);
@@ -292,22 +377,70 @@ fn value_of(result: Value) -> Result<Value, ProjectError> {
     }
 }
 
+/// What the user allowed at a start beside the reads of the project. Each permission is independent of
+/// the other ones and off by default. They are for all clients of the service, and only a new start
+/// can change them.
+///
+/// The windows read these names in the status, where a permission that is off is absent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpPermissions {
+    /// The pictures and the sound of the media.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub media: bool,
+    /// The playback and the selection of a segment.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub control: bool,
+    /// The edits of the segments.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub edit: bool,
+    /// The open of the export panel, where only the user can start an export.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub export: bool,
+}
+
 /// The access to one project. A clone gives access to the same one.
 #[derive(Clone)]
 pub(crate) struct ProjectGrant {
     requests: ProjectRequests,
     project_id: Arc<str>,
-    /// True when the user also gave access to the pictures and the sound of the project.
-    media: bool,
+    permissions: McpPermissions,
 }
 
 impl ProjectGrant {
-    pub(super) fn with_media(self, media: bool) -> Self {
-        Self { media, ..self }
+    pub(super) fn with_permissions(self, permissions: McpPermissions) -> Self {
+        Self {
+            permissions,
+            ..self
+        }
     }
 
-    pub(super) fn has_media(&self) -> bool {
-        self.media
+    pub(super) fn permissions(&self) -> McpPermissions {
+        self.permissions
+    }
+
+    /// Asks the main window to do the action of `tool` with the `arguments` of the client that has
+    /// `access`. `closed` comes when the connection of that client closes.
+    ///
+    /// Only a call with the permission and with valid arguments for the project of this grant comes to
+    /// the main window. An error after the main window took the request does not tell whether the
+    /// action ran, so a client must look at the project before it asks again.
+    pub(super) async fn act(
+        &self,
+        tool: ActionTool,
+        arguments: Map<String, Value>,
+        access: &Arc<Access>,
+        closed: &CancellationToken,
+    ) -> Result<Outcome, ActionError> {
+        tool.check(self.permissions)?;
+        let call = ActionCall::parse(tool, arguments).ok_or(ActionError::InvalidRequest)?;
+        if !call.is_for(&self.project_id) {
+            return Err(ActionError::StaleProject);
+        }
+        let gate = Gate::new(access, closed, self.requests.time_limit);
+        let request = call.request(access.owner(), gate.expires_at_ms);
+        let answer = self.requests.ask_for_action(request, gate).await?;
+        call.outcome_of(&answer)
     }
 
     /// Reads the project of this grant. `request` is a flat object with one of [`READ_TOOLS`] in
@@ -359,7 +492,7 @@ impl ProjectGrant {
         clip: &ClipVersion,
         request: Request,
     ) -> Result<Output, MediaError> {
-        if !self.media {
+        if !self.permissions.media {
             return Err(MediaError::MediaDisabled);
         }
         let decoder = &self.requests.decoder;
@@ -398,6 +531,7 @@ impl ProjectGrant {
 pub(super) mod tests {
     use super::*;
     use crate::mcp::media::tests::{sample_decoder, source};
+    use crate::mcp::tests::{ACTIONS, MEDIA};
     use tauri::async_runtime::block_on;
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
@@ -408,16 +542,21 @@ pub(super) mod tests {
         (requests, heard)
     }
 
-    /// Takes the next request as the main window, and gives its ID and the request. An event that
-    /// never comes fails the test and does not block it.
+    /// The ID of the next request, which the main window can still take. An event that never comes
+    /// fails the test and does not block it.
+    pub(in crate::mcp) async fn next_id(heard: &mut UnboundedReceiver<ReadEvent>) -> String {
+        let event = tokio::time::timeout(Duration::from_secs(20), heard.recv())
+            .await
+            .expect("an event comes in time");
+        event.expect("the main window hears an event").id
+    }
+
+    /// Takes the next request as the main window, and gives its ID and the request.
     pub(in crate::mcp) async fn take_next(
         requests: &ProjectRequests,
         heard: &mut UnboundedReceiver<ReadEvent>,
     ) -> (String, Value) {
-        let event = tokio::time::timeout(Duration::from_secs(20), heard.recv())
-            .await
-            .expect("an event comes in time");
-        let ReadEvent { id } = event.expect("the main window hears an event");
+        let id = next_id(heard).await;
         let request = requests.take(&id).expect("the request waits");
         (id, request)
     }
@@ -450,6 +589,13 @@ pub(super) mod tests {
 
     fn waiting(requests: &ProjectRequests) -> usize {
         lock(&requests.waiting).len()
+    }
+
+    impl ProjectRequests {
+        /// Whether the request `id` has no answer yet. This does not take it.
+        pub(in crate::mcp) fn is_waiting(&self, id: &str) -> bool {
+            lock(&self.waiting).contains_key(id)
+        }
     }
 
     #[test]
@@ -598,7 +744,8 @@ pub(super) mod tests {
         block_on(async {
             let (requests, mut heard) = broker();
             let requests = requests.with_decoder(sample_decoder());
-            let grant = granted(&requests, &mut heard).await.with_media(true);
+            let grant = granted(&requests, &mut heard).await;
+            let grant = grant.with_permissions(MEDIA);
             let refusal = |code: &str| json!({ "ok": false, "error": code });
             let resolved = |project_id: &str, revision: u64, path: &str| {
                 let mut result = version(project_id, revision);
@@ -666,7 +813,8 @@ pub(super) mod tests {
         block_on(async {
             let (requests, mut heard) = broker();
             let requests = requests.with_decoder(sample_decoder());
-            let grant = granted(&requests, &mut heard).await.with_media(true);
+            let grant = granted(&requests, &mut heard).await;
+            let grant = grant.with_permissions(MEDIA);
             let mut silent = version("a", 1);
             silent["value"]["source"] = source("/private/film.mp4");
             silent["value"]["source"]["audioStreamIndex"] = Value::Null;
@@ -689,14 +837,209 @@ pub(super) mod tests {
             let (requests, mut heard) = broker();
             let requests = requests.with_decoder(sample_decoder());
             let grant = granted(&requests, &mut heard).await;
-            assert!(!grant.has_media());
-            let read = grant.read_media(&clip_of("a"), a_frame()).await;
-            assert_eq!(read.err(), Some(MediaError::MediaDisabled));
+            assert_eq!(grant.permissions(), McpPermissions::default());
+            // The permissions of the actions do not open the media.
+            for grant in [grant.clone(), grant.clone().with_permissions(ACTIONS)] {
+                let read = grant.read_media(&clip_of("a"), a_frame()).await;
+                assert_eq!(read.err(), Some(MediaError::MediaDisabled));
+            }
 
-            let grant = grant.with_media(true);
+            let grant = grant.with_permissions(MEDIA);
             let read = grant.read_media(&clip_of("b"), a_frame()).await;
             assert_eq!(read.err(), Some(ProjectError::StaleProject.into()));
             assert!(heard.try_recv().is_err());
+        });
+    }
+
+    /// The arguments of a play in revision 1 of the project `project_id`.
+    fn play(project_id: &str) -> Map<String, Value> {
+        Map::from_iter([
+            ("projectId".to_owned(), json!(project_id)),
+            ("revision".to_owned(), json!(1)),
+            ("action".to_owned(), json!("play")),
+        ])
+    }
+
+    /// The result of the main window for [`play`] in the project `a`.
+    fn accepted() -> Value {
+        let mut result = version("a", 1);
+        result["value"]["accepted"] = json!(true);
+        result
+    }
+
+    /// A client whose connection is open.
+    fn a_client() -> (Arc<Access>, CancellationToken) {
+        let access = Access::new().expect("the system gives random bytes");
+        (Arc::new(access), CancellationToken::new())
+    }
+
+    #[test]
+    fn the_main_window_does_not_hear_of_an_action_outside_the_grant() {
+        block_on(async {
+            let (requests, mut heard) = broker();
+            let grant = granted(&requests, &mut heard).await;
+            let allowed = grant.clone().with_permissions(ACTIONS);
+            let with_media = grant.clone().with_permissions(MEDIA);
+            let (access, closed) = a_client();
+            let control = ActionTool::ControlPlayback;
+            for (grant, tool, arguments, error) in [
+                (&grant, control, play("a"), ActionError::ControlDisabled),
+                // The permission comes first, so a client hears of it also with other arguments.
+                (&grant, control, Map::new(), ActionError::ControlDisabled),
+                (
+                    &grant,
+                    ActionTool::SelectSegment,
+                    Map::new(),
+                    ActionError::ControlDisabled,
+                ),
+                (
+                    &grant,
+                    ActionTool::EditSegment,
+                    Map::new(),
+                    ActionError::EditDisabled,
+                ),
+                (
+                    &with_media,
+                    ActionTool::OpenExport,
+                    Map::new(),
+                    ActionError::ExportDisabled,
+                ),
+                (&allowed, control, Map::new(), ActionError::InvalidRequest),
+                (&allowed, control, play("b"), ActionError::StaleProject),
+            ] {
+                let done = grant.act(tool, arguments, &access, &closed).await;
+                assert_eq!(done.err(), Some(error), "{tool:?}");
+            }
+
+            // A read is no way around the permission.
+            let mut request = Value::Object(play("a"));
+            request["tool"] = json!("control_playback");
+            for grant in [&grant, &allowed] {
+                let read = grant.read(request.clone()).await;
+                assert_eq!(read, Err(ProjectError::InvalidRequest));
+            }
+            assert!(heard.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn an_action_names_its_access_and_the_end_of_its_wait() {
+        block_on(async {
+            let (requests, mut heard) = broker();
+            let grant = granted(&requests, &mut heard).await;
+            let grant = grant.with_permissions(ACTIONS);
+            let (access, closed) = a_client();
+            let before = unix_time_ms();
+            let (done, mut asked) = tokio::join!(
+                grant.act(ActionTool::ControlPlayback, play("a"), &access, &closed),
+                reply(&requests, &mut heard, accepted())
+            );
+            let latest = unix_time_ms() + millis(TIME_LIMIT);
+            let expires_at = asked["expiresAtMs"].take().as_u64().expect("a time");
+            assert!((before + millis(TIME_LIMIT)..=latest).contains(&expires_at));
+            assert!(!asked.to_string().contains(access.token()));
+            assert_eq!(
+                asked,
+                json!({
+                    "tool": "control_playback", "action": "play", "projectId": "a", "revision": 1,
+                    "owner": access.owner(), "expiresAtMs": null,
+                })
+            );
+            let outcome = done.expect("the main window accepts it");
+            assert_eq!(json!(outcome), accepted()["value"]);
+            assert_eq!(waiting(&requests), 0);
+        });
+    }
+
+    #[test]
+    fn an_action_whose_client_is_gone_or_whose_time_is_over_is_not_handed_over() {
+        block_on(async {
+            let (requests, mut heard) = broker();
+            let grant = granted(&requests, &mut heard).await;
+            let grant = grant.with_permissions(ACTIONS);
+            for end in ["access", "connection", "time"] {
+                let mut grant = grant.clone();
+                if end == "time" {
+                    grant.requests.time_limit = Duration::from_millis(20);
+                }
+                let (access, closed) = a_client();
+                let (done, ()) = tokio::join!(
+                    grant.act(ActionTool::ControlPlayback, play("a"), &access, &closed),
+                    async {
+                        let id = next_id(&mut heard).await;
+                        // Nothing waits from here on, so the call has not run again at the take.
+                        match end {
+                            "access" => access.end(),
+                            "connection" => closed.cancel(),
+                            _ => std::thread::sleep(Duration::from_millis(40)),
+                        }
+                        assert!(requests.take(&id).is_none(), "{end}");
+                        assert!(!requests.answer(&id, accepted()), "{end}");
+                    }
+                );
+                assert_eq!(done.err(), Some(ActionError::Timeout), "{end}");
+                assert_eq!(waiting(&requests), 0, "{end}");
+                // Nothing asks again.
+                assert!(heard.try_recv().is_err(), "{end}");
+            }
+        });
+    }
+
+    #[test]
+    fn the_end_of_one_access_keeps_the_waiting_action_of_another_one() {
+        block_on(async {
+            let (requests, mut heard) = broker();
+            let grant = granted(&requests, &mut heard).await;
+            let grant = grant.with_permissions(ACTIONS);
+            let (first, first_closed) = a_client();
+            let (second, second_closed) = a_client();
+            let control = ActionTool::ControlPlayback;
+            let (refused, done, ()) = tokio::join!(
+                grant.act(control, play("a"), &first, &first_closed),
+                grant.act(control, play("a"), &second, &second_closed),
+                async {
+                    let earlier = next_id(&mut heard).await;
+                    let later = next_id(&mut heard).await;
+                    first.end();
+                    assert!(requests.take(&earlier).is_none());
+                    let asked = requests.take(&later).expect("the second access is open");
+                    assert_eq!(asked["owner"], second.owner());
+                    // An end after the take does not lose the answer of what the page did.
+                    second_closed.cancel();
+                    assert!(requests.answer(&later, accepted()));
+                }
+            );
+            assert!(refused.is_err());
+            assert!(done.is_ok());
+        });
+    }
+
+    #[test]
+    fn an_action_with_no_answer_ends_in_time_and_is_not_repeated() {
+        block_on(async {
+            let (requests, mut heard) = broker();
+            let grant = granted(&requests, &mut heard).await;
+            let mut grant = grant.with_permissions(ACTIONS);
+            grant.requests.time_limit = Duration::from_millis(200);
+            let (access, closed) = a_client();
+            let (done, (id, _)) = tokio::join!(
+                grant.act(ActionTool::ControlPlayback, play("a"), &access, &closed),
+                take_next(&requests, &mut heard)
+            );
+            assert_eq!(done.err(), Some(ActionError::Timeout));
+            assert!(!requests.answer(&id, accepted()));
+            assert!(heard.try_recv().is_err());
+
+            // A caller that goes away takes a request back that still waits.
+            let ReadEvent { id } = tokio::select! {
+                biased;
+                _ = grant.act(ActionTool::ControlPlayback, play("a"), &access, &closed) => {
+                    panic!("nobody answered")
+                }
+                event = heard.recv() => event.expect("an event"),
+            };
+            assert!(requests.take(&id).is_none());
+            assert_eq!(waiting(&requests), 0);
         });
     }
 
@@ -833,13 +1176,19 @@ pub(super) mod tests {
         block_on(async {
             let (requests, mut heard) = broker();
             let mut waiters: Vec<_> = (0..MAX_WAITING)
-                .map(|_| requests.begin(json!({})).expect("a free place"))
+                .map(|_| requests.begin(json!({}), None).expect("a free place"))
                 .collect();
             assert_eq!(requests.grant().await.err(), Some(ProjectError::Busy));
             assert!(heard.try_recv().is_err());
 
             waiters.pop();
-            granted(&requests, &mut heard).await;
+            let grant = granted(&requests, &mut heard).await;
+            let grant = grant.with_permissions(ACTIONS);
+            waiters.push(requests.begin(json!({}), None).expect("a free place"));
+            let (access, closed) = a_client();
+            let done = grant.act(ActionTool::ControlPlayback, play("a"), &access, &closed);
+            assert_eq!(done.await.err(), Some(ActionError::Busy));
+            assert!(heard.try_recv().is_err());
         });
     }
 

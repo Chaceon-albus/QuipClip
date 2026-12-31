@@ -2397,27 +2397,59 @@ export const en = {
   },
   // The AI window, a small window of its own that lets AI tools on this computer connect to QuipClip
   // through a local MCP server. "AI tool" is a program such as a coding agent or a chat program, not
-  // the model behind it. The window is about 420 pixels wide.
+  // the model behind it. The window is about 556 pixels wide and 592 high at first. All the texts that
+  // show while the server is off must fit in it with no scrolling, so keep them short.
   aiWindow: {
     // The title of the window. It matches `transport.action.ai`.
     title: "AI",
-    // The label of the switch that starts and stops the server. The window has a second switch
-    // (`media.allow`), so the other texts say "the server" and not "this".
+    // The label of the switch that starts and stops the server. The window has other switches
+    // (`access`), so the other texts say "the server" and not "this".
     enable: "Let AI tools connect to QuipClip",
     // Below the switch while the server is off.
     hint: "QuipClip starts a server that only this computer can reach. The server stays on after you close this window, until you turn it off or quit QuipClip.",
-    // The second switch. The user sets it before the start of the server, and it is off again after
-    // each stop.
-    media: {
-      // The label of that switch.
-      allow: "Let AI tools read pictures and audio",
-      // Below the switch while the server is off, and while it runs with this access. "This" is the
-      // second switch. "Mark" is to make a segment on the timeline. "HTTP client" is an AI tool that
-      // connects as in the section `http`.
-      warning:
-        "With this on, any paired or HTTP client can read pictures and audio from anywhere in the source files of the project, including parts you did not mark. QuipClip does not ask each time, and clients can send this data to their AI provider. The access ends when the server stops.",
-      // Below the switch while the server runs, when nobody can change it.
-      locked: "You can change this only while the server is off.",
+    // What AI tools can do besides reading the project. The user sets four switches before the start of
+    // the server, and they are off again after each stop.
+    access: {
+      // The heading of the switches while the server is off. The labels in `grants` complete it.
+      title: "Also allow AI tools to",
+      // Below the heading, true for each switch. "HTTP client" is an AI tool that connects as in the
+      // section `http`.
+      scope:
+        "For every paired or HTTP client until the server stops. QuipClip does not ask again.",
+      // `label` names a switch. It is also an item of the list below `active` and in the copied prompt.
+      // `detail` is below the switch and tells the risk. The switches are in two columns, and a detail
+      // has space for about three lines of 40 characters.
+      grants: {
+        // "Mark" is to make a segment on the timeline.
+        media: {
+          label: "Read pictures and audio",
+          detail:
+            "Anywhere in the source files, even parts you did not mark. Clients can send this data to their AI provider.",
+        },
+        // A clip is a file on the timeline.
+        control: {
+          label: "Control playback",
+          detail:
+            "Play, pause, seek, step, and select clips and segments. This does not edit the project.",
+        },
+        edit: {
+          label: "Edit segments",
+          detail:
+            "Create, change, rename, reorder and delete segments in the current project. The source files do not change.",
+        },
+        // The setup is the Export dialog.
+        export: {
+          label: "Open export setup",
+          detail:
+            "For all or selected segments. Only you can choose the settings and destination and start the export.",
+        },
+      },
+      // The heading of the list of the access while the server runs. The items are `project`, which is
+      // always there, and the label of each grant that is on.
+      active: "AI tools can",
+      project: "Read the project",
+      // Below that list.
+      change: "To change this access, turn off the server first.",
     },
     // The line below the switch. `busy` shows while the server starts, stops or changes its token and
     // the window does not know which one it is. `regenerated` takes the place of `on` after the user
@@ -2471,7 +2503,7 @@ export const en = {
       setupUnavailable: "QuipClip could not find its own location. Try again.",
     },
     // The pairing code, which shows in large letters while the server runs. The user gives it to an AI
-    // tool, and the tool can then read the project. A code works one time and for two minutes.
+    // tool, and the tool then has the access of `access`. A code works one time and for two minutes.
     pairing: {
       // The heading above the code.
       title: "Pairing code",
@@ -2487,12 +2519,21 @@ export const en = {
       copyPrompt: "Copy connection prompt",
       // The text that the user pastes into an AI tool. {{code}} is a code such as "QC-K7MX-8256-3941".
       // "QuipClip" is the name of the MCP server. `connect`, `get_project` and `connectionId` are names
-      // in its protocol and stay as they are.
+      // in its protocol and stay as they are. {{access}} is `promptReadOnly` or `promptGrants`.
       prompt:
-        "Use the QuipClip MCP tool connect with the pairing code {{code}}. Then call get_project with the returned connectionId, summarize the project, and wait for my next instruction.",
-      // Below the button. A screen reader also says it as the description of `copyPrompt`.
+        "Use the QuipClip MCP tool connect with the pairing code {{code}}. Then call get_project with the returned connectionId, summarize the project, and wait for my next instruction. {{access}}",
+      // The end of `prompt` when each switch of `access` was off at the start of the server.
+      promptReadOnly: "This connection is read-only.",
+      // The end of `prompt` for the other servers. {{grants}} is a list of `promptGrant`, such as
+      // "“Control playback” and “Edit segments”".
+      promptGrants:
+        "Besides reading the project, this connection allows {{grants}}. Use these permissions only when I ask.",
+      // {{name}} is a label of `access.grants`.
+      promptGrant: "“{{name}}”",
+      // Below the button. A screen reader also says it as the description of `copyPrompt`. The access is
+      // the list of `access.active`, which is above the code.
       rules:
-        "Each copy makes a new pairing code, and the previous one stops working. A code works once, for up to two minutes, and gives read-only access without asking you again. Share it only with an AI tool you trust.",
+        "Each copy makes a new pairing code, and the previous one stops working. A code works once, for up to two minutes, and gives the access shown above without asking you again. Share it only with an AI tool you trust.",
       // In the place of the code when the server runs but gives no codes. `http.title` names the
       // section below.
       unavailable:
@@ -2513,7 +2554,7 @@ export const en = {
       // Below the name of a client. {{id}} is the last 8 characters of its id, such as "1a2b3c4d".
       id: "ID ending in {{id}}",
       // Below `id`. {{time}} is the short date and time of the start of the connection.
-      access: "Read-only · Connected {{time}}",
+      access: "Connected {{time}}",
       // The button of a client. `disconnecting` takes its place until the client is gone.
       disconnect: "Disconnect",
       disconnecting: "Disconnecting…",
@@ -2522,13 +2563,15 @@ export const en = {
       unverified:
         "Clients choose their own names, and QuipClip does not verify them. To tell clients apart, compare the ID with the connectionId in your AI tool.",
     },
-    // The section that shows how to add QuipClip to an AI tool, one time for each tool. It starts
-    // closed. `client`, `clients` and `location` below are also in this section. `copy` copies a
-    // configuration that has the location of QuipClip on this computer and no secret.
+    // The section that shows how to add QuipClip to an AI tool, one time for each tool. It is in full
+    // view while the server is off, and closed at first while the server runs. `client`, `clients` and
+    // `location` below are also in this section, below `steps`, and `location` tells where to add the
+    // setup. `copy` copies a configuration that has the location of QuipClip on this computer and no
+    // secret.
     setup: {
       title: "First-time setup",
       steps:
-        "Do this once for each AI tool. Copy the setup, add it to the tool, then restart the tool. The setup contains no token and works for every project. If you move QuipClip, copy it again.",
+        "Once for each AI tool: copy the setup, add it, then restart the tool. The setup has no token and works for every project. If you move QuipClip, copy it again.",
       copy: "Copy Setup",
     },
     // The section for an AI tool that connects directly to the server, with no code. It starts closed.
@@ -2571,13 +2614,13 @@ export const en = {
       generic: "Add the configuration to the MCP settings of your AI tool.",
     },
     // The warning at the end of the window. `privacy` always shows, so the user reads it before the
-    // server starts. It names all that an AI tool can read without `media.allow`. The access is to the project that was open
-    // at the start of the server. "Prompt" is `pairing.prompt`, and the configuration is the one of the
-    // HTTP section. `token` is at the end of that section, and a new token also ends the connections
-    // with a code. Keep both short, because the window is small.
+    // server starts. It names all that an AI tool can read with each switch of `access` off. The access
+    // is to the project that was open at the start of the server. "Prompt" is `pairing.prompt`, and the
+    // configuration is the one of the HTTP section. `token` is at the end of that section, and a new
+    // token also ends the connections with a code. Keep both short, because the window is small.
     warning: {
       privacy:
-        "AI tools can read the timeline, media information, playback state, subtitles and waveform levels of the current project. Access is read-only, but they can send this data to their AI provider. To share another project, turn the server off and on again, then copy a new prompt. For HTTP, copy the new configuration.",
+        "AI tools can read the timeline, media information, playback state, subtitles and waveform levels of the current project, and can send this data to their AI provider. Access is read-only unless you allow more before the server starts. To share another project, turn the server off and on again, then copy a new prompt. For HTTP, copy the new configuration.",
       token:
         "Do not share the configuration. Its token works until you regenerate it, turn off the server or quit QuipClip. A new token also disconnects all paired clients.",
     },

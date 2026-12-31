@@ -12,6 +12,9 @@ import {
   rotateMcpToken,
   setMcpEnabled,
 } from "./client";
+import { MCP_GRANTS, NO_MCP_GRANTS, type McpGrants } from "./types";
+
+const ALL_GRANTS: McpGrants = { media: true, control: true, edit: true, export: true };
 
 const STATUS = {
   revision: 3,
@@ -71,18 +74,30 @@ describe("the commands of the server", () => {
     await expect(readMcpStatus(asInvoke(read))).resolves.toEqual(STATUS);
     expect(read.mock.calls).toEqual([["read_mcp_status", undefined]]);
 
-    for (const [enabled, media, args] of [
-      [true, false, { enabled: true }],
-      [true, true, { enabled: true, media: true }],
-      [false, false, { enabled: false }],
+    for (const [enabled, grants, args] of [
+      [true, NO_MCP_GRANTS, { enabled: true }],
+      ...MCP_GRANTS.map(
+        (grant) =>
+          [
+            true,
+            { ...NO_MCP_GRANTS, [grant]: true },
+            { enabled: true, [grant]: true },
+          ] as const,
+      ),
+      [
+        true,
+        ALL_GRANTS,
+        { enabled: true, media: true, control: true, edit: true, export: true },
+      ],
+      [false, NO_MCP_GRANTS, { enabled: false }],
       // A stop gives no access.
-      [false, true, { enabled: false }],
+      [false, ALL_GRANTS, { enabled: false }],
     ] as const) {
       const set = invokeWith(STATUS);
-      await expect(setMcpEnabled(enabled, media, asInvoke(set))).resolves.toEqual(
+      await expect(setMcpEnabled(enabled, grants, asInvoke(set))).resolves.toEqual(
         STATUS,
       );
-      expect(set.mock.calls).toEqual([["set_mcp_enabled", args]]);
+      expect(set.mock.calls).toStrictEqual([["set_mcp_enabled", args]]);
     }
 
     const rotate = invokeWith(STATUS);
@@ -103,7 +118,7 @@ describe("the commands of the server", () => {
     ]) {
       const fake = asInvoke(invoke);
       await expect(readMcpStatus(fake)).resolves.toBeNull();
-      await expect(setMcpEnabled(true, true, fake)).resolves.toBeNull();
+      await expect(setMcpEnabled(true, ALL_GRANTS, fake)).resolves.toBeNull();
       await expect(rotateMcpToken(fake)).resolves.toBeNull();
       await expect(readMcpToken(fake)).resolves.toBeNull();
     }

@@ -29,7 +29,32 @@ export const MCP_ERROR_CODES = [
 
 export type McpErrorCode = (typeof MCP_ERROR_CODES)[number];
 
-export interface McpStatus {
+/**
+ * What the user can allow besides the read of the project (ADR 119). Each one is independent, off at
+ * first, and the same from the start of a server until its stop.
+ *
+ * - `media`: pictures and audio of the source files.
+ * - `control`: the playback and the selection.
+ * - `edit`: changes of the segments.
+ * - `export`: opens the export setup. The user still starts the export.
+ *
+ * The names are the arguments of `set_mcp_enabled` and the fields of the status.
+ */
+export const MCP_GRANTS = ["media", "control", "edit", "export"] as const;
+
+export type McpGrant = (typeof MCP_GRANTS)[number];
+
+export type McpGrants = Readonly<Record<McpGrant, boolean>>;
+
+export const NO_MCP_GRANTS: McpGrants = {
+  media: false,
+  control: false,
+  edit: false,
+  export: false,
+};
+
+/** Each grant is true while a server runs that gives it, and absent for each other server. */
+export interface McpStatus extends Readonly<Partial<Record<McpGrant, true>>> {
   /** Grows with each change, also with a change of `busy`. A lower number is an older status. */
   readonly revision: number;
   readonly running: boolean;
@@ -46,11 +71,17 @@ export interface McpStatus {
    * when Rust has none.
    */
   readonly detail?: string;
-  /**
-   * True while a server runs that also gives pictures and audio of the source files. The user allows
-   * it before a start, and it stays the same until the stop. It is absent for each other server.
-   */
-  readonly media?: true;
+}
+
+/** The grants of the server that runs, and none for a server that is off or unknown. */
+export function mcpGrantsOf(status: McpStatus | null): McpGrants {
+  const has = (grant: McpGrant) => status?.running === true && status[grant] === true;
+  return {
+    media: has("media"),
+    control: has("control"),
+    edit: has("edit"),
+    export: has("export"),
+  };
 }
 
 /** The port in the address of a server, or null when `url` is not exactly such an address. */
@@ -77,17 +108,15 @@ function isMcpErrorCode(value: unknown): value is McpErrorCode {
  * is refused. A server that runs has an address, and a server that is off has none.
  *
  * The diagnostic only adds to an error, so a `detail` that is malformed or that belongs to no
- * `startFailed` is dropped, and the status stays readable. A malformed `media` is refused instead,
+ * `startFailed` is dropped, and the status stays readable. A malformed grant is refused instead,
  * because the page must not hide an access that the server gives.
  */
 export function parseMcpStatus(value: unknown): McpStatus | null {
   if (typeof value !== "object" || value === null) {
     return null;
   }
-  const { revision, running, url, busy, error, detail, media } = value as Record<
-    string,
-    unknown
-  >;
+  const fields = value as Record<string, unknown>;
+  const { revision, running, url, busy, error, detail } = fields;
   if (
     typeof revision !== "number" ||
     !Number.isSafeInteger(revision) ||
@@ -97,18 +126,19 @@ export function parseMcpStatus(value: unknown): McpStatus | null {
     (url !== null && !isMcpServerUrl(url)) ||
     running !== (url !== null) ||
     (error !== null && !isMcpErrorCode(error)) ||
-    (media !== undefined && typeof media !== "boolean")
+    MCP_GRANTS.some(
+      (grant) => fields[grant] !== undefined && typeof fields[grant] !== "boolean",
+    )
   ) {
     return null;
   }
-  const status: McpStatus = {
-    revision,
-    running,
-    url,
-    busy,
-    error,
-    ...(running && media === true ? { media: true as const } : {}),
-  };
+  const grants: Partial<Record<McpGrant, true>> = {};
+  for (const grant of MCP_GRANTS) {
+    if (running && fields[grant] === true) {
+      grants[grant] = true;
+    }
+  }
+  const status: McpStatus = { revision, running, url, busy, error, ...grants };
   return error === "startFailed" && typeof detail === "string" && detail !== ""
     ? { ...status, detail }
     : status;

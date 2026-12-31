@@ -17,9 +17,19 @@
 //! when the main window names none. A rotation keeps that project. Another project needs another
 //! start.
 //!
-//! The pictures and the sound of the project are not part of that access unless the user allows them
-//! at the start. The choice is for all clients, a rotation keeps it, and nothing on the disk
-//! remembers it. A client gets them as data in an answer and never learns the path of a file.
+//! That access is for reads of the project. The user can allow four more things at the start, each one
+//! alone: the pictures and the sound, the control of the playback, the edits of the segments and the
+//! export panel (`project::McpPermissions`). The choice is for all clients, a rotation keeps it, and
+//! nothing on the disk remembers it. A client gets pictures and sound as data in an answer and never
+//! learns the path of a file.
+//!
+//! # Actions
+//!
+//! The page of the main window does each action, in the project and the revision that the client names,
+//! and one time at most. It gets no request of a client whose access or connection has ended, or whose
+//! time is over (`project`). An action that the page has started can still end after that. The page
+//! keeps the edits of each access apart, by a random name that no client learns (`access`). No action
+//! takes the path of a file, and the export panel does nothing until the user confirms it.
 //!
 //! A client can also pair with a code that the user gives it (`pairing`). It then gets a token of its
 //! own, with the same rights and for the same project. Each stop and each rotation ends the tokens of
@@ -34,13 +44,15 @@
 //! - `local`: the stream between two processes of one user, on which a client pairs.
 //! - `bridge`: the program that an AI client starts, which pairs and passes the calls on.
 //! - `tools`: what a client can call.
-//! - `project`: the reads of the project, which the page of the main window takes and answers.
+//! - `action`: the arguments, the permissions and the results of the tools that act.
+//! - `project`: the reads and the actions, which the page of the main window takes and answers.
 //! - `media`: the limits of the decoder, and its files in the result of a tool.
 //! - `decode`: the decoder, which makes pictures and sound with FFmpeg.
 //!
 //! The commands for the windows are in `commands::mcp`.
 
 mod access;
+mod action;
 pub mod bridge;
 mod decode;
 mod http;
@@ -55,5 +67,6 @@ mod tools;
 mod tests;
 
 pub use pairing::PairingView;
+pub use project::McpPermissions;
 pub(crate) use project::ProjectRequests;
 pub use service::{McpError, McpErrorCode, McpService, McpStatus};

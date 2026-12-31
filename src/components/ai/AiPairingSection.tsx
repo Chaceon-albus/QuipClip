@@ -8,6 +8,7 @@ import type { McpConnection } from "@/features/mcp/types";
 import { cn } from "@/lib/utils";
 import type { AiWindowController } from "./aiWindowController";
 import {
+  formatConnectionPrompt,
   presentCodeLine,
   presentDisconnectProblem,
   shortConnectionId,
@@ -21,6 +22,8 @@ export interface AiPairingSectionProps {
   readonly pairing: McpPairingState;
   readonly isLocked: boolean;
   readonly isPromptCopied: boolean;
+  /** The id of the list of the access that the code gives. The rules refer to it. */
+  readonly accessListId: string;
   readonly actions: Pick<
     AiWindowController,
     "copyPrompt" | "refreshCode" | "disconnect"
@@ -36,9 +39,10 @@ export function AiPairingSection({
   pairing,
   isLocked,
   isPromptCopied,
+  accessListId,
   actions,
 }: AiPairingSectionProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const translate = t as (key: string, options?: Record<string, string>) => string;
   const codeLabelId = useId();
   const rulesId = useId();
@@ -98,10 +102,11 @@ export function AiPairingSection({
         <CopyButton
           isCopied={isPromptCopied}
           isLocked={isLocked}
-          aria-describedby={rulesId}
+          // The rules say "shown above", so the focus alone must also tell the access.
+          aria-describedby={`${accessListId} ${rulesId}`}
           onClick={() => {
-            void actions.copyPrompt((newCode) =>
-              t("aiWindow.pairing.prompt", { code: newCode }),
+            void actions.copyPrompt((newCode, grants) =>
+              formatConnectionPrompt(translate, i18n.resolvedLanguage, newCode, grants),
             );
           }}
         >

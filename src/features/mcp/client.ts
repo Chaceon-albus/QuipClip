@@ -10,8 +10,10 @@
 import { BACKEND_COMMANDS, invokeCommand, type InvokeFn } from "@/lib/ipc";
 import {
   isMcpToken,
+  MCP_GRANTS,
   parseMcpPairing,
   parseMcpStatus,
+  type McpGrants,
   type McpPairing,
   type McpStatus,
 } from "./types";
@@ -53,22 +55,24 @@ export async function readMcpStatus(invoke?: InvokeFn): Promise<McpStatus | null
 }
 
 /**
- * Starts or stops the server. With `media`, the server that starts also gives pictures and audio of
- * the source files. Answers the new status, or null when the command failed.
+ * Starts or stops the server. The server that starts gives `grants`, and a stop sends none. Answers the
+ * new status, or null when the command failed.
  */
 export async function setMcpEnabled(
   enabled: boolean,
-  media: boolean,
+  grants: McpGrants,
   invoke?: InvokeFn,
 ): Promise<McpStatus | null> {
+  // Rust reads an absent grant as false.
+  const args: Record<string, boolean> = { enabled };
+  for (const grant of MCP_GRANTS) {
+    if (enabled && grants[grant]) {
+      args[grant] = true;
+    }
+  }
   try {
     return parseMcpStatus(
-      await invokeCommand<unknown>(
-        BACKEND_COMMANDS.SET_MCP_ENABLED,
-        // Rust reads an absent `media` as false.
-        enabled && media ? { enabled, media } : { enabled },
-        invoke,
-      ),
+      await invokeCommand<unknown>(BACKEND_COMMANDS.SET_MCP_ENABLED, args, invoke),
     );
   } catch {
     return null;

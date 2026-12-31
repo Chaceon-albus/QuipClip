@@ -8,7 +8,7 @@ use super::access::Access;
 use super::http::{self, Limits};
 use super::local::Listener;
 use super::pairing::{Pairing, PairingView};
-use super::project::{ProjectError, ProjectGrant, ProjectRequests};
+use super::project::{McpPermissions, ProjectError, ProjectGrant, ProjectRequests};
 use serde::Serialize;
 use std::fmt::Display;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -59,9 +59,10 @@ pub struct McpStatus {
     pub url: Option<String>,
     /// True while a start, a stop or a rotation is under way. A request of a client does not count.
     pub busy: bool,
-    /// True while the service runs and also gives pictures and sound. It is absent when it is false.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub media: bool,
+    /// What the service that runs allows beside the reads. Each field is beside the other ones of the
+    /// status, and it is absent when it is false. Without a service that runs, all are absent.
+    #[serde(flatten)]
+    pub permissions: McpPermissions,
     /// Why the service does not run, or `None` when it runs or when the user turned it off.
     pub error: Option<McpErrorCode>,
     /// The unchanged text of the system for a `StartFailed`, for a bug report (ADR 011). It is absent
@@ -92,8 +93,8 @@ struct Endpoint {
     listener: Arc<TcpListener>,
     /// The address of `listener`, with its real port. The URL and the check of the host use it.
     address: SocketAddr,
-    /// The project that was open at the start, and whether its media is part of the access. A new
-    /// token changes neither.
+    /// The project that was open at the start, and what the user allowed for it. A new token changes
+    /// neither.
     project: ProjectGrant,
 }
 
@@ -168,10 +169,11 @@ impl State {
                 .as_ref()
                 .map(|running| format!("http://{}{}", running.endpoint.address, http::PATH)),
             busy: self.busy,
-            media: self
+            permissions: self
                 .running
                 .as_ref()
-                .is_some_and(|running| running.endpoint.project.has_media()),
+                .map(|running| running.endpoint.project.permissions())
+                .unwrap_or_default(),
             error: self.failure.as_ref().map(|failure| failure.code),
             detail: self
                 .failure
@@ -261,38 +263,39 @@ impl McpService {
     /// Starts or stops the service. A service that is already in the wanted state stays as it is,
     /// with the same token.
     ///
-    /// With `media`, a start also gives access to the pictures and the sound of the project, for as
-    /// long as the service runs. A service that runs already does not change it, so another choice
-    /// needs a stop and a new start. A stop does not read it.
+    /// A start allows what is in `permissions`, for as long as the service runs. A service that runs
+    /// already does not change it, so another choice needs a stop and a new start. A stop does not
+    /// read it.
     pub async fn set_enabled_with(
         self: &Arc<Self>,
         enabled: bool,
-        media: bool,
+        permissions: McpPermissions,
     ) -> Result<McpStatus, McpError> {
         if enabled {
-            self.start(media).await
+            self.start(permissions).await
         } else {
             Ok(self.stop().await)
         }
     }
 
-    /// [`Self::set_enabled_with`] without the media.
+    /// [`Self::set_enabled_with`] with the reads of the project alone.
     #[cfg(test)]
     pub(super) async fn set_enabled(
         self: &Arc<Self>,
         enabled: bool,
     ) -> Result<McpStatus, McpError> {
-        self.set_enabled_with(enabled, false).await
+        self.set_enabled_with(enabled, McpPermissions::default())
+            .await
     }
 
-    async fn start(self: &Arc<Self>, media: bool) -> Result<McpStatus, McpError> {
+    async fn start(self: &Arc<Self>, permissions: McpPermissions) -> Result<McpStatus, McpError> {
         let _turn = self.turn.lock().await;
         if self.lock().running.is_some() {
             return Ok(self.status());
         }
         let started = {
             let _busy = Busy::begin(self);
-            let prepared = self.prepare(media).await;
+            let prepared = self.prepare(permissions).await;
             self.change(|state| {
                 let started = match prepared {
                     // The application quit while the start was under way.
@@ -387,9 +390,9 @@ impl McpService {
 
     /// Gets the access to the open project, opens the port and makes the first token and the first
     /// code. The project comes first, so without one there is no port, no token and no code.
-    async fn prepare(&self, media: bool) -> Result<(Endpoint, Opened), Failure> {
+    async fn prepare(&self, permissions: McpPermissions) -> Result<(Endpoint, Opened), Failure> {
         let project = self.requests.grant().await.map_err(no_project)?;
-        let project = project.with_media(media);
+        let project = project.with_permissions(permissions);
         let bound = TcpListener::bind(self.address).await;
         let listener = bound.map_err(start_failed)?;
         let address = listener.local_addr().map_err(start_failed)?;
@@ -767,7 +770,8 @@ mod tests {
     fn a_service_with_no_local_stream_runs_with_its_token_alone() {
         block_on(async {
             let (service, _) = service_on_a_free_port();
-            let (endpoint, mut opened) = service.prepare(false).await.expect("it opens");
+            let prepared = service.prepare(McpPermissions::default()).await;
+            let (endpoint, mut opened) = prepared.expect("it opens");
             assert!(opened.pairing.is_some());
             // What a refusal of the system leaves.
             opened.pairing = None;

@@ -5,7 +5,8 @@
 - Deciders: capric98
 - Amends: ADR 002, ADR 003, ADR 007, ADR 010, ADR 022, ADR 024, ADR 026, ADR 027, ADR 028,
   ADR 030, ADR 037, ADR 045, ADR 048
-- Amended by: ADR 056, ADR 063, ADR 072, ADR 074, ADR 078, ADR 091, ADR 095, ADR 109
+- Amended by: ADR 056, ADR 063, ADR 072, ADR 074, ADR 078, ADR 091, ADR 095, ADR 109,
+  ADR 119
 
 ## Context
 
@@ -184,6 +185,9 @@ junction.
 No edit action writes an Out at the end of the last clip. The End key and an edge drag still
 stop on the last frame of the last clip (ADR 026, ADR 030). A Remove or a Move can leave an Out
 at the end of the clip that becomes the last clip. That Out is valid.
+
+(Changed on 2026-12-30.) With ADR 119 a client can set an explicit Out at
+the known end of the last clip. The End key and an edge drag keep their limits.
 
 The current segment, the pending In mark and the selection keep their rules from ADR 007 and
 ADR 045. A pending In is an edit point. QuipClip clears it when its clip leaves the sequence.
