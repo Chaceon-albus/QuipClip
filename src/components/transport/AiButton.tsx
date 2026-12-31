@@ -23,7 +23,7 @@ const openAi = () => {
 
 /**
  * The AI button. It needs no source, so it is always enabled, and it has no key. Its label is always
- * in view beside the icon.
+ * in view beside the icon. Like the Subtitles button, it has no border and no fill at rest.
  *
  * A dot at the icon shows that the local MCP server runs, that it starts, stops or changes its token,
  * or that it failed. The second line of the tooltip says the same, and it is the description of the
@@ -44,7 +44,7 @@ export function AiButton() {
       <TooltipTrigger asChild>
         <span className="inline-flex">
           <Button
-            variant="tool"
+            variant="tool-ghost"
             size="tool-row"
             className="min-w-14 gap-1.5 px-2"
             onMouseDown={preventFocusOnMouseDown}
@@ -53,14 +53,15 @@ export function AiButton() {
             aria-describedby={stateId}
           >
             <span className="relative inline-flex">
-              <Sparkles className="size-4 text-muted-foreground" />
-              {/* The ring takes each fill of the button, so it reads as a gap around the dot. */}
+              <Sparkles className="size-4" />
+              {/* The ring takes the background of the bar at rest, then the hover and press fills of
+                  the button, so it reads as a gap around the dot. */}
               {indicator === "off" ? null : (
                 <span
                   aria-hidden="true"
                   data-indicator={indicator}
                   className={cn(
-                    "absolute -top-0.5 -right-0.5 size-2 rounded-full ring-2 ring-card group-hover/button:ring-muted group-active/button:ring-secondary-hover",
+                    "absolute -top-0.5 -right-0.5 size-2 rounded-full ring-2 ring-background group-hover/button:ring-tool-ghost-hover group-active/button:ring-tool-ghost-active",
                     indicator === "running" && "bg-success",
                     indicator === "busy" && "bg-info motion-safe:animate-pulse",
                     indicator === "error" && "bg-destructive",

@@ -107,6 +107,24 @@ describe("the AI button", () => {
       expect(content.replace(dot, "")).toBe(off.content);
     }
   });
+
+  it("has no border and no fill at rest, and the ring of the dot follows its surface", () => {
+    const { tag, content } = render(withStatus({ running: true }));
+    expect(tag).toContain('data-variant="tool-ghost"');
+    // A class with no modifier applies at rest. The transparent border only keeps the size.
+    const atRest = (/ class="([^"]*)"/.exec(tag)?.[1] ?? "")
+      .split(" ")
+      .filter((name) => !name.includes(":"));
+    expect(atRest.filter((name) => /^(border|bg)-/.test(name)).sort()).toEqual([
+      "bg-clip-padding",
+      "border-transparent",
+    ]);
+
+    const [dot = ""] = DOT_PATTERN.exec(content) ?? [];
+    expect(dot).toMatch(/[" ]ring-background[" ]/);
+    expect(dot).toContain("group-hover/button:ring-tool-ghost-hover");
+    expect(dot).toContain("group-active/button:ring-tool-ghost-active");
+  });
 });
 
 describe("the place of the AI button in the transport bar", () => {
