@@ -112,7 +112,6 @@ use super::page_window::{
 use crate::speech;
 use serde::{Deserialize, Serialize, Serializer};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, Runtime, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder,
@@ -169,13 +168,6 @@ const MIN_INNER_SIZE: LogicalSize<f64> = LogicalSize {
     width: 280.0,
     height: 240.0,
 };
-
-/// How long an opening waits for the end of a window whose destroy is under way. The destroy needs
-/// one or two turns of the event loop.
-const CLOSE_WAIT: Duration = Duration::from_secs(1);
-
-/// How often the opening looks at that window.
-const CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// The stable codes of a refusal of the commands of this module (ADR 011).
 /// `src/features/speech/subtitlesWindow/types.ts` lists the same names in the same order, and its
@@ -749,26 +741,6 @@ impl<R: Runtime> TauriWindow<'_, R> {
             eprintln!("subtitles window: {event} was not sent: {error}");
         }
     }
-
-    /// The open window, or `None` when no window is open or when its destroy is under way.
-    ///
-    /// Tauri keeps the label of a destroyed window until the event of the destroy arrives, and a
-    /// build with that label fails until then. A read of a destroyed window fails too, because the
-    /// event loop takes the read after the destroy. So this waits while the label is there and the
-    /// read fails, for [`CLOSE_WAIT`] at most. After that, the build gives the error of Tauri.
-    fn usable(&self) -> Option<WebviewWindow<R>> {
-        let deadline = Instant::now() + CLOSE_WAIT;
-        loop {
-            let window = self.app.get_webview_window(SUBTITLES_WINDOW_LABEL)?;
-            if window.is_minimized().is_ok() {
-                return Some(window);
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(CLOSE_POLL_INTERVAL);
-        }
-    }
 }
 
 impl<R: Runtime> ListWindow for TauriWindow<'_, R> {
@@ -781,7 +753,7 @@ impl<R: Runtime> ListWindow for TauriWindow<'_, R> {
     }
 
     fn bring_forward(&self) -> bool {
-        let Some(window) = self.usable() else {
+        let Some(window) = page_window::usable_window(self.app, SUBTITLES_WINDOW_LABEL) else {
             return false;
         };
         page_window::bring_forward(&window);

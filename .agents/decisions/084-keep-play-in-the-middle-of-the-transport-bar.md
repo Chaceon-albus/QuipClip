@@ -4,7 +4,7 @@
 - Date: 2026-12-16
 - Deciders: capric98
 - Amends: ADR 082
-- Amended by: ADR 091
+- Amended by: ADR 091, ADR 115
 
 ## Context
 
@@ -86,6 +86,9 @@ left end of the left column. It also adds the Subtitles button to the right colu
 stays in the middle, and the readout still moves no control. The narrowest bar that holds each
 readout up to segment 9999 is now 1228 pixels wide. The minimum width stays 1235, and the size at
 start does not change. The widths in the rest of this record are those before ADR 091.
+
+ADR 115 adds the AI button after the volume slider. The two outer columns
+keep the same width. The size at start and the minimum width do not change.
 
 ## Alternatives
 

@@ -37,6 +37,11 @@ describe("resolveWindowRole", () => {
     expect(resolveWindowRole("subtitle")).toBe("main");
   });
 
+  it("gives the connection for AI tools to the AI window only", () => {
+    expect(resolveWindowRole("ai")).toBe("ai");
+    expect(resolveWindowRole("AI")).toBe("main");
+  });
+
   it("gives the editor to an unknown label and to no label", () => {
     expect(resolveWindowRole("Settings")).toBe("main");
     expect(resolveWindowRole("export")).toBe("main");

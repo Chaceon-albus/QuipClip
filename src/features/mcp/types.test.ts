@@ -1,0 +1,154 @@
+import { describe, expect, it } from "vitest";
+import { isMcpToken, MCP_ERROR_CODES, mcpServerPort, parseMcpStatus } from "./types";
+
+const SERVER_URL = "http://127.0.0.1:49152/mcp";
+
+const OFF = { revision: 0, running: false, url: null, busy: false, error: null };
+const ON = { ...OFF, revision: 1, running: true, url: SERVER_URL };
+
+const MALFORMED_URLS: readonly unknown[] = [
+  // The port.
+  "http://127.0.0.1/mcp",
+  "http://127.0.0.1:/mcp",
+  "http://127.0.0.1:0/mcp",
+  "http://127.0.0.1:65536/mcp",
+  "http://127.0.0.1:100000/mcp",
+  "http://127.0.0.1:049152/mcp",
+  "http://127.0.0.1:+49152/mcp",
+  "http://127.0.0.1:-1/mcp",
+  "http://127.0.0.1: 49152/mcp",
+  "http://127.0.0.1:1e4/mcp",
+  "http://127.0.0.1:0x1f/mcp",
+  "http://127.0.0.1:４９１５２/mcp",
+  // The scheme and the host.
+  "https://127.0.0.1:49152/mcp",
+  "HTTP://127.0.0.1:49152/mcp",
+  "http://localhost:49152/mcp",
+  "http://127.0.0.2:49152/mcp",
+  "http://127.1:49152/mcp",
+  "http://127x0x0x1:49152/mcp",
+  "http://192.168.1.2:49152/mcp",
+  "http://[::1]:49152/mcp",
+  "http://user@127.0.0.1:49152/mcp",
+  "http://127.0.0.1:49152@example.com/mcp",
+  "https://example.com/mcp",
+  // The path and what follows it.
+  "http://127.0.0.1:49152",
+  "http://127.0.0.1:49152/",
+  "http://127.0.0.1:49152/mcp/",
+  "http://127.0.0.1:49152/MCP",
+  "http://127.0.0.1:49152/mcp?",
+  "http://127.0.0.1:49152/mcp?token=1",
+  "http://127.0.0.1:49152/mcp#mcp",
+  // White space around the address, and no address at all.
+  " http://127.0.0.1:49152/mcp",
+  "http://127.0.0.1:49152/mcp ",
+  "http://127.0.0.1:49152/mcp\n",
+  "http://example.com/\nhttp://127.0.0.1:49152/mcp",
+  "",
+  49152,
+  [SERVER_URL],
+  undefined,
+];
+
+describe("mcpServerPort", () => {
+  it("reads each port that the system can give", () => {
+    for (const port of [1, 80, 1024, 49152, 65535]) {
+      expect(mcpServerPort(`http://127.0.0.1:${port}/mcp`)).toBe(port);
+    }
+  });
+
+  it("refuses each other form of an address", () => {
+    for (const url of [...MALFORMED_URLS, null]) {
+      expect(mcpServerPort(url), JSON.stringify(url)).toBeNull();
+    }
+  });
+});
+
+describe("parseMcpStatus", () => {
+  it("reads a server that is off, that runs, that changes, and that failed", () => {
+    expect(parseMcpStatus(OFF)).toEqual(OFF);
+    expect(parseMcpStatus(ON)).toEqual(ON);
+    // A start is in progress, and then a change of the token.
+    expect(parseMcpStatus({ ...OFF, busy: true })).toEqual({ ...OFF, busy: true });
+    expect(parseMcpStatus({ ...ON, busy: true })).toEqual({ ...ON, busy: true });
+    for (const error of MCP_ERROR_CODES) {
+      expect(parseMcpStatus({ ...OFF, error })).toEqual({ ...OFF, error });
+    }
+  });
+
+  it("keeps only the known fields, so a secret in an answer goes no further", () => {
+    expect(parseMcpStatus({ ...ON, token: "secret" })).toEqual(ON);
+  });
+
+  it("keeps the text of the system for a start that failed", () => {
+    const failed = { ...OFF, error: "startFailed" };
+    const detail = "Address already in use (os error 48)";
+    expect(parseMcpStatus({ ...failed, detail })).toStrictEqual({ ...failed, detail });
+    // Rust leaves the field out when it has no text.
+    expect(parseMcpStatus(failed)).toStrictEqual(failed);
+  });
+
+  it("drops each other detail, and still reads the status", () => {
+    const failed = { ...OFF, error: "startFailed" };
+    for (const detail of [null, undefined, "", 48, ["text"], { text: "text" }]) {
+      expect(parseMcpStatus({ ...failed, detail })).toStrictEqual(failed);
+    }
+    for (const status of [OFF, ON, { ...OFF, error: "stopped" }]) {
+      expect(parseMcpStatus({ ...status, detail: "text" })).toStrictEqual(status);
+    }
+  });
+
+  it("keeps the address of each server", () => {
+    // Two running copies of QuipClip have two ports.
+    const url = "http://127.0.0.1:50001/mcp";
+    expect(parseMcpStatus({ ...ON, url })?.url).toBe(url);
+  });
+
+  it("refuses a malformed address", () => {
+    // The page puts the token beside this address.
+    for (const url of MALFORMED_URLS) {
+      expect(parseMcpStatus({ ...ON, url }), JSON.stringify(url)).toBeNull();
+      expect(parseMcpStatus({ ...OFF, url }), JSON.stringify(url)).toBeNull();
+    }
+  });
+
+  it("refuses a server that runs with no address, and an address of a server that is off", () => {
+    expect(parseMcpStatus({ ...ON, url: null })).toBeNull();
+    expect(parseMcpStatus({ ...OFF, url: SERVER_URL })).toBeNull();
+  });
+
+  it("refuses an answer of another shape", () => {
+    for (const value of [
+      null,
+      undefined,
+      "running",
+      {},
+      { ...OFF, revision: -1 },
+      { ...OFF, revision: 1.5 },
+      { ...OFF, revision: "1" },
+      { ...OFF, running: 1 },
+      { ...OFF, busy: null },
+      { ...OFF, url: undefined },
+      { ...OFF, error: undefined },
+      { ...OFF, error: "StartFailed" },
+      // Only a rejection of a command has this code.
+      { ...OFF, error: "notRunning" },
+    ]) {
+      expect(parseMcpStatus(value)).toBeNull();
+    }
+  });
+});
+
+describe("isMcpToken", () => {
+  it("accepts the text of a bearer token", () => {
+    expect(isMcpToken("0123456789abcdef")).toBe(true);
+    expect(isMcpToken("aB-_.~+/9==")).toBe(true);
+  });
+
+  it("refuses a text that a header or a configuration could not carry unchanged", () => {
+    for (const value of [null, 7, "", "=", "a b", 'a"b', "a\\b", "a\nb", "é"]) {
+      expect(isMcpToken(value)).toBe(false);
+    }
+  });
+});

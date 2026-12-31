@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod ai_window;
 mod audio_job;
 pub mod build_info;
 pub mod capabilities;
@@ -14,6 +15,7 @@ pub mod export_piece_starts;
 pub mod ffmpeg_install;
 pub mod frame_export;
 pub mod loudness;
+pub mod mcp;
 pub mod media;
 pub mod output_size;
 mod page_window;

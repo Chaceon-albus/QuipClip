@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { COPIED_FEEDBACK_MS, copyText, type ClipboardWriter } from "./clipboard";
+import {
+  COPIED_FEEDBACK_MS,
+  copyText,
+  copyTextWhenReady,
+  type ClipboardWriter,
+  type CreateClipboardItem,
+} from "./clipboard";
 
 describe("copyText", () => {
   it("writes the text unchanged and answers copied", async () => {
@@ -63,6 +69,75 @@ describe("copyText", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe("copyTextWhenReady", () => {
+  /** An item is its content here, so a test can read the text that the web view would write. */
+  const createItem: CreateClipboardItem = (content) =>
+    content as unknown as ClipboardItem;
+  const textOf = async (items: ClipboardItem[]) =>
+    (
+      await (items as unknown as Record<string, Promise<Blob>>[])[0]["text/plain"]
+    ).text();
+
+  function createClipboard() {
+    const written: string[] = [];
+    const write = vi.fn(async (items: ClipboardItem[]) => {
+      written.push(await textOf(items));
+    });
+    const writeText = vi.fn((text: string) => {
+      written.push(text);
+      return Promise.resolve();
+    });
+    return { written, write, writeText };
+  }
+
+  it("starts the write before the text is ready", async () => {
+    // WebKit accepts a write only during the click.
+    const clipboard = createClipboard();
+    let resolve: (text: string) => void = () => {};
+    const text = new Promise<string>((resolveText) => {
+      resolve = resolveText;
+    });
+    const outcome = copyTextWhenReady(text, clipboard, createItem);
+    expect(clipboard.write).toHaveBeenCalledTimes(1);
+    expect(clipboard.written).toEqual([]);
+    resolve("late");
+    await expect(outcome).resolves.toBe("copied");
+    expect(clipboard.written).toEqual(["late"]);
+    expect(clipboard.writeText).not.toHaveBeenCalled();
+  });
+
+  it("writes the text itself when the web view has no items or refuses one", async () => {
+    const noItems = createClipboard();
+    await expect(copyTextWhenReady(Promise.resolve("a"), noItems, null)).resolves.toBe(
+      "copied",
+    );
+    expect(noItems.write).not.toHaveBeenCalled();
+    expect(noItems.written).toEqual(["a"]);
+
+    const refused = createClipboard();
+    refused.write.mockRejectedValue(new DOMException("No", "NotAllowedError"));
+    await expect(
+      copyTextWhenReady(Promise.resolve("b"), refused, createItem),
+    ).resolves.toBe("copied");
+    expect(refused.written).toEqual(["b"]);
+  });
+
+  it("writes nothing and answers failed when the text does not come", async () => {
+    const clipboard = createClipboard();
+    await expect(
+      copyTextWhenReady(Promise.reject(new Error("none")), clipboard, createItem),
+    ).resolves.toBe("failed");
+    expect(clipboard.written).toEqual([]);
+    expect(clipboard.writeText).not.toHaveBeenCalled();
+  });
+
+  it("answers failed when no clipboard exists", async () => {
+    await expect(
+      copyTextWhenReady(Promise.resolve("a"), null, createItem),
+    ).resolves.toBe("failed");
   });
 });
 

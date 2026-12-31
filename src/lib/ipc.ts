@@ -108,6 +108,17 @@ export const BACKEND_COMMANDS = {
   ASK_MAIN_WINDOW: "ask_main_window",
   TAKE_SUBTITLES_REQUEST: "take_subtitles_request",
   ANSWER_SUBTITLES_REQUEST: "answer_subtitles_request",
+  /**
+   * The AI window and the local MCP server (`src/features/mcp/client.ts`). The main window calls the
+   * first one, and both windows call `read_mcp_status`. Only the page of the AI window calls the
+   * others. `read_mcp_token` is the only one whose answer holds the token.
+   */
+  OPEN_AI_WINDOW: "open_ai_window",
+  CLOSE_AI_WINDOW: "close_ai_window",
+  READ_MCP_STATUS: "read_mcp_status",
+  SET_MCP_ENABLED: "set_mcp_enabled",
+  ROTATE_MCP_TOKEN: "rotate_mcp_token",
+  READ_MCP_TOKEN: "read_mcp_token",
 } as const;
 
 export type BackendCommand = (typeof BACKEND_COMMANDS)[keyof typeof BACKEND_COMMANDS];
@@ -117,9 +128,9 @@ export type BackendCommand = (typeof BACKEND_COMMANDS)[keyof typeof BACKEND_COMM
  *
  * A Tauri listener of the frontend hears an event that Rust sends to every window, so a
  * payload that one window caused names that window in `origin`, and a receiver ignores its
- * own. No page emits an event itself: the Settings window and the subtitle window hold no emit
- * permission, because an emit could send any event to any window, such as the quit request of
- * ADR 027. A page that must reach another window calls a command, and Rust sends the event.
+ * own. No page emits an event itself: the Settings window, the subtitle window and the AI window
+ * hold no emit permission, because an emit could send any event to any window, such as the quit
+ * request of ADR 027. A page that must reach another window calls a command, and Rust sends the event.
  */
 export const BACKEND_EVENTS = {
   CAPABILITY_PROBE: "ffmpeg:capability-probe",
@@ -182,6 +193,12 @@ export const BACKEND_EVENTS = {
   SUBTITLES_WINDOW_JUMP: "subtitles-window:jump",
   SUBTITLES_WINDOW_SHORTCUT: "subtitles-window:shortcut",
   SUBTITLES_WINDOW_REQUEST: "subtitles-window:request",
+  /**
+   * The local MCP server started, stopped or failed, or its token changed. The payload is empty. The
+   * main window and the AI window read `read_mcp_status` again (`src/features/mcp/statusMonitor.ts`).
+   * A change of `busy` sends no event.
+   */
+  MCP_CHANGED: "mcp:changed",
 } as const;
 
 export type BackendEvent = (typeof BACKEND_EVENTS)[keyof typeof BACKEND_EVENTS];

@@ -1,19 +1,50 @@
 //! What the windows that Rust builds on request share: the Settings window (`settings_window`,
-//! ADR 038) and the subtitle window (`subtitles_window`, ADR 091).
+//! ADR 038), the subtitle window (`subtitles_window`, ADR 091) and the AI window (`ai_window`).
 //!
-//! Each of them loads the page of the main window and starts hidden. The Settings window has no
-//! parent. The subtitle window has none on macOS, and on Windows the main window owns it (ADR 092).
-//! This module holds three parts of such a window:
+//! Each of them loads the page of the main window and starts hidden. The Settings window and the AI
+//! window have no parent. The subtitle window has none on macOS, and on Windows the main window owns
+//! it (ADR 092). This module holds three parts of such a window:
 //!
-//! - The step of an opening that finds the window open ([`bring_forward`]).
+//! - The step of an opening that finds the window open ([`usable_window`], [`bring_forward`]).
 //! - The fallback that shows a window whose page did not show it ([`start_reveal_fallback`]).
 //! - The place of a new window by the main window ([`place_by_main_window`]), with one rule for
 //!   each window: [`centred_position`] and [`beside_position`].
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, PhysicalPosition, Position, Runtime, WebviewWindow};
+
+/// How long an opening waits for the end of a window whose destroy is under way. The destroy needs
+/// one or two turns of the event loop.
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
+
+/// How often the opening looks at that window.
+const CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// The open window with this label, or `None` when no window is open or when its destroy is under
+/// way. It must not run on the main thread, because it can wait for the event loop.
+///
+/// Tauri keeps the label of a destroyed window until the event of the destroy arrives, and a build
+/// with that label fails until then. A read of a destroyed window fails too, because the event loop
+/// takes the read after the destroy. So this waits while the label is there and the read fails, for
+/// [`CLOSE_WAIT`] at most. After that, the build gives the error of Tauri.
+pub(super) fn usable_window<R: Runtime>(
+    app: &AppHandle<R>,
+    label: &str,
+) -> Option<WebviewWindow<R>> {
+    let deadline = Instant::now() + CLOSE_WAIT;
+    loop {
+        let window = app.get_webview_window(label)?;
+        if window.is_minimized().is_ok() {
+            return Some(window);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(CLOSE_POLL_INTERVAL);
+    }
+}
 
 /// What an opening does to a window that already exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

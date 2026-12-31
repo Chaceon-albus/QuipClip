@@ -450,6 +450,29 @@ is the macOS key. On Windows, use `Ctrl`.
 | `Cmd+O` `Cmd+E`      | Open files or a project, export                                                  |
 | `Cmd+,`              | Open Settings                                                                    |
 
+## Connect an AI client
+
+QuipClip can run a local Model Context Protocol (MCP) server. It starts with
+the server off. Use a client on the same computer that supports Streamable
+HTTP and a bearer token.
+
+1. Click **AI** to the right of the volume slider.
+2. Enable the MCP server. The AI window shows the address for this instance
+   of QuipClip.
+3. Select your client and copy its configuration. Add the QuipClip entry to
+   the client's private configuration. Keep any other entries.
+4. Reconnect the client and ask it to call `get_status` to check the connection.
+
+The configuration includes the access token. Keep it out of shared files and
+repositories. Anyone with the token on this computer can call the enabled tools.
+Your client may send the results to its model provider.
+
+You can connect to several instances at once. Each has its own port, token
+and server name. Closing the AI window leaves the server running. To stop
+access, open **AI** and stop the server, or quit QuipClip. The port can
+change when you restart the server. After a restart or a token change, copy
+the new configuration and replace the old entry for that instance.
+
 ## How it works
 
 - The preview plays the file in the system web view. For FLV and MPEG-TS, and on macOS also

@@ -1,0 +1,646 @@
+//! The state of the MCP service: its start, its stop, the rotation of its token, and its status.
+//!
+//! One start, stop or rotation runs at a time, in the order of the calls. The main thread never
+//! waits for one of them: [`McpService::close_for_exit`] only takes the short lock of the state.
+
+use super::access::Access;
+use super::http::{self, Limits};
+use serde::Serialize;
+use std::fmt::Display;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+/// The address that the service binds. It is on the loopback interface, so no other computer can
+/// reach it. With port zero the system gives a free port to each start, so each QuipClip that runs
+/// can have its own service (ADR 115). [`Endpoint::address`] has the port that the system gave.
+const ADDRESS: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+
+/// Stable error codes of the MCP service (ADR 011).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum McpErrorCode {
+    /// The service could not open a port or make a token.
+    StartFailed,
+    /// The service ended and the user did not turn it off.
+    Stopped,
+    /// The command needs a service that runs. Only a rejection has this code, never the status.
+    NotRunning,
+}
+
+/// The rejection of a command of the service. The status and the log have the diagnostic text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpError {
+    pub code: McpErrorCode,
+}
+
+impl From<McpErrorCode> for McpError {
+    fn from(code: McpErrorCode) -> Self {
+        Self { code }
+    }
+}
+
+/// The status of the service, for the main window and the AI window. It never holds the token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpStatus {
+    /// It grows with each change of the other fields, so a page can drop an answer that comes late.
+    pub revision: u64,
+    pub running: bool,
+    /// The address for a client while the service runs.
+    pub url: Option<String>,
+    /// True while a start, a stop or a rotation is under way. A request of a client does not count.
+    pub busy: bool,
+    /// Why the service does not run, or `None` when it runs or when the user turned it off.
+    pub error: Option<McpErrorCode>,
+    /// The unchanged text of the system for `error`, for a bug report (ADR 011). It is absent when
+    /// no call of the system failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Why the service does not run. The code and its diagnostic are one value, so a change of the
+/// error can never leave the text of an older one behind.
+#[derive(Debug)]
+struct Failure {
+    code: McpErrorCode,
+    /// Only [`start_failed`] sets it.
+    detail: Option<String>,
+}
+
+impl From<McpErrorCode> for Failure {
+    fn from(code: McpErrorCode) -> Self {
+        Self { code, detail: None }
+    }
+}
+
+/// The listener of a service that runs. A rotation keeps it, so no other program can take the port
+/// between two tokens.
+#[derive(Clone)]
+struct Endpoint {
+    listener: Arc<TcpListener>,
+    /// The address of `listener`, with its real port. The URL and the check of the host use it.
+    address: SocketAddr,
+}
+
+/// A service that runs. Its drop ends the access, so no path can lose a server that still answers.
+struct Running {
+    endpoint: Endpoint,
+    access: Arc<Access>,
+    /// Ends after the server closed each connection of `access`.
+    server: JoinHandle<()>,
+}
+
+impl Running {
+    /// Ends the access and waits until each of its connections is closed.
+    async fn end(mut self) {
+        self.access.end();
+        if let Err(error) = (&mut self.server).await {
+            eprintln!("mcp: the end of the server was not seen: {error}");
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.access.end();
+    }
+}
+
+#[derive(Default)]
+struct State {
+    revision: u64,
+    busy: bool,
+    /// The main window is gone or the application quits, so the service does not start again.
+    closed: bool,
+    failure: Option<Failure>,
+    running: Option<Running>,
+}
+
+impl State {
+    /// Keeps the failure of a start or of a rotation for the status, and gives its code to the
+    /// caller. A success clears the last failure.
+    fn settle(&mut self, result: Result<(), Failure>) -> Result<(), McpErrorCode> {
+        self.failure = result.err();
+        self.failure
+            .as_ref()
+            .map_or(Ok(()), |failure| Err(failure.code))
+    }
+
+    fn status(&self) -> McpStatus {
+        McpStatus {
+            revision: self.revision,
+            running: self.running.is_some(),
+            url: self
+                .running
+                .as_ref()
+                .map(|running| format!("http://{}{}", running.endpoint.address, http::PATH)),
+            busy: self.busy,
+            error: self.failure.as_ref().map(|failure| failure.code),
+            detail: self
+                .failure
+                .as_ref()
+                .and_then(|failure| failure.detail.clone()),
+        }
+    }
+}
+
+/// The MCP service of the application. It is off until [`McpService::set_enabled`] starts it.
+pub struct McpService {
+    /// What each start binds. Its port can be zero, so nothing else may use it as the address.
+    address: SocketAddr,
+    limits: Limits,
+    /// Tells the windows to read the status again. It runs with no lock of the state.
+    notify: Box<dyn Fn() + Send + Sync>,
+    /// Held for one whole start, stop or rotation.
+    turn: tokio::sync::Mutex<()>,
+    state: Mutex<State>,
+}
+
+impl McpService {
+    /// `notify` runs after the service started, stopped, failed or got another token.
+    pub fn new(notify: impl Fn() + Send + Sync + 'static) -> Self {
+        Self::with_options(ADDRESS, Limits::DEFAULT, notify)
+    }
+
+    pub(super) fn with_options(
+        address: SocketAddr,
+        limits: Limits,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            address,
+            limits,
+            notify: Box::new(notify),
+            turn: tokio::sync::Mutex::new(()),
+            state: Mutex::default(),
+        }
+    }
+
+    pub fn status(&self) -> McpStatus {
+        self.lock().status()
+    }
+
+    /// The token of the service that runs now.
+    pub fn token(&self) -> Result<String, McpError> {
+        self.lock()
+            .running
+            .as_ref()
+            .map(|running| running.access.token().to_owned())
+            .ok_or_else(|| McpErrorCode::NotRunning.into())
+    }
+
+    /// Starts or stops the service. A service that is already in the wanted state stays as it is,
+    /// with the same token.
+    pub async fn set_enabled(self: &Arc<Self>, enabled: bool) -> Result<McpStatus, McpError> {
+        if enabled {
+            self.start().await
+        } else {
+            Ok(self.stop().await)
+        }
+    }
+
+    async fn start(self: &Arc<Self>) -> Result<McpStatus, McpError> {
+        let _turn = self.turn.lock().await;
+        if self.lock().running.is_some() {
+            return Ok(self.status());
+        }
+        let started = {
+            let _busy = Busy::begin(self);
+            let prepared = self.prepare().await;
+            self.change(|state| {
+                let started = match prepared {
+                    // The application quit while the start was under way.
+                    Ok(_) if state.closed => Err(McpErrorCode::Stopped.into()),
+                    Ok((endpoint, access)) => {
+                        state.running = Some(self.run(endpoint, access));
+                        Ok(())
+                    }
+                    Err(failure) => Err(failure),
+                };
+                state.settle(started)
+            })
+        };
+        (self.notify)();
+        started?;
+        Ok(self.status())
+    }
+
+    async fn stop(&self) -> McpStatus {
+        let _turn = self.turn.lock().await;
+        let status = self.status();
+        if !status.running && status.error.is_none() {
+            return status;
+        }
+        {
+            let _busy = Busy::begin(self);
+            let running = self.change(|state| {
+                state.failure = None;
+                state.running.take()
+            });
+            if let Some(running) = running {
+                running.end().await;
+            }
+        }
+        (self.notify)();
+        self.status()
+    }
+
+    /// Replaces the token. The old one is refused from the moment of the change, and its
+    /// connections are closed when this returns. The address stays the same.
+    ///
+    /// When the system gives no new token, the service stops: a user rotates a token that somebody
+    /// else may know, so the old one must not stay.
+    pub async fn rotate(self: &Arc<Self>) -> Result<McpStatus, McpError> {
+        let _turn = self.turn.lock().await;
+        if self.lock().running.is_none() {
+            return Err(McpErrorCode::NotRunning.into());
+        }
+        let rotated = {
+            let _busy = Busy::begin(self);
+            let access = Access::new().map_err(start_failed);
+            let (rotated, old) = self.change(|state| {
+                // The server can end by itself after the check above.
+                let Some(old) = state.running.take() else {
+                    let code = state.status().error;
+                    return (Err(code.unwrap_or(McpErrorCode::NotRunning)), None);
+                };
+                old.access.end();
+                let rotated = access.map(|access| {
+                    state.running = Some(self.run(old.endpoint.clone(), Arc::new(access)));
+                });
+                (state.settle(rotated), Some(old))
+            });
+            if let Some(old) = old {
+                old.end().await;
+            }
+            rotated
+        };
+        (self.notify)();
+        rotated?;
+        Ok(self.status())
+    }
+
+    /// Ends the service for good, at the end of the main window and at the exit of the application.
+    /// It does not wait for the connections, and a start that is under way fails.
+    pub fn close_for_exit(&self) {
+        self.change(|state| {
+            state.closed = true;
+            state.running = None;
+        });
+    }
+
+    /// Opens the port and makes the first token.
+    async fn prepare(&self) -> Result<(Endpoint, Arc<Access>), Failure> {
+        let bound = TcpListener::bind(self.address).await;
+        let listener = bound.map_err(start_failed)?;
+        let address = listener.local_addr().map_err(start_failed)?;
+        let access = Access::new().map_err(start_failed)?;
+        let endpoint = Endpoint {
+            listener: Arc::new(listener),
+            address,
+        };
+        Ok((endpoint, Arc::new(access)))
+    }
+
+    /// Starts the server of `access`, and a task that sees its end, also after a panic.
+    fn run(self: &Arc<Self>, endpoint: Endpoint, access: Arc<Access>) -> Running {
+        let serving = tokio::spawn(http::serve(
+            Arc::clone(&endpoint.listener),
+            endpoint.address,
+            Arc::clone(&access),
+            self.limits,
+        ));
+        let service = Arc::downgrade(self);
+        let served = Arc::clone(&access);
+        let server = tokio::spawn(async move {
+            if let Err(error) = serving.await {
+                eprintln!("mcp: the server failed: {error}");
+            }
+            if let Some(service) = service.upgrade() {
+                service.server_ended(&served);
+            }
+        });
+        Running {
+            endpoint,
+            access,
+            server,
+        }
+    }
+
+    /// Reports the end of the server of `access` when nobody asked for it. A stop and a rotation
+    /// take their server out of the state first, so the end of that server changes nothing here.
+    fn server_ended(&self, access: &Arc<Access>) {
+        {
+            let mut state = self.lock();
+            let is_current = state
+                .running
+                .as_ref()
+                .is_some_and(|running| Arc::ptr_eq(&running.access, access));
+            if !is_current {
+                return;
+            }
+            state.running = None;
+            state.failure = Some(McpErrorCode::Stopped.into());
+            state.revision += 1;
+        }
+        eprintln!("mcp: the service ended by itself");
+        (self.notify)();
+    }
+
+    /// Changes the state in one step, with a new revision.
+    fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
+        let mut state = self.lock();
+        state.revision += 1;
+        change(&mut state)
+    }
+
+    /// Locks the state, and keeps it when a thread panicked while it held the lock: each change is
+    /// a few plain assignments.
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Marks the service as busy until its drop, so also a call that ends early leaves it free.
+struct Busy<'a>(&'a McpService);
+
+impl<'a> Busy<'a> {
+    fn begin(service: &'a McpService) -> Self {
+        service.change(|state| state.busy = true);
+        Self(service)
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.change(|state| state.busy = false);
+    }
+}
+
+/// The failure of a call of the system: the port, its address or the random bytes of a token.
+///
+/// The windows show the text of `error`, so it must come from such a call alone. No request of a
+/// client and no token may be in it.
+fn start_failed(error: impl Display) -> Failure {
+    let detail = error.to_string();
+    eprintln!("mcp: the service did not start: {detail}");
+    Failure {
+        code: McpErrorCode::StartFailed,
+        detail: Some(detail),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::tests::{service_at, service_on_a_free_port};
+    use std::sync::atomic::Ordering;
+    use tauri::async_runtime::block_on;
+
+    #[test]
+    fn the_system_gives_the_port_on_the_loopback_interface() {
+        assert_eq!(ADDRESS.to_string(), "127.0.0.1:0");
+    }
+
+    #[test]
+    fn the_status_has_the_wire_shape_that_the_pages_read() {
+        let service = McpService::new(|| {});
+        assert_eq!(
+            serde_json::to_value(service.status()).expect("a status serializes"),
+            serde_json::json!({
+                "revision": 0,
+                "running": false,
+                "url": null,
+                "busy": false,
+                "error": null,
+            })
+        );
+        for (code, name) in [
+            (McpErrorCode::StartFailed, "startFailed"),
+            (McpErrorCode::Stopped, "stopped"),
+            (McpErrorCode::NotRunning, "notRunning"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(McpError::from(code)).expect("an error serializes"),
+                serde_json::json!({ "code": name })
+            );
+        }
+    }
+
+    #[test]
+    fn the_status_has_the_text_of_the_system_only_with_the_failure_that_it_explains() {
+        // A test cannot make the random source of the system fail, so this is the state alone.
+        let mut state = State::default();
+        assert_eq!(
+            state.settle(Err(start_failed("no random bytes"))),
+            Err(McpErrorCode::StartFailed)
+        );
+        assert_eq!(
+            serde_json::to_value(state.status()).expect("a status serializes"),
+            serde_json::json!({
+                "revision": 0,
+                "running": false,
+                "url": null,
+                "busy": false,
+                "error": "startFailed",
+                "detail": "no random bytes",
+            })
+        );
+
+        // Another failure does not keep the text, and neither does a success.
+        assert_eq!(
+            state.settle(Err(McpErrorCode::Stopped.into())),
+            Err(McpErrorCode::Stopped)
+        );
+        assert_eq!(state.status().detail, None);
+        let _ = state.settle(Err(start_failed("no random bytes")));
+        assert_eq!(state.settle(Ok(())), Ok(()));
+        let status = state.status();
+        assert_eq!((status.error, status.detail), (None, None));
+    }
+
+    #[test]
+    fn the_service_is_off_until_the_user_turns_it_on() {
+        block_on(async {
+            let (service, changes) = service_on_a_free_port();
+            assert!(!service.status().running);
+            assert_eq!(service.token(), Err(McpErrorCode::NotRunning.into()));
+            assert_eq!(service.rotate().await, Err(McpErrorCode::NotRunning.into()));
+            // A stop of a service that is off changes nothing.
+            assert_eq!(service.set_enabled(false).await, Ok(service.status()));
+            assert_eq!(service.status().revision, 0);
+            assert_eq!(changes.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
+    fn each_change_has_a_new_revision_and_no_status_holds_the_token() {
+        block_on(async {
+            let (service, changes) = service_on_a_free_port();
+            let mut last = service.status().revision;
+            let mut newer = |status: &McpStatus| {
+                assert!(status.revision > last, "{status:?}");
+                assert!(!status.busy, "{status:?}");
+                last = status.revision;
+            };
+
+            let started = service.set_enabled(true).await.expect("it starts");
+            newer(&started);
+            assert!(started.running);
+            assert_eq!(started.error, None);
+            let first = service.token().expect("it runs");
+
+            let rotated = service.rotate().await.expect("it runs");
+            newer(&rotated);
+            assert!(rotated.running);
+            assert_eq!(rotated.url, started.url);
+            let second = service.token().expect("it runs");
+            assert_ne!(first, second);
+            let wire = serde_json::to_string(&rotated).expect("a status serializes");
+            assert!(!wire.contains(&first) && !wire.contains(&second));
+
+            let stopped = service.set_enabled(false).await.expect("it stops");
+            newer(&stopped);
+            assert_eq!((stopped.running, stopped.url), (false, None));
+            assert_eq!(service.token(), Err(McpErrorCode::NotRunning.into()));
+            assert_eq!(changes.load(Ordering::SeqCst), 3);
+
+            // The next start does not bring an old token back.
+            service.set_enabled(true).await.expect("it starts again");
+            let third = service.token().expect("it runs");
+            assert!(third != first && third != second);
+            service.set_enabled(false).await.expect("it stops");
+        });
+    }
+
+    #[test]
+    fn a_change_is_busy_until_it_ends() {
+        let (service, _) = service_on_a_free_port();
+        let before = service.status().revision;
+        let busy = Busy::begin(&service);
+        let during = service.status();
+        assert!(during.busy && during.revision > before);
+        drop(busy);
+        let after = service.status();
+        assert!(!after.busy && after.revision > during.revision);
+    }
+
+    #[test]
+    fn two_starts_at_a_time_give_one_service_with_one_token() {
+        block_on(async {
+            let (service, changes) = service_on_a_free_port();
+            let (first, second) =
+                tokio::join!(service.set_enabled(true), service.set_enabled(true));
+            assert_eq!(first.expect("it starts").url, second.expect("it runs").url);
+            assert_eq!(changes.load(Ordering::SeqCst), 1);
+            service.set_enabled(false).await.expect("it stops");
+        });
+    }
+
+    #[test]
+    fn a_start_a_stop_and_a_rotation_run_in_the_order_of_the_calls() {
+        block_on(async {
+            let (service, _) = service_on_a_free_port();
+            let (started, stopped, rotated) = tokio::join!(
+                service.set_enabled(true),
+                service.set_enabled(false),
+                service.rotate()
+            );
+            assert!(started.is_ok());
+            assert!(!stopped.expect("it stops").running);
+            assert_eq!(rotated, Err(McpErrorCode::NotRunning.into()));
+            let status = service.status();
+            assert!(!status.running && !status.busy);
+        });
+    }
+
+    #[test]
+    fn a_start_that_fails_is_reported_and_the_next_start_can_succeed() {
+        block_on(async {
+            // A port that is taken is the failure that a test can make and repair.
+            let other = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+            let address = other.local_addr().expect("the port is known");
+            let cause = std::net::TcpListener::bind(address).expect_err("the port is taken");
+            let (service, changes) = service_at(address, Limits::DEFAULT);
+
+            assert_eq!(
+                service.set_enabled(true).await,
+                Err(McpErrorCode::StartFailed.into())
+            );
+            let status = service.status();
+            assert!(!status.running && !status.busy);
+            assert_eq!(status.error, Some(McpErrorCode::StartFailed));
+            assert_eq!(status.detail, Some(cause.to_string()));
+            assert_eq!(changes.load(Ordering::SeqCst), 1);
+
+            // The switch goes back to off, and the error goes with its text.
+            let off = service.set_enabled(false).await.expect("it is off");
+            assert_eq!((off.error, off.detail), (None, None));
+            assert_eq!(changes.load(Ordering::SeqCst), 2);
+
+            // A start that succeeds right after one that failed clears them too.
+            assert!(service.set_enabled(true).await.is_err());
+            assert!(service.status().detail.is_some());
+            drop(other);
+            let on = service.set_enabled(true).await.expect("the port is free");
+            assert_eq!(on.url, Some(format!("http://{address}/mcp")));
+            assert_eq!((on.error, on.detail), (None, None));
+            service.set_enabled(false).await.expect("it stops");
+        });
+    }
+
+    #[test]
+    fn a_server_that_ends_by_itself_is_reported_once_and_its_access_ends() {
+        block_on(async {
+            let (service, changes) = service_on_a_free_port();
+            service.set_enabled(true).await.expect("it starts");
+            let access = {
+                let state = service.lock();
+                Arc::clone(&state.running.as_ref().expect("it runs").access)
+            };
+
+            service.server_ended(&access);
+            let status = service.status();
+            assert!(!status.running);
+            assert_eq!(status.error, Some(McpErrorCode::Stopped));
+            assert_eq!(status.detail, None);
+            assert!(access.has_ended());
+            assert_eq!(service.token(), Err(McpErrorCode::NotRunning.into()));
+            assert_eq!(changes.load(Ordering::SeqCst), 2);
+
+            // A later service is not the one that ended.
+            let next = service.set_enabled(true).await.expect("it starts again");
+            assert_eq!(next.error, None);
+            service.server_ended(&access);
+            assert_eq!(service.status(), next);
+            assert_eq!(changes.load(Ordering::SeqCst), 3);
+            service.set_enabled(false).await.expect("it stops");
+        });
+    }
+
+    #[test]
+    fn the_exit_ends_the_service_and_no_later_start_brings_it_back() {
+        block_on(async {
+            let (service, _) = service_on_a_free_port();
+            service.set_enabled(true).await.expect("it starts");
+            let access = {
+                let state = service.lock();
+                Arc::clone(&state.running.as_ref().expect("it runs").access)
+            };
+
+            service.close_for_exit();
+            assert!(access.has_ended());
+            assert!(!service.status().running);
+            assert_eq!(
+                service.set_enabled(true).await,
+                Err(McpErrorCode::Stopped.into())
+            );
+            assert!(!service.status().running);
+            // An exit passes through two handlers.
+            service.close_for_exit();
+        });
+    }
+}

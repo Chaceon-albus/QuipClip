@@ -1,0 +1,436 @@
+import { describe, expect, it, vi } from "vitest";
+import { createMcpStatusMonitor } from "@/features/mcp/statusMonitor";
+import type { McpStatus } from "@/features/mcp/types";
+import { COPIED_FEEDBACK_MS, type CopyOutcome } from "@/lib/clipboard";
+import { createAiWindowController } from "./aiWindowController";
+
+const SERVER_URL = "http://127.0.0.1:49152/mcp";
+/** The address after another start. */
+const NEXT_URL = "http://127.0.0.1:50001/mcp";
+
+const OFF: McpStatus = {
+  revision: 0,
+  running: false,
+  url: null,
+  busy: false,
+  error: null,
+};
+const on = (revision: number, url = SERVER_URL): McpStatus => ({
+  revision,
+  running: true,
+  url,
+  busy: false,
+  error: null,
+});
+
+/**
+ * A controller on a fake server. `server.token` is null while no token can be read, and
+ * `server.isReadable` is false while no status can be read.
+ */
+function createHarness(initial: McpStatus) {
+  const server = {
+    status: initial,
+    token: "token-1" as string | null,
+    isReadable: true,
+  };
+  const clipboard = { text: null as string | null, outcome: "copied" as CopyOutcome };
+  const timers: { callback: () => void; delayMs: number }[] = [];
+  const setEnabled = vi.fn((enabled: boolean): Promise<McpStatus | null> => {
+    const revision = server.status.revision + 1;
+    server.status = enabled ? on(revision) : { ...OFF, revision };
+    return Promise.resolve(server.status);
+  });
+  const rotateToken = vi.fn((): Promise<McpStatus | null> => {
+    server.token = "token-2";
+    server.status = on(server.status.revision + 1);
+    return Promise.resolve(server.status);
+  });
+  const readToken = vi.fn(() => Promise.resolve(server.token));
+  const copy = vi.fn((text: string) => {
+    if (clipboard.outcome === "copied") {
+      clipboard.text = text;
+    }
+    return Promise.resolve(clipboard.outcome);
+  });
+  const copyWhenReady = vi.fn(async (text: Promise<string>): Promise<CopyOutcome> => {
+    try {
+      return await copy(await text);
+    } catch {
+      return "failed";
+    }
+  });
+  const monitor = createMcpStatusMonitor({
+    read: () => Promise.resolve(server.isReadable ? server.status : null),
+    subscribe: () => Promise.resolve(() => {}),
+    startTimer: () => () => {},
+  });
+  monitor.adopt(initial);
+  const controller = createAiWindowController({
+    monitor,
+    setEnabled,
+    rotateToken,
+    readToken,
+    copy,
+    copyWhenReady,
+    startTimer: (callback, delayMs) => {
+      const timer = { callback, delayMs };
+      timers.push(timer);
+      return () => {
+        timers.splice(timers.indexOf(timer), 1);
+      };
+    },
+  });
+  return {
+    controller,
+    monitor,
+    server,
+    clipboard,
+    timers,
+    setEnabled,
+    rotateToken,
+    readToken,
+    copyWhenReady,
+    state: () => controller.store.getState(),
+  };
+}
+
+/** Makes the next write of a secret wait. The returned function ends it. */
+function delayWrite({ copyWhenReady }: ReturnType<typeof createHarness>) {
+  let end: (outcome: CopyOutcome) => void = () => {};
+  const ended = new Promise<CopyOutcome>((resolve) => {
+    end = resolve;
+  });
+  copyWhenReady.mockImplementationOnce(async (text) => {
+    await text.catch(() => "");
+    return await ended;
+  });
+  return (outcome: CopyOutcome) => {
+    end(outcome);
+  };
+}
+
+/** Lets each promise that can settle do so. */
+const settle = () =>
+  new Promise<void>((resolve) => {
+    setTimeout(resolve, 0);
+  });
+
+describe("the switch", () => {
+  it("starts and stops the server, and takes the status of the answer", async () => {
+    const harness = createHarness(OFF);
+    const started = harness.controller.setEnabled(true);
+    expect(harness.state().action).toBe("enabling");
+    await started;
+    expect(harness.state()).toMatchObject({ action: null, failedAction: null });
+    expect(harness.monitor.store.getState().status?.running).toBe(true);
+
+    await harness.controller.setEnabled(false);
+    expect(harness.setEnabled.mock.calls).toEqual([[true], [false]]);
+    expect(harness.monitor.store.getState().status?.running).toBe(false);
+  });
+
+  it("ignores a second press and a press that changes nothing", async () => {
+    const harness = createHarness(OFF);
+    await harness.controller.setEnabled(false);
+    expect(harness.setEnabled).not.toHaveBeenCalled();
+    const first = harness.controller.setEnabled(true);
+    await Promise.all([first, harness.controller.setEnabled(true)]);
+    expect(harness.setEnabled).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads the status for the cause when the command failed", async () => {
+    const harness = createHarness(OFF);
+    harness.setEnabled.mockImplementation(() => {
+      harness.server.status = { ...OFF, revision: 1, error: "startFailed" };
+      return Promise.resolve(null);
+    });
+    await harness.controller.setEnabled(true);
+    expect(harness.monitor.store.getState().status?.error).toBe("startFailed");
+    expect(harness.state()).toMatchObject({ action: null, failedAction: "enabling" });
+
+    harness.setEnabled.mockImplementation(() => Promise.resolve(on(2)));
+    await harness.controller.setEnabled(true);
+    expect(harness.state().failedAction).toBeNull();
+  });
+});
+
+describe("Regenerate", () => {
+  it("makes a new token only while the server runs", async () => {
+    const off = createHarness(OFF);
+    await off.controller.rotateToken();
+    expect(off.rotateToken).not.toHaveBeenCalled();
+
+    const harness = createHarness(on(1));
+    await harness.controller.rotateToken();
+    expect(harness.rotateToken).toHaveBeenCalledTimes(1);
+    expect(harness.state()).toMatchObject({ action: null, failedAction: null });
+  });
+
+  it("reports a failure, and drops the confirmation of the old token", async () => {
+    const harness = createHarness(on(1));
+    await harness.controller.copy("token");
+    expect(harness.state().copied).toBe("token");
+    harness.rotateToken.mockImplementation(() => Promise.resolve(null));
+    await harness.controller.rotateToken();
+    expect(harness.state()).toMatchObject({ copied: null, failedAction: "rotating" });
+  });
+});
+
+describe("the copies", () => {
+  it("read the token only for a click, and never keep it in the state", async () => {
+    const harness = createHarness(on(1));
+    const stop = harness.controller.start();
+    expect(harness.readToken).not.toHaveBeenCalled();
+
+    await harness.controller.copy("address");
+    expect(harness.clipboard.text).toBe(SERVER_URL);
+    expect(harness.readToken).not.toHaveBeenCalled();
+
+    await harness.controller.copy("token");
+    expect(harness.clipboard.text).toBe("token-1");
+    expect(harness.state().copied).toBe("token");
+    expect(JSON.stringify(harness.state())).not.toContain("token-1");
+    stop();
+  });
+
+  it("start the write in the click itself", () => {
+    // WebKit refuses a write after the click ended.
+    const harness = createHarness(on(1));
+    void harness.controller.copy("config");
+    expect(harness.copyWhenReady).toHaveBeenCalledTimes(1);
+  });
+
+  it("copy the configuration of the selected tool", async () => {
+    const harness = createHarness(on(1));
+    await harness.controller.copy("config");
+    expect(harness.clipboard.text).toContain("[mcp_servers.quipclip-49152]");
+    harness.controller.setClient("vsCode");
+    expect(harness.state().copied).toBeNull();
+    await harness.controller.copy("config");
+    expect(JSON.parse(harness.clipboard.text ?? "")).toEqual({
+      servers: {
+        "quipclip-49152": {
+          type: "http",
+          url: SERVER_URL,
+          headers: { Authorization: "Bearer token-1" },
+        },
+      },
+    });
+  });
+
+  it("never put the token of a new server beside the address of the old one", async () => {
+    for (const target of ["config", "token"] as const) {
+      const harness = createHarness(on(1));
+      // The server started again after the click, and the window did not hear of it yet.
+      harness.readToken.mockImplementationOnce(() => {
+        harness.server.status = on(7, NEXT_URL);
+        harness.server.token = "token-2";
+        return Promise.resolve(harness.server.token);
+      });
+      await harness.controller.copy(target);
+      expect(harness.clipboard.text).toBeNull();
+      expect(harness.state()).toMatchObject({
+        copied: null,
+        copyFailure: "serverChanged",
+      });
+
+      // The window has the new address now, so the next click copies a pair that works.
+      expect(harness.monitor.store.getState().status?.url).toBe(NEXT_URL);
+      await harness.controller.copy(target);
+      expect(harness.state()).toMatchObject({ copied: target, copyFailure: null });
+      expect(harness.clipboard.text).toContain("token-2");
+      expect(harness.clipboard.text).not.toContain(SERVER_URL);
+      if (target === "config") {
+        expect(harness.clipboard.text).toContain("[mcp_servers.quipclip-50001]");
+        expect(harness.clipboard.text).toContain(NEXT_URL);
+      }
+    }
+  });
+
+  it("copy nothing when the revision changed at the same address", async () => {
+    // The address alone does not prove that the token belongs to the server of the click.
+    const harness = createHarness(on(1));
+    harness.readToken.mockImplementationOnce(() => {
+      harness.server.status = on(4);
+      return Promise.resolve("token-1");
+    });
+    await harness.controller.copy("config");
+    expect(harness.clipboard.text).toBeNull();
+    expect(harness.state().copyFailure).toBe("serverChanged");
+  });
+
+  it("copy nothing when the server stopped, or when its status cannot be read", async () => {
+    for (const change of [
+      { status: { ...OFF, revision: 4 } },
+      { isReadable: false },
+    ] as const) {
+      const harness = createHarness(on(1));
+      harness.readToken.mockImplementationOnce(() => {
+        Object.assign(harness.server, change);
+        return Promise.resolve("token-1");
+      });
+      await harness.controller.copy("config");
+      expect(harness.clipboard.text).toBeNull();
+      // The status line of the window says what happened, and the rows of the copies are gone.
+      expect(harness.state()).toMatchObject({ copied: null, copyFailure: null });
+    }
+  });
+
+  it("show the confirmation for a short time", async () => {
+    const harness = createHarness(on(1));
+    await harness.controller.copy("config");
+    expect(harness.timers.map(({ delayMs }) => delayMs)).toEqual([COPIED_FEEDBACK_MS]);
+    harness.timers[0]?.callback();
+    expect(harness.state().copied).toBeNull();
+  });
+
+  it("say why nothing was copied", async () => {
+    const harness = createHarness(on(1));
+    harness.clipboard.outcome = "failed";
+    await harness.controller.copy("address");
+    expect(harness.state()).toMatchObject({ copied: null, copyFailure: "clipboard" });
+    await harness.controller.copy("token");
+    expect(harness.state().copyFailure).toBe("clipboard");
+
+    harness.clipboard.outcome = "copied";
+    harness.server.token = null;
+    await harness.controller.copy("token");
+    expect(harness.state().copyFailure).toBe("tokenUnavailable");
+    expect(harness.clipboard.text).toBeNull();
+  });
+
+  it("report a token that changed during the copy", async () => {
+    const harness = createHarness(on(1));
+    harness.copyWhenReady.mockImplementation(async (text) => {
+      await text;
+      harness.server.token = "token-2";
+      return "copied";
+    });
+    await harness.controller.copy("config");
+    expect(harness.state()).toMatchObject({
+      copied: null,
+      copyFailure: "tokenChanged",
+    });
+  });
+
+  it("do nothing while the server is off or an action runs", async () => {
+    const off = createHarness(OFF);
+    await off.controller.copy("token");
+    expect(off.readToken).not.toHaveBeenCalled();
+
+    const harness = createHarness(on(1));
+    const rotation = harness.controller.rotateToken();
+    await harness.controller.copy("token");
+    expect(harness.readToken).not.toHaveBeenCalled();
+    await rotation;
+  });
+
+  it("lock the other copies and the AI tool until a slow write ends", async () => {
+    for (const outcome of ["copied", "failed"] as const) {
+      const harness = createHarness(on(1));
+      const { client } = harness.state();
+      const endWrite = delayWrite(harness);
+      const pending = harness.controller.copy("config");
+      await settle();
+      harness.controller.setClient("vsCode");
+      await harness.controller.copy("address");
+      expect(harness.state()).toMatchObject({ isCopying: true, copied: null, client });
+      expect(harness.clipboard.text).toBeNull();
+
+      endWrite(outcome);
+      await pending;
+      // The confirmation belongs to the tool that the window still shows.
+      expect(harness.state()).toMatchObject({
+        isCopying: false,
+        client,
+        copied: outcome === "copied" ? "config" : null,
+        copyFailure: outcome === "copied" ? null : "clipboard",
+      });
+      harness.controller.setClient("vsCode");
+      expect(harness.state()).toMatchObject({
+        client: "vsCode",
+        copied: null,
+        copyFailure: null,
+      });
+    }
+  });
+
+  it("let the server stop during a write that does not end, and unlock at the stop", async () => {
+    const harness = createHarness(on(1));
+    const stop = harness.controller.start();
+    const endWrite = delayWrite(harness);
+    const pending = harness.controller.copy("config");
+    await settle();
+    await harness.controller.setEnabled(false);
+    expect(harness.monitor.store.getState().status?.running).toBe(false);
+    expect(harness.state().isCopying).toBe(false);
+
+    await harness.controller.setEnabled(true);
+    await harness.controller.copy("token");
+    expect(harness.state().copied).toBe("token");
+    // The old copy says nothing beside the new server, and it does not unlock a newer copy.
+    const endNewWrite = delayWrite(harness);
+    const newer = harness.controller.copy("config");
+    endWrite("copied");
+    await pending;
+    expect(harness.state()).toMatchObject({
+      isCopying: true,
+      copied: null,
+      copyFailure: null,
+    });
+    endNewWrite("copied");
+    await newer;
+    expect(harness.state()).toMatchObject({ isCopying: false, copied: "config" });
+    stop();
+  });
+
+  it("do not confirm a token that Regenerate replaces during a slow write", async () => {
+    const harness = createHarness(on(1));
+    const endWrite = delayWrite(harness);
+    const pending = harness.controller.copy("token");
+    await settle();
+    let answer: (status: McpStatus) => void = () => {};
+    harness.rotateToken.mockImplementationOnce(
+      () =>
+        new Promise<McpStatus | null>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const rotation = harness.controller.rotateToken();
+    expect(harness.rotateToken).toHaveBeenCalledTimes(1);
+    // Rust still gives the old token at the end of the write.
+    endWrite("copied");
+    await pending;
+    answer(on(2));
+    await rotation;
+    expect(harness.state()).toMatchObject({
+      action: null,
+      isCopying: false,
+      copied: null,
+      copyFailure: "tokenChanged",
+    });
+  });
+
+  it("wait while the server changes without an action of this window", async () => {
+    const harness = createHarness({ ...on(1), busy: true });
+    const { client } = harness.state();
+    await harness.controller.copy("token");
+    harness.controller.setClient("vsCode");
+    expect(harness.readToken).not.toHaveBeenCalled();
+    expect(harness.state()).toMatchObject({ isCopying: false, client });
+
+    harness.monitor.adopt(on(2));
+    harness.controller.setClient("vsCode");
+    expect(harness.state().client).toBe("vsCode");
+  });
+
+  it("leave no result when the server stops", async () => {
+    const harness = createHarness(on(1));
+    const stop = harness.controller.start();
+    await harness.controller.copy("token");
+    expect(harness.state().copied).toBe("token");
+    harness.monitor.adopt({ ...OFF, revision: 9, error: "stopped" });
+    expect(harness.state().copied).toBeNull();
+    stop();
+  });
+});

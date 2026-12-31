@@ -253,6 +253,7 @@ export const zhCN: TranslationCatalog = {
       volume: "预览音量",
       exportFrame: "导出帧",
       subtitles: "字幕",
+      ai: "AI",
     },
     state: {
       inPending: "已有待定的入点。请标记出点以生成片段。",
@@ -265,6 +266,10 @@ export const zhCN: TranslationCatalog = {
       // Chinese selects the `other` plural category for every count, so it has no `_one` form.
       playingProgram_other: "正在预览成片：第 {{index}} 部分，共 {{count}} 部分。",
       playingJoins_other: "正在预览拼接处：第 {{index}} 部分，共 {{count}} 部分。",
+      aiOff: "让 AI 工具连接 QuipClip。",
+      aiRunning: "AI 工具可以连接。",
+      aiBusy: "正在更改 AI 工具的连接。",
+      aiError: "AI 工具无法连接，点击查看详情。",
     },
     segmentDuration: {
       segment: "片段 {{index}} 时长",
@@ -1552,6 +1557,63 @@ export const zhCN: TranslationCatalog = {
     },
     readFailed: "无法读取字幕。请关闭此窗口，然后重新打开。",
     truncated: "列表只显示前 {{limit}} 条字幕。",
+  },
+  aiWindow: {
+    title: "AI",
+    enable: "允许 AI 工具连接 QuipClip",
+    hint: "QuipClip 会启动一个仅限本机访问的服务器。关闭此窗口后，服务器会继续运行，直到关闭此开关或退出 QuipClip。",
+    status: {
+      loading: "正在读取状态…",
+      off: "未开启",
+      starting: "正在开启…",
+      on: "已开启，AI 工具可以连接。",
+      busy: "正在应用更改…",
+      stopping: "正在关闭…",
+      unreadable: "无法读取状态，稍后会自动重试。",
+    },
+    error: {
+      startFailed: "无法启动服务器。请重新开启以重试。",
+      stopped: "服务器意外停止。重新开启后将使用新的地址和令牌。",
+    },
+    failure: {
+      enable: "无法开启服务器，请重试。",
+      disable: "无法关闭服务器。请重试，或退出 QuipClip 以停止服务器。",
+      rotate: "无法生成新令牌，请重试。",
+    },
+    copyFailure: {
+      clipboard: "无法复制到剪贴板，请重试。",
+      tokenUnavailable: "无法读取令牌，请重试。",
+      serverChanged: "复制期间服务器或令牌已更改，未复制任何内容。请重试。",
+      tokenChanged: "复制期间令牌已更改，复制的内容无效。请重新复制。",
+    },
+    address: "服务器地址",
+    copyAddress: "复制服务器地址",
+    token: "令牌",
+    tokenHidden: "已隐藏",
+    copyToken: "复制令牌",
+    regenerate: "重新生成",
+    regenerateToken: "重新生成令牌",
+    client: "AI 工具",
+    clients: {
+      codex: "Codex",
+      claudeCode: "Claude Code",
+      geminiCli: "Gemini CLI",
+      cursor: "Cursor",
+      vsCode: "VS Code",
+      generic: "通用 JSON",
+    },
+    copyConfig: "复制配置",
+    location: {
+      file: "请将配置添加到 {{file}}。",
+      vsCode: "请在 VS Code 中运行“MCP: Open User Configuration”，然后在其中添加配置。",
+      generic: "请将配置添加到 AI 工具的 MCP 设置中。",
+    },
+    warning: {
+      privacy:
+        "AI 工具可能会将从 QuipClip 读取的内容发送给其 AI 模型，而该模型可能运行在其他计算机上。",
+      token:
+        "复制的配置包含令牌，请勿分享。重新生成令牌、关闭此开关或退出 QuipClip 后，原令牌即失效。",
+    },
   },
   subtitleSaveError: {
     title: "无法保存字幕",

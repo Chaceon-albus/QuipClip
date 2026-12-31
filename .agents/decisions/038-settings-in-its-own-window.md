@@ -4,7 +4,7 @@
 - Date: 2026-10-02
 - Deciders: capric98
 - Amends: ADR 006, ADR 011, ADR 013, ADR 020, ADR 021, ADR 024, ADR 026, ADR 027, ADR 031, ADR 032
-- Amended by: ADR 041, ADR 047, ADR 056, ADR 059, ADR 072, ADR 085, ADR 090, ADR 091, ADR 094
+- Amended by: ADR 041, ADR 047, ADR 056, ADR 059, ADR 072, ADR 085, ADR 090, ADR 091, ADR 094, ADR 115
 
 ## Context
 
@@ -91,6 +91,9 @@ export setup of the main window. A failed discovery sends the failure too. An un
 one window does not change the other window.
 
 ### What each window may call
+
+ADR 115 adds the AI window and the controls for the local MCP server.
+It retains the permission check for each command and each window.
 
 The build now declares an app manifest with every command. Tauri then checks each command of
 the application against the capability of the window that calls it. Before this record, no

@@ -435,6 +435,9 @@ export const en = {
       // Opens the window that lists the subtitles (ADR 091), on macOS and Windows only.
       // The title of that window is `subtitlesWindow.title`.
       subtitles: "Subtitles",
+      // Opens the window that lets AI tools connect to QuipClip. The title of that window is
+      // `aiWindow.title`.
+      ai: "AI",
     },
     // The descriptions of Mark In, Mark Out and Finish. Each is the second line of its
     // tooltip, and assistive technology reads it on the button. `inPending` shows on Mark In
@@ -471,6 +474,13 @@ export const en = {
       playingProgram_other: "Playing the program: part {{index}} of {{count}}.",
       playingJoins_one: "Playing the joins: part {{index}} of {{count}}.",
       playingJoins_other: "Playing the joins: part {{index}} of {{count}}.",
+      // The second line of the tooltip of the AI button. It says what a dot on the button shows:
+      // `aiRunning`, `aiBusy` while the server starts, stops or changes its token, or `aiError`.
+      // `aiOff` shows with no dot.
+      aiOff: "Connect AI tools to QuipClip.",
+      aiRunning: "AI tools can connect.",
+      aiBusy: "The connection for AI tools is changing.",
+      aiError: "AI tools cannot connect. Click for details.",
     },
     // The label above the duration at the left end of the transport bar. `segment` names the
     // current segment. {{index}} is its number, as in `timeline.segment`. `pending` names the
@@ -2384,6 +2394,94 @@ export const en = {
     // The line at the end of a list that is not complete. {{limit}} is the number of the subtitles
     // that the list shows, such as "100,000".
     truncated: "The list shows only the first {{limit}} subtitles.",
+  },
+  // The AI window, a small window of its own that lets AI tools on this computer connect to QuipClip
+  // through a local MCP server. "AI tool" is a program such as a coding agent or a chat program, not
+  // the model behind it. The window is about 420 pixels wide.
+  aiWindow: {
+    // The title of the window. It matches `transport.action.ai`.
+    title: "AI",
+    // The label of the switch that starts and stops the server. The other texts call the switch
+    // "this", as in "turn this off".
+    enable: "Let AI tools connect to QuipClip",
+    // Below the switch while the server is off.
+    hint: "QuipClip starts a server that only this computer can reach. The server stays on after you close this window, until you turn this off or quit QuipClip.",
+    // The line below the switch. `busy` shows while the server starts, stops or changes its token and
+    // the window does not know which one it is.
+    status: {
+      loading: "Reading the status…",
+      off: "Off",
+      starting: "Starting…",
+      on: "On. AI tools can connect.",
+      busy: "Applying a change…",
+      stopping: "Stopping…",
+      unreadable: "QuipClip could not read the status. It will try again.",
+    },
+    // Why the server does not run. Each start gives the server a new address and a new token.
+    error: {
+      startFailed: "QuipClip could not start the server. Turn this on to try again.",
+      stopped:
+        "The server stopped unexpectedly. Turn this on again to start it with a new address and token.",
+    },
+    // An action that failed with no known cause.
+    failure: {
+      enable: "QuipClip could not turn on the server. Try again.",
+      disable:
+        "QuipClip could not turn off the server. Try again, or quit QuipClip to stop it.",
+      rotate: "QuipClip could not make a new token. Try again.",
+    },
+    // A copy that failed. `serverChanged`: the server started again or got a new token before the
+    // copy, and the clipboard is as it was. `tokenChanged`: the clipboard has a token that is not
+    // valid any more.
+    copyFailure: {
+      clipboard: "QuipClip could not copy to the clipboard. Try again.",
+      tokenUnavailable: "QuipClip could not read the token. Try again.",
+      serverChanged:
+        "The server or its token changed during the copy, so nothing was copied. Try again.",
+      tokenChanged:
+        "The token changed during the copy, so the copied text does not work. Copy it again.",
+    },
+    // The rows that show while the server runs. The token is a secret text that an AI tool sends with
+    // each request, and it never shows: dots stand in its place, and assistive technology reads
+    // `tokenHidden`. The buttons of the first two rows show `common.diagnostic.copy` and
+    // `regenerate`. `copyAddress`, `copyToken` and `regenerateToken` are their accessible names, so
+    // each one must contain the text that its button shows.
+    address: "Server address",
+    copyAddress: "Copy Server Address",
+    token: "Token",
+    tokenHidden: "Hidden",
+    copyToken: "Copy Token",
+    regenerate: "Regenerate",
+    regenerateToken: "Regenerate Token",
+    // The label of the menu that selects the AI tool, and its items. All items but the last are names
+    // of products. `generic` is for each other tool. JSON is the format of its configuration.
+    client: "AI tool",
+    clients: {
+      codex: "Codex",
+      claudeCode: "Claude Code",
+      geminiCli: "Gemini CLI",
+      cursor: "Cursor",
+      vsCode: "VS Code",
+      generic: "Generic JSON",
+    },
+    // Copies the text that the selected AI tool needs in its settings file.
+    copyConfig: "Copy Configuration",
+    // Where that text goes. {{file}} is a path, such as "~/.codex/config.toml". The quoted text in
+    // `vsCode` is the name of a command of VS Code.
+    location: {
+      file: "Add the configuration to {{file}}.",
+      vsCode:
+        "In VS Code, run “MCP: Open User Configuration” and add the configuration there.",
+      generic: "Add the configuration to the MCP settings of your AI tool.",
+    },
+    // The warning at the end of the window. `privacy` always shows, and `token` only while the server
+    // runs.
+    warning: {
+      privacy:
+        "An AI tool can send what it reads from QuipClip to its AI model, which can run on another computer.",
+      token:
+        "The copied configuration contains the token. Do not share it. The token stops working when you regenerate it, turn this off, or quit QuipClip.",
+    },
   },
   // The failures of Save Subtitles (ADR 085, ADR 011), in the Save Subtitles dialog and in the notice
   // of an export in the subtitle window (ADR 094). `title` is the first line. The keys below `details`

@@ -17,6 +17,9 @@ export const SETTINGS_WINDOW_LABEL = "settings";
 /** The label of the subtitle window, as `src-tauri/src/commands/subtitles_window.rs` names it. */
 export const SUBTITLES_WINDOW_LABEL = "subtitles";
 
+/** The label of the AI window, as `src-tauri/src/commands/ai_window.rs` names it. */
+export const AI_WINDOW_LABEL = "ai";
+
 /**
  * Returns the label of the current window, or null outside the Tauri shell, for example in a
  * plain browser or a test, where no window metadata exists.

@@ -1,5 +1,6 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
+import { AiWindowRoot } from "./components/ai/AiWindowRoot";
 import { SettingsWindowRoot } from "./components/settings/SettingsWindowRoot";
 import { SubtitlesWindowRoot } from "./components/subtitles/SubtitlesWindowRoot";
 import { themePreferenceStore } from "./features/settings/themePreference";
@@ -26,6 +27,7 @@ const WINDOW_ROOTS: Record<WindowRole, React.ComponentType> = {
   main: App,
   settings: SettingsWindowRoot,
   subtitles: SubtitlesWindowRoot,
+  ai: AiWindowRoot,
 };
 
 async function bootstrap(): Promise<void> {

@@ -2,6 +2,7 @@ use super::list::{SubtitleGroup, SubtitleRow, SubtitleVideo, MAX_TEXT_CHARS};
 use super::*;
 use serde_json::json;
 use std::cell::{Cell, RefCell};
+use std::time::Duration;
 
 // The list on the wire.
 

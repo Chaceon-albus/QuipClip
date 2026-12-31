@@ -8,6 +8,7 @@ pub mod ffmpeg;
 pub mod flv;
 pub mod fsutil;
 mod main_window;
+pub mod mcp;
 #[cfg(target_os = "macos")]
 mod menu;
 pub mod procutil;
@@ -37,6 +38,9 @@ pub(crate) const SETTINGS_WINDOW_LABEL: &str = commands::settings_window::SETTIN
 /// The label of the subtitle window, which Rust builds on request on macOS and on Windows (ADR 091,
 /// ADR 092). See `commands::subtitles_window`.
 pub(crate) const SUBTITLES_WINDOW_LABEL: &str = commands::subtitles_window::SUBTITLES_WINDOW_LABEL;
+
+/// The label of the AI window, which Rust builds on request. See `commands::ai_window`.
+pub(crate) const AI_WINDOW_LABEL: &str = commands::ai_window::AI_WINDOW_LABEL;
 
 /// How long an application exit waits for a running export to stop.
 ///
@@ -176,6 +180,8 @@ pub fn run() {
         .manage(commands::subtitles_window::requests::SubtitlesRequests::default())
         // The one save of subtitles that can run at a time (ADR 094).
         .manage(commands::subtitles::SaveSlot::default())
+        // The openings of the AI window. The setup hook below makes the MCP service that it shows.
+        .manage(commands::ai_window::AiWindowState::default())
         // The Settings window does not outlive the main window. A main window closes only
         // through `confirm_quit`, which ends the application, or with no frontend to cancel
         // the close, for example because its page never loaded. In the second case the
@@ -285,6 +291,10 @@ pub fn run() {
                 stop_loudness_jobs(window.app_handle());
                 stop_output_size_reads(window.app_handle());
                 stop_speech_recognition(window.app_handle());
+                // The MCP service and its window end with the main window. A close of the AI window
+                // alone leaves the service on.
+                stop_mcp_service(window.app_handle());
+                commands::ai_window::main_window_ended(window.app_handle());
                 if let Some(settings) = window
                     .app_handle()
                     .get_webview_window(SETTINGS_WINDOW_LABEL)
@@ -331,6 +341,12 @@ pub fn run() {
             .ok()
             .map(|directory| directory.join("recovery"));
         app.manage(Arc::new(recovery::Recovery::new(recovery_directory)));
+        // The MCP service, which is off until the user turns it on in the AI window. The task of
+        // its server shares it with the commands, so the managed value is the `Arc`.
+        let windows = app.handle().clone();
+        app.manage(Arc::new(mcp::McpService::new(move || {
+            commands::mcp::announce_change(&windows);
+        })));
         // No configuration file creates the main window. This hook builds it at the size that
         // lets a 16:9 picture fill the preview on this screen (ADR 081), and on macOS with the
         // position of the window buttons that centres them on this macOS version (ADR 020).
@@ -408,7 +424,13 @@ pub fn run() {
             commands::subtitles_window::ask_main_window,
             commands::subtitles_window::take_subtitles_request,
             commands::subtitles_window::answer_subtitles_request,
-            commands::subtitles_window::close_subtitles_window
+            commands::subtitles_window::close_subtitles_window,
+            commands::ai_window::open_ai_window,
+            commands::ai_window::close_ai_window,
+            commands::mcp::read_mcp_status,
+            commands::mcp::set_mcp_enabled,
+            commands::mcp::rotate_mcp_token,
+            commands::mcp::read_mcp_token
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -455,6 +477,7 @@ pub fn run() {
             stop_loudness_jobs(handle);
             stop_output_size_reads(handle);
             stop_speech_recognition(handle);
+            stop_mcp_service(handle);
             stop_ffmpeg_install(handle);
             stop_speech_model_install(handle);
             stop_apple_speech_probe(handle);
@@ -470,6 +493,7 @@ pub fn run() {
             stop_loudness_jobs(handle);
             stop_output_size_reads(handle);
             stop_speech_recognition(handle);
+            stop_mcp_service(handle);
             stop_ffmpeg_install(handle);
             stop_speech_model_install(handle);
             stop_apple_speech_probe(handle);
@@ -549,6 +573,14 @@ fn stop_output_size_reads(handle: &tauri::AppHandle) {
 fn stop_speech_recognition(handle: &tauri::AppHandle) {
     if let Some(jobs) = handle.try_state::<Arc<speech::recognition::registry::RecognitionJobs>>() {
         jobs.close_for_exit();
+    }
+}
+
+/// End the access to the MCP service and refuse a later start. The service writes nothing, so the
+/// exit does not wait for its connections, which the system closes with the process at the latest.
+fn stop_mcp_service(handle: &tauri::AppHandle) {
+    if let Some(service) = handle.try_state::<Arc<mcp::McpService>>() {
+        service.close_for_exit();
     }
 }
 
@@ -1330,6 +1362,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_ai_window_has_a_capability_of_its_own_and_no_configuration() {
+        // As for the Settings window: Rust builds it on request, and its permissions are its own.
+        for label in [
+            MAIN_WINDOW_LABEL,
+            SETTINGS_WINDOW_LABEL,
+            SUBTITLES_WINDOW_LABEL,
+        ] {
+            assert_ne!(AI_WINDOW_LABEL, label);
+        }
+        for source in CONFIGURATIONS {
+            assert!(!configured_labels(source)
+                .iter()
+                .any(|label| label == AI_WINDOW_LABEL));
+        }
+        assert_eq!(
+            capability_windows(include_str!("../capabilities/ai.json")),
+            serde_json::json!([AI_WINDOW_LABEL])
+        );
+    }
+
     /// The `permissions` of a capability file.
     fn capability_permissions(source: &str) -> Vec<String> {
         let capability: serde_json::Value =
@@ -1456,6 +1509,10 @@ mod tests {
         // (`features/speech/subtitlesWindow/client.ts`, ADR 094). No other window holds them.
         "take_subtitles_request",
         "answer_subtitles_request",
+        // The open of the AI window, which no other window holds, and the status of the MCP
+        // service. The main window cannot turn the service on and cannot read its token.
+        "open_ai_window",
+        "read_mcp_status",
     ];
 
     /// The commands that the page of the Settings window calls: the settings file, its
@@ -1514,6 +1571,16 @@ mod tests {
         "close_subtitles_window",
     ];
 
+    /// The commands that the page of the AI window calls: the status, the switch and the token of
+    /// the MCP service, and its own close. Only this window can give a program access to QuipClip.
+    const AI_WINDOW_COMMANDS: &[&str] = &[
+        "read_mcp_status",
+        "set_mcp_enabled",
+        "rotate_mcp_token",
+        "read_mcp_token",
+        "close_ai_window",
+    ];
+
     /// Registered commands that no window may call, because no frontend code calls them. None
     /// exists now: ADR 072 gave `load_project` and `save_project` to the main window.
     const UNGRANTED_COMMANDS: &[&str] = &[];
@@ -1539,6 +1606,7 @@ mod tests {
             .iter()
             .chain(SETTINGS_WINDOW_COMMANDS)
             .chain(SUBTITLES_WINDOW_COMMANDS)
+            .chain(AI_WINDOW_COMMANDS)
             .chain(UNGRANTED_COMMANDS)
             .map(|command| (*command).to_owned())
             .collect();
@@ -1551,6 +1619,7 @@ mod tests {
             assert!(!MAIN_WINDOW_COMMANDS.contains(command), "{command}");
             assert!(!SETTINGS_WINDOW_COMMANDS.contains(command), "{command}");
             assert!(!SUBTITLES_WINDOW_COMMANDS.contains(command), "{command}");
+            assert!(!AI_WINDOW_COMMANDS.contains(command), "{command}");
         }
         // Only the main window reads and writes a project file (ADR 072), only the main window
         // has the recovery (ADR 073) and its autosave entries (ADR 089), and only the main window
@@ -1584,6 +1653,14 @@ mod tests {
             let shared = *command == "save_subtitles";
             assert_eq!(MAIN_WINDOW_COMMANDS.contains(command), shared, "{command}");
             assert!(!SETTINGS_WINDOW_COMMANDS.contains(command), "{command}");
+        }
+        // The commands of the AI window belong to it alone, but for the status, which the main
+        // window has too. No other window can turn the MCP service on or read its token.
+        for command in AI_WINDOW_COMMANDS {
+            let shared = *command == "read_mcp_status";
+            assert_eq!(MAIN_WINDOW_COMMANDS.contains(command), shared, "{command}");
+            assert!(!SETTINGS_WINDOW_COMMANDS.contains(command), "{command}");
+            assert!(!SUBTITLES_WINDOW_COMMANDS.contains(command), "{command}");
         }
     }
 
@@ -1683,6 +1760,29 @@ mod tests {
         );
         assert_eq!(
             capability_permissions(include_str!("../capabilities/subtitles.json")),
+            expected
+        );
+    }
+
+    #[test]
+    fn the_ai_window_holds_only_the_permissions_that_its_page_uses() {
+        // The listeners, the localized title, the theme of the system title bar, the show and the
+        // focus after the first render, and its commands. It holds no `core:default`, no destroy
+        // and no emit, for the reasons of the Settings window.
+        let mut expected: Vec<String> = [
+            "core:event:allow-listen",
+            "core:event:allow-unlisten",
+            "core:window:allow-set-title",
+            "core:window:allow-set-theme",
+            "core:window:allow-show",
+            "core:window:allow-set-focus",
+        ]
+        .iter()
+        .map(|permission| (*permission).to_owned())
+        .collect();
+        expected.extend(AI_WINDOW_COMMANDS.iter().map(|command| allow(command)));
+        assert_eq!(
+            capability_permissions(include_str!("../capabilities/ai.json")),
             expected
         );
     }

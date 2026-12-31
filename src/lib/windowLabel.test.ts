@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  AI_WINDOW_LABEL,
   MAIN_WINDOW_LABEL,
   SETTINGS_WINDOW_LABEL,
   SUBTITLES_WINDOW_LABEL,
@@ -71,7 +72,7 @@ function readRustLabel(file: string, name: string): string | null {
 }
 
 describe("the window labels", () => {
-  it("are the labels that Rust gives the three windows", () => {
+  it("are the labels that Rust gives the four windows", () => {
     // A rename on one side only makes every payload of the other window look like its own,
     // or its own look foreign.
     expect(readRustLabel("lib.rs", "MAIN_WINDOW_LABEL")).toBe(MAIN_WINDOW_LABEL);
@@ -81,8 +82,16 @@ describe("the window labels", () => {
     expect(
       readRustLabel("commands/subtitles_window.rs", "SUBTITLES_WINDOW_LABEL"),
     ).toBe(SUBTITLES_WINDOW_LABEL);
+    expect(readRustLabel("commands/ai_window.rs", "AI_WINDOW_LABEL")).toBe(
+      AI_WINDOW_LABEL,
+    );
     expect(
-      new Set([MAIN_WINDOW_LABEL, SETTINGS_WINDOW_LABEL, SUBTITLES_WINDOW_LABEL]).size,
-    ).toBe(3);
+      new Set([
+        MAIN_WINDOW_LABEL,
+        SETTINGS_WINDOW_LABEL,
+        SUBTITLES_WINDOW_LABEL,
+        AI_WINDOW_LABEL,
+      ]).size,
+    ).toBe(4);
   });
 });

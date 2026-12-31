@@ -137,6 +137,26 @@ describe("Backend command parity", () => {
     expect(readRustRegisteredCommands()).toEqual(expect.arrayContaining(commands));
   });
 
+  it("names the six commands of the AI window and of its server", () => {
+    const commands = [
+      BACKEND_COMMANDS.OPEN_AI_WINDOW,
+      BACKEND_COMMANDS.CLOSE_AI_WINDOW,
+      BACKEND_COMMANDS.READ_MCP_STATUS,
+      BACKEND_COMMANDS.SET_MCP_ENABLED,
+      BACKEND_COMMANDS.ROTATE_MCP_TOKEN,
+      BACKEND_COMMANDS.READ_MCP_TOKEN,
+    ];
+    expect(commands).toEqual([
+      "open_ai_window",
+      "close_ai_window",
+      "read_mcp_status",
+      "set_mcp_enabled",
+      "rotate_mcp_token",
+      "read_mcp_token",
+    ]);
+    expect(readRustRegisteredCommands()).toEqual(expect.arrayContaining(commands));
+  });
+
   it("names the four commands of the speech model (ADR 085)", () => {
     expect(BACKEND_COMMANDS.SPEECH_MODEL_OFFER).toBe("speech_model_offer");
     expect(BACKEND_COMMANDS.START_SPEECH_MODEL_INSTALL).toBe(
@@ -251,6 +271,14 @@ describe("Backend event parity", () => {
     );
     expect(readRustEventConstant(file, "REQUEST_EVENT")).toBe(
       BACKEND_EVENTS.SUBTITLES_WINDOW_REQUEST,
+    );
+  });
+
+  it("names the event of the MCP server exactly as the Rust constant does", () => {
+    // A rename on one side only leaves the AI button without its dot after the server started, and
+    // the AI window on a server that stopped.
+    expect(readRustEventConstant("commands/mcp.rs", "MCP_CHANGED_EVENT")).toBe(
+      BACKEND_EVENTS.MCP_CHANGED,
     );
   });
 

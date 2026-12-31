@@ -137,6 +137,7 @@ document summarizes them and shows how the parts fit together.
 | [`112-read-the-source-of-a-recognition-once.md`](../.agents/decisions/112-read-the-source-of-a-recognition-once.md)                                                     | A recognition copies the audio of a video once, and makes the envelope from the copy       |
 | [`113-load-agent-instructions-by-task.md`](../.agents/decisions/113-load-agent-instructions-by-task.md)                                                                 | Load agent instructions by task and select local checks by impact                          |
 | [`114-fix-the-chunk-warning-threshold.md`](../.agents/decisions/114-fix-the-chunk-warning-threshold.md)                                                                 | A fixed Vite warning threshold of 4096 kB                                                  |
+| [`115-connect-ai-tools-to-the-running-editor.md`](../.agents/decisions/115-connect-ai-tools-to-the-running-editor.md)                                                   | An AI window controls the local MCP server in the running editor                           |
 
 ## Shape
 
@@ -184,6 +185,17 @@ window smaller, but not narrower than that bar, which is also the minimum width.
 `src-tauri/src/main_window.rs` computes the size from the fixed heights of the shell and a
 measured width of the transport bar. A frontend test compares the heights with their sources.
 See ADR 081, ADR 082 and ADR 084.
+
+## AI tools
+
+The AI button after the volume slider opens a separate window (ADR 115). The
+window controls a local Model Context Protocol (MCP) server in Rust. The
+server uses Streamable HTTP on the loopback interface. Each instance starts
+with its server off. When the user enables the server, the operating system
+assigns a free port and QuipClip generates a new bearer token.
+Only the AI window can read this token. The main window reads the status.
+Closing the AI window leaves the server running until the user stops it
+or exits QuipClip.
 
 ## Localization
 

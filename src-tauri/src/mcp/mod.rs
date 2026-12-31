@@ -1,0 +1,33 @@
+//! The MCP service: with it, a program on this computer, such as an AI client, can talk to QuipClip
+//! through the Model Context Protocol.
+//!
+//! The service is off when QuipClip starts. The user turns it on in the AI window, for this run of
+//! the application only, and nothing on the disk remembers that. A close of the AI window leaves the
+//! service on. It ends with the main window and with the application.
+//!
+//! # Access
+//!
+//! The service listens on the loopback interface alone. That does not keep other programs of this
+//! computer or a web page in a browser away, so each request needs a random token, and a request
+//! with another `Host` or with an `Origin` is refused (`http`). Each start and each rotation makes a
+//! new token and ends the access of the old one (`access`). The token goes to the AI window alone,
+//! and never into a status, an event, an error or the log.
+//!
+//! # The parts
+//!
+//! - `service`: the start, the stop, the rotation and the status.
+//! - `http`: the server, its limits and the checks of a request.
+//! - `access`: the token, and the end of what it opens.
+//! - `tools`: what a client can call.
+//!
+//! The commands for the windows are in `commands::mcp`.
+
+mod access;
+mod http;
+mod service;
+mod tools;
+
+#[cfg(test)]
+mod tests;
+
+pub use service::{McpError, McpErrorCode, McpService, McpStatus};

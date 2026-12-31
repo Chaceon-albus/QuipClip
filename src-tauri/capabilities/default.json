@@ -60,6 +60,8 @@
     "allow-update-subtitles-window",
     "allow-set-current-subtitle",
     "allow-take-subtitles-request",
-    "allow-answer-subtitles-request"
+    "allow-answer-subtitles-request",
+    "allow-open-ai-window",
+    "allow-read-mcp-status"
   ]
 }

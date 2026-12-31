@@ -319,6 +319,7 @@ mod tests {
     fn only_the_main_window_colours_its_border() {
         assert!(colours_its_border(crate::MAIN_WINDOW_LABEL));
         assert!(!colours_its_border(crate::SETTINGS_WINDOW_LABEL));
+        assert!(!colours_its_border(crate::AI_WINDOW_LABEL));
         assert!(!colours_its_border(""));
     }
 }

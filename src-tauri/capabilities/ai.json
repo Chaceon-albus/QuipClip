@@ -1,0 +1,19 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "ai",
+  "description": "Capability for the AI window: its event listeners, title, theme, first show and focus, the status, the switch and the token of the MCP service, and its own close",
+  "windows": ["ai"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-set-title",
+    "core:window:allow-set-theme",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
+    "allow-read-mcp-status",
+    "allow-set-mcp-enabled",
+    "allow-rotate-mcp-token",
+    "allow-read-mcp-token",
+    "allow-close-ai-window"
+  ]
+}

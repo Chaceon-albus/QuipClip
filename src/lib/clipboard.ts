@@ -17,15 +17,32 @@ export interface ClipboardWriter {
   writeText: (text: string) => Promise<void>;
 }
 
+/** The part of the `Clipboard` interface that `copyTextWhenReady` uses. */
+export interface ClipboardItemWriter extends ClipboardWriter {
+  write?: (items: ClipboardItem[]) => Promise<void>;
+}
+
+/** Makes a clipboard item whose content is not ready yet. */
+export type CreateClipboardItem = (
+  content: Record<string, Promise<Blob>>,
+) => ClipboardItem;
+
 /**
  * Returns the clipboard of the web view, or null when it has none. `navigator.clipboard` is
  * absent outside a secure context, although its type says that it is always present.
  */
-function defaultClipboard(): ClipboardWriter | null {
+function defaultClipboard(): ClipboardItemWriter | null {
   if (typeof navigator === "undefined") {
     return null;
   }
-  return (navigator as { clipboard?: ClipboardWriter }).clipboard ?? null;
+  return (navigator as { clipboard?: ClipboardItemWriter }).clipboard ?? null;
+}
+
+/** Returns the constructor of the clipboard items of the web view, or null when it has none. */
+function defaultCreateItem(): CreateClipboardItem | null {
+  return typeof ClipboardItem === "undefined"
+    ? null
+    : (content) => new ClipboardItem(content);
 }
 
 /**
@@ -45,6 +62,38 @@ export async function copyText(
   try {
     await clipboard.writeText(text);
     return "copied";
+  } catch {
+    return "failed";
+  }
+}
+
+/**
+ * Copies a text that a command still reads, such as a secret that the page does not keep.
+ *
+ * Call it in the click handler, before any `await`. WebKit accepts a write only during the click, and
+ * a wait for the text would end that time. So the write starts at once with an item that holds the
+ * promise of the text. A web view without such items gets the text when it is ready (`copyText`).
+ *
+ * Answers `"failed"` when `text` rejects, and nothing is then written.
+ */
+export async function copyTextWhenReady(
+  text: Promise<string>,
+  clipboard: ClipboardItemWriter | null = defaultClipboard(),
+  createItem: CreateClipboardItem | null = defaultCreateItem(),
+): Promise<CopyOutcome> {
+  if (typeof clipboard?.write === "function" && createItem !== null) {
+    const content = text.then((value) => new Blob([value], { type: "text/plain" }));
+    // The web view can refuse the item before it waits for the content.
+    content.catch(() => {});
+    try {
+      await clipboard.write([createItem({ "text/plain": content })]);
+      return "copied";
+    } catch {
+      // The second way below still can work.
+    }
+  }
+  try {
+    return await copyText(await text, clipboard);
   } catch {
     return "failed";
   }

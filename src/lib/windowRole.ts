@@ -1,25 +1,27 @@
 /**
  * Which view this page renders.
  *
- * The main window, the Settings window and the subtitle window (ADR 091) load the same page from
- * the same entry chunk (ADR 032). `main.tsx` reads the role once, before the first render, and
- * renders the view of that role.
+ * The main window, the Settings window, the subtitle window (ADR 091) and the AI window load the
+ * same page from the same entry chunk (ADR 032). `main.tsx` reads the role once, before the first
+ * render, and renders the view of that role.
  */
 
 import {
+  AI_WINDOW_LABEL,
   SETTINGS_WINDOW_LABEL,
   SUBTITLES_WINDOW_LABEL,
   getCurrentWindowLabel,
 } from "./windowLabel";
 
 /** The view of one window. */
-export type WindowRole = "main" | "settings" | "subtitles";
+export type WindowRole = "main" | "settings" | "subtitles" | "ai";
 
 /**
- * The role of a window label. Only the label of the Settings window gives the Settings view, and
- * only the label of the subtitle window gives the list of subtitles. Every other label, and no
- * label at all, gives the editor: a page outside the Tauri shell, a development server in a
- * browser, and a later window with a label of its own all open the view that existed first.
+ * The role of a window label. Only the label of the Settings window gives the Settings view, only
+ * the label of the subtitle window gives the list of subtitles, and only the label of the AI window
+ * gives the connection for AI tools. Every other label, and no label at all, gives the editor: a
+ * page outside the Tauri shell, a development server in a browser, and a later window with a label
+ * of its own all open the view that existed first.
  */
 export function resolveWindowRole(label: string | null): WindowRole {
   switch (label) {
@@ -27,6 +29,8 @@ export function resolveWindowRole(label: string | null): WindowRole {
       return "settings";
     case SUBTITLES_WINDOW_LABEL:
       return "subtitles";
+    case AI_WINDOW_LABEL:
+      return "ai";
     default:
       return "main";
   }

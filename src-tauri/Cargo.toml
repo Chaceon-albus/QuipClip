@@ -60,16 +60,37 @@ percent-encoding = "2"
 # time. So on macOS and Windows, only this crate builds `sha2` 0.10 and its dependencies.
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy"] }
 sha2 = "0.10"
-tokio = { version = "1", default-features = false, features = ["sync"] }
+tokio = { version = "1", default-features = false, features = ["macros", "net", "rt", "sync", "time"] }
 zip = { version = "9.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-# The code does not use `hyper-util`. `reqwest` reads the proxy of the system through it. On
+# The MCP service below connects hyper to tokio with the two features of `hyper-util`. The exact
+# version is for `reqwest`, which reads the proxy of the system through hyper-util. On
 # Windows, hyper-util 0.1.22 reads a proxy setting with one entry for each protocol, such as
 # `http=proxy:8080;https=proxy:8080`, as an HTTPS connection to the proxy for HTTPS addresses.
 # Such a proxy expects plain HTTP, so the TLS handshake fails and the download stops. When no
 # HTTPS_PROXY variable is set, 0.1.21 cannot parse that value, so it uses ALL_PROXY or connects
 # directly, as QuipClip 0.2.2 does. This exact version holds 0.1.21 until a release corrects the
 # parser. reqwest already depends on hyper-util, so this line adds no second copy of it.
-hyper-util = { version = "=0.1.21", default-features = false }
+hyper-util = { version = "=0.1.21", default-features = false, features = ["service", "tokio"] }
+
+# The MCP service (`src/mcp`). `rmcp` is the official SDK of the protocol. It has no default
+# features here: `server` and `macros` give the tools, and the transport feature gives Streamable
+# HTTP. The service needs no client, no OAuth and no child process. `axum` routes the one path and
+# runs the check of the token in front of it. Its own server has no limit for the time of a request
+# head and for the number of connections, so the service drives `hyper` itself, and `axum` needs no
+# default feature. `tokio` above also gives the listener, the tasks and the timers. `tokio-util`
+# gives the signal that ends an access, the type that `rmcp` takes. `getrandom` reads the random
+# source of the system for the token, and `sha2` above compares it. The lock file already had
+# `hyper`, `tokio-util` and `getrandom` 0.3 for tauri and reqwest, so only `rmcp`, `axum` and their
+# dependencies are new.
+rmcp = { version = "3.17.1", default-features = false, features = [
+    "macros",
+    "server",
+    "transport-streamable-http-server",
+] }
+axum = { version = "0.8", default-features = false }
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+tokio-util = { version = "0.7", default-features = false }
+getrandom = "0.3"
 
 # The meter of ITU-R BS.1770-4 that measures the integrated loudness and the true peak of the audio
 # of an export (ADR 061). A meter in Rust gives the same values with each build of FFmpeg that a
@@ -141,3 +162,5 @@ transcribe-cpp-sys = { version = "=0.6.0", default-features = false, features = 
 # parser of the handler of Tauri that it replaces (ADR 075). tauri already builds `http-range`
 # 0.1, so the lock file gains no package.
 http-range = "0.1"
+# The tests of the MCP service write to a plain connection, to send a request slowly.
+tokio = { version = "1", default-features = false, features = ["io-util"] }
