@@ -10,6 +10,9 @@
 //! segment. So the value of `progress` is never after the start of the first segment that waits,
 //! and it never goes back.
 //!
+//! The model can write [`SILENCE_MARKER`] in a text. The queue removes it, so a segment with only
+//! markers has no text.
+//!
 //! Nothing here calls transcribe.cpp, so the tests run with a [`Transcribe`] of their own.
 
 use std::collections::VecDeque;
@@ -30,6 +33,9 @@ use super::SAMPLE_RATE;
 /// segment also gets a line after its own line, and the last line before `finished` is at the end
 /// of the audio. A segment that is open or waits holds the finished audio at its padded start.
 const PROGRESS_STEP: u64 = SAMPLE_RATE;
+
+/// What Fun-ASR-Nano writes for silence. transcribe.cpp leaves it in the text.
+const SILENCE_MARKER: &str = "/sil";
 
 /// Recognizes segments. The recognizer of each platform is one.
 pub(super) trait Transcribe {
@@ -109,6 +115,7 @@ impl SegmentQueue {
             let Some(WaitingSegment { segment, .. }) = self.waiting.pop_front() else {
                 break;
             };
+            let text = without_silence_markers(&text);
             let text = text.trim();
             if !text.is_empty() {
                 output.segment(segment.start, segment.end, text)?;
@@ -157,6 +164,22 @@ impl SegmentQueue {
         self.written = Some(samples);
         Ok(())
     }
+}
+
+/// `text` with a space in place of each [`SILENCE_MARKER`], as FunASR does, so that the words on
+/// its two sides stay apart. Rule 1 of the cues then removes the spaces that are too many.
+///
+/// Before an ASCII letter it is the start of a word, such as `/silver`, and stays. A CJK character
+/// or a digit can follow a marker with no space between them.
+fn without_silence_markers(text: &str) -> String {
+    let mut pieces = text.split(SILENCE_MARKER);
+    let mut cleaned = pieces.next().unwrap_or_default().to_owned();
+    for piece in pieces {
+        let in_word = piece.starts_with(|next: char| next.is_ascii_alphabetic());
+        cleaned.push_str(if in_word { SILENCE_MARKER } else { " " });
+        cleaned.push_str(piece);
+    }
+    cleaned
 }
 
 #[cfg(test)]
@@ -397,6 +420,78 @@ mod tests {
             .recognize_the_rest(&mut Texts::new(8), 6 * SECOND, &mut output)
             .expect("the batch works");
         assert_eq!(lines(&bytes), ["p4", "s4-6 text 1", "p6"]);
+    }
+
+    /// Gives `texts` to the segments in their order, as the model wrote them.
+    struct RawTexts {
+        largest: usize,
+        texts: Vec<&'static str>,
+    }
+
+    impl Transcribe for RawTexts {
+        fn largest_batch(&self) -> usize {
+            self.largest
+        }
+
+        fn transcribe(&mut self, audio: &[&[f32]]) -> Result<Vec<String>, Failure> {
+            let texts = self.texts.drain(..audio.len());
+            Ok(texts.map(str::to_owned).collect())
+        }
+    }
+
+    #[test]
+    fn a_segment_with_only_silence_markers_gives_only_progress() {
+        for largest in [1, 16] {
+            let mut queue = SegmentQueue::default();
+            let mut transcriber = RawTexts {
+                largest,
+                texts: vec![
+                    "before",
+                    "/sil",
+                    " /sil /sil\n",
+                    "/sil/sil",
+                    "/sil你好/sil世界 /sil",
+                ],
+            };
+            let mut bytes = Vec::new();
+            let mut output = Output::new(&mut bytes);
+            push(&mut queue, 1..6);
+            queue
+                .recognize_full_batches(&mut transcriber, 19 * SECOND, &mut output)
+                .expect("the batches work");
+            queue
+                .recognize_the_rest(&mut transcriber, 19 * SECOND, &mut output)
+                .expect("the batch works");
+            assert_eq!(
+                lines(&bytes),
+                [
+                    "s4-6 before",
+                    "p7",
+                    "p10",
+                    "p13",
+                    "p16",
+                    "s16-18 你好 世界",
+                    "p19"
+                ],
+                "batches of {largest}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_silence_marker_becomes_a_space_and_other_text_stays() {
+        for (raw, cleaned) in [
+            ("one/sil two", "one  two"),
+            ("one/sil/sil2", "one  2"),
+            ("你好/sil世界", "你好 世界"),
+            ("你好/sil。", "你好 。"),
+            ("/sil/silver/sil", " /silver "),
+        ] {
+            assert_eq!(without_silence_markers(raw), cleaned, "{raw:?}");
+        }
+        for text in ["", "你好，  世界。", "a silver/silk and/or sil / 1/2"] {
+            assert_eq!(without_silence_markers(text), text);
+        }
     }
 
     #[test]
