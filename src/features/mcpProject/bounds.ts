@@ -1,6 +1,10 @@
 /** The limits of the lists, the texts and the numbers of a result. */
 
+import type { Rational } from "@/types/project";
 import type { McpList, McpPageRequest } from "./types";
+
+/** `value` with its two known fields only. */
+export const copyRational = ({ n, d }: Rational): Rational => ({ n, d });
 
 /** The part of `all` that `page` names. `toItem` gets the place in the whole list. */
 export function pageOf<T, Item>(

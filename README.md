@@ -490,15 +490,31 @@ a phrase in the subtitles or compare the audio levels around a cut.
 | `get_project`     | Clips, media information, segments, selection and playback position |
 | `read_transcript` | Existing subtitles for a clip, optionally filtered by text          |
 | `get_waveform`    | Peak and RMS levels from a waveform that is already available       |
+| `get_frame`       | A JPEG picture at or after `atMs`                                   |
+| `sample_frames`   | Up to six smaller JPEG pictures in the order given by `timesMs`     |
+| `read_audio`      | Up to 15 seconds of mono WAV audio from the selected audio stream   |
 
-After pairing, call `get_project` first. Use the returned `projectId`,
-`revision` and clip ID for subtitle and waveform requests. After an edit, call
-`get_project` again to get the new revision.
+After pairing, call `get_project` first. For reads of a clip, use the
+returned `projectId` and `revision`. Use the `id` of the clip as
+`clipId`. After an edit, call `get_project` again to get the new revision.
 
-Subtitle and waveform requests can cover the whole source, including
-parts outside the marked segments. Times are in milliseconds from the
-`startPts` of the media. For video, this is the first video frame.
-The tools do not start transcription or waveform generation.
+**Share pictures and sound.** The last three tools are off by default.
+In **AI**, turn on **Let AI tools read pictures and audio** before you
+start the server. This applies to every client of this server, including direct
+HTTP clients. Check for `mediaRead` in `get_status`. QuipClip uses
+external FFmpeg. For `read_audio`, use FFmpeg 7.1 or later. Your client
+must support the returned images or audio.
+
+These reads, like subtitles and waveforms, can cover the whole source,
+including parts outside the marked segments. Times are in milliseconds
+from the `startPts` of the media. For video, this is the first video
+frame. To hear the first three seconds, use `read_audio` with `startMs`
+set to 0 and `durationMs` set to 3000. These reads leave the playhead
+in place and do not start transcription or waveform generation.
+
+Near the end of a clip, there may be no frame at or after your time.
+Try an earlier time. A request near the end of a large FLV recording
+can time out while QuipClip checks for changes after a reconnect.
 
 Each editor accepts up to eight paired connections. Closing the AI
 window or letting a code expire leaves connections open. Disconnect

@@ -17,6 +17,10 @@
 //! when the main window names none. A rotation keeps that project. Another project needs another
 //! start.
 //!
+//! The pictures and the sound of the project are not part of that access unless the user allows them
+//! at the start. The choice is for all clients, a rotation keeps it, and nothing on the disk
+//! remembers it. A client gets them as data in an answer and never learns the path of a file.
+//!
 //! A client can also pair with a code that the user gives it (`pairing`). It then gets a token of its
 //! own, with the same rights and for the same project. Each stop and each rotation ends the tokens of
 //! the paired clients too.
@@ -31,13 +35,17 @@
 //! - `bridge`: the program that an AI client starts, which pairs and passes the calls on.
 //! - `tools`: what a client can call.
 //! - `project`: the reads of the project, which the page of the main window takes and answers.
+//! - `media`: the limits of the decoder, and its files in the result of a tool.
+//! - `decode`: the decoder, which makes pictures and sound with FFmpeg.
 //!
 //! The commands for the windows are in `commands::mcp`.
 
 mod access;
 pub mod bridge;
+mod decode;
 mod http;
 mod local;
+mod media;
 mod pairing;
 mod project;
 mod service;

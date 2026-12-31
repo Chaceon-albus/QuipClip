@@ -17,7 +17,7 @@ import type { VirtualClip, VirtualTimeline } from "@/features/timeline/virtualTi
 import { WAVEFORM_BUCKET_RATE } from "@/features/waveform/types";
 import { elapsedGridIndex, MILLISECONDS_TIMECODE_DISPLAY } from "@/lib/timecode";
 import type { EditPoint, Rational } from "@/types/project";
-import { boundedText, nextOffsetOf, pageOf, safeNumber } from "./bounds";
+import { boundedText, copyRational, nextOffsetOf, pageOf, safeNumber } from "./bounds";
 import { envelopeOf, sourceAudioOf, type McpProjectStores } from "./stores";
 import {
   MCP_MAX_PAGE_ITEMS,
@@ -32,8 +32,6 @@ import {
   type McpSegment,
   type McpVideoStream,
 } from "./types";
-
-const copyRational = ({ n, d }: Rational): Rational => ({ n, d });
 
 const copyRate = (rate: Rational | null): Rational | null =>
   rate === null ? null : copyRational(rate);

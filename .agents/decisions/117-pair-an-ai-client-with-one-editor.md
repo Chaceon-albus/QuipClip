@@ -4,6 +4,7 @@
 - Date: 2026-12-30
 - Deciders: capric98
 - Amends: ADR 038, ADR 115, ADR 116
+- Amended by: ADR 118
 
 ## Context
 
@@ -62,3 +63,6 @@ Connections belong to the bridge process. Clients that share a bridge
 between chats can use the same connections in those chats. A new bridge
 needs a new code. To share another project, restart the server and use
 a new code. Only direct HTTP clients need a new configuration.
+
+Under ADR 118, the user can also let clients read pictures and sound.
+The same choice applies to each connection of this server.

@@ -20,7 +20,7 @@ pub mod time;
 #[cfg(target_os = "macos")]
 mod traffic_lights;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
@@ -84,6 +84,8 @@ static EXIT_WAIT: ExitWait = ExitWait::new();
 /// export, and the Export Frame command (ADR 069).
 struct ExitWait {
     deadline: OnceLock<Instant>,
+    /// The milliseconds that [`Self::spend`] takes from the budget.
+    spent: AtomicU64,
     reported: AtomicBool,
     frame_reported: AtomicBool,
 }
@@ -92,15 +94,32 @@ impl ExitWait {
     const fn new() -> Self {
         Self {
             deadline: OnceLock::new(),
+            spent: AtomicU64::new(0),
             reported: AtomicBool::new(false),
             frame_reported: AtomicBool::new(false),
         }
     }
 
-    /// The deadline of the exit. The first call sets it to `now + budget`, and every later
-    /// call returns that same deadline, so a later wait gets only what remains of the budget.
+    /// Runs a stop that can wait before the deadline is set, and takes its time from the budget.
+    ///
+    /// This does not set the deadline, because the close of the main window runs such a stop too. The
+    /// exit follows that close, but a window that fails to close can hold it back for any time. A
+    /// deadline from the close could then have passed, and the exit would not wait for the export.
+    fn spend(&self, stop: impl FnOnce()) {
+        let started = Instant::now();
+        stop();
+        let spent = started.elapsed().as_millis() as u64;
+        self.spent.fetch_add(spent, Ordering::SeqCst);
+    }
+
+    /// The deadline of the exit. The first call sets it to `now + budget`, less the time of
+    /// [`Self::spend`], and every later call returns that same deadline, so a later wait gets only
+    /// what remains of the budget.
     fn deadline(&self, now: Instant, budget: Duration) -> Instant {
-        *self.deadline.get_or_init(|| now + budget)
+        *self.deadline.get_or_init(|| {
+            let spent = Duration::from_millis(self.spent.load(Ordering::SeqCst));
+            now + budget.saturating_sub(spent)
+        })
     }
 
     /// The deadline of the wait for the start of a child process: [`Self::deadline`], but at least
@@ -500,7 +519,8 @@ pub fn run() {
         // After an `ExitRequested` that was not prevented, the export was already asked to
         // stop and the deadline is already set, so this call waits only for what remains of
         // the budget. An exit that passes through both handlers waits at most
-        // `EXIT_CANCEL_BUDGET` in total. On Windows, the last step can add `EXIT_START_WAIT`.
+        // `EXIT_CANCEL_BUDGET` in total, with the wait of the first `stop_mcp_service`. On
+        // Windows, the last step can add `EXIT_START_WAIT`.
         tauri::RunEvent::Exit => {
             stop_preview_windows(handle);
             stop_waveform_jobs(handle);
@@ -592,9 +612,13 @@ fn stop_speech_recognition(handle: &tauri::AppHandle) {
 
 /// End the access to the MCP service and refuse a later start. The service writes nothing, so the
 /// exit does not wait for its connections, which the system closes with the process at the latest.
+///
+/// The first call can wait for a short time for a start of the decoder that is under way, so that its
+/// process gets the kill. That time comes out of [`EXIT_CANCEL_BUDGET`], also when the close of the
+/// main window makes the call. A later call does not wait.
 fn stop_mcp_service(handle: &tauri::AppHandle) {
     if let Some(service) = handle.try_state::<Arc<mcp::McpService>>() {
-        service.close_for_exit();
+        EXIT_WAIT.spend(|| service.close_for_exit());
     }
 }
 
@@ -685,8 +709,8 @@ fn page_floor() -> u64 {
 /// slot there.
 ///
 /// Every call shares the deadline of [`EXIT_WAIT`], which the first call sets to
-/// `EXIT_CANCEL_BUDGET` from then. A second call therefore returns at once when the slot is
-/// free, and otherwise waits only for what remains.
+/// `EXIT_CANCEL_BUDGET` from then, less the time that [`stop_mcp_service`] took. A second call
+/// therefore returns at once when the slot is free, and otherwise waits only for what remains.
 fn stop_export_before_exit(handle: &tauri::AppHandle) {
     // ADR 069: the Export Frame command is asked to stop first, so it stops while the wait for
     // the export runs, and then its own wait takes what remains of the same deadline.
@@ -773,7 +797,7 @@ fn stop_frame_export_within_deadline(
 
 /// Asks a running export to stop, and waits until the shared deadline of `wait`.
 ///
-/// The first call sets the deadline to `now + budget`. A later call waits only for what
+/// The first call sets the deadline ([`ExitWait::deadline`]). A later call waits only for what
 /// remains of it. Returns true when the wait ran out with the slot still held and no earlier
 /// call has reported that, so the caller writes the log line once. It takes the registry and
 /// the wait rather than a [`tauri::AppHandle`], so a test can call the same steps that
@@ -998,6 +1022,48 @@ mod tests {
 
         // A later handler, a whole budget later, gets the same deadline and not a new one.
         assert_eq!(wait.deadline(first + budget, budget), deadline);
+    }
+
+    /// A decoder that starts slowly and an export that never stops, in one exit.
+    #[test]
+    fn a_stop_that_waits_before_the_export_shares_the_budget_of_the_export_wait() {
+        let registry = Arc::new(ExportRegistry::default());
+        let _slot = registry.begin("run-1").expect("the slot starts free");
+        let wait = ExitWait::new();
+        let budget = Duration::from_millis(600);
+        let started = Instant::now();
+
+        wait.spend(|| std::thread::sleep(Duration::from_millis(400)));
+        assert!(stop_export_within_deadline(
+            &registry,
+            &wait,
+            Instant::now(),
+            budget
+        ));
+
+        let elapsed = started.elapsed();
+        assert!(elapsed >= budget, "took {elapsed:?}");
+        assert!(
+            elapsed < budget + Duration::from_millis(250),
+            "the two waits must share one budget, took {elapsed:?}"
+        );
+    }
+
+    /// The main window closed, and another window held the exit back for longer than the budget.
+    #[test]
+    fn a_stop_long_before_the_exit_takes_only_its_own_time_from_the_budget() {
+        const STOP: Duration = Duration::from_millis(20);
+        let wait = ExitWait::new();
+        wait.spend(|| std::thread::sleep(STOP));
+
+        let exit = Instant::now() + 10 * EXIT_CANCEL_BUDGET;
+        let deadline = wait.deadline(exit, EXIT_CANCEL_BUDGET);
+        assert!(deadline > exit, "the exit must still wait for an export");
+        assert!(deadline <= exit + EXIT_CANCEL_BUDGET - STOP);
+
+        // The second handler of the exit stops the service again, which moves no deadline.
+        wait.spend(|| std::thread::sleep(STOP));
+        assert_eq!(wait.deadline(exit, EXIT_CANCEL_BUDGET), deadline);
     }
 
     /// An exit that has no time left for a start leaves a process behind for good (ADR 093).

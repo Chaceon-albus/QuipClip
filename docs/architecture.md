@@ -140,6 +140,7 @@ document summarizes them and shows how the parts fit together.
 | [`115-connect-ai-tools-to-the-running-editor.md`](../.agents/decisions/115-connect-ai-tools-to-the-running-editor.md)                                                   | An AI window controls the local MCP server in the running editor                           |
 | [`116-give-an-mcp-client-read-access-to-one-project.md`](../.agents/decisions/116-give-an-mcp-client-read-access-to-one-project.md)                                     | An MCP client reads one project from the main window                                       |
 | [`117-pair-an-ai-client-with-one-editor.md`](../.agents/decisions/117-pair-an-ai-client-with-one-editor.md)                                                             | A local bridge pairs an AI client with one or more editors                                 |
+| [`118-read-pictures-and-sound-with-mcp.md`](../.agents/decisions/118-read-pictures-and-sound-with-mcp.md)                                                               | An optional permission lets a client read pictures and sound from a clip                   |
 
 ## Shape
 
@@ -219,6 +220,13 @@ the clips and export segments, the playback state, existing subtitles
 and the levels of an existing audio envelope. The project ID and revision
 let a client check that successive reads refer to the same edits. A new
 project or a new main page has a new ID. No read transfers access to it.
+
+The AI window can enable media reads for one start of the server
+(ADR 118). For these calls the main window identifies the source
+of the clip in a private answer to Rust. Rust decodes bounded samples
+with external FFmpeg and checks the project again. The MCP client
+gets JPEG or WAV content. It cannot choose a file path or change the
+playhead with these tools.
 
 ## Localization
 

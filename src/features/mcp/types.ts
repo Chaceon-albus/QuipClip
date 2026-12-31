@@ -46,6 +46,11 @@ export interface McpStatus {
    * when Rust has none.
    */
   readonly detail?: string;
+  /**
+   * True while a server runs that also gives pictures and audio of the source files. The user allows
+   * it before a start, and it stays the same until the stop. It is absent for each other server.
+   */
+  readonly media?: true;
 }
 
 /** The port in the address of a server, or null when `url` is not exactly such an address. */
@@ -72,13 +77,14 @@ function isMcpErrorCode(value: unknown): value is McpErrorCode {
  * is refused. A server that runs has an address, and a server that is off has none.
  *
  * The diagnostic only adds to an error, so a `detail` that is malformed or that belongs to no
- * `startFailed` is dropped, and the status stays readable.
+ * `startFailed` is dropped, and the status stays readable. A malformed `media` is refused instead,
+ * because the page must not hide an access that the server gives.
  */
 export function parseMcpStatus(value: unknown): McpStatus | null {
   if (typeof value !== "object" || value === null) {
     return null;
   }
-  const { revision, running, url, busy, error, detail } = value as Record<
+  const { revision, running, url, busy, error, detail, media } = value as Record<
     string,
     unknown
   >;
@@ -90,11 +96,19 @@ export function parseMcpStatus(value: unknown): McpStatus | null {
     typeof busy !== "boolean" ||
     (url !== null && !isMcpServerUrl(url)) ||
     running !== (url !== null) ||
-    (error !== null && !isMcpErrorCode(error))
+    (error !== null && !isMcpErrorCode(error)) ||
+    (media !== undefined && typeof media !== "boolean")
   ) {
     return null;
   }
-  const status: McpStatus = { revision, running, url, busy, error };
+  const status: McpStatus = {
+    revision,
+    running,
+    url,
+    busy,
+    error,
+    ...(running && media === true ? { media: true as const } : {}),
+  };
   return error === "startFailed" && typeof detail === "string" && detail !== ""
     ? { ...status, detail }
     : status;

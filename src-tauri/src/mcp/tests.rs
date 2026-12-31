@@ -2,9 +2,12 @@
 //! ones of the clients that pair are in `pairing`.
 
 use super::http::{Limits, MAX_REQUEST_BYTES};
+use super::media::tests::{endless_decoder, next_event, sample_decoder, source, wav, SAMPLE_MS};
 use super::project::tests::{broker, reply, take_next};
 use super::project::ProjectRequests;
-use super::service::McpService;
+use super::service::{McpService, McpStatus};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use reqwest::{RequestBuilder, StatusCode};
 use serde_json::{json, Value};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -72,13 +75,20 @@ impl Page {
         if names_another("projectId", json!(id)) || names_another("revision", json!(revision)) {
             return json!({ "ok": false, "error": "staleProject" });
         }
+        if request["tool"] == "resolve_media" {
+            let source = source("/private/film.mp4");
+            return json!({
+                "ok": true,
+                "value": { "projectId": id, "revision": revision, "source": source },
+            });
+        }
         json!({
             "ok": true,
             "value": { "projectId": id, "revision": revision, "answers": request },
         })
     }
 
-    /// The requests to the main window with this page.
+    /// The requests to the main window with this page, and a decoder that needs no file.
     fn requests(self: &Arc<Self>) -> ProjectRequests {
         let page = Arc::clone(self);
         let command: Arc<OnceLock<ProjectRequests>> = Arc::default();
@@ -91,7 +101,7 @@ impl Page {
             })
         });
         assert!(command.set(requests.clone()).is_ok());
-        requests
+        requests.with_decoder(sample_decoder())
     }
 }
 
@@ -121,9 +131,14 @@ pub(super) fn service_on_a_free_port() -> (Arc<McpService>, Arc<AtomicUsize>) {
     service_at(FREE_PORT, LONG)
 }
 
-/// Starts `service`, and gives its URL and its token.
+/// Starts `service` without the media, and gives its URL and its token.
 pub(super) async fn start(service: &Arc<McpService>) -> (String, String) {
-    let status = service.set_enabled(true).await.expect("it starts");
+    start_with(service, false).await
+}
+
+async fn start_with(service: &Arc<McpService>, media: bool) -> (String, String) {
+    let status = service.set_enabled_with(true, media).await;
+    let status = status.expect("it starts");
     let url = status.url.expect("a service that runs has an address");
     let token = service.token().expect("a service that runs has a token");
     (url, token)
@@ -435,10 +450,13 @@ fn a_client_of_the_protocol_with_sessions_lists_and_calls_the_status_tool() {
         assert_eq!(
             names,
             [
+                Some("get_frame"),
                 Some("get_project"),
                 Some("get_status"),
                 Some("get_waveform"),
+                Some("read_audio"),
                 Some("read_transcript"),
+                Some("sample_frames"),
             ]
         );
         for tool in tools {
@@ -602,8 +620,12 @@ fn a_call_with_other_arguments_never_comes_to_the_main_window() {
                     "startMs": -1, "durationMs": 500,
                 }),
             ),
-            // The tool of a grant is not one of a client.
+            // The questions of the application itself are not tools of a client.
             ("current_project", json!({})),
+            (
+                "resolve_media",
+                json!({ "projectId": "one", "revision": 1, "clipId": "clip" }),
+            ),
         ] {
             let (_, body) = answer(tool_call(&url, &token, tool, &arguments)).await;
             assert!(
@@ -613,6 +635,119 @@ fn a_call_with_other_arguments_never_comes_to_the_main_window() {
             assert!(body["result"]["structuredContent"].is_null(), "{body}");
         }
         assert!(page.take_heard().is_empty());
+        service.set_enabled(false).await.expect("it stops");
+    });
+}
+
+/// The arguments of a read of media in revision 1 of the project `one`.
+fn of_clip(own: Value) -> Value {
+    let mut arguments = json!({ "projectId": "one", "revision": 1, "clipId": "clip" });
+    for (name, value) in own.as_object().expect("an object") {
+        arguments[name] = value.clone();
+    }
+    arguments
+}
+
+#[test]
+fn a_client_reads_media_only_when_the_user_allowed_it_at_the_start() {
+    block_on(async {
+        let page = Page::new("one");
+        let (service, _) = service_beside(&page, FREE_PORT, LONG);
+        let media_of = |status: &McpStatus| {
+            let status = serde_json::to_value(status).expect("a status serializes");
+            status.get("media").cloned()
+        };
+        let calls = [
+            ("get_frame", of_clip(json!({ "atMs": 5 }))),
+            ("sample_frames", of_clip(json!({ "timesMs": [9, 3] }))),
+            (
+                "read_audio",
+                of_clip(json!({ "startMs": 1000, "durationMs": 500 })),
+            ),
+        ];
+
+        let (url, token) = start(&service).await;
+        assert_eq!(media_of(&service.status()), None);
+        page.take_heard();
+        for (tool, arguments) in &calls {
+            assert_eq!(
+                refusal(&url, &token, tool, arguments.clone()).await,
+                "mediaDisabled"
+            );
+        }
+        assert!(page.take_heard().is_empty());
+        // Only a new start can allow it.
+        let same = service.set_enabled_with(true, true).await;
+        assert_eq!(media_of(&same.expect("it runs")), None);
+        service.set_enabled(false).await.expect("it stops");
+
+        let (url, _) = start_with(&service, true).await;
+        // The new token has the same rights as the old one.
+        let rotated = service.rotate().await.expect("it runs");
+        assert_eq!(media_of(&rotated), Some(json!(true)));
+        let token = service.token().expect("it runs");
+        let status = read(&url, &token, "get_status", json!({})).await;
+        assert_eq!(
+            status["capabilities"],
+            json!(["status", "projectRead", "mediaRead"])
+        );
+        page.take_heard();
+
+        let sound = STANDARD.encode(wav(SAMPLE_MS));
+        let files = [
+            (vec!["BQQA"], "image", "image/jpeg"),
+            (vec!["CQIA", "AwIA"], "image", "image/jpeg"),
+            (vec![&*sound], "audio", "audio/wav"),
+        ];
+        for ((tool, arguments), (data, block_type, mime_type)) in calls.into_iter().zip(files) {
+            let (_, body) = answer(tool_call(&url, &token, tool, &arguments)).await;
+            let mut facts = arguments;
+            facts["mimeType"] = json!(mime_type);
+            if tool == "read_audio" {
+                facts["actualDurationMs"] = json!(SAMPLE_MS);
+            }
+            assert_eq!(content_of(&body, false), facts);
+            let blocks = body["result"]["content"].as_array().expect("the blocks");
+            let expected: Vec<Value> = data
+                .iter()
+                .map(|data| json!({ "type": block_type, "data": data, "mimeType": mime_type }))
+                .collect();
+            assert_eq!(blocks[1..], expected);
+            assert!(!body.to_string().contains("private"), "{tool}");
+
+            // The page names the source before and after the decoder.
+            let asked = of_clip(json!({ "tool": "resolve_media" }));
+            assert_eq!(page.take_heard(), [asked.clone(), asked]);
+        }
+
+        let stopped = service.set_enabled(false).await.expect("it stops");
+        assert_eq!(media_of(&stopped), None);
+        // The next start does not remember the choice.
+        start(&service).await;
+        assert_eq!(media_of(&service.status()), None);
+        service.set_enabled(false).await.expect("it stops");
+    });
+}
+
+#[test]
+fn a_client_that_goes_away_stops_the_decoder() {
+    block_on(async {
+        let (decoder, mut events) = endless_decoder();
+        let requests = Page::new("one").requests().with_decoder(decoder);
+        let service = McpService::with_options(FREE_PORT, LONG, requests, || {});
+        let service = Arc::new(service);
+        let (url, token) = start_with(&service, true).await;
+        let arguments = of_clip(json!({ "atMs": 5 }));
+        let call = tokio::spawn(tool_call(&url, &token, "get_frame", &arguments).send());
+        assert_eq!(next_event(&mut events).await, "started");
+        // The decoder has one place, and the other tools do not wait for it.
+        assert_eq!(
+            refusal(&url, &token, "get_frame", arguments.clone()).await,
+            "busy"
+        );
+        read(&url, &token, "get_project", json!({})).await;
+        call.abort();
+        assert_eq!(next_event(&mut events).await, "cancelled");
         service.set_enabled(false).await.expect("it stops");
     });
 }

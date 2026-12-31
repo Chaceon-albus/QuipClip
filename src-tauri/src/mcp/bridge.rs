@@ -26,6 +26,7 @@
 
 use super::http::{MAX_REQUEST_BYTES, PATH};
 use super::local;
+use super::media;
 use super::tools::{QuipClipTools, INSTRUCTIONS};
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use reqwest::StatusCode;
@@ -61,7 +62,8 @@ const PAIRING_TIME: Duration = Duration::from_secs(5);
 const CALL_TIME: Duration = Duration::from_secs(35);
 
 /// The largest answer of the service. The page gives at most 1 MiB, and the answer has it twice: as
-/// JSON and as a text with escapes.
+/// JSON and as a text with escapes. The files of an answer have at most 4 MiB (`media`), which are
+/// less than 6 MiB in Base64.
 const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
 
 /// The time after the end of the input in which the protocol may end by itself.
@@ -263,6 +265,8 @@ struct ServiceAnswer {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ServiceResult {
+    #[serde(default)]
+    content: Vec<Value>,
     structured_content: Option<Value>,
     is_error: Option<bool>,
 }
@@ -273,8 +277,8 @@ struct ServiceError {
 }
 
 impl ServiceAnswer {
-    /// The same JSON as structured content and as a text, as the service gives it. The texts of
-    /// other errors stay here, because they can quote the arguments.
+    /// The same JSON as structured content and as a text, and the files after it, as the service
+    /// gives them. The texts of other errors stay here, because they can quote the arguments.
     fn into_result(self) -> Result<CallToolResult, BridgeError> {
         /// The code of JSON-RPC for arguments that a method does not take.
         const INVALID_PARAMS: i64 = -32602;
@@ -284,7 +288,13 @@ impl ServiceAnswer {
                 (Some(content @ Value::Object(_)), Some(true)) => {
                     Ok(CallToolResult::structured_error(content))
                 }
-                (Some(content @ Value::Object(_)), _) => Ok(CallToolResult::structured(content)),
+                (Some(content @ Value::Object(_)), _) => {
+                    let mut answer = CallToolResult::structured(content);
+                    for block in result.content {
+                        media::copy_block(&mut answer, block).ok_or(BridgeError::RequestFailed)?;
+                    }
+                    Ok(answer)
+                }
                 // The refusals of the tools have a content. This one is of the protocol, which did
                 // not call the tool.
                 (None, Some(true)) => Err(BridgeError::InvalidArguments),
@@ -457,6 +467,33 @@ impl Bridge {
         Parameters(arguments): Parameters<Map<String, Value>>,
     ) -> Result<CallToolResult, ErrorData> {
         Ok(self.forward("get_waveform", arguments, &cancel).await)
+    }
+
+    #[tool(name = "get_frame")]
+    async fn get_frame(
+        &self,
+        cancel: CancellationToken,
+        Parameters(arguments): Parameters<Map<String, Value>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self.forward("get_frame", arguments, &cancel).await)
+    }
+
+    #[tool(name = "sample_frames")]
+    async fn sample_frames(
+        &self,
+        cancel: CancellationToken,
+        Parameters(arguments): Parameters<Map<String, Value>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self.forward("sample_frames", arguments, &cancel).await)
+    }
+
+    #[tool(name = "read_audio")]
+    async fn read_audio(
+        &self,
+        cancel: CancellationToken,
+        Parameters(arguments): Parameters<Map<String, Value>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self.forward("read_audio", arguments, &cancel).await)
     }
 }
 

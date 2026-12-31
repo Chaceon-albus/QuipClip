@@ -24,6 +24,7 @@ const ON = on(SERVER_URL);
 
 const actions = {
   setEnabled: () => Promise.resolve(),
+  setMediaAccess: () => {},
   rotateToken: () => Promise.resolve(),
   copy: () => Promise.resolve(),
   copyPrompt: () => Promise.resolve(),
@@ -56,9 +57,20 @@ function render(
   );
 }
 
-/** The tag of the switch. */
+/** The tag of the switch of the server, which comes first. */
 const switchOf = (markup: string) =>
   /<button[^>]*role="switch"[^>]*>/.exec(markup)?.[0];
+
+/** The tag of the switch for pictures and audio. */
+const mediaSwitchOf = (markup: string) =>
+  [...markup.matchAll(/<button[^>]*role="switch"[^>]*>/g)][1]?.[0];
+
+/** The markup of each element that describes the control with `tag`, in order. */
+const describedBy = (markup: string, tag = "") =>
+  (/aria-describedby="([^"]*)"/.exec(tag)?.[1] ?? "").split(" ").map((id) => {
+    const start = markup.indexOf(` id="${id}"`);
+    return markup.slice(start, markup.indexOf("</p>", start));
+  });
 
 async function showLanguage(language: "en" | "zh-CN"): Promise<void> {
   await initI18n({ storage: null, systemLanguages: [], initialPreference: language });
@@ -535,7 +547,7 @@ describe("the consent of the user", () => {
           "不能修改",
           "AI 服务提供商",
           "其他项目",
-          "关闭此开关再重新开启",
+          "关闭服务器再重新开启",
           "复制新配置",
         ],
       ],
@@ -547,20 +559,18 @@ describe("the consent of the user", () => {
   });
 
   it("describes the switch while it is off, after the status", () => {
-    /** The markup of each element that describes the switch, in order. */
-    const descriptionsOf = (markup: string) => {
-      const ids = /aria-describedby="([^"]*)"/.exec(switchOf(markup) ?? "")?.[1] ?? "";
-      return ids.split(" ").map((id) => {
-        const start = markup.indexOf(` id="${id}"`);
-        return markup.slice(start, markup.indexOf("</p>", start));
-      });
-    };
-    const { status, warning } = en.aiWindow;
+    const descriptionsOf = (markup: string) => describedBy(markup, switchOf(markup));
+    const { media, status, warning } = en.aiWindow;
 
     const off = descriptionsOf(render(OFF));
     expect(off).toHaveLength(2);
     expect(off[0]).toContain(status.off);
     expect(off[1]).toContain(warning.privacy);
+
+    // The start also gives the pictures and the audio now.
+    const shared = descriptionsOf(render(OFF, { allowsMedia: true }));
+    expect(shared).toHaveLength(3);
+    expect(shared[2]).toContain(media.warning);
 
     const running = descriptionsOf(render(ON));
     expect(running).toHaveLength(1);
@@ -570,6 +580,130 @@ describe("the consent of the user", () => {
   it("shows one time, before the start and while the server runs", () => {
     for (const view of [OFF, ON]) {
       expect(render(view).split(en.aiWindow.warning.privacy)).toHaveLength(2);
+    }
+  });
+});
+
+describe("the access to pictures and audio", () => {
+  /** A server that gives the access. */
+  const SHARED: McpStatusView = {
+    phase: "ready",
+    status: {
+      revision: 2,
+      running: true,
+      url: SERVER_URL,
+      busy: false,
+      error: null,
+      media: true,
+    },
+  };
+
+  it("is off at first, and warns before the choice, in both languages", async () => {
+    for (const [language, catalog] of [
+      ["zh-CN", zhCN],
+      ["en", en],
+    ] as const) {
+      await showLanguage(language);
+      const { allow, locked, warning } = catalog.aiWindow.media;
+      const markup = render(OFF);
+      const tag = mediaSwitchOf(markup);
+      expect(tag).toContain('aria-checked="false"');
+      expect(tag).not.toContain(' disabled=""');
+      expect(markup).toContain(allow);
+      const descriptions = describedBy(markup, tag);
+      expect(descriptions).toHaveLength(1);
+      expect(descriptions[0]).toContain(warning);
+      expect(markup).not.toContain(locked);
+      expect(mediaSwitchOf(render(OFF, { allowsMedia: true }))).toContain(
+        'aria-checked="true"',
+      );
+    }
+  });
+
+  it("shows the access of the server that runs, and not the choice of the window", () => {
+    const { locked, warning } = en.aiWindow.media;
+    // A window that opens again has the first state.
+    const shared = render(SHARED);
+    expect(mediaSwitchOf(shared)).toContain('aria-checked="true"');
+    expect(shared).toContain(warning);
+    expect(shared).toContain(locked);
+
+    const without = render(ON, { allowsMedia: true });
+    expect(mediaSwitchOf(without)).toContain('aria-checked="false"');
+    expect(without).not.toContain(warning);
+    expect(without).toContain(locked);
+  });
+
+  it("does not show while the status is unknown, also after a server that gave the access", () => {
+    const { media, status, warning } = en.aiWindow;
+    expect(mediaSwitchOf(render(SHARED))).toContain('aria-checked="true"');
+    for (const phase of ["unreadable", "loading"] as const) {
+      // A choice from before the failed read is still in the state.
+      for (const allowsMedia of [false, true]) {
+        const markup = render({ phase, status: null }, { allowsMedia });
+        expect(mediaSwitchOf(markup)).toBeUndefined();
+        for (const text of [media.allow, media.warning, media.locked]) {
+          expect(markup).not.toContain(text);
+        }
+        const descriptions = describedBy(markup, switchOf(markup));
+        expect(descriptions).toHaveLength(2);
+        expect(descriptions[0]).toContain(status[phase]);
+        expect(descriptions[1]).toContain(warning.privacy);
+      }
+    }
+  });
+
+  it("cannot change while a server runs or changes", () => {
+    const busy: McpStatusView = {
+      phase: "ready",
+      status: { revision: 1, running: false, url: null, busy: true, error: null },
+    };
+    for (const markup of [
+      render(ON),
+      render(SHARED),
+      render(SHARED, { action: "disabling" }),
+      render(SHARED, { action: "rotating" }),
+      render(OFF, { action: "enabling", allowsMedia: true }),
+      render(busy),
+    ]) {
+      expect(mediaSwitchOf(markup)).toContain(' disabled=""');
+    }
+    // The access that the user just allowed stays in view during the start.
+    expect(
+      mediaSwitchOf(render(OFF, { action: "enabling", allowsMedia: true })),
+    ).toContain('aria-checked="true"');
+  });
+
+  it("names the clients, the reach, the provider and the end, in both languages", () => {
+    for (const [{ aiWindow }, parts] of [
+      [
+        en,
+        [
+          "paired or HTTP client",
+          "anywhere in the source files",
+          "did not mark",
+          "does not ask each time",
+          "AI provider",
+          "ends when the server stops",
+        ],
+      ],
+      [
+        zhCN,
+        [
+          "已配对或通过 HTTP 连接的客户端",
+          "任意位置",
+          "未标记的部分",
+          "不会逐次征求确认",
+          "AI 服务提供商",
+          "服务器停止后",
+        ],
+      ],
+    ] as const) {
+      for (const part of parts) {
+        expect(aiWindow.media.warning).toContain(part);
+      }
+      // The window has two switches, so "this switch" would name none of them.
+      expect(JSON.stringify(aiWindow)).not.toMatch(/turn this o|此开关/i);
     }
   });
 });

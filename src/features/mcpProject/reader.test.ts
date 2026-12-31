@@ -352,6 +352,144 @@ describe("the revision", () => {
   });
 });
 
+describe("resolve_media", () => {
+  type Fixture = ReturnType<typeof createFixture>;
+  const resolve = ({ reader }: Fixture, clipId: string) =>
+    reader.resolveMedia({ tool: "resolve_media", ...reader.current(), clipId });
+
+  it("gives Rust the file with its exact times, and changes nothing", () => {
+    const fixture = createFixture({
+      files: {
+        "source-a": mediaFile("a.mp4"),
+        "source-b": mediaFile("Secret.mp4", {
+          videoStreamIndex: 3,
+          formatStartTime: { n: -23, d: 1000 },
+        }),
+      },
+      clips: [
+        ["c1", "source-a"],
+        ["c2", "source-b"],
+      ],
+    });
+    const before = fixture.reader.current();
+    const timeline = fixture.stores.timeline.getState();
+    expect(resolve(fixture, "c2")).toStrictEqual({
+      ok: true,
+      value: {
+        ...before,
+        source: {
+          path: "/Users/someone/Private/Secret.mp4",
+          size: 1024,
+          mtime: 1_724_976_000,
+          timeBase: { n: 1, d: 90_000 },
+          // A number cannot hold this start.
+          startPts: START.toString(),
+          endPts: at(900_000),
+          formatStartTime: { n: -23, d: 1000 },
+          videoStreamIndex: 3,
+          audioStreamIndex: ENGLISH.index,
+          mpegTs: false,
+        },
+      },
+    });
+    expect(fixture.reader.current()).toBe(before);
+    expect(fixture.stores.timeline.getState()).toBe(timeline);
+  });
+
+  it("tells Rust that a file is an MPEG-TS", () => {
+    const fixture = createFixture({
+      files: { "source-a": mediaFile("a.ts", { formatNames: ["mpegts"] }) },
+      clips: [["c1", "source-a"]],
+    });
+    expect(resolve(fixture, "c1")).toMatchObject({
+      ok: true,
+      value: { source: { mpegTs: true } },
+    });
+  });
+
+  it("names the audio stream that the user chose", () => {
+    const fixture = twoClipsOfOneFile();
+    const { probe } = mediaFile("Secret.mp4");
+    fixture.stores.audioOverrides.getState().choose("source-a", probe, JAPANESE);
+    expect(resolve(fixture, "c1")).toMatchObject({
+      ok: true,
+      value: { source: { videoStreamIndex: 0, audioStreamIndex: JAPANESE.index } },
+    });
+  });
+
+  it("has no pictures for an audio file, and null for each fact that the file does not state", () => {
+    const fixture = createFixture({
+      files: {
+        "source-a": mediaFile("Talk.wav", {
+          audioOnly: true,
+          videoStreamIndex: ENGLISH.index,
+        }),
+        "source-b": mediaFile("b.mp4", {
+          videoStartPts: null,
+          videoEndPts: null,
+          audio: null,
+          audioStreams: [],
+        }),
+      },
+      clips: [
+        ["c1", "source-a"],
+        ["c2", "source-b"],
+      ],
+    });
+    expect(resolve(fixture, "c1")).toMatchObject({
+      value: { source: { videoStreamIndex: null, audioStreamIndex: ENGLISH.index } },
+    });
+    expect(resolve(fixture, "c2")).toMatchObject({
+      value: {
+        source: {
+          startPts: null,
+          endPts: null,
+          formatStartTime: null,
+          videoStreamIndex: 0,
+          audioStreamIndex: null,
+        },
+      },
+    });
+  });
+
+  it("refuses a clip that is gone and a file that the page does not hold", () => {
+    const fixture = twoClipsOfOneFile();
+    const notFound = { ok: false, error: "clipNotFound" };
+    expect(resolve(fixture, "gone")).toEqual(notFound);
+    fixture.stores.timeline.getState().removeClip(1);
+    expect(resolve(fixture, "c2")).toEqual(notFound);
+    expect(resolve(fixture, "c1")).toMatchObject({ ok: true });
+    fixture.stores.media.getState().replaceSources({}, null);
+    expect(resolve(fixture, "c1")).toEqual(notFound);
+  });
+
+  it("refuses an old revision, another project, another shape and an ended reader", () => {
+    const { reader, stores } = twoClipsOfOneFile();
+    const request = { tool: "resolve_media", ...reader.current(), clipId: "c1" };
+    expect(reader.resolveMedia({ ...request, path: "/a" })).toEqual({
+      ok: false,
+      error: "invalidRequest",
+    });
+    expect(reader.resolveMedia({ ...request, projectId: "another" })).toEqual({
+      ok: false,
+      error: "staleProject",
+    });
+    stores.timeline.getState().renameSegment("early", "Intro");
+    expect(reader.resolveMedia(request)).toEqual({ ok: false, error: "staleProject" });
+    const now = { ...request, ...reader.current() };
+    reader.dispose();
+    expect(reader.resolveMedia(now)).toEqual({ ok: false, error: "readerDisposed" });
+  });
+
+  it("is no read of a client", () => {
+    const { readClip } = twoClipsOfOneFile();
+    expect(readClip("resolve_media", "c1")).toEqual({
+      ok: false,
+      error: "invalidRequest",
+    });
+  });
+});
+
 describe("read_transcript", () => {
   it("gives the subtitles of the effective audio stream only", () => {
     const { project, readClip, transcript, stores, keepSubtitles } =

@@ -187,6 +187,37 @@ describe("the bridge of the MCP reads", () => {
     ).toEqual([{ ok: false, error: "waveformUnavailable" }]);
   });
 
+  it("gives the path of a file only as the answer of resolve_media", async () => {
+    const { ask, start, stores } = createHarness();
+    start();
+    const media = {
+      tool: "resolve_media",
+      projectId: "open-1",
+      revision: 1,
+      clipId: "c1",
+    };
+    // From before a reload of the page.
+    expect(await ask(media)).toEqual([STALE]);
+    expect(await ask({ ...media, clipId: null })).toEqual([INVALID]);
+
+    await ask(CURRENT);
+    expect(await ask(media)).toMatchObject([
+      { ok: true, value: { projectId: "open-1", source: { path: PRIVATE } } },
+    ]);
+    for (const [request, refusal] of [
+      [
+        { ...media, clipId: "gone" },
+        { ok: false, error: "clipNotFound" },
+      ],
+      [{ ...media, startMs: 0 }, INVALID],
+      [{ ...media, tool: "get_frame" }, INVALID],
+    ] as const) {
+      expect(await ask(request)).toEqual([refusal]);
+    }
+    stores.timeline.getState().renameSegment("s1", "Intro");
+    expect(await ask(media)).toEqual([STALE]);
+  });
+
   it("refuses an old revision after an edit, and the old project after a replacement", async () => {
     const { ask, start, stores } = createHarness();
     start();
@@ -283,6 +314,9 @@ describe("the bridge of the MCP reads", () => {
       read: () => {
         throw new Error(PRIVATE);
       },
+      resolveMedia: () => {
+        throw new Error(PRIVATE);
+      },
       current: () => ({ projectId: "open-1", revision: 1 }),
       isCurrent: () => true,
       dispose: () => {},
@@ -296,9 +330,9 @@ describe("the bridge of the MCP reads", () => {
     refused.add("answer_mcp_read");
     expect(await ask(CURRENT)).toHaveLength(1);
     refused.clear();
-    expect(await ask({ tool: "get_project" })).toEqual([
-      { ok: false, error: "readerDisposed" },
-    ]);
+    for (const tool of ["get_project", "resolve_media"]) {
+      expect(await ask({ tool })).toEqual([{ ok: false, error: "readerDisposed" }]);
+    }
     for (const log of logs) {
       expect(log).not.toHaveBeenCalled();
     }

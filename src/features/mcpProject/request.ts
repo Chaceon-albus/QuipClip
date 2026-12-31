@@ -1,5 +1,6 @@
 /** The test of a request at the boundary: an unknown value becomes a typed request, or null. */
 
+import { RESOLVE_MEDIA, type ResolveMediaRequest } from "./mediaSource";
 import {
   MCP_DEFAULT_WAVEFORM_BUCKETS,
   MCP_MAX_PAGE_ITEMS,
@@ -46,6 +47,25 @@ function pageOfRequest(
   const limit = isAbsent(record.limit) ? MCP_MAX_PAGE_ITEMS : record.limit;
   return isWholeNumber(offset, 0) && isWholeNumber(limit, 1)
     ? { offset, limit: Math.min(limit, MCP_MAX_PAGE_ITEMS) }
+    : null;
+}
+
+/**
+ * Reads the private request `resolve_media`. It has no optional field. Null for a missing field, an
+ * unknown field and a value of the wrong type.
+ */
+export function parseResolveMediaRequest(value: unknown): ResolveMediaRequest | null {
+  if (typeof value !== "object" || value === null || Object.keys(value).length !== 4) {
+    return null;
+  }
+  const { tool, projectId, revision, clipId } = value as Readonly<
+    Record<string, unknown>
+  >;
+  return tool === RESOLVE_MEDIA &&
+    isId(projectId) &&
+    isWholeNumber(revision, 0) &&
+    isId(clipId)
+    ? { tool, projectId, revision, clipId }
     : null;
 }
 

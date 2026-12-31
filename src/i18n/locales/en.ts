@@ -2401,11 +2401,24 @@ export const en = {
   aiWindow: {
     // The title of the window. It matches `transport.action.ai`.
     title: "AI",
-    // The label of the switch that starts and stops the server. The other texts call the switch
-    // "this", as in "turn this off".
+    // The label of the switch that starts and stops the server. The window has a second switch
+    // (`media.allow`), so the other texts say "the server" and not "this".
     enable: "Let AI tools connect to QuipClip",
     // Below the switch while the server is off.
-    hint: "QuipClip starts a server that only this computer can reach. The server stays on after you close this window, until you turn this off or quit QuipClip.",
+    hint: "QuipClip starts a server that only this computer can reach. The server stays on after you close this window, until you turn it off or quit QuipClip.",
+    // The second switch. The user sets it before the start of the server, and it is off again after
+    // each stop.
+    media: {
+      // The label of that switch.
+      allow: "Let AI tools read pictures and audio",
+      // Below the switch while the server is off, and while it runs with this access. "This" is the
+      // second switch. "Mark" is to make a segment on the timeline. "HTTP client" is an AI tool that
+      // connects as in the section `http`.
+      warning:
+        "With this on, any paired or HTTP client can read pictures and audio from anywhere in the source files of the project, including parts you did not mark. QuipClip does not ask each time, and clients can send this data to their AI provider. The access ends when the server stops.",
+      // Below the switch while the server runs, when nobody can change it.
+      locked: "You can change this only while the server is off.",
+    },
     // The line below the switch. `busy` shows while the server starts, stops or changes its token and
     // the window does not know which one it is. `regenerated` takes the place of `on` after the user
     // pressed `regenerate`, until the next copy. A new token also ends each paired connection.
@@ -2423,7 +2436,7 @@ export const en = {
     // tools must connect again after a start. `projectUnavailable`: the main window did not say
     // which project is open, mostly because it still loads, so the server did not start.
     error: {
-      startFailed: "QuipClip could not start the server. Turn this on to try again.",
+      startFailed: "QuipClip could not start the server. Turn it on to try again.",
       projectUnavailable:
         "QuipClip could not read the project. Wait for the main window to finish loading, then try again.",
       stopped:
@@ -2431,14 +2444,14 @@ export const en = {
     },
     // An action that failed with no known cause. `disconnect`: the end of the access of one client in
     // the list `connections`, which can still have its access. {{id}} is the text of `connections.id`,
-    // such as "1a2b3c4d". "This" is the switch.
+    // such as "1a2b3c4d".
     failure: {
       enable: "QuipClip could not turn on the server. Try again.",
       disable:
         "QuipClip could not turn off the server. Try again, or quit QuipClip to stop it.",
       rotate: "QuipClip could not make a new token. Try again.",
       disconnect:
-        "QuipClip could not disconnect the client with the ID ending in {{id}}. Try again, or turn this off to disconnect all clients.",
+        "QuipClip could not disconnect the client with the ID ending in {{id}}. Try again, or turn off the server to disconnect all clients.",
     },
     // A copy that failed. `serverChanged`: the server started again or got a new token before the
     // copy, and the clipboard is as it was. `tokenChanged` and `codeChanged`: the clipboard has a
@@ -2481,9 +2494,9 @@ export const en = {
       rules:
         "Each copy makes a new pairing code, and the previous one stops working. A code works once, for up to two minutes, and gives read-only access without asking you again. Share it only with an AI tool you trust.",
       // In the place of the code when the server runs but gives no codes. `http.title` names the
-      // section below. "This" is the switch.
+      // section below.
       unavailable:
-        "Pairing codes are not available. Turn this off and on again, or connect directly with the address and the token below.",
+        "Pairing codes are not available. Turn the server off and on again, or connect directly with the address and the token below.",
       // Only a screen reader says these, after a press on `refresh` and on `connections.disconnect`.
       done: {
         newCode: "New pairing code ready",
@@ -2522,7 +2535,7 @@ export const en = {
     // HTTP is the protocol.
     http: {
       title: "Advanced / HTTP",
-      hint: "Connect directly, without a pairing code. The configuration changes each time you turn this on.",
+      hint: "Connect directly, without a pairing code. The configuration changes each time you turn on the server.",
     },
     // The rows of that section. The token is a secret text that an AI tool sends with each request, and
     // it never shows: dots stand in its place, and assistive technology reads `tokenHidden`. The
@@ -2558,15 +2571,15 @@ export const en = {
       generic: "Add the configuration to the MCP settings of your AI tool.",
     },
     // The warning at the end of the window. `privacy` always shows, so the user reads it before the
-    // server starts. It names all that an AI tool can read. The access is to the project that was open
+    // server starts. It names all that an AI tool can read without `media.allow`. The access is to the project that was open
     // at the start of the server. "Prompt" is `pairing.prompt`, and the configuration is the one of the
     // HTTP section. `token` is at the end of that section, and a new token also ends the connections
     // with a code. Keep both short, because the window is small.
     warning: {
       privacy:
-        "AI tools can read the timeline, media information, playback state, subtitles and waveform levels of the current project. Access is read-only, but they can send this data to their AI provider. To share another project, turn this off and on again, then copy a new prompt. For HTTP, copy the new configuration.",
+        "AI tools can read the timeline, media information, playback state, subtitles and waveform levels of the current project. Access is read-only, but they can send this data to their AI provider. To share another project, turn the server off and on again, then copy a new prompt. For HTTP, copy the new configuration.",
       token:
-        "Do not share the configuration. Its token works until you regenerate it, turn this off or quit QuipClip. A new token also disconnects all paired clients.",
+        "Do not share the configuration. Its token works until you regenerate it, turn off the server or quit QuipClip. A new token also disconnects all paired clients.",
     },
   },
   // The failures of Save Subtitles (ADR 085, ADR 011), in the Save Subtitles dialog and in the notice

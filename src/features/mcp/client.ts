@@ -52,16 +52,21 @@ export async function readMcpStatus(invoke?: InvokeFn): Promise<McpStatus | null
   }
 }
 
-/** Starts or stops the server. Answers the new status, or null when the command failed. */
+/**
+ * Starts or stops the server. With `media`, the server that starts also gives pictures and audio of
+ * the source files. Answers the new status, or null when the command failed.
+ */
 export async function setMcpEnabled(
   enabled: boolean,
+  media: boolean,
   invoke?: InvokeFn,
 ): Promise<McpStatus | null> {
   try {
     return parseMcpStatus(
       await invokeCommand<unknown>(
         BACKEND_COMMANDS.SET_MCP_ENABLED,
-        { enabled },
+        // Rust reads an absent `media` as false.
+        enabled && media ? { enabled, media } : { enabled },
         invoke,
       ),
     );

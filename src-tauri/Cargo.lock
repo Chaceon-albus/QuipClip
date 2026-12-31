@@ -3112,6 +3112,7 @@ name = "quipclip"
 version = "0.2.2"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "ebur128",
  "getrandom 0.3.4",
  "http-range",

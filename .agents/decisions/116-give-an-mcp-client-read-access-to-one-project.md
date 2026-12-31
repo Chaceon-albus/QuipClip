@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-30
 - Deciders: capric98
-- Amended by: ADR 117
+- Amended by: ADR 117, ADR 118
 
 ## Context
 
@@ -44,6 +44,8 @@ Use these tools for the first reads.
 
 Limit the size of a page and of a result. Give the client no file path
 or system diagnostic. These reads start no jobs and change no edits.
+ADR 118 adds optional reads that run FFmpeg. They keep the project
+and revision checks of this record.
 
 Give each result the project ID and a revision. Change the revision when
 the clips, source facts, segments, audio choices or subtitles change.

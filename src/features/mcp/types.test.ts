@@ -140,6 +140,20 @@ describe("parseMcpStatus", () => {
     expect(parseMcpStatus({ ...ON, token: "secret" })).toEqual(ON);
   });
 
+  it("tells of the access to pictures and audio only while a server gives it", () => {
+    const shared = { ...ON, media: true };
+    expect(parseMcpStatus(shared)).toStrictEqual(shared);
+    // A change of the token keeps the access.
+    expect(parseMcpStatus({ ...shared, busy: true })).toHaveProperty("media", true);
+    for (const status of [ON, { ...ON, media: false }]) {
+      expect(parseMcpStatus(status)).toStrictEqual(ON);
+    }
+    expect(parseMcpStatus({ ...OFF, media: true })).toStrictEqual(OFF);
+    for (const media of [null, 1, "true", {}]) {
+      expect(parseMcpStatus({ ...ON, media }), JSON.stringify(media)).toBeNull();
+    }
+  });
+
   it("keeps the text of the system for a start that failed", () => {
     const failed = { ...OFF, error: "startFailed" };
     const detail = "Address already in use (os error 48)";

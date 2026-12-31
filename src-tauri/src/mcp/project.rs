@@ -1,18 +1,22 @@
 //! The reads of the project for the tools. The main window owns the project, so each read asks its page.
 
+use super::decode::{self, Failure, Output, ProcessSlot, Request, Source};
+use super::media::{Decoder, MediaError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::sync::oneshot;
 
 /// The event that tells the main window to take a request. Its payload is a [`ReadEvent`]. The
 /// frontend holds the same name.
 pub const READ_EVENT: &str = "mcp:read";
 
-/// The reads of a client. `current_project` is not one of them, because only a grant asks for it.
+/// The reads of a client. `current_project` and `resolve_media` are not among them, because only this
+/// file asks for them. The answer to the second one has the path of a file.
 const READ_TOOLS: [&str; 3] = ["get_project", "read_transcript", "get_waveform"];
 
 /// The requests that can wait at a time.
@@ -101,6 +105,15 @@ struct Version {
     revision: u64,
 }
 
+/// One clip in one revision of a project, as a client names it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ClipVersion {
+    pub(super) project_id: String,
+    pub(super) revision: u64,
+    pub(super) clip_id: String,
+}
+
 /// A request that has no answer yet.
 struct Pending {
     /// The request, until the main window takes it.
@@ -136,6 +149,10 @@ pub(crate) struct ProjectRequests {
     emit: Arc<dyn Fn(ReadEvent) -> bool + Send + Sync>,
     waiting: Arc<Mutex<Waiting>>,
     time_limit: Duration,
+    /// It is here because there is one of it in a process, also after a new start of the service.
+    decoder: Decoder,
+    /// The process of `decoder`, for [`Self::close_for_exit`].
+    process: Arc<ProcessSlot>,
 }
 
 impl Default for ProjectRequests {
@@ -147,24 +164,49 @@ impl Default for ProjectRequests {
 
 impl ProjectRequests {
     /// `emit` sends the event of a request to the main window, and answers whether it could send it.
-    /// It runs with no lock.
+    /// It runs with no lock. These requests have no decoder, so each read of media fails.
     pub(crate) fn new(emit: impl Fn(ReadEvent) -> bool + Send + Sync + 'static) -> Self {
         Self {
             emit: Arc::new(emit),
             waiting: Arc::default(),
             time_limit: TIME_LIMIT,
+            decoder: Decoder::new(|_, _, _| Err(Failure::Unavailable)),
+            process: Arc::default(),
         }
     }
 
+    pub(super) fn with_decoder(self, decoder: Decoder) -> Self {
+        Self { decoder, ..self }
+    }
+
+    /// Decodes with FFmpeg, which the decoder finds with the settings in the directory `app_data`.
+    fn with_ffmpeg(self, app_data: Option<PathBuf>) -> Self {
+        let process = Arc::clone(&self.process);
+        let decoder = Decoder::new(move |source, request, cancel| match &app_data {
+            Some(app_data) => decode::decode(app_data, source, request, cancel, &process),
+            None => Err(Failure::Unavailable),
+        });
+        self.with_decoder(decoder)
+    }
+
     pub(crate) fn for_app<R: Runtime>(app: &AppHandle<R>) -> Self {
+        let app_data = app.path().app_data_dir().ok();
         let app = app.clone();
         Self::new(move |event| {
             app.emit_to(crate::MAIN_WINDOW_LABEL, READ_EVENT, event)
                 .is_ok()
         })
+        .with_ffmpeg(app_data)
     }
 
-    /// Gives access to the project that is open now, and to no later one.
+    /// Kills the process of the decoder and refuses each later one, for all clones and for good. It
+    /// does not wait for the end of the process ([`ProcessSlot::close`]).
+    pub(super) fn close_for_exit(&self) {
+        self.process.close();
+    }
+
+    /// Gives access to the project that is open now, and to no later one. The access does not include
+    /// the media ([`ProjectGrant::with_media`]).
     pub(crate) async fn grant(&self) -> Result<ProjectGrant, ProjectError> {
         let (version, _) = self.ask(json!({ "tool": "current_project" })).await?;
         if version.project_id.is_empty() {
@@ -173,6 +215,7 @@ impl ProjectRequests {
         Ok(ProjectGrant {
             requests: self.clone(),
             project_id: version.project_id.into(),
+            media: false,
         })
     }
 
@@ -254,9 +297,19 @@ fn value_of(result: Value) -> Result<Value, ProjectError> {
 pub(crate) struct ProjectGrant {
     requests: ProjectRequests,
     project_id: Arc<str>,
+    /// True when the user also gave access to the pictures and the sound of the project.
+    media: bool,
 }
 
 impl ProjectGrant {
+    pub(super) fn with_media(self, media: bool) -> Self {
+        Self { media, ..self }
+    }
+
+    pub(super) fn has_media(&self) -> bool {
+        self.media
+    }
+
     /// Reads the project of this grant. `request` is a flat object with one of [`READ_TOOLS`] in
     /// `tool`. A request with no project ID gets the one of the grant.
     pub(crate) async fn read(&self, request: Value) -> Result<Value, ProjectError> {
@@ -285,19 +338,66 @@ impl ProjectGrant {
             }
             answer => answer?,
         };
+        self.check(&version, revision)?;
+        Ok(value)
+    }
+
+    /// Checks that an answer is about the project of this grant, in the revision of the request.
+    fn check(&self, version: &Version, revision: Option<u64>) -> Result<(), ProjectError> {
         if *version.project_id != *self.project_id {
             return Err(ProjectError::ProjectChanged);
         }
         if revision.is_some_and(|revision| revision != version.revision) {
             return Err(ProjectError::StaleProject);
         }
-        Ok(value)
+        Ok(())
+    }
+
+    /// Decodes pictures or sound of `clip`. The end of this future cancels the decoder.
+    pub(super) async fn read_media(
+        &self,
+        clip: &ClipVersion,
+        request: Request,
+    ) -> Result<Output, MediaError> {
+        if !self.media {
+            return Err(MediaError::MediaDisabled);
+        }
+        let decoder = &self.requests.decoder;
+        let place = decoder.reserve()?;
+        let source = self.resolve_media(clip).await?;
+        let is_audio = matches!(request, Request::Audio { .. });
+        if is_audio && source.audio_stream_index.is_none() {
+            return Err(ProjectError::NoAudio.into());
+        }
+        let output = decoder.decode(place, source.clone(), request).await?;
+        // The user can edit the project while the decoder works. The client then must read it again.
+        if self.resolve_media(clip).await? != source {
+            return Err(MediaError::SourceChanged);
+        }
+        Ok(output)
+    }
+
+    /// The source of `clip`, for the decoder alone.
+    async fn resolve_media(&self, clip: &ClipVersion) -> Result<Source, ProjectError> {
+        if *clip.project_id != *self.project_id {
+            return Err(ProjectError::StaleProject);
+        }
+        let mut request = json!(clip);
+        request["tool"] = json!("resolve_media");
+        let (version, mut value) = self.requests.ask(request).await?;
+        self.check(&version, Some(clip.revision))?;
+        // The text of a parse error could quote the path, so it ends here.
+        value
+            .get_mut("source")
+            .and_then(|source| serde_json::from_value(source.take()).ok())
+            .ok_or(ProjectError::InvalidResponse)
     }
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::mcp::media::tests::{sample_decoder, source};
     use tauri::async_runtime::block_on;
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
@@ -460,6 +560,10 @@ pub(super) mod tests {
                     ProjectError::InvalidRequest,
                 ),
                 (
+                    json!({ "tool": "resolve_media", "revision": 1, "clipId": "clip" }),
+                    ProjectError::InvalidRequest,
+                ),
+                (
                     json!({ "tool": "get_project", "revision": "1" }),
                     ProjectError::InvalidRequest,
                 ),
@@ -471,6 +575,147 @@ pub(super) mod tests {
                 assert_eq!(grant.read(request).await, Err(error));
             }
             assert!(heard.try_recv().is_err());
+        });
+    }
+
+    fn clip_of(project_id: &str) -> ClipVersion {
+        ClipVersion {
+            project_id: project_id.to_owned(),
+            revision: 1,
+            clip_id: "clip".to_owned(),
+        }
+    }
+
+    fn a_frame() -> Request {
+        Request::Frames {
+            times_ms: vec![5],
+            max_edge: 1024,
+        }
+    }
+
+    #[test]
+    fn media_needs_the_same_source_before_and_after_the_decoder() {
+        block_on(async {
+            let (requests, mut heard) = broker();
+            let requests = requests.with_decoder(sample_decoder());
+            let grant = granted(&requests, &mut heard).await.with_media(true);
+            let refusal = |code: &str| json!({ "ok": false, "error": code });
+            let resolved = |project_id: &str, revision: u64, path: &str| {
+                let mut result = version(project_id, revision);
+                result["value"]["source"] = source(path);
+                result
+            };
+            let film = || resolved("a", 1, "/private/film.mp4");
+            let clip = clip_of("a");
+            // Each round needs the one place of the decoder, so each one also gave it back.
+            for (before, after, error) in [
+                (film(), Some(film()), None),
+                (
+                    film(),
+                    Some(resolved("a", 1, "/private/other.mp4")),
+                    Some(MediaError::SourceChanged),
+                ),
+                (
+                    film(),
+                    Some(refusal("staleProject")),
+                    Some(ProjectError::StaleProject.into()),
+                ),
+                (
+                    film(),
+                    Some(resolved("b", 1, "/private/film.mp4")),
+                    Some(ProjectError::ProjectChanged.into()),
+                ),
+                (
+                    resolved("a", 2, "/private/film.mp4"),
+                    None,
+                    Some(ProjectError::StaleProject.into()),
+                ),
+                (
+                    refusal("clipNotFound"),
+                    None,
+                    Some(ProjectError::ClipNotFound.into()),
+                ),
+                // An answer with no source.
+                (
+                    version("a", 1),
+                    None,
+                    Some(ProjectError::InvalidResponse.into()),
+                ),
+            ] {
+                let (read, ()) = tokio::join!(grant.read_media(&clip, a_frame()), async {
+                    let asked = reply(&requests, &mut heard, before).await;
+                    assert_eq!(
+                        asked,
+                        json!({
+                            "tool": "resolve_media", "projectId": "a", "revision": 1,
+                            "clipId": "clip",
+                        })
+                    );
+                    if let Some(after) = after {
+                        assert_eq!(reply(&requests, &mut heard, after).await, asked);
+                    }
+                });
+                assert_eq!(read.err(), error);
+                assert!(heard.try_recv().is_err());
+            }
+        });
+    }
+
+    #[test]
+    fn sound_needs_an_audio_stream() {
+        block_on(async {
+            let (requests, mut heard) = broker();
+            let requests = requests.with_decoder(sample_decoder());
+            let grant = granted(&requests, &mut heard).await.with_media(true);
+            let mut silent = version("a", 1);
+            silent["value"]["source"] = source("/private/film.mp4");
+            silent["value"]["source"]["audioStreamIndex"] = Value::Null;
+            let clip = clip_of("a");
+            let request = Request::Audio {
+                start_ms: 0,
+                duration_ms: 1000,
+            };
+            let (read, _) = tokio::join!(
+                grant.read_media(&clip, request),
+                reply(&requests, &mut heard, silent)
+            );
+            assert_eq!(read.err(), Some(ProjectError::NoAudio.into()));
+        });
+    }
+
+    #[test]
+    fn the_main_window_does_not_hear_of_media_outside_the_grant() {
+        block_on(async {
+            let (requests, mut heard) = broker();
+            let requests = requests.with_decoder(sample_decoder());
+            let grant = granted(&requests, &mut heard).await;
+            assert!(!grant.has_media());
+            let read = grant.read_media(&clip_of("a"), a_frame()).await;
+            assert_eq!(read.err(), Some(MediaError::MediaDisabled));
+
+            let grant = grant.with_media(true);
+            let read = grant.read_media(&clip_of("b"), a_frame()).await;
+            assert_eq!(read.err(), Some(ProjectError::StaleProject.into()));
+            assert!(heard.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn the_exit_of_the_service_closes_the_decoder() {
+        block_on(async {
+            let (requests, _heard) = broker();
+            let requests = requests.with_ffmpeg(Some(std::env::temp_dir()));
+            let service = crate::mcp::McpService::new(requests.clone(), || {});
+            let decode = || async {
+                let place = requests.decoder.reserve().expect("the place is free");
+                let film = serde_json::from_value(source("/missing/film.mp4")).expect("a source");
+                requests.decoder.decode(place, film, a_frame()).await.err()
+            };
+            // It comes as far as the file, which is missing.
+            assert_eq!(decode().await, Some(MediaError::SourceChanged));
+            service.close_for_exit();
+            // The decoder is canceled before that, although this call still waits for it.
+            assert_eq!(decode().await, Some(MediaError::MediaUnavailable));
         });
     }
 

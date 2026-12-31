@@ -7,7 +7,8 @@
  * not wait any more.
  *
  * The first request is `current_project`: a start of the server asks for the project that it gives
- * access to. No client can send it. The other requests are the reads of the clients.
+ * access to. `resolve_media` asks for the source file of a clip, for the media decoder of Rust, and only
+ * its answer has a path. No client can send these two. The other requests are the reads of the clients.
  *
  * One reader answers all requests until the release, because a new reader gives the open project a new
  * identifier. A new token therefore keeps the access to the project. Nothing follows the stores before
@@ -23,11 +24,12 @@ import {
   type EventSubscribe,
   type InvokeFn,
 } from "@/lib/ipc";
+import { RESOLVE_MEDIA, type McpResolvedMedia } from "./mediaSource";
 import { createMcpProjectReader, type McpProjectReader } from "./reader";
-import { parseMcpReadRequest } from "./request";
+import { parseMcpReadRequest, parseResolveMediaRequest } from "./request";
 import type { McpProjectVersion, McpReadResult, McpReadValue } from "./types";
 
-type BridgeResult = McpReadResult<McpReadValue | McpProjectVersion>;
+type BridgeResult = McpReadResult<McpReadValue | McpProjectVersion | McpResolvedMedia>;
 
 /** The form of an ID of Rust: 16 random bytes. */
 const READ_ID = /^[0-9a-f]{32}$/;
@@ -45,12 +47,15 @@ function readIdOf(payload: unknown): string | null {
   return typeof id === "string" && READ_ID.test(id) ? id : null;
 }
 
+function toolOf(request: unknown): unknown {
+  return typeof request === "object" && request !== null
+    ? (request as Readonly<Record<string, unknown>>).tool
+    : undefined;
+}
+
 function isCurrentProjectRequest(request: unknown): boolean {
   return (
-    typeof request === "object" &&
-    request !== null &&
-    Object.keys(request).length === 1 &&
-    (request as Readonly<Record<string, unknown>>).tool === "current_project"
+    toolOf(request) === "current_project" && Object.keys(request as object).length === 1
   );
 }
 
@@ -92,14 +97,15 @@ export function startMcpReadBridge({
       reader ??= createReader();
       return { ok: true, value: reader.current() };
     }
+    const isMedia = toolOf(request) === RESOLVE_MEDIA;
     if (reader !== null) {
-      return reader.read(request);
+      return isMedia ? reader.resolveMedia(request) : reader.read(request);
     }
     // The server got its access from this page before a reload, so that project is gone.
-    return {
-      ok: false,
-      error: parseMcpReadRequest(request) === null ? "invalidRequest" : "staleProject",
-    };
+    const parsed = isMedia
+      ? parseResolveMediaRequest(request)
+      : parseMcpReadRequest(request);
+    return { ok: false, error: parsed === null ? "invalidRequest" : "staleProject" };
   };
 
   const answer = async (id: string): Promise<void> => {

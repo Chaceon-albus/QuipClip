@@ -68,14 +68,18 @@ function createHarness(initial: McpStatus) {
   });
   const clipboard = { text: null as string | null, outcome: "copied" as CopyOutcome };
   const timers: { callback: () => void; delayMs: number }[] = [];
-  const setEnabled = vi.fn((enabled: boolean): Promise<McpStatus | null> => {
-    const revision = server.status.revision + 1;
-    server.status = enabled ? on(revision) : { ...OFF, revision };
-    return Promise.resolve(server.status);
-  });
+  const setEnabled = vi.fn(
+    (enabled: boolean, media: boolean): Promise<McpStatus | null> => {
+      const revision = server.status.revision + 1;
+      server.status = enabled
+        ? { ...on(revision), ...(media ? { media: true as const } : {}) }
+        : { ...OFF, revision };
+      return Promise.resolve(server.status);
+    },
+  );
   const rotateToken = vi.fn((): Promise<McpStatus | null> => {
     server.token = "token-2";
-    server.status = on(server.status.revision + 1);
+    server.status = { ...server.status, revision: server.status.revision + 1 };
     return Promise.resolve(server.status);
   });
   const readToken = vi.fn(() => Promise.resolve(server.token));
@@ -507,7 +511,10 @@ describe("the switch", () => {
     expect(harness.monitor.store.getState().status?.running).toBe(true);
 
     await harness.controller.setEnabled(false);
-    expect(harness.setEnabled.mock.calls).toEqual([[true], [false]]);
+    expect(harness.setEnabled.mock.calls).toEqual([
+      [true, false],
+      [false, false],
+    ]);
     expect(harness.monitor.store.getState().status?.running).toBe(false);
   });
 
@@ -533,6 +540,145 @@ describe("the switch", () => {
     harness.setEnabled.mockImplementation(() => Promise.resolve(on(2)));
     await harness.controller.setEnabled(true);
     expect(harness.state().failedAction).toBeNull();
+  });
+});
+
+describe("the access to pictures and audio", () => {
+  const mediaOf = ({ monitor }: ReturnType<typeof createHarness>) =>
+    monitor.store.getState().status?.media;
+
+  it("goes with one start, stays with a new token, and needs a new choice after the stop", async () => {
+    const harness = createHarness(OFF);
+    const stop = harness.controller.start();
+    expect(harness.state().allowsMedia).toBe(false);
+    harness.controller.setMediaAccess(true);
+    await harness.controller.setEnabled(true);
+    expect(mediaOf(harness)).toBe(true);
+    // The status tells of the access now.
+    expect(harness.state().allowsMedia).toBe(false);
+
+    await harness.controller.rotateToken();
+    expect(mediaOf(harness)).toBe(true);
+    await harness.controller.setEnabled(false);
+    await harness.controller.setEnabled(true);
+    expect(mediaOf(harness)).toBeUndefined();
+    expect(harness.setEnabled.mock.calls).toEqual([
+      [true, true],
+      [false, false],
+      [true, false],
+    ]);
+    stop();
+  });
+
+  it("does not come back after a server that stopped by itself", async () => {
+    const harness = createHarness(OFF);
+    const stop = harness.controller.start();
+    harness.controller.setMediaAccess(true);
+    await harness.controller.setEnabled(true);
+    harness.monitor.adopt({ ...OFF, revision: 9, error: "stopped" });
+    expect(harness.state().allowsMedia).toBe(false);
+    stop();
+  });
+
+  it("is not used again when the server stopped before the window saw it run", async () => {
+    const harness = createHarness(OFF);
+    const stop = harness.controller.start();
+    let answer: (status: McpStatus) => void = () => {};
+    harness.setEnabled.mockImplementationOnce(
+      () =>
+        new Promise<McpStatus | null>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    harness.controller.setMediaAccess(true);
+    const start = harness.controller.setEnabled(true);
+    harness.server.status = { ...OFF, revision: 4, error: "stopped" };
+    await harness.monitor.refresh();
+    // The answer of the start is older than the stop.
+    answer({ ...on(3), media: true });
+    await start;
+    expect(harness.monitor.store.getState().status?.error).toBe("stopped");
+    expect(harness.state()).toMatchObject({
+      action: null,
+      failedAction: "enabling",
+      allowsMedia: false,
+    });
+    await harness.controller.setEnabled(true);
+    expect(harness.setEnabled).toHaveBeenLastCalledWith(true, false);
+    stop();
+  });
+
+  it("can be chosen again after a server that stopped by itself", async () => {
+    const harness = createHarness({ ...OFF, revision: 4, error: "stopped" });
+    const stop = harness.controller.start();
+    harness.controller.setMediaAccess(true);
+    // Later reads tell of the same old stop, also after one that failed.
+    for (const isReadable of [true, false, true]) {
+      harness.server.isReadable = isReadable;
+      await harness.monitor.refresh();
+      expect(harness.state().allowsMedia).toBe(true);
+    }
+    await harness.controller.setEnabled(true);
+    expect(harness.setEnabled).toHaveBeenLastCalledWith(true, true);
+    expect(mediaOf(harness)).toBe(true);
+    stop();
+  });
+
+  it("ends with each start that has no known refusal", async () => {
+    for (const [end, allowsMedia] of [
+      [{ error: "projectUnavailable" }, true],
+      [{ error: "startFailed" }, true],
+      [{ error: "startFailed", busy: true }, false],
+      [{ error: "stopped" }, false],
+      [{ error: null }, false],
+      // No status can be read after the start.
+      [null, false],
+    ] as const) {
+      const harness = createHarness(OFF);
+      const stop = harness.controller.start();
+      harness.setEnabled.mockImplementationOnce(() => {
+        harness.server.isReadable = end !== null;
+        harness.server.status = { ...OFF, revision: 1, ...end };
+        return Promise.resolve(null);
+      });
+      harness.controller.setMediaAccess(true);
+      await harness.controller.setEnabled(true);
+      expect(harness.state()).toMatchObject({ failedAction: "enabling", allowsMedia });
+      stop();
+    }
+  });
+
+  it("can be taken back before the start, and stays in view after a start that failed", async () => {
+    const harness = createHarness(OFF);
+    const stop = harness.controller.start();
+    harness.setEnabled.mockImplementationOnce(() => {
+      harness.server.status = { ...OFF, revision: 1, error: "projectUnavailable" };
+      return Promise.resolve(harness.server.status);
+    });
+    harness.controller.setMediaAccess(true);
+    await harness.controller.setEnabled(true);
+    expect(harness.state()).toMatchObject({
+      failedAction: "enabling",
+      allowsMedia: true,
+    });
+    harness.controller.setMediaAccess(false);
+    await harness.controller.setEnabled(true);
+    expect(harness.setEnabled).toHaveBeenLastCalledWith(true, false);
+    stop();
+  });
+
+  it("cannot change while the server runs or changes", async () => {
+    for (const status of [on(1), { ...OFF, busy: true }]) {
+      const { controller, state } = createHarness(status);
+      controller.setMediaAccess(true);
+      expect(state().allowsMedia).toBe(false);
+    }
+    const harness = createHarness(OFF);
+    const start = harness.controller.setEnabled(true);
+    harness.controller.setMediaAccess(true);
+    expect(harness.state().allowsMedia).toBe(false);
+    await start;
+    expect(harness.setEnabled.mock.calls).toEqual([[true, false]]);
   });
 });
 

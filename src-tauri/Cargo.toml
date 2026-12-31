@@ -90,7 +90,8 @@ hyper-util = { version = "=0.1.21", default-features = false, features = ["servi
 # gives the signal that ends an access, the type that `rmcp` takes. `getrandom` reads the random
 # source of the system for the token, and `sha2` above compares it. The lock file already had
 # `hyper`, `tokio-util` and `getrandom` 0.3 for tauri and reqwest, so only `rmcp`, `axum` and their
-# dependencies are new.
+# dependencies are new. `base64` puts pictures and sound into the answers. `rmcp` and reqwest already
+# build this version, so it adds no package.
 rmcp = { version = "3.17.1", default-features = false, features = [
     "macros",
     "server",
@@ -101,6 +102,7 @@ axum = { version = "0.8", default-features = false }
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 tokio-util = { version = "0.7", default-features = false }
 getrandom = "0.3"
+base64 = "0.23.1"
 
 # The meter of ITU-R BS.1770-4 that measures the integrated loudness and the true peak of the audio
 # of an export (ADR 061). A meter in Rust gives the same values with each build of FFmpeg that a

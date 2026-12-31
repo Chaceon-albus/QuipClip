@@ -35,12 +35,17 @@ pub fn read_mcp_status(service: State<'_, Arc<McpService>>) -> McpStatus {
 
 /// Starts or stops the service, and answers with the new status. After a rejection, the status
 /// holds the cause.
+///
+/// With `media`, a start also lets the clients read pictures and sound of the project. Without the
+/// argument they cannot.
 #[tauri::command]
 pub async fn set_mcp_enabled(
     service: State<'_, Arc<McpService>>,
     enabled: bool,
+    media: Option<bool>,
 ) -> Result<McpStatus, McpError> {
-    service.inner().set_enabled(enabled).await
+    let media = media.unwrap_or(false);
+    service.inner().set_enabled_with(enabled, media).await
 }
 
 /// Replaces the token of the service that runs, and answers with the new status.

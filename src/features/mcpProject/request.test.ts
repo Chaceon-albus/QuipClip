@@ -1,9 +1,37 @@
 import { describe, expect, it } from "vitest";
-import { parseMcpReadRequest } from "./request";
+import { parseMcpReadRequest, parseResolveMediaRequest } from "./request";
 
 const CLIP = { projectId: "p", revision: 3, clipId: "c" };
 const TRANSCRIPT = { tool: "read_transcript", ...CLIP };
 const WAVEFORM = { tool: "get_waveform", ...CLIP, startMs: 0, durationMs: 1000 };
+
+describe("parseResolveMediaRequest", () => {
+  const MEDIA = { tool: "resolve_media", ...CLIP };
+
+  it("reads the private request, which is none of the reads of a client", () => {
+    expect(parseResolveMediaRequest(MEDIA)).toEqual(MEDIA);
+    expect(parseMcpReadRequest(MEDIA)).toBeNull();
+  });
+
+  it.each([
+    ["no object", null],
+    ["another tool", { ...MEDIA, tool: "get_project" }],
+    ["an unknown field", { ...MEDIA, path: "/a" }],
+    [
+      "an unknown field in the place of the clip",
+      { tool: "resolve_media", projectId: "p", revision: 3, path: "/a" },
+    ],
+    ["no project", { ...MEDIA, projectId: null }],
+    ["an empty clip", { ...MEDIA, clipId: "" }],
+    ["a clip that is too long", { ...MEDIA, clipId: "c".repeat(201) }],
+    ["no revision", { tool: "resolve_media", projectId: "p", clipId: "c" }],
+    ["a revision with a fraction", { ...MEDIA, revision: 1.5 }],
+    ["a negative revision", { ...MEDIA, revision: -1 }],
+    ["a revision as text", { ...MEDIA, revision: "3" }],
+  ])("refuses %s", (_name, request) => {
+    expect(parseResolveMediaRequest(request)).toBeNull();
+  });
+});
 
 describe("parseMcpReadRequest", () => {
   it("fills in the optional fields, also when they are null", () => {

@@ -3,7 +3,8 @@
  * window, at once and with no change of them.
  */
 
-import { parseMcpReadRequest } from "./request";
+import { resolveMedia, type McpResolvedMedia } from "./mediaSource";
+import { parseMcpReadRequest, parseResolveMediaRequest } from "./request";
 import { createProjectRevision } from "./revision";
 import { readProject } from "./snapshot";
 import { PAGE_STORES, type McpProjectStores } from "./stores";
@@ -14,6 +15,11 @@ import { readWaveform } from "./waveform";
 export interface McpProjectReader {
   /** Answers a request of any shape (`parseMcpReadRequest`). */
   readonly read: (request: unknown) => McpReadResult;
+  /**
+   * Answers the private request `resolve_media` (`parseResolveMediaRequest`). The value has the path of
+   * a file, so it must only go to Rust. `read` refuses this request.
+   */
+  readonly resolveMedia: (request: unknown) => McpReadResult<McpResolvedMedia>;
   /** The project and its revision now. */
   readonly current: () => McpProjectVersion;
   /** True while the project and its revision are those of `version`. */
@@ -71,6 +77,20 @@ export function createMcpProjectReader({
         case "get_waveform":
           return readWaveform(stores, version, request);
       }
+    },
+    resolveMedia: (value) => {
+      if (disposed) {
+        return { ok: false, error: "readerDisposed" };
+      }
+      const request = parseResolveMediaRequest(value);
+      if (request === null) {
+        return { ok: false, error: "invalidRequest" };
+      }
+      const version = revision.current();
+      return request.projectId === version.projectId &&
+        request.revision === version.revision
+        ? resolveMedia(stores, version, request)
+        : { ok: false, error: "staleProject" };
     },
     current: revision.current,
     isCurrent: ({ projectId, revision: expected }) => {

@@ -21,7 +21,8 @@
 //! A connection carries one request. So [`Limits::connections`] also limits the requests, and
 //! [`Limits::connection_time`] limits a request from its first byte to the last byte of its answer,
 //! also when the answer is a stream. A client that sends or reads slowly cannot hold a place for
-//! longer than that.
+//! longer than that. The close of a connection, for any reason, also stops the work for its request
+//! ([`Closed`]).
 
 use super::access::Access;
 use super::pairing::Pairing;
@@ -48,6 +49,7 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 /// The one path of the service.
 pub(super) const PATH: &str = "/mcp";
@@ -158,6 +160,11 @@ pub(super) fn is_failure_of_the_client(error: &io::Error) -> bool {
 /// Where [`admit`] puts the access of the one request of a connection.
 type Admitted = Arc<watch::Sender<Option<Arc<Access>>>>;
 
+/// The signal that the connection of a request is closed. The MCP transport can run a tool in a task
+/// of its own, which does not end with the connection.
+#[derive(Clone)]
+struct Closed(CancellationToken);
+
 /// Waits for the end of the access that [`admit`] found. It waits forever while there is none.
 async fn end_of_admitted(mut admitted: watch::Receiver<Option<Arc<Access>>>) {
     let access = match admitted.wait_for(Option::is_some).await {
@@ -180,7 +187,12 @@ async fn serve_connection(
 ) {
     let (admitted, access) = watch::channel(None);
     let admitted: Admitted = Arc::new(admitted);
-    let router = router.layer(Extension(admitted));
+    let closed = CancellationToken::new();
+    // An abort of this task closes the connection too.
+    let _guard = closed.clone().drop_guard();
+    let router = router
+        .layer(Extension(admitted))
+        .layer(Extension(Closed(closed)));
     let connection = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(limits.head_time)
@@ -222,8 +234,11 @@ impl Gate {
 /// path needs a token too.
 fn router(gate: Gate, project: ProjectGrant) -> Router {
     let authority = Arc::clone(&gate.authority);
-    let tools = move |Extension(access): Extension<Arc<Access>>, request: Request| {
-        answer(Arc::clone(&authority), project.clone(), access, request)
+    let tools = move |Extension(access): Extension<Arc<Access>>,
+                      Extension(closed): Extension<Closed>,
+                      request: Request| {
+        let project = project.clone();
+        answer(Arc::clone(&authority), project, access, closed, request)
     };
     Router::new()
         .route(PATH, any(tools))
@@ -237,11 +252,18 @@ async fn answer(
     authority: Arc<str>,
     project: ProjectGrant,
     access: Arc<Access>,
+    Closed(closed): Closed,
     request: Request,
 ) -> Response {
     let end = access.end_signal();
     let transport = StreamableHttpService::new(
-        move || Ok(QuipClipTools::new(Arc::clone(&access), project.clone())),
+        move || {
+            Ok(QuipClipTools::new(
+                Arc::clone(&access),
+                project.clone(),
+                closed.clone(),
+            ))
+        },
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)

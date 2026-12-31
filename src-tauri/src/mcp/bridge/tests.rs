@@ -22,11 +22,14 @@ const TEST_LIMIT: Duration = Duration::from_secs(20);
 
 const CODE: &str = "QC-K7MX-8256-3941";
 
-const READS: [&str; 4] = [
+const READS: [&str; 7] = [
     "get_status",
     "get_project",
     "read_transcript",
     "get_waveform",
+    "get_frame",
+    "sample_frames",
+    "read_audio",
 ];
 
 fn id_of(digit: char) -> String {
@@ -260,9 +263,15 @@ impl QuipClip {
 
     /// A QuipClip with the real HTTP service, beside a main window that shows `project`.
     async fn with_project(project: &'static str) -> (Self, Arc<McpService>) {
+        Self::with_access(project, false).await
+    }
+
+    /// [`Self::with_project`], also with the media of the project.
+    async fn with_access(project: &'static str, media: bool) -> (Self, Arc<McpService>) {
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let (service, _) = service_beside(&Page::new(project), address, Limits::DEFAULT);
-        let status = service.set_enabled(true).await.expect("it starts");
+        let status = service.set_enabled_with(true, media).await;
+        let status = status.expect("it starts");
         let url = status.url.expect("it has an address");
         let port = url
             .trim_end_matches(PATH)
@@ -366,7 +375,7 @@ fn the_tools_are_those_of_the_service_with_a_connection_and_four_more() {
             let tool = tools.iter().find(|tool| tool["name"] == name);
             tool.unwrap_or_else(|| panic!("no tool {name}"))
         };
-        assert_eq!(tools.len(), 8, "{list}");
+        assert_eq!(tools.len(), 11, "{list}");
 
         let definitions = QuipClipTools::definitions();
         assert_eq!(definitions.each_ref().map(|tool| &*tool.name), READS);
@@ -520,6 +529,50 @@ fn each_connection_reads_its_own_quipclip_and_ends_alone() {
 
         first_service.set_enabled(false).await.expect("it stops");
         second_service.set_enabled(false).await.expect("it stops");
+    });
+}
+
+#[test]
+fn the_files_of_an_answer_come_through_the_bridge() {
+    block_on(async {
+        let mut client = Client::start().await;
+        for (media, digit) in [(false, '1'), (true, '2')] {
+            let (mut quipclip, service) = QuipClip::with_access("one", media).await;
+            let id = id_of(digit);
+            let _stream = quipclip.connect(&mut client, &id).await;
+            let mut arguments = json!({
+                CONNECTION_ID: id, "projectId": "one", "revision": 1, "clipId": "clip",
+            });
+            let status = client
+                .read("get_status", json!({ CONNECTION_ID: id }))
+                .await;
+            let capabilities = status["capabilities"].as_array().expect("a list");
+            assert_eq!(capabilities.contains(&json!("mediaRead")), media);
+
+            let mut frames = arguments.clone();
+            frames["timesMs"] = json!([9, 3]);
+            arguments["startMs"] = json!(0);
+            arguments["durationMs"] = json!(100);
+            if media {
+                let result = client.call("sample_frames", frames).await;
+                assert_eq!(content_of(&result)["timesMs"], json!([9, 3]));
+                let picture =
+                    |data| json!({ "type": "image", "data": data, "mimeType": "image/jpeg" });
+                let blocks = result["content"].as_array().expect("the blocks");
+                assert_eq!(blocks[1..], [picture("CQIA"), picture("AwIA")]);
+                assert!(!result.to_string().contains("private"), "{result}");
+
+                let result = client.call("read_audio", arguments).await;
+                assert_eq!(content_of(&result)["actualDurationMs"], 100);
+                assert_eq!(result["content"][1]["type"], "audio");
+                assert_eq!(result["content"][1]["mimeType"], "audio/wav");
+            } else {
+                for (tool, arguments) in [("sample_frames", frames), ("read_audio", arguments)] {
+                    assert_eq!(client.refusal(tool, arguments).await, "mediaDisabled");
+                }
+            }
+            service.set_enabled(false).await.expect("it stops");
+        }
     });
 }
 
@@ -796,6 +849,32 @@ fn an_answer_of_the_service_keeps_its_content_and_no_other_text() {
             assert_eq!(result["isError"] == true, is_error);
             assert_eq!(result["structuredContent"], content);
             assert_eq!(content_of(&result), content);
+        }
+
+        let with_block = |block: Value| {
+            let content = json!({ "projectId": "one" });
+            let result = json!({ "content": [block], "structuredContent": content });
+            json!({ "jsonrpc": "2.0", "id": 1, "result": result }).to_string()
+        };
+        // Only the known fields of a block come through.
+        let block = json!({
+            "type": "image", "data": "BQQA", "mimeType": "image/jpeg", "path": "secret",
+        });
+        let result = call_with("200 OK", &with_block(block)).await;
+        let result = serde_json::to_value(result.expect("a result"));
+        assert_eq!(
+            result.expect("a result serializes")["content"][1],
+            json!({ "type": "image", "data": "BQQA", "mimeType": "image/jpeg" })
+        );
+        for block in [
+            json!({ "type": "image", "data": "BQQA", "mimeType": "text/html" }),
+            json!({ "type": "audio", "data": "BQQA", "mimeType": "image/jpeg" }),
+            json!({ "type": "image", "mimeType": "image/jpeg" }),
+            json!({ "type": "resource_link", "uri": "file:///secret", "name": "secret" }),
+            json!("secret"),
+        ] {
+            let answer = call_with("200 OK", &with_block(block)).await;
+            assert_eq!(answer.err(), Some(BridgeError::RequestFailed));
         }
 
         let error = |code: i64| {

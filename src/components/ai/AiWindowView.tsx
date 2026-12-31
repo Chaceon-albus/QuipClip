@@ -8,10 +8,12 @@ import type { McpPairingState } from "@/features/mcp/pairingMonitor";
 import type { McpStatusView } from "@/features/mcp/statusMonitor";
 import { cn } from "@/lib/utils";
 import { AiHttpSection } from "./AiHttpSection";
+import { AiMediaSection } from "./AiMediaSection";
 import { AiPairingSection } from "./AiPairingSection";
 import { AiSetupSection } from "./AiSetupSection";
 import {
   isAiCopyLocked,
+  isMediaChoiceLocked,
   type AiWindowController,
   type AiWindowState,
 } from "./aiWindowController";
@@ -35,6 +37,7 @@ export interface AiWindowViewProps {
   readonly actions: Pick<
     AiWindowController,
     | "setEnabled"
+    | "setMediaAccess"
     | "rotateToken"
     | "copy"
     | "copyPrompt"
@@ -46,9 +49,10 @@ export interface AiWindowViewProps {
 }
 
 /**
- * The content of the AI window: the switch with the status, the problem of the last action, the
- * pairing code with the paired clients, and the sections for the setup and for direct HTTP. The
- * code and direct HTTP show only while the server runs.
+ * The content of the AI window: the switch with the status, the problem of the last action, the access
+ * to pictures and audio, the pairing code with the paired clients, and the sections for the setup and
+ * for direct HTTP. The code and direct HTTP show only while the server runs. The access shows only with
+ * a status: without one, the server can still give an access that the window does not know of.
  *
  * The switch and Regenerate stay enabled while an action runs, because a disabled control loses the
  * keyboard focus. The controller ignores a second press. They also stay enabled during a copy, so the
@@ -63,6 +67,7 @@ export function AiWindowView({ view, pairing, state, actions }: AiWindowViewProp
   const switchId = useId();
   const statusId = useId();
   const privacyId = useId();
+  const mediaId = useId();
   const problemRef = useRef<HTMLDivElement>(null);
 
   const { status } = view;
@@ -71,6 +76,11 @@ export function AiWindowView({ view, pairing, state, actions }: AiWindowViewProp
   const isLocked = isAiCopyLocked(view, state);
   const isOn =
     action === "enabling" ? true : action === "disabling" ? false : isRunning;
+  const allowsMedia = isRunning ? status.media === true : state.allowsMedia;
+  // The texts are below the switch, so the focus alone must tell what the user allows. The text of the
+  // access is not there without a status.
+  const consentIds =
+    status !== null && allowsMedia ? `${privacyId} ${mediaId}` : privacyId;
   const line = presentAiStatus(view, action, state.hasNewToken);
   const problem = presentAiProblem(view, state, pairing.phase);
   // The text belongs to the error of the status. While the server runs, a problem is another one.
@@ -105,8 +115,7 @@ export function AiWindowView({ view, pairing, state, actions }: AiWindowViewProp
             checked={isOn}
             disabled={status === null}
             aria-busy={action === "enabling" || action === "disabling"}
-            // The privacy text is below the switch, so the focus alone must tell what the user allows.
-            aria-describedby={isOn ? statusId : `${statusId} ${privacyId}`}
+            aria-describedby={isOn ? statusId : `${statusId} ${consentIds}`}
             onCheckedChange={(checked) => {
               void actions.setEnabled(checked);
             }}
@@ -142,6 +151,18 @@ export function AiWindowView({ view, pairing, state, actions }: AiWindowViewProp
         />
       ) : null}
 
+      {isRunning ? null : (
+        <p className="text-xs text-muted-foreground">{t("aiWindow.hint")}</p>
+      )}
+      {status === null ? null : (
+        <AiMediaSection
+          isAllowed={allowsMedia}
+          isRunning={isRunning}
+          isLocked={isMediaChoiceLocked(view, state)}
+          warningId={mediaId}
+          actions={actions}
+        />
+      )}
       {isRunning ? (
         <AiPairingSection
           pairing={pairing}
@@ -149,9 +170,7 @@ export function AiWindowView({ view, pairing, state, actions }: AiWindowViewProp
           isPromptCopied={copied === "prompt"}
           actions={actions}
         />
-      ) : (
-        <p className="text-xs text-muted-foreground">{t("aiWindow.hint")}</p>
-      )}
+      ) : null}
 
       <div className="space-y-2">
         <AiSetupSection state={state} isLocked={isLocked} actions={actions} />

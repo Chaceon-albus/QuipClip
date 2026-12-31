@@ -90,6 +90,11 @@ export interface AiWindowState {
   readonly pairingDone: "newCode" | "disconnected" | null;
   /** The AI tool whose setup and configuration the window copies. */
   readonly client: McpClientId;
+  /**
+   * True when the next start also gives pictures and audio of the source files. Each start ends the
+   * choice, except one that Rust refused (`isStartRefused`). The status tells what a server gives.
+   */
+  readonly allowsMedia: boolean;
 }
 
 export const INITIAL_AI_WINDOW_STATE: AiWindowState = {
@@ -102,7 +107,29 @@ export const INITIAL_AI_WINDOW_STATE: AiWindowState = {
   setupFailure: null,
   pairingDone: null,
   client: DEFAULT_MCP_CLIENT,
+  allowsMedia: false,
 };
+
+/** True while the access to pictures and audio cannot change: from a start until the end of the stop. */
+export function isMediaChoiceLocked(
+  { status }: McpStatusView,
+  { action }: Pick<AiWindowState, "action">,
+): boolean {
+  return action !== null || status === null || status.running || status.busy;
+}
+
+/**
+ * True when `status`, read after a start, proves that no server ran. After each other end, a server can
+ * have used the choice of the user and stopped before the window saw it run.
+ */
+function isStartRefused(status: McpStatus | null): boolean {
+  return (
+    status !== null &&
+    !status.running &&
+    !status.busy &&
+    (status.error === "startFailed" || status.error === "projectUnavailable")
+  );
+}
 
 /**
  * True while no copy that needs the server can start, and while the code and the AI tool cannot
@@ -121,7 +148,7 @@ export function isAiCopyLocked(
 export interface AiWindowControllerOptions {
   readonly monitor?: McpStatusMonitor;
   readonly pairing?: McpPairingMonitor;
-  readonly setEnabled?: (enabled: boolean) => Promise<McpStatus | null>;
+  readonly setEnabled?: (enabled: boolean, media: boolean) => Promise<McpStatus | null>;
   readonly rotateToken?: () => Promise<McpStatus | null>;
   readonly readToken?: () => Promise<string | null>;
   readonly readBridgeCommand?: () => Promise<string | null>;
@@ -137,6 +164,8 @@ export interface AiWindowController {
   /** Keeps the status and the pairing current, and returns the function that stops it. */
   readonly start: () => () => void;
   readonly setEnabled: (enabled: boolean) => Promise<void>;
+  /** Chooses whether the next start gives pictures and audio. Nothing while `isMediaChoiceLocked`. */
+  readonly setMediaAccess: (allowed: boolean) => void;
   readonly rotateToken: () => Promise<void>;
   // Call each copy in the click handler, before any `await` (`copyTextWhenReady`).
   readonly copy: (target: AiDirectTarget) => Promise<void>;
@@ -155,7 +184,7 @@ export interface AiWindowController {
 export function createAiWindowController({
   monitor = mcpStatusMonitor,
   pairing = createMcpPairingMonitor(),
-  setEnabled: sendEnabled = (enabled) => setMcpEnabled(enabled),
+  setEnabled: sendEnabled = (enabled, media) => setMcpEnabled(enabled, media),
   rotateToken: sendRotation = () => rotateMcpToken(),
   readToken = () => readMcpToken(),
   readBridgeCommand = () => readMcpBridgeCommand(),
@@ -247,10 +276,13 @@ export function createAiWindowController({
       monitor.adopt(answer);
     }
     const worked = hasWorked(answer !== null);
+    const endsMediaChoice = action === "enabling" && !isStartRefused(statusOf());
     store.setState({
       action: null,
       failedAction: worked ? null : action,
       hasNewToken: worked && action === "rotating",
+      // In the same change as the end of the action, so no other start can use the choice again.
+      ...(endsMediaChoice ? { allowsMedia: false } : {}),
     });
   };
 
@@ -263,11 +295,18 @@ export function createAiWindowController({
     ) {
       return;
     }
+    const media = enabled && store.getState().allowsMedia;
     await run(
       enabled ? "enabling" : "disabling",
-      () => sendEnabled(enabled),
+      () => sendEnabled(enabled, media),
       () => statusOf()?.running === enabled,
     );
+  };
+
+  const setMediaAccess = (allowed: boolean) => {
+    if (!isMediaChoiceLocked(monitor.store.getState(), store.getState())) {
+      store.setState({ allowsMedia: allowed });
+    }
   };
 
   const rotateToken = async () => {
@@ -480,6 +519,7 @@ export function createAiWindowController({
     monitor,
     pairing,
     setEnabled,
+    setMediaAccess,
     rotateToken,
     copy,
     copyPrompt,
@@ -497,6 +537,9 @@ export function createAiWindowController({
       const unsubscribe = monitor.store.subscribe(({ status }) => {
         if (status?.running !== true) {
           clearResult();
+        } else if (store.getState().allowsMedia) {
+          // The start used the choice. The next one must not repeat it without the user.
+          store.setState({ allowsMedia: false });
         }
         // A read that failed says nothing about the server, so it does not unlock.
         if (status?.running === false) {

@@ -71,10 +71,18 @@ describe("the commands of the server", () => {
     await expect(readMcpStatus(asInvoke(read))).resolves.toEqual(STATUS);
     expect(read.mock.calls).toEqual([["read_mcp_status", undefined]]);
 
-    for (const enabled of [true, false]) {
+    for (const [enabled, media, args] of [
+      [true, false, { enabled: true }],
+      [true, true, { enabled: true, media: true }],
+      [false, false, { enabled: false }],
+      // A stop gives no access.
+      [false, true, { enabled: false }],
+    ] as const) {
       const set = invokeWith(STATUS);
-      await expect(setMcpEnabled(enabled, asInvoke(set))).resolves.toEqual(STATUS);
-      expect(set.mock.calls).toEqual([["set_mcp_enabled", { enabled }]]);
+      await expect(setMcpEnabled(enabled, media, asInvoke(set))).resolves.toEqual(
+        STATUS,
+      );
+      expect(set.mock.calls).toEqual([["set_mcp_enabled", args]]);
     }
 
     const rotate = invokeWith(STATUS);
@@ -95,7 +103,7 @@ describe("the commands of the server", () => {
     ]) {
       const fake = asInvoke(invoke);
       await expect(readMcpStatus(fake)).resolves.toBeNull();
-      await expect(setMcpEnabled(true, fake)).resolves.toBeNull();
+      await expect(setMcpEnabled(true, true, fake)).resolves.toBeNull();
       await expect(rotateMcpToken(fake)).resolves.toBeNull();
       await expect(readMcpToken(fake)).resolves.toBeNull();
     }

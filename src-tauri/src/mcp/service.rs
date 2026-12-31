@@ -1,7 +1,8 @@
 //! The state of the MCP service: its start, its stop, the rotation of its token, and its status.
 //!
 //! One start, stop or rotation runs at a time, in the order of the calls. The main thread never
-//! waits for one of them: [`McpService::close_for_exit`] only takes the short lock of the state.
+//! waits for one of them: [`McpService::close_for_exit`] only takes the short lock of the state, and
+//! then closes the decoder.
 
 use super::access::Access;
 use super::http::{self, Limits};
@@ -58,6 +59,9 @@ pub struct McpStatus {
     pub url: Option<String>,
     /// True while a start, a stop or a rotation is under way. A request of a client does not count.
     pub busy: bool,
+    /// True while the service runs and also gives pictures and sound. It is absent when it is false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub media: bool,
     /// Why the service does not run, or `None` when it runs or when the user turned it off.
     pub error: Option<McpErrorCode>,
     /// The unchanged text of the system for a `StartFailed`, for a bug report (ADR 011). It is absent
@@ -88,7 +92,8 @@ struct Endpoint {
     listener: Arc<TcpListener>,
     /// The address of `listener`, with its real port. The URL and the check of the host use it.
     address: SocketAddr,
-    /// The project that was open at the start. A new token gives access to no other one.
+    /// The project that was open at the start, and whether its media is part of the access. A new
+    /// token changes neither.
     project: ProjectGrant,
 }
 
@@ -163,6 +168,10 @@ impl State {
                 .as_ref()
                 .map(|running| format!("http://{}{}", running.endpoint.address, http::PATH)),
             busy: self.busy,
+            media: self
+                .running
+                .as_ref()
+                .is_some_and(|running| running.endpoint.project.has_media()),
             error: self.failure.as_ref().map(|failure| failure.code),
             detail: self
                 .failure
@@ -172,7 +181,7 @@ impl State {
     }
 }
 
-/// The MCP service of the application. It is off until [`McpService::set_enabled`] starts it.
+/// The MCP service of the application. It is off until [`McpService::set_enabled_with`] starts it.
 pub struct McpService {
     /// What each start binds. Its port can be zero, so nothing else may use it as the address.
     address: SocketAddr,
@@ -251,22 +260,39 @@ impl McpService {
 
     /// Starts or stops the service. A service that is already in the wanted state stays as it is,
     /// with the same token.
-    pub async fn set_enabled(self: &Arc<Self>, enabled: bool) -> Result<McpStatus, McpError> {
+    ///
+    /// With `media`, a start also gives access to the pictures and the sound of the project, for as
+    /// long as the service runs. A service that runs already does not change it, so another choice
+    /// needs a stop and a new start. A stop does not read it.
+    pub async fn set_enabled_with(
+        self: &Arc<Self>,
+        enabled: bool,
+        media: bool,
+    ) -> Result<McpStatus, McpError> {
         if enabled {
-            self.start().await
+            self.start(media).await
         } else {
             Ok(self.stop().await)
         }
     }
 
-    async fn start(self: &Arc<Self>) -> Result<McpStatus, McpError> {
+    /// [`Self::set_enabled_with`] without the media.
+    #[cfg(test)]
+    pub(super) async fn set_enabled(
+        self: &Arc<Self>,
+        enabled: bool,
+    ) -> Result<McpStatus, McpError> {
+        self.set_enabled_with(enabled, false).await
+    }
+
+    async fn start(self: &Arc<Self>, media: bool) -> Result<McpStatus, McpError> {
         let _turn = self.turn.lock().await;
         if self.lock().running.is_some() {
             return Ok(self.status());
         }
         let started = {
             let _busy = Busy::begin(self);
-            let prepared = self.prepare().await;
+            let prepared = self.prepare(media).await;
             self.change(|state| {
                 let started = match prepared {
                     // The application quit while the start was under way.
@@ -348,17 +374,22 @@ impl McpService {
 
     /// Ends the service for good, at the end of the main window and at the exit of the application.
     /// It does not wait for the connections, and a start that is under way fails.
+    ///
+    /// The process of the decoder gets the kill here. The end of its connection cancels it too, but
+    /// the application can be gone before the decoder sees that.
     pub fn close_for_exit(&self) {
         self.change(|state| {
             state.closed = true;
             state.running = None;
         });
+        self.requests.close_for_exit();
     }
 
     /// Gets the access to the open project, opens the port and makes the first token and the first
     /// code. The project comes first, so without one there is no port, no token and no code.
-    async fn prepare(&self) -> Result<(Endpoint, Opened), Failure> {
+    async fn prepare(&self, media: bool) -> Result<(Endpoint, Opened), Failure> {
         let project = self.requests.grant().await.map_err(no_project)?;
+        let project = project.with_media(media);
         let bound = TcpListener::bind(self.address).await;
         let listener = bound.map_err(start_failed)?;
         let address = listener.local_addr().map_err(start_failed)?;
@@ -736,7 +767,7 @@ mod tests {
     fn a_service_with_no_local_stream_runs_with_its_token_alone() {
         block_on(async {
             let (service, _) = service_on_a_free_port();
-            let (endpoint, mut opened) = service.prepare().await.expect("it opens");
+            let (endpoint, mut opened) = service.prepare(false).await.expect("it opens");
             assert!(opened.pairing.is_some());
             // What a refusal of the system leaves.
             opened.pairing = None;
