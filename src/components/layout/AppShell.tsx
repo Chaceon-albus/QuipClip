@@ -27,6 +27,7 @@ import { TimelinePanel } from "@/components/timeline/TimelinePanel";
 import { TransportBar } from "@/components/transport/TransportBar";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { startExportQueueRecovery } from "@/features/export/recovery";
+import { startMcpReadBridge } from "@/features/mcpProject";
 import { startPageAutosave } from "@/features/recovery/pageController";
 import { usePreferenceSync } from "@/features/settings/preferenceSync";
 import { useSettingsChangedSync } from "@/features/settings/settingsSync";
@@ -81,6 +82,8 @@ export function AppShell() {
   // `speech:engines-changed`. The Recognize Speech dialog reads it. Only macOS and Windows
   // recognize speech (ADR 092), so another platform starts nothing.
   useEffect(() => (isSpeechPlatform() ? startSpeechEngineSync() : undefined), []);
+  // Answer the reads of the MCP server (ADR 115). Only this window has the project.
+  useEffect(() => startMcpReadBridge(), []);
 
   const runtimeBrowserDurationSeconds = useSequencePlaybackStore(
     (state) => state.runtimeBrowserDurationSeconds,

@@ -70,6 +70,7 @@ export function AiWindowView({ view, state, actions }: AiWindowViewProps) {
   const message = ({ key, values }: AiMessage) => translate(key, values);
   const switchId = useId();
   const statusId = useId();
+  const privacyId = useId();
   const clientId = useId();
   const locationId = useId();
 
@@ -79,7 +80,7 @@ export function AiWindowView({ view, state, actions }: AiWindowViewProps) {
   const isLocked = isAiCopyLocked(view, state);
   const isOn =
     action === "enabling" ? true : action === "disabling" ? false : isRunning;
-  const line = presentAiStatus(view, action);
+  const line = presentAiStatus(view, action, state.hasNewToken);
   const problem = presentAiProblem(view, state);
   // The text belongs to the error of the status. While the server runs, a problem is another one.
   const detail = problem !== null && !isRunning ? status?.detail : undefined;
@@ -101,7 +102,8 @@ export function AiWindowView({ view, state, actions }: AiWindowViewProps) {
             checked={isOn}
             disabled={status === null}
             aria-busy={action === "enabling" || action === "disabling"}
-            aria-describedby={statusId}
+            // The privacy text is below the switch, so the focus alone must tell what the user allows.
+            aria-describedby={isOn ? statusId : `${statusId} ${privacyId}`}
             onCheckedChange={(checked) => {
               void actions.setEnabled(checked);
             }}
@@ -138,9 +140,9 @@ export function AiWindowView({ view, state, actions }: AiWindowViewProps) {
       ) : null}
 
       {isRunning ? (
-        <div className="space-y-2">
+        <div className="space-y-1.5">
           <Row label={t("aiWindow.address")}>
-            <code className="min-w-0 flex-1 truncate font-mono text-xs select-text">
+            <code className="min-w-0 flex-1 font-mono text-xs wrap-break-word select-text">
               {status.url}
             </code>
             <Button
@@ -207,7 +209,7 @@ export function AiWindowView({ view, state, actions }: AiWindowViewProps) {
                 id={clientId}
                 size="sm"
                 aria-describedby={locationId}
-                className="min-w-0 flex-1 transition-[color,background-color,border-color,opacity] disabled:delay-150 motion-reduce:duration-0"
+                className="min-w-max flex-1 transition-[color,background-color,border-color,opacity] disabled:delay-150 motion-reduce:duration-0"
               >
                 <SelectValue>{t(`aiWindow.clients.${client}`)}</SelectValue>
               </SelectTrigger>
@@ -246,7 +248,7 @@ export function AiWindowView({ view, state, actions }: AiWindowViewProps) {
       <Notice tone="warning" icon={TriangleAlert}>
         <div className="space-y-1">
           {isRunning ? <p>{t("aiWindow.warning.token")}</p> : null}
-          <p>{t("aiWindow.warning.privacy")}</p>
+          <p id={privacyId}>{t("aiWindow.warning.privacy")}</p>
         </div>
       </Notice>
 
@@ -258,7 +260,11 @@ export function AiWindowView({ view, state, actions }: AiWindowViewProps) {
   );
 }
 
-/** One row: a label of a fixed width, a value and its buttons. */
+/**
+ * One row: a label of a fixed width, a value and its buttons. In a window that is narrower than the
+ * initial one, the label is above the others. A button that does not fit goes to the next line, so no
+ * value is cut.
+ */
 function Row({
   label,
   htmlFor,
@@ -271,7 +277,7 @@ function Row({
 }) {
   const className = "w-24 shrink-0 text-xs text-muted-foreground";
   return (
-    <div className="flex items-center gap-2">
+    <div className="flex items-center gap-2 max-[420px]:flex-col max-[420px]:items-stretch max-[420px]:gap-1">
       {htmlFor === undefined ? (
         <span className={className}>{label}</span>
       ) : (
@@ -279,7 +285,9 @@ function Row({
           {label}
         </label>
       )}
-      {children}
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 max-[420px]:flex-none">
+        {children}
+      </div>
     </div>
   );
 }

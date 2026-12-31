@@ -172,7 +172,32 @@ describe("Regenerate", () => {
     expect(harness.state().copied).toBe("token");
     harness.rotateToken.mockImplementation(() => Promise.resolve(null));
     await harness.controller.rotateToken();
-    expect(harness.state()).toMatchObject({ copied: null, failedAction: "rotating" });
+    expect(harness.state()).toMatchObject({
+      copied: null,
+      failedAction: "rotating",
+      hasNewToken: false,
+    });
+  });
+
+  it("confirms the new token until the next copy, the next action or the stop", async () => {
+    const harness = createHarness(on(1));
+    const stop = harness.controller.start();
+    await harness.controller.rotateToken();
+    expect(harness.state().hasNewToken).toBe(true);
+    // The user selects the tool before the copy, so the hint to copy must stay.
+    harness.controller.setClient("vsCode");
+    expect(harness.state().hasNewToken).toBe(true);
+    await harness.controller.copy("config");
+    expect(harness.state()).toMatchObject({ hasNewToken: false, copied: "config" });
+
+    await harness.controller.rotateToken();
+    const again = harness.controller.rotateToken();
+    expect(harness.state().hasNewToken).toBe(false);
+    await again;
+    expect(harness.state().hasNewToken).toBe(true);
+    harness.monitor.adopt({ ...OFF, revision: 9, error: "stopped" });
+    expect(harness.state().hasNewToken).toBe(false);
+    stop();
   });
 });
 
@@ -405,6 +430,34 @@ describe("the copies", () => {
     await rotation;
     expect(harness.state()).toMatchObject({
       action: null,
+      isCopying: false,
+      copied: null,
+      copyFailure: "tokenChanged",
+    });
+  });
+
+  it("do not confirm an old token whose last read ends after Regenerate", async () => {
+    const harness = createHarness(on(1));
+    let answer: (token: string) => void = () => {};
+    harness.readToken
+      .mockImplementationOnce(() => Promise.resolve("token-1"))
+      .mockImplementationOnce(
+        () =>
+          new Promise<string | null>((resolve) => {
+            answer = resolve;
+          }),
+      );
+    const pending = harness.controller.copy("config");
+    await settle();
+    expect(harness.readToken).toHaveBeenCalledTimes(2);
+    expect(harness.clipboard.text).toContain("token-1");
+
+    await harness.controller.rotateToken();
+    expect(harness.state().action).toBeNull();
+    // Rust read this token before the change.
+    answer("token-1");
+    await pending;
+    expect(harness.state()).toMatchObject({
       isCopying: false,
       copied: null,
       copyFailure: "tokenChanged",

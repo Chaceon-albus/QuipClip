@@ -17,10 +17,15 @@ const MAX_PORT = 65_535;
 /**
  * Why the server does not run, although the user turned it on.
  *
- * - `startFailed`: the start failed.
+ * - `startFailed`: the system gave no port or no token.
+ * - `projectUnavailable`: the main window gave no access to its project, so no server started.
  * - `stopped`: the server ended by itself after a start.
  */
-export const MCP_ERROR_CODES = ["startFailed", "stopped"] as const;
+export const MCP_ERROR_CODES = [
+  "startFailed",
+  "projectUnavailable",
+  "stopped",
+] as const;
 
 export type McpErrorCode = (typeof MCP_ERROR_CODES)[number];
 

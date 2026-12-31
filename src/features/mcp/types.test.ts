@@ -94,7 +94,12 @@ describe("parseMcpStatus", () => {
     for (const detail of [null, undefined, "", 48, ["text"], { text: "text" }]) {
       expect(parseMcpStatus({ ...failed, detail })).toStrictEqual(failed);
     }
-    for (const status of [OFF, ON, { ...OFF, error: "stopped" }]) {
+    for (const status of [
+      OFF,
+      ON,
+      { ...OFF, error: "projectUnavailable" },
+      { ...OFF, error: "stopped" },
+    ]) {
       expect(parseMcpStatus({ ...status, detail: "text" })).toStrictEqual(status);
     }
   });

@@ -2407,21 +2407,27 @@ export const en = {
     // Below the switch while the server is off.
     hint: "QuipClip starts a server that only this computer can reach. The server stays on after you close this window, until you turn this off or quit QuipClip.",
     // The line below the switch. `busy` shows while the server starts, stops or changes its token and
-    // the window does not know which one it is.
+    // the window does not know which one it is. `regenerated` takes the place of `on` after the user
+    // pressed `regenerate`, until the next copy.
     status: {
       loading: "Reading the status…",
       off: "Off",
       starting: "Starting…",
       on: "On. AI tools can connect.",
+      regenerated: "Token regenerated. Copy the new configuration.",
       busy: "Applying a change…",
       stopping: "Stopping…",
       unreadable: "QuipClip could not read the status. It will try again.",
     },
-    // Why the server does not run. Each start gives the server a new address and a new token.
+    // Why the server does not run. Each start makes a new token, and the address can change, so the
+    // old configuration does not work after a start. `projectUnavailable`: the main window did not say
+    // which project is open, mostly because it still loads, so the server did not start.
     error: {
       startFailed: "QuipClip could not start the server. Turn this on to try again.",
+      projectUnavailable:
+        "QuipClip could not read the project. Wait for the main window to finish loading, then try again.",
       stopped:
-        "The server stopped unexpectedly. Turn this on again to start it with a new address and token.",
+        "The server stopped unexpectedly. Turn it on again and copy the new configuration.",
     },
     // An action that failed with no known cause.
     failure: {
@@ -2474,13 +2480,15 @@ export const en = {
         "In VS Code, run “MCP: Open User Configuration” and add the configuration there.",
       generic: "Add the configuration to the MCP settings of your AI tool.",
     },
-    // The warning at the end of the window. `privacy` always shows, and `token` only while the server
-    // runs.
+    // The warning at the end of the window. `privacy` always shows, so the user reads it before the
+    // server starts. It names all that an AI tool can read. The access is to the project that was open
+    // at the start of the server. `token` shows above it only while the server runs. Keep both short,
+    // because the window is small.
     warning: {
       privacy:
-        "An AI tool can send what it reads from QuipClip to its AI model, which can run on another computer.",
+        "AI tools can read the timeline, media information, playback state, subtitles and waveform levels of the current project. Access is read-only, but they can send this data to their AI provider. To share another project, turn this off and on again, then copy the new configuration.",
       token:
-        "The copied configuration contains the token. Do not share it. The token stops working when you regenerate it, turn this off, or quit QuipClip.",
+        "Do not share the configuration. Its token works until you regenerate it, turn this off or quit QuipClip.",
     },
   },
   // The failures of Save Subtitles (ADR 085, ADR 011), in the Save Subtitles dialog and in the notice

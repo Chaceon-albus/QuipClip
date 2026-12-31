@@ -62,6 +62,8 @@
     "allow-take-subtitles-request",
     "allow-answer-subtitles-request",
     "allow-open-ai-window",
-    "allow-read-mcp-status"
+    "allow-read-mcp-status",
+    "allow-take-mcp-read",
+    "allow-answer-mcp-read"
   ]
 }

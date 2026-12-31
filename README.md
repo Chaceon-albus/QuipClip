@@ -456,12 +456,33 @@ QuipClip can run a local Model Context Protocol (MCP) server. It starts with
 the server off. Use a client on the same computer that supports Streamable
 HTTP and a bearer token.
 
-1. Click **AI** to the right of the volume slider.
+1. Open the project you want to share. Click **AI** to the right of the
+   volume slider.
 2. Enable the MCP server. The AI window shows the address for this instance
    of QuipClip.
 3. Select your client and copy its configuration. Add the QuipClip entry to
    the client's private configuration. Keep any other entries.
 4. Reconnect the client and ask it to call `get_status` to check the connection.
+
+The tools have read-only access to the open project, including unsaved
+edits. Try asking your client to list the segments in export order, find
+a phrase in the subtitles or compare the audio levels around a cut.
+
+| Tool              | What it returns                                                     |
+| ----------------- | ------------------------------------------------------------------- |
+| `get_status`      | The QuipClip version and available capabilities                     |
+| `get_project`     | Clips, media information, segments, selection and playback position |
+| `read_transcript` | Existing subtitles for a clip, optionally filtered by text          |
+| `get_waveform`    | Peak and RMS levels from a waveform that is already available       |
+
+Call `get_project` first. Use the returned `projectId`, `revision` and
+clip ID for subtitle and waveform requests. After an edit, call
+`get_project` again to get the new revision.
+
+Subtitle and waveform requests can cover the whole source, including
+parts outside the marked segments. Times are in milliseconds from the
+`startPts` of the media. For video, this is the first video frame.
+The tools do not start transcription or waveform generation.
 
 The configuration includes the access token. Keep it out of shared files and
 repositories. Anyone with the token on this computer can call the enabled tools.
@@ -470,8 +491,12 @@ Your client may send the results to its model provider.
 You can connect to several instances at once. Each has its own port, token
 and server name. Closing the AI window leaves the server running. To stop
 access, open **AI** and stop the server, or quit QuipClip. The port can
-change when you restart the server. After a restart or a token change, copy
-the new configuration and replace the old entry for that instance.
+change when you restart the server. Each start creates a new token.
+Regenerating the token keeps the current port.
+
+After a restart or a token change, copy the new configuration and replace
+the old entry for that instance. To share a different project, open it,
+turn the server off and on again, then update the client configuration.
 
 ## How it works
 

@@ -5,6 +5,7 @@
 
 use super::access::Access;
 use super::http::{self, Limits};
+use super::project::{ProjectError, ProjectGrant, ProjectRequests};
 use serde::Serialize;
 use std::fmt::Display;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -23,6 +24,8 @@ const ADDRESS: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST
 pub enum McpErrorCode {
     /// The service could not open a port or make a token.
     StartFailed,
+    /// The main window gave no access to its project, so the service did not start.
+    ProjectUnavailable,
     /// The service ended and the user did not turn it off.
     Stopped,
     /// The command needs a service that runs. Only a rejection has this code, never the status.
@@ -55,8 +58,8 @@ pub struct McpStatus {
     pub busy: bool,
     /// Why the service does not run, or `None` when it runs or when the user turned it off.
     pub error: Option<McpErrorCode>,
-    /// The unchanged text of the system for `error`, for a bug report (ADR 011). It is absent when
-    /// no call of the system failed.
+    /// The unchanged text of the system for a `StartFailed`, for a bug report (ADR 011). It is absent
+    /// for each other failure.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
@@ -76,13 +79,15 @@ impl From<McpErrorCode> for Failure {
     }
 }
 
-/// The listener of a service that runs. A rotation keeps it, so no other program can take the port
-/// between two tokens.
+/// What a start opens and a rotation keeps.
 #[derive(Clone)]
 struct Endpoint {
+    /// The same one for each token, so no other program can take the port between two of them.
     listener: Arc<TcpListener>,
     /// The address of `listener`, with its real port. The URL and the check of the host use it.
     address: SocketAddr,
+    /// The project that was open at the start. A new token gives access to no other one.
+    project: ProjectGrant,
 }
 
 /// A service that runs. Its drop ends the access, so no path can lose a server that still answers.
@@ -152,6 +157,8 @@ pub struct McpService {
     /// What each start binds. Its port can be zero, so nothing else may use it as the address.
     address: SocketAddr,
     limits: Limits,
+    /// Each start asks the main window for its project here.
+    requests: ProjectRequests,
     /// Tells the windows to read the status again. It runs with no lock of the state.
     notify: Box<dyn Fn() + Send + Sync>,
     /// Held for one whole start, stop or rotation.
@@ -160,19 +167,25 @@ pub struct McpService {
 }
 
 impl McpService {
-    /// `notify` runs after the service started, stopped, failed or got another token.
-    pub fn new(notify: impl Fn() + Send + Sync + 'static) -> Self {
-        Self::with_options(ADDRESS, Limits::DEFAULT, notify)
+    /// `requests` go to the main window of this process. `notify` runs after the service started,
+    /// stopped, failed or got another token.
+    pub(crate) fn new(
+        requests: ProjectRequests,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_options(ADDRESS, Limits::DEFAULT, requests, notify)
     }
 
     pub(super) fn with_options(
         address: SocketAddr,
         limits: Limits,
+        requests: ProjectRequests,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         Self {
             address,
             limits,
+            requests,
             notify: Box::new(notify),
             turn: tokio::sync::Mutex::new(()),
             state: Mutex::default(),
@@ -249,7 +262,7 @@ impl McpService {
     }
 
     /// Replaces the token. The old one is refused from the moment of the change, and its
-    /// connections are closed when this returns. The address stays the same.
+    /// connections are closed when this returns. The address and the project stay the same.
     ///
     /// When the system gives no new token, the service stops: a user rotates a token that somebody
     /// else may know, so the old one must not stay.
@@ -292,8 +305,10 @@ impl McpService {
         });
     }
 
-    /// Opens the port and makes the first token.
+    /// Gets the access to the open project, opens the port and makes the first token. The project
+    /// comes first, so without one there is no port and no token.
     async fn prepare(&self) -> Result<(Endpoint, Arc<Access>), Failure> {
+        let project = self.requests.grant().await.map_err(no_project)?;
         let bound = TcpListener::bind(self.address).await;
         let listener = bound.map_err(start_failed)?;
         let address = listener.local_addr().map_err(start_failed)?;
@@ -301,6 +316,7 @@ impl McpService {
         let endpoint = Endpoint {
             listener: Arc::new(listener),
             address,
+            project,
         };
         Ok((endpoint, Arc::new(access)))
     }
@@ -311,6 +327,7 @@ impl McpService {
             Arc::clone(&endpoint.listener),
             endpoint.address,
             Arc::clone(&access),
+            endpoint.project.clone(),
             self.limits,
         ));
         let service = Arc::downgrade(self);
@@ -380,10 +397,17 @@ impl Drop for Busy<'_> {
     }
 }
 
+/// The failure to get the project of the main window. The system gave no text for it, so only the log
+/// has the name of `error`, which holds nothing that the page sent.
+fn no_project(error: ProjectError) -> Failure {
+    eprintln!("mcp: the main window gave no access to its project: {error:?}");
+    McpErrorCode::ProjectUnavailable.into()
+}
+
 /// The failure of a call of the system: the port, its address or the random bytes of a token.
 ///
-/// The windows show the text of `error`, so it must come from such a call alone. No request of a
-/// client and no token may be in it.
+/// The windows show the text of `error`, so it must come from these alone. No request of a client,
+/// no data of a project and no token may be in it.
 fn start_failed(error: impl Display) -> Failure {
     let detail = error.to_string();
     eprintln!("mcp: the service did not start: {detail}");
@@ -396,7 +420,7 @@ fn start_failed(error: impl Display) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::tests::{service_at, service_on_a_free_port};
+    use crate::mcp::tests::{service_at, service_beside, service_on_a_free_port, Page};
     use std::sync::atomic::Ordering;
     use tauri::async_runtime::block_on;
 
@@ -407,7 +431,7 @@ mod tests {
 
     #[test]
     fn the_status_has_the_wire_shape_that_the_pages_read() {
-        let service = McpService::new(|| {});
+        let service = McpService::new(ProjectRequests::default(), || {});
         assert_eq!(
             serde_json::to_value(service.status()).expect("a status serializes"),
             serde_json::json!({
@@ -420,6 +444,7 @@ mod tests {
         );
         for (code, name) in [
             (McpErrorCode::StartFailed, "startFailed"),
+            (McpErrorCode::ProjectUnavailable, "projectUnavailable"),
             (McpErrorCode::Stopped, "stopped"),
             (McpErrorCode::NotRunning, "notRunning"),
         ] {
@@ -456,6 +481,21 @@ mod tests {
             Err(McpErrorCode::Stopped)
         );
         assert_eq!(state.status().detail, None);
+        let _ = state.settle(Err(start_failed("no random bytes")));
+        assert_eq!(
+            state.settle(Err(no_project(ProjectError::Timeout))),
+            Err(McpErrorCode::ProjectUnavailable)
+        );
+        assert_eq!(
+            serde_json::to_value(state.status()).expect("a status serializes"),
+            serde_json::json!({
+                "revision": 0,
+                "running": false,
+                "url": null,
+                "busy": false,
+                "error": "projectUnavailable",
+            })
+        );
         let _ = state.settle(Err(start_failed("no random bytes")));
         assert_eq!(state.settle(Ok(())), Ok(()));
         let status = state.status();
@@ -588,6 +628,36 @@ mod tests {
             let on = service.set_enabled(true).await.expect("the port is free");
             assert_eq!(on.url, Some(format!("http://{address}/mcp")));
             assert_eq!((on.error, on.detail), (None, None));
+            service.set_enabled(false).await.expect("it stops");
+        });
+    }
+
+    #[test]
+    fn a_start_with_no_project_opens_no_port_and_makes_no_token() {
+        block_on(async {
+            // The port is taken, so a start that came as far as the port would report that instead.
+            let other = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+            let address = other.local_addr().expect("the port is known");
+            let page = Page::new("one");
+            page.show(None);
+            let (service, changes) = service_beside(&page, address, Limits::DEFAULT);
+
+            assert_eq!(
+                service.set_enabled(true).await,
+                Err(McpErrorCode::ProjectUnavailable.into())
+            );
+            let status = service.status();
+            assert!(!status.running && !status.busy);
+            assert_eq!(status.url, None);
+            assert_eq!(status.error, Some(McpErrorCode::ProjectUnavailable));
+            assert_eq!(status.detail, None);
+            assert_eq!(service.token(), Err(McpErrorCode::NotRunning.into()));
+            assert_eq!(changes.load(Ordering::SeqCst), 1);
+
+            drop(other);
+            page.show(Some(("one", 1)));
+            let on = service.set_enabled(true).await.expect("it has a project");
+            assert_eq!((on.running, on.error, on.detail), (true, None, None));
             service.set_enabled(false).await.expect("it stops");
         });
     }

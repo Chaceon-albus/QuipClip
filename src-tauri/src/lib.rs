@@ -341,12 +341,20 @@ pub fn run() {
             .ok()
             .map(|directory| directory.join("recovery"));
         app.manage(Arc::new(recovery::Recovery::new(recovery_directory)));
+        // The reads of the project for the tools of the MCP service. The main window of this
+        // process gets them with `take_mcp_read`, and `answer_mcp_read` brings the answers back. So
+        // the service and the commands share them.
+        let project_requests = mcp::ProjectRequests::for_app(app.handle());
+        app.manage(project_requests.clone());
         // The MCP service, which is off until the user turns it on in the AI window. The task of
         // its server shares it with the commands, so the managed value is the `Arc`.
         let windows = app.handle().clone();
-        app.manage(Arc::new(mcp::McpService::new(move || {
-            commands::mcp::announce_change(&windows);
-        })));
+        app.manage(Arc::new(mcp::McpService::new(
+            project_requests,
+            move || {
+                commands::mcp::announce_change(&windows);
+            },
+        )));
         // No configuration file creates the main window. This hook builds it at the size that
         // lets a 16:9 picture fill the preview on this screen (ADR 081), and on macOS with the
         // position of the window buttons that centres them on this macOS version (ADR 020).
@@ -430,7 +438,9 @@ pub fn run() {
             commands::mcp::read_mcp_status,
             commands::mcp::set_mcp_enabled,
             commands::mcp::rotate_mcp_token,
-            commands::mcp::read_mcp_token
+            commands::mcp::read_mcp_token,
+            commands::mcp::take_mcp_read,
+            commands::mcp::answer_mcp_read
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -1513,6 +1523,11 @@ mod tests {
         // service. The main window cannot turn the service on and cannot read its token.
         "open_ai_window",
         "read_mcp_status",
+        // The reads of the project by the tools of the MCP service, which the main window takes and
+        // answers. No other window holds them, because the project is in the page of the main
+        // window.
+        "take_mcp_read",
+        "answer_mcp_read",
     ];
 
     /// The commands that the page of the Settings window calls: the settings file, its
@@ -1624,7 +1639,8 @@ mod tests {
         // Only the main window reads and writes a project file (ADR 072), only the main window
         // has the recovery (ADR 073) and its autosave entries (ADR 089), and only the main window
         // reads the starts of the pieces for subtitles, sends the lists and the current row of the
-        // subtitle window (ADR 091), and takes and answers its requests (ADR 094).
+        // subtitle window (ADR 091), and takes and answers its requests (ADR 094). Only it takes
+        // and answers the reads of the MCP tools (ADR 116).
         for command in [
             "load_project",
             "save_project",
@@ -1641,10 +1657,13 @@ mod tests {
             "set_current_subtitle",
             "take_subtitles_request",
             "answer_subtitles_request",
+            "take_mcp_read",
+            "answer_mcp_read",
         ] {
             assert!(MAIN_WINDOW_COMMANDS.contains(&command), "{command}");
             assert!(!SETTINGS_WINDOW_COMMANDS.contains(&command), "{command}");
             assert!(!SUBTITLES_WINDOW_COMMANDS.contains(&command), "{command}");
+            assert!(!AI_WINDOW_COMMANDS.contains(&command), "{command}");
         }
         // The commands of the subtitle window belong to it alone (ADR 091), but for the save, which
         // the main window has too (ADR 094). A jump or an action from another window would not come

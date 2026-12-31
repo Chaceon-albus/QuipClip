@@ -138,6 +138,7 @@ document summarizes them and shows how the parts fit together.
 | [`113-load-agent-instructions-by-task.md`](../.agents/decisions/113-load-agent-instructions-by-task.md)                                                                 | Load agent instructions by task and select local checks by impact                          |
 | [`114-fix-the-chunk-warning-threshold.md`](../.agents/decisions/114-fix-the-chunk-warning-threshold.md)                                                                 | A fixed Vite warning threshold of 4096 kB                                                  |
 | [`115-connect-ai-tools-to-the-running-editor.md`](../.agents/decisions/115-connect-ai-tools-to-the-running-editor.md)                                                   | An AI window controls the local MCP server in the running editor                           |
+| [`116-give-an-mcp-client-read-access-to-one-project.md`](../.agents/decisions/116-give-an-mcp-client-read-access-to-one-project.md)                                     | An MCP client reads one project from the main window                                       |
 
 ## Shape
 
@@ -196,6 +197,18 @@ assigns a free port and QuipClip generates a new bearer token.
 Only the AI window can read this token. The main window reads the status.
 Closing the AI window leaves the server running until the user stops it
 or exits QuipClip.
+
+The service in `src-tauri/src/mcp/` asks the main window for the ID of
+the current project when it starts (ADR 116). It keeps this ID until it
+stops. Each request has a separate ID and a time limit. The `mcp:read`
+event carries only the request ID. Only the main window can call
+`take_mcp_read` and `answer_mcp_read`.
+
+The reader in `src/features/mcpProject/` uses the live stores. It reports
+the clips and export segments, the playback state, existing subtitles
+and the levels of an existing audio envelope. The project ID and revision
+let a client check that successive reads refer to the same edits. A new
+project or a new main page has a new ID. No read transfers access to it.
 
 ## Localization
 

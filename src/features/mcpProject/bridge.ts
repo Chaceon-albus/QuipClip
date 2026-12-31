@@ -1,0 +1,142 @@
+/**
+ * Answers the reads of the MCP server in the main window.
+ *
+ * Rust sends `mcp:read` with the ID of a read and nothing more, because a listener of any window can
+ * hear it (ADR 038). The main window takes the request with `take_mcp_read`, and answers it with
+ * `answer_mcp_read` and the same ID. Rust gives a request one time, and gives null when the read does
+ * not wait any more.
+ *
+ * The first request is `current_project`: a start of the server asks for the project that it gives
+ * access to. No client can send it. The other requests are the reads of the clients.
+ *
+ * One reader answers all requests until the release, because a new reader gives the open project a new
+ * identifier. A new token therefore keeps the access to the project. Nothing follows the stores before
+ * the first start of the server.
+ */
+
+import {
+  BACKEND_COMMANDS,
+  BACKEND_EVENTS,
+  invokeCommand,
+  listenWindowEvent,
+  startEventListener,
+  type EventSubscribe,
+  type InvokeFn,
+} from "@/lib/ipc";
+import { createMcpProjectReader, type McpProjectReader } from "./reader";
+import { parseMcpReadRequest } from "./request";
+import type { McpProjectVersion, McpReadResult, McpReadValue } from "./types";
+
+type BridgeResult = McpReadResult<McpReadValue | McpProjectVersion>;
+
+/** The form of an ID of Rust: 16 random bytes. */
+const READ_ID = /^[0-9a-f]{32}$/;
+
+/** The ID of a payload, or null when the payload is not an ID alone. */
+function readIdOf(payload: unknown): string | null {
+  if (
+    typeof payload !== "object" ||
+    payload === null ||
+    Object.keys(payload).length !== 1
+  ) {
+    return null;
+  }
+  const { id } = payload as Readonly<Record<string, unknown>>;
+  return typeof id === "string" && READ_ID.test(id) ? id : null;
+}
+
+function isCurrentProjectRequest(request: unknown): boolean {
+  return (
+    typeof request === "object" &&
+    request !== null &&
+    Object.keys(request).length === 1 &&
+    (request as Readonly<Record<string, unknown>>).tool === "current_project"
+  );
+}
+
+/** What the bridge calls. A test passes fakes. */
+export interface McpReadBridgeOptions {
+  /** Subscribes to `mcp:read`. */
+  readonly subscribe?: EventSubscribe;
+  readonly createReader?: () => McpProjectReader;
+  readonly invoke?: InvokeFn;
+}
+
+/**
+ * Starts to answer the reads, and returns the function that stops it. After the release, no request
+ * gets an answer. A failure writes nothing to the console and gives no text of its own to Rust.
+ */
+export function startMcpReadBridge({
+  subscribe = (handler) => listenWindowEvent<unknown>(BACKEND_EVENTS.MCP_READ, handler),
+  createReader = () => createMcpProjectReader(),
+  invoke,
+}: McpReadBridgeOptions = {}): () => void {
+  let reader: McpProjectReader | null = null;
+  let released = false;
+
+  /** The request of the read `id`, or null when Rust has none for it or could not give it. */
+  const take = async (id: string): Promise<unknown> => {
+    try {
+      return await invokeCommand<unknown>(
+        BACKEND_COMMANDS.TAKE_MCP_READ,
+        { id },
+        invoke,
+      );
+    } catch {
+      return null;
+    }
+  };
+
+  const resultOf = (request: unknown): BridgeResult => {
+    if (isCurrentProjectRequest(request)) {
+      reader ??= createReader();
+      return { ok: true, value: reader.current() };
+    }
+    if (reader !== null) {
+      return reader.read(request);
+    }
+    // The server got its access from this page before a reload, so that project is gone.
+    return {
+      ok: false,
+      error: parseMcpReadRequest(request) === null ? "invalidRequest" : "staleProject",
+    };
+  };
+
+  const answer = async (id: string): Promise<void> => {
+    const request = await take(id);
+    // A release during the take must not start a reader that nothing ends.
+    if (released || request === null) {
+      return;
+    }
+    let result: BridgeResult;
+    try {
+      result = resultOf(request);
+    } catch {
+      // The client hears that QuipClip cannot read the project now.
+      result = { ok: false, error: "readerDisposed" };
+    }
+    try {
+      await invokeCommand<unknown>(
+        BACKEND_COMMANDS.ANSWER_MCP_READ,
+        { id, result },
+        invoke,
+      );
+    } catch {
+      // Rust ends a request with no answer after a time limit.
+    }
+  };
+
+  const release = startEventListener(subscribe, (payload) => {
+    const id = readIdOf(payload);
+    if (id !== null) {
+      void answer(id);
+    }
+  });
+
+  return () => {
+    released = true;
+    release();
+    reader?.dispose();
+    reader = null;
+  };
+}

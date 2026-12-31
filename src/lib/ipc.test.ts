@@ -157,6 +157,12 @@ describe("Backend command parity", () => {
     expect(readRustRegisteredCommands()).toEqual(expect.arrayContaining(commands));
   });
 
+  it("names the two commands of a read of the MCP server (ADR 116)", () => {
+    const commands = [BACKEND_COMMANDS.TAKE_MCP_READ, BACKEND_COMMANDS.ANSWER_MCP_READ];
+    expect(commands).toEqual(["take_mcp_read", "answer_mcp_read"]);
+    expect(readRustRegisteredCommands()).toEqual(expect.arrayContaining(commands));
+  });
+
   it("names the four commands of the speech model (ADR 085)", () => {
     expect(BACKEND_COMMANDS.SPEECH_MODEL_OFFER).toBe("speech_model_offer");
     expect(BACKEND_COMMANDS.START_SPEECH_MODEL_INSTALL).toBe(
@@ -279,6 +285,13 @@ describe("Backend event parity", () => {
     // the AI window on a server that stopped.
     expect(readRustEventConstant("commands/mcp.rs", "MCP_CHANGED_EVENT")).toBe(
       BACKEND_EVENTS.MCP_CHANGED,
+    );
+  });
+
+  it("names the event of a read of the MCP server exactly as the Rust constant does", () => {
+    // A rename on one side only leaves each read with no answer, so the server could not start.
+    expect(readRustEventConstant("mcp/project.rs", "READ_EVENT")).toBe(
+      BACKEND_EVENTS.MCP_READ,
     );
   });
 

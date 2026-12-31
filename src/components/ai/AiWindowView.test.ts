@@ -139,6 +139,26 @@ describe("AiWindowView", () => {
     }
   });
 
+  it("confirms a new token in the status line, which a screen reader speaks", () => {
+    const markup = render(ON, { hasNewToken: true });
+    const start = markup.indexOf('role="status"');
+    expect(markup.slice(start, markup.indexOf("</p>", start))).toContain(
+      en.aiWindow.status.regenerated,
+    );
+    expect(markup.match(/role="status"/g)).toHaveLength(1);
+    expect(markup).not.toContain(en.aiWindow.status.on);
+  });
+
+  it("does not cut the address or the name of the AI tool", () => {
+    const markup = render(ON);
+    expect(/<code[^>]*>/.exec(markup)?.[0]).not.toContain("truncate");
+    expect(/<button[^>]*role="combobox"[^>]*>/.exec(markup)?.[0]).toContain(
+      "min-w-max",
+    );
+    // Each of the three rows puts its label above its value in a narrow window.
+    expect(markup.match(/max-\[420px\]:flex-col/g)).toHaveLength(3);
+  });
+
   it("has no switch to press before the status is there", () => {
     expect(switchOf(render({ phase: "loading", status: null }))).toMatch(/ disabled/);
   });
@@ -157,6 +177,28 @@ describe("AiWindowView", () => {
     });
     expect(markup).toContain('role="alert"');
     expect(markup).toContain(en.aiWindow.error.startFailed);
+  });
+
+  it("says what to do about a project that is not available, with no text of the system", async () => {
+    for (const [language, catalog] of [
+      ["zh-CN", zhCN],
+      ["en", en],
+    ] as const) {
+      await showLanguage(language);
+      const markup = render({
+        phase: "ready",
+        status: {
+          revision: 3,
+          running: false,
+          url: null,
+          busy: false,
+          error: "projectUnavailable",
+        },
+      });
+      expect(markup).toContain('role="alert"');
+      expect(markup).toContain(catalog.aiWindow.error.projectUnavailable);
+      expect(markup).not.toContain("<details");
+    }
   });
 
   it("offers the text of the system below the problem that it explains", async () => {
@@ -221,6 +263,76 @@ describe("AiWindowView", () => {
     expect(markup).toContain(zhCN.aiWindow.warning.privacy);
     expect(markup).not.toContain(en.aiWindow.enable);
     await showLanguage("en");
+  });
+});
+
+describe("the consent of the user", () => {
+  it("names the data, the limit, the provider and the next project, in both languages", () => {
+    for (const [{ aiWindow }, parts] of [
+      [
+        en,
+        [
+          "timeline",
+          "media information",
+          "playback state",
+          "subtitles",
+          "waveform levels",
+          "current project",
+          "read-only",
+          "AI provider",
+          "another project",
+          "off and on again",
+          "copy the new configuration",
+        ],
+      ],
+      [
+        zhCN,
+        [
+          "时间轴",
+          "媒体信息",
+          "播放状态",
+          "字幕",
+          "波形电平",
+          "当前项目",
+          "不能修改",
+          "AI 服务提供商",
+          "其他项目",
+          "关闭此开关再重新开启",
+          "复制新配置",
+        ],
+      ],
+    ] as const) {
+      for (const part of parts) {
+        expect(aiWindow.warning.privacy).toContain(part);
+      }
+    }
+  });
+
+  it("describes the switch while it is off, after the status", () => {
+    /** The markup of each element that describes the switch, in order. */
+    const descriptionsOf = (markup: string) => {
+      const ids = /aria-describedby="([^"]*)"/.exec(switchOf(markup) ?? "")?.[1] ?? "";
+      return ids.split(" ").map((id) => {
+        const start = markup.indexOf(` id="${id}"`);
+        return markup.slice(start, markup.indexOf("</p>", start));
+      });
+    };
+    const { status, warning } = en.aiWindow;
+
+    const off = descriptionsOf(render(OFF));
+    expect(off).toHaveLength(2);
+    expect(off[0]).toContain(status.off);
+    expect(off[1]).toContain(warning.privacy);
+
+    const running = descriptionsOf(render(ON));
+    expect(running).toHaveLength(1);
+    expect(running[0]).toContain(status.on);
+  });
+
+  it("shows one time, before the start and while the server runs", () => {
+    for (const view of [OFF, ON]) {
+      expect(render(view).split(en.aiWindow.warning.privacy)).toHaveLength(2);
+    }
   });
 });
 

@@ -1,12 +1,14 @@
 //! Tests of the MCP service over real connections. The tests of its state are in `service`.
 
 use super::http::{Limits, MAX_REQUEST_BYTES};
+use super::project::tests::{broker, reply, take_next};
+use super::project::ProjectRequests;
 use super::service::McpService;
 use reqwest::{RequestBuilder, StatusCode};
 use serde_json::{json, Value};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::async_runtime::block_on;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,22 +29,95 @@ const LONG: Limits = Limits {
     connection_time: TEST_LIMIT,
 };
 
-/// A service at `address`, and the number of its notifications.
-pub(super) fn service_at(
+/// The system gives a free port to each start, so the tests can run at the same time.
+const FREE_PORT: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+
+/// The page of a main window. It answers each request at once, with the project that it shows or
+/// with a refusal, as `src/features/mcpProject/reader.ts` does.
+pub(super) struct Page {
+    /// The project and its revision, or `None` for a page that cannot read its project.
+    project: Mutex<Option<(&'static str, u64)>>,
+    /// The requests since the last look at them.
+    heard: Mutex<Vec<Value>>,
+}
+
+impl Page {
+    pub(super) fn new(project_id: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            project: Mutex::new(Some((project_id, 1))),
+            heard: Mutex::default(),
+        })
+    }
+
+    pub(super) fn show(&self, project: Option<(&'static str, u64)>) {
+        *self.project.lock().expect("no test panicked") = project;
+    }
+
+    fn take_heard(&self) -> Vec<Value> {
+        std::mem::take(&mut self.heard.lock().expect("no test panicked"))
+    }
+
+    /// The value has the request in `answers`, so a client can see which one it belongs to.
+    fn answer(&self, request: &Value) -> Value {
+        let mut heard = self.heard.lock().expect("no test panicked");
+        heard.push(request.clone());
+        let Some((id, revision)) = *self.project.lock().expect("no test panicked") else {
+            return json!({ "ok": false, "error": "readerDisposed" });
+        };
+        let names_another = |field: &str, current: Value| {
+            let named = &request[field];
+            !named.is_null() && *named != current
+        };
+        if names_another("projectId", json!(id)) || names_another("revision", json!(revision)) {
+            return json!({ "ok": false, "error": "staleProject" });
+        }
+        json!({
+            "ok": true,
+            "value": { "projectId": id, "revision": revision, "answers": request },
+        })
+    }
+
+    /// The requests to the main window with this page.
+    fn requests(self: &Arc<Self>) -> ProjectRequests {
+        let page = Arc::clone(self);
+        let command: Arc<OnceLock<ProjectRequests>> = Arc::default();
+        let answers = Arc::clone(&command);
+        let requests = ProjectRequests::new(move |event| {
+            answers.get().is_some_and(|requests| {
+                requests
+                    .take(&event.id)
+                    .is_some_and(|request| requests.answer(&event.id, page.answer(&request)))
+            })
+        });
+        assert!(command.set(requests.clone()).is_ok());
+        requests
+    }
+}
+
+/// A service at `address` beside a main window with `page`, and the number of its notifications.
+pub(super) fn service_beside(
+    page: &Arc<Page>,
     address: SocketAddr,
     limits: Limits,
 ) -> (Arc<McpService>, Arc<AtomicUsize>) {
     let changes = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&changes);
-    let service = McpService::with_options(address, limits, move || {
+    let service = McpService::with_options(address, limits, page.requests(), move || {
         counter.fetch_add(1, Ordering::SeqCst);
     });
     (Arc::new(service), changes)
 }
 
-/// A service that takes a free port at each start, so the tests can run at the same time.
+/// [`service_beside`] for a test that does not look at the project.
+pub(super) fn service_at(
+    address: SocketAddr,
+    limits: Limits,
+) -> (Arc<McpService>, Arc<AtomicUsize>) {
+    service_beside(&Page::new("one"), address, limits)
+}
+
 pub(super) fn service_on_a_free_port() -> (Arc<McpService>, Arc<AtomicUsize>) {
-    service_at(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), LONG)
+    service_at(FREE_PORT, LONG)
 }
 
 /// Starts `service`, and gives its URL and its token.
@@ -55,8 +130,16 @@ async fn start(service: &Arc<McpService>) -> (String, String) {
 
 /// A service that runs, with its URL and its token.
 async fn running(limits: Limits) -> (Arc<McpService>, String, String) {
-    let (service, _) = service_at(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), limits);
+    let (service, _) = service_at(FREE_PORT, limits);
     let (url, token) = start(&service).await;
+    (service, url, token)
+}
+
+/// [`running`] beside a main window with `page`, which heard only the grant.
+async fn running_beside(page: &Arc<Page>) -> (Arc<McpService>, String, String) {
+    let (service, _) = service_beside(page, FREE_PORT, LONG);
+    let (url, token) = start(&service).await;
+    assert_eq!(page.take_heard(), [json!({ "tool": "current_project" })]);
     (service, url, token)
 }
 
@@ -104,6 +187,41 @@ fn request(method: &str, params: Value) -> Value {
 
 fn list_tools() -> Value {
     request("tools/list", json!({}))
+}
+
+/// A call of a tool by a client with `token`.
+fn tool_call(url: &str, token: &str, name: &str, arguments: &Value) -> RequestBuilder {
+    let params = json!({ "name": name, "arguments": arguments });
+    with_token(
+        post(url, SESSION_PROTOCOL, &request("tools/call", params)),
+        token,
+    )
+}
+
+/// The content of a tool that ran. A client can read only the text, so it must have the same JSON.
+fn content_of(body: &Value, is_error: bool) -> Value {
+    let result = &body["result"];
+    assert_eq!(result["isError"] == true, is_error, "{body}");
+    let text = result["content"][0]["text"].as_str().expect("a text");
+    let content: Value = serde_json::from_str(text).expect("the text is JSON");
+    assert_eq!(result["structuredContent"], content);
+    content
+}
+
+/// The value of a tool that succeeds.
+async fn read(url: &str, token: &str, name: &str, arguments: Value) -> Value {
+    content_of(
+        &answer(tool_call(url, token, name, &arguments)).await.1,
+        false,
+    )
+}
+
+/// The code of a tool that fails.
+async fn refusal(url: &str, token: &str, name: &str, arguments: Value) -> Value {
+    let body = answer(tool_call(url, token, name, &arguments)).await.1;
+    let content = content_of(&body, true);
+    assert!(content["message"].is_string(), "{body}");
+    content["error"].clone()
 }
 
 /// The status of a request that a client with `token` sends.
@@ -311,11 +429,25 @@ fn a_client_of_the_protocol_with_sessions_lists_and_calls_the_status_tool() {
         let (status, body) = answer(send(list_tools())).await;
         assert_eq!(status, StatusCode::OK);
         let tools = body["result"]["tools"].as_array().expect("a list of tools");
-        assert_eq!(tools.len(), 1, "{tools:?}");
-        assert_eq!(tools[0]["name"], "get_status");
-        assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
-        assert_eq!(tools[0]["inputSchema"]["type"], "object");
-        assert_eq!(tools[0]["outputSchema"]["type"], "object");
+        let mut names: Vec<_> = tools.iter().map(|tool| tool["name"].as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                Some("get_project"),
+                Some("get_status"),
+                Some("get_waveform"),
+                Some("read_transcript"),
+            ]
+        );
+        for tool in tools {
+            assert_eq!(tool["annotations"]["readOnlyHint"], true, "{tool}");
+            assert_eq!(tool["annotations"]["openWorldHint"], false, "{tool}");
+            assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
+            // The values of the page have no schema here that could refuse one of them.
+            let has_schema = tool["outputSchema"]["type"] == "object";
+            assert_eq!(has_schema, tool["name"] == "get_status", "{tool}");
+        }
 
         let (status, body) = answer(send(request(
             "tools/call",
@@ -386,10 +518,184 @@ fn assert_status_result(body: &Value) {
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "running": true,
-            "capabilities": ["status"],
+            "capabilities": ["status", "projectRead"],
         }),
         "{body}"
     );
+}
+
+#[test]
+fn a_client_reads_the_project_through_the_main_window() {
+    block_on(async {
+        let page = Page::new("one");
+        let (service, url, token) = running_beside(&page).await;
+
+        for (tool, arguments) in [
+            (
+                "get_project",
+                json!({ "offset": 50, "limit": 10, "projectId": "one", "revision": 1 }),
+            ),
+            (
+                "read_transcript",
+                json!({
+                    "projectId": "one", "revision": 1, "clipId": "clip",
+                    "offset": 2, "limit": 3, "query": "word",
+                }),
+            ),
+            (
+                "get_waveform",
+                json!({
+                    "projectId": "one", "revision": 1, "clipId": "clip",
+                    "startMs": 1000, "durationMs": 500, "buckets": 20,
+                }),
+            ),
+        ] {
+            let mut asked = arguments.clone();
+            asked["tool"] = json!(tool);
+            assert_eq!(
+                read(&url, &token, tool, arguments).await,
+                json!({ "projectId": "one", "revision": 1, "answers": asked })
+            );
+            assert_eq!(page.take_heard(), [asked]);
+        }
+
+        // An argument that the client leaves out is null for the page, and the grant names its
+        // project.
+        read(&url, &token, "get_project", json!({})).await;
+        assert_eq!(
+            page.take_heard(),
+            [json!({
+                "tool": "get_project", "offset": null, "limit": null,
+                "projectId": "one", "revision": null,
+            })]
+        );
+
+        // The status does not need the main window.
+        assert_status_result(
+            &answer(tool_call(&url, &token, "get_status", &json!({})))
+                .await
+                .1,
+        );
+        assert!(page.take_heard().is_empty());
+        service.set_enabled(false).await.expect("it stops");
+    });
+}
+
+#[test]
+fn a_call_with_other_arguments_never_comes_to_the_main_window() {
+    block_on(async {
+        let page = Page::new("one");
+        let (service, url, token) = running_beside(&page).await;
+        for (tool, arguments) in [
+            ("get_project", json!({ "path": "/private/film.mp4" })),
+            ("get_project", json!({ "tool": "current_project" })),
+            ("get_project", json!({ "limit": "ten" })),
+            (
+                "read_transcript",
+                json!({ "projectId": "one", "revision": 1 }),
+            ),
+            (
+                "get_waveform",
+                json!({
+                    "projectId": "one", "revision": 1, "clipId": "clip",
+                    "startMs": -1, "durationMs": 500,
+                }),
+            ),
+            // The tool of a grant is not one of a client.
+            ("current_project", json!({})),
+        ] {
+            let (_, body) = answer(tool_call(&url, &token, tool, &arguments)).await;
+            assert!(
+                body["error"]["code"].is_i64() || body["result"]["isError"] == true,
+                "{body}"
+            );
+            assert!(body["result"]["structuredContent"].is_null(), "{body}");
+        }
+        assert!(page.take_heard().is_empty());
+        service.set_enabled(false).await.expect("it stops");
+    });
+}
+
+#[test]
+fn a_rotation_keeps_the_project_and_only_a_new_start_gives_another_one() {
+    block_on(async {
+        let page = Page::new("one");
+        let (service, url, token) = running_beside(&page).await;
+        let of_revision =
+            |revision: u64| json!({ "projectId": "one", "revision": revision, "clipId": "clip" });
+
+        // An edit gives the project a new revision, which the client can read.
+        page.show(Some(("one", 2)));
+        assert_eq!(
+            refusal(&url, &token, "read_transcript", of_revision(1)).await,
+            "staleProject"
+        );
+        let now = read(&url, &token, "get_project", json!({})).await;
+        assert_eq!(now["revision"], 2);
+        read(&url, &token, "read_transcript", of_revision(2)).await;
+
+        // Another project is not part of the access, also with a new token.
+        page.show(Some(("two", 3)));
+        assert_eq!(
+            refusal(&url, &token, "get_project", json!({})).await,
+            "projectChanged"
+        );
+        page.take_heard();
+        service.rotate().await.expect("it runs");
+        assert!(page.take_heard().is_empty());
+        let token = service.token().expect("it runs");
+        assert_eq!(
+            refusal(&url, &token, "get_project", json!({})).await,
+            "projectChanged"
+        );
+        assert_eq!(
+            refusal(&url, &token, "get_project", json!({ "projectId": "two" })).await,
+            "staleProject"
+        );
+
+        service.set_enabled(false).await.expect("it stops");
+        let (url, token) = start(&service).await;
+        let now = read(&url, &token, "get_project", json!({})).await;
+        assert_eq!(now["projectId"], "two");
+        assert_eq!(
+            refusal(&url, &token, "read_transcript", of_revision(2)).await,
+            "staleProject"
+        );
+        service.set_enabled(false).await.expect("it stops");
+    });
+}
+
+#[test]
+fn a_late_answer_does_not_come_to_a_client_with_an_old_token() {
+    block_on(async {
+        // This main window answers only when the test does.
+        let (requests, mut heard) = broker();
+        let service = McpService::with_options(FREE_PORT, LONG, requests.clone(), || {});
+        let service = Arc::new(service);
+        let project = json!({
+            "ok": true,
+            "value": { "projectId": "one", "revision": 1, "name": "secret" },
+        });
+        let ((url, token), _) = tokio::join!(
+            start(&service),
+            reply(&requests, &mut heard, project.clone())
+        );
+
+        let call = tool_call(&url, &token, "get_project", &json!({}));
+        let call = tokio::spawn(async move {
+            match call.send().await {
+                Ok(response) => response.text().await.unwrap_or_default(),
+                // The service closed the connection.
+                Err(_) => String::new(),
+            }
+        });
+        let (id, _) = take_next(&requests, &mut heard).await;
+        service.rotate().await.expect("it runs");
+        requests.answer(&id, project);
+        let text = call.await.expect("the call ends");
+        assert!(!text.contains("secret"), "{text}");
+        service.set_enabled(false).await.expect("it stops");
+    });
 }
 
 #[test]
@@ -414,10 +720,18 @@ fn a_rotation_refuses_the_old_token_and_closes_its_connections() {
 fn two_services_at_a_time_have_their_own_port_and_token() {
     block_on(async {
         // The constructor of the application, because this is about the port that it asks for.
-        let first = Arc::new(McpService::new(|| {}));
-        let second = Arc::new(McpService::new(|| {}));
+        let first = Arc::new(McpService::new(Page::new("first").requests(), || {}));
+        let second = Arc::new(McpService::new(Page::new("second").requests(), || {}));
         let ((first_url, first_token), (second_url, second_token)) =
             tokio::join!(start(&first), start(&second));
+        // Each one reads the project of its own main window.
+        for (url, token, project) in [
+            (&first_url, &first_token, "first"),
+            (&second_url, &second_token, "second"),
+        ] {
+            let value = read(url, token, "get_project", json!({})).await;
+            assert_eq!(value["projectId"], project);
+        }
         for url in [&first_url, &second_url] {
             let address = address_of(url);
             assert!(address.ip().is_loopback() && address.port() != 0, "{url}");

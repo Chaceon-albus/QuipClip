@@ -79,6 +79,18 @@ describe("presentAiStatus", () => {
     expect(presentAiStatus(on(), "disabling").key).toBe("aiWindow.status.stopping");
     expect(presentAiStatus(on(), "rotating").key).toBe("aiWindow.status.on");
   });
+
+  it("confirms a new token only for a server that runs and does not change", () => {
+    expect(presentAiStatus(on(), null, true)).toEqual({
+      key: "aiWindow.status.regenerated",
+      tone: "on",
+    });
+    expect(presentAiStatus(on(true), null, true).key).toBe("aiWindow.status.busy");
+    expect(presentAiStatus(on(), "disabling", true).key).toBe(
+      "aiWindow.status.stopping",
+    );
+    expect(presentAiStatus(off("stopped"), null, true).key).toBe("aiWindow.status.off");
+  });
 });
 
 describe("presentAiProblem", () => {
@@ -101,6 +113,9 @@ describe("presentAiProblem", () => {
   it("shows the cause of Rust before the action that failed", () => {
     expect(presentAiProblem(off("startFailed"), failed("enabling"))).toEqual({
       key: "aiWindow.error.startFailed",
+    });
+    expect(presentAiProblem(off("projectUnavailable"), failed("enabling"))).toEqual({
+      key: "aiWindow.error.projectUnavailable",
     });
     expect(presentAiProblem(off(), failed("enabling"))?.key).toBe(
       "aiWindow.failure.enable",
@@ -132,6 +147,7 @@ describe("the messages of the AI window", () => {
       ...[LOADING, UNREADABLE, off(), on(), on(true)].map((view) =>
         presentAiStatus(view, null),
       ),
+      presentAiStatus(on(), null, true),
     ];
     for (const language of ["en", "zh-CN"] as const) {
       const instance = await createI18nInstance({

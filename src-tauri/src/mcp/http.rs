@@ -22,6 +22,7 @@
 //! longer than that.
 
 use super::access::Access;
+use super::project::ProjectGrant;
 use super::tools::QuipClipTools;
 use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
@@ -82,14 +83,16 @@ impl Limits {
 }
 
 /// Answers the connections of `listener` until `access` ends, or until the listener fails for good.
-/// Each connection is closed when this returns, also one with a request that is under way.
+/// Each connection is closed when this returns, also one with a request that is under way. The tools
+/// read `project` alone.
 pub(super) async fn serve(
     listener: Arc<TcpListener>,
     address: SocketAddr,
     access: Arc<Access>,
+    project: ProjectGrant,
     limits: Limits,
 ) {
-    let router = router(address, &access, limits);
+    let router = router(address, &access, project, limits);
     let mut connections = JoinSet::new();
     tokio::select! {
         // The end comes first, so an access that ended takes no other connection.
@@ -170,10 +173,20 @@ struct Gate {
 
 /// The routes of the service, behind [`admit`]. The fallback comes before the layer, so an unknown
 /// path needs the token too.
-fn router(address: SocketAddr, access: &Arc<Access>, limits: Limits) -> Router {
+fn router(
+    address: SocketAddr,
+    access: &Arc<Access>,
+    project: ProjectGrant,
+    limits: Limits,
+) -> Router {
     let tools_access = Arc::clone(access);
     let transport = StreamableHttpService::new(
-        move || Ok(QuipClipTools::new(Arc::clone(&tools_access))),
+        move || {
+            Ok(QuipClipTools::new(
+                Arc::clone(&tools_access),
+                project.clone(),
+            ))
+        },
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)

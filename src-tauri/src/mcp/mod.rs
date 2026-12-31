@@ -13,21 +13,28 @@
 //! new token and ends the access of the old one (`access`). The token goes to the AI window alone,
 //! and never into a status, an event, an error or the log.
 //!
+//! A start gives access to the project that is open in the main window at that moment, and it fails
+//! when the main window names none. A rotation keeps that project. Another project needs another
+//! start.
+//!
 //! # The parts
 //!
 //! - `service`: the start, the stop, the rotation and the status.
 //! - `http`: the server, its limits and the checks of a request.
 //! - `access`: the token, and the end of what it opens.
 //! - `tools`: what a client can call.
+//! - `project`: the reads of the project, which the page of the main window takes and answers.
 //!
 //! The commands for the windows are in `commands::mcp`.
 
 mod access;
 mod http;
+mod project;
 mod service;
 mod tools;
 
 #[cfg(test)]
 mod tests;
 
+pub(crate) use project::ProjectRequests;
 pub use service::{McpError, McpErrorCode, McpService, McpStatus};

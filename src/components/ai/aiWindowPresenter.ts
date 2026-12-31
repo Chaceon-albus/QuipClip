@@ -14,6 +14,7 @@ export interface AiStatusLine {
     | "aiWindow.status.off"
     | "aiWindow.status.starting"
     | "aiWindow.status.on"
+    | "aiWindow.status.regenerated"
     | "aiWindow.status.busy"
     | "aiWindow.status.stopping"
     | "aiWindow.status.unreadable";
@@ -22,11 +23,13 @@ export interface AiStatusLine {
 
 /**
  * The line below the switch. `busy` is a change of the server that this page did not start, such as
- * one that was in progress when the window opened. The status does not say which change it is.
+ * one that was in progress when the window opened. The status does not say which change it is. The
+ * confirmation of Regenerate takes the place of the line of a server that runs.
  */
 export function presentAiStatus(
   { phase, status }: McpStatusView,
   action: AiAction | null,
+  hasNewToken = false,
 ): AiStatusLine {
   if (action === "enabling") {
     return { key: "aiWindow.status.starting", tone: "busy" };
@@ -44,7 +47,10 @@ export function presentAiStatus(
         return { key: "aiWindow.status.busy", tone: "busy" };
       }
       if (status.running) {
-        return { key: "aiWindow.status.on", tone: "on" };
+        return {
+          key: hasNewToken ? "aiWindow.status.regenerated" : "aiWindow.status.on",
+          tone: "on",
+        };
       }
       return {
         key: "aiWindow.status.off",
@@ -61,6 +67,7 @@ export interface AiMessage {
 
 const ERROR_MESSAGES: Readonly<Record<McpErrorCode, AiMessage>> = {
   startFailed: { key: "aiWindow.error.startFailed" },
+  projectUnavailable: { key: "aiWindow.error.projectUnavailable" },
   stopped: { key: "aiWindow.error.stopped" },
 };
 

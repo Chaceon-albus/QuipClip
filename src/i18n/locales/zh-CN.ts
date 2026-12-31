@@ -1567,13 +1567,15 @@ export const zhCN: TranslationCatalog = {
       off: "未开启",
       starting: "正在开启…",
       on: "已开启，AI 工具可以连接。",
+      regenerated: "已重新生成令牌。请复制新配置。",
       busy: "正在应用更改…",
       stopping: "正在关闭…",
       unreadable: "无法读取状态，稍后会自动重试。",
     },
     error: {
       startFailed: "无法启动服务器。请重新开启以重试。",
-      stopped: "服务器意外停止。重新开启后将使用新的地址和令牌。",
+      projectUnavailable: "无法读取项目。请等主窗口加载完成后重试。",
+      stopped: "服务器意外停止。请重新开启并复制新配置。",
     },
     failure: {
       enable: "无法开启服务器，请重试。",
@@ -1610,9 +1612,9 @@ export const zhCN: TranslationCatalog = {
     },
     warning: {
       privacy:
-        "AI 工具可能会将从 QuipClip 读取的内容发送给其 AI 模型，而该模型可能运行在其他计算机上。",
+        "AI 工具可以读取当前项目的时间轴、媒体信息、播放状态、字幕和波形电平，但不能修改项目。读取的内容可能会发送给其 AI 服务提供商。要共享其他项目，请关闭此开关再重新开启，然后复制新配置。",
       token:
-        "复制的配置包含令牌，请勿分享。重新生成令牌、关闭此开关或退出 QuipClip 后，原令牌即失效。",
+        "请勿分享配置。重新生成令牌、关闭此开关或退出 QuipClip 后，配置中的令牌即失效。",
     },
   },
   subtitleSaveError: {

@@ -90,6 +90,8 @@ const APP_COMMANDS: &[&str] = &[
     "set_mcp_enabled",
     "rotate_mcp_token",
     "read_mcp_token",
+    "take_mcp_read",
+    "answer_mcp_read",
 ];
 
 fn main() {

@@ -48,6 +48,8 @@ export interface AiWindowState {
   readonly action: AiAction | null;
   /** The last action when it failed, until the next action. */
   readonly failedAction: AiAction | null;
+  /** True after Regenerate worked, until the next copy, the next action or the stop of the server. */
+  readonly hasNewToken: boolean;
   /** True from the click on a copy button until its write ends or the server stops. */
   readonly isCopying: boolean;
   /** The button that shows its confirmation. */
@@ -60,6 +62,7 @@ export interface AiWindowState {
 export const INITIAL_AI_WINDOW_STATE: AiWindowState = {
   action: null,
   failedAction: null,
+  hasNewToken: false,
   isCopying: false,
   copied: null,
   copyFailure: null,
@@ -146,16 +149,18 @@ export function createAiWindowController({
     hasWorked: (answered: boolean) => boolean,
   ) => {
     clearCopyResult();
-    store.setState({ action, failedAction: null });
+    store.setState({ action, failedAction: null, hasNewToken: false });
     const answer = await send();
     if (answer === null) {
       await monitor.refresh();
     } else {
       monitor.adopt(answer);
     }
+    const worked = hasWorked(answer !== null);
     store.setState({
       action: null,
-      failedAction: hasWorked(answer !== null) ? null : action,
+      failedAction: worked ? null : action,
+      hasNewToken: worked && action === "rotating",
     });
   };
 
@@ -224,9 +229,16 @@ export function createAiWindowController({
       return "clipboard";
     }
     // The server can stop, or its token can change, between the read and the write. While Regenerate
-    // runs, Rust can still give the token that stops working a moment later.
-    const isCurrent = (await readToken()) === read.token;
-    return isCurrent && store.getState().action !== "rotating" ? null : "tokenChanged";
+    // runs, Rust can still give the token that stops working a moment later. That answer can also
+    // arrive after Regenerate ended, and then only the revision tells of the new token.
+    const lastToken = await readToken();
+    const now = statusOf();
+    const isCurrent =
+      lastToken === read.token &&
+      store.getState().action !== "rotating" &&
+      now?.url === url &&
+      now.revision === revision;
+    return isCurrent ? null : "tokenChanged";
   };
 
   const copy = async (target: AiCopyTarget) => {
@@ -237,7 +249,7 @@ export function createAiWindowController({
     copyId += 1;
     const id = copyId;
     clearCopyResult();
-    store.setState({ isCopying: true });
+    store.setState({ isCopying: true, hasNewToken: false });
     let failure: AiCopyFailure | null;
     try {
       failure =
@@ -285,6 +297,7 @@ export function createAiWindowController({
         // A read that failed says nothing about the server, so it does not unlock.
         if (status?.running === false) {
           abandonCopy();
+          store.setState({ hasNewToken: false });
         }
       });
       const stopMonitor = monitor.start();

@@ -119,6 +119,12 @@ export const BACKEND_COMMANDS = {
   SET_MCP_ENABLED: "set_mcp_enabled",
   ROTATE_MCP_TOKEN: "rotate_mcp_token",
   READ_MCP_TOKEN: "read_mcp_token",
+  /**
+   * The request of one `mcp:read` and the answer to it (ADR 116,
+   * `src/features/mcpProject/bridge.ts`). Only the page of the main window calls them.
+   */
+  TAKE_MCP_READ: "take_mcp_read",
+  ANSWER_MCP_READ: "answer_mcp_read",
 } as const;
 
 export type BackendCommand = (typeof BACKEND_COMMANDS)[keyof typeof BACKEND_COMMANDS];
@@ -199,6 +205,12 @@ export const BACKEND_EVENTS = {
    * A change of `busy` sends no event.
    */
   MCP_CHANGED: "mcp:changed",
+  /**
+   * A read of the project for the local MCP server waits (ADR 116). The payload is the ID of the read
+   * alone, because a listener of any window can hear it. The main window takes the request with
+   * `take_mcp_read` and answers with `answer_mcp_read` (`src/features/mcpProject/bridge.ts`).
+   */
+  MCP_READ: "mcp:read",
 } as const;
 
 export type BackendEvent = (typeof BACKEND_EVENTS)[keyof typeof BACKEND_EVENTS];
