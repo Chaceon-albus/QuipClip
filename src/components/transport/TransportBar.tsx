@@ -527,15 +527,17 @@ export function TransportBar() {
    * and ends with Previous step. The duration takes the free space of that column, so it moves
    * no control when it shows or hides. The right column starts with Next step and Play Program,
    * and then holds the segment group, Export Frame, Subtitles on macOS and Windows, the mute
-   * toggle with the volume slider, and AI.
+   * toggle with the volume slider, and AI. AI is at the right end of the bar, and the free space
+   * of the column is before it.
    *
    * Content that is wider than its column goes past the column, so the minimum width of the
    * window holds the widest content: 1235 px (`TRANSPORT_BAR_FULL_WIDTH` in
    * `src-tauri/src/main_window.rs`). At that width each outer column is 571.5 px wide. The left
    * one holds 431 px of controls in English and 444 px in Chinese. With the widest duration up
    * to segment 9999, "Segment 2000 duration" in English, it holds 568 px. In Chinese the
-   * duration is narrower, and the left column holds 554 px with it. The right one holds 546 px
-   * of controls with the Subtitles button, and 490 px on a platform that has no such button.
+   * duration is narrower, and the left column holds 554 px with it. The right one holds 562 px
+   * of controls with the Subtitles button, and 506 px on a platform that has no such button.
+   * The AI button takes 56 px of that, its minimum width, which holds its label.
    *
    * Every button is 40 px high, and Play is 44 px. A button with its label under the icon
    * takes the 40 px row size, with the flex direction and the padding changed for the stack,
@@ -1023,8 +1025,11 @@ export function TransportBar() {
         <VolumeControl />
 
         {/* AI: the window that lets AI tools connect to QuipClip. It needs no source and is never
-            disabled (AiButton). */}
-        <AiButton />
+            disabled (AiButton). The automatic margin takes the free space of the column, so the
+            button ends at the padding of the bar at every width. */}
+        <div className="ml-auto flex">
+          <AiButton />
+        </div>
       </div>
     </section>
   );

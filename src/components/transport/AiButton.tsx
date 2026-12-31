@@ -22,12 +22,14 @@ const openAi = () => {
 };
 
 /**
- * The AI button. It needs no source, so it is always enabled, and it has no key.
+ * The AI button. It needs no source, so it is always enabled, and it has no key. Its label is always
+ * in view beside the icon.
  *
  * A dot at the icon shows that the local MCP server runs, that it starts, stops or changes its token,
  * or that it failed. The second line of the tooltip says the same, and it is the description of the
- * button. The dot does not change the size of the button. This button is the one mount of the status
- * monitor in the main window.
+ * button. The dot is out of the flow, so it does not change the size of the button. With its ring it
+ * ends 4 px past the icon, and the label starts 6 px past it, so the dot never covers the label. This
+ * button is the one mount of the status monitor in the main window.
  */
 export function AiButton() {
   const { t } = useTranslation();
@@ -42,27 +44,31 @@ export function AiButton() {
       <TooltipTrigger asChild>
         <span className="inline-flex">
           <Button
-            variant="tool-ghost"
-            size="tool-icon"
-            className="relative"
+            variant="tool"
+            size="tool-row"
+            className="min-w-14 gap-1.5 px-2"
             onMouseDown={preventFocusOnMouseDown}
             onClick={openAi}
             aria-label={label}
             aria-describedby={stateId}
           >
-            <Sparkles className="size-4" />
-            {indicator === "off" ? null : (
-              <span
-                aria-hidden="true"
-                data-indicator={indicator}
-                className={cn(
-                  "absolute top-2 right-2 size-2 rounded-full ring-2 ring-background",
-                  indicator === "running" && "bg-success",
-                  indicator === "busy" && "bg-info motion-safe:animate-pulse",
-                  indicator === "error" && "bg-destructive",
-                )}
-              />
-            )}
+            <span className="relative inline-flex">
+              <Sparkles className="size-4 text-muted-foreground" />
+              {/* The ring takes each fill of the button, so it reads as a gap around the dot. */}
+              {indicator === "off" ? null : (
+                <span
+                  aria-hidden="true"
+                  data-indicator={indicator}
+                  className={cn(
+                    "absolute -top-0.5 -right-0.5 size-2 rounded-full ring-2 ring-card group-hover/button:ring-muted group-active/button:ring-secondary-hover",
+                    indicator === "running" && "bg-success",
+                    indicator === "busy" && "bg-info motion-safe:animate-pulse",
+                    indicator === "error" && "bg-destructive",
+                  )}
+                />
+              )}
+            </span>
+            <span className="text-xs font-semibold">{label}</span>
           </Button>
           <span id={stateId} className="sr-only">
             {stateText}
