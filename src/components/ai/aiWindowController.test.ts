@@ -22,6 +22,7 @@ import {
   copyTextWhenReady,
   type CopyOutcome,
 } from "@/lib/clipboard";
+import { accessModeOf, AI_ACCESS_PRESETS } from "./aiAccessMode";
 import { createAiWindowController } from "./aiWindowController";
 
 const SERVER_URL = "http://127.0.0.1:49152/mcp";
@@ -893,7 +894,7 @@ describe("the grants", () => {
   const grantsOf = ({ monitor }: ReturnType<typeof createHarness>) =>
     mcpGrantsOf(monitor.store.getState().status);
 
-  /** Presses the switch of each grant. The user chose both folders before. */
+  /** Checks each grant one by one. The user chose both folders before. */
   const allowAll = ({ controller }: ReturnType<typeof createHarness>) => {
     controller.store.setState({ folders: FOLDERS });
     for (const grant of MCP_GRANTS) {
@@ -1079,6 +1080,109 @@ describe("the grants", () => {
   });
 });
 
+describe("the access mode", () => {
+  const modeOf = (harness: ReturnType<typeof createHarness>) =>
+    accessModeOf(harness.state());
+
+  it("starts as read only, and a preset replaces each older choice", () => {
+    const harness = createHarness(OFF);
+    const { controller } = harness;
+    expect(modeOf(harness)).toBe("readOnly");
+    for (const mode of ["full", "assist", "readOnly", "assist"] as const) {
+      controller.setAccessMode(mode);
+      expect(modeOf(harness)).toBe(mode);
+      expect(harness.state().choices).toEqual(AI_ACCESS_PRESETS[mode]);
+    }
+    controller.setGrant("render", true);
+    controller.setAccessMode("assist");
+    expect(harness.state()).toMatchObject({
+      choices: AI_ACCESS_PRESETS.assist,
+      isCustom: false,
+    });
+  });
+
+  it("keeps the choices in the free choice, also when they are those of a preset", () => {
+    const harness = createHarness(OFF);
+    const { controller } = harness;
+    controller.setAccessMode("assist");
+    controller.setAccessMode("custom");
+    expect(harness.state().choices).toEqual(AI_ACCESS_PRESETS.assist);
+    for (const grant of ["media", "control", "edit", "export", "recognize"] as const) {
+      controller.setGrant(grant, false);
+      expect(modeOf(harness)).toBe("custom");
+    }
+    expect(harness.state().choices).toEqual(NO_MCP_GRANTS);
+  });
+
+  it("asks for both folders before a full start, and for none after another preset", async () => {
+    const harness = createHarness(OFF);
+    const { controller } = harness;
+    controller.setAccessMode("full");
+    await controller.setEnabled(true);
+    expect(harness.setEnabled).not.toHaveBeenCalled();
+    expect(harness.state().isStartBlocked).toBe(true);
+    expect(modeOf(harness)).toBe("full");
+
+    controller.setAccessMode("assist");
+    expect(harness.state().isStartBlocked).toBe(false);
+    await controller.setEnabled(true);
+    expect(harness.setEnabled.mock.calls).toEqual([[true, AI_ACCESS_PRESETS.assist]]);
+  });
+
+  it("is read only again after a start, and stays after a start that Rust refused", async () => {
+    for (const mode of ["assist", "full", "custom"] as const) {
+      const harness = createHarness(OFF);
+      const stop = harness.controller.start();
+      harness.controller.store.setState({ folders: FOLDERS });
+      harness.controller.setAccessMode(mode);
+      const { choices } = harness.state();
+      harness.setEnabled.mockImplementationOnce(() => {
+        harness.server.status = { ...OFF, revision: 1, error: "startFailed" };
+        return Promise.resolve(harness.server.status);
+      });
+      await harness.controller.setEnabled(true);
+      expect(modeOf(harness)).toBe(mode);
+      expect(harness.state()).toMatchObject({ choices, folders: FOLDERS });
+
+      await harness.controller.setEnabled(true);
+      expect(harness.setEnabled).toHaveBeenLastCalledWith(true, choices);
+      await harness.controller.setEnabled(false);
+      expect(modeOf(harness)).toBe("readOnly");
+      expect(harness.state()).toMatchObject({
+        choices: NO_MCP_GRANTS,
+        isCustom: false,
+        folders: NO_MCP_FOLDERS,
+      });
+      stop();
+    }
+  });
+
+  it("ends a free choice with no grant when another page starts the server", () => {
+    const harness = createHarness(OFF);
+    const stop = harness.controller.start();
+    harness.controller.setAccessMode("custom");
+    harness.monitor.adopt(on(1));
+    expect(harness.state().isCustom).toBe(false);
+    stop();
+  });
+
+  it("cannot change while the server runs or changes", async () => {
+    for (const status of [on(1), { ...OFF, busy: true }]) {
+      const harness = createHarness(status);
+      for (const mode of ["full", "custom"] as const) {
+        harness.controller.setAccessMode(mode);
+        expect(modeOf(harness)).toBe("readOnly");
+      }
+    }
+    const harness = createHarness(OFF);
+    const start = harness.controller.setEnabled(true);
+    harness.controller.setAccessMode("assist");
+    expect(modeOf(harness)).toBe("readOnly");
+    await start;
+    expect(harness.setEnabled.mock.calls).toEqual([[true, NO_MCP_GRANTS]]);
+  });
+});
+
 describe("the folders", () => {
   const picked = (path: string) => () =>
     Promise.resolve<McpFolderPick>({ kind: "picked", path });
@@ -1104,19 +1208,19 @@ describe("the folders", () => {
     harness.controller.setGrant("render", true);
     await harness.controller.setEnabled(true);
     await harness.controller.setEnabled(true);
-    expect(harness.state()).toMatchObject({ action: null, blockedStarts: 2 });
+    expect(harness.state()).toMatchObject({ action: null, isStartBlocked: true });
 
     harness.pickFolder.mockImplementationOnce(picked("/Users/a/In"));
     await harness.controller.chooseFolder("input", "Input");
     // The output folder is still missing.
-    expect(harness.state().blockedStarts).toBe(2);
+    expect(harness.state().isStartBlocked).toBe(true);
     await harness.controller.setEnabled(true);
     expect(harness.setEnabled).not.toHaveBeenCalled();
 
     harness.pickFolder.mockImplementationOnce(picked("/Users/a/Out"));
     await harness.controller.chooseFolder("output", "Output");
     expect(harness.pickFolder.mock.calls).toEqual([["Input"], ["Output"]]);
-    expect(harness.state()).toMatchObject({ blockedStarts: 0, folders: FOLDERS });
+    expect(harness.state()).toMatchObject({ isStartBlocked: false, folders: FOLDERS });
     await harness.controller.setEnabled(true);
     expect(harness.sentFolders).toEqual([FOLDERS]);
     expect(harness.state().folders).toEqual(NO_MCP_FOLDERS);
@@ -1128,9 +1232,9 @@ describe("the folders", () => {
     harness.controller.setGrant("recognize", true);
     harness.controller.setGrant("save", true);
     await harness.controller.setEnabled(true);
-    expect(harness.state().blockedStarts).toBe(1);
+    expect(harness.state().isStartBlocked).toBe(true);
     harness.controller.setGrant("save", false);
-    expect(harness.state().blockedStarts).toBe(0);
+    expect(harness.state().isStartBlocked).toBe(false);
     await harness.controller.setEnabled(true);
     expect(harness.setEnabled.mock.calls).toEqual([
       [true, { ...NO_MCP_GRANTS, recognize: true }],
@@ -1148,21 +1252,19 @@ describe("the folders", () => {
         Promise.resolve("folderUnavailable"),
       );
     };
-    // Each refusal counts, so the section opens again.
-    for (const blockedStarts of [1, 2]) {
-      refuse();
-      await harness.controller.setEnabled(true);
-      expect(harness.state()).toMatchObject({
-        action: null,
-        failedAction: null,
-        blockedStarts,
-        choices,
-        folders: FOLDERS,
-      });
-    }
+    refuse();
+    await harness.controller.setEnabled(true);
+    expect(harness.state()).toMatchObject({
+      action: null,
+      failedAction: null,
+      isStartBlocked: true,
+      choices,
+      isCustom: true,
+      folders: FOLDERS,
+    });
     harness.pickFolder.mockImplementationOnce(picked("/Users/a/New"));
     await harness.controller.chooseFolder("input", "Input");
-    expect(harness.state().blockedStarts).toBe(0);
+    expect(harness.state().isStartBlocked).toBe(false);
 
     // Another failure of a start has its own message.
     refuse();
@@ -1174,7 +1276,7 @@ describe("the folders", () => {
     await harness.controller.setEnabled(true);
     expect(harness.state()).toMatchObject({
       failedAction: "enabling",
-      blockedStarts: 0,
+      isStartBlocked: false,
       choices,
     });
     stop();

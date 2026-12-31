@@ -5,9 +5,7 @@ import { MCP_CLIENT_FILES, MCP_CLIENT_IDS } from "@/features/mcp/clientConfig";
 import { MCP_PAIRING_OFF, type McpPairingState } from "@/features/mcp/pairingMonitor";
 import type { McpStatusView } from "@/features/mcp/statusMonitor";
 import {
-  MCP_AUTOMATION_GRANTS,
   MCP_GRANTS,
-  MCP_PROJECT_GRANTS,
   NO_MCP_FOLDERS,
   NO_MCP_GRANTS,
   type McpGrant,
@@ -15,6 +13,7 @@ import {
   type McpStatus,
 } from "@/features/mcp/types";
 import { en, initI18n, zhCN } from "@/i18n";
+import { AI_ACCESS_GROUPS, AI_ACCESS_MODES, AI_ACCESS_PRESETS } from "./aiAccessMode";
 import type * as AiManualView from "./aiManualView";
 import { INITIAL_AI_WINDOW_STATE, type AiWindowState } from "./aiWindowController";
 import { AiWindowView } from "./AiWindowView";
@@ -45,6 +44,7 @@ const ON = on(SERVER_URL);
 
 const actions = {
   setEnabled: () => Promise.resolve(),
+  setAccessMode: () => {},
   setGrant: () => {},
   chooseFolder: () => Promise.resolve(),
   rotateToken: () => Promise.resolve(),
@@ -107,7 +107,7 @@ const methodsOf = (markup: string) =>
     ([, tag, name]) => [name, tag?.includes('aria-selected="true"')],
   );
 
-/** The tag of the switch of the server, which comes first. */
+/** The tag of the switch of the server, which is the only switch. */
 const switchOf = (markup: string) =>
   /<button[^>]*role="switch"[^>]*>/.exec(markup)?.[0];
 
@@ -123,19 +123,34 @@ const statusOf = (markup: string) => {
   return { dot, tag, text };
 };
 
-/** The tags of the switches of the grants, in the order of `MCP_GRANTS`. */
-const grantSwitchesOf = (markup: string) =>
-  [...markup.matchAll(/<button[^>]*role="switch"[^>]*>/g)].slice(1).map(([tag]) => tag);
+/** The tags of the radio buttons of the access modes, in the order of `AI_ACCESS_MODES`. */
+const modeRadiosOf = (markup: string) =>
+  [...markup.matchAll(/<input[^>]*type="radio"[^>]*>/g)].map(([tag]) => tag);
 
-const ALL_GRANTS: McpGrants = {
-  media: true,
-  control: true,
-  edit: true,
-  export: true,
-  files: true,
-  save: true,
-  recognize: true,
-  render: true,
+/**
+ * The tags of the checkboxes of the grants, in the order of `GROUPED_GRANTS`. The switch of the server
+ * also renders a checkbox, for forms. That one is hidden from the user and is not a grant.
+ */
+const grantBoxesOf = (markup: string) =>
+  [...markup.matchAll(/<input[^>]*type="checkbox"[^>]*>/g)]
+    .map(([tag]) => tag)
+    .filter((tag) => !tag.includes(' aria-hidden="true"'));
+
+const GROUPED_GRANTS = AI_ACCESS_GROUPS.flatMap(({ grants }) => grants);
+
+const isChecked = (tag: string) => tag.includes(' checked=""');
+
+const ALL_GRANTS: McpGrants = AI_ACCESS_PRESETS.full;
+
+/** The text of the free choice, with the count of the grants that are on in `choices`. */
+const customDetailOf = (
+  choices: McpGrants,
+  { aiWindow }: typeof en | typeof zhCN = en,
+): string => {
+  const selected = MCP_GRANTS.filter((grant) => choices[grant]).length;
+  return aiWindow.access.modes.custom.detail
+    .replace("{{selected}}", String(selected))
+    .replace("{{total}}", String(MCP_GRANTS.length));
 };
 
 /** The content of each element with an id in `ids`, in order. It is empty for an id with no element. */
@@ -668,8 +683,7 @@ describe("the pairing", () => {
       for (const view of [OFF, ON]) {
         const markup = render(view);
         const { start, tag, section } = manualOf(markup, title);
-        // The other section is the one for files and automation, before the start.
-        expect(markup.match(/<details/g)).toHaveLength(view === OFF ? 2 : 1);
+        expect(markup.match(/<details/g)).toHaveLength(1);
         expect(tag).not.toContain(" open");
         expect(start).toBeGreaterThan(markup.indexOf(pairing.copyPrompt));
         expect(/<div[^>]*role="tablist"[^>]*>/.exec(section)?.[0]).toContain(
@@ -836,15 +850,21 @@ describe("the consent of the user", () => {
     const descriptionsOf = (markup: string) => describedBy(markup, switchOf(markup));
     const { access, status, warning } = en.aiWindow;
 
-    const off = descriptionsOf(render(OFF));
-    expect(off).toHaveLength(2);
-    expect(off[0]).toBe(status.off);
-    expect(off[1]).toContain(warning.privacy);
+    const { custom, readOnly } = access.modes;
+    expect(descriptionsOf(render(OFF))).toEqual([
+      status.off,
+      warning.privacy,
+      readOnly.label,
+      readOnly.detail,
+      access.scope,
+    ]);
 
     // The start also gives these now, and the user hears of nothing else.
     const choices = { ...NO_MCP_GRANTS, media: true, edit: true };
-    const more = descriptionsOf(render(OFF, { choices }));
+    const more = descriptionsOf(render(OFF, { choices, isCustom: true }));
     expect(more.slice(2)).toEqual([
+      custom.label,
+      customDetailOf(choices),
       access.scope,
       access.grants.media.label,
       access.grants.media.detail,
@@ -886,65 +906,148 @@ describe("the access of the AI tools", () => {
   const listedIn = (markup: string) =>
     [...markup.matchAll(/ data-grant="([^"]*)"/g)].map(([, grant]) => grant);
 
-  it("has switches that are off, each with its name and its risk, in both languages", async () => {
-    for (const [language, catalog] of [
-      ["zh-CN", zhCN],
-      ["en", en],
+  it("has one switch and four modes, and read only is selected, in both languages", async () => {
+    for (const [language, catalog, names] of [
+      ["zh-CN", zhCN, ["只读项目", "辅助剪辑", "全流程", "自定义"]],
+      ["en", en, ["Read only", "Assist editing", "Full workflow", "Custom"]],
     ] as const) {
       await showLanguage(language);
-      const { active, change, grants, scope, title } = catalog.aiWindow.access;
+      const { active, change, modes, scope, title } = catalog.aiWindow.access;
+      expect(AI_ACCESS_MODES.map((mode) => modes[mode].label)).toEqual(names);
       const markup = render(OFF);
-      const tags = grantSwitchesOf(markup);
-      expect(tags).toHaveLength(MCP_GRANTS.length);
-      for (const [index, grant] of MCP_GRANTS.entries()) {
-        const tag = tags[index] ?? "";
-        expect(tag, grant).toContain('aria-checked="false"');
-        expect(tag, grant).not.toContain(' disabled=""');
-        const id = / id="([^"]*)"/.exec(tag)?.[1] ?? "";
-        const label = markup.slice(markup.indexOf(`<label for="${id}"`));
-        expect(label.slice(0, label.indexOf("</label>")), grant).toContain(
-          `>${grants[grant].label}`,
-        );
-        const descriptions = describedBy(markup, tag);
-        expect(descriptions).toHaveLength(1);
-        expect(descriptions[0]).toContain(grants[grant].detail);
+      expect(markup.match(/role="switch"/g)).toHaveLength(1);
+      const tags = modeRadiosOf(markup);
+      expect(tags.map(isChecked)).toEqual([true, false, false, false]);
+      for (const [index, name] of names.entries()) {
+        expect(tags[index], name).not.toContain(' disabled=""');
+        // The label around the radio button names it.
+        const label = markup.slice(markup.indexOf(tags[index] ?? "none"));
+        expect(label.slice(0, label.indexOf("</label>")), name).toContain(`>${name}<`);
       }
-      // What is true for each switch shows one time.
+      // One group with one name for the keyboard.
+      expect(markup.match(/role="radiogroup"/g)).toHaveLength(1);
+      expect(new Set(tags.map((tag) => / name="([^"]*)"/.exec(tag)?.[1])).size).toBe(1);
+      expect(grantBoxesOf(markup)).toEqual([]);
+      // What is true for each mode shows one time.
       expect(markup.split(scope)).toHaveLength(2);
       expect(markup).toContain(title);
-      expect(markup).toContain('role="group"');
       // Other texts of the window start with the words of this heading.
       expect(markup).not.toContain(`>${active}</h2>`);
       expect(markup).not.toContain(change);
     }
   });
 
-  it("shows each choice in its own switch", () => {
-    for (const grant of MCP_GRANTS) {
-      const choices = { ...NO_MCP_GRANTS, [grant]: true };
-      const tags = grantSwitchesOf(render(OFF, { choices }));
-      expect(tags.map((tag) => tag.includes('aria-checked="true"'))).toEqual(
-        MCP_GRANTS.map((item) => item === grant),
-      );
-    }
-  });
-
-  it("names each choice before its risk at the switch of the server, in both languages", async () => {
+  it("shows only the text of the selected mode, which also describes both controls", async () => {
     for (const [language, catalog] of [
       ["zh-CN", zhCN],
       ["en", en],
     ] as const) {
       await showLanguage(language);
-      const { grants, scope } = catalog.aiWindow.access;
-      for (const grant of MCP_PROJECT_GRANTS) {
-        const markup = render(OFF, { choices: { ...NO_MCP_GRANTS, [grant]: true } });
-        // The status and the privacy come first.
-        expect(describedBy(markup, switchOf(markup)).slice(2), grant).toEqual([
+      const { modes, note, scope } = catalog.aiWindow.access;
+      for (const [index, mode] of (["readOnly", "assist"] as const).entries()) {
+        const choices = AI_ACCESS_PRESETS[mode];
+        const markup = render(OFF, { choices });
+        const tags = modeRadiosOf(markup);
+        expect(tags.findIndex(isChecked)).toBe(index);
+        expect(describedBy(markup, tags[index])).toEqual([modes[mode].detail]);
+        for (const other of AI_ACCESS_MODES) {
+          const detail =
+            other === "custom" ? customDetailOf(choices, catalog) : modes[other].detail;
+          expect(markup.includes(detail), other).toBe(other === mode);
+        }
+        expect(describedBy(markup, switchOf(markup)).slice(2), mode).toEqual([
+          modes[mode].label,
+          modes[mode].detail,
           scope,
-          grants[grant].label,
-          grants[grant].detail,
+          // Recognition can go on after the stop.
+          ...(mode === "assist" ? [note] : []),
         ]);
       }
+    }
+  });
+
+  it("has a checkbox for each grant in the free choice only, in four pairs, in both languages", async () => {
+    for (const [language, catalog, headings] of [
+      ["zh-CN", zhCN, ["画面与声音", "播放与剪辑", "文件与项目", "导出"]],
+      [
+        "en",
+        en,
+        ["Pictures and sound", "Playback and editing", "Files and projects", "Export"],
+      ],
+    ] as const) {
+      await showLanguage(language);
+      const { grants } = catalog.aiWindow.access;
+      const markup = render(OFF, { isCustom: true });
+      const shown = [...markup.matchAll(/<h3[^>]*>([^<]*)<\/h3>/g)];
+      expect(shown.map(([, text]) => text)).toEqual(headings);
+      expect(markup.match(/role="group"/g)).toHaveLength(4);
+      const tags = grantBoxesOf(markup);
+      expect(tags).toHaveLength(MCP_GRANTS.length);
+      for (const [index, grant] of GROUPED_GRANTS.entries()) {
+        const tag = tags[index] ?? "";
+        expect(isChecked(tag), grant).toBe(false);
+        expect(tag, grant).not.toContain(' disabled=""');
+        const id = / id="([^"]*)"/.exec(tag)?.[1] ?? "";
+        const label = markup.slice(markup.indexOf(`<label for="${id}"`));
+        expect(label.slice(0, label.indexOf("</label>")), grant).toContain(
+          `>${grants[grant].label}`,
+        );
+        expect(describedBy(markup, tag), grant).toEqual([grants[grant].detail]);
+      }
+      expect(markup.match(/role="switch"/g)).toHaveLength(1);
+    }
+    for (const choices of Object.values(AI_ACCESS_PRESETS)) {
+      expect(grantBoxesOf(render(OFF, { choices }))).toEqual([]);
+      // The free choice stays one with the grants of a preset.
+      const custom = render(OFF, { choices, isCustom: true });
+      expect(modeRadiosOf(custom).map(isChecked)).toEqual([false, false, false, true]);
+      expect(grantBoxesOf(custom).map(isChecked)).toEqual(
+        GROUPED_GRANTS.map((grant) => choices[grant]),
+      );
+    }
+  });
+
+  it("counts the choices in the text of the free choice, in both languages", async () => {
+    const some = { ...NO_MCP_GRANTS, media: true, save: true };
+    for (const [language, catalog, counts] of [
+      ["zh-CN", zhCN, ["已选 0/8 项", "已选 2/8 项", "已选 8/8 项"]],
+      ["en", en, ["selected 0 of 8", "selected 2 of 8", "selected 8 of 8"]],
+    ] as const) {
+      await showLanguage(language);
+      for (const [index, choices] of [NO_MCP_GRANTS, some, ALL_GRANTS].entries()) {
+        const markup = render(OFF, { choices, isCustom: true });
+        const text = customDetailOf(choices, catalog);
+        expect(text).toContain(counts[index]);
+        expect(markup.split(text)).toHaveLength(2);
+        // The count describes the selected mode and the switch.
+        const radio = modeRadiosOf(markup).find(isChecked);
+        expect(describedBy(markup, radio)).toEqual([text]);
+        expect(describedBy(markup, switchOf(markup))).toContain(text);
+      }
+    }
+  });
+
+  it("shows each choice in its own checkbox", () => {
+    for (const grant of MCP_GRANTS) {
+      const choices = { ...NO_MCP_GRANTS, [grant]: true };
+      const tags = grantBoxesOf(render(OFF, { choices, isCustom: true }));
+      expect(tags.map(isChecked)).toEqual(GROUPED_GRANTS.map((item) => item === grant));
+    }
+  });
+
+  it("describes the switch only with texts that are in the page", () => {
+    const modes: Partial<AiWindowState>[] = [
+      ...Object.values(AI_ACCESS_PRESETS).map((choices) => ({ choices })),
+      { choices: NO_MCP_GRANTS, isCustom: true },
+      { choices: ALL_GRANTS, isCustom: true },
+      ...MCP_GRANTS.map((grant) => ({
+        choices: { ...NO_MCP_GRANTS, [grant]: true },
+        isCustom: true,
+      })),
+    ];
+    for (const change of modes) {
+      const markup = render(OFF, change);
+      expect(describedBy(markup, switchOf(markup))).not.toContain("");
     }
   });
 
@@ -990,8 +1093,9 @@ describe("the access of the AI tools", () => {
         expect(markup).toContain(`>${active}</h2>`);
         expect(markup).toContain(project);
         expect(markup.split(change)).toHaveLength(2);
-        // The switches and their long texts are gone, so the code stays near the top.
-        expect(grantSwitchesOf(markup)).toEqual([]);
+        // The modes and their long texts are gone, so the code stays near the top.
+        expect(modeRadiosOf(markup)).toEqual([]);
+        expect(grantBoxesOf(markup)).toEqual([]);
         expect(markup).not.toContain(scope);
         for (const grant of MCP_GRANTS) {
           expect(markup).not.toContain(grants[grant].detail);
@@ -1007,8 +1111,9 @@ describe("the access of the AI tools", () => {
     for (const phase of ["unreadable", "loading"] as const) {
       // A choice from before the failed read is still in the state.
       for (const choices of [NO_MCP_GRANTS, ALL_GRANTS]) {
-        const markup = render({ phase, status: null }, { choices });
-        expect(grantSwitchesOf(markup)).toEqual([]);
+        const markup = render({ phase, status: null }, { choices, isCustom: true });
+        expect(modeRadiosOf(markup)).toEqual([]);
+        expect(grantBoxesOf(markup)).toEqual([]);
         expect(listedIn(markup)).toEqual([]);
         for (const text of [
           access.title,
@@ -1032,21 +1137,27 @@ describe("the access of the AI tools", () => {
       status: { revision: 1, running: false, url: null, busy: true, error: null },
     };
     // The access that the user just allowed stays in view during the start.
-    const starting = render(OFF, { action: "enabling", choices: ALL_GRANTS });
+    const starting = render(OFF, {
+      action: "enabling",
+      choices: ALL_GRANTS,
+      isCustom: true,
+    });
     for (const [markup, checked] of [
-      [starting, "true"],
-      [render(busy), "false"],
+      [starting, true],
+      [render(busy, { isCustom: true }), false],
     ] as const) {
-      const tags = grantSwitchesOf(markup);
-      expect(tags).toHaveLength(MCP_GRANTS.length);
-      for (const tag of tags) {
+      const radios = modeRadiosOf(markup);
+      const boxes = grantBoxesOf(markup);
+      expect(radios).toHaveLength(AI_ACCESS_MODES.length);
+      expect(boxes).toHaveLength(MCP_GRANTS.length);
+      for (const tag of [...radios, ...boxes]) {
         expect(tag).toContain(' disabled=""');
-        expect(tag).toContain(`aria-checked="${checked}"`);
       }
+      expect(boxes.map(isChecked)).toEqual(boxes.map(() => checked));
     }
     for (const action of ["disabling", "rotating"] as const) {
       const markup = render(running("edit"), { action });
-      expect(grantSwitchesOf(markup)).toEqual([]);
+      expect(modeRadiosOf(markup)).toEqual([]);
       expect(listedIn(markup)).toEqual(["edit"]);
     }
   });
@@ -1130,12 +1241,12 @@ describe("the access of the AI tools", () => {
         },
       ],
     ] as const) {
-      const { automation, grants, scope } = aiWindow.access;
+      const { grants, note, scope } = aiWindow.access;
       for (const part of texts.scope) {
         expect(scope).toContain(part);
       }
       for (const part of texts.note) {
-        expect(automation.note).toContain(part);
+        expect(note).toContain(part);
       }
       for (const grant of MCP_GRANTS) {
         for (const part of texts[grant]) {
@@ -1144,34 +1255,85 @@ describe("the access of the AI tools", () => {
       }
       const labels = MCP_GRANTS.map((grant) => grants[grant].label);
       expect(new Set(labels).size).toBe(MCP_GRANTS.length);
-      // The window has more than one switch, so "this switch" would name none of them.
+      // No text is beside the switch of the server, so "this switch" would be unclear.
       expect(JSON.stringify(aiWindow)).not.toMatch(/turn this o|此开关/i);
       // The clients of one server can have more than the read, so no fixed text says "read-only".
       expect(aiWindow.connections.access).not.toMatch(/read-only|只读/i);
       expect(aiWindow.pairing.rules).not.toMatch(/read-only|只读/i);
     }
   });
+
+  it("tells the reach and the risk of each preset, in both languages", () => {
+    for (const [{ aiWindow }, texts] of [
+      [
+        en,
+        {
+          readOnly: [
+            "timeline, subtitles and waveforms",
+            "cannot read pictures or audio, or change the project",
+          ],
+          shared: [
+            "pictures and audio from entire source files",
+            "unmarked parts",
+            "AI provider",
+            "control playback",
+            "edit segments",
+            "recognize speech in entire files on this computer",
+          ],
+          assist: ["export dialog", "only you can choose the destination and start"],
+          full: [
+            "Without your confirmation",
+            "browse and open files in the input folder",
+            "read your export presets",
+            "save projects and exports in the output folder",
+            "Every client can read what any client opens",
+            "Saved projects contain the local paths of the source files",
+          ],
+        },
+      ],
+      [
+        zhCN,
+        {
+          readOnly: ["时间轴、字幕和波形", "不能读取画面和音频", "不能修改项目"],
+          shared: [
+            "整个源文件的画面和音频",
+            "未标记部分",
+            "AI 服务提供商",
+            "控制播放",
+            "编辑片段",
+            "在本机识别整个源文件的语音",
+          ],
+          assist: ["导出对话框", "由您选择保存位置并开始导出"],
+          full: [
+            "无需您确认",
+            "浏览并打开输入文件夹中的媒体和项目",
+            "读取导出预设",
+            "在输出文件夹中保存项目和导出文件",
+            "所有客户端都能读取任一客户端打开的内容",
+            "项目文件包含源文件的本机路径",
+          ],
+        },
+      ],
+    ] as const) {
+      const { assist, full, readOnly } = aiWindow.access.modes;
+      for (const [detail, parts] of [
+        [readOnly.detail, texts.readOnly],
+        [assist.detail, [...texts.shared, ...texts.assist]],
+        [full.detail, [...texts.shared, ...texts.full]],
+      ] as const) {
+        for (const part of parts) {
+          expect(detail).toContain(part);
+        }
+      }
+    }
+  });
 });
 
-describe("files and automation", () => {
+describe("the folders of the access", () => {
   const FOLDERS = { input: "/Users/a/My  Clips", output: "/Users/a/Out" };
   const FILES = { ...NO_MCP_GRANTS, files: true };
   const RENDER = { ...NO_MCP_GRANTS, render: true };
   const BOTH = { ...NO_MCP_GRANTS, files: true, render: true };
-
-  /** The section: its tag, the text of its title, its content and the markup before it. */
-  const automationOf = (markup: string) => {
-    const start = markup.indexOf("<details", markup.indexOf('role="group"'));
-    const section = markup.slice(start, markup.indexOf("</details>", start));
-    const [, tag = "", title = "", content = ""] =
-      /^<details([^>]*)><summary[^>]*>(.*?)<\/summary>(.*)$/s.exec(section) ?? [];
-    return {
-      tag,
-      title: title.replace(/<[^>]*>/g, ""),
-      content,
-      before: markup.slice(0, start),
-    };
-  };
 
   /** The tag of the button of each folder, with the texts that name it and the text that describes it. */
   const foldersOf = (markup: string) =>
@@ -1183,45 +1345,12 @@ describe("files and automation", () => {
       }),
     );
 
-  it("starts closed below the other four switches, in both languages", async () => {
-    for (const [language, catalog, title] of [
-      ["zh-CN", zhCN, "文件与自动化"],
-      ["en", en, "Files and automation"],
-    ] as const) {
-      await showLanguage(language);
-      const markup = render(OFF);
-      const { before, content, tag, title: shown } = automationOf(markup);
-      expect(shown).toBe(title);
-      expect(tag).not.toContain(" open");
-      const { grants } = catalog.aiWindow.access;
-      for (const grant of MCP_GRANTS) {
-        const isInside = (MCP_AUTOMATION_GRANTS as readonly McpGrant[]).includes(grant);
-        expect(content.includes(grants[grant].detail), grant).toBe(isInside);
-        expect(before.includes(grants[grant].detail), grant).toBe(!isInside);
-      }
-      expect(foldersOf(markup)).toEqual([]);
-      // The section belongs to the time before the start.
-      expect(render(ON)).not.toContain(title);
-    }
-  });
-
-  it("has the number of its choices in its title, in both languages", async () => {
-    for (const [language, title] of [
-      ["zh-CN", "文件与自动化 已允许 2 项"],
-      ["en", "Files and automation 2 allowed"],
-    ] as const) {
-      await showLanguage(language);
-      const choices = { ...BOTH, edit: true };
-      const { tag, title: shown } = automationOf(render(OFF, { choices }));
-      expect(shown).toBe(title);
-      expect(tag).not.toContain(" open");
-    }
-  });
-
   it("asks only for the folders that a choice needs, and shows the complete path", () => {
     const { choose, input, none, output } = en.aiWindow.folders;
     const cases: readonly (readonly [McpGrants, readonly string[]])[] = [
-      [NO_MCP_GRANTS, []],
+      [AI_ACCESS_PRESETS.readOnly, []],
+      [AI_ACCESS_PRESETS.assist, []],
+      [AI_ACCESS_PRESETS.full, [input.label, output.label]],
       [{ ...NO_MCP_GRANTS, recognize: true, export: true }, []],
       [FILES, [input.label]],
       [{ ...RENDER, save: true }, [output.label]],
@@ -1247,9 +1376,39 @@ describe("files and automation", () => {
     expect(render(OFF, { choices: FILES, folders: FOLDERS })).not.toContain(
       FOLDERS.output,
     );
+    // The folders of an older mode do not show, and the switch does not name them.
+    const { assist, readOnly } = AI_ACCESS_PRESETS;
+    for (const choices of [readOnly, assist]) {
+      const other = render(OFF, { choices, folders: FOLDERS });
+      expect(other).not.toContain(FOLDERS.input);
+      expect(other).not.toContain(FOLDERS.output);
+    }
   });
 
-  it("opens with an alert when a start has no folder, and hides the text of an older error", async () => {
+  it("stay beside the full mode after a start that Rust refused", () => {
+    const refused: McpStatusView = {
+      phase: "ready",
+      status: {
+        revision: 3,
+        running: false,
+        url: null,
+        busy: false,
+        error: "projectUnavailable",
+      },
+    };
+    const markup = render(refused, {
+      choices: ALL_GRANTS,
+      folders: FOLDERS,
+      failedAction: "enabling",
+    });
+    expect(modeRadiosOf(markup).map(isChecked)).toEqual([false, false, true, false]);
+    expect(foldersOf(markup).map(({ path }) => path)).toEqual([
+      [FOLDERS.input],
+      [FOLDERS.output],
+    ]);
+  });
+
+  it("have an alert when a start has no folder, which hides the text of an older error", async () => {
     const detail = "Address already in use (os error 48)";
     const failed: McpStatusView = {
       phase: "ready",
@@ -1272,8 +1431,8 @@ describe("files and automation", () => {
         [NO_MCP_FOLDERS, input.missing],
         [{ ...FOLDERS, output: null }, output.missing],
       ] as const) {
-        const markup = render(failed, { choices: BOTH, folders, blockedStarts: 1 });
-        expect(automationOf(markup).tag).toContain(' open=""');
+        const markup = render(failed, { choices: BOTH, folders, isStartBlocked: true });
+        expect(foldersOf(markup)).toHaveLength(2);
         expect(markup.match(/role="alert"/g)).toHaveLength(1);
         expect(markup).toContain(missing);
         expect(markup).not.toContain(detail);
@@ -1281,16 +1440,31 @@ describe("files and automation", () => {
     }
   });
 
-  it("tells of each choice, folder and limit at the switch of the server while it is closed", () => {
+  it("are named with each choice and limit at the switch of the server", () => {
     const { access, folders } = en.aiWindow;
-    const { automation, grants, scope } = access;
+    const { grants, modes, note, scope } = access;
     const consentOf = (change: Partial<AiWindowState>) => {
       const markup = render(OFF, change);
-      expect(automationOf(markup).tag).not.toContain(" open");
       return describedBy(markup, switchOf(markup)).slice(2);
     };
-    expect(consentOf({ choices: BOTH, folders: FOLDERS })).toEqual([
+    // The text of the preset stands for its grants.
+    expect(consentOf({ choices: ALL_GRANTS, folders: FOLDERS })).toEqual([
+      modes.full.label,
+      modes.full.detail,
       scope,
+      folders.input.label,
+      FOLDERS.input,
+      folders.output.label,
+      FOLDERS.output,
+      note,
+    ]);
+    const customOf = (choices: McpGrants) => [
+      modes.custom.label,
+      customDetailOf(choices),
+      scope,
+    ];
+    expect(consentOf({ choices: BOTH, folders: FOLDERS })).toEqual([
+      ...customOf(BOTH),
       grants.files.label,
       grants.files.detail,
       grants.render.label,
@@ -1299,22 +1473,23 @@ describe("files and automation", () => {
       FOLDERS.input,
       folders.output.label,
       FOLDERS.output,
-      automation.note,
+      note,
     ]);
     expect(consentOf({ choices: FILES })).toEqual([
-      scope,
+      ...customOf(FILES),
       grants.files.label,
       grants.files.detail,
       folders.input.label,
       folders.none,
-      automation.note,
+      note,
     ]);
     // Recognition needs no folder.
-    expect(consentOf({ choices: { ...NO_MCP_GRANTS, recognize: true } })).toEqual([
-      scope,
+    const recognize = { ...NO_MCP_GRANTS, recognize: true };
+    expect(consentOf({ choices: recognize })).toEqual([
+      ...customOf(recognize),
       grants.recognize.label,
       grants.recognize.detail,
-      automation.note,
+      note,
     ]);
   });
 
@@ -1340,10 +1515,9 @@ describe("files and automation", () => {
   it("says that the dialog did not open, beside its folder", () => {
     const { failed } = en.aiWindow.folders;
     const markup = render(OFF, { choices: BOTH, folderFailure: "output" });
-    const { content } = automationOf(markup);
-    expect(content.split(failed)).toHaveLength(2);
-    expect(content.indexOf(failed)).toBeGreaterThan(
-      content.indexOf(en.aiWindow.folders.output.label),
+    expect(markup.split(failed)).toHaveLength(2);
+    expect(markup.indexOf(failed)).toBeGreaterThan(
+      markup.indexOf(`>${en.aiWindow.folders.output.label}<`),
     );
     expect(render(OFF, { choices: BOTH })).not.toContain(failed);
   });

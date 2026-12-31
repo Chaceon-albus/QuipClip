@@ -457,10 +457,20 @@ and under the same user account as QuipClip. The server starts off.
 
 **Share a project.** Start with an empty timeline or open a project.
 Click **AI** at the right end of the playback controls.
-Choose any extra permissions, then enable
-the server. Click **Copy connection prompt** and paste the prompt into
+Choose the access you want, then enable the server.
+Click **Copy connection prompt** and paste the prompt into
 a client you trust. You can add a request such as “Find the first
 mention of the interview date in the subtitles.”
+
+| Access                  | What the client can do                                                                                                                             |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Read only** (default) | Read project information, existing subtitles and waveform levels.                                                                                  |
+| **Assist editing**      | Read the project, view frames, listen to audio, transcribe speech, control playback, edit segments and open export settings. You start the export. |
+| **Full workflow**       | Do everything in **Assist editing**, browse and open files in the input folder and save projects and exports as new files in the output folder.    |
+| **Custom**              | Start with the current choices and adjust individual permissions.                                                                                  |
+
+All connected clients get the same access until you stop the server.
+Each new start defaults to **Read only**.
 
 The prompt includes the path to QuipClip and a one-time pairing code.
 On first use, it asks the client to get your permission to add the
@@ -511,9 +521,9 @@ returned `projectId` and `revision`. Use the `id` of the clip as
 `clipId`. After an edit, call `get_project` again to get the new revision.
 
 **Share pictures and sound.** The last three tools are off by default.
-In **AI**, turn on **Read pictures and audio** before you
-start the server. This applies to every client of this server, including direct
-HTTP clients. Check for `mediaRead` in `get_status`. QuipClip uses
+To share only pictures and sound in addition to project information,
+go from **Read only** to **Custom** and select **Read pictures and audio**.
+Check for `mediaRead` in `get_status`. QuipClip uses
 external FFmpeg. For `read_audio`, use FFmpeg 7.1 or later. Your client
 must support the returned images or audio.
 
@@ -532,10 +542,8 @@ QuipClip checks for changes after a reconnect. Leave the server on
 and try the same read again. QuipClip can resume this check from
 the last part it verified.
 
-**Allow actions.** These permissions also start off. Choose each one
-separately. For example, you can let the client play a clip without
-letting it read the pictures or edit the project. Each choice applies
-to all clients until you stop the server.
+**Allow actions.** In **Custom**, you can let the client play a clip
+without letting it read the pictures or edit the project.
 
 | Permission            | Tools                                | What the client can do                                                                                    |
 | --------------------- | ------------------------------------ | --------------------------------------------------------------------------------------------------------- |
@@ -555,12 +563,12 @@ clients with the same token share that history. You can undo a
 client's edits in QuipClip. If a call loses its reply, check the
 project before trying again. The action may already have taken effect.
 
-**Work from an empty timeline.** Expand **Files and automation** in
-**AI** before you start the server. Choose the permissions and folders
-for the task. For example, allow **Open files and projects**, **Edit
-segments** and **Run exports**. Choose an input folder and an output
-folder. After pairing, ask the client to import `interview.mp4`, mark
-the first ten seconds and export that segment as `intro.mp4`.
+**Work from an empty timeline.** In **AI**, select **Full workflow**.
+For narrower access, select **Custom** and allow just **Open files
+and projects**, **Edit segments** and **Run exports**. Choose an input
+folder and an output folder before you start the server. After pairing,
+ask the client to import `interview.mp4`, mark the first ten seconds
+and export that segment as `intro.mp4`.
 
 | Permission                  | Tools                                        | What the client can do                                                                                                                                   |
 | --------------------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |

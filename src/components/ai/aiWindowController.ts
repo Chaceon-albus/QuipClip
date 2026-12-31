@@ -49,6 +49,7 @@ import {
   type CopyOutcome,
 } from "@/lib/clipboard";
 import { startTimeout, withDeadline, type StartTimer } from "@/lib/timers";
+import { choiceForMode, type AiAccessMode } from "./aiAccessMode";
 
 /** The change of the server that runs. */
 export type AiAction = "enabling" | "disabling" | "rotating";
@@ -106,10 +107,15 @@ export interface AiWindowState {
   readonly client: McpClientId;
   /**
    * What the next start gives besides the read of the project. Each start ends the choices, except one
-   * that Rust refused (`isStartRefused`) or that a folder stopped (`blockedStarts`). The status tells
+   * that Rust refused (`isStartRefused`) or that a folder stopped (`isStartBlocked`). The status tells
    * what a server gives (`mcpGrantsOf`).
    */
   readonly choices: McpGrants;
+  /**
+   * True while the user chooses the grants one by one. It ends together with `choices`. `accessModeOf`
+   * makes the access mode from both.
+   */
+  readonly isCustom: boolean;
   /**
    * The folders for the next start. They end together with `choices`. A folder that no choice needs
    * stays here until then, so the user can turn the choice on again.
@@ -120,18 +126,19 @@ export interface AiWindowState {
   /** The folder whose dialog did not open, until the next try or start. */
   readonly folderFailure: McpFolder | null;
   /**
-   * The number of starts that a folder stopped: a choice has none, or Rust could not use it. It is 0
-   * again after a change that leaves no folder missing, and after a start with another end.
+   * True after a folder stopped the start: a choice has none, or Rust could not use it. It ends with a
+   * change that leaves no folder missing, and with a start that has another end.
    */
-  readonly blockedStarts: number;
+  readonly isStartBlocked: boolean;
 }
 
 /** The state after the end of the choices. The next start must not repeat them without the user. */
 const NO_CHOICES = {
   choices: NO_MCP_GRANTS,
+  isCustom: false,
   folders: NO_MCP_FOLDERS,
   folderFailure: null,
-  blockedStarts: 0,
+  isStartBlocked: false,
 } as const satisfies Partial<AiWindowState>;
 
 export const INITIAL_AI_WINDOW_STATE: AiWindowState = {
@@ -220,9 +227,17 @@ export interface AiWindowController {
   readonly pairing: McpPairingMonitor;
   /** Keeps the status and the pairing current, and returns the function that stops it. */
   readonly start: () => () => void;
-  /** Starts or stops the server. While a choice has no folder, a start only raises `blockedStarts`. */
+  /** Starts or stops the server. While a choice has no folder, a start only sets `isStartBlocked`. */
   readonly setEnabled: (enabled: boolean) => Promise<void>;
-  /** Chooses whether the next start gives `grant`. It does nothing while `isGrantChoiceLocked`. */
+  /**
+   * Selects the access mode of the next start. A preset replaces all choices in one change, and `custom`
+   * keeps them. It does nothing while `isGrantChoiceLocked`.
+   */
+  readonly setAccessMode: (mode: AiAccessMode) => void;
+  /**
+   * Chooses whether the next start gives `grant`, which makes the access a free choice. It does nothing
+   * while `isGrantChoiceLocked`.
+   */
   readonly setGrant: (grant: McpGrant, allowed: boolean) => void;
   /**
    * Opens the native dialog for `folder`, with a translated `title`. Call it only for a click. A cancel
@@ -356,7 +371,7 @@ export function createAiWindowController({
       action: null,
       failedAction: worked || isBlocked ? null : action,
       hasNewToken: worked && action === "rotating",
-      blockedStarts: isBlocked ? store.getState().blockedStarts + 1 : 0,
+      isStartBlocked: isBlocked,
       // In the same change as the end of the action, so no other start can use the choices again.
       ...(endsChoices ? NO_CHOICES : {}),
     });
@@ -371,10 +386,10 @@ export function createAiWindowController({
     ) {
       return;
     }
-    const { choices, folders, blockedStarts } = store.getState();
+    const { choices, folders } = store.getState();
     if (enabled && missingMcpFolders(choices, folders).length > 0) {
       clearResult();
-      store.setState({ failedAction: null, blockedStarts: blockedStarts + 1 });
+      store.setState({ failedAction: null, isStartBlocked: true });
       return;
     }
     await run(
@@ -389,17 +404,27 @@ export function createAiWindowController({
 
   /** Changes what the next start gives. The message of a blocked start ends with its reason. */
   const changeChoices = (
-    change: Pick<Partial<AiWindowState>, "choices" | "folders">,
+    change: Pick<Partial<AiWindowState>, "choices" | "isCustom" | "folders">,
   ) => {
     const { choices, folders } = { ...store.getState(), ...change };
     const isComplete = missingMcpFolders(choices, folders).length === 0;
-    store.setState({ ...change, ...(isComplete ? { blockedStarts: 0 } : {}) });
+    store.setState({ ...change, ...(isComplete ? { isStartBlocked: false } : {}) });
+  };
+
+  const setAccessMode = (mode: AiAccessMode) => {
+    const state = store.getState();
+    if (!isGrantChoiceLocked(monitor.store.getState(), state)) {
+      changeChoices(choiceForMode(mode, state.choices));
+    }
   };
 
   const setGrant = (grant: McpGrant, allowed: boolean) => {
     const state = store.getState();
     if (!isGrantChoiceLocked(monitor.store.getState(), state)) {
-      changeChoices({ choices: { ...state.choices, [grant]: allowed } });
+      changeChoices({
+        choices: { ...state.choices, [grant]: allowed },
+        isCustom: true,
+      });
     }
   };
 
@@ -674,6 +699,7 @@ export function createAiWindowController({
     monitor,
     pairing,
     setEnabled,
+    setAccessMode,
     setGrant,
     chooseFolder,
     rotateToken,
@@ -691,10 +717,14 @@ export function createAiWindowController({
     },
     start: () => {
       const unsubscribe = monitor.store.subscribe(({ status }) => {
-        const { choices, folders } = store.getState();
+        const { choices, isCustom, folders } = store.getState();
         if (status?.running !== true) {
           clearResult();
-        } else if (choices !== NO_MCP_GRANTS || folders !== NO_MCP_FOLDERS) {
+        } else if (
+          isCustom ||
+          choices !== NO_MCP_GRANTS ||
+          folders !== NO_MCP_FOLDERS
+        ) {
           // The start used the choices.
           store.setState(NO_CHOICES);
         }

@@ -2402,23 +2402,61 @@ export const en = {
   aiWindow: {
     // The title of the window. It matches `transport.action.ai`.
     title: "AI",
-    // The label of the switch that starts and stops the server. The window has other switches
-    // (`access`), so the other texts say "the server" and not "this".
+    // The label of the switch that starts and stops the server. The other texts are not beside this
+    // switch, so they say "the server" and not "this".
     enable: "Let AI tools connect to QuipClip",
     // Below the switch while the server is off.
     hint: "QuipClip starts a server that only this computer can reach. The server stays on after you close this window, until you turn it off or quit QuipClip.",
-    // What AI tools can do besides reading the project. The user sets the switches before the start of
-    // the server, and they are off again after each stop. Four of them always show, and the other four
-    // are in the section `automation`, which starts closed.
+    // What AI tools can do besides reading the project. The user selects one of `modes` before the start
+    // of the server, and `readOnly` is selected again after each stop.
     access: {
-      // The heading of the switches while the server is off. The labels in `grants` complete it.
-      title: "Also allow AI tools to",
-      // Below the heading, true for each switch. "HTTP client" is an AI tool that connects as in the
+      // The heading of the selector while the server is off.
+      title: "AI tool access",
+      // Below the heading, true for each mode. "HTTP client" is an AI tool that connects as in the
       // section `http`.
       scope:
         "For every paired or HTTP client until the server stops. QuipClip does not ask again.",
-      // `label` names a switch. It is also an item of the list below `active` and in the copied prompt.
-      // `detail` is below the switch and tells the risk. The switches are in two columns, and a detail
+      // `label` is one of four buttons in a row, which has space for about 16 characters each. `detail`
+      // is below the row and tells what the selected mode allows and its risk. Keep it short, because the
+      // window is small. `readOnly.detail` names the main data, and `warning.privacy` at the end of the
+      // window names all of it. `assist` allows `media`, `control`,
+      // `edit`, `export` and `recognize` of `grants`, and `full` allows all of them. The folders of
+      // `full` show below its detail, and `note` follows. `custom` shows a checkbox for each of `grants`.
+      modes: {
+        readOnly: {
+          label: "Read only",
+          detail:
+            "AI tools can view the timeline, subtitles and waveforms. They cannot read pictures or audio, or change the project.",
+        },
+        assist: {
+          label: "Assist editing",
+          detail:
+            "AI tools can read pictures and audio from entire source files, even unmarked parts, and send them to an AI provider. They can control playback, edit segments, and recognize speech in entire files on this computer. They can open the export dialog, but only you can choose the destination and start the export.",
+        },
+        full: {
+          label: "Full workflow",
+          detail:
+            "AI tools can read pictures and audio from entire source files, even unmarked parts, and send them to an AI provider. They can control playback, edit segments, and recognize speech in entire files on this computer. Without your confirmation, they can browse and open files in the input folder, read your export presets, and save projects and exports in the output folder. Every client can read what any client opens. Saved projects contain the local paths of the source files.",
+        },
+        // The first checkboxes of `custom` are those of the mode before it, so all of them can be on.
+        // {{selected}} is the number of `grants` that are on, from 0, and {{total}} is the number of all
+        // `grants`. Neither one counts the read of the project. The four groups are `groups` below.
+        custom: {
+          label: "Custom",
+          detail:
+            "Custom keeps your previous choices. You selected {{selected}} of {{total}} extra permissions. Check all four groups before starting.",
+        },
+      },
+      // The headings of the checkboxes of `custom`. Each one has two of `grants` below it: `media` and
+      // `recognize`, `control` and `edit`, `files` and `save`, `export` and `render`.
+      groups: {
+        content: "Pictures and sound",
+        editing: "Playback and editing",
+        files: "Files and projects",
+        export: "Export",
+      },
+      // `label` names a checkbox. It is also an item of the list below `active` and in the copied prompt.
+      // `detail` is below the checkbox and tells the risk. The checkboxes are in two columns, and a detail
       // has space for about three lines of 40 characters.
       grants: {
         // "Mark" is to make a segment on the timeline.
@@ -2444,9 +2482,9 @@ export const en = {
           detail:
             "Open the dialog for all or selected segments. Only you can choose the settings and destination and start the export in this dialog.",
         },
-        // The other four are in the section `automation`. The input and the output folder are in
-        // `folders` below. The access of each client goes on in a project that one of them opens. It ends
-        // when the user opens a project, as `warning.privacy` says.
+        // The input and the output folder are in `folders` below. The access of each client goes on in a
+        // project that one of them opens. It ends when the user opens a project, as `warning.privacy`
+        // says.
         files: {
           label: "Open files and projects",
           detail:
@@ -2464,21 +2502,17 @@ export const en = {
           detail:
             "Start speech recognition for a clip on this computer. It covers the whole source file, even outside marked segments, and can take a long time. Clients can read the subtitles of the entire file.",
         },
-        // The clients do all that `export` leaves to the user. This switch works without that one. The
-        // quoted text is `media.label`: an export has pictures and sound also while that switch is off.
+        // The clients do all that `export` leaves to the user. This choice works without that one. The
+        // quoted text is `media.label`: an export has pictures and sound also while that choice is off.
         render: {
           label: "Run exports",
           detail:
             "List your export presets, choose settings, start and cancel exports, and save new files in the output folder without your confirmation. The files can contain pictures and sound even if “Read pictures and audio” is off.",
         },
       },
-      // The section with the last four switches. `chosen` is beside `title` while the section is closed.
-      // {{number}} is the number of its switches that are on, from 1 to 4. `note` is at its end.
-      automation: {
-        title: "Files and automation",
-        chosen: "{{number}} allowed",
-        note: "AI tools never replace existing files. Any job QuipClip has accepted can continue after the server stops.",
-      },
+      // The last line of the choice, while the access has one of `files`, `save`, `recognize` and
+      // `render`.
+      note: "AI tools never replace existing files. Any job QuipClip has accepted can continue after the server stops.",
       // The heading of the list of the access while the server runs. The items are `project`, which is
       // always there, and the label of each grant that is on.
       active: "AI tools can",
@@ -2486,8 +2520,8 @@ export const en = {
       // Below that list.
       change: "To change this access, turn off the server first.",
     },
-    // The folders that limit the access to files. A row shows in the section `access.automation` while a
-    // switch needs the folder: `label`, then the path or `none`, then the button `choose`, which opens
+    // The folders that limit the access to files. A row shows below the mode of `access` while its access
+    // needs the folder: `label`, then the path or `none`, then the button `choose`, which opens
     // the folder dialog of the system. `dialog` is the title of that dialog. `missing` shows at the top
     // of the window after the user tried to start the server with no folder. `unavailable` shows there
     // when QuipClip could not use a folder with a path, for example because the folder was deleted.
@@ -2623,7 +2657,7 @@ export const en = {
         "",
         "{{access}}",
       ].join("\n"),
-      // The end of `prompt` when each switch of `access` was off at the start of the server.
+      // The end of `prompt` when the server started with none of `access.grants`.
       promptReadOnly: "This connection is read-only.",
       // The end of `prompt` for the other servers. {{grants}} is a list of `promptGrant`, such as
       // "“Control playback” and “Edit segments”".
@@ -2727,7 +2761,7 @@ export const en = {
       generic: "Add the configuration to the MCP settings of your AI tool.",
     },
     // The warning at the end of the window. `privacy` always shows, so the user reads it before the
-    // server starts. It names all that an AI tool can read with each switch of `access` off. The access
+    // server starts. It names all that an AI tool can read in the mode `access.modes.readOnly`. The access
     // is to the project that was open at the start of the server, and it ends when the user opens
     // another one. "Yourself" is important: a project that an AI tool opens keeps the access, as
     // `access.grants.files` says. "Prompt" is `pairing.prompt`, and the configuration is the one of the

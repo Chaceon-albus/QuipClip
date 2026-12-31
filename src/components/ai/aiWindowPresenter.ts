@@ -9,6 +9,7 @@ import {
 import type { McpPairingState } from "@/features/mcp/pairingMonitor";
 import type { McpStatusView } from "@/features/mcp/statusMonitor";
 import {
+  MCP_AUTOMATION_GRANTS,
   MCP_GRANTS,
   mcpFoldersFor,
   missingMcpFolders,
@@ -17,6 +18,7 @@ import {
   type McpGrant,
   type McpGrants,
 } from "@/features/mcp/types";
+import { accessModeOf, type AiAccessChoice, type AiAccessMode } from "./aiAccessMode";
 import type { AiAction, AiCopyFailure, AiWindowState } from "./aiWindowController";
 
 /** The colour of the dot beside the switch of the server. */
@@ -108,14 +110,21 @@ const COPY_FAILURE_MESSAGES: Readonly<Record<AiCopyFailure, AiMessage>> = {
  */
 export function presentAiProblem(
   { status }: McpStatusView,
-  { action, failedAction, copyFailure, choices, folders, blockedStarts }: AiWindowState,
+  {
+    action,
+    failedAction,
+    copyFailure,
+    choices,
+    folders,
+    isStartBlocked,
+  }: AiWindowState,
   pairingPhase: McpPairingState["phase"] = "ready",
 ): AiMessage | null {
   if (action !== null || status === null || status.busy) {
     return null;
   }
   if (!status.running) {
-    if (blockedStarts > 0) {
+    if (isStartBlocked) {
       const missing = missingMcpFolders(choices, folders);
       return {
         key:
@@ -211,9 +220,49 @@ export function folderPathId(scopeId: string, folder: McpFolder): string {
   return `${scopeId}-${folder}-folder`;
 }
 
+/** The id of the name of `mode` in the same section, and the id of the text about the selected mode. */
+export function accessModeLabelId(scopeId: string, mode: AiAccessMode): string {
+  return `${scopeId}-${mode}-mode`;
+}
+
+export function accessModeDetailId(scopeId: string): string {
+  return `${scopeId}-mode-detail`;
+}
+
 /** The id of the text that is true for each of `MCP_AUTOMATION_GRANTS`. */
 export function automationNoteId(scopeId: string): string {
   return `${scopeId}-automation-note`;
+}
+
+/** True when the section shows that text, because one of these grants is on. */
+export function hasAutomationNote(choices: McpGrants): boolean {
+  return MCP_AUTOMATION_GRANTS.some((grant) => choices[grant]);
+}
+
+/**
+ * The ids of the texts of the section that tell what the next start gives: the mode, the scope, each
+ * choice of its own, the folders and the limits. Each text is in the page while the section shows. Only
+ * the mode `custom` has a text for each grant.
+ */
+export function accessTextIds(scopeId: string, choice: AiAccessChoice): string[] {
+  const { choices } = choice;
+  const mode = accessModeOf(choice);
+  const own = mode === "custom" ? MCP_GRANTS.filter((grant) => choices[grant]) : [];
+  return [
+    // A detail does not name its access, so the label comes first.
+    accessModeLabelId(scopeId, mode),
+    accessModeDetailId(scopeId),
+    scopeId,
+    ...own.flatMap((grant) => [
+      grantLabelId(scopeId, grant),
+      grantDetailId(scopeId, grant),
+    ]),
+    ...mcpFoldersFor(choices).flatMap((folder) => [
+      folderLabelId(scopeId, folder),
+      folderPathId(scopeId, folder),
+    ]),
+    ...(hasAutomationNote(choices) ? [automationNoteId(scopeId)] : []),
+  ];
 }
 
 /**

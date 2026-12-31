@@ -71,7 +71,7 @@ const blocked = (folders: Partial<McpFolders> = {}) => ({
   ...INITIAL_AI_WINDOW_STATE,
   choices: ALL_GRANTS,
   folders: { ...NO_MCP_FOLDERS, ...folders },
-  blockedStarts: 1,
+  isStartBlocked: true,
 });
 
 describe("presentAiStatus", () => {
@@ -176,7 +176,7 @@ describe("presentAiProblem", () => {
       ).toEqual({ key: "aiWindow.folders.unavailable" });
     }
     // The user did not press the switch yet, or a server runs.
-    expect(presentAiProblem(off(), { ...blocked(), blockedStarts: 0 })).toBeNull();
+    expect(presentAiProblem(off(), { ...blocked(), isStartBlocked: false })).toBeNull();
     expect(presentAiProblem(on(), blocked())).toBeNull();
   });
 

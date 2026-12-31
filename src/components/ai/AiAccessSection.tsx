@@ -1,46 +1,54 @@
-import { useId, useState } from "react";
+import { useId } from "react";
 import { useTranslation } from "react-i18next";
-import { Switch } from "@/components/ui/switch";
 import {
-  MCP_AUTOMATION_GRANTS,
   MCP_GRANTS,
-  MCP_PROJECT_GRANTS,
   mcpFoldersFor,
   type McpFolder,
   type McpGrant,
   type McpGrants,
 } from "@/features/mcp/types";
 import { cn } from "@/lib/utils";
-import { INITIAL_AUTOMATION_VIEW, settleAutomationView } from "./aiAutomationView";
+import {
+  accessModeOf,
+  AI_ACCESS_GROUPS,
+  AI_ACCESS_MODES,
+  type AiAccessMode,
+} from "./aiAccessMode";
 import type { AiWindowController, AiWindowState } from "./aiWindowController";
 import {
+  accessModeDetailId,
+  accessModeLabelId,
   automationNoteId,
   folderLabelId,
   folderPathId,
   grantDetailId,
   grantLabelId,
+  hasAutomationNote,
 } from "./aiWindowPresenter";
-import { DisclosureSummary, LockableButton, Row } from "./AiWindowParts";
+import { LockableButton, Row } from "./AiWindowParts";
 
 export interface AiAccessSectionProps {
   /** The choices for the next start, with their folders. */
   readonly state: Pick<
     AiWindowState,
-    "choices" | "folders" | "choosingFolder" | "folderFailure" | "blockedStarts"
+    "choices" | "isCustom" | "folders" | "choosingFolder" | "folderFailure"
   >;
   readonly isLocked: boolean;
   /**
-   * The id of the text that is true for each choice. The functions of `aiWindowPresenter.ts` make the
+   * The id of the text that is true for each mode. The functions of `aiWindowPresenter.ts` make the
    * other ids from it.
    */
   readonly scopeId: string;
-  readonly actions: Pick<AiWindowController, "setGrant" | "chooseFolder">;
+  readonly actions: Pick<
+    AiWindowController,
+    "setAccessMode" | "setGrant" | "chooseFolder"
+  >;
 }
 
 /**
- * The switches for what AI tools can do besides reading the project (ADR 119, ADR 121). The user sets
- * them before the start, and each one tells its risk before the choice. Render the section only with the
- * status of a server that is off.
+ * What AI tools can do besides reading the project (ADR 119, ADR 121). The user selects a mode before
+ * the start, and the text below it tells its risk. The row of a folder shows while the access needs the
+ * folder. Render the section only with the status of a server that is off.
  */
 export function AiAccessSection({
   state,
@@ -50,146 +58,168 @@ export function AiAccessSection({
 }: AiAccessSectionProps) {
   const { t } = useTranslation();
   const titleId = useId();
-  const { choices } = state;
+  const { choices, folders, choosingFolder, folderFailure } = state;
+  const mode = accessModeOf(state);
   return (
-    <div
-      role="group"
-      aria-labelledby={titleId}
-      aria-describedby={scopeId}
-      className="space-y-2 text-xs text-muted-foreground"
-    >
+    <div className="space-y-2 text-xs text-muted-foreground">
       <div className="space-y-0.5">
         <h2 id={titleId} className="text-sm font-medium text-foreground">
           {t("aiWindow.access.title")}
         </h2>
         <p id={scopeId}>{t("aiWindow.access.scope")}</p>
       </div>
-      <GrantSwitches
-        grants={MCP_PROJECT_GRANTS}
-        choices={choices}
+      <ModeSelector
+        selected={mode}
         isLocked={isLocked}
+        titleId={titleId}
         scopeId={scopeId}
-        onChange={actions.setGrant}
+        onSelect={actions.setAccessMode}
       />
-      <AutomationSection
-        state={state}
-        isLocked={isLocked}
-        scopeId={scopeId}
-        actions={actions}
-      />
+      <p id={accessModeDetailId(scopeId)}>
+        {/* Only the text of `custom` has the count, because its checkboxes can need a scroll. */}
+        {t(`aiWindow.access.modes.${mode}.detail`, {
+          selected: MCP_GRANTS.filter((grant) => choices[grant]).length,
+          total: MCP_GRANTS.length,
+        })}
+      </p>
+      {mode === "custom" ? (
+        <GrantGroups
+          choices={choices}
+          isLocked={isLocked}
+          scopeId={scopeId}
+          onChange={actions.setGrant}
+        />
+      ) : null}
+      {mcpFoldersFor(choices).map((folder) => (
+        <FolderRow
+          key={folder}
+          folder={folder}
+          path={folders[folder]}
+          hasFailed={folderFailure === folder}
+          isChoosing={choosingFolder === folder}
+          isLocked={isLocked || choosingFolder !== null}
+          scopeId={scopeId}
+          onChoose={actions.chooseFolder}
+        />
+      ))}
+      {hasAutomationNote(choices) ? (
+        <p id={automationNoteId(scopeId)}>{t("aiWindow.access.note")}</p>
+      ) : null}
     </div>
   );
 }
 
-/** The switches of `grants`. Two columns keep them in view at the initial size of the window. */
-function GrantSwitches({
-  grants,
+/**
+ * The access modes as native radio buttons in one row, or in two rows in a narrow window. Each radio
+ * button covers its segment, so it takes the press and draws the focus ring.
+ */
+function ModeSelector({
+  selected,
+  isLocked,
+  titleId,
+  scopeId,
+  onSelect,
+}: {
+  selected: AiAccessMode;
+  isLocked: boolean;
+  titleId: string;
+  scopeId: string;
+  onSelect: (mode: AiAccessMode) => void;
+}) {
+  const { t } = useTranslation();
+  const name = useId();
+  return (
+    <div
+      role="radiogroup"
+      aria-labelledby={titleId}
+      aria-describedby={scopeId}
+      className="grid grid-cols-4 rounded-lg bg-muted p-[3px] max-[500px]:grid-cols-2"
+    >
+      {AI_ACCESS_MODES.map((mode) => (
+        <label
+          key={mode}
+          className="relative flex min-h-6 items-center justify-center rounded-md border border-transparent px-2 text-center font-medium transition-colors not-has-disabled:hover:text-foreground has-checked:border-primary has-checked:bg-background has-checked:text-foreground has-checked:shadow-sm has-focus-visible:border-transparent has-disabled:opacity-50 dark:has-checked:bg-primary/20"
+        >
+          <input
+            type="radio"
+            name={name}
+            value={mode}
+            checked={mode === selected}
+            disabled={isLocked}
+            // The text belongs to the selected mode only.
+            aria-describedby={
+              mode === selected ? accessModeDetailId(scopeId) : undefined
+            }
+            onChange={() => {
+              onSelect(mode);
+            }}
+            className="absolute inset-0 size-full cursor-pointer appearance-none rounded-md focus-ring outline-none disabled:cursor-default"
+          />
+          <span id={accessModeLabelId(scopeId, mode)}>
+            {t(`aiWindow.access.modes.${mode}.label`)}
+          </span>
+        </label>
+      ))}
+    </div>
+  );
+}
+
+/** The checkboxes of the mode `custom`, in pairs. Each one tells its risk before the choice. */
+function GrantGroups({
   choices,
   isLocked,
   scopeId,
   onChange,
 }: {
-  grants: readonly McpGrant[];
   choices: McpGrants;
   isLocked: boolean;
   scopeId: string;
   onChange: (grant: McpGrant, allowed: boolean) => void;
 }) {
   const { t } = useTranslation();
-  const switchId = useId();
+  const baseId = useId();
   return (
-    <div className="grid grid-cols-2 gap-x-6 gap-y-2 max-[500px]:grid-cols-1">
-      {grants.map((grant) => (
-        <div key={grant} className="space-y-0.5">
-          <div className="flex items-center justify-between gap-4">
-            <label
-              htmlFor={`${switchId}-${grant}`}
-              id={grantLabelId(scopeId, grant)}
-              className="min-w-0 text-sm text-foreground"
-            >
-              {t(`aiWindow.access.grants.${grant}.label`)}
-            </label>
-            <Switch
-              id={`${switchId}-${grant}`}
-              checked={choices[grant]}
-              disabled={isLocked}
-              aria-describedby={grantDetailId(scopeId, grant)}
-              onCheckedChange={(checked) => {
-                onChange(grant, checked);
-              }}
-            />
-          </div>
-          <p id={grantDetailId(scopeId, grant)}>
-            {t(`aiWindow.access.grants.${grant}.detail`)}
-          </p>
+    <div className="grid grid-cols-2 gap-x-6 gap-y-3 max-[500px]:grid-cols-1">
+      {AI_ACCESS_GROUPS.map(({ id, grants }) => (
+        <div
+          key={id}
+          role="group"
+          aria-labelledby={`${baseId}-${id}-group`}
+          className="space-y-1"
+        >
+          <h3 id={`${baseId}-${id}-group`} className="font-medium">
+            {t(`aiWindow.access.groups.${id}`)}
+          </h3>
+          {grants.map((grant) => (
+            <div key={grant} className="group/grant flex items-start gap-2">
+              <input
+                type="checkbox"
+                id={`${baseId}-${grant}`}
+                className="mt-1 shrink-0 cursor-pointer rounded-sm accent-primary focus-ring outline-none disabled:cursor-default"
+                checked={choices[grant]}
+                disabled={isLocked}
+                aria-describedby={grantDetailId(scopeId, grant)}
+                onChange={(event) => {
+                  onChange(grant, event.currentTarget.checked);
+                }}
+              />
+              <div className="min-w-0">
+                <label
+                  htmlFor={`${baseId}-${grant}`}
+                  id={grantLabelId(scopeId, grant)}
+                  className="cursor-pointer text-sm text-foreground group-has-disabled/grant:cursor-default group-has-disabled/grant:opacity-50"
+                >
+                  {t(`aiWindow.access.grants.${grant}.label`)}
+                </label>
+                <p id={grantDetailId(scopeId, grant)}>
+                  {t(`aiWindow.access.grants.${grant}.detail`)}
+                </p>
+              </div>
+            </div>
+          ))}
         </div>
       ))}
     </div>
-  );
-}
-
-/**
- * The access to files and the work without the user, behind a title that starts closed. While it is
- * closed, the title has the number of the choices in it, so no choice is out of sight. The row of a
- * folder shows while a choice needs the folder.
- */
-function AutomationSection({
-  state,
-  isLocked,
-  scopeId,
-  actions,
-}: AiAccessSectionProps) {
-  const { t } = useTranslation();
-  const [shown, setShown] = useState(INITIAL_AUTOMATION_VIEW);
-  const view = settleAutomationView(shown, state.blockedStarts);
-  if (view !== shown) {
-    setShown(view);
-  }
-  const { choices, folders, choosingFolder, folderFailure } = state;
-  const number = MCP_AUTOMATION_GRANTS.filter((grant) => choices[grant]).length;
-  return (
-    <details
-      open={view.isOpen}
-      className="group"
-      onToggle={(event) => {
-        const isOpen = event.currentTarget.open;
-        setShown((current) => ({ ...current, isOpen }));
-      }}
-    >
-      <DisclosureSummary>
-        {t("aiWindow.access.automation.title")}
-        {number === 0 ? null : (
-          <>
-            {/* The space keeps the two texts apart in the name of the title. */}{" "}
-            <span className="rounded-sm border border-border px-1 text-2xs tracking-tight text-foreground group-open:hidden">
-              {t("aiWindow.access.automation.chosen", { number: String(number) })}
-            </span>
-          </>
-        )}
-      </DisclosureSummary>
-      <div className="mt-2 space-y-2">
-        <GrantSwitches
-          grants={MCP_AUTOMATION_GRANTS}
-          choices={choices}
-          isLocked={isLocked}
-          scopeId={scopeId}
-          onChange={actions.setGrant}
-        />
-        {mcpFoldersFor(choices).map((folder) => (
-          <FolderRow
-            key={folder}
-            folder={folder}
-            path={folders[folder]}
-            hasFailed={folderFailure === folder}
-            isChoosing={choosingFolder === folder}
-            isLocked={isLocked || choosingFolder !== null}
-            scopeId={scopeId}
-            onChoose={actions.chooseFolder}
-          />
-        ))}
-        <p id={automationNoteId(scopeId)}>{t("aiWindow.access.automation.note")}</p>
-      </div>
-    </details>
   );
 }
 

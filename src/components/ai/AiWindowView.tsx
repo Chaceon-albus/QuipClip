@@ -6,12 +6,7 @@ import { Notice } from "@/components/common/Notice";
 import { Switch } from "@/components/ui/switch";
 import type { McpPairingState } from "@/features/mcp/pairingMonitor";
 import type { McpStatusView } from "@/features/mcp/statusMonitor";
-import {
-  MCP_AUTOMATION_GRANTS,
-  MCP_GRANTS,
-  mcpFoldersFor,
-  mcpGrantsOf,
-} from "@/features/mcp/types";
+import { mcpGrantsOf } from "@/features/mcp/types";
 import { cn } from "@/lib/utils";
 import { AiAccessSection, AiAccessSummary } from "./AiAccessSection";
 import { AiManualSection } from "./AiManualSection";
@@ -23,11 +18,7 @@ import {
   type AiWindowState,
 } from "./aiWindowController";
 import {
-  automationNoteId,
-  folderLabelId,
-  folderPathId,
-  grantDetailId,
-  grantLabelId,
+  accessTextIds,
   presentAiProblem,
   presentAiStatus,
   type AiStatusTone,
@@ -47,6 +38,7 @@ export interface AiWindowViewProps {
   readonly actions: Pick<
     AiWindowController,
     | "setEnabled"
+    | "setAccessMode"
     | "setGrant"
     | "chooseFolder"
     | "rotateToken"
@@ -62,9 +54,9 @@ export interface AiWindowViewProps {
 /**
  * The content of the AI window: the switch with the status beside it, the problem of the last action,
  * the access of the AI tools, the pairing code with the paired clients, and the section for the manual
- * setup. The code shows only while the server runs. The access is a list while the server runs, and
- * switches while it is off. It shows only with a status: without one, the server can still give an
- * access that the window does not know of.
+ * setup. The code shows only while the server runs. The access is a list while the server runs, and a
+ * choice of modes while it is off. It shows only with a status: without one, the server can still give
+ * an access that the window does not know of.
  *
  * The view has the height of its content. The window around it owns the size and the scrolling.
  *
@@ -92,26 +84,11 @@ export function AiWindowView({ view, pairing, state, actions }: AiWindowViewProp
   const isOn =
     action === "enabling" ? true : action === "disabling" ? false : isRunning;
   // The texts are below the switch, so the focus alone must tell what the user allows. The texts of the
-  // choices are there only with the status of a server that is off. The choices for files and automation
-  // are named here also while their section is closed.
+  // access are there only with the status of a server that is off.
   const hasChoices = status !== null && !isRunning;
-  const chosen = hasChoices ? MCP_GRANTS.filter((grant) => state.choices[grant]) : [];
-  const chosenFolders = hasChoices ? mcpFoldersFor(state.choices) : [];
-  const hasAutomation =
-    hasChoices && MCP_AUTOMATION_GRANTS.some((grant) => state.choices[grant]);
   const consentIds = [
     privacyId,
-    ...(chosen.length === 0 ? [] : [scopeId]),
-    // A detail does not name its access, so the label comes first.
-    ...chosen.flatMap((grant) => [
-      grantLabelId(scopeId, grant),
-      grantDetailId(scopeId, grant),
-    ]),
-    ...chosenFolders.flatMap((folder) => [
-      folderLabelId(scopeId, folder),
-      folderPathId(scopeId, folder),
-    ]),
-    ...(hasAutomation ? [automationNoteId(scopeId)] : []),
+    ...(hasChoices ? accessTextIds(scopeId, state) : []),
   ].join(" ");
   const line = presentAiStatus(view, action, state.hasNewToken);
   // These texts are too long for the row of the switch, so they have a line of their own below it.
