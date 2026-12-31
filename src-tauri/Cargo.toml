@@ -60,7 +60,14 @@ percent-encoding = "2"
 # time. So on macOS and Windows, only this crate builds `sha2` 0.10 and its dependencies.
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy"] }
 sha2 = "0.10"
-tokio = { version = "1", default-features = false, features = ["macros", "net", "rt", "sync", "time"] }
+tokio = { version = "1", default-features = false, features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "sync",
+    "time",
+] }
 zip = { version = "9.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # The MCP service below connects hyper to tokio with the two features of `hyper-util`. The exact
 # version is for `reqwest`, which reads the proxy of the system through hyper-util. On
@@ -73,11 +80,13 @@ zip = { version = "9.3", default-features = false, features = ["deflate-flate2-z
 hyper-util = { version = "=0.1.21", default-features = false, features = ["service", "tokio"] }
 
 # The MCP service (`src/mcp`). `rmcp` is the official SDK of the protocol. It has no default
-# features here: `server` and `macros` give the tools, and the transport feature gives Streamable
-# HTTP. The service needs no client, no OAuth and no child process. `axum` routes the one path and
-# runs the check of the token in front of it. Its own server has no limit for the time of a request
-# head and for the number of connections, so the service drives `hyper` itself, and `axum` needs no
-# default feature. `tokio` above also gives the listener, the tasks and the timers. `tokio-util`
+# features here: `server` and `macros` give the tools, and the two transport features give
+# Streamable HTTP for the service and stdio for the bridge that an AI client starts. The two need no
+# client of `rmcp`, no OAuth and no child process. `axum` routes the one path and runs the check of
+# the token in front of it. Its own server has no limit for the time of a request head and for the
+# number of connections, so the service drives `hyper` itself, and `axum` needs no default feature.
+# `tokio` above also gives the listener, the tasks, the timers, and the socket or
+# the named pipe of the pairing with the reads and writes of its lines (`io-util`). `tokio-util`
 # gives the signal that ends an access, the type that `rmcp` takes. `getrandom` reads the random
 # source of the system for the token, and `sha2` above compares it. The lock file already had
 # `hyper`, `tokio-util` and `getrandom` 0.3 for tauri and reqwest, so only `rmcp`, `axum` and their
@@ -85,6 +94,7 @@ hyper-util = { version = "=0.1.21", default-features = false, features = ["servi
 rmcp = { version = "3.17.1", default-features = false, features = [
     "macros",
     "server",
+    "transport-io",
     "transport-streamable-http-server",
 ] }
 axum = { version = "0.8", default-features = false }
@@ -162,5 +172,3 @@ transcribe-cpp-sys = { version = "=0.6.0", default-features = false, features = 
 # parser of the handler of Tauri that it replaces (ADR 075). tauri already builds `http-range`
 # 0.1, so the lock file gains no package.
 http-range = "0.1"
-# The tests of the MCP service write to a plain connection, to send a request slowly.
-tokio = { version = "1", default-features = false, features = ["io-util"] }

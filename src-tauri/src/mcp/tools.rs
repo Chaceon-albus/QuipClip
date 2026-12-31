@@ -11,14 +11,16 @@ use super::access::Access;
 use super::project::ProjectGrant;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig, Tool};
 use rmcp::{schemars, tool, tool_handler, tool_router, ErrorData, ServerHandler};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
 
-/// What the service tells a client about itself. A client can show it to its model.
-const INSTRUCTIONS: &str = "QuipClip marks in and out points on video or audio and exports the \
+/// What the service tells a client about itself. A client can show it to its model. The bridge
+/// (`bridge`) puts its own text in front of it.
+pub(super) const INSTRUCTIONS: &str =
+    "QuipClip marks in and out points on video or audio and exports the \
     segments joined in order. These tools read the project that the user gave access to. They \
     cannot change it, play it, export it or open a file.\n\
     Call get_project first. It gives the projectId, the revision and the clip IDs that the other \
@@ -189,7 +191,7 @@ impl QuipClipTools {
     #[tool(
         name = "get_status",
         description = "Reports the version of QuipClip, whether it is running, and which groups of \
-                       tools this service has. It takes no arguments and changes nothing.",
+                       tools this service has. It changes nothing.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_status(&self) -> Result<Json<AppStatus>, ErrorData> {
@@ -246,6 +248,18 @@ impl QuipClipTools {
         Parameters(arguments): Parameters<GetWaveform>,
     ) -> Result<CallToolResult, ErrorData> {
         self.read(ReadRequest::GetWaveform(arguments)).await
+    }
+}
+
+impl QuipClipTools {
+    /// Each tool as a client sees it. The bridge offers these tools and no others of the service.
+    pub(super) fn definitions() -> [Tool; 4] {
+        [
+            Self::get_status_tool_attr(),
+            Self::get_project_tool_attr(),
+            Self::read_transcript_tool_attr(),
+            Self::get_waveform_tool_attr(),
+        ]
     }
 }
 

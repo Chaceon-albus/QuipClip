@@ -21,6 +21,7 @@ export function AiWindow() {
   const { t, i18n } = useTranslation();
   const [controller] = useState(() => createAiWindowController());
   const view = useStore(controller.monitor.store);
+  const pairing = useStore(controller.pairing.store);
   const state = useStore(controller.store);
 
   useEffect(() => controller.start(), [controller]);
@@ -43,5 +44,7 @@ export function AiWindow() {
     void showAiWindow();
   }, []);
 
-  return <AiWindowView view={view} state={state} actions={controller} />;
+  return (
+    <AiWindowView view={view} pairing={pairing} state={state} actions={controller} />
+  );
 }

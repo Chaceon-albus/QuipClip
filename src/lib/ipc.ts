@@ -120,6 +120,14 @@ export const BACKEND_COMMANDS = {
   ROTATE_MCP_TOKEN: "rotate_mcp_token",
   READ_MCP_TOKEN: "read_mcp_token",
   /**
+   * The pairing of AI clients with the server (ADR 117, `src/features/mcp/client.ts`). Only the page of
+   * the AI window calls them. The answers of the first two can hold a connection code.
+   */
+  READ_MCP_PAIRING: "read_mcp_pairing",
+  REFRESH_MCP_CODE: "refresh_mcp_code",
+  REVOKE_MCP_CONNECTION: "revoke_mcp_connection",
+  MCP_BRIDGE_COMMAND: "mcp_bridge_command",
+  /**
    * The request of one `mcp:read` and the answer to it (ADR 116,
    * `src/features/mcpProject/bridge.ts`). Only the page of the main window calls them.
    */

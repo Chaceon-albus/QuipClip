@@ -1,18 +1,28 @@
 /**
- * The actions of the AI window: the start and the stop of the local MCP server, a new token, and the
- * copies for an AI tool.
+ * The actions of the AI window: the start and the stop of the local MCP server, a new token, the
+ * pairing code with the clients that used one, and the copies for an AI tool.
  *
  * The page reads the token only for a click on a copy button. It never stores the token in a state,
- * shows it or writes it to the console.
+ * shows it or writes it to the console. The pairing code shows, because the user can type it.
  */
 
 import { createStore, type StoreApi } from "zustand/vanilla";
-import { readMcpToken, rotateMcpToken, setMcpEnabled } from "@/features/mcp/client";
+import {
+  readMcpBridgeCommand,
+  readMcpToken,
+  rotateMcpToken,
+  setMcpEnabled,
+} from "@/features/mcp/client";
 import {
   DEFAULT_MCP_CLIENT,
+  mcpBridgeConfig,
   mcpClientConfig,
   type McpClientId,
 } from "@/features/mcp/clientConfig";
+import {
+  createMcpPairingMonitor,
+  type McpPairingMonitor,
+} from "@/features/mcp/pairingMonitor";
 import {
   mcpStatusMonitor,
   type McpStatusMonitor,
@@ -30,8 +40,11 @@ import { startTimeout, type StartTimer } from "@/lib/timers";
 /** The change of the server that runs. */
 export type AiAction = "enabling" | "disabling" | "rotating";
 
-/** What a copy button copies. */
-export type AiCopyTarget = "address" | "token" | "config";
+/** What a direct client needs: the parts of the configuration, and the configuration itself. */
+export type AiDirectTarget = "address" | "token" | "config";
+
+/** What a copy button copies. `setup` is the configuration that starts the bridge. */
+export type AiCopyTarget = AiDirectTarget | "prompt" | "setup";
 
 /**
  * Why a copy failed.
@@ -40,9 +53,18 @@ export type AiCopyTarget = "address" | "token" | "config";
  * - `tokenUnavailable`: Rust gave no token. Nothing was copied.
  * - `serverChanged`: the server is not the one of the click any more. Nothing was copied.
  * - `tokenChanged`: the clipboard has a token that stopped working during the copy.
+ * - `codeUnavailable`: Rust gave no new pairing code. A press on New Code can also end so.
+ * - `codeChanged`: the clipboard has a pairing code that stopped working during the copy.
+ * - `setupUnavailable`: Rust gave no path of QuipClip. Nothing was copied.
  */
 export type AiCopyFailure =
-  "clipboard" | "tokenUnavailable" | "serverChanged" | "tokenChanged";
+  | "clipboard"
+  | "tokenUnavailable"
+  | "serverChanged"
+  | "tokenChanged"
+  | "codeUnavailable"
+  | "codeChanged"
+  | "setupUnavailable";
 
 export interface AiWindowState {
   readonly action: AiAction | null;
@@ -50,12 +72,23 @@ export interface AiWindowState {
   readonly failedAction: AiAction | null;
   /** True after Regenerate worked, until the next copy, the next action or the stop of the server. */
   readonly hasNewToken: boolean;
-  /** True from the click on a copy button until its write ends or the server stops. */
+  /**
+   * True from the click on a copy button until its write ends. The stop of the server also ends it,
+   * but not for the copy of the setup, which needs no server.
+   */
   readonly isCopying: boolean;
   /** The button that shows its confirmation. */
   readonly copied: AiCopyTarget | null;
+  /** The failure of a copy that needs the server. */
   readonly copyFailure: AiCopyFailure | null;
-  /** The AI tool whose configuration the window copies. */
+  /** The failure of the copy of the setup, which also works while the server is off. */
+  readonly setupFailure: AiCopyFailure | null;
+  /**
+   * The change of the pairing that just worked, for a screen reader. A client that stayed connected is
+   * in the state of the pairing (`failedDisconnects`), so no result of a copy hides it.
+   */
+  readonly pairingDone: "newCode" | "disconnected" | null;
+  /** The AI tool whose setup and configuration the window copies. */
   readonly client: McpClientId;
 }
 
@@ -66,13 +99,16 @@ export const INITIAL_AI_WINDOW_STATE: AiWindowState = {
   isCopying: false,
   copied: null,
   copyFailure: null,
+  setupFailure: null,
+  pairingDone: null,
   client: DEFAULT_MCP_CLIENT,
 };
 
 /**
- * True while no copy can start and the AI tool cannot change: during a copy, whose confirmation must
- * belong to the tool that shows, and while the server changes. The switch and Regenerate do not
- * follow it, so a slow copy never delays the end of the access.
+ * True while no copy that needs the server can start, and while the code and the AI tool cannot
+ * change: during a copy, whose confirmation must belong to the code and the tool that show, and while
+ * the server changes. The switch, Regenerate and Disconnect do not follow it, so a slow copy never
+ * delays the end of an access. The copy of the setup waits only for another copy.
  */
 export function isAiCopyLocked(
   { status }: McpStatusView,
@@ -84,9 +120,11 @@ export function isAiCopyLocked(
 /** What the controller reads and calls. A test passes fakes. */
 export interface AiWindowControllerOptions {
   readonly monitor?: McpStatusMonitor;
+  readonly pairing?: McpPairingMonitor;
   readonly setEnabled?: (enabled: boolean) => Promise<McpStatus | null>;
   readonly rotateToken?: () => Promise<McpStatus | null>;
   readonly readToken?: () => Promise<string | null>;
+  readonly readBridgeCommand?: () => Promise<string | null>;
   readonly copy?: (text: string) => Promise<CopyOutcome>;
   readonly copyWhenReady?: (text: Promise<string>) => Promise<CopyOutcome>;
   readonly startTimer?: StartTimer;
@@ -95,21 +133,32 @@ export interface AiWindowControllerOptions {
 export interface AiWindowController {
   readonly store: StoreApi<AiWindowState>;
   readonly monitor: McpStatusMonitor;
-  /** Keeps the status current, and returns the function that stops it. */
+  readonly pairing: McpPairingMonitor;
+  /** Keeps the status and the pairing current, and returns the function that stops it. */
   readonly start: () => () => void;
   readonly setEnabled: (enabled: boolean) => Promise<void>;
   readonly rotateToken: () => Promise<void>;
-  /** Call it in the click handler, before any `await` (`copyTextWhenReady`). */
-  readonly copy: (target: AiCopyTarget) => Promise<void>;
+  // Call each copy in the click handler, before any `await` (`copyTextWhenReady`).
+  readonly copy: (target: AiDirectTarget) => Promise<void>;
+  /** Copies the text that `format` makes from a new pairing code. The old code stops working. */
+  readonly copyPrompt: (format: (code: string) => string) => Promise<void>;
+  /** Copies the configuration that starts the bridge. The server can be off. */
+  readonly copySetup: () => Promise<void>;
+  /** Replaces the pairing code. */
+  readonly refreshCode: () => Promise<void>;
+  /** Ends the access of one client. It also works during a copy, and again after a failure. */
+  readonly disconnect: (id: string) => Promise<void>;
   /** Selects the AI tool. It does nothing while `isAiCopyLocked`. */
   readonly setClient: (client: McpClientId) => void;
 }
 
 export function createAiWindowController({
   monitor = mcpStatusMonitor,
+  pairing = createMcpPairingMonitor(),
   setEnabled: sendEnabled = (enabled) => setMcpEnabled(enabled),
   rotateToken: sendRotation = () => rotateMcpToken(),
   readToken = () => readMcpToken(),
+  readBridgeCommand = () => readMcpBridgeCommand(),
   copy: writeText = (text) => copyText(text),
   copyWhenReady = (text) => copyTextWhenReady(text),
   startTimer = startTimeout,
@@ -117,6 +166,8 @@ export function createAiWindowController({
   const store = createStore<AiWindowState>()(() => INITIAL_AI_WINDOW_STATE);
   /** The number of the newest copy. A copy with a lower number reports nothing. */
   let copyId = 0;
+  /** What the copy in progress copies. */
+  let copying: AiCopyTarget | null = null;
   let stopFeedback: (() => void) | null = null;
 
   const statusOf = () => monitor.store.getState().status;
@@ -125,18 +176,57 @@ export function createAiWindowController({
   /** Gives up the copy in progress, so a write that never ends cannot lock the window. */
   const abandonCopy = () => {
     copyId += 1;
+    copying = null;
     if (store.getState().isCopying) {
       store.setState({ isCopying: false });
     }
   };
 
-  const clearCopyResult = () => {
+  const clearConfirmation = () => {
     stopFeedback?.();
     stopFeedback = null;
-    const { copied, copyFailure } = store.getState();
-    if (copied !== null || copyFailure !== null) {
-      store.setState({ copied: null, copyFailure: null });
+    const { copied, pairingDone } = store.getState();
+    if ((copied ?? pairingDone) !== null) {
+      store.setState({ copied: null, pairingDone: null });
     }
+  };
+
+  /** Clears the results of the last action, for the next one. */
+  const clearResult = () => {
+    clearConfirmation();
+    const { copyFailure, setupFailure } = store.getState();
+    if ((copyFailure ?? setupFailure) !== null) {
+      store.setState({ copyFailure: null, setupFailure: null });
+    }
+  };
+
+  /**
+   * Shows the end of an action that worked, for a short time. Each action clears the older failures at
+   * its start, so a failure that is there now is newer and stays.
+   */
+  const confirm = (result: Pick<Partial<AiWindowState>, "copied" | "pairingDone">) => {
+    clearConfirmation();
+    store.setState(result);
+    stopFeedback = startTimer(clearConfirmation, COPIED_FEEDBACK_MS);
+  };
+
+  /** Shows a failure until the next action. */
+  const fail = (
+    result: Pick<Partial<AiWindowState>, "copyFailure" | "setupFailure">,
+  ) => {
+    clearResult();
+    store.setState(result);
+  };
+
+  /**
+   * Follows the pairing of the server that runs and does not change. The code and the clients of
+   * another moment do not show: a stop or a new token ends them, and that must not wait for Rust.
+   */
+  const followPairing = () => {
+    const status = statusOf();
+    const isSteady =
+      store.getState().action === null && status?.running === true && !status.busy;
+    pairing.follow(isSteady ? status.revision : null);
   };
 
   /**
@@ -148,7 +238,7 @@ export function createAiWindowController({
     send: () => Promise<McpStatus | null>,
     hasWorked: (answered: boolean) => boolean,
   ) => {
-    clearCopyResult();
+    clearResult();
     store.setState({ action, failedAction: null, hasNewToken: false });
     const answer = await send();
     if (answer === null) {
@@ -241,71 +331,195 @@ export function createAiWindowController({
     return isCurrent ? null : "tokenChanged";
   };
 
-  const copy = async (target: AiCopyTarget) => {
-    const status = statusOf();
-    if (isLocked() || status === null || !status.running || status.url === null) {
-      return;
-    }
+  /**
+   * Runs one copy, and shows its end. `write` starts in the click, and it gets a function that tells
+   * whether the copy still counts.
+   */
+  const runCopy = async (
+    target: AiCopyTarget,
+    write: (isCurrent: () => boolean) => Promise<AiCopyFailure | null>,
+  ) => {
+    const isSetup = target === "setup";
     copyId += 1;
     const id = copyId;
-    clearCopyResult();
-    store.setState({ isCopying: true, hasNewToken: false });
+    copying = target;
+    clearResult();
+    // The setup has no token, so it does not end the hint to connect again.
+    store.setState(
+      isSetup ? { isCopying: true } : { isCopying: true, hasNewToken: false },
+    );
     let failure: AiCopyFailure | null;
     try {
-      failure =
-        target === "address"
-          ? (await writeText(status.url)) === "copied"
-            ? null
-            : "clipboard"
-          : await copySecret(target, status.url, status.revision);
+      failure = await write(() => id === copyId);
     } finally {
       if (id === copyId) {
+        copying = null;
         store.setState({ isCopying: false });
       }
     }
-    // The rows with the copy buttons are gone when the server is off. After another start they are
-    // back, and a copy from before the stop has no place there.
-    if (id !== copyId || statusOf()?.running !== true) {
+    // The other copy buttons are gone when the server is off. After another start they are back, and a
+    // copy from before the stop has no place there.
+    if (id !== copyId || (!isSetup && statusOf()?.running !== true)) {
       return;
     }
-    if (failure !== null) {
-      store.setState({ copied: null, copyFailure: failure });
+    if (failure === null) {
+      confirm({ copied: target });
+    } else {
+      fail(isSetup ? { setupFailure: failure } : { copyFailure: failure });
+    }
+  };
+
+  const copy = async (target: AiDirectTarget) => {
+    const status = statusOf();
+    const url = status?.url ?? null;
+    if (isLocked() || status === null || !status.running || url === null) {
       return;
     }
-    store.setState({ copied: target, copyFailure: null });
-    stopFeedback = startTimer(clearCopyResult, COPIED_FEEDBACK_MS);
+    const { revision } = status;
+    await runCopy(target, async () => {
+      if (target !== "address") {
+        return await copySecret(target, url, revision);
+      }
+      return (await writeText(url)) === "copied" ? null : "clipboard";
+    });
+  };
+
+  const copyPrompt = async (format: (code: string) => string) => {
+    const status = statusOf();
+    if (isLocked() || status?.running !== true) {
+      return;
+    }
+    await runCopy("prompt", async (isCurrent) => {
+      const made: { code: string | null; failure: AiCopyFailure } = {
+        code: null,
+        failure: "codeUnavailable",
+      };
+      const text = pairing.refreshCode().then((result) => {
+        if (result.kind === "code" && isCurrent()) {
+          made.code = result.code;
+          return format(result.code);
+        }
+        if (result.kind !== "failed") {
+          made.failure = "serverChanged";
+        }
+        throw new Error("There is no code to copy.");
+      });
+      const outcome = await copyWhenReady(text);
+      if (made.code === null) {
+        return made.failure;
+      }
+      if (outcome === "failed") {
+        return "clipboard";
+      }
+      // During a slow write, the time of the code can end and a client can use it. Neither one changes
+      // the revision of the server. Regenerate also ends the code, and it can start during the write.
+      const isUsable = await pairing.checkCode(made.code);
+      return isUsable &&
+        store.getState().action !== "rotating" &&
+        statusOf()?.revision === status.revision
+        ? null
+        : "codeChanged";
+    });
+  };
+
+  const copySetup = async () => {
+    const { client, isCopying } = store.getState();
+    if (isCopying) {
+      return;
+    }
+    await runCopy("setup", async (isCurrent) => {
+      const made = { hasText: false };
+      const text = readBridgeCommand().then((command) => {
+        // A copy that was given up must not replace what the clipboard has now.
+        if (command === null || !isCurrent()) {
+          throw new Error("There is no setup to copy.");
+        }
+        made.hasText = true;
+        return mcpBridgeConfig(client, command);
+      });
+      const outcome = await copyWhenReady(text);
+      if (!made.hasText) {
+        return "setupUnavailable";
+      }
+      return outcome === "copied" ? null : "clipboard";
+    });
+  };
+
+  const refreshCode = async () => {
+    if (
+      isLocked() ||
+      statusOf()?.running !== true ||
+      pairing.store.getState().isRefreshing
+    ) {
+      return;
+    }
+    clearResult();
+    const { kind } = await pairing.refreshCode();
+    // A code that was replaced says nothing: a copy of the prompt or a change of the server has its
+    // own result.
+    if (kind === "code") {
+      confirm({ pairingDone: "newCode" });
+    } else if (kind === "failed") {
+      fail({ copyFailure: "codeUnavailable" });
+    }
+  };
+
+  const disconnect = async (id: string) => {
+    if (pairing.store.getState().disconnecting.includes(id)) {
+      return;
+    }
+    clearResult();
+    // The state of the pairing has the failure. A change of the server has its own result.
+    if ((await pairing.disconnect(id)) === "disconnected") {
+      confirm({ pairingDone: "disconnected" });
+    }
   };
 
   return {
     store,
     monitor,
+    pairing,
     setEnabled,
     rotateToken,
     copy,
+    copyPrompt,
+    copySetup,
+    refreshCode,
+    disconnect,
     setClient: (client) => {
       if (isLocked()) {
         return;
       }
-      clearCopyResult();
+      clearResult();
       store.setState({ client });
     },
     start: () => {
       const unsubscribe = monitor.store.subscribe(({ status }) => {
         if (status?.running !== true) {
-          clearCopyResult();
+          clearResult();
         }
         // A read that failed says nothing about the server, so it does not unlock.
         if (status?.running === false) {
-          abandonCopy();
+          // The setup needs no server. Its lock stays, so a second copy cannot start before the first
+          // one wrote, and then lose the clipboard to it.
+          if (copying !== "setup") {
+            abandonCopy();
+          }
           store.setState({ hasNewToken: false });
         }
+        followPairing();
       });
+      // An action of this window changes the server before the status tells of it.
+      const unsubscribeAction = store.subscribe(followPairing);
       const stopMonitor = monitor.start();
+      followPairing();
       return () => {
         stopMonitor();
         unsubscribe();
+        unsubscribeAction();
+        pairing.follow(null);
         abandonCopy();
-        clearCopyResult();
+        clearResult();
       };
     },
   };

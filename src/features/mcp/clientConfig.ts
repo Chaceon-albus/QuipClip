@@ -1,8 +1,9 @@
 /**
  * The configuration text that connects an AI tool to the local MCP server.
  *
- * Each tool has its own file, and the tools do not agree on the names of the fields. All of them send
- * the token in the `Authorization` header of each request.
+ * Each tool has its own file, and the tools do not agree on the names of the fields. A tool connects in
+ * one of two ways. `mcpBridgeConfig` starts QuipClip as a bridge, which needs a pairing code later.
+ * `mcpClientConfig` connects directly, with the token in the `Authorization` header of each request.
  */
 
 import { mcpServerPort } from "./types";
@@ -87,5 +88,46 @@ export function mcpClientConfig(
     case "claudeCode":
     case "generic":
       return toJson({ mcpServers: { [name]: { type: "http", url, headers } } });
+  }
+}
+
+/** The name of the bridge in the configuration of a tool. One bridge reaches each running editor. */
+const BRIDGE_NAME = "quipclip";
+
+/** The arguments that start QuipClip as the bridge. */
+const BRIDGE_ARGS = ["--mcp-stdio"] as const;
+
+/**
+ * `value` as a basic string of TOML. JSON has the same escapes, but it keeps DEL as it is, and TOML
+ * does not allow that.
+ */
+function toTomlString(value: string): string {
+  return JSON.stringify(value).replaceAll("\u007f", "\\u007f");
+}
+
+/**
+ * The configuration with which `client` starts the bridge at `command`, the absolute path of
+ * QuipClip (ADR 117). It holds no port and no secret, so it stays valid after a restart and for each
+ * project. The tool starts the program with no shell, so the path needs only the escapes of the
+ * file format.
+ */
+export function mcpBridgeConfig(client: McpClientId, command: string): string {
+  const program = { command, args: BRIDGE_ARGS };
+  switch (client) {
+    case "codex":
+      return [
+        `[mcp_servers.${BRIDGE_NAME}]`,
+        `command = ${toTomlString(command)}`,
+        `args = [${BRIDGE_ARGS.map(toTomlString).join(", ")}]`,
+        "",
+      ].join("\n");
+    case "geminiCli":
+      return toJson({ mcpServers: { [BRIDGE_NAME]: program } });
+    case "vsCode":
+      return toJson({ servers: { [BRIDGE_NAME]: { type: "stdio", ...program } } });
+    case "claudeCode":
+    case "cursor":
+    case "generic":
+      return toJson({ mcpServers: { [BRIDGE_NAME]: { type: "stdio", ...program } } });
   }
 }

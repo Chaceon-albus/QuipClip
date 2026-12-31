@@ -439,6 +439,10 @@ pub fn run() {
             commands::mcp::set_mcp_enabled,
             commands::mcp::rotate_mcp_token,
             commands::mcp::read_mcp_token,
+            commands::mcp::read_mcp_pairing,
+            commands::mcp::refresh_mcp_code,
+            commands::mcp::revoke_mcp_connection,
+            commands::mcp::mcp_bridge_command,
             commands::mcp::take_mcp_read,
             commands::mcp::answer_mcp_read
         ])
@@ -1587,12 +1591,17 @@ mod tests {
     ];
 
     /// The commands that the page of the AI window calls: the status, the switch and the token of
-    /// the MCP service, and its own close. Only this window can give a program access to QuipClip.
+    /// the MCP service, the code and the clients of its pairing, the program that a client starts
+    /// to pair, and its own close. Only this window can give a program access to QuipClip.
     const AI_WINDOW_COMMANDS: &[&str] = &[
         "read_mcp_status",
         "set_mcp_enabled",
         "rotate_mcp_token",
         "read_mcp_token",
+        "read_mcp_pairing",
+        "refresh_mcp_code",
+        "revoke_mcp_connection",
+        "mcp_bridge_command",
         "close_ai_window",
     ];
 
@@ -1674,7 +1683,8 @@ mod tests {
             assert!(!SETTINGS_WINDOW_COMMANDS.contains(command), "{command}");
         }
         // The commands of the AI window belong to it alone, but for the status, which the main
-        // window has too. No other window can turn the MCP service on or read its token.
+        // window has too. No other window can turn the MCP service on, read its token or its code, or
+        // end the access of a client.
         for command in AI_WINDOW_COMMANDS {
             let shared = *command == "read_mcp_status";
             assert_eq!(MAIN_WINDOW_COMMANDS.contains(command), shared, "{command}");

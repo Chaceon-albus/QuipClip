@@ -139,6 +139,7 @@ document summarizes them and shows how the parts fit together.
 | [`114-fix-the-chunk-warning-threshold.md`](../.agents/decisions/114-fix-the-chunk-warning-threshold.md)                                                                 | A fixed Vite warning threshold of 4096 kB                                                  |
 | [`115-connect-ai-tools-to-the-running-editor.md`](../.agents/decisions/115-connect-ai-tools-to-the-running-editor.md)                                                   | An AI window controls the local MCP server in the running editor                           |
 | [`116-give-an-mcp-client-read-access-to-one-project.md`](../.agents/decisions/116-give-an-mcp-client-read-access-to-one-project.md)                                     | An MCP client reads one project from the main window                                       |
+| [`117-pair-an-ai-client-with-one-editor.md`](../.agents/decisions/117-pair-an-ai-client-with-one-editor.md)                                                             | A local bridge pairs an AI client with one or more editors                                 |
 
 ## Shape
 
@@ -197,6 +198,15 @@ assigns a free port and QuipClip generates a new bearer token.
 Only the AI window can read this token. The main window reads the status.
 Closing the AI window leaves the server running until the user stops it
 or exits QuipClip.
+
+The same executable can run as an MCP bridge over stdio (ADR 117).
+The client starts it with `--mcp-stdio`, even when no editor is open.
+`connect` uses a one-time code from the AI window to select an instance.
+The bridge and the editor keep a local channel open and a separate token
+in memory for each connection. The bridge uses the connection ID in a
+tool call to select the editor and the bearer token for its HTTP request.
+Closing the channel revokes that token. A direct HTTP client can still
+use the server address and token from the AI window.
 
 The service in `src-tauri/src/mcp/` asks the main window for the ID of
 the current project when it starts (ADR 116). It keeps this ID until it

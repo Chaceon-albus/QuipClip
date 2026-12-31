@@ -157,6 +157,22 @@ describe("Backend command parity", () => {
     expect(readRustRegisteredCommands()).toEqual(expect.arrayContaining(commands));
   });
 
+  it("names the four commands of the pairing of AI clients (ADR 117)", () => {
+    const commands = [
+      BACKEND_COMMANDS.READ_MCP_PAIRING,
+      BACKEND_COMMANDS.REFRESH_MCP_CODE,
+      BACKEND_COMMANDS.REVOKE_MCP_CONNECTION,
+      BACKEND_COMMANDS.MCP_BRIDGE_COMMAND,
+    ];
+    expect(commands).toEqual([
+      "read_mcp_pairing",
+      "refresh_mcp_code",
+      "revoke_mcp_connection",
+      "mcp_bridge_command",
+    ]);
+    expect(readRustRegisteredCommands()).toEqual(expect.arrayContaining(commands));
+  });
+
   it("names the two commands of a read of the MCP server (ADR 116)", () => {
     const commands = [BACKEND_COMMANDS.TAKE_MCP_READ, BACKEND_COMMANDS.ANSWER_MCP_READ];
     expect(commands).toEqual(["take_mcp_read", "answer_mcp_read"]);

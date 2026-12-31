@@ -1,20 +1,15 @@
-import { useId, type ReactNode } from "react";
+import { useEffect, useId, useRef } from "react";
 import { useTranslation } from "react-i18next";
-import { Check, Copy, RefreshCw, TriangleAlert } from "lucide-react";
+import { TriangleAlert } from "lucide-react";
 import { DiagnosticDetails } from "@/components/common/DiagnosticDetails";
 import { Notice } from "@/components/common/Notice";
-import { Button } from "@/components/ui/button";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { isMcpClientId, MCP_CLIENT_IDS } from "@/features/mcp/clientConfig";
+import type { McpPairingState } from "@/features/mcp/pairingMonitor";
 import type { McpStatusView } from "@/features/mcp/statusMonitor";
 import { cn } from "@/lib/utils";
+import { AiHttpSection } from "./AiHttpSection";
+import { AiPairingSection } from "./AiPairingSection";
+import { AiSetupSection } from "./AiSetupSection";
 import {
   isAiCopyLocked,
   type AiWindowController,
@@ -23,8 +18,6 @@ import {
 import {
   presentAiProblem,
   presentAiStatus,
-  presentClientLocation,
-  type AiMessage,
   type AiStatusTone,
 } from "./aiWindowPresenter";
 
@@ -35,58 +28,68 @@ const STATUS_DOT_CLASSES: Readonly<Record<AiStatusTone, string>> = {
   error: "bg-destructive",
 };
 
-/** The dots in the place of the token. Their number says nothing about its length. */
-const TOKEN_MASK = "•".repeat(12);
-
-/** The fade of a locked copy button. It starts late, so a copy that ends at once shows no flicker. */
-const COPY_LOCK_CLASSES =
-  "aria-disabled:opacity-50 aria-disabled:delay-150 motion-reduce:duration-0";
-
 export interface AiWindowViewProps {
   readonly view: McpStatusView;
+  readonly pairing: McpPairingState;
   readonly state: AiWindowState;
   readonly actions: Pick<
     AiWindowController,
-    "setEnabled" | "rotateToken" | "copy" | "setClient"
+    | "setEnabled"
+    | "rotateToken"
+    | "copy"
+    | "copyPrompt"
+    | "copySetup"
+    | "refreshCode"
+    | "disconnect"
+    | "setClient"
   >;
 }
 
 /**
- * The content of the AI window: the switch with the status, the problem of the last action, and the
- * rows for an AI tool while the server runs. The page has no token to show, so dots stand in its
- * place.
+ * The content of the AI window: the switch with the status, the problem of the last action, the
+ * pairing code with the paired clients, and the sections for the setup and for direct HTTP. The
+ * code and direct HTTP show only while the server runs.
  *
  * The switch and Regenerate stay enabled while an action runs, because a disabled control loses the
  * keyboard focus. The controller ignores a second press. They also stay enabled during a copy, so the
  * user can end the access at once.
  *
- * The copy buttons and the list of the AI tools are locked during a copy and while the server changes
- * (`isAiCopyLocked`). A copy button then carries `aria-disabled` and not `disabled`, because it has
- * the focus after its own press.
+ * The buttons that need the code or the token, and the menus of the AI tools, are locked during a copy
+ * and while the server changes (`isAiCopyLocked`).
  */
-export function AiWindowView({ view, state, actions }: AiWindowViewProps) {
+export function AiWindowView({ view, pairing, state, actions }: AiWindowViewProps) {
   const { t } = useTranslation();
   const translate = t as (key: string, options?: Record<string, string>) => string;
-  const message = ({ key, values }: AiMessage) => translate(key, values);
   const switchId = useId();
   const statusId = useId();
   const privacyId = useId();
-  const clientId = useId();
-  const locationId = useId();
+  const problemRef = useRef<HTMLDivElement>(null);
 
   const { status } = view;
-  const { action, client, copied } = state;
+  const { action, copied, pairingDone } = state;
   const isRunning = status?.running === true;
   const isLocked = isAiCopyLocked(view, state);
   const isOn =
     action === "enabling" ? true : action === "disabling" ? false : isRunning;
   const line = presentAiStatus(view, action, state.hasNewToken);
-  const problem = presentAiProblem(view, state);
+  const problem = presentAiProblem(view, state, pairing.phase);
   // The text belongs to the error of the status. While the server runs, a problem is another one.
   const detail = problem !== null && !isRunning ? status?.detail : undefined;
 
-  const copyIcon = (isCopied: boolean) =>
-    isCopied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />;
+  // The button that failed can be far below the message in a small window.
+  const problemKey = problem?.key;
+  useEffect(() => {
+    if (problemKey !== undefined) {
+      problemRef.current?.scrollIntoView({ block: "nearest" });
+    }
+  }, [problemKey]);
+
+  const announcement =
+    copied !== null
+      ? t("common.diagnostic.copied")
+      : pairingDone === null
+        ? null
+        : t(`aiWindow.pairing.done.${pairingDone}`);
 
   return (
     // `relative` makes the page the containing block of its `sr-only` elements. Without it, such an
@@ -127,8 +130,8 @@ export function AiWindowView({ view, state, actions }: AiWindowViewProps) {
       </div>
 
       {problem !== null ? (
-        <Notice tone="destructive" role="alert" icon={TriangleAlert}>
-          {message(problem)}
+        <Notice ref={problemRef} tone="destructive" role="alert" icon={TriangleAlert}>
+          {translate(problem.key, problem.values)}
         </Notice>
       ) : null}
       {detail !== undefined ? (
@@ -140,154 +143,37 @@ export function AiWindowView({ view, state, actions }: AiWindowViewProps) {
       ) : null}
 
       {isRunning ? (
-        <div className="space-y-1.5">
-          <Row label={t("aiWindow.address")}>
-            <code className="min-w-0 flex-1 font-mono text-xs wrap-break-word select-text">
-              {status.url}
-            </code>
-            <Button
-              variant="outline"
-              size="sm"
-              aria-label={t("aiWindow.copyAddress")}
-              aria-disabled={isLocked || undefined}
-              className={COPY_LOCK_CLASSES}
-              onClick={() => {
-                void actions.copy("address");
-              }}
-            >
-              {copyIcon(copied === "address")}
-              {t("common.diagnostic.copy")}
-            </Button>
-          </Row>
-
-          <Row label={t("aiWindow.token")}>
-            <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
-              <span aria-hidden="true">{TOKEN_MASK}</span>
-              <span className="sr-only">{t("aiWindow.tokenHidden")}</span>
-            </span>
-            <Button
-              variant="outline"
-              size="sm"
-              aria-label={t("aiWindow.copyToken")}
-              aria-disabled={isLocked || undefined}
-              className={COPY_LOCK_CLASSES}
-              onClick={() => {
-                void actions.copy("token");
-              }}
-            >
-              {copyIcon(copied === "token")}
-              {t("common.diagnostic.copy")}
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              aria-label={t("aiWindow.regenerateToken")}
-              aria-busy={action === "rotating"}
-              onClick={() => {
-                void actions.rotateToken();
-              }}
-            >
-              <RefreshCw
-                aria-hidden="true"
-                className={cn(action === "rotating" && "motion-safe:animate-spin")}
-              />
-              {t("aiWindow.regenerate")}
-            </Button>
-          </Row>
-
-          <Row label={t("aiWindow.client")} htmlFor={clientId}>
-            <Select
-              value={client}
-              disabled={isLocked}
-              onValueChange={(value) => {
-                if (isMcpClientId(value)) {
-                  actions.setClient(value);
-                }
-              }}
-            >
-              <SelectTrigger
-                id={clientId}
-                size="sm"
-                aria-describedby={locationId}
-                className="min-w-max flex-1 transition-[color,background-color,border-color,opacity] disabled:delay-150 motion-reduce:duration-0"
-              >
-                <SelectValue>{t(`aiWindow.clients.${client}`)}</SelectValue>
-              </SelectTrigger>
-              <SelectContent position="popper">
-                {MCP_CLIENT_IDS.map((id) => (
-                  <SelectItem key={id} value={id}>
-                    {t(`aiWindow.clients.${id}`)}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <Button
-              size="sm"
-              aria-disabled={isLocked || undefined}
-              className={COPY_LOCK_CLASSES}
-              onClick={() => {
-                void actions.copy("config");
-              }}
-            >
-              {copyIcon(copied === "config")}
-              {t("aiWindow.copyConfig")}
-            </Button>
-          </Row>
-
-          <p
-            id={locationId}
-            className="text-xs wrap-break-word text-muted-foreground select-text"
-          >
-            {message(presentClientLocation(client))}
-          </p>
-        </div>
+        <AiPairingSection
+          pairing={pairing}
+          isLocked={isLocked}
+          isPromptCopied={copied === "prompt"}
+          actions={actions}
+        />
       ) : (
         <p className="text-xs text-muted-foreground">{t("aiWindow.hint")}</p>
       )}
 
+      <div className="space-y-2">
+        <AiSetupSection state={state} isLocked={isLocked} actions={actions} />
+        {isRunning ? (
+          <AiHttpSection
+            url={status.url}
+            state={state}
+            isLocked={isLocked}
+            isPreferred={pairing.phase === "unavailable"}
+            actions={actions}
+          />
+        ) : null}
+      </div>
+
       <Notice tone="warning" icon={TriangleAlert}>
-        <div className="space-y-1">
-          {isRunning ? <p>{t("aiWindow.warning.token")}</p> : null}
-          <p id={privacyId}>{t("aiWindow.warning.privacy")}</p>
-        </div>
+        <p id={privacyId}>{t("aiWindow.warning.privacy")}</p>
       </Notice>
 
       {/* The region exists before its text changes, so a screen reader speaks the change. */}
       <span className="sr-only" aria-live="polite" aria-atomic="true">
-        {copied === null ? null : t("common.diagnostic.copied")}
+        {announcement}
       </span>
     </main>
-  );
-}
-
-/**
- * One row: a label of a fixed width, a value and its buttons. In a window that is narrower than the
- * initial one, the label is above the others. A button that does not fit goes to the next line, so no
- * value is cut.
- */
-function Row({
-  label,
-  htmlFor,
-  children,
-}: {
-  label: string;
-  /** The control that the label names, or undefined when the row shows a text. */
-  htmlFor?: string;
-  children: ReactNode;
-}) {
-  const className = "w-24 shrink-0 text-xs text-muted-foreground";
-  return (
-    <div className="flex items-center gap-2 max-[420px]:flex-col max-[420px]:items-stretch max-[420px]:gap-1">
-      {htmlFor === undefined ? (
-        <span className={className}>{label}</span>
-      ) : (
-        <label htmlFor={htmlFor} className={className}>
-          {label}
-        </label>
-      )}
-      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 max-[420px]:flex-none">
-        {children}
-      </div>
-    </div>
   );
 }

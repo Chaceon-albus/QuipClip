@@ -17,18 +17,28 @@
 //! when the main window names none. A rotation keeps that project. Another project needs another
 //! start.
 //!
+//! A client can also pair with a code that the user gives it (`pairing`). It then gets a token of its
+//! own, with the same rights and for the same project. Each stop and each rotation ends the tokens of
+//! the paired clients too.
+//!
 //! # The parts
 //!
 //! - `service`: the start, the stop, the rotation and the status.
 //! - `http`: the server, its limits and the checks of a request.
 //! - `access`: the token, and the end of what it opens.
+//! - `pairing`: the code for one client, and the clients that paired.
+//! - `local`: the stream between two processes of one user, on which a client pairs.
+//! - `bridge`: the program that an AI client starts, which pairs and passes the calls on.
 //! - `tools`: what a client can call.
 //! - `project`: the reads of the project, which the page of the main window takes and answers.
 //!
 //! The commands for the windows are in `commands::mcp`.
 
 mod access;
+pub mod bridge;
 mod http;
+mod local;
+mod pairing;
 mod project;
 mod service;
 mod tools;
@@ -36,5 +46,6 @@ mod tools;
 #[cfg(test)]
 mod tests;
 
+pub use pairing::PairingView;
 pub(crate) use project::ProjectRequests;
 pub use service::{McpError, McpErrorCode, McpService, McpStatus};

@@ -6,7 +6,9 @@
 //! # The checks of a request
 //!
 //! 1. [`admit`] reads the token. It covers each path and each method, so nothing answers a request
-//!    without the token. The service has no MCP sessions, so no session id can replace the token.
+//!    without a token. The service has no MCP sessions, so no session id can replace the token. The
+//!    token is the one of the service or the one of a client that paired (`pairing`), and the request
+//!    then belongs to exactly that [`Access`]: its end closes the connection with no answer.
 //! 2. [`admit`] compares the one `Host` with the exact address of the service, which stops a DNS
 //!    rebinding. It refuses each request with an `Origin`, because no web page may use the service,
 //!    and each target that has an address of its own.
@@ -22,6 +24,7 @@
 //! longer than that.
 
 use super::access::Access;
+use super::pairing::Pairing;
 use super::project::ProjectGrant;
 use super::tools::QuipClipTools;
 use axum::body::{to_bytes, Body};
@@ -30,8 +33,10 @@ use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::Router;
+use axum::routing::any;
+use axum::{Extension, Router};
 use hyper::server::conn::http1;
+use hyper::service::Service as _;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -41,7 +46,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
 /// The one path of the service.
@@ -83,16 +88,23 @@ impl Limits {
 }
 
 /// Answers the connections of `listener` until `access` ends, or until the listener fails for good.
-/// Each connection is closed when this returns, also one with a request that is under way. The tools
-/// read `project` alone.
+/// Each connection is closed when this returns, also one with a request that is under way. The
+/// clients of `pairing` come in with their own tokens. The tools read `project` alone.
 pub(super) async fn serve(
     listener: Arc<TcpListener>,
     address: SocketAddr,
     access: Arc<Access>,
+    pairing: Option<Arc<Pairing>>,
     project: ProjectGrant,
     limits: Limits,
 ) {
-    let router = router(address, &access, project, limits);
+    let gate = Gate {
+        access: Arc::clone(&access),
+        pairing,
+        authority: address.to_string().into(),
+        body_time: limits.body_time,
+    };
+    let router = router(gate, project);
     let mut connections = JoinSet::new();
     tokio::select! {
         // The end comes first, so an access that ended takes no other connection.
@@ -134,7 +146,7 @@ async fn accept_connections(
 }
 
 /// True when a client went away before the server took its connection. The listener is fine then.
-fn is_failure_of_the_client(error: &io::Error) -> bool {
+pub(super) fn is_failure_of_the_client(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::ConnectionAborted
@@ -143,13 +155,32 @@ fn is_failure_of_the_client(error: &io::Error) -> bool {
     )
 }
 
-/// Answers the one request of a connection, and keeps `slot` until the connection is closed.
+/// Where [`admit`] puts the access of the one request of a connection.
+type Admitted = Arc<watch::Sender<Option<Arc<Access>>>>;
+
+/// Waits for the end of the access that [`admit`] found. It waits forever while there is none.
+async fn end_of_admitted(mut admitted: watch::Receiver<Option<Arc<Access>>>) {
+    let access = match admitted.wait_for(Option::is_some).await {
+        Ok(access) => access.clone(),
+        Err(_) => None,
+    };
+    match access {
+        Some(access) => access.ended().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Answers the one request of a connection, and keeps `slot` until the connection is closed. The end
+/// of the access of the request closes the connection at once, also while an answer is on its way.
 async fn serve_connection(
     stream: TcpStream,
     router: Router,
     limits: Limits,
     slot: OwnedSemaphorePermit,
 ) {
+    let (admitted, access) = watch::channel(None);
+    let admitted: Admitted = Arc::new(admitted);
+    let router = router.layer(Extension(admitted));
     let connection = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(limits.head_time)
@@ -158,7 +189,11 @@ async fn serve_connection(
         .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router));
     // An error is a client that went away or that sent no valid HTTP, and nobody can repair it here.
     // The text of such an error can quote the request, so it does not go to the log.
-    let _ = tokio::time::timeout(limits.connection_time, connection).await;
+    tokio::select! {
+        biased;
+        () = end_of_admitted(access) => {}
+        _ = tokio::time::timeout(limits.connection_time, connection) => {}
+    }
     drop(slot);
 }
 
@@ -166,57 +201,80 @@ async fn serve_connection(
 #[derive(Clone)]
 struct Gate {
     access: Arc<Access>,
+    /// The clients that paired. It is `None` when this computer gave no place to pair.
+    pairing: Option<Arc<Pairing>>,
     /// The address of the service, as `Host` must give it.
     authority: Arc<str>,
     body_time: Duration,
 }
 
+impl Gate {
+    /// The one access that `token` opens now.
+    fn access_of(&self, token: &[u8]) -> Option<Arc<Access>> {
+        if self.access.admits(token) {
+            return Some(Arc::clone(&self.access));
+        }
+        self.pairing.as_ref()?.access_of(token)
+    }
+}
+
 /// The routes of the service, behind [`admit`]. The fallback comes before the layer, so an unknown
-/// path needs the token too.
-fn router(
-    address: SocketAddr,
-    access: &Arc<Access>,
-    project: ProjectGrant,
-    limits: Limits,
-) -> Router {
-    let tools_access = Arc::clone(access);
-    let transport = StreamableHttpService::new(
-        move || {
-            Ok(QuipClipTools::new(
-                Arc::clone(&tools_access),
-                project.clone(),
-            ))
-        },
-        Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default()
-            .with_legacy_session_mode(false)
-            .with_json_response(true)
-            .with_allowed_hosts([address.to_string()])
-            // The list of allowed origins stays empty, so this refuses each request with an origin.
-            .enforce_origin_validation()
-            .with_cancellation_token(access.end_signal()),
-    );
-    let gate = Gate {
-        access: Arc::clone(access),
-        authority: address.to_string().into(),
-        body_time: limits.body_time,
+/// path needs a token too.
+fn router(gate: Gate, project: ProjectGrant) -> Router {
+    let authority = Arc::clone(&gate.authority);
+    let tools = move |Extension(access): Extension<Arc<Access>>, request: Request| {
+        answer(Arc::clone(&authority), project.clone(), access, request)
     };
     Router::new()
-        .route_service(PATH, transport)
+        .route(PATH, any(tools))
         .fallback(|| async { StatusCode::NOT_FOUND })
         .layer(middleware::from_fn_with_state(gate, admit))
 }
 
-/// Lets a request with the token and the exact address through, with its whole body in memory.
-async fn admit(State(gate): State<Gate>, request: Request, next: Next) -> Response {
+/// Gives `request` to the MCP transport, with tools that hold the access of this request and no
+/// other one. The transport keeps nothing between two requests, so each request has its own.
+async fn answer(
+    authority: Arc<str>,
+    project: ProjectGrant,
+    access: Arc<Access>,
+    request: Request,
+) -> Response {
+    let end = access.end_signal();
+    let transport = StreamableHttpService::new(
+        move || Ok(QuipClipTools::new(Arc::clone(&access), project.clone())),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true)
+            .with_allowed_hosts([authority.to_string()])
+            // The list of allowed origins stays empty, so this refuses each request with an origin.
+            .enforce_origin_validation()
+            .with_cancellation_token(end),
+    );
+    // The transport puts each failure into its response, so its error type has no value.
+    let Ok(response) = TowerToHyperService::new(transport).call(request).await;
+    response.into_response()
+}
+
+/// Lets a request with a token and the exact address through, with its whole body in memory. The
+/// request takes the access of its token along, and the connection ends with that access.
+async fn admit(
+    State(gate): State<Gate>,
+    Extension(admitted): Extension<Admitted>,
+    request: Request,
+    next: Next,
+) -> Response {
     let (mut parts, body) = request.into_parts();
-    if !bearer_token(&parts.headers).is_some_and(|token| gate.access.admits(token)) {
+    let access = bearer_token(&parts.headers).and_then(|token| gate.access_of(token));
+    let Some(access) = access else {
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],
         )
             .into_response();
-    }
+    };
+    admitted.send_replace(Some(Arc::clone(&access)));
+    parts.extensions.insert(access);
     if !names_only_the_service(&parts, &gate.authority) {
         return StatusCode::FORBIDDEN.into_response();
     }

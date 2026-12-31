@@ -1,0 +1,161 @@
+/** The parts that the sections of the AI window share. */
+
+import type { ComponentProps, ReactNode } from "react";
+import { useTranslation } from "react-i18next";
+import { Check, ChevronRight, Copy } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  isMcpClientId,
+  MCP_CLIENT_IDS,
+  type McpClientId,
+} from "@/features/mcp/clientConfig";
+import { cn } from "@/lib/utils";
+
+/** The fade of a locked button. It starts late, so a copy that ends at once shows no flicker. */
+const COPY_LOCK_CLASSES =
+  "aria-disabled:opacity-50 aria-disabled:delay-150 motion-reduce:duration-0";
+
+/**
+ * A button that waits while a copy runs or the server changes. It then carries `aria-disabled` and not
+ * `disabled`, because it has the focus after its own press. The controller ignores a press.
+ */
+export function LockableButton({
+  isLocked,
+  className,
+  ...props
+}: ComponentProps<typeof Button> & { isLocked: boolean }) {
+  return (
+    <Button
+      {...props}
+      aria-disabled={isLocked || undefined}
+      className={cn(COPY_LOCK_CLASSES, className)}
+    />
+  );
+}
+
+/** A button whose icon is a check mark for a short time after its copy worked. */
+export function CopyButton({
+  isCopied,
+  children,
+  ...props
+}: ComponentProps<typeof LockableButton> & { isCopied: boolean }) {
+  return (
+    <LockableButton {...props}>
+      {isCopied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+      {children}
+    </LockableButton>
+  );
+}
+
+/**
+ * The menu of the AI tools. Both sections that have one show the same tool, because the user connects
+ * one tool at a time.
+ */
+export function ClientSelect({
+  id,
+  describedBy,
+  client,
+  isLocked,
+  onSelect,
+}: {
+  id: string;
+  describedBy: string;
+  client: McpClientId;
+  isLocked: boolean;
+  onSelect: (client: McpClientId) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <Select
+      value={client}
+      disabled={isLocked}
+      onValueChange={(value) => {
+        if (isMcpClientId(value)) {
+          onSelect(value);
+        }
+      }}
+    >
+      <SelectTrigger
+        id={id}
+        size="sm"
+        aria-describedby={describedBy}
+        className="min-w-max flex-1 transition-[color,background-color,border-color,opacity] disabled:delay-150 motion-reduce:duration-0"
+      >
+        <SelectValue>{t(`aiWindow.clients.${client}`)}</SelectValue>
+      </SelectTrigger>
+      <SelectContent position="popper">
+        {MCP_CLIENT_IDS.map((item) => (
+          <SelectItem key={item} value={item}>
+            {t(`aiWindow.clients.${item}`)}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
+
+/**
+ * A section behind its title. It starts closed, and the user opens and closes it. A change of `open`
+ * also does, but another render with the same `open` leaves it as the user set it.
+ */
+export function Disclosure({
+  title,
+  open = false,
+  children,
+}: {
+  title: string;
+  open?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <details open={open} className="group text-xs">
+      <summary className="flex w-fit list-none items-center gap-1 rounded-sm text-muted-foreground focus-ring outline-none select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
+        <ChevronRight
+          aria-hidden="true"
+          className="size-3.5 transition-transform group-open:rotate-90 motion-reduce:transition-none"
+        />
+        {title}
+      </summary>
+      <div className="mt-2 space-y-1.5">{children}</div>
+    </details>
+  );
+}
+
+/**
+ * One row: a label of a fixed width, a value and its buttons. In a window that is narrower than the
+ * initial one, the label is above the others. A button that does not fit goes to the next line, so no
+ * value is cut.
+ */
+export function Row({
+  label,
+  htmlFor,
+  children,
+}: {
+  label: string;
+  /** The control that the label names, or undefined when the row shows a text. */
+  htmlFor?: string;
+  children: ReactNode;
+}) {
+  const className = "w-24 shrink-0 text-xs text-muted-foreground";
+  return (
+    <div className="flex items-center gap-2 max-[420px]:flex-col max-[420px]:items-stretch max-[420px]:gap-1">
+      {htmlFor === undefined ? (
+        <span className={className}>{label}</span>
+      ) : (
+        <label htmlFor={htmlFor} className={className}>
+          {label}
+        </label>
+      )}
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 max-[420px]:flex-none">
+        {children}
+      </div>
+    </div>
+  );
+}

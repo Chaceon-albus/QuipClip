@@ -1,6 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { MCP_PAIRING_OFF, type McpPairingState } from "@/features/mcp/pairingMonitor";
 import type { McpStatusView } from "@/features/mcp/statusMonitor";
 import type { McpStatus } from "@/features/mcp/types";
 import { en, initI18n, zhCN } from "@/i18n";
@@ -25,13 +26,30 @@ const actions = {
   setEnabled: () => Promise.resolve(),
   rotateToken: () => Promise.resolve(),
   copy: () => Promise.resolve(),
+  copyPrompt: () => Promise.resolve(),
+  copySetup: () => Promise.resolve(),
+  refreshCode: () => Promise.resolve(),
+  disconnect: () => Promise.resolve(),
   setClient: () => {},
 };
 
-function render(view: McpStatusView, change: Partial<AiWindowState> = {}): string {
+const CODE = "QC-K7MX-8256-3941";
+const PAIRING: McpPairingState = {
+  ...MCP_PAIRING_OFF,
+  phase: "ready",
+  code: CODE,
+  remainingMs: 90_000,
+};
+
+function render(
+  view: McpStatusView,
+  change: Partial<AiWindowState> = {},
+  pairing: McpPairingState = PAIRING,
+): string {
   return renderToStaticMarkup(
     createElement(AiWindowView, {
       view,
+      pairing,
       state: { ...INITIAL_AI_WINDOW_STATE, ...change },
       actions,
     }),
@@ -155,8 +173,8 @@ describe("AiWindowView", () => {
     expect(/<button[^>]*role="combobox"[^>]*>/.exec(markup)?.[0]).toContain(
       "min-w-max",
     );
-    // Each of the three rows puts its label above its value in a narrow window.
-    expect(markup.match(/max-\[420px\]:flex-col/g)).toHaveLength(3);
+    // The row of the setup and the three rows of HTTP put the label above the value in a narrow window.
+    expect(markup.match(/max-\[420px\]:flex-col/g)).toHaveLength(4);
   });
 
   it("has no switch to press before the status is there", () => {
@@ -197,7 +215,7 @@ describe("AiWindowView", () => {
       });
       expect(markup).toContain('role="alert"');
       expect(markup).toContain(catalog.aiWindow.error.projectUnavailable);
-      expect(markup).not.toContain("<details");
+      expect(markup).not.toContain(catalog.settings.speech.details.show);
     }
   });
 
@@ -245,7 +263,7 @@ describe("AiWindowView", () => {
       render(OFF),
       render(ON, { copyFailure: "clipboard" }),
     ]) {
-      expect(markup).not.toContain("<details");
+      expect(markup).not.toContain(en.settings.speech.details.show);
       expect(markup).not.toContain(detail);
     }
   });
@@ -263,6 +281,226 @@ describe("AiWindowView", () => {
     expect(markup).toContain(zhCN.aiWindow.warning.privacy);
     expect(markup).not.toContain(en.aiWindow.enable);
     await showLanguage("en");
+  });
+});
+
+describe("the pairing", () => {
+  const CONNECTIONS = [
+    {
+      id: "00112233445566778899aabb1a2b3c4d",
+      client: "Codex",
+      connectedAtMs: 1_798_600_000_000,
+    },
+    {
+      id: "00112233445566778899aabb5e6f7a8b",
+      client: "",
+      connectedAtMs: 1_798_600_000_000,
+    },
+  ];
+
+  /** The tag of each button that ends the access of a client, in order. */
+  const disconnectTagsOf = (markup: string, text: string) =>
+    [...markup.matchAll(/<button([^>]*)>([^<]*)<\/button>/g)]
+      .filter(([, , content]) => content === text)
+      .map(([, tag]) => tag ?? "");
+
+  /** The content of each element that describes the button with `tag`, in order. */
+  const descriptionsOf = (markup: string, tag: string) =>
+    (/aria-describedby="([^"]*)"/.exec(tag)?.[1] ?? "").split(" ").map((id) => {
+      const start = markup.indexOf(` id="${id}"`);
+      return markup.slice(markup.indexOf(">", start) + 1, markup.indexOf("</", start));
+    });
+
+  it("shows the code with its time and its rules only while the server runs", () => {
+    const markup = render(ON);
+    const { copyPrompt, rules } = en.aiWindow.pairing;
+    for (const text of [CODE, "Expires in 1:30", copyPrompt, rules]) {
+      expect(markup).toContain(text);
+      expect(render(OFF)).not.toContain(text);
+    }
+    // A live region would speak the time each second.
+    const live = markup.slice(markup.indexOf("aria-live"));
+    expect(live).not.toContain("1:30");
+    expect(markup.match(/aria-live/g)).toHaveLength(1);
+  });
+
+  it("keeps both ways to a new code after the end of the old one", () => {
+    const markup = render(ON, {}, { ...PAIRING, code: null, remainingMs: 0 });
+    const { copyPrompt, ended, refresh } = en.aiWindow.pairing;
+    for (const text of [copyPrompt, ended, refresh]) {
+      expect(markup).toContain(text);
+    }
+    expect(markup).not.toContain(CODE);
+    expect(markup).not.toContain('aria-disabled="true"');
+  });
+
+  it("names each client as an isolated text that nobody verified", () => {
+    const markup = render(ON, {}, { ...PAIRING, connections: CONNECTIONS });
+    const { access, disconnect, none, unnamed, unverified } = en.aiWindow.connections;
+    expect(markup).toMatch(/<bdi[^>]*>Codex<\/bdi>/);
+    expect(markup).toContain(`>${unnamed}</bdi>`);
+    expect(markup).toContain(unverified);
+    expect(markup.split(access.split("{{")[0] ?? "")).toHaveLength(3);
+    expect(markup.split(`>${disconnect}</button>`)).toHaveLength(3);
+    expect(markup).not.toContain(none);
+
+    const empty = render(ON);
+    expect(empty).toContain(none);
+    expect(empty).not.toContain(unverified);
+  });
+
+  it("tells two clients with the same name and time apart by the end of the id", () => {
+    // The second name tries to look like the id of the first client.
+    const names = ["Codex", "Codex ID ending in 1a2b3c4d"];
+    const connections = CONNECTIONS.map((connection, index) => ({
+      ...connection,
+      client: names[index] ?? "",
+    }));
+    const markup = render(ON, {}, { ...PAIRING, connections });
+    const descriptions = disconnectTagsOf(
+      markup,
+      en.aiWindow.connections.disconnect,
+    ).map((tag) => descriptionsOf(markup, tag));
+    expect(descriptions.map(([id]) => id)).toEqual([
+      "ID ending in 1a2b3c4d",
+      "ID ending in 5e6f7a8b",
+    ]);
+    // The complete id does not show.
+    expect(markup).not.toContain(CONNECTIONS[0].id);
+  });
+
+  it("keeps a client in the list during its end, with a button that waits", async () => {
+    for (const [language, catalog] of [
+      ["zh-CN", zhCN],
+      ["en", en],
+    ] as const) {
+      await showLanguage(language);
+      const { disconnect, disconnecting, none } = catalog.aiWindow.connections;
+      const [first] = CONNECTIONS;
+      const markup = render(
+        ON,
+        {},
+        { ...PAIRING, connections: [first], disconnecting: [first.id] },
+      );
+      expect(markup).toContain(">Codex</bdi>");
+      expect(markup).not.toContain(none);
+      expect(disconnectTagsOf(markup, disconnect)).toHaveLength(0);
+      const [tag] = disconnectTagsOf(markup, disconnecting);
+      expect(tag).toContain('aria-disabled="true"');
+      expect(tag).toContain('aria-busy="true"');
+      // `disabled` would drop the focus.
+      expect(tag).not.toContain(' disabled=""');
+    }
+  });
+
+  it("names the client that can still have access, also beside the result of a copy", () => {
+    const failedDisconnects = [CONNECTIONS[0].id];
+    const text = en.aiWindow.failure.disconnect.replace("{{id}}", "1a2b3c4d");
+    for (const [change, pairing] of [
+      [{ copied: "prompt" }, { ...PAIRING, connections: CONNECTIONS }],
+      [{ copyFailure: "clipboard" }, { ...PAIRING, connections: CONNECTIONS }],
+      [{}, { ...MCP_PAIRING_OFF, phase: "unavailable" }],
+    ] as const) {
+      const markup = render(ON, change, { ...pairing, failedDisconnects });
+      expect(markup.split(text)).toHaveLength(2);
+      expect(markup).toContain('role="alert"');
+    }
+  });
+
+  it("shows a failure in the row of its client", () => {
+    const markup = render(
+      ON,
+      {},
+      {
+        ...PAIRING,
+        connections: CONNECTIONS,
+        failedDisconnects: [CONNECTIONS[1].id],
+      },
+    );
+    const rows = [...markup.matchAll(/<li.*?<\/li>/gs)]
+      .map(([row]) => row)
+      .filter((row) => row.includes("</bdi>"));
+    expect(rows.map((row) => row.includes('role="alert"'))).toEqual([false, true]);
+    expect(rows[1]).toContain(
+      en.aiWindow.failure.disconnect.replace("{{id}}", "5e6f7a8b"),
+    );
+  });
+
+  it("describes the copy of the prompt with the rules of the code", () => {
+    const { copyPrompt, rules } = en.aiWindow.pairing;
+    const markup = render(ON);
+    const start = markup.lastIndexOf(
+      "<button",
+      markup.indexOf(`${copyPrompt}</button>`),
+    );
+    const tag = markup.slice(start, markup.indexOf(">", start));
+    expect(descriptionsOf(markup, tag)).toEqual([rules]);
+  });
+
+  it("uses one name for the code and the clients, and tells each rule, in both languages", () => {
+    for (const [{ aiWindow }, texts, parts, oldName] of [
+      [
+        en,
+        ["Pairing code", "Paired clients", "No paired clients yet."],
+        ["previous one stops working", "once", "two minutes", "read-only", "trust"],
+        /connection code/i,
+      ],
+      [
+        zhCN,
+        ["配对码", "已配对的客户端", "尚无已配对的客户端。"],
+        ["之前的配对码随即失效", "一次", "两分钟", "只读", "信任"],
+        /连接码/,
+      ],
+    ] as const) {
+      const { connections, pairing } = aiWindow;
+      expect([pairing.title, connections.title, connections.none]).toEqual(texts);
+      for (const part of parts) {
+        expect(pairing.rules).toContain(part);
+      }
+      expect(JSON.stringify(aiWindow)).not.toMatch(oldName);
+    }
+    expect(en.aiWindow.pairing.copyPrompt).toBe("Copy connection prompt");
+    expect(zhCN.aiWindow.pairing.copyPrompt).toBe("复制连接提示词");
+    expect(en.aiWindow.setup.title).toBe("First-time setup");
+    expect(zhCN.aiWindow.setup.title).toBe("首次使用配置");
+  });
+
+  it("opens the direct connection when no client can pair", () => {
+    const { http, pairing } = en.aiWindow;
+    /** The tag of the section with the title of HTTP. */
+    const sectionOf = (markup: string) => {
+      const start = markup.lastIndexOf("<details", markup.indexOf(http.title));
+      return markup.slice(start, markup.indexOf(">", start));
+    };
+    expect(sectionOf(render(ON))).not.toContain("open");
+    const markup = render(ON, {}, { ...MCP_PAIRING_OFF, phase: "unavailable" });
+    expect(sectionOf(markup)).toContain(' open=""');
+    expect(markup).toContain(pairing.unavailable);
+    expect(markup).not.toContain(pairing.copyPrompt);
+    expect(markup).toContain(SERVER_URL);
+  });
+
+  it("offers the setup at each time, with its own failure", () => {
+    const { copyFailure, http, setup } = en.aiWindow;
+    for (const view of [OFF, ON]) {
+      expect(render(view)).toContain(setup.title);
+      expect(render(view)).toContain(setup.copy);
+    }
+    expect(render(OFF)).not.toContain(http.title);
+    expect(render(OFF, { setupFailure: "setupUnavailable" })).toContain(
+      copyFailure.setupUnavailable,
+    );
+  });
+
+  it("gives the AI tool the names of the protocol and the code, in both languages", () => {
+    for (const { aiWindow } of [en, zhCN]) {
+      for (const part of ["{{code}}", "connect", "connectionId", "get_project"]) {
+        expect(aiWindow.pairing.prompt).toContain(part);
+      }
+      expect(aiWindow.pairing.prompt).not.toMatch(/token|令牌|127\.0\.0\.1/i);
+    }
+    expect(en.aiWindow.warning.token).toContain("disconnects");
+    expect(zhCN.aiWindow.warning.token).toContain("断开");
   });
 });
 

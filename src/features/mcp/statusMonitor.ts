@@ -53,7 +53,7 @@ function delayAfter({ phase, status }: McpStatusView): number {
  * Calls `onAttention` when the window gets the focus and at each change of the visibility of the
  * page, until the returned function runs.
  */
-function subscribeToAttention(onAttention: () => void): () => void {
+export function subscribeToAttention(onAttention: () => void): () => void {
   if (typeof window === "undefined") {
     return () => {};
   }

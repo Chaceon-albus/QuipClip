@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MCP_CLIENT_IDS } from "@/features/mcp/clientConfig";
+import { MCP_PAIRING_OFF, type McpPairingState } from "@/features/mcp/pairingMonitor";
 import type { McpStatusView } from "@/features/mcp/statusMonitor";
 import { MCP_ERROR_CODES, type McpErrorCode } from "@/features/mcp/types";
 import { createI18nInstance } from "@/i18n";
@@ -9,10 +10,14 @@ import {
   type AiCopyFailure,
 } from "./aiWindowController";
 import {
+  formatCodeTime,
   isCloseKey,
   presentAiProblem,
   presentAiStatus,
   presentClientLocation,
+  presentCodeLine,
+  presentDisconnectProblem,
+  presentSetupProblem,
   type AiMessage,
   type CloseKeyEvent,
 } from "./aiWindowPresenter";
@@ -128,6 +133,53 @@ describe("presentAiProblem", () => {
     expect(presentAiProblem(off(), failed("rotating"))).toBeNull();
     expect(presentAiProblem(off(), copyFailed("clipboard"))).toBeNull();
   });
+
+  it("does not ask for another try when no client can pair", () => {
+    const state = copyFailed("codeUnavailable");
+    expect(presentAiProblem(on(), state)?.key).toBe(
+      "aiWindow.copyFailure.codeUnavailable",
+    );
+    expect(presentAiProblem(on(), state, "unavailable")).toBeNull();
+    const other = copyFailed("clipboard");
+    expect(presentAiProblem(on(), other, "unavailable")).not.toBeNull();
+  });
+});
+
+describe("the line of the pairing code", () => {
+  const READY: McpPairingState = {
+    ...MCP_PAIRING_OFF,
+    phase: "ready",
+    code: "QC-K7MX-8256-3941",
+    remainingMs: 64_200,
+  };
+
+  it("counts a started second", () => {
+    for (const [remainingMs, text] of [
+      [120_000, "2:00"],
+      [119_999, "2:00"],
+      [64_200, "1:05"],
+      [9_000, "0:09"],
+      [1, "0:01"],
+    ] as const) {
+      expect(formatCodeTime(remainingMs)).toBe(text);
+    }
+  });
+
+  it("tells a code, its end and the wait for one apart", () => {
+    expect(presentCodeLine(READY)).toEqual({
+      key: "aiWindow.pairing.expires",
+      values: { time: "1:05" },
+    });
+    const ended = { ...READY, code: null, remainingMs: 0 };
+    expect(presentCodeLine(ended).key).toBe("aiWindow.pairing.ended");
+    for (const waiting of [
+      { ...ended, isRefreshing: true },
+      { ...ended, phase: "loading" },
+      MCP_PAIRING_OFF,
+    ] as const) {
+      expect(presentCodeLine(waiting).key).toBe("aiWindow.pairing.loading");
+    }
+  });
 });
 
 describe("the messages of the AI window", () => {
@@ -143,6 +195,10 @@ describe("the messages of the AI window", () => {
       presentAiProblem(on(), copyFailed("tokenUnavailable")),
       presentAiProblem(on(), copyFailed("serverChanged")),
       presentAiProblem(on(), copyFailed("tokenChanged")),
+      presentAiProblem(on(), copyFailed("codeUnavailable")),
+      presentAiProblem(on(), copyFailed("codeChanged")),
+      presentDisconnectProblem("00112233445566778899aabbccddeeff"),
+      presentSetupProblem({ setupFailure: "setupUnavailable" }),
       ...MCP_CLIENT_IDS.map(presentClientLocation),
       ...[LOADING, UNREADABLE, off(), on(), on(true)].map((view) =>
         presentAiStatus(view, null),

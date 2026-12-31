@@ -12,6 +12,9 @@ const TOKEN_BYTES: usize = 32;
 /// rotation or at the end of the service. An access that ended never comes back, so a request, a
 /// connection or a tool that holds an old one can do nothing more with it.
 ///
+/// A paired client has an access of its own, which also ends with the one that it comes from
+/// (`pairing`).
+///
 /// This type has no `Debug`, so no log line can print the token by accident.
 pub(super) struct Access {
     token: String,
@@ -19,20 +22,35 @@ pub(super) struct Access {
     end: CancellationToken,
 }
 
+/// `BYTES` bytes from the random source of the system, in lowercase hexadecimal.
+pub(super) fn random_hex<const BYTES: usize>() -> Result<String, getrandom::Error> {
+    let mut bytes = [0_u8; BYTES];
+    getrandom::fill(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 impl Access {
     /// Makes an access with a new token from the random source of the system.
     pub(super) fn new() -> Result<Self, getrandom::Error> {
-        let mut secret = [0_u8; TOKEN_BYTES];
-        getrandom::fill(&mut secret)?;
-        let token: String = secret.iter().map(|byte| format!("{byte:02x}")).collect();
+        Self::ending_with(CancellationToken::new())
+    }
+
+    /// Makes an access with a token of its own that ends with `parent` at the latest. Its own end
+    /// does not cancel `parent`. When `parent` is cancelled already, the access has ended.
+    pub(super) fn within(parent: &CancellationToken) -> Result<Self, getrandom::Error> {
+        Self::ending_with(parent.child_token())
+    }
+
+    fn ending_with(end: CancellationToken) -> Result<Self, getrandom::Error> {
+        let token = random_hex::<TOKEN_BYTES>()?;
         Ok(Self {
             digest: Sha256::digest(token.as_bytes()).into(),
             token,
-            end: CancellationToken::new(),
+            end,
         })
     }
 
-    /// The token, for the AI window alone.
+    /// The token, for the AI window alone, or for the one client that paired.
     pub(super) fn token(&self) -> &str {
         &self.token
     }
@@ -113,5 +131,24 @@ mod tests {
         assert!(access.has_ended());
         assert!(signal.is_cancelled());
         assert!(!access.admits(token.as_bytes()));
+    }
+
+    #[test]
+    fn an_access_within_another_one_has_its_own_token_and_ends_with_it() {
+        let parent = Access::new().expect("the system gives random bytes");
+        let within = |parent: &Access| {
+            Access::within(&parent.end_signal()).expect("the system gives random bytes")
+        };
+        let (first, second) = (within(&parent), within(&parent));
+        for (access, other) in [(&parent, &first), (&first, &parent), (&first, &second)] {
+            assert!(!access.admits(other.token().as_bytes()));
+        }
+
+        first.end();
+        assert!(first.has_ended() && !second.has_ended() && !parent.has_ended());
+
+        parent.end();
+        assert!(!second.admits(second.token().as_bytes()));
+        assert!(within(&parent).has_ended());
     }
 }

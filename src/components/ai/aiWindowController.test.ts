@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import { createMcpPairingMonitor } from "@/features/mcp/pairingMonitor";
 import { createMcpStatusMonitor } from "@/features/mcp/statusMonitor";
-import type { McpStatus } from "@/features/mcp/types";
+import type { McpPairing, McpStatus } from "@/features/mcp/types";
 import { COPIED_FEEDBACK_MS, type CopyOutcome } from "@/lib/clipboard";
 import { createAiWindowController } from "./aiWindowController";
 
@@ -32,7 +33,39 @@ function createHarness(initial: McpStatus) {
     status: initial,
     token: "token-1" as string | null,
     isReadable: true,
+    pairing: {
+      code: "QC-K7MX-0000-0000",
+      remainingMs: 120_000,
+      connections: [{ id: "a1", client: "Codex", connectedAtMs: 1_000 }],
+    } as McpPairing | null,
   };
+  let codes = 0;
+  const refreshCode = vi.fn((): Promise<McpPairing | null> => {
+    codes += 1;
+    server.pairing = {
+      code: `QC-K7MX-0000-000${codes}`,
+      remainingMs: 120_000,
+      connections: server.pairing?.connections ?? [],
+    };
+    return Promise.resolve(server.pairing);
+  });
+  const revoke = vi.fn((id: string): Promise<boolean | null> => {
+    if (server.pairing !== null) {
+      const connections = server.pairing.connections.filter((one) => one.id !== id);
+      server.pairing = { ...server.pairing, connections };
+    }
+    return Promise.resolve(true);
+  });
+  const readBridgeCommand = vi.fn((): Promise<string | null> =>
+    Promise.resolve("/Applications/QuipClip"),
+  );
+  const pairing = createMcpPairingMonitor({
+    read: () => Promise.resolve(server.pairing),
+    refresh: refreshCode,
+    revoke,
+    startTimer: () => () => {},
+    now: () => 0,
+  });
   const clipboard = { text: null as string | null, outcome: "copied" as CopyOutcome };
   const timers: { callback: () => void; delayMs: number }[] = [];
   const setEnabled = vi.fn((enabled: boolean): Promise<McpStatus | null> => {
@@ -67,9 +100,11 @@ function createHarness(initial: McpStatus) {
   monitor.adopt(initial);
   const controller = createAiWindowController({
     monitor,
+    pairing,
     setEnabled,
     rotateToken,
     readToken,
+    readBridgeCommand,
     copy,
     copyWhenReady,
     startTimer: (callback, delayMs) => {
@@ -89,8 +124,12 @@ function createHarness(initial: McpStatus) {
     setEnabled,
     rotateToken,
     readToken,
+    refreshCode,
+    revoke,
+    readBridgeCommand,
     copyWhenReady,
     state: () => controller.store.getState(),
+    pairingState: () => pairing.store.getState(),
   };
 }
 
@@ -114,6 +153,349 @@ const settle = () =>
   new Promise<void>((resolve) => {
     setTimeout(resolve, 0);
   });
+
+const promptOf = (code: string) => `connect ${code}`;
+
+describe("the pairing code", () => {
+  it("follows the server, and hides during each change of it", async () => {
+    const harness = createHarness(OFF);
+    const stop = harness.controller.start();
+    expect(harness.pairingState().phase).toBe("off");
+    await harness.controller.setEnabled(true);
+    await settle();
+    expect(harness.pairingState()).toMatchObject({
+      phase: "ready",
+      code: "QC-K7MX-0000-0000",
+    });
+
+    const rotation = harness.controller.rotateToken();
+    expect(harness.pairingState()).toMatchObject({ code: null, connections: [] });
+    await rotation;
+    await settle();
+    expect(harness.pairingState().phase).toBe("ready");
+
+    const end = harness.controller.setEnabled(false);
+    expect(harness.pairingState()).toMatchObject({ phase: "off", code: null });
+    await end;
+    expect(harness.pairingState().phase).toBe("off");
+    expect(harness.refreshCode).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("goes away when the server stops by itself and when the window closes", async () => {
+    for (const end of ["stopped", "closed"] as const) {
+      const harness = createHarness(on(1));
+      const stop = harness.controller.start();
+      await settle();
+      expect(harness.pairingState().phase).toBe("ready");
+      if (end === "stopped") {
+        harness.monitor.adopt({ ...OFF, revision: 9, error: "stopped" });
+        expect(harness.pairingState()).toMatchObject({ phase: "off", code: null });
+      }
+      stop();
+      expect(harness.pairingState()).toMatchObject({ phase: "off", code: null });
+    }
+  });
+
+  it("changes on request, and drops the confirmation of the old prompt", async () => {
+    const harness = createHarness(on(1));
+    const stop = harness.controller.start();
+    await harness.controller.copyPrompt(promptOf);
+    expect(harness.state().copied).toBe("prompt");
+    const change = harness.controller.refreshCode();
+    expect(harness.state().copied).toBeNull();
+    await change;
+    expect(harness.pairingState().code).toBe("QC-K7MX-0000-0002");
+    expect(harness.state().pairingDone).toBe("newCode");
+
+    harness.refreshCode.mockImplementationOnce(() => Promise.resolve(null));
+    await harness.controller.refreshCode();
+    expect(harness.state()).toMatchObject({
+      pairingDone: null,
+      copyFailure: "codeUnavailable",
+    });
+    stop();
+  });
+});
+
+describe("the prompt", () => {
+  it("gets a new code for each copy, and starts the write in the click", async () => {
+    const harness = createHarness(on(1));
+    const stop = harness.controller.start();
+    const first = harness.controller.copyPrompt(promptOf);
+    expect(harness.copyWhenReady).toHaveBeenCalledTimes(1);
+    await first;
+    expect(harness.clipboard.text).toBe("connect QC-K7MX-0000-0001");
+    await harness.controller.copyPrompt(promptOf);
+    expect(harness.clipboard.text).toBe("connect QC-K7MX-0000-0002");
+    expect(harness.pairingState().code).toBe("QC-K7MX-0000-0002");
+    expect(harness.state().copied).toBe("prompt");
+    expect(harness.readToken).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("copies nothing without a code, and says why", async () => {
+    const harness = createHarness(on(1));
+    const stop = harness.controller.start();
+    harness.refreshCode.mockImplementationOnce(() => Promise.resolve(null));
+    await harness.controller.copyPrompt(promptOf);
+    expect(harness.clipboard.text).toBeNull();
+    expect(harness.state()).toMatchObject({
+      isCopying: false,
+      copied: null,
+      copyFailure: "codeUnavailable",
+    });
+
+    harness.clipboard.outcome = "failed";
+    await harness.controller.copyPrompt(promptOf);
+    expect(harness.state().copyFailure).toBe("clipboard");
+    stop();
+  });
+
+  it("copies nothing when the server stops before the code arrives", async () => {
+    const harness = createHarness(on(1));
+    const stop = harness.controller.start();
+    let answer: (pairing: McpPairing | null) => void = () => {};
+    harness.refreshCode.mockImplementationOnce(
+      () =>
+        new Promise<McpPairing | null>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const pending = harness.controller.copyPrompt(promptOf);
+    await harness.controller.setEnabled(false);
+    expect(harness.state().isCopying).toBe(false);
+    answer(harness.server.pairing);
+    await pending;
+    expect(harness.clipboard.text).toBeNull();
+    expect(harness.state()).toMatchObject({ copied: null, copyFailure: null });
+    stop();
+  });
+
+  it("does not confirm a code that Regenerate ends during a slow write", async () => {
+    const harness = createHarness(on(1));
+    const stop = harness.controller.start();
+    const endWrite = delayWrite(harness);
+    const pending = harness.controller.copyPrompt(promptOf);
+    await settle();
+    await harness.controller.rotateToken();
+    endWrite("copied");
+    await pending;
+    expect(harness.state()).toMatchObject({ copied: null, copyFailure: "codeChanged" });
+    stop();
+  });
+
+  it("does not confirm a code that was used or that ended during a slow write", async () => {
+    const harness = createHarness(on(1));
+    const stop = harness.controller.start();
+    const endWrite = delayWrite(harness);
+    const pending = harness.controller.copyPrompt(promptOf);
+    await settle();
+    // The revision of the server stays the same, and the window did not read the change yet.
+    harness.server.pairing = { code: null, remainingMs: 0, connections: [] };
+    expect(harness.pairingState().code).toBe("QC-K7MX-0000-0001");
+    endWrite("copied");
+    await pending;
+    expect(harness.state()).toMatchObject({
+      isCopying: false,
+      copied: null,
+      copyFailure: "codeChanged",
+    });
+    expect(harness.pairingState().code).toBeNull();
+    stop();
+  });
+
+  it("does nothing while the server is off or changes", async () => {
+    for (const status of [OFF, { ...on(1), busy: true }]) {
+      const harness = createHarness(status);
+      const stop = harness.controller.start();
+      await harness.controller.copyPrompt(promptOf);
+      await harness.controller.refreshCode();
+      expect(harness.refreshCode).not.toHaveBeenCalled();
+      expect(harness.copyWhenReady).not.toHaveBeenCalled();
+      stop();
+    }
+  });
+});
+
+describe("Disconnect", () => {
+  it("works during a slow copy, and shows the client until Rust confirms", async () => {
+    const harness = createHarness(on(1));
+    const stop = harness.controller.start();
+    await settle();
+    const endWrite = delayWrite(harness);
+    const pending = harness.controller.copy("token");
+    await settle();
+    const end = harness.controller.disconnect("a1");
+    const again = harness.controller.disconnect("a1");
+    expect(harness.pairingState().connections).toHaveLength(1);
+    expect(harness.pairingState().disconnecting).toEqual(["a1"]);
+    expect(harness.state().pairingDone).toBeNull();
+    await Promise.all([end, again]);
+    expect(harness.pairingState()).toMatchObject({
+      connections: [],
+      disconnecting: [],
+    });
+    expect(harness.revoke.mock.calls).toEqual([["a1"]]);
+    expect(harness.state()).toMatchObject({
+      isCopying: true,
+      pairingDone: "disconnected",
+    });
+    endWrite("copied");
+    await pending;
+    stop();
+  });
+
+  it("says when the client still has its access", async () => {
+    const harness = createHarness(on(1));
+    const stop = harness.controller.start();
+    await settle();
+    harness.revoke.mockImplementationOnce(() => Promise.resolve(null));
+    await harness.controller.disconnect("a1");
+    expect(harness.state().pairingDone).toBeNull();
+    expect(harness.pairingState().failedDisconnects).toEqual(["a1"]);
+    expect(harness.pairingState().connections).toHaveLength(1);
+    await harness.controller.disconnect("a1");
+    expect(harness.state().pairingDone).toBe("disconnected");
+    expect(harness.pairingState()).toMatchObject({
+      connections: [],
+      failedDisconnects: [],
+    });
+    stop();
+  });
+
+  it("keeps its failure when an older copy works", async () => {
+    const harness = createHarness(on(1));
+    const stop = harness.controller.start();
+    await settle();
+    const endWrite = delayWrite(harness);
+    const pending = harness.controller.copyPrompt(promptOf);
+    await settle();
+    harness.revoke.mockImplementationOnce(() => Promise.resolve(null));
+    await harness.controller.disconnect("a1");
+    endWrite("copied");
+    await pending;
+    expect(harness.state().copied).toBe("prompt");
+    expect(harness.pairingState().failedDisconnects).toEqual(["a1"]);
+    // The end of the confirmation does not end it either.
+    harness.timers[0]?.callback();
+    expect(harness.state().copied).toBeNull();
+    expect(harness.pairingState().failedDisconnects).toEqual(["a1"]);
+    stop();
+  });
+
+  it("does not clear the failure of a newer copy when it works", async () => {
+    const harness = createHarness(on(1));
+    const stop = harness.controller.start();
+    await settle();
+    let answer: (isRevoked: boolean) => void = () => {};
+    harness.revoke.mockImplementationOnce(
+      () =>
+        new Promise<boolean | null>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const end = harness.controller.disconnect("a1");
+    harness.clipboard.outcome = "failed";
+    await harness.controller.copy("address");
+    answer(true);
+    await end;
+    expect(harness.state()).toMatchObject({
+      pairingDone: "disconnected",
+      copyFailure: "clipboard",
+    });
+    harness.timers[0]?.callback();
+    expect(harness.state()).toMatchObject({
+      pairingDone: null,
+      copyFailure: "clipboard",
+    });
+    stop();
+  });
+});
+
+describe("the setup", () => {
+  it("copies the bridge of the selected tool while the server is off", async () => {
+    const harness = createHarness(OFF);
+    const stop = harness.controller.start();
+    harness.controller.setClient("geminiCli");
+    const pending = harness.controller.copySetup();
+    expect(harness.copyWhenReady).toHaveBeenCalledTimes(1);
+    await pending;
+    expect(JSON.parse(harness.clipboard.text ?? "")).toEqual({
+      mcpServers: {
+        quipclip: { command: "/Applications/QuipClip", args: ["--mcp-stdio"] },
+      },
+    });
+    expect(harness.state()).toMatchObject({ copied: "setup", setupFailure: null });
+    expect(harness.readToken).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it("has a failure of its own", async () => {
+    const harness = createHarness(OFF);
+    harness.readBridgeCommand.mockImplementationOnce(() => Promise.resolve(null));
+    await harness.controller.copySetup();
+    expect(harness.clipboard.text).toBeNull();
+    expect(harness.state()).toMatchObject({
+      copied: null,
+      copyFailure: null,
+      setupFailure: "setupUnavailable",
+    });
+    harness.clipboard.outcome = "failed";
+    await harness.controller.copySetup();
+    expect(harness.state().setupFailure).toBe("clipboard");
+  });
+
+  /** Makes the next read of the path of QuipClip wait. The returned function ends it. */
+  function delayCommand({ readBridgeCommand }: ReturnType<typeof createHarness>) {
+    let answer: (command: string) => void = () => {};
+    readBridgeCommand.mockImplementationOnce(
+      () =>
+        new Promise<string | null>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    return (command: string) => {
+      answer(command);
+    };
+  }
+
+  it("keeps its lock when the server stops, so no second copy can start", async () => {
+    const harness = createHarness(on(1));
+    const stop = harness.controller.start();
+    const answer = delayCommand(harness);
+    const pending = harness.controller.copySetup();
+    await harness.controller.setEnabled(false);
+    harness.monitor.adopt({ ...OFF, revision: 9, error: "stopped" });
+    expect(harness.state().isCopying).toBe(true);
+    harness.controller.setClient("vsCode");
+    await harness.controller.copySetup();
+    expect(harness.readBridgeCommand).toHaveBeenCalledTimes(1);
+
+    answer("/Applications/QuipClip");
+    await pending;
+    expect(harness.clipboard.text).toContain("/Applications/QuipClip");
+    expect(harness.state()).toMatchObject({ isCopying: false, copied: "setup" });
+    stop();
+  });
+
+  it("writes nothing after the window gave the copy up", async () => {
+    const harness = createHarness(OFF);
+    const stop = harness.controller.start();
+    const answer = delayCommand(harness);
+    const pending = harness.controller.copySetup();
+    stop();
+    expect(harness.state().isCopying).toBe(false);
+    await harness.controller.copySetup();
+    const { text } = harness.clipboard;
+    expect(text).toContain("/Applications/QuipClip");
+
+    answer("/Old/QuipClip");
+    await pending;
+    expect(harness.clipboard.text).toBe(text);
+    expect(harness.state()).toMatchObject({ copied: "setup", setupFailure: null });
+  });
+});
 
 describe("the switch", () => {
   it("starts and stops the server, and takes the status of the answer", async () => {

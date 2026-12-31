@@ -3,8 +3,12 @@ import type { InvokeFn } from "@/lib/ipc";
 import {
   closeAiWindow,
   openAiWindow,
+  readMcpBridgeCommand,
+  readMcpPairing,
   readMcpStatus,
   readMcpToken,
+  refreshMcpCode,
+  revokeMcpConnection,
   rotateMcpToken,
   setMcpEnabled,
 } from "./client";
@@ -94,6 +98,43 @@ describe("the commands of the server", () => {
       await expect(setMcpEnabled(true, fake)).resolves.toBeNull();
       await expect(rotateMcpToken(fake)).resolves.toBeNull();
       await expect(readMcpToken(fake)).resolves.toBeNull();
+    }
+    expect(consoleError).not.toHaveBeenCalled();
+  });
+});
+
+describe("the commands of the pairing", () => {
+  const PAIRING = { code: "QC-K7MX-8256-3941", remainingMs: 120_000, connections: [] };
+
+  it("send the shapes of the contract", async () => {
+    const read = invokeWith(PAIRING);
+    await expect(readMcpPairing(asInvoke(read))).resolves.toEqual(PAIRING);
+    expect(read.mock.calls).toEqual([["read_mcp_pairing", undefined]]);
+
+    const refresh = invokeWith(PAIRING);
+    await expect(refreshMcpCode(asInvoke(refresh))).resolves.toEqual(PAIRING);
+    expect(refresh.mock.calls).toEqual([["refresh_mcp_code", undefined]]);
+
+    for (const answer of [true, false]) {
+      const revoke = invokeWith(answer);
+      await expect(revokeMcpConnection("0a1b", asInvoke(revoke))).resolves.toBe(answer);
+      expect(revoke.mock.calls).toEqual([["revoke_mcp_connection", { id: "0a1b" }]]);
+    }
+
+    const command = invokeWith("/Applications/QuipClip.app/Contents/MacOS/quipclip");
+    await expect(readMcpBridgeCommand(asInvoke(command))).resolves.toBe(
+      "/Applications/QuipClip.app/Contents/MacOS/quipclip",
+    );
+    expect(command.mock.calls).toEqual([["mcp_bridge_command", undefined]]);
+  });
+
+  it("answer null for a refusal, for null and for another shape, with no text in the console", async () => {
+    for (const invoke of [rejectWith("no"), invokeWith(null), invokeWith("")]) {
+      const fake = asInvoke(invoke);
+      await expect(readMcpPairing(fake)).resolves.toBeNull();
+      await expect(refreshMcpCode(fake)).resolves.toBeNull();
+      await expect(revokeMcpConnection("0a1b", fake)).resolves.toBeNull();
+      await expect(readMcpBridgeCommand(fake)).resolves.toBeNull();
     }
     expect(consoleError).not.toHaveBeenCalled();
   });

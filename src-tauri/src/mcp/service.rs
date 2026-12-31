@@ -5,6 +5,8 @@
 
 use super::access::Access;
 use super::http::{self, Limits};
+use super::local::Listener;
+use super::pairing::{Pairing, PairingView};
 use super::project::{ProjectError, ProjectGrant, ProjectRequests};
 use serde::Serialize;
 use std::fmt::Display;
@@ -90,11 +92,29 @@ struct Endpoint {
     project: ProjectGrant,
 }
 
+/// What a start and a rotation make: a new token, and the pairing that belongs to it.
+struct Opened {
+    access: Arc<Access>,
+    /// It is `None` when the system gave no local stream. The token works without it.
+    pairing: Option<(Arc<Pairing>, Listener)>,
+}
+
+impl Opened {
+    /// `port` is the one of the HTTP server. This touches the file system, so no lock is held.
+    fn new(port: u16) -> Result<Self, Failure> {
+        let access = Arc::new(Access::new().map_err(start_failed)?);
+        let pairing = Pairing::open(&access, port);
+        Ok(Self { access, pairing })
+    }
+}
+
 /// A service that runs. Its drop ends the access, so no path can lose a server that still answers.
+/// The clients that paired lose their access with it.
 struct Running {
     endpoint: Endpoint,
     access: Arc<Access>,
-    /// Ends after the server closed each connection of `access`.
+    pairing: Option<Arc<Pairing>>,
+    /// Ends after the server closed each connection of `access` and of the clients that paired.
     server: JoinHandle<()>,
 }
 
@@ -205,6 +225,30 @@ impl McpService {
             .ok_or_else(|| McpErrorCode::NotRunning.into())
     }
 
+    /// The code and the paired clients of the service that runs now. It is `None` when the service
+    /// is off and when no client can pair.
+    pub fn pairing(&self) -> Option<PairingView> {
+        self.current_pairing()?.view()
+    }
+
+    /// Replaces the code by a new one. The paired clients and the token stay.
+    pub fn refresh_code(&self) -> Option<PairingView> {
+        self.current_pairing()?.refresh()
+    }
+
+    /// Ends the access of the paired client `id`. It gives false when no such client is paired.
+    pub fn revoke_connection(&self, id: &str) -> bool {
+        self.current_pairing()
+            .is_some_and(|pairing| pairing.revoke(id))
+    }
+
+    fn current_pairing(&self) -> Option<Arc<Pairing>> {
+        self.lock()
+            .running
+            .as_ref()
+            .and_then(|running| running.pairing.clone())
+    }
+
     /// Starts or stops the service. A service that is already in the wanted state stays as it is,
     /// with the same token.
     pub async fn set_enabled(self: &Arc<Self>, enabled: bool) -> Result<McpStatus, McpError> {
@@ -227,8 +271,8 @@ impl McpService {
                 let started = match prepared {
                     // The application quit while the start was under way.
                     Ok(_) if state.closed => Err(McpErrorCode::Stopped.into()),
-                    Ok((endpoint, access)) => {
-                        state.running = Some(self.run(endpoint, access));
+                    Ok((endpoint, opened)) => {
+                        state.running = Some(self.run(endpoint, opened));
                         Ok(())
                     }
                     Err(failure) => Err(failure),
@@ -262,18 +306,24 @@ impl McpService {
     }
 
     /// Replaces the token. The old one is refused from the moment of the change, and its
-    /// connections are closed when this returns. The address and the project stay the same.
+    /// connections are closed when this returns. The address and the project stay the same. The
+    /// clients that paired lose their access too, and there is a new code.
     ///
     /// When the system gives no new token, the service stops: a user rotates a token that somebody
     /// else may know, so the old one must not stay.
     pub async fn rotate(self: &Arc<Self>) -> Result<McpStatus, McpError> {
         let _turn = self.turn.lock().await;
-        if self.lock().running.is_none() {
+        let port = self
+            .lock()
+            .running
+            .as_ref()
+            .map(|running| running.endpoint.address.port());
+        let Some(port) = port else {
             return Err(McpErrorCode::NotRunning.into());
-        }
+        };
         let rotated = {
             let _busy = Busy::begin(self);
-            let access = Access::new().map_err(start_failed);
+            let opened = Opened::new(port);
             let (rotated, old) = self.change(|state| {
                 // The server can end by itself after the check above.
                 let Some(old) = state.running.take() else {
@@ -281,8 +331,8 @@ impl McpService {
                     return (Err(code.unwrap_or(McpErrorCode::NotRunning)), None);
                 };
                 old.access.end();
-                let rotated = access.map(|access| {
-                    state.running = Some(self.run(old.endpoint.clone(), Arc::new(access)));
+                let rotated = opened.map(|opened| {
+                    state.running = Some(self.run(old.endpoint.clone(), opened));
                 });
                 (state.settle(rotated), Some(old))
             });
@@ -305,28 +355,38 @@ impl McpService {
         });
     }
 
-    /// Gets the access to the open project, opens the port and makes the first token. The project
-    /// comes first, so without one there is no port and no token.
-    async fn prepare(&self) -> Result<(Endpoint, Arc<Access>), Failure> {
+    /// Gets the access to the open project, opens the port and makes the first token and the first
+    /// code. The project comes first, so without one there is no port, no token and no code.
+    async fn prepare(&self) -> Result<(Endpoint, Opened), Failure> {
         let project = self.requests.grant().await.map_err(no_project)?;
         let bound = TcpListener::bind(self.address).await;
         let listener = bound.map_err(start_failed)?;
         let address = listener.local_addr().map_err(start_failed)?;
-        let access = Access::new().map_err(start_failed)?;
+        let opened = Opened::new(address.port())?;
         let endpoint = Endpoint {
             listener: Arc::new(listener),
             address,
             project,
         };
-        Ok((endpoint, Arc::new(access)))
+        Ok((endpoint, opened))
     }
 
-    /// Starts the server of `access`, and a task that sees its end, also after a panic.
-    fn run(self: &Arc<Self>, endpoint: Endpoint, access: Arc<Access>) -> Running {
+    /// Starts the two servers of `opened`, for the requests and for the clients that pair, and a
+    /// task that sees their end, also after a panic.
+    fn run(self: &Arc<Self>, endpoint: Endpoint, opened: Opened) -> Running {
+        let Opened { access, pairing } = opened;
+        let (pairing, clients) = match pairing {
+            Some((pairing, listener)) => {
+                let clients = tokio::spawn(Arc::clone(&pairing).serve(listener));
+                (Some(pairing), Some(clients))
+            }
+            None => (None, None),
+        };
         let serving = tokio::spawn(http::serve(
             Arc::clone(&endpoint.listener),
             endpoint.address,
             Arc::clone(&access),
+            pairing.clone(),
             endpoint.project.clone(),
             self.limits,
         ));
@@ -339,10 +399,17 @@ impl McpService {
             if let Some(service) = service.upgrade() {
                 service.server_ended(&served);
             }
+            // The access has ended here on each path, and the pairing ends with it.
+            if let Some(clients) = clients {
+                if let Err(error) = clients.await {
+                    eprintln!("mcp: the pairing failed: {error}");
+                }
+            }
         });
         Running {
             endpoint,
             access,
+            pairing,
             server,
         }
     }
@@ -420,7 +487,10 @@ fn start_failed(error: impl Display) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::tests::{service_at, service_beside, service_on_a_free_port, Page};
+    use crate::mcp::tests::{
+        service_at, service_beside, service_on_a_free_port, status_with, Page,
+    };
+    use reqwest::StatusCode;
     use std::sync::atomic::Ordering;
     use tauri::async_runtime::block_on;
 
@@ -658,6 +728,29 @@ mod tests {
             page.show(Some(("one", 1)));
             let on = service.set_enabled(true).await.expect("it has a project");
             assert_eq!((on.running, on.error, on.detail), (true, None, None));
+            service.set_enabled(false).await.expect("it stops");
+        });
+    }
+
+    #[test]
+    fn a_service_with_no_local_stream_runs_with_its_token_alone() {
+        block_on(async {
+            let (service, _) = service_on_a_free_port();
+            let (endpoint, mut opened) = service.prepare().await.expect("it opens");
+            assert!(opened.pairing.is_some());
+            // What a refusal of the system leaves.
+            opened.pairing = None;
+            service.change(|state| state.running = Some(service.run(endpoint, opened)));
+
+            assert!(service.pairing().is_none() && service.refresh_code().is_none());
+            assert!(!service.revoke_connection("client"));
+            let url = service.status().url.expect("it runs");
+            let token = service.token().expect("it runs");
+            assert_eq!(status_with(&url, &token).await, StatusCode::OK);
+
+            // The next token comes with another try.
+            service.rotate().await.expect("it runs");
+            assert!(service.pairing().is_some());
             service.set_enabled(false).await.expect("it stops");
         });
     }

@@ -452,17 +452,33 @@ is the macOS key. On Windows, use `Ctrl`.
 
 ## Connect an AI client
 
-QuipClip can run a local Model Context Protocol (MCP) server. It starts with
-the server off. Use a client on the same computer that supports Streamable
-HTTP and a bearer token.
+Use a local Model Context Protocol (MCP) client on the same computer
+and under the same user account as QuipClip. The server starts off.
 
-1. Open the project you want to share. Click **AI** to the right of the
-   volume slider.
-2. Enable the MCP server. The AI window shows the address for this instance
-   of QuipClip.
-3. Select your client and copy its configuration. Add the QuipClip entry to
-   the client's private configuration. Keep any other entries.
-4. Reconnect the client and ask it to call `get_status` to check the connection.
+**Set up once.** Click **AI** to the right of the volume slider. Under
+**First-time setup**, select your client and click **Copy Setup**.
+Add the `quipclip` entry to the client's private MCP configuration.
+Keep your other entries. Reload the client if necessary. This entry
+starts QuipClip with `--mcp-stdio` as a bridge. It contains no port or
+secret. If you move the application, update the executable path.
+
+**Share a project.** Open the project, enable the server in **AI** and
+click **Copy connection prompt**. Paste the prompt into the client you
+trust. You can add a request such as “Find the first mention of the
+interview date in the subtitles.”
+
+Each copy of the prompt creates a new pairing code for this editor and
+cancels the previous code. The first local client to use the code
+within two minutes gets read access without a second confirmation.
+A code can appear in chat history. Keep the prompt private. Your
+client may send project data to its model provider.
+
+The client calls `connect` with the code and uses the returned
+`connectionId` for each read. You can pair with several editors or
+give another client a fresh code. Use `list_connections` to find the
+connections of this bridge, `get_connection_status` to check one and
+`disconnect` to end it. Chats that share a bridge can use the same
+connections.
 
 The tools have read-only access to the open project, including unsaved
 edits. Try asking your client to list the segments in export order, find
@@ -475,8 +491,8 @@ a phrase in the subtitles or compare the audio levels around a cut.
 | `read_transcript` | Existing subtitles for a clip, optionally filtered by text          |
 | `get_waveform`    | Peak and RMS levels from a waveform that is already available       |
 
-Call `get_project` first. Use the returned `projectId`, `revision` and
-clip ID for subtitle and waveform requests. After an edit, call
+After pairing, call `get_project` first. Use the returned `projectId`,
+`revision` and clip ID for subtitle and waveform requests. After an edit, call
 `get_project` again to get the new revision.
 
 Subtitle and waveform requests can cover the whole source, including
@@ -484,19 +500,21 @@ parts outside the marked segments. Times are in milliseconds from the
 `startPts` of the media. For video, this is the first video frame.
 The tools do not start transcription or waveform generation.
 
-The configuration includes the access token. Keep it out of shared files and
-repositories. Anyone with the token on this computer can call the enabled tools.
-Your client may send the results to its model provider.
+Each editor accepts up to eight paired connections. Closing the AI
+window or letting a code expire leaves connections open. Disconnect
+one paired client in **AI**, or stop the server to end all access.
+If the bridge exits, pair again. To share another project, open it,
+turn the server off and on again, and copy a new prompt.
 
-You can connect to several instances at once. Each has its own port, token
-and server name. Closing the AI window leaves the server running. To stop
-access, open **AI** and stop the server, or quit QuipClip. The port can
-change when you restart the server. Each start creates a new token.
-Regenerating the token keeps the current port.
-
-After a restart or a token change, copy the new configuration and replace
-the old entry for that instance. To share a different project, open it,
-turn the server off and on again, then update the client configuration.
+**Direct HTTP connection.** For a client that uses Streamable HTTP
+and a bearer token, enable the server in **AI**. Under **Advanced / HTTP**,
+select your client and click **Copy Configuration**. Each editor
+has its own server name, port and token. Anyone on this computer with
+the token can use the server. Keep this configuration out of shared
+files and repositories. A restart changes the token and can change
+the port. Regenerating the token keeps the port and disconnects paired
+clients. In either case, replace the direct HTTP entry. The stdio
+configuration stays the same.
 
 ## How it works
 

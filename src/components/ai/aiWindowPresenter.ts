@@ -1,6 +1,7 @@
 /** What the AI window says about the local MCP server and about its actions. */
 
 import { MCP_CLIENT_FILES, type McpClientId } from "@/features/mcp/clientConfig";
+import type { McpPairingState } from "@/features/mcp/pairingMonitor";
 import type { McpStatusView } from "@/features/mcp/statusMonitor";
 import type { McpErrorCode } from "@/features/mcp/types";
 import type { AiAction, AiCopyFailure, AiWindowState } from "./aiWindowController";
@@ -76,16 +77,21 @@ const COPY_FAILURE_MESSAGES: Readonly<Record<AiCopyFailure, AiMessage>> = {
   tokenUnavailable: { key: "aiWindow.copyFailure.tokenUnavailable" },
   serverChanged: { key: "aiWindow.copyFailure.serverChanged" },
   tokenChanged: { key: "aiWindow.copyFailure.tokenChanged" },
+  codeUnavailable: { key: "aiWindow.copyFailure.codeUnavailable" },
+  codeChanged: { key: "aiWindow.copyFailure.codeChanged" },
+  setupUnavailable: { key: "aiWindow.copyFailure.setupUnavailable" },
 };
 
 /**
- * The one problem that the window shows, or null. The cause that Rust gives comes before the message
- * of an action. A message goes away when the state of the server no longer agrees with it, and while
- * the server changes: Rust keeps the error of the last start until the next one ends.
+ * The one problem that the window shows at its top, or null. The cause that Rust gives comes before
+ * the message of an action. A message goes away when the state of the server no longer agrees with it,
+ * and while the server changes: Rust keeps the error of the last start until the next one ends. The
+ * section of the pairing says itself that no client can pair, so a missing code is no problem then.
  */
 export function presentAiProblem(
   { status }: McpStatusView,
   { action, failedAction, copyFailure }: AiWindowState,
+  pairingPhase: McpPairingState["phase"] = "ready",
 ): AiMessage | null {
   if (action !== null || status === null || status.busy) {
     return null;
@@ -102,8 +108,61 @@ export function presentAiProblem(
     case "rotating":
       return { key: "aiWindow.failure.rotate" };
     default:
-      return copyFailure === null ? null : COPY_FAILURE_MESSAGES[copyFailure];
+      return copyFailure === null ||
+        (copyFailure === "codeUnavailable" && pairingPhase === "unavailable")
+        ? null
+        : COPY_FAILURE_MESSAGES[copyFailure];
   }
+}
+
+/** The problem of the copy of the setup, beside its button. It can show while the server is off. */
+export function presentSetupProblem({
+  setupFailure,
+}: Pick<AiWindowState, "setupFailure">): AiMessage | null {
+  return setupFailure === null ? null : COPY_FAILURE_MESSAGES[setupFailure];
+}
+
+/**
+ * The last characters of the id of a client. They tell two clients with the same name apart, and an AI
+ * tool shows the complete id as `connectionId`. The id is random and gives no access.
+ */
+export function shortConnectionId(id: string): string {
+  return id.slice(-8);
+}
+
+/** The problem of a client that can still have its access, beside the list of the clients. */
+export function presentDisconnectProblem(id: string): AiMessage {
+  return {
+    key: "aiWindow.failure.disconnect",
+    values: { id: shortConnectionId(id) },
+  };
+}
+
+/** The rest of the time of a code as minutes and seconds, such as "1:05". A started second counts. */
+export function formatCodeTime(remainingMs: number): string {
+  const seconds = Math.ceil(remainingMs / 1000);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+/** The line below the pairing code. */
+export function presentCodeLine({
+  phase,
+  code,
+  remainingMs,
+  isRefreshing,
+}: McpPairingState): AiMessage {
+  if (code !== null) {
+    return {
+      key: "aiWindow.pairing.expires",
+      values: { time: formatCodeTime(remainingMs) },
+    };
+  }
+  return {
+    key:
+      phase === "ready" && !isRefreshing
+        ? "aiWindow.pairing.ended"
+        : "aiWindow.pairing.loading",
+  };
 }
 
 /** Where the configuration of `client` goes. */

@@ -2,13 +2,19 @@
  * The commands of the AI window and of the local MCP server.
  *
  * The main window calls `openAiWindow` and `readMcpStatus`. The page of the AI window calls
- * `readMcpStatus` and the other four. No client throws. A command of the server that failed answers
+ * `readMcpStatus` and the others. No client throws. A command of the server that failed answers
  * null, and the caller reads the status for the cause. These clients write nothing to the console,
- * because an answer can hold the token.
+ * because an answer can hold the token or a pairing code.
  */
 
 import { BACKEND_COMMANDS, invokeCommand, type InvokeFn } from "@/lib/ipc";
-import { isMcpToken, parseMcpStatus, type McpStatus } from "./types";
+import {
+  isMcpToken,
+  parseMcpPairing,
+  parseMcpStatus,
+  type McpPairing,
+  type McpStatus,
+} from "./types";
 
 /**
  * Opens the AI window, or brings the open one forward. Resolves false when the window did not open.
@@ -94,6 +100,79 @@ export async function readMcpToken(invoke?: InvokeFn): Promise<string | null> {
       invoke,
     );
     return isMcpToken(token) ? token : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reads the pairing code and the paired clients. Answers null when no server runs, when no client
+ * can pair with it, and when the command failed.
+ */
+export async function readMcpPairing(invoke?: InvokeFn): Promise<McpPairing | null> {
+  try {
+    return parseMcpPairing(
+      await invokeCommand<unknown>(
+        BACKEND_COMMANDS.READ_MCP_PAIRING,
+        undefined,
+        invoke,
+      ),
+    );
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Replaces the pairing code by a new one with its whole time. The old code stops working, and the
+ * paired clients stay. Answers null in the cases of `readMcpPairing`.
+ */
+export async function refreshMcpCode(invoke?: InvokeFn): Promise<McpPairing | null> {
+  try {
+    return parseMcpPairing(
+      await invokeCommand<unknown>(
+        BACKEND_COMMANDS.REFRESH_MCP_CODE,
+        undefined,
+        invoke,
+      ),
+    );
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Ends the access of the paired client `id`. Answers false when no such client is paired any more, and
+ * null when the command failed, so the client can still have its access.
+ */
+export async function revokeMcpConnection(
+  id: string,
+  invoke?: InvokeFn,
+): Promise<boolean | null> {
+  try {
+    const revoked = await invokeCommand<unknown>(
+      BACKEND_COMMANDS.REVOKE_MCP_CONNECTION,
+      { id },
+      invoke,
+    );
+    return typeof revoked === "boolean" ? revoked : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reads the absolute path of QuipClip, which an AI tool starts as its bridge. It needs no server that
+ * runs. Answers null when the system gives no path or the command failed.
+ */
+export async function readMcpBridgeCommand(invoke?: InvokeFn): Promise<string | null> {
+  try {
+    const command = await invokeCommand<unknown>(
+      BACKEND_COMMANDS.MCP_BRIDGE_COMMAND,
+      undefined,
+      invoke,
+    );
+    return typeof command === "string" && command !== "" ? command : null;
   } catch {
     return null;
   }

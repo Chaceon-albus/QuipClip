@@ -4,6 +4,7 @@
 - Date: 2026-12-30
 - Deciders: capric98
 - Amends: ADR 038, ADR 084
+- Amended by: ADR 117
 
 ## Context
 
@@ -47,6 +48,9 @@ the token or stopping the server revokes the old token. The server stops
 when the main window closes. Each application run starts with the server off.
 
 ## Consequences
+
+ADR 117 adds a local bridge. It retains this direct HTTP connection
+and its checks. Each paired client gets a separate token.
 
 Each instance has its own server and token. The port can change at each start.
 The client needs the current address and token after a restart or a token change.

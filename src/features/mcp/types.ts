@@ -100,6 +100,76 @@ export function parseMcpStatus(value: unknown): McpStatus | null {
     : status;
 }
 
+/** An AI client that has access through a pairing code. */
+export interface McpConnection {
+  readonly id: string;
+  /** The name that the client gave itself. It proves nothing, and it can be empty. */
+  readonly client: string;
+  /** The start of the access, in milliseconds of the Unix epoch. */
+  readonly connectedAtMs: number;
+}
+
+/** The pairing code of the server that runs, and the clients that used one. */
+export interface McpPairing {
+  /** The code that a client can use now, or null after its use and after its end. */
+  readonly code: string | null;
+  /** The rest of the time of the code, in milliseconds, or 0 with no code. */
+  readonly remainingMs: number;
+  readonly connections: readonly McpConnection[];
+}
+
+/** The longest time of a code, in milliseconds. */
+const MAX_CODE_TIME_MS = 120_000;
+
+/** The one form of a code. The first group names the editor, and it has no I, O, 0 or 1. */
+const CODE_PATTERN = /^QC-[A-HJ-NP-Z2-9]{4}-[0-9]{4}-[0-9]{4}$/;
+
+function parseMcpConnection(value: unknown): McpConnection | null {
+  if (typeof value !== "object" || value === null) {
+    return null;
+  }
+  const { id, client, connectedAtMs } = value as Record<string, unknown>;
+  // A `Date` holds no time outside 8.64e15 milliseconds, and its format would throw.
+  return typeof id === "string" &&
+    id !== "" &&
+    typeof client === "string" &&
+    typeof connectedAtMs === "number" &&
+    Number.isSafeInteger(connectedAtMs) &&
+    connectedAtMs >= 0 &&
+    connectedAtMs <= 8.64e15
+    ? { id, client, connectedAtMs }
+    : null;
+}
+
+/**
+ * The pairing of an answer of Rust, or null when the answer is null or has another shape. The result
+ * has only the known fields.
+ *
+ * The code goes into a text for an AI tool, so each other form of a code is refused. A code with no
+ * time left is no code.
+ */
+export function parseMcpPairing(value: unknown): McpPairing | null {
+  if (typeof value !== "object" || value === null) {
+    return null;
+  }
+  const { code, remainingMs, connections } = value as Record<string, unknown>;
+  if (
+    (code !== null && !(typeof code === "string" && CODE_PATTERN.test(code))) ||
+    typeof remainingMs !== "number" ||
+    !(remainingMs >= 0 && remainingMs <= MAX_CODE_TIME_MS) ||
+    !Array.isArray(connections)
+  ) {
+    return null;
+  }
+  const clients = connections.map(parseMcpConnection);
+  if (!clients.every((client) => client !== null)) {
+    return null;
+  }
+  return code === null || remainingMs === 0
+    ? { code: null, remainingMs: 0, connections: clients }
+    : { code, remainingMs, connections: clients };
+}
+
 /**
  * True for a token that an `Authorization` header can carry: the `token68` form of a bearer token.
  * Such a text needs no escape in JSON or in TOML.

@@ -1,4 +1,5 @@
-//! Tests of the MCP service over real connections. The tests of its state are in `service`.
+//! Tests of the MCP service over real connections. The tests of its state are in `service`, and the
+//! ones of the clients that pair are in `pairing`.
 
 use super::http::{Limits, MAX_REQUEST_BYTES};
 use super::project::tests::{broker, reply, take_next};
@@ -19,10 +20,10 @@ const SESSION_PROTOCOL: &str = "2025-11-25";
 const STATELESS_PROTOCOL: &str = "2026-07-28";
 
 /// Longer than each wait of a test that passes.
-const TEST_LIMIT: Duration = Duration::from_secs(20);
+pub(super) const TEST_LIMIT: Duration = Duration::from_secs(20);
 
 /// Limits that no test reaches by accident.
-const LONG: Limits = Limits {
+pub(super) const LONG: Limits = Limits {
     connections: 16,
     head_time: TEST_LIMIT,
     body_time: TEST_LIMIT,
@@ -30,7 +31,7 @@ const LONG: Limits = Limits {
 };
 
 /// The system gives a free port to each start, so the tests can run at the same time.
-const FREE_PORT: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+pub(super) const FREE_PORT: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
 
 /// The page of a main window. It answers each request at once, with the project that it shows or
 /// with a refusal, as `src/features/mcpProject/reader.ts` does.
@@ -121,7 +122,7 @@ pub(super) fn service_on_a_free_port() -> (Arc<McpService>, Arc<AtomicUsize>) {
 }
 
 /// Starts `service`, and gives its URL and its token.
-async fn start(service: &Arc<McpService>) -> (String, String) {
+pub(super) async fn start(service: &Arc<McpService>) -> (String, String) {
     let status = service.set_enabled(true).await.expect("it starts");
     let url = status.url.expect("a service that runs has an address");
     let token = service.token().expect("a service that runs has a token");
@@ -129,7 +130,7 @@ async fn start(service: &Arc<McpService>) -> (String, String) {
 }
 
 /// A service that runs, with its URL and its token.
-async fn running(limits: Limits) -> (Arc<McpService>, String, String) {
+pub(super) async fn running(limits: Limits) -> (Arc<McpService>, String, String) {
     let (service, _) = service_at(FREE_PORT, limits);
     let (url, token) = start(&service).await;
     (service, url, token)
@@ -190,7 +191,7 @@ fn list_tools() -> Value {
 }
 
 /// A call of a tool by a client with `token`.
-fn tool_call(url: &str, token: &str, name: &str, arguments: &Value) -> RequestBuilder {
+pub(super) fn tool_call(url: &str, token: &str, name: &str, arguments: &Value) -> RequestBuilder {
     let params = json!({ "name": name, "arguments": arguments });
     with_token(
         post(url, SESSION_PROTOCOL, &request("tools/call", params)),
@@ -209,7 +210,7 @@ fn content_of(body: &Value, is_error: bool) -> Value {
 }
 
 /// The value of a tool that succeeds.
-async fn read(url: &str, token: &str, name: &str, arguments: Value) -> Value {
+pub(super) async fn read(url: &str, token: &str, name: &str, arguments: Value) -> Value {
     content_of(
         &answer(tool_call(url, token, name, &arguments)).await.1,
         false,
@@ -225,7 +226,7 @@ async fn refusal(url: &str, token: &str, name: &str, arguments: Value) -> Value 
 }
 
 /// The status of a request that a client with `token` sends.
-async fn status_with(url: &str, token: &str) -> StatusCode {
+pub(super) async fn status_with(url: &str, token: &str) -> StatusCode {
     answer(with_token(
         post(url, SESSION_PROTOCOL, &list_tools()),
         token,

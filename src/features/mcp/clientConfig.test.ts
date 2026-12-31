@@ -4,6 +4,7 @@ import {
   isMcpClientId,
   MCP_CLIENT_FILES,
   MCP_CLIENT_IDS,
+  mcpBridgeConfig,
   mcpClientConfig,
 } from "./clientConfig";
 
@@ -67,6 +68,53 @@ describe("mcpClientConfig", () => {
         expect(() => mcpClientConfig(client, { url, token: TOKEN }), url).toThrow(
           /^The address of the MCP server is not valid\.$/,
         );
+      }
+    }
+  });
+});
+
+describe("mcpBridgeConfig", () => {
+  const COMMANDS = [
+    "/Applications/QuipClip.app/Contents/MacOS/quipclip",
+    String.raw`C:\Program Files\QuipClip\quipclip.exe`,
+    `/Users/me/My "best" $(apps)/剪辑/quipclip`,
+  ] as const;
+
+  it("gives Codex a TOML table with an escaped path", () => {
+    expect(mcpBridgeConfig("codex", COMMANDS[1])).toBe(
+      [
+        "[mcp_servers.quipclip]",
+        String.raw`command = "C:\\Program Files\\QuipClip\\quipclip.exe"`,
+        'args = ["--mcp-stdio"]',
+        "",
+      ].join("\n"),
+    );
+    expect(mcpBridgeConfig("codex", COMMANDS[2])).toContain(
+      String.raw`command = "/Users/me/My \"best\" $(apps)/剪辑/quipclip"`,
+    );
+    // TOML allows no DEL in a string, and JSON does.
+    expect(mcpBridgeConfig("codex", "/a\u007fb")).toContain(
+      String.raw`command = "/a\u007fb"`,
+    );
+  });
+
+  it("gives each other tool valid JSON with the path, one name and no secret", () => {
+    for (const command of COMMANDS) {
+      const plain = { command, args: ["--mcp-stdio"] };
+      const typed = { type: "stdio", ...plain };
+      const expected = {
+        claudeCode: { mcpServers: { quipclip: typed } },
+        geminiCli: { mcpServers: { quipclip: plain } },
+        cursor: { mcpServers: { quipclip: typed } },
+        vsCode: { servers: { quipclip: typed } },
+        generic: { mcpServers: { quipclip: typed } },
+      };
+      for (const client of MCP_CLIENT_IDS) {
+        if (client !== "codex") {
+          expect(JSON.parse(mcpBridgeConfig(client, command)), client).toEqual(
+            expected[client],
+          );
+        }
       }
     }
   });

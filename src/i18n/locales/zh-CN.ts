@@ -1567,7 +1567,7 @@ export const zhCN: TranslationCatalog = {
       off: "未开启",
       starting: "正在开启…",
       on: "已开启，AI 工具可以连接。",
-      regenerated: "已重新生成令牌。请复制新配置。",
+      regenerated: "已重新生成令牌。请重新连接 AI 工具。",
       busy: "正在应用更改…",
       stopping: "正在关闭…",
       unreadable: "无法读取状态，稍后会自动重试。",
@@ -1575,18 +1575,62 @@ export const zhCN: TranslationCatalog = {
     error: {
       startFailed: "无法启动服务器。请重新开启以重试。",
       projectUnavailable: "无法读取项目。请等主窗口加载完成后重试。",
-      stopped: "服务器意外停止。请重新开启并复制新配置。",
+      stopped: "服务器意外停止。请重新开启，然后重新连接 AI 工具。",
     },
     failure: {
       enable: "无法开启服务器，请重试。",
       disable: "无法关闭服务器。请重试，或退出 QuipClip 以停止服务器。",
       rotate: "无法生成新令牌，请重试。",
+      disconnect:
+        "无法断开 ID 尾号为 {{id}} 的客户端。请重试，或关闭此开关以断开所有客户端。",
     },
     copyFailure: {
       clipboard: "无法复制到剪贴板，请重试。",
       tokenUnavailable: "无法读取令牌，请重试。",
       serverChanged: "复制期间服务器或令牌已更改，未复制任何内容。请重试。",
       tokenChanged: "复制期间令牌已更改，复制的内容无效。请重新复制。",
+      codeUnavailable: "无法生成新的配对码，请重试。",
+      codeChanged: "复制期间配对码已失效，复制的提示词无法使用。请重新复制。",
+      setupUnavailable: "无法确定 QuipClip 的安装位置，请重试。",
+    },
+    pairing: {
+      title: "配对码",
+      expires: "{{time}} 后过期",
+      ended: "已使用或已过期",
+      loading: "正在获取配对码…",
+      refresh: "更换配对码",
+      copyPrompt: "复制连接提示词",
+      prompt:
+        "请使用配对码 {{code}} 调用 QuipClip MCP 的 connect 工具，再用返回的 connectionId 调用 get_project。概述项目内容，然后等待我的下一步指示。",
+      rules:
+        "每次复制都会生成新的配对码，之前的配对码随即失效。配对码仅可使用一次，有效期最长两分钟，使用后直接授予只读权限，不会再次征求确认。请仅提供给可信任的 AI 工具。",
+      unavailable:
+        "配对码不可用。请关闭此开关再重新开启，或使用下方的地址和令牌直接连接。",
+      done: {
+        newCode: "新的配对码已就绪",
+        disconnected: "已断开客户端",
+      },
+    },
+    connections: {
+      title: "已配对的客户端",
+      none: "尚无已配对的客户端。",
+      unnamed: "未命名的客户端",
+      id: "ID 尾号 {{id}}",
+      access: "只读 · 连接于 {{time}}",
+      disconnect: "断开",
+      disconnecting: "正在断开…",
+      unverified:
+        "名称由客户端自行提供，未经 QuipClip 验证。如需区分客户端，请将 ID 尾号与 AI 工具中的 connectionId 对照。",
+    },
+    setup: {
+      title: "首次使用配置",
+      steps:
+        "每个 AI 工具只需配置一次。请复制下方配置，添加到 AI 工具中，然后重启该工具。此配置不含令牌，适用于所有项目。如果移动了 QuipClip，请重新复制。",
+      copy: "复制首次配置",
+    },
+    http: {
+      title: "高级 / HTTP",
+      hint: "不使用配对码，直接连接。每次开启此开关后，配置都会改变。",
     },
     address: "服务器地址",
     copyAddress: "复制服务器地址",
@@ -1612,9 +1656,9 @@ export const zhCN: TranslationCatalog = {
     },
     warning: {
       privacy:
-        "AI 工具可以读取当前项目的时间轴、媒体信息、播放状态、字幕和波形电平，但不能修改项目。读取的内容可能会发送给其 AI 服务提供商。要共享其他项目，请关闭此开关再重新开启，然后复制新配置。",
+        "AI 工具可以读取当前项目的时间轴、媒体信息、播放状态、字幕和波形电平，但不能修改项目。读取的内容可能会发送给其 AI 服务提供商。要共享其他项目，请关闭此开关再重新开启，然后复制新提示词。使用 HTTP 直接连接时，请复制新配置。",
       token:
-        "请勿分享配置。重新生成令牌、关闭此开关或退出 QuipClip 后，配置中的令牌即失效。",
+        "请勿分享配置。重新生成令牌、关闭此开关或退出 QuipClip 后，配置中的令牌即失效。重新生成令牌还会断开所有已配对的客户端。",
     },
   },
   subtitleSaveError: {

@@ -1,10 +1,12 @@
 //! The commands of the MCP service (`crate::mcp`).
 //!
 //! The main window and the AI window read the status. Only the AI window turns the service on or
-//! off, rotates the token and reads it: `capabilities/ai.json` alone grants those three commands.
-//! Only the main window takes and answers the reads of the project, which it alone holds.
+//! off, rotates the token and reads it, and only it reads and replaces the code of the pairing and
+//! ends the access of a paired client: `capabilities/ai.json` alone grants those commands. Only the
+//! main window takes and answers the reads of the project, which it alone holds.
 
-use crate::mcp::{McpError, McpService, McpStatus, ProjectRequests};
+use crate::mcp::{McpError, McpService, McpStatus, PairingView, ProjectRequests};
+use std::path::Path;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, Runtime, State, WebviewWindow};
 
@@ -52,6 +54,81 @@ pub async fn rotate_mcp_token(service: State<'_, Arc<McpService>>) -> Result<Mcp
 #[tauri::command]
 pub fn read_mcp_token(service: State<'_, Arc<McpService>>) -> Result<String, McpError> {
     service.token()
+}
+
+/// The code of the pairing, the rest of its time and the paired clients. The answer is null when the
+/// service is off and when no client can pair. The AI window reads it again and again while the
+/// service runs, because no event has a code.
+///
+/// The check of the label in this command and in the next three is a second guard behind
+/// `capabilities/ai.json`.
+#[tauri::command]
+pub fn read_mcp_pairing(
+    window: WebviewWindow,
+    service: State<'_, Arc<McpService>>,
+) -> Option<PairingView> {
+    for_ai_window(window.label(), || service.pairing())
+}
+
+/// Replaces the code of the pairing by a new one with its whole time. The paired clients stay.
+#[tauri::command]
+pub fn refresh_mcp_code(
+    window: WebviewWindow,
+    service: State<'_, Arc<McpService>>,
+) -> Option<PairingView> {
+    for_ai_window(window.label(), || service.refresh_code())
+}
+
+/// Ends the access of the paired client `id`. The answer is false when no such client is paired, for
+/// example because it left.
+#[tauri::command]
+pub fn revoke_mcp_connection(
+    window: WebviewWindow,
+    service: State<'_, Arc<McpService>>,
+    id: String,
+) -> bool {
+    for_ai_window(window.label(), || service.revoke_connection(&id))
+}
+
+/// The absolute path of this application, which an AI client starts as its bridge
+/// (`crate::mcp::bridge`). It does not need a service that runs. The answer is null when the system
+/// gives no path or when the path is no Unicode text, because a configuration could not hold it.
+#[tauri::command]
+pub fn mcp_bridge_command(window: WebviewWindow) -> Option<String> {
+    for_ai_window(window.label(), || {
+        command_text(&std::env::current_exe().ok()?)
+    })
+}
+
+/// The answer for the AI window. Another window gets the empty one, and `answer` does not run.
+fn for_ai_window<T: Default>(label: &str, answer: impl FnOnce() -> T) -> T {
+    if label == crate::AI_WINDOW_LABEL {
+        answer()
+    } else {
+        T::default()
+    }
+}
+
+/// `executable` as a client can start it. The system can give a path that is relative or has a `.`,
+/// for example after a start from a shell. This resolves no link, because the target of a link can
+/// change with an update. On Windows, a path in the verbatim form `\\?\C:\` loses its prefix, which
+/// some clients cannot start.
+fn command_text(executable: &Path) -> Option<String> {
+    let path = std::path::absolute(executable).ok()?;
+    let path = path.into_os_string().into_string().ok()?;
+    Some(if cfg!(windows) {
+        without_verbatim_prefix(path)
+    } else {
+        path
+    })
+}
+
+/// `path` without the prefix `\\?\`, when a drive letter comes after it.
+fn without_verbatim_prefix(path: String) -> String {
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
+        _ => path,
+    }
 }
 
 /// Gives the request of the read `id` of the project to the page of the main window, once. The ID
@@ -107,6 +184,57 @@ mod tests {
     use serde_json::json;
     use tauri::async_runtime::block_on;
     use tokio::sync::mpsc::unbounded_channel;
+
+    #[test]
+    fn only_the_ai_window_gets_an_answer_about_the_pairing() {
+        for label in [
+            crate::MAIN_WINDOW_LABEL,
+            crate::SETTINGS_WINDOW_LABEL,
+            crate::SUBTITLES_WINDOW_LABEL,
+            "",
+            "AI",
+        ] {
+            let refused = |_: &str| -> bool { panic!("{label:?} reached the service") };
+            assert!(!for_ai_window(label, || refused("a revoke")));
+            assert_eq!(
+                for_ai_window(label, || Some(refused("a read"))),
+                None,
+                "{label:?}"
+            );
+        }
+        assert!(for_ai_window(crate::AI_WINDOW_LABEL, || true));
+        assert_eq!(for_ai_window(crate::AI_WINDOW_LABEL, || Some(1)), Some(1));
+    }
+
+    #[test]
+    fn the_command_of_the_bridge_is_the_absolute_path_of_this_program() {
+        let own = std::env::current_exe().expect("the test binary has a path");
+        let command = command_text(&own).expect("the path is text");
+        assert!(Path::new(&command).is_absolute());
+        assert!(Path::new(&command).is_file());
+
+        let relative = command_text(Path::new("./quipclip")).expect("the path is text");
+        assert!(Path::new(&relative).is_absolute());
+        assert!(relative.ends_with("quipclip") && !relative.contains("./"));
+    }
+
+    #[test]
+    fn a_verbatim_path_loses_its_prefix_only_before_a_drive() {
+        for (path, plain) in [
+            (r"\\?\C:\Apps\QuipClip.exe", r"C:\Apps\QuipClip.exe"),
+            (r"C:\Apps\QuipClip.exe", r"C:\Apps\QuipClip.exe"),
+            (
+                r"\\?\UNC\server\share\QuipClip.exe",
+                r"\\?\UNC\server\share\QuipClip.exe",
+            ),
+            (
+                r"\\server\share\QuipClip.exe",
+                r"\\server\share\QuipClip.exe",
+            ),
+        ] {
+            assert_eq!(without_verbatim_prefix(path.to_owned()), plain);
+        }
+    }
 
     #[test]
     fn only_the_main_window_takes_and_answers_a_read_and_only_once() {
