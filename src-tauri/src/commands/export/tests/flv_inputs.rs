@@ -364,6 +364,7 @@ fn an_flv_source_gets_its_slices_and_a_cancel_ends_the_run() {
         audio_mode: ExportAudioMode::Encode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     };
     let cache_root = directory.path.join("cache");
     let work = WorkDirectory::create(

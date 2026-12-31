@@ -3,8 +3,11 @@ import {
   isMcpToken,
   MCP_ERROR_CODES,
   MCP_GRANTS,
+  mcpFoldersFor,
   mcpGrantsOf,
   mcpServerPort,
+  missingMcpFolders,
+  NO_MCP_FOLDERS,
   NO_MCP_GRANTS,
   parseMcpPairing,
   parseMcpStatus,
@@ -152,8 +155,20 @@ describe("parseMcpStatus", () => {
       expect(parseMcpStatus({ ...ON, [grant]: false })).toStrictEqual(ON);
       expect(parseMcpStatus({ ...OFF, [grant]: true })).toStrictEqual(OFF);
     }
-    const all = { ...ON, media: true, control: true, edit: true, export: true };
+    const all = {
+      ...ON,
+      media: true,
+      control: true,
+      edit: true,
+      export: true,
+      files: true,
+      save: true,
+      recognize: true,
+      render: true,
+    };
     expect(parseMcpStatus(all)).toStrictEqual(all);
+    // A path has no place in the status.
+    expect(parseMcpStatus({ ...all, inputFolder: "/Users/a" })).toStrictEqual(all);
   });
 
   it("refuses a malformed grant, because the page must not hide an access", () => {
@@ -235,18 +250,43 @@ describe("parseMcpStatus", () => {
 
 describe("mcpGrantsOf", () => {
   it("has the grants of the server that runs, and none for another status", () => {
-    const status = parseMcpStatus({ ...ON, control: true, export: true });
-    expect(mcpGrantsOf(status)).toEqual({
-      ...NO_MCP_GRANTS,
-      control: true,
-      export: true,
-    });
+    for (const grant of MCP_GRANTS) {
+      expect(mcpGrantsOf(parseMcpStatus({ ...ON, [grant]: true }))).toEqual({
+        ...NO_MCP_GRANTS,
+        [grant]: true,
+      });
+    }
     for (const other of [ON, OFF, null]) {
       expect(mcpGrantsOf(other)).toEqual(NO_MCP_GRANTS);
     }
     expect(mcpGrantsOf({ ...OFF, edit: true })).toEqual(NO_MCP_GRANTS);
     expect(Object.keys(NO_MCP_GRANTS)).toEqual([...MCP_GRANTS]);
     expect(Object.values(NO_MCP_GRANTS)).not.toContain(true);
+  });
+});
+
+describe("the folders of the grants", () => {
+  it("are needed only by the grants that read or write files", () => {
+    for (const [grants, folders] of [
+      [{ media: true, control: true, edit: true, export: true, recognize: true }, []],
+      [{ files: true }, ["input"]],
+      [{ save: true }, ["output"]],
+      [{ render: true }, ["output"]],
+      [{ save: true, render: true }, ["output"]],
+      [{ files: true, render: true }, ["input", "output"]],
+    ] as const) {
+      expect(mcpFoldersFor({ ...NO_MCP_GRANTS, ...grants })).toEqual(folders);
+    }
+  });
+
+  it("are missing until the user chose each one", () => {
+    const grants = { ...NO_MCP_GRANTS, files: true, save: true };
+    const input = "/Users/a/In";
+    const output = "/Users/a/Out";
+    expect(missingMcpFolders(grants, NO_MCP_FOLDERS)).toEqual(["input", "output"]);
+    expect(missingMcpFolders(grants, { input, output: null })).toEqual(["output"]);
+    expect(missingMcpFolders(grants, { input, output })).toEqual([]);
+    expect(missingMcpFolders(NO_MCP_GRANTS, NO_MCP_FOLDERS)).toEqual([]);
   });
 });
 

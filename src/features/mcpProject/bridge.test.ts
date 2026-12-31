@@ -4,6 +4,12 @@ import type { McpActionRunner } from "./action";
 import { startMcpReadBridge } from "./bridge";
 import { createMcpProjectReader, type McpProjectReader } from "./reader";
 import { createFixture, mediaFile, segment } from "./testSupport";
+import type {
+  McpWorkflowJob,
+  McpWorkflowPresets,
+  McpWorkflowRunners,
+  WorkflowTask,
+} from "./workflow";
 
 const CURRENT = { tool: "current_project" };
 const STALE = { ok: false, error: "staleProject" };
@@ -320,6 +326,7 @@ describe("the bridge of the MCP reads", () => {
       },
       current: () => ({ projectId: "open-1", revision: 1 }),
       isCurrent: () => true,
+      keepProject: () => false,
       dispose: () => {},
     };
     startMcpReadBridge({ ...options, createReader: () => reader });
@@ -521,6 +528,25 @@ describe("the actions of the bridge", () => {
     expect(act).not.toHaveBeenCalled();
   });
 
+  it("refuses an action when the server started again during its take", async () => {
+    const { act, ask, holdTake, invoke, send, start } = createActionHarness();
+    start();
+    await ask(CURRENT);
+    for (const [index, request] of [PLAY, RENAME].entries()) {
+      const id = idOf(100 + index);
+      const give = holdTake();
+      send({ id });
+      // The project is the same one, so only the start of the server tells the old access.
+      expect(await ask(CURRENT)).toEqual([{ ok: true, value: VERSION }]);
+      give(request);
+      await settle();
+      expect(invoke).toHaveBeenLastCalledWith("answer_mcp_read", { id, result: STALE });
+    }
+    expect(act).not.toHaveBeenCalled();
+    expect(await ask(PLAY)).toMatchObject([{ ok: true }]);
+    expect(act).toHaveBeenCalledTimes(1);
+  });
+
   it("does nothing when the take ends after the release", async () => {
     const { act, ask, holdTake, send, start } = createActionHarness();
     const release = start();
@@ -538,6 +564,252 @@ describe("the actions of the bridge", () => {
     start();
     await ask(CURRENT);
     expect(await ask({ ...PLAY, expiresAtMs: Date.now() + 60_000 })).toEqual([
+      { ok: false, error: "actionUnavailable" },
+    ]);
+  });
+});
+
+// `workflow.test.ts` covers the rules of the jobs.
+describe("the jobs of the bridge", () => {
+  const VERSION = { projectId: "open-1", revision: 1 };
+  const HEAD = {
+    tool: "workflow",
+    projectId: "open-1",
+    owner: "0123456789abcdef0123456789abcdef",
+    expiresAtMs: 5000,
+  };
+  const OPEN = {
+    ...HEAD,
+    operation: "open_project",
+    revision: 1,
+    args: { path: "/Users/someone/a.qcproj", inputRoot: "/Users/someone" },
+  };
+  const LIST = { ...HEAD, operation: "list_export_presets", revision: 1, args: {} };
+  const PRESETS: McpWorkflowPresets = {
+    activePresetId: "web",
+    presets: [
+      {
+        id: "web",
+        name: "Web",
+        container: "mp4",
+        defaultStreams: "videoAndAudio",
+        videoEncoder: "libx264",
+        audioEncoder: "aac",
+      },
+    ],
+  };
+
+  /** A bridge whose open of a project ends when the test says, with a clock that the test moves. */
+  function createJobHarness() {
+    const harness = createHarness();
+    const clock = { now: 0 };
+    const opens: { task: WorkflowTask; end: (code: string | null) => void }[] = [];
+    const unused = () => Promise.resolve("unused");
+    const listExportPresets = vi.fn<McpWorkflowRunners["listExportPresets"]>(
+      () => PRESETS,
+    );
+    /** Holds the next list of the presets, and gives the function that ends it. */
+    const holdPresets = () => {
+      let give!: (presets: McpWorkflowPresets) => void;
+      listExportPresets.mockImplementationOnce(
+        () =>
+          new Promise<McpWorkflowPresets>((resolve) => {
+            give = resolve;
+          }),
+      );
+      return (presets: McpWorkflowPresets) => give(presets);
+    };
+    const workflow: McpWorkflowRunners = {
+      isBlocked: () => false,
+      listExportPresets,
+      importMedia: unused,
+      openProject: (_path, _inputRoot, task) =>
+        new Promise((end) => {
+          opens.push({ task, end });
+        }),
+      saveProject: unused,
+      transcribe: unused,
+      exportProject: unused,
+    };
+    const start = () =>
+      startMcpReadBridge({
+        ...harness.options,
+        createReader: harness.createReader,
+        workflow,
+        now: () => clock.now,
+      });
+    const replaceProject = () => harness.stores.timeline.getState().clearTimeline();
+    return {
+      ...harness,
+      clock,
+      holdPresets,
+      listExportPresets,
+      opens,
+      replaceProject,
+      start,
+    };
+  }
+
+  it("opens a project for a client, which keeps its access and reads the job", async () => {
+    const { ask, opens, replaceProject, start } = createJobHarness();
+    start();
+    // From before a reload of the page.
+    expect(await ask(OPEN)).toEqual([STALE]);
+    await ask(CURRENT);
+    const [started] = (await ask(OPEN)) as [{ value: McpWorkflowJob }];
+    expect(started).toMatchObject({ ok: true, value: { state: "running" } });
+
+    expect(opens[0].task.keepProject(replaceProject)).toBe(true);
+    opens[0].end(null);
+    await settle();
+    const { jobId } = started.value;
+    expect(await ask({ ...HEAD, operation: "get_job", args: { jobId } })).toEqual([
+      {
+        ok: true,
+        value: {
+          jobId,
+          operation: "open_project",
+          state: "succeeded",
+          progress: 1,
+          cancellable: false,
+        },
+      },
+    ]);
+    const [project] = (await ask({ tool: "get_project", projectId: "open-1" })) as [
+      { ok: true; value: { revision: number } },
+    ];
+    expect(project).toMatchObject({ ok: true, value: { clips: { total: 0 } } });
+    expect(project.value.revision).toBeGreaterThan(1);
+  });
+
+  it("does not open a project over the access of a later start of the server", async () => {
+    const { ask, opens, replaceProject, start } = createJobHarness();
+    start();
+    await ask(CURRENT);
+    await ask(OPEN);
+    // The project is the same one, so its identifier and its revision stay.
+    expect(await ask(CURRENT)).toEqual([{ ok: true, value: VERSION }]);
+    expect(opens[0].task.current()).toBe(true);
+    expect(opens[0].task.keepProject(replaceProject)).toBe(false);
+    expect(await ask({ tool: "get_project", ...VERSION })).toMatchObject([
+      { ok: true, value: { clips: { total: 1 } } },
+    ]);
+  });
+
+  it("starts no job when the server started again during the take", async () => {
+    const { ask, holdTake, invoke, listExportPresets, opens, send, start } =
+      createJobHarness();
+    start();
+    await ask(CURRENT);
+    for (const [index, request] of [OPEN, LIST].entries()) {
+      const id = idOf(100 + index);
+      const give = holdTake();
+      send({ id });
+      expect(await ask(CURRENT)).toEqual([{ ok: true, value: VERSION }]);
+      give(request);
+      await settle();
+      expect(invoke).toHaveBeenLastCalledWith("answer_mcp_read", { id, result: STALE });
+    }
+    expect(opens).toHaveLength(0);
+    expect(listExportPresets).not.toHaveBeenCalled();
+    // The same request of the new access starts its job.
+    expect(await ask(OPEN)).toMatchObject([{ ok: true, value: { state: "running" } }]);
+    expect(opens).toHaveLength(1);
+  });
+
+  it("changes nothing after the release", async () => {
+    const { ask, opens, replaceProject, start } = createJobHarness();
+    const release = start();
+    await ask(CURRENT);
+    await ask(OPEN);
+    release();
+    expect(opens[0].task.current()).toBe(false);
+    expect(opens[0].task.keepProject(replaceProject)).toBe(false);
+  });
+
+  it("answers with the presets after their wait, and holds no other request", async () => {
+    const { ask, holdPresets, invoke, start } = createJobHarness();
+    start();
+    await ask(CURRENT);
+    const give = holdPresets();
+    expect(await ask(LIST)).toEqual([]);
+    expect(await ask({ tool: "get_project", ...VERSION })).toMatchObject([
+      { ok: true, value: VERSION },
+    ]);
+    expect(await ask(OPEN)).toMatchObject([{ ok: true, value: { state: "running" } }]);
+
+    invoke.mockClear();
+    give(PRESETS);
+    await settle();
+    const result = { ok: true, value: PRESETS };
+    expect(invoke.mock.calls).toEqual([["answer_mcp_read", { id: idOf(2), result }]]);
+    expect(await ask(LIST)).toEqual([result]);
+  });
+
+  it("refuses the presets when the access or the time ended during their wait", async () => {
+    const cases: readonly (readonly [
+      (harness: ReturnType<typeof createJobHarness>) => unknown,
+      object,
+    ])[] = [
+      // The next start of the server is for the same project and revision.
+      [({ ask }) => ask(CURRENT), STALE],
+      [
+        ({ clock }) => {
+          clock.now = HEAD.expiresAtMs;
+        },
+        { ok: false, error: "timeout" },
+      ],
+    ];
+    for (const [change, result] of cases) {
+      const harness = createJobHarness();
+      const { ask, holdPresets, invoke, start } = harness;
+      start();
+      await ask(CURRENT);
+      const give = holdPresets();
+      await ask(LIST);
+      await change(harness);
+      give(PRESETS);
+      await settle();
+      expect(invoke).toHaveBeenLastCalledWith("answer_mcp_read", {
+        id: idOf(2),
+        result,
+      });
+    }
+  });
+
+  it("does not answer with presets that come after the release", async () => {
+    const { ask, holdPresets, invoke, start } = createJobHarness();
+    const release = start();
+    await ask(CURRENT);
+    const give = holdPresets();
+    await ask(LIST);
+    invoke.mockClear();
+    release();
+    give(PRESETS);
+    await settle();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("takes no request with the shape of another route", async () => {
+    const { ask, opens, start } = createJobHarness();
+    start();
+    await ask(CURRENT);
+    for (const request of [
+      { ...OPEN, tool: "open_project" },
+      { ...OPEN, path: PRIVATE },
+      { ...OPEN, args: undefined },
+      { ...HEAD, tool: "get_job", args: { jobId: "x" } },
+    ]) {
+      expect(await ask(request)).toEqual([INVALID]);
+    }
+    expect(opens).toHaveLength(0);
+  });
+
+  it("has no job without the runners", async () => {
+    const { ask, start } = createHarness();
+    start();
+    await ask(CURRENT);
+    expect(await ask({ ...OPEN, expiresAtMs: Date.now() + 60_000 })).toEqual([
       { ok: false, error: "actionUnavailable" },
     ]);
   });

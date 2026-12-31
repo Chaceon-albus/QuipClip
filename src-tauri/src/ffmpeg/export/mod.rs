@@ -1105,7 +1105,9 @@ export_error_codes! {
     /// diagnostic (ADR 011).
     SourceKindChanged => "sourceKindChanged",
     /// Produced by [`plan::build_plan`]: the destination path is empty, contains a NUL
-    /// byte, has no file name, has no parent, or is not absolute.
+    /// byte, has no file name, has no parent, or is not absolute. Also produced by
+    /// `commands::export::prepare_export_with`: the destination exists, and the request must create
+    /// it (`createOnly`). The detail names that cause.
     OutputPathInvalid => "outputPathInvalid",
     /// Produced by [`plan::build_plan`]: the destination's parent directory does not exist
     /// or is not a directory.
@@ -1200,7 +1202,8 @@ export_error_codes! {
     /// one audio stream and no video stream.
     OutputStreamsMismatch => "outputStreamsMismatch",
     /// Produced by `commands::export::run::run_export_with`: the renderer could not rename the
-    /// temporary file over the destination.
+    /// temporary file over the destination, or the destination appeared during an export that must
+    /// create it (`createOnly`).
     OutputRenameFailed => "outputRenameFailed",
     /// Produced by `commands::export::run::run_export_with`, on either of ADR 016's two cancel
     /// tests: the user canceled an export in progress.

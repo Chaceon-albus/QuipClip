@@ -4,7 +4,9 @@
 
 use super::fields::{parse_optional_i64_value, parse_optional_text_i64};
 use super::process::{finish_probe_run_with, run_probe_process};
-use super::{ProbeDataError, ProbeError, ProbeParseError, PROBE_POLL_INTERVAL, PROBE_TIMEOUT};
+use super::{
+    ProbeDataError, ProbeError, ProbeInput, ProbeParseError, PROBE_POLL_INTERVAL, PROBE_TIMEOUT,
+};
 use crate::time::{pts_seconds, Pts, Rational};
 use serde::Deserialize;
 use serde_json::Value;
@@ -44,8 +46,18 @@ pub fn probe_first_audio_packet(
     stream_index: u32,
     cancel: &AtomicBool,
 ) -> Result<Option<FirstAudioPacket>, ProbeError> {
+    let input = ProbeInput::any(ffprobe_path, media_path);
+    read_first_audio_packet(input, stream_index, cancel)
+}
+
+/// The body of [`probe_first_audio_packet`], with the limit of `input` for its run.
+pub(in crate::ffmpeg) fn read_first_audio_packet(
+    input: ProbeInput<'_>,
+    stream_index: u32,
+    cancel: &AtomicBool,
+) -> Result<Option<FirstAudioPacket>, ProbeError> {
     let stream = stream_index.to_string();
-    let arguments = [
+    let options = [
         OsStr::new("-v"),
         OsStr::new("error"),
         OsStr::new("-select_streams"),
@@ -58,12 +70,10 @@ pub fn probe_first_audio_packet(
         OsStr::new("%+#1"),
         OsStr::new("-of"),
         OsStr::new("json"),
-        OsStr::new("-i"),
-        media_path.as_os_str(),
     ];
     let run = run_probe_process(
-        ffprobe_path,
-        &arguments,
+        input.ffprobe,
+        &input.arguments(&options),
         PROBE_TIMEOUT,
         PROBE_POLL_INTERVAL,
         Some(cancel),

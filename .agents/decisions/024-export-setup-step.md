@@ -4,7 +4,7 @@
 - Date: 2026-09-22
 - Deciders: capric98
 - Amended by: ADR 038, ADR 036, ADR 048, ADR 049, ADR 052, ADR 053, ADR 058, ADR 061, ADR 067,
-  ADR 070, ADR 072
+  ADR 070, ADR 072, ADR 121
 
 ## Context
 
@@ -175,6 +175,9 @@ the flow: the open step, the confirm step and Back (ADR 067).
 stale: that step then opens no dialog and reports nothing (ADR 072). `read_source_revision`
 gets an optional expected revision. With it, the command compares the file with that revision
 as the check of a source does, with no probe.
+
+ADR 121 adds a separate way to start an export from a copy of a preset.
+The Export action of the user keeps the dialog and the save step.
 
 ## Consequences
 

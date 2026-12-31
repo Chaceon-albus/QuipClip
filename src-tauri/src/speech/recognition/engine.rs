@@ -8,8 +8,9 @@
 //!   says that the Speech framework is available and supports the locale of the language
 //!   ([`check_apple_speech`]). The start starts no probe and waits for none: the Recognize Speech
 //!   dialog asks for a new probe when it opens. A locale that macOS has not installed passes,
-//!   because the worker asks macOS to install it. On Windows, the start refuses each request that
-//!   names this engine (ADR 092).
+//!   because the worker asks macOS to install it. For a request that allows no download, the
+//!   worker fails instead ([`Worker::local_only`]). On Windows, the start refuses each request
+//!   that names this engine (ADR 092).
 //! - `funAsrNano` is available when the manifest of this build names the model, the folder of
 //!   the local data is known, the start takes a shared lock of the model, and the model is
 //!   available while the start holds that lock ([`locate_model`], [`lock_model`],
@@ -36,6 +37,11 @@ use std::process::Command;
 /// The most bytes of the detail of a failed probe that a refusal keeps.
 const MAX_PROBE_DETAIL: usize = 1024;
 
+/// The argument after the locale with which the Apple worker downloads nothing. `Worker.swift` has
+/// the same text. A worker that does not know it refuses its command line, so it downloads nothing
+/// either.
+const LOCAL_ONLY_ARGUMENT: &str = "--local-only";
+
 /// An engine of a recognition (ADR 085, "The engines").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,8 +62,12 @@ pub enum EngineRefusal {
 /// The worker of a recognition, with what its command line names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Worker {
-    /// The Apple worker, with the locale of the language.
-    AppleSpeech { language: Language },
+    /// The Apple worker, with the locale of the language. With `local_only`, it fails when macOS
+    /// must install the assets of the locale, and downloads nothing.
+    AppleSpeech {
+        language: Language,
+        local_only: bool,
+    },
     /// The transcribe worker: the current executable with `--speech-worker`.
     FunAsrNano {
         model: PathBuf,
@@ -66,7 +76,28 @@ pub enum Worker {
     },
 }
 
+/// The arguments of the Apple worker for a recognition.
+fn apple_arguments(language: Language, local_only: bool) -> Vec<&'static str> {
+    let mut arguments = vec![language.locale()];
+    if local_only {
+        arguments.push(LOCAL_ONLY_ARGUMENT);
+    }
+    arguments
+}
+
 impl Worker {
+    /// This worker for a request that allows no download. The transcribe worker never downloads,
+    /// so it does not change.
+    pub fn local_only(self) -> Self {
+        match self {
+            Self::AppleSpeech { language, .. } => Self::AppleSpeech {
+                language,
+                local_only: true,
+            },
+            transcribe @ Self::FunAsrNano { .. } => transcribe,
+        }
+    }
+
     /// The command of the worker, with no console window (ADR 018). The run sets its standard
     /// streams.
     ///
@@ -76,9 +107,12 @@ impl Worker {
     /// of the recognition reports it as `workerStartFailed`.
     pub fn command(&self) -> io::Result<Command> {
         match self {
-            Self::AppleSpeech { language } => {
+            Self::AppleSpeech {
+                language,
+                local_only,
+            } => {
                 let mut command = command_without_console(apple::worker_path()?);
-                command.arg(language.locale());
+                command.args(apple_arguments(*language, *local_only));
                 Ok(command)
             }
             Self::FunAsrNano {
@@ -145,7 +179,10 @@ pub fn check_apple_speech(
                 language.locale()
             ))
         }
-        Some(ProbeOutcome::Report(_)) => Ok(Worker::AppleSpeech { language }),
+        Some(ProbeOutcome::Report(_)) => Ok(Worker::AppleSpeech {
+            language,
+            local_only: false,
+        }),
     }
 }
 
@@ -258,7 +295,8 @@ mod tests {
         assert_eq!(
             check_apple_speech(true, Some(TAHOE), Some(&good), Language::Zh),
             Ok(Worker::AppleSpeech {
-                language: Language::Zh
+                language: Language::Zh,
+                local_only: false,
             })
         );
         assert_eq!(
@@ -355,6 +393,21 @@ mod tests {
                 "ja"
             ]
         );
+    }
+
+    #[test]
+    fn the_apple_worker_gets_the_argument_that_forbids_a_download_only_when_asked() {
+        assert_eq!(apple_arguments(Language::Ja, false), ["ja-JP"]);
+        assert_eq!(
+            apple_arguments(Language::Ja, true),
+            ["ja-JP", "--local-only"]
+        );
+        // The worker is another program, so its source must know the argument and the refusal.
+        let worker = include_str!("../../../speech-apple/Worker.swift");
+        let declared = format!("let localOnlyArgument = \"{LOCAL_ONLY_ARGUMENT}\"");
+        assert!(worker.contains(&declared));
+        let output = include_str!("../../../speech-apple/Output.swift");
+        assert!(output.contains("case assetsNotInstalled"));
     }
 
     #[test]

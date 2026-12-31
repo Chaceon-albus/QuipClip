@@ -1030,6 +1030,7 @@ fn each_real_flv_source_of_an_export_reads_its_slices_through_its_own_head() {
         audio_mode: ExportAudioMode::Encode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     };
     let prepared = prepare_export_with(
         PrepareRequest {
@@ -1441,6 +1442,7 @@ fn a_real_export_converts_a_4_2_2_source_with_the_lanczos_scaler() {
         audio_mode: ExportAudioMode::Encode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     };
     let log = debug_log_of_export(&ffmpeg_path, &ffprobe, &directory, &request);
     let scalers: Vec<&str> = log

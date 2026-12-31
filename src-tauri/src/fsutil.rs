@@ -23,11 +23,12 @@
 //! `From<serde_json::Error>`. A caller chains the two with the existing `?` conversions and
 //! needs nothing new.
 
+use crate::ffmpeg::export::fsinspect::names_open_file;
 use serde::Serialize;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -79,13 +80,7 @@ pub fn write_bytes_atomically_unless(
     bytes: &[u8],
     stop: impl FnOnce() -> bool,
 ) -> io::Result<bool> {
-    let (temporary_path, mut temporary_file) = create_temporary_file(path)?;
-    let mut cleanup = TemporaryFileCleanup::new(temporary_path);
-    let write_result = temporary_file
-        .write_all(bytes)
-        .and_then(|()| temporary_file.sync_all());
-    drop(temporary_file);
-    write_result?;
+    let mut cleanup = write_temporary_file(path, bytes)?;
     if stop() {
         // The guard removes the temporary file.
         return Ok(false);
@@ -93,6 +88,42 @@ pub fn write_bytes_atomically_unless(
     replace_file(cleanup.path(), path)?;
     cleanup.disarm();
     Ok(true)
+}
+
+/// [`write_bytes_atomically`] for a `path` that must not exist.
+///
+/// The bytes are written and synced to a temporary file first, and [`publish_new_file_within`]
+/// then gives it the name `path`. Nothing replaces an entry that has the name at that moment,
+/// whatever created it and whenever: the result is then an error of the kind `AlreadyExists`, the
+/// entry is untouched, and the temporary file is removed.
+///
+/// The directory of `path` must be canonical ([`new_file_destination`]). The test runs before the
+/// temporary file and again before the publication. The temporary file is published or removed only
+/// while its name still is the file of this call ([`reserve_own_temporary_file`]).
+pub fn write_new_bytes_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut cleanup = reserve_own_temporary_file(path)?;
+    if let Some(file) = &cleanup.own {
+        write_and_sync(file, bytes)?;
+    }
+    cleanup.publish_as(path, DEFAULT_REPLACE_BUDGET)?;
+    cleanup.disarm();
+    Ok(())
+}
+
+/// Write and sync `bytes` to a fresh temporary file next to `path`, and close it. The guard of the
+/// result removes the file unless the caller publishes it and disarms the guard.
+fn write_temporary_file(path: &Path, bytes: &[u8]) -> io::Result<TemporaryFileCleanup> {
+    let (temporary_path, temporary_file) = create_temporary_file(path)?;
+    let cleanup = TemporaryFileCleanup::new(temporary_path);
+    let write_result = write_and_sync(&temporary_file, bytes);
+    drop(temporary_file);
+    write_result?;
+    Ok(cleanup)
+}
+
+fn write_and_sync(mut file: &File, bytes: &[u8]) -> io::Result<()> {
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 /// Create a fresh, exclusively-owned temporary file next to `path`.
@@ -227,6 +258,25 @@ pub fn reserve_temporary_path(destination: &Path) -> io::Result<PathBuf> {
     // ffmpeg's muxer re-opening the output for a second pass.
     drop(file);
     Ok(path)
+}
+
+/// [`reserve_temporary_path`] for a caller that must never touch a file of another program.
+///
+/// The directory of `destination` must be canonical ([`new_file_destination`]). The guard keeps the
+/// file open, and it publishes or removes the entry with the temporary name only while that entry is
+/// this file ([`TemporaryFileCleanup::check_own_file`]). The open file does not stop `ffmpeg`: it
+/// shares reading, writing and deletion on Windows, and Unix has no such lock.
+pub(crate) fn reserve_own_temporary_file(destination: &Path) -> io::Result<TemporaryFileCleanup> {
+    new_file_destination(destination)?;
+    let (path, file) = create_temporary_file(destination)?;
+    let cleanup = TemporaryFileCleanup {
+        path,
+        armed: true,
+        own: Some(file),
+    };
+    // The directory can change between the first test and the creation of the file.
+    cleanup.check_own_file()?;
+    Ok(cleanup)
 }
 
 /// The directory a temporary file for `path` belongs in.
@@ -759,9 +809,26 @@ pub(crate) fn retry_waits(budget: Duration) -> impl Iterator<Item = Duration> {
 /// already resolved, because [`replace_file_within`] resolves them one time above its loop.
 #[cfg(windows)]
 fn move_file_write_through(source: &Path, destination: &Path) -> io::Result<()> {
+    move_file(
+        source,
+        destination,
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+    )
+}
+
+/// The flag of `MoveFileExW` that lets it replace a destination. Without it, a destination that
+/// exists fails the call.
+#[cfg(windows)]
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+
+/// The flag of `MoveFileExW` that makes the move durable before the call returns.
+#[cfg(windows)]
+const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+/// One `MoveFileExW` call with `flags`. Both paths arrive already resolved.
+#[cfg(windows)]
+fn move_file(source: &Path, destination: &Path, flags: u32) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
     #[link(name = "Kernel32")]
     extern "system" {
         fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
@@ -772,13 +839,7 @@ fn move_file_write_through(source: &Path, destination: &Path) -> io::Result<()> 
         .encode_wide()
         .chain(Some(0))
         .collect();
-    let result = unsafe {
-        MoveFileExW(
-            source_wide.as_ptr(),
-            destination_wide.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
+    let result = unsafe { MoveFileExW(source_wide.as_ptr(), destination_wide.as_ptr(), flags) };
     if result == 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -818,6 +879,201 @@ pub fn replace_file_within(source: &Path, destination: &Path, _budget: Duration)
     fs::rename(source, destination)
 }
 
+/// The path of a new file at `path`, when the directory in `path` still is its own canonical path.
+///
+/// A caller that must never replace a file got its directory from a check that made it canonical,
+/// and a job can wait long after that check. A symbolic link or a junction that took the place of a
+/// component since then leads to another directory, and so do a relative path and a `..`. Each of them
+/// gives an error of the kind `InvalidInput`. A directory that cannot be resolved gives the error of
+/// the system.
+///
+/// The result has the directory that this call resolved, so a caller never resolves it a second time.
+/// The test and the use of the path are two steps: call this directly ahead of each use.
+pub(crate) fn new_file_destination(path: &Path) -> io::Result<PathBuf> {
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "missing destination file name")
+    })?;
+    let directory = parent_directory(path);
+    let canonical = fs::canonicalize(directory)?;
+    if !is_same_directory_text(directory, &canonical) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the directory of the new file is a link or is not canonical",
+        ));
+    }
+    Ok(canonical.join(file_name))
+}
+
+/// True when `path` and `canonical` have equal components. `fs::canonicalize` gives the verbatim form
+/// of a drive on Windows (`\\?\C:`), so that form and the plain one (`C:`) are equal here.
+fn is_same_directory_text(path: &Path, canonical: &Path) -> bool {
+    fn key(component: Component<'_>) -> Result<u8, Component<'_>> {
+        if let Component::Prefix(prefix) = component {
+            if let Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) = prefix.kind() {
+                return Ok(letter.to_ascii_uppercase());
+            }
+        }
+        Err(component)
+    }
+    path.components()
+        .map(key)
+        .eq(canonical.components().map(key))
+}
+
+/// Give the file `source` the name `destination` in one atomic step, and only when nothing has that
+/// name.
+///
+/// The directory of `destination` must be canonical at this moment ([`new_file_destination`]).
+/// `check` runs directly ahead of each attempt, and its error ends the call. The caller uses it to
+/// refuse a `source` that is not its file any more.
+///
+/// This is the counterpart of [`replace_file_within`] for a caller that must never replace a file.
+/// The operating system tests the name and takes it in one step, so an entry that another program
+/// creates at the last moment is safe too. A file and a symbolic link, also one with no target, refuse
+/// the call with an error of the kind `AlreadyExists`, and the link is not followed. A directory
+/// refuses it with that error or with another one of the system. No path here falls back to a rename
+/// that replaces, so a file system that offers no such step gives an error.
+/// [`check_new_file_publication`] finds that out ahead of a long job.
+///
+/// On macOS the step is `renamex_np` with `RENAME_EXCL`. A file system without it gets a hard link,
+/// as each other Unix does: `link(2)` refuses a name that exists, and the temporary name goes away
+/// behind it. `budget` is unused there, because nothing has to wait.
+///
+/// `Ok` means that `destination` is the complete file. The temporary name is then gone, or a failed
+/// removal left it behind, which is no failure of the publication.
+#[cfg(unix)]
+pub fn publish_new_file_within(
+    source: &Path,
+    destination: &Path,
+    _budget: Duration,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    let destination = new_file_destination(destination)?;
+    check()?;
+    #[cfg(target_os = "macos")]
+    let published = match rename_to_new_name(source, &destination) {
+        Err(error) if matches!(error.raw_os_error(), Some(EINVAL | ENOTSUP)) => {
+            link_to_new_name(source, &destination)
+        }
+        outcome => outcome,
+    };
+    #[cfg(not(target_os = "macos"))]
+    let published = link_to_new_name(source, &destination);
+    published?;
+    // As in `replace_file_within`: a failed sync costs durability across a crash only.
+    let _ = File::open(parent_directory(&destination)).and_then(|directory| directory.sync_all());
+    Ok(())
+}
+
+/// `EINVAL`: the file system does not know the flag of `renamex_np`.
+#[cfg(target_os = "macos")]
+const EINVAL: i32 = 22;
+
+/// `ENOTSUP`: the file system does not support the flag of `renamex_np`.
+#[cfg(target_os = "macos")]
+const ENOTSUP: i32 = 45;
+
+/// Rename `source` to `destination`, which must not exist, with `renamex_np`.
+#[cfg(target_os = "macos")]
+fn rename_to_new_name(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::ffi::{c_char, c_int, c_uint, CString};
+    use std::os::unix::ffi::OsStrExt;
+    const RENAME_EXCL: c_uint = 0x4;
+    extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+    }
+    let source = CString::new(source.as_os_str().as_bytes())?;
+    let destination = CString::new(destination.as_os_str().as_bytes())?;
+    // SAFETY: both pointers name strings with a final NUL that live until the call returns.
+    let result = unsafe { renamex_np(source.as_ptr(), destination.as_ptr(), RENAME_EXCL) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Give `source` the second name `destination`, which must not exist, and then remove the first
+/// name. The file has its complete contents before the link, so no reader sees a partial file.
+#[cfg(unix)]
+fn link_to_new_name(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::hard_link(source, destination)?;
+    let _ = fs::remove_file(source);
+    Ok(())
+}
+
+/// Give the file `source` the name `destination` in one atomic step, and only when nothing has that
+/// name, waiting up to `budget` for a transient sharing failure to clear.
+///
+/// The Unix arm carries the contract. Here the step is `MoveFileExW` with `MOVEFILE_WRITE_THROUGH`
+/// and without `MOVEFILE_REPLACE_EXISTING`, so an entry with the name fails the call with
+/// `ERROR_ALREADY_EXISTS`, and no wait follows. The codes of [`is_transient_sharing_error`] get the
+/// waits of [`retry_waits`], for a scanner that holds the new file. Each attempt makes the same
+/// refusal, and none takes the second layer of [`replace_file_within`], which replaces.
+#[cfg(windows)]
+pub fn publish_new_file_within(
+    source: &Path,
+    destination: &Path,
+    budget: Duration,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    let source = absolute_path_without_following_file(source)?;
+    let mut waits = retry_waits(budget);
+    loop {
+        // Ahead of each attempt, because the directory and the source can change during a wait.
+        let destination = new_file_destination(destination)?;
+        check()?;
+        match move_file(&source, &destination, MOVEFILE_WRITE_THROUGH) {
+            Err(error) if is_transient_sharing_error(&error) => match waits.next() {
+                Some(wait) => std::thread::sleep(wait),
+                None => return Err(error),
+            },
+            outcome => return outcome,
+        }
+    }
+}
+
+/// Refuse the publication on a platform for which this module knows no step that never replaces.
+#[cfg(not(any(unix, windows)))]
+pub fn publish_new_file_within(
+    _source: &Path,
+    _destination: &Path,
+    _budget: Duration,
+    _check: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// Test that the directory of `destination` supports [`publish_new_file_within`], with an empty
+/// file and two temporary names.
+///
+/// An export calls it before the encode: a volume that has no exclusive rename and no hard links
+/// would otherwise refuse the finished file. It does not look at `destination` itself, and it leaves
+/// nothing behind. The directory of `destination` must be canonical ([`new_file_destination`]).
+pub fn check_new_file_publication(destination: &Path) -> io::Result<()> {
+    check_new_file_publication_with(destination, |source, target| {
+        source.publish_as(target, DEFAULT_REPLACE_BUDGET)
+    })
+}
+
+/// [`check_new_file_publication`] with `publish` as its publication, so a test can act as another
+/// program at that moment.
+///
+/// Another program can take a name that is free, so each guard removes only the file that this call
+/// created ([`reserve_own_temporary_file`]).
+fn check_new_file_publication_with(
+    destination: &Path,
+    publish: impl FnOnce(&TemporaryFileCleanup, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut source = reserve_own_temporary_file(destination)?;
+    let mut target = reserve_own_temporary_file(destination)?;
+    target.remove()?;
+    publish(&source, target.path())?;
+    // The file of the source has the name of the target now, so its guard follows it there.
+    source.path.clone_from(&target.path);
+    source.remove()
+}
+
 /// An armed guard that deletes a temporary file unless [`disarm`](Self::disarm) is called.
 ///
 /// [`write_bytes_atomically`] arms this right after creating the temporary file and disarms it
@@ -831,14 +1087,54 @@ pub fn replace_file_within(source: &Path, destination: &Path, _budget: Duration)
 /// the `ffmpeg` spawn fails, the user cancels -- and a bug in any one of those call sites would
 /// leave a zero-byte `.{file_name}.tmp-{pid}-{sequence}` behind in the user's chosen output
 /// folder, not in a temporary directory nobody looks at.
+///
+/// A guard of [`TemporaryFileCleanup::new`] deletes whatever has the name. A guard of
+/// [`reserve_own_temporary_file`] deletes only the file that it holds open. When that file is not
+/// there any more, for example because its directory was moved, the guard deletes nothing, and the
+/// file stays where it was moved to.
 pub(crate) struct TemporaryFileCleanup {
     path: PathBuf,
     armed: bool,
+    /// The file that the entry at `path` must be, or `None` for a guard that does not test it.
+    own: Option<File>,
 }
 
 impl TemporaryFileCleanup {
     pub(crate) fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
+        Self {
+            path,
+            armed: true,
+            own: None,
+        }
+    }
+
+    /// Test that the directory of the temporary name is canonical and that the entry with the name is
+    /// the file of this guard and no link to it. A guard that holds no file has nothing to test.
+    ///
+    /// The test and the use of the path are two steps: call this directly ahead of each use.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`new_file_destination`], and an error of the kind `InvalidInput` for another entry or
+    /// none.
+    pub(crate) fn check_own_file(&self) -> io::Result<()> {
+        let Some(file) = &self.own else {
+            return Ok(());
+        };
+        if names_open_file(&new_file_destination(&self.path)?, file) {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the temporary file was moved or replaced",
+            ))
+        }
+    }
+
+    /// Give the file the free name `destination` ([`publish_new_file_within`]), and test ahead of each
+    /// attempt that it still is the file of this guard. The caller then disarms the guard.
+    pub(crate) fn publish_as(&self, destination: &Path, budget: Duration) -> io::Result<()> {
+        publish_new_file_within(&self.path, destination, budget, || self.check_own_file())
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -848,12 +1144,23 @@ impl TemporaryFileCleanup {
     pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
+
+    /// Delete the file now and disarm the guard. After an error the guard stays armed, and its drop
+    /// tries once more.
+    fn remove(&mut self) -> io::Result<()> {
+        self.check_own_file()?;
+        fs::remove_file(&self.path)?;
+        self.disarm();
+        // Some volumes of Windows free the name only when the last handle closes.
+        self.own = None;
+        Ok(())
+    }
 }
 
 impl Drop for TemporaryFileCleanup {
     fn drop(&mut self) {
         if self.armed {
-            let _ = fs::remove_file(&self.path);
+            let _ = self.remove();
         }
     }
 }
@@ -991,6 +1298,300 @@ mod tests {
         fs::write(&source, b"new contents").unwrap();
         replace_file(&source, &destination).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"new contents");
+    }
+
+    /// The names of the entries of `directory`, sorted.
+    fn entry_names(directory: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// One attempt to publish `source`, with no test of whose file it is.
+    fn publish_at_once(source: &Path, destination: &Path) -> io::Result<()> {
+        publish_new_file_within(source, destination, Duration::ZERO, || Ok(()))
+    }
+
+    #[test]
+    fn a_new_file_is_published_under_a_free_name_and_loses_its_temporary_name() {
+        let directory = TestDirectory::new();
+        let destination = directory.path.join("output.mp4");
+        let source = directory.path.join("source.tmp");
+        fs::write(&source, b"new contents").unwrap();
+
+        publish_at_once(&source, &destination).unwrap();
+
+        assert_eq!(fs::read(&destination).unwrap(), b"new contents");
+        assert_eq!(entry_names(&directory.path), ["output.mp4"]);
+    }
+
+    #[test]
+    fn a_new_file_never_replaces_a_file_or_a_directory() {
+        let directory = TestDirectory::new();
+        let source = directory.path.join("source.tmp");
+        fs::write(&source, b"new contents").unwrap();
+        let file = directory.path.join("file.mp4");
+        fs::write(&file, b"old contents").unwrap();
+        // An empty file is a file: no size makes a name free.
+        let empty = directory.path.join("empty.mp4");
+        fs::write(&empty, b"").unwrap();
+        let folder = directory.path.join("folder.mp4");
+        fs::create_dir(&folder).unwrap();
+
+        for destination in [&file, &empty] {
+            let error = publish_at_once(&source, destination).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        }
+        // The system chooses the error for a directory.
+        assert!(publish_at_once(&source, &folder).is_err());
+
+        assert_eq!(fs::read(&source).unwrap(), b"new contents");
+        assert_eq!(fs::read(&file).unwrap(), b"old contents");
+        assert_eq!(fs::read(&empty).unwrap(), b"");
+        assert!(folder.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_never_replaces_or_follows_a_symbolic_link() {
+        // The step of this platform, and the hard link that a volume without it gets.
+        let steps: [fn(&Path, &Path) -> io::Result<()>; 2] = [publish_at_once, link_to_new_name];
+        let directory = TestDirectory::new();
+        let source = directory.path.join("source.tmp");
+        fs::write(&source, b"new contents").unwrap();
+        let target = directory.path.join("target.txt");
+        fs::write(&target, b"target contents").unwrap();
+        let missing = directory.path.join("missing.txt");
+
+        for (name, target) in [("link.mp4", &target), ("dangling.mp4", &missing)] {
+            let link = directory.path.join(name);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            for publish in steps {
+                let error = publish(&source, &link).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{name}");
+            }
+            assert_eq!(&fs::read_link(&link).unwrap(), target, "{name}");
+        }
+
+        assert_eq!(fs::read(&source).unwrap(), b"new contents");
+        assert_eq!(fs::read(&target).unwrap(), b"target contents");
+        assert!(!missing.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_hard_link_publishes_a_new_file_and_refuses_an_existing_one() {
+        // macOS takes `renamex_np` on its own volumes, so this calls the other step directly.
+        let directory = TestDirectory::new();
+        let source = directory.path.join("source.tmp");
+        fs::write(&source, b"new contents").unwrap();
+        let destination = directory.path.join("output.mp4");
+
+        link_to_new_name(&source, &destination).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"new contents");
+        assert!(!source.exists());
+
+        fs::write(&source, b"later contents").unwrap();
+        let error = link_to_new_name(&source, &destination).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&destination).unwrap(), b"new contents");
+        assert_eq!(fs::read(&source).unwrap(), b"later contents");
+    }
+
+    #[test]
+    fn eight_racing_writers_of_one_new_file_have_exactly_one_winner() {
+        // The test of the name and the use of it are one step, so one writer wins whatever the
+        // interleaving is. A test ahead of a rename that replaces lets several of them win.
+        let directory = TestDirectory::new();
+        let path = directory.path.join("value.txt");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|index| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                thread::spawn(move || {
+                    let contents = format!("contents-{index}").into_bytes();
+                    barrier.wait();
+                    write_new_bytes_atomically(&path, &contents).map(|()| contents)
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+
+        let winners: Vec<_> = results
+            .iter()
+            .filter_map(|result| result.as_ref().ok())
+            .collect();
+        assert_eq!(winners.len(), 1);
+        assert_eq!(&fs::read(&path).unwrap(), winners[0]);
+        assert_eq!(entry_names(&directory.path), ["value.txt"]);
+    }
+
+    #[test]
+    fn a_refused_write_of_a_new_file_keeps_the_old_one_and_leaves_no_temporary_file() {
+        let directory = TestDirectory::new();
+        let path = directory.path.join("value.txt");
+        fs::write(&path, b"old contents").unwrap();
+
+        let error = write_new_bytes_atomically(&path, b"new contents").unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"old contents");
+        assert_eq!(entry_names(&directory.path), ["value.txt"]);
+    }
+
+    #[test]
+    fn the_check_of_the_publication_leaves_the_directory_as_it_was() {
+        let directory = TestDirectory::new();
+        let destination = directory.path.join("output.mp4");
+        check_new_file_publication(&destination).unwrap();
+        assert!(entry_names(&directory.path).is_empty());
+
+        assert!(check_new_file_publication(&directory.path.join("missing/output.mp4")).is_err());
+    }
+
+    #[test]
+    fn the_check_of_the_publication_deletes_no_file_of_another_program() {
+        let directory = TestDirectory::new();
+        let destination = directory.path.join("output.mp4");
+        let mut taken = PathBuf::new();
+
+        // Another program takes the free name, so the publication fails.
+        let error = check_new_file_publication_with(&destination, |source, target| {
+            taken = target.to_path_buf();
+            fs::write(target, b"not ours to delete").unwrap();
+            source.publish_as(target, Duration::ZERO)
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&taken).unwrap(), b"not ours to delete");
+        assert_eq!(entry_names(&directory.path).len(), 1);
+        fs::remove_file(&taken).unwrap();
+
+        // Another program takes the name that the publication released.
+        check_new_file_publication_with(&destination, |source, target| {
+            source.publish_as(target, Duration::ZERO)?;
+            taken = source.path().to_path_buf();
+            fs::write(&taken, b"not ours to delete")
+        })
+        .unwrap();
+        assert_eq!(fs::read(&taken).unwrap(), b"not ours to delete");
+        assert_eq!(entry_names(&directory.path).len(), 1);
+        fs::remove_file(&taken).unwrap();
+
+        // Another program replaces the published file before the check removes it.
+        let error = check_new_file_publication_with(&destination, |source, target| {
+            source.publish_as(target, Duration::ZERO)?;
+            taken = target.to_path_buf();
+            fs::rename(target, directory.path.join("moved"))?;
+            fs::write(target, b"not ours to delete")
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&taken).unwrap(), b"not ours to delete");
+    }
+
+    #[test]
+    fn an_own_temporary_file_is_neither_published_nor_removed_when_another_file_has_its_name() {
+        let directory = TestDirectory::new();
+        let destination = directory.path.join("output.mp4");
+        let cleanup = reserve_own_temporary_file(&destination).unwrap();
+        let reserved = cleanup.path().to_path_buf();
+        fs::rename(&reserved, directory.path.join("moved")).unwrap();
+        fs::write(&reserved, b"not ours to delete").unwrap();
+
+        let error = cleanup
+            .publish_as(&destination, Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(!destination.exists());
+        drop(cleanup);
+        assert_eq!(fs::read(&reserved).unwrap(), b"not ours to delete");
+    }
+
+    #[test]
+    fn an_own_temporary_file_that_another_opener_wrote_is_published_or_removed() {
+        let directory = TestDirectory::new();
+        let destination = directory.path.join("output.mp4");
+        let dropped = reserve_own_temporary_file(&destination).unwrap();
+        fs::write(dropped.path(), b"partial output").unwrap();
+        drop(dropped);
+        assert!(entry_names(&directory.path).is_empty());
+
+        let mut published = reserve_own_temporary_file(&destination).unwrap();
+        fs::write(published.path(), b"ffmpeg output").unwrap();
+        published.publish_as(&destination, Duration::ZERO).unwrap();
+        published.disarm();
+        drop(published);
+        assert_eq!(fs::read(&destination).unwrap(), b"ffmpeg output");
+        assert_eq!(entry_names(&directory.path), ["output.mp4"]);
+    }
+
+    #[test]
+    fn a_new_file_needs_the_canonical_path_of_its_directory() {
+        let directory = TestDirectory::new();
+        let path = directory.path.join("value.txt");
+        assert_eq!(new_file_destination(&path).unwrap(), path);
+
+        fs::create_dir(directory.path.join("sub")).unwrap();
+        // `Path::join` of a verbatim path of Windows would resolve the `..`.
+        let separator = std::path::MAIN_SEPARATOR;
+        let through_parent = PathBuf::from(format!(
+            "{}{separator}sub{separator}..{separator}value.txt",
+            directory.path.to_str().unwrap()
+        ));
+        for refused in [through_parent.as_path(), Path::new("value.txt")] {
+            assert!(new_file_destination(refused).is_err(), "{refused:?}");
+            assert!(write_new_bytes_atomically(refused, b"contents").is_err());
+        }
+        assert_eq!(entry_names(&directory.path), ["sub"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_new_file_accepts_the_plain_drive_of_its_canonical_directory() {
+        let directory = TestDirectory::new();
+        let path = directory.path.join("value.txt");
+        let plain = path.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+
+        assert_eq!(new_file_destination(Path::new(plain)).unwrap(), path);
+        write_new_bytes_atomically(Path::new(plain), b"contents").unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"contents");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_never_goes_through_a_link_that_took_the_place_of_its_directory() {
+        let directory = TestDirectory::new();
+        let output = directory.path.join("output");
+        let elsewhere = directory.path.join("elsewhere");
+        fs::create_dir(&output).unwrap();
+        fs::create_dir(&elsewhere).unwrap();
+        let destination = output.join("value.txt");
+        assert!(new_file_destination(&destination).is_ok());
+        fs::rename(&output, directory.path.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &output).unwrap();
+        // The source is outside of that directory, so only the test of the directory can refuse it.
+        let source = directory.path.join("source.tmp");
+        fs::write(&source, b"new contents").unwrap();
+
+        for result in [
+            write_new_bytes_atomically(&destination, b"new contents"),
+            publish_at_once(&source, &destination),
+            check_new_file_publication(&destination),
+        ] {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+
+        assert!(entry_names(&elsewhere).is_empty());
+        assert!(source.is_file());
     }
 
     #[cfg(unix)]
@@ -1641,7 +2242,12 @@ mod tests {
                     std::process::id()
                 ));
                 match fs::create_dir(&path) {
-                    Ok(()) => return Self { path },
+                    // Canonical, as a new file needs it: the temporary directory of macOS is
+                    // behind a link.
+                    Ok(()) => {
+                        let path = fs::canonicalize(&path).unwrap();
+                        return Self { path };
+                    }
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(error) => panic!("could not create test directory: {error}"),
                 }

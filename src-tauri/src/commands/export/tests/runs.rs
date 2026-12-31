@@ -890,6 +890,124 @@ fn a_cancel_during_the_stream_check_of_a_copy_publishes_nothing() {
     assert!(!reserved.exists());
 }
 
+#[test]
+fn an_export_that_must_create_its_file_keeps_a_file_that_appeared_while_it_ran() {
+    let directory = TestDirectory::new();
+    let destination = fs::canonicalize(&directory.path).unwrap().join("out.mp4");
+    let (mut prepared, _) = prepared_copy_run(&destination);
+    prepared.pending = PendingOutput::reserve_new(&destination).unwrap();
+    let reserved = prepared.pending.path().to_path_buf();
+    let registry = Arc::new(ExportRegistry::default());
+    let slot = registry.begin("42-7").unwrap();
+
+    let error = run_export_with(
+        &slot,
+        prepared,
+        "42-7",
+        |_event| {},
+        |_request, _on_progress| {
+            fs::write(&reserved, b"the finished video").unwrap();
+            fs::write(&destination, b"a file of another program").unwrap();
+            Ok(exited_zero(Some(sample_snapshot(Some(30)))))
+        },
+        |_, _, _| Ok(output_probe(1, 1, Some("1.000000"))),
+    )
+    .unwrap_err();
+
+    assert_eq!(error.code, ExportErrorCode::OutputRenameFailed);
+    // The system made this refusal, so its message stays as the diagnostic.
+    assert!(error.detail.is_some());
+    assert_eq!(
+        fs::read(&destination).unwrap(),
+        b"a file of another program"
+    );
+    assert_eq!(leftover_reservations(&directory), 0);
+}
+
+/// An export to `output/out.mp4` that must create its file. The swap moves `output` away, puts a link
+/// to `elsewhere` in its place, and puts a file of another program there with the reserved name.
+#[cfg(unix)]
+fn swapped_folder_run(directory: &TestDirectory) -> (PreparedExport, PathBuf, impl Fn()) {
+    let root = fs::canonicalize(&directory.path).unwrap();
+    let (output, elsewhere) = (root.join("output"), root.join("elsewhere"));
+    fs::create_dir(&output).unwrap();
+    fs::create_dir(&elsewhere).unwrap();
+    // The work directory of the run is outside of the folder that moves.
+    let (mut prepared, _) = prepared_copy_run(&root.join("out.mp4"));
+    prepared.pending = PendingOutput::reserve_new(&output.join("out.mp4")).unwrap();
+    let foreign = elsewhere.join(prepared.pending.path().file_name().unwrap());
+    let written = foreign.clone();
+    let swap = move || {
+        fs::rename(&output, root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &output).unwrap();
+        fs::write(&written, b"a file of another program").unwrap();
+    };
+    (prepared, foreign, swap)
+}
+
+#[cfg(unix)]
+#[test]
+fn an_export_that_must_create_its_file_does_not_start_when_its_folder_was_swapped() {
+    let directory = TestDirectory::new();
+    let (prepared, foreign, swap) = swapped_folder_run(&directory);
+    swap();
+    let registry = Arc::new(ExportRegistry::default());
+    let slot = registry.begin("42-7").unwrap();
+
+    let error = run_export_with(
+        &slot,
+        prepared,
+        "42-7",
+        |_event| {},
+        |_, _| unreachable!("ffmpeg would write over the file of another program"),
+        |_, _, _| unreachable!("nothing was written"),
+    )
+    .unwrap_err();
+
+    assert_eq!(error.code, ExportErrorCode::OutputNotWritable);
+    assert_eq!(error.detail, None);
+    assert_eq!(fs::read(&foreign).unwrap(), b"a file of another program");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_was_swapped_while_ffmpeg_ran_is_neither_probed_nor_cleaned() {
+    let finished = ExportProcessStatus::Exited {
+        code: Some(0),
+        success: true,
+    };
+    for (status, code) in [
+        (finished, ExportErrorCode::OutputNotWritable),
+        (ExportProcessStatus::Canceled, ExportErrorCode::Canceled),
+    ] {
+        let directory = TestDirectory::new();
+        let (prepared, foreign, swap) = swapped_folder_run(&directory);
+        let registry = Arc::new(ExportRegistry::default());
+        let slot = registry.begin("42-7").unwrap();
+        let events: RefCell<Vec<ExportEvent>> = RefCell::new(Vec::new());
+
+        let error = run_export_with(
+            &slot,
+            prepared,
+            "42-7",
+            |event| events.borrow_mut().push(event),
+            |_request, _on_progress| {
+                swap();
+                Ok(ExportProcessOutcome {
+                    status,
+                    ..exited_zero(Some(sample_snapshot(Some(30))))
+                })
+            },
+            |_, _, _| unreachable!("the path leads to the file of another program"),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.code, code);
+        assert_eq!(published(&events), 0);
+        assert_eq!(fs::read(&foreign).unwrap(), b"a file of another program");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_rename_failure_with_no_operating_system_code_carries_no_detail() {

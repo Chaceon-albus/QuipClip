@@ -117,6 +117,32 @@ describe("Media Import Client", () => {
     expect(result.path).toBe("/Users/test/Videos/clip.mp4");
   });
 
+  it("sends the input folder of an MCP client, also with an expected revision (ADR 121)", async () => {
+    const mockInvoke = vi.fn().mockResolvedValue(createValidImportResult());
+    const options = { invoke: mockInvoke, inputRoot: "/in" };
+
+    await importMedia("/in/a.mp4", undefined, options);
+    await importMedia("/in/a.mp4", { size: 1, mtime: 2 }, options);
+
+    expect(mockInvoke.mock.calls).toEqual([
+      ["import_media", { path: "/in/a.mp4", inputRoot: "/in" }],
+      [
+        "import_media",
+        { path: "/in/a.mp4", expected: { size: 1, mtime: 2 }, inputRoot: "/in" },
+      ],
+    ]);
+
+    mockInvoke.mockReset();
+    mockInvoke.mockResolvedValue({ path: "/in/a.mp4", size: 1, mtime: 2 });
+    await readSourceRevision("/in/a.mp4", { size: 1, mtime: 2 }, options);
+    expect(mockInvoke.mock.calls).toEqual([
+      [
+        "read_source_revision",
+        { path: "/in/a.mp4", expected: { size: 1, mtime: 2 }, inputRoot: "/in" },
+      ],
+    ]);
+  });
+
   it("successfully parses and validates complete import results", async () => {
     const expected = createValidImportResult();
     const mockInvoke = vi.fn().mockResolvedValue(expected);

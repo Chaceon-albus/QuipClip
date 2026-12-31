@@ -92,6 +92,62 @@ describe("project clients", () => {
     expect(project.sources[0].relPath).toBe("clips/a.mp4");
   });
 
+  it("loads with an input folder, where a source can have no candidate (ADR 121)", async () => {
+    const source = {
+      id: "s1",
+      path: "/outside/a.mp4",
+      size: 10,
+      mtime: 1,
+      videoStreamIndex: 0,
+      videoTimeBase: { n: 1, d: 1000 },
+      videoStartPts: null,
+      videoEndPts: null,
+      videoDurationTicks: null,
+      approximateDurationSeconds: null,
+      avgFrameRate: null,
+      rFrameRate: null,
+      reportedFrameCount: null,
+    };
+    const answerWith = (candidates: string[]) => ({
+      path: "/in/cut.qcproj",
+      project: { ...createProject(), sources: [source] },
+      candidates: [candidates],
+      revision: REVISION,
+    });
+    for (const candidates of [[], ["/in/a.mp4"]]) {
+      const mockInvoke = vi.fn().mockResolvedValue(answerWith(candidates));
+      const result = await loadProject("/in/cut.qcproj", {
+        invoke: mockInvoke,
+        inputRoot: "/in",
+      });
+      expect(mockInvoke).toHaveBeenCalledWith("load_project", {
+        path: "/in/cut.qcproj",
+        inputRoot: "/in",
+      });
+      expect(result.candidates).toEqual([candidates]);
+      // The load of the user still needs the path of the source as the last candidate.
+      await expect(
+        loadProject("/in/cut.qcproj", { invoke: mockInvoke }),
+      ).rejects.toMatchObject({ code: "unknown" });
+    }
+  });
+
+  it("asks the backend to create a new file only (ADR 121)", async () => {
+    const mockInvoke = vi
+      .fn()
+      .mockResolvedValue({ path: "/x/new.qcproj", revision: REVISION });
+    const project = createProject();
+    await saveProject("/x/new.qcproj", project, {
+      invoke: mockInvoke,
+      createOnly: true,
+    });
+    expect(mockInvoke).toHaveBeenCalledWith("save_project", {
+      path: "/x/new.qcproj",
+      project,
+      createOnly: true,
+    });
+  });
+
   it("normalizes a backend rejection into a ProjectCommandError with its facts", async () => {
     const mockInvoke = vi.fn().mockRejectedValue({
       code: "invalidProject",

@@ -1201,6 +1201,104 @@ describe("a recognition behind the editor (ADR 110)", () => {
   });
 });
 
+describe("a start with no dialog", () => {
+  it("runs one job behind the editor, which the dialog can open on", async () => {
+    const h = harness();
+    const run = h.dialog.startBehind(TARGET);
+    if (run.kind !== "started") {
+      throw new Error(`the start gave ${run.reason}`);
+    }
+    expect(h.store.getState()).toMatchObject({
+      open: false,
+      target: TARGET,
+      phase: { kind: "running", job: run.job, replacesChanges: false },
+    });
+    expect(h.storeLanguage).not.toHaveBeenCalled();
+    expect(h.dialog.startBehind(TARGET)).toEqual({ kind: "refused", reason: "busy" });
+    h.dialog.show();
+    expect(h.isOpen()).toBe(true);
+    h.dialog.close();
+    h.job(0).handlers.onEnd(FINISHED);
+    expect(await run.ended).toEqual({ kind: "ended", outcome: finishedOutcome(2) });
+    expect(h.phase()).toEqual({ kind: "ended", outcome: finishedOutcome(2) });
+    expect(h.kept()).toHaveLength(1);
+  });
+
+  it("cancels only its own job, and brings no older outcome back", async () => {
+    const h = harness();
+    h.dialog.open(TARGET);
+    h.dialog.recognize();
+    h.dialog.close();
+    h.job(0).handlers.onEnd({ status: "failed", code: "noAudio", detail: null });
+    const run = h.dialog.startBehind(TARGET);
+    if (run.kind !== "started") {
+      throw new Error(`the start gave ${run.reason}`);
+    }
+    run.cancel();
+    expect(h.job(1).cancel).toHaveBeenCalledTimes(1);
+    h.job(1).handlers.onEnd({ status: "canceled" });
+    expect(await run.ended).toEqual({ kind: "idle" });
+    expect(h.phase()).toEqual({ kind: "idle" });
+    h.dialog.open(TARGET);
+    h.dialog.recognize();
+    run.cancel();
+    expect(h.job(2).cancel).not.toHaveBeenCalled();
+  });
+
+  it("forbids a download that the state of the engines did not announce", async () => {
+    const h = harness();
+    h.setNow({ admission: APPLE_READY });
+    const run = h.dialog.startBehind(TARGET);
+    if (run.kind !== "started") {
+      throw new Error(`the start gave ${run.reason}`);
+    }
+    expect(h.job(0).scope).toEqual({ ...VIDEO_A.scope, localOnly: true });
+    // The assets went away after the last probe: the job fails, and the next read shows it.
+    h.job(0).handlers.onEnd({
+      status: "failed",
+      code: "engineUnavailable",
+      detail: null,
+    });
+    expect(await run.ended).toMatchObject({
+      kind: "ended",
+      outcome: { kind: "failed", code: "engineUnavailable" },
+    });
+    expect(h.refreshEngines).toHaveBeenCalledTimes(1);
+    // Recognize of the dialog showed the note, so it can install the assets.
+    h.dialog.open(TARGET);
+    h.dialog.recognize();
+    expect(h.job(1).scope).toBe(VIDEO_A.scope);
+  });
+
+  it("changes nothing at a refusal", () => {
+    const off = harness({ supported: false });
+    expect(off.dialog.startBehind(TARGET)).toEqual({
+      kind: "refused",
+      reason: "unsupportedTarget",
+    });
+
+    const h = harness();
+    h.dialog.open(TARGET);
+    expect(h.dialog.startBehind(TARGET)).toEqual({ kind: "refused", reason: "busy" });
+    h.dialog.recognize();
+    h.dialog.close();
+    h.job(0).handlers.onEnd(FINISHED);
+    const before = h.store.getState();
+    h.setNow({ admission: { kind: "blocked", reason: "noEngine" } });
+    expect(h.dialog.startBehind(TARGET)).toEqual({
+      kind: "refused",
+      reason: "noEngine",
+    });
+    h.setNow({ admission: { ...APPLE_READY, downloadNote: true } });
+    expect(h.dialog.startBehind(TARGET)).toEqual({
+      kind: "refused",
+      reason: "needsDownload",
+    });
+    expect(h.store.getState()).toBe(before);
+    expect(h.jobs).toHaveLength(1);
+  });
+});
+
 describe("the other actions", () => {
   it("stores a language that the user chose only while no job runs", () => {
     const h = harness();

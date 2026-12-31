@@ -10,10 +10,11 @@ use super::action::{ActionCall, ActionError, ActionTool, Outcome};
 use super::decode::{self, Failure, Output, ProcessSlot, RecentRecording, Request, Source};
 use super::media::{Decoder, MediaError};
 use super::pairing::{millis, unix_time_ms};
+use super::paths;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -27,7 +28,8 @@ pub const READ_EVENT: &str = "mcp:read";
 
 /// The reads of a client. `current_project` and `resolve_media` are not among them, because only this
 /// file asks for them. The answer to the second one has the path of a file. The actions are not among
-/// them either, because each one needs a permission ([`ProjectGrant::act`]).
+/// them either, because each one needs a permission ([`ProjectGrant::act`] and
+/// [`ProjectGrant::workflow_request`]).
 const READ_TOOLS: [&str; 3] = ["get_project", "read_transcript", "get_waveform"];
 
 /// The requests that can wait at a time.
@@ -269,6 +271,7 @@ impl ProjectRequests {
             requests: self.clone(),
             project_id: version.project_id.into(),
             permissions: McpPermissions::default(),
+            folders: Arc::default(),
             recent: Arc::default(),
         })
     }
@@ -401,6 +404,55 @@ pub struct McpPermissions {
     /// The open of the export panel, where only the user can start an export.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub export: bool,
+    /// The list of the files in the input folder, the import of media and the open of a project there.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub files: bool,
+    /// The save of a copy of the project in the output folder.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub save: bool,
+    /// The start of a speech recognition.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub recognize: bool,
+    /// The start of an export into the output folder, with no confirmation of the user.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub render: bool,
+}
+
+/// The folders that the user chose for one start, as the AI window sent them.
+///
+/// The path of a folder is private: no status, event, error or log has it. So neither this type nor
+/// [`Folders`] has a `Debug`.
+#[derive(Default)]
+pub struct McpFolders {
+    /// For [`McpPermissions::files`].
+    pub input: Option<String>,
+    /// For [`McpPermissions::save`] and [`McpPermissions::render`].
+    pub output: Option<String>,
+}
+
+/// The folders of a service that runs. Each one is there only with a permission that uses it.
+#[derive(Default)]
+pub(super) struct Folders {
+    input: Option<PathBuf>,
+    output: Option<PathBuf>,
+}
+
+impl Folders {
+    /// Finds the folders that `permissions` need. It gives `None` when one of them is not named or is
+    /// no folder that QuipClip can use. This touches the file system.
+    pub(super) fn open(permissions: McpPermissions, named: &McpFolders) -> Option<Self> {
+        let input = if permissions.files {
+            Some(paths::folder(named.input.as_deref()?)?)
+        } else {
+            None
+        };
+        let output = if permissions.save || permissions.render {
+            Some(paths::folder(named.output.as_deref()?)?)
+        } else {
+            None
+        };
+        Some(Self { input, output })
+    }
 }
 
 /// The access to one project. A clone gives access to the same one.
@@ -409,6 +461,7 @@ pub(crate) struct ProjectGrant {
     requests: ProjectRequests,
     project_id: Arc<str>,
     permissions: McpPermissions,
+    folders: Arc<Folders>,
     /// What the decoder knows about the last FLV that this grant read. It is here and not beside the
     /// decoder, which stays after the end of the service, so it ends with the last clone.
     recent: Arc<RecentRecording>,
@@ -422,8 +475,30 @@ impl ProjectGrant {
         }
     }
 
+    pub(super) fn with_folders(self, folders: Folders) -> Self {
+        Self {
+            folders: Arc::new(folders),
+            ..self
+        }
+    }
+
     pub(super) fn permissions(&self) -> McpPermissions {
         self.permissions
+    }
+
+    /// The folder that a client can read, or `None` without the permission for it.
+    pub(super) fn input_folder(&self) -> Option<&Path> {
+        self.folders.input.as_deref()
+    }
+
+    /// The folder that a client can write to, or `None` without a permission for it.
+    pub(super) fn output_folder(&self) -> Option<&Path> {
+        self.folders.output.as_deref()
+    }
+
+    /// Whether `id` is the project of this grant.
+    pub(super) fn owns_project(&self, id: &str) -> bool {
+        *self.project_id == *id
     }
 
     /// Asks the main window to do the action of `tool` with the `arguments` of the client that has
@@ -448,6 +523,33 @@ impl ProjectGrant {
         let request = call.request(access.owner(), gate.expires_at_ms);
         let answer = self.requests.ask_for_action(request, gate).await?;
         call.outcome_of(&answer)
+    }
+
+    /// Passes a `request` that `workflow` made on to the main window, with the same gate as an action.
+    /// It is an object with the tool `workflow` and the project of this grant.
+    ///
+    /// `workflow` checks the permission and the arguments before this. The answer is the one of the
+    /// main window with no check, so `workflow` must also check it before a client gets any of it.
+    pub(super) async fn workflow_request(
+        &self,
+        mut request: Value,
+        access: &Arc<Access>,
+        closed: &CancellationToken,
+    ) -> Result<Value, ActionError> {
+        let fields = request.as_object_mut();
+        let fields = fields.ok_or(ActionError::InvalidRequest)?;
+        let text_of = |name: &str| fields.get(name).and_then(Value::as_str);
+        if text_of("tool") != Some("workflow") {
+            return Err(ActionError::InvalidRequest);
+        }
+        if !text_of("projectId").is_some_and(|id| self.owns_project(id)) {
+            return Err(ActionError::StaleProject);
+        }
+        let gate = Gate::new(access, closed, self.requests.time_limit);
+        // These replace a field of the same name, so no caller can choose them.
+        fields.insert("owner".to_owned(), json!(access.owner()));
+        fields.insert("expiresAtMs".to_owned(), json!(gate.expires_at_ms));
+        self.requests.ask_for_action(request, gate).await
     }
 
     /// Reads the project of this grant. `request` is a flat object with one of [`READ_TOOLS`] in
@@ -1014,6 +1116,100 @@ pub(super) mod tests {
             let outcome = done.expect("the main window accepts it");
             assert_eq!(json!(outcome), accepted()["value"]);
             assert_eq!(waiting(&requests), 0);
+        });
+    }
+
+    /// A request of `workflow` in revision 1 of the project `project_id`.
+    fn workflow(project_id: &str) -> Value {
+        json!({
+            "tool": "workflow", "operation": "get_job", "projectId": project_id, "revision": 1,
+            "args": { "jobId": "job" },
+        })
+    }
+
+    #[test]
+    fn a_workflow_request_names_its_access_and_gets_the_answer_as_it_is() {
+        block_on(async {
+            let (requests, mut heard) = broker();
+            let grant = granted(&requests, &mut heard).await;
+            let (access, closed) = a_client();
+            // Only the grant sets these two.
+            let mut request = workflow("a");
+            request["owner"] = json!("other");
+            request["expiresAtMs"] = json!(1);
+            let raw = json!({ "ok": false, "error": "a text", "path": "/private/film.mp4" });
+            let before = unix_time_ms();
+            let (done, mut asked) = tokio::join!(
+                grant.workflow_request(request, &access, &closed),
+                reply(&requests, &mut heard, raw.clone())
+            );
+            let latest = unix_time_ms() + millis(TIME_LIMIT);
+            let expires_at = asked["expiresAtMs"].take().as_u64().expect("a time");
+            assert!((before + millis(TIME_LIMIT)..=latest).contains(&expires_at));
+            assert!(!asked.to_string().contains(access.token()));
+            let mut expected = workflow("a");
+            expected["owner"] = json!(access.owner());
+            expected["expiresAtMs"] = Value::Null;
+            assert_eq!(asked, expected);
+            assert_eq!(done, Ok(raw));
+            assert_eq!(waiting(&requests), 0);
+        });
+    }
+
+    #[test]
+    fn the_main_window_does_not_hear_of_a_workflow_request_outside_the_grant() {
+        block_on(async {
+            let (requests, mut heard) = broker();
+            let grant = granted(&requests, &mut heard).await;
+            assert!(grant.owns_project("a"));
+            assert!(!grant.owns_project("b") && !grant.owns_project(""));
+            assert!(grant.input_folder().is_none() && grant.output_folder().is_none());
+
+            let (access, closed) = a_client();
+            let mut read = workflow("a");
+            read["tool"] = json!("resolve_media");
+            let mut unnamed = workflow("a");
+            unnamed["projectId"] = Value::Null;
+            for (request, error) in [
+                (json!([]), ActionError::InvalidRequest),
+                (json!({ "projectId": "a" }), ActionError::InvalidRequest),
+                (read, ActionError::InvalidRequest),
+                (unnamed, ActionError::StaleProject),
+                (workflow("b"), ActionError::StaleProject),
+            ] {
+                let done = grant.workflow_request(request, &access, &closed).await;
+                assert_eq!(done, Err(error));
+            }
+            // A read is no way to a workflow request.
+            let read = grant.read(workflow("a")).await;
+            assert_eq!(read, Err(ProjectError::InvalidRequest));
+            assert!(heard.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn a_workflow_request_whose_client_is_gone_is_not_handed_over() {
+        block_on(async {
+            let (requests, mut heard) = broker();
+            let grant = granted(&requests, &mut heard).await;
+            for ends_access in [true, false] {
+                let (access, closed) = a_client();
+                let (done, ()) = tokio::join!(
+                    grant.workflow_request(workflow("a"), &access, &closed),
+                    async {
+                        let id = next_id(&mut heard).await;
+                        if ends_access {
+                            access.end();
+                        } else {
+                            closed.cancel();
+                        }
+                        assert!(requests.take(&id).is_none());
+                    }
+                );
+                assert_eq!(done, Err(ActionError::Timeout));
+                assert_eq!(waiting(&requests), 0);
+                assert!(heard.try_recv().is_err());
+            }
         });
     }
 

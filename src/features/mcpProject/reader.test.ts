@@ -324,6 +324,42 @@ describe("the revision", () => {
     expect(JSON.stringify(project())).not.toContain("qcproj");
   });
 
+  it("keeps its project only through the commit of an open by a client", () => {
+    const { reader, stores } = twoClipsOfOneFile();
+    const first = reader.current();
+    const seen: string[] = [];
+    const open = () => {
+      stores.timeline.getState().clearTimeline();
+      // A read between two changes of the commit.
+      seen.push(reader.current().projectId);
+      stores.project.getState().completeRestore({ proposedPath: null });
+    };
+    expect(reader.keepProject({ ...first, revision: 9 }, open)).toBe(false);
+    expect(reader.current()).toEqual(first);
+
+    expect(reader.keepProject(first, open)).toBe(true);
+    const opened = reader.current();
+    expect(seen).toEqual([first.projectId]);
+    expect(opened.projectId).toBe(first.projectId);
+    expect(opened.revision).toBeGreaterThan(first.revision);
+
+    stores.project.getState().completeRestore({ proposedPath: null });
+    expect(reader.current().projectId).not.toBe(first.projectId);
+  });
+
+  it("does not keep a project after a commit that fails", () => {
+    const { reader, stores } = twoClipsOfOneFile();
+    const first = reader.current();
+    expect(() =>
+      reader.keepProject(first, () => {
+        throw new Error("failed");
+      }),
+    ).toThrow("failed");
+    expect(reader.current()).toEqual(first);
+    stores.timeline.getState().clearTimeline();
+    expect(reader.current().projectId).not.toBe(first.projectId);
+  });
+
   it("refuses each tool with another project or an old revision", () => {
     const { reader, stores } = twoClipsOfOneFile();
     const old = reader.current();

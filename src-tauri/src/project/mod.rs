@@ -794,7 +794,27 @@ pub fn save_with_revision(
     path: impl AsRef<Path>,
     project: &ProjectFile,
 ) -> Result<(ProjectFile, String), ProjectFileError> {
-    save_revision_within(path.as_ref(), project, PROJECT_FILE_MAX_BYTES)
+    save_revision_within(
+        path.as_ref(),
+        project,
+        PROJECT_FILE_MAX_BYTES,
+        crate::fsutil::write_bytes_atomically,
+    )
+}
+
+/// [`save_with_revision`] for a `path` that must not exist. An entry with that name, a symbolic link
+/// included, is never replaced or followed: the save is then an I/O error of the kind
+/// `AlreadyExists` ([`crate::fsutil::write_new_bytes_atomically`]).
+pub fn save_new_with_revision(
+    path: impl AsRef<Path>,
+    project: &ProjectFile,
+) -> Result<(ProjectFile, String), ProjectFileError> {
+    save_revision_within(
+        path.as_ref(),
+        project,
+        PROJECT_FILE_MAX_BYTES,
+        crate::fsutil::write_new_bytes_atomically,
+    )
 }
 
 /// [`save`] with the limit `limit`, so a test can use a small one.
@@ -803,14 +823,17 @@ pub(crate) fn save_within(
     project: &ProjectFile,
     limit: u64,
 ) -> Result<ProjectFile, ProjectFileError> {
-    save_revision_within(path, project, limit).map(|(written, _)| written)
+    save_revision_within(path, project, limit, crate::fsutil::write_bytes_atomically)
+        .map(|(written, _)| written)
 }
 
-/// [`save_with_revision`] with the limit `limit`.
+/// [`save_with_revision`] with the limit `limit`, and with `write`, which puts the bytes at the
+/// path in one atomic step.
 fn save_revision_within(
     path: &Path,
     project: &ProjectFile,
     limit: u64,
+    write: impl FnOnce(&Path, &[u8]) -> io::Result<()>,
 ) -> Result<(ProjectFile, String), ProjectFileError> {
     let parent = path
         .parent()
@@ -823,7 +846,7 @@ fn save_revision_within(
     }
     validate_project(&written)?;
     let json = serialize_for_save(&written, limit)?;
-    crate::fsutil::write_bytes_atomically(path, &json)?;
+    write(path, &json)?;
     Ok((written, file_revision(&json)))
 }
 

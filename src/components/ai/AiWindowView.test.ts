@@ -5,7 +5,10 @@ import { MCP_CLIENT_FILES, MCP_CLIENT_IDS } from "@/features/mcp/clientConfig";
 import { MCP_PAIRING_OFF, type McpPairingState } from "@/features/mcp/pairingMonitor";
 import type { McpStatusView } from "@/features/mcp/statusMonitor";
 import {
+  MCP_AUTOMATION_GRANTS,
   MCP_GRANTS,
+  MCP_PROJECT_GRANTS,
+  NO_MCP_FOLDERS,
   NO_MCP_GRANTS,
   type McpGrant,
   type McpGrants,
@@ -43,6 +46,7 @@ const ON = on(SERVER_URL);
 const actions = {
   setEnabled: () => Promise.resolve(),
   setGrant: () => {},
+  chooseFolder: () => Promise.resolve(),
   rotateToken: () => Promise.resolve(),
   copy: () => Promise.resolve(),
   copyPrompt: () => Promise.resolve(),
@@ -123,17 +127,27 @@ const statusOf = (markup: string) => {
 const grantSwitchesOf = (markup: string) =>
   [...markup.matchAll(/<button[^>]*role="switch"[^>]*>/g)].slice(1).map(([tag]) => tag);
 
-const ALL_GRANTS: McpGrants = { media: true, control: true, edit: true, export: true };
+const ALL_GRANTS: McpGrants = {
+  media: true,
+  control: true,
+  edit: true,
+  export: true,
+  files: true,
+  save: true,
+  recognize: true,
+  render: true,
+};
 
-/**
- * The content of each element that describes the control with `tag`, in order. It is empty for an id that
- * no element has.
- */
-const describedBy = (markup: string, tag = "") =>
-  (/aria-describedby="([^"]*)"/.exec(tag)?.[1] ?? "").split(" ").map((id) => {
+/** The content of each element with an id in `ids`, in order. It is empty for an id with no element. */
+const contentsOf = (markup: string, ids = "") =>
+  ids.split(" ").map((id) => {
     const element = new RegExp(`<(\\w+)[^>]* id="${id}"[^>]*>(.*?)</\\1>`, "s");
     return element.exec(markup)?.[2] ?? "";
   });
+
+/** The content of each element that describes the control with `tag`, in order. */
+const describedBy = (markup: string, tag = "") =>
+  contentsOf(markup, /aria-describedby="([^"]*)"/.exec(tag)?.[1]);
 
 async function showLanguage(language: "en" | "zh-CN"): Promise<void> {
   await initI18n({ storage: null, systemLanguages: [], initialPreference: language });
@@ -654,7 +668,8 @@ describe("the pairing", () => {
       for (const view of [OFF, ON]) {
         const markup = render(view);
         const { start, tag, section } = manualOf(markup, title);
-        expect(markup.match(/<details/g)).toHaveLength(1);
+        // The other section is the one for files and automation, before the start.
+        expect(markup.match(/<details/g)).toHaveLength(view === OFF ? 2 : 1);
         expect(tag).not.toContain(" open");
         expect(start).toBeGreaterThan(markup.indexOf(pairing.copyPrompt));
         expect(/<div[^>]*role="tablist"[^>]*>/.exec(section)?.[0]).toContain(
@@ -786,8 +801,10 @@ describe("the consent of the user", () => {
           "current project",
           "read-only unless you allow more before the server starts",
           "AI provider",
-          "another project",
+          // Only a switch by the user ends the access. A project that a client opens keeps it.
+          "If you open another project yourself, this access ends",
           "off and on again",
+          "copy a new prompt",
           "copy the new configuration",
         ],
       ],
@@ -802,8 +819,9 @@ describe("the consent of the user", () => {
           "当前项目",
           "除非在服务器启动前允许更多权限，否则仅限读取",
           "AI 服务提供商",
-          "其他项目",
+          "如果您自行打开其他项目，上述访问权限随即失效",
           "关闭服务器再重新开启",
+          "复制新提示词",
           "复制新配置",
         ],
       ],
@@ -868,7 +886,7 @@ describe("the access of the AI tools", () => {
   const listedIn = (markup: string) =>
     [...markup.matchAll(/ data-grant="([^"]*)"/g)].map(([, grant]) => grant);
 
-  it("has four switches that are off, each with its name and its risk, in both languages", async () => {
+  it("has switches that are off, each with its name and its risk, in both languages", async () => {
     for (const [language, catalog] of [
       ["zh-CN", zhCN],
       ["en", en],
@@ -918,7 +936,7 @@ describe("the access of the AI tools", () => {
     ] as const) {
       await showLanguage(language);
       const { grants, scope } = catalog.aiWindow.access;
-      for (const grant of MCP_GRANTS) {
+      for (const grant of MCP_PROJECT_GRANTS) {
         const markup = render(OFF, { choices: { ...NO_MCP_GRANTS, [grant]: true } });
         // The status and the privacy come first.
         expect(describedBy(markup, switchOf(markup)).slice(2), grant).toEqual([
@@ -985,7 +1003,7 @@ describe("the access of the AI tools", () => {
 
   it("does not show while the status is unknown, also after a server that gave the access", () => {
     const { access, status, warning } = en.aiWindow;
-    expect(listedIn(render(running(...MCP_GRANTS)))).toHaveLength(4);
+    expect(listedIn(render(running(...MCP_GRANTS)))).toHaveLength(MCP_GRANTS.length);
     for (const phase of ["unreadable", "loading"] as const) {
       // A choice from before the failed read is still in the state.
       for (const choices of [NO_MCP_GRANTS, ALL_GRANTS]) {
@@ -1043,6 +1061,34 @@ describe("the access of the AI tools", () => {
           control: ["Play", "pause", "seek", "select", "does not edit the project"],
           edit: ["delete", "current project", "source files do not change"],
           export: ["Only you can choose", "destination", "start the export"],
+          files: [
+            "import",
+            "input folder and its subfolders",
+            "all their source files",
+            "All clients keep their access",
+            "what any client opens",
+            "never replaced",
+          ],
+          save: ["new file", "output folder", "locations of the source files"],
+          recognize: [
+            "on this computer",
+            "whole source file",
+            "even outside marked segments",
+            "long time",
+            "read the subtitles",
+            "of the entire file",
+          ],
+          render: [
+            "list your export presets",
+            "settings",
+            "cancel",
+            "new files",
+            "output folder",
+            "without you",
+            "can contain pictures and sound",
+            `“${en.aiWindow.access.grants.media.label}” is off`,
+          ],
+          note: ["never replace existing files", "continue after the server stops"],
         },
       ],
       [
@@ -1053,12 +1099,43 @@ describe("the access of the AI tools", () => {
           control: ["播放", "暂停", "跳转", "选择", "不会修改项目"],
           edit: ["删除", "当前项目", "源文件不会改变"],
           export: ["由您选择", "保存位置", "由您开始导出"],
+          files: [
+            "导入",
+            "输入文件夹及其子文件夹",
+            "所有源文件",
+            "所有客户端的访问权限保持有效",
+            "任一客户端打开的内容",
+            "不会替换未保存的项目",
+          ],
+          save: ["新文件", "输出文件夹", "源文件在本机的位置"],
+          recognize: [
+            "本机",
+            "整个源文件",
+            "包括已标记片段以外的部分",
+            "较长时间",
+            "读取生成的字幕",
+            "字幕全文",
+          ],
+          render: [
+            "列出您的导出预设",
+            "导出设置",
+            "取消",
+            "新文件",
+            "输出文件夹",
+            "无需您操作",
+            `即使未允许“${zhCN.aiWindow.access.grants.media.label}”`,
+            "可能包含画面和声音",
+          ],
+          note: ["不会替换已有文件", "服务器停止后", "继续运行"],
         },
       ],
     ] as const) {
-      const { grants, scope } = aiWindow.access;
+      const { automation, grants, scope } = aiWindow.access;
       for (const part of texts.scope) {
         expect(scope).toContain(part);
+      }
+      for (const part of texts.note) {
+        expect(automation.note).toContain(part);
       }
       for (const grant of MCP_GRANTS) {
         for (const part of texts[grant]) {
@@ -1073,6 +1150,202 @@ describe("the access of the AI tools", () => {
       expect(aiWindow.connections.access).not.toMatch(/read-only|只读/i);
       expect(aiWindow.pairing.rules).not.toMatch(/read-only|只读/i);
     }
+  });
+});
+
+describe("files and automation", () => {
+  const FOLDERS = { input: "/Users/a/My  Clips", output: "/Users/a/Out" };
+  const FILES = { ...NO_MCP_GRANTS, files: true };
+  const RENDER = { ...NO_MCP_GRANTS, render: true };
+  const BOTH = { ...NO_MCP_GRANTS, files: true, render: true };
+
+  /** The section: its tag, the text of its title, its content and the markup before it. */
+  const automationOf = (markup: string) => {
+    const start = markup.indexOf("<details", markup.indexOf('role="group"'));
+    const section = markup.slice(start, markup.indexOf("</details>", start));
+    const [, tag = "", title = "", content = ""] =
+      /^<details([^>]*)><summary[^>]*>(.*?)<\/summary>(.*)$/s.exec(section) ?? [];
+    return {
+      tag,
+      title: title.replace(/<[^>]*>/g, ""),
+      content,
+      before: markup.slice(0, start),
+    };
+  };
+
+  /** The tag of the button of each folder, with the texts that name it and the text that describes it. */
+  const foldersOf = (markup: string) =>
+    [...markup.matchAll(/<button[^>]*aria-labelledby="([^"]*)"[^>]*>/g)].map(
+      ([tag, ids]) => ({
+        tag,
+        name: contentsOf(markup, ids),
+        path: describedBy(markup, tag),
+      }),
+    );
+
+  it("starts closed below the other four switches, in both languages", async () => {
+    for (const [language, catalog, title] of [
+      ["zh-CN", zhCN, "文件与自动化"],
+      ["en", en, "Files and automation"],
+    ] as const) {
+      await showLanguage(language);
+      const markup = render(OFF);
+      const { before, content, tag, title: shown } = automationOf(markup);
+      expect(shown).toBe(title);
+      expect(tag).not.toContain(" open");
+      const { grants } = catalog.aiWindow.access;
+      for (const grant of MCP_GRANTS) {
+        const isInside = (MCP_AUTOMATION_GRANTS as readonly McpGrant[]).includes(grant);
+        expect(content.includes(grants[grant].detail), grant).toBe(isInside);
+        expect(before.includes(grants[grant].detail), grant).toBe(!isInside);
+      }
+      expect(foldersOf(markup)).toEqual([]);
+      // The section belongs to the time before the start.
+      expect(render(ON)).not.toContain(title);
+    }
+  });
+
+  it("has the number of its choices in its title, in both languages", async () => {
+    for (const [language, title] of [
+      ["zh-CN", "文件与自动化 已允许 2 项"],
+      ["en", "Files and automation 2 allowed"],
+    ] as const) {
+      await showLanguage(language);
+      const choices = { ...BOTH, edit: true };
+      const { tag, title: shown } = automationOf(render(OFF, { choices }));
+      expect(shown).toBe(title);
+      expect(tag).not.toContain(" open");
+    }
+  });
+
+  it("asks only for the folders that a choice needs, and shows the complete path", () => {
+    const { choose, input, none, output } = en.aiWindow.folders;
+    const cases: readonly (readonly [McpGrants, readonly string[]])[] = [
+      [NO_MCP_GRANTS, []],
+      [{ ...NO_MCP_GRANTS, recognize: true, export: true }, []],
+      [FILES, [input.label]],
+      [{ ...RENDER, save: true }, [output.label]],
+      [BOTH, [input.label, output.label]],
+    ];
+    for (const [choices, names] of cases) {
+      const rows = foldersOf(render(OFF, { choices }));
+      expect(rows.map(({ name }) => name)).toEqual(names.map((name) => [choose, name]));
+      expect(rows.map(({ path }) => path)).toEqual(names.map(() => [none]));
+    }
+
+    const markup = render(OFF, { choices: BOTH, folders: FOLDERS });
+    expect(foldersOf(markup).map(({ path }) => path)).toEqual([
+      [FOLDERS.input],
+      [FOLDERS.output],
+    ]);
+    // A long path wraps, and no part of it is cut.
+    const path = /<p[^>]*>\/Users\/a\/Out<\/p>/.exec(markup)?.[0];
+    expect(path).toContain("min-w-0");
+    expect(path).toContain("wrap-break-word");
+    expect(path).not.toContain("truncate");
+    // The folder of a choice that is off does not show.
+    expect(render(OFF, { choices: FILES, folders: FOLDERS })).not.toContain(
+      FOLDERS.output,
+    );
+  });
+
+  it("opens with an alert when a start has no folder, and hides the text of an older error", async () => {
+    const detail = "Address already in use (os error 48)";
+    const failed: McpStatusView = {
+      phase: "ready",
+      status: {
+        revision: 3,
+        running: false,
+        url: null,
+        busy: false,
+        error: "startFailed",
+        detail,
+      },
+    };
+    for (const [language, catalog] of [
+      ["zh-CN", zhCN],
+      ["en", en],
+    ] as const) {
+      await showLanguage(language);
+      const { input, output } = catalog.aiWindow.folders;
+      for (const [folders, missing] of [
+        [NO_MCP_FOLDERS, input.missing],
+        [{ ...FOLDERS, output: null }, output.missing],
+      ] as const) {
+        const markup = render(failed, { choices: BOTH, folders, blockedStarts: 1 });
+        expect(automationOf(markup).tag).toContain(' open=""');
+        expect(markup.match(/role="alert"/g)).toHaveLength(1);
+        expect(markup).toContain(missing);
+        expect(markup).not.toContain(detail);
+      }
+    }
+  });
+
+  it("tells of each choice, folder and limit at the switch of the server while it is closed", () => {
+    const { access, folders } = en.aiWindow;
+    const { automation, grants, scope } = access;
+    const consentOf = (change: Partial<AiWindowState>) => {
+      const markup = render(OFF, change);
+      expect(automationOf(markup).tag).not.toContain(" open");
+      return describedBy(markup, switchOf(markup)).slice(2);
+    };
+    expect(consentOf({ choices: BOTH, folders: FOLDERS })).toEqual([
+      scope,
+      grants.files.label,
+      grants.files.detail,
+      grants.render.label,
+      grants.render.detail,
+      folders.input.label,
+      FOLDERS.input,
+      folders.output.label,
+      FOLDERS.output,
+      automation.note,
+    ]);
+    expect(consentOf({ choices: FILES })).toEqual([
+      scope,
+      grants.files.label,
+      grants.files.detail,
+      folders.input.label,
+      folders.none,
+      automation.note,
+    ]);
+    // Recognition needs no folder.
+    expect(consentOf({ choices: { ...NO_MCP_GRANTS, recognize: true } })).toEqual([
+      scope,
+      grants.recognize.label,
+      grants.recognize.detail,
+      automation.note,
+    ]);
+  });
+
+  it("locks both buttons while a dialog is open and during the start, and keeps their focus", () => {
+    for (const [change, busy] of [
+      [{ choosingFolder: "input" }, ["true", "false"]],
+      [{ action: "enabling" }, ["false", "false"]],
+    ] as const) {
+      const rows = foldersOf(
+        render(OFF, { choices: BOTH, folders: FOLDERS, ...change }),
+      );
+      expect(rows).toHaveLength(2);
+      for (const [index, { tag }] of rows.entries()) {
+        expect(tag).toContain('aria-disabled="true"');
+        expect(tag).not.toContain(' disabled=""');
+        expect(tag).toContain(`aria-busy="${busy[index] ?? ""}"`);
+      }
+    }
+    const free = foldersOf(render(OFF, { choices: BOTH }));
+    expect(free.some(({ tag }) => tag.includes('aria-disabled="true"'))).toBe(false);
+  });
+
+  it("says that the dialog did not open, beside its folder", () => {
+    const { failed } = en.aiWindow.folders;
+    const markup = render(OFF, { choices: BOTH, folderFailure: "output" });
+    const { content } = automationOf(markup);
+    expect(content.split(failed)).toHaveLength(2);
+    expect(content.indexOf(failed)).toBeGreaterThan(
+      content.indexOf(en.aiWindow.folders.output.label),
+    );
+    expect(render(OFF, { choices: BOTH })).not.toContain(failed);
   });
 });
 

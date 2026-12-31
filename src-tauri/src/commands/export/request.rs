@@ -154,6 +154,17 @@ pub struct ExportRequestWire {
     /// [`start_export`]: super::start_export
     #[serde(default, deserialize_with = "present_gain")]
     pub adjusted_audio_gain_tenths_db: Option<i32>,
+    /// Whether the export must create [`Self::output_path`] and never replace anything there. An
+    /// export that no save dialog confirmed sets it. Absent means `false`: the export replaces the
+    /// file that the user chose in the dialog.
+    ///
+    /// Preparation refuses an entry that exists, a symbolic link included, and the publication
+    /// refuses one that appeared after that, while the run waited or ran
+    /// ([`PendingOutput::reserve_new`]).
+    ///
+    /// [`PendingOutput::reserve_new`]: crate::ffmpeg::export::PendingOutput::reserve_new
+    #[serde(default)]
+    pub create_only: bool,
 }
 
 /// Deserialize a key that is present as a whole number of tenths of a decibel. `null` and every

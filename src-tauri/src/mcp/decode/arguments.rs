@@ -6,13 +6,8 @@
 use super::recording::Slice;
 use super::{Span, SAMPLE_RATE};
 use crate::ffmpeg::export::front_graph::DROP_CALCULATED_TIMES;
+use crate::ffmpeg::probe::ONE_FILE_FORMATS;
 use crate::time::{format_seconds, Pts, Rational};
-
-/// The formats that an input can have. All of them hold their media in the one file. A playlist, a list
-/// of files or a numbered picture would let FFmpeg open a file that the user did not import.
-const FORMATS: &str =
-    "mov,matroska,webm,avi,mpegts,mpeg,asf,flv,mp3,wav,w64,flac,aac,ogg,aiff,ac3,\
-                       eac3,caf,nut,mxf";
 
 /// The difference between timestamps and samples at which FFmpeg fills silence or cuts, in seconds. The
 /// preview has the same value (ADR 079).
@@ -80,7 +75,7 @@ fn opening(input: &Input<'_>, length: Option<Rational>) -> Vec<String> {
                 "-protocol_whitelist",
                 "file",
                 "-format_whitelist",
-                FORMATS,
+                ONE_FILE_FORMATS,
                 "-i",
                 path,
             ],

@@ -9,6 +9,9 @@
  * the time of a read would miss an edit with its Undo. For this reason the module subscribes to the
  * stores. The clock of the playback, the clip that the preview attached, the selection and the pending
  * In are not in the revision.
+ *
+ * The open of a project by a client is the one change of the identity that keeps the identifier
+ * (`keepProject`, ADR 121). The revision goes up for it too.
  */
 
 import { keepsClipPlaces, type VirtualTimeline } from "@/features/timeline/virtualTime";
@@ -17,6 +20,11 @@ import type { McpProjectVersion } from "./types";
 
 export interface ProjectRevision {
   readonly current: () => McpProjectVersion;
+  /**
+   * Runs `commit` and keeps the identifier of the project through each change of the identity that it
+   * makes before it returns. A later change makes a new identifier as before.
+   */
+  readonly keepProject: (commit: () => void) => void;
   readonly dispose: () => void;
 }
 
@@ -70,6 +78,8 @@ export function createProjectRevision(
   let content = contentOf(stores);
   let identity = stores.project.getState().identity;
   let version: McpProjectVersion = { projectId: generateId(), revision: 1 };
+  /** True while the commit of `keepProject` runs. */
+  let isKept = false;
 
   const update = (): void => {
     const nextContent = contentOf(stores);
@@ -77,7 +87,7 @@ export function createProjectRevision(
     const sameProject = nextIdentity === identity;
     if (!sameProject || !sameContent(content, nextContent)) {
       version = {
-        projectId: sameProject ? version.projectId : generateId(),
+        projectId: sameProject || isKept ? version.projectId : generateId(),
         revision: version.revision + 1,
       };
     }
@@ -97,6 +107,17 @@ export function createProjectRevision(
       // A read from a listener of a store can come before the listener of this module.
       update();
       return version;
+    },
+    keepProject: (commit) => {
+      // A change from before the commit does not belong to it.
+      update();
+      isKept = true;
+      try {
+        commit();
+      } finally {
+        update();
+        isKept = false;
+      }
     },
     dispose: () => {
       for (const stop of unsubscribe) {

@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-30
 - Deciders: capric98
-- Amended by: ADR 117, ADR 118, ADR 119
+- Amended by: ADR 117, ADR 118, ADR 119, ADR 121
 
 ## Context
 
@@ -59,13 +59,17 @@ Reject a read of another project or of an old revision.
 (Added on 2026-12-30.) ADR 119 uses the same check for actions.
 Each action needs its own permission.
 
+ADR 121 makes one exception for a project that an authorized client
+opens. A manual change to another project still requires a new grant.
+
 ## Consequences
 
 The client can read unsaved changes. A client can repeat `get_project`
-to get the new revision. To give access to a different project, the user
-must stop the server, start it again and update the client configuration.
+to get the new revision. If the user opens a different project and wants
+to share it, the user must stop the server, start it again and update
+the client configuration.
 Under ADR 117, a client that uses the bridge needs only a new pairing
-code after the restart. The project limit stays the same.
+code after the restart.
 
 The client can send project data, including subtitle text, to its model
 provider. The AI window tells the user about this before the user

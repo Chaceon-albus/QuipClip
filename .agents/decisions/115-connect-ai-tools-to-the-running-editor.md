@@ -4,7 +4,7 @@
 - Date: 2026-12-30
 - Deciders: capric98
 - Amends: ADR 038, ADR 084
-- Amended by: ADR 117, ADR 120
+- Amended by: ADR 117, ADR 120, ADR 121
 
 ## Context
 
@@ -47,6 +47,9 @@ Keep the token out of events, status responses and logs.
 Closing the AI window leaves the server in its current state. Replacing
 the token or stopping the server revokes the old token. The server stops
 when the main window closes. Each application run starts with the server off.
+
+ADR 121 adds permissions for files, recognition and direct export.
+The server keeps the selected folders for one start.
 
 ## Consequences
 

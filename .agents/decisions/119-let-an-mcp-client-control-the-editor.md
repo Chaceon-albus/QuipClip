@@ -4,6 +4,7 @@
 - Date: 2026-12-30
 - Deciders: capric98
 - Amends: ADR 052, ADR 116, ADR 117, ADR 118
+- Amended by: ADR 121
 
 ## Context
 
@@ -58,6 +59,9 @@ the next step has its mark. Never skip a step. A paired connection
 has its own mark. Clients that share a bridge connection or a
 direct HTTP token share the same mark. The user can undo the
 edits of any client in the editor.
+
+ADR 121 adds a separate permission to start an export. The permission
+for `open_export` still opens only the settings.
 
 ## Consequences
 

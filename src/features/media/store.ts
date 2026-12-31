@@ -22,9 +22,10 @@ import { normalizeImportMediaError } from "./validation";
  */
 export interface MediaStoreDependencies {
   /**
-   * Function to import media at the given path. Defaults to `importMedia`.
+   * Function to import media at the given path. Defaults to `importMedia`. It gets `inputRoot` only
+   * for an import that has this limit (ADR 121).
    */
-  importMedia?: (path: string) => Promise<ImportMediaResult>;
+  importMedia?: (path: string, inputRoot?: string) => Promise<ImportMediaResult>;
 }
 
 /**
@@ -37,7 +38,12 @@ export function createMediaStore(
   dependencies: MediaStoreDependencies = {},
   initialState?: Partial<MediaState>,
 ): StoreApi<MediaStoreState> {
-  const importMediaFn = dependencies.importMedia ?? importMedia;
+  const importMediaFn =
+    dependencies.importMedia ??
+    ((path: string, inputRoot?: string) =>
+      inputRoot === undefined
+        ? importMedia(path)
+        : importMedia(path, undefined, { inputRoot }));
   let latestRequestId = 0;
 
   return createStore<MediaStoreState>()((set, get) => ({
@@ -104,7 +110,10 @@ export function createMediaStore(
       }));
 
       try {
-        const result = await importMediaFn(path);
+        const { inputRoot } = options;
+        const result = await (inputRoot === undefined
+          ? importMediaFn(path)
+          : importMediaFn(path, inputRoot));
 
         // Discard stale responses from superseded requests
         if (requestId !== latestRequestId) {

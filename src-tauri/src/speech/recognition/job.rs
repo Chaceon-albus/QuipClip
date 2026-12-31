@@ -197,7 +197,8 @@ pub trait RecognitionSink: Send + Sync {
 pub enum RunCode {
     /// No piece of the plan reads an audio stream.
     NoAudio,
-    /// The worker wrote `failed` with `speechUnavailable` or `unsupportedLocale`.
+    /// The worker wrote `failed` with `speechUnavailable`, `unsupportedLocale` or
+    /// `assetsNotInstalled`.
     EngineUnavailable,
     /// The worker did not start.
     WorkerStartFailed,
@@ -831,7 +832,9 @@ impl Watch<'_> {
 pub fn worker_code(code: &str) -> RunCode {
     match code {
         "modelLoadFailed" => RunCode::ModelLoadFailed,
-        "speechUnavailable" | "unsupportedLocale" => RunCode::EngineUnavailable,
+        "speechUnavailable" | "unsupportedLocale" | "assetsNotInstalled" => {
+            RunCode::EngineUnavailable
+        }
         _ => RunCode::WorkerFailed,
     }
 }
@@ -1333,6 +1336,7 @@ mod tests {
             ("modelLoadFailed", RunCode::ModelLoadFailed),
             ("speechUnavailable", RunCode::EngineUnavailable),
             ("unsupportedLocale", RunCode::EngineUnavailable),
+            ("assetsNotInstalled", RunCode::EngineUnavailable),
             ("assetInstallFailed", RunCode::WorkerFailed),
             ("recognitionFailed", RunCode::WorkerFailed),
             ("invalidAudio", RunCode::WorkerFailed),

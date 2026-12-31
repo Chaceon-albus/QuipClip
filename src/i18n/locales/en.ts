@@ -2407,8 +2407,9 @@ export const en = {
     enable: "Let AI tools connect to QuipClip",
     // Below the switch while the server is off.
     hint: "QuipClip starts a server that only this computer can reach. The server stays on after you close this window, until you turn it off or quit QuipClip.",
-    // What AI tools can do besides reading the project. The user sets four switches before the start of
-    // the server, and they are off again after each stop.
+    // What AI tools can do besides reading the project. The user sets the switches before the start of
+    // the server, and they are off again after each stop. Four of them always show, and the other four
+    // are in the section `automation`, which starts closed.
     access: {
       // The heading of the switches while the server is off. The labels in `grants` complete it.
       title: "Also allow AI tools to",
@@ -2441,8 +2442,42 @@ export const en = {
         export: {
           label: "Open export setup",
           detail:
-            "For all or selected segments. Only you can choose the settings and destination and start the export.",
+            "Open the dialog for all or selected segments. Only you can choose the settings and destination and start the export in this dialog.",
         },
+        // The other four are in the section `automation`. The input and the output folder are in
+        // `folders` below. The access of each client goes on in a project that one of them opens. It ends
+        // when the user opens a project, as `warning.privacy` says.
+        files: {
+          label: "Open files and projects",
+          detail:
+            "List and import media in the input folder and its subfolders. Open projects there, if all their source files are there too. All clients keep their access and can read what any client opens. Unsaved work is never replaced.",
+        },
+        save: {
+          label: "Save projects",
+          detail:
+            "Save the current project as a new file in the output folder. The file contains the locations of the source files on this computer.",
+        },
+        // The recognition runs on this computer and makes subtitles. It reads the whole source file of
+        // the clip, and the clients can read each subtitle, also outside the marked segments.
+        recognize: {
+          label: "Recognize speech",
+          detail:
+            "Start speech recognition for a clip on this computer. It covers the whole source file, even outside marked segments, and can take a long time. Clients can read the subtitles of the entire file.",
+        },
+        // The clients do all that `export` leaves to the user. This switch works without that one. The
+        // quoted text is `media.label`: an export has pictures and sound also while that switch is off.
+        render: {
+          label: "Run exports",
+          detail:
+            "List your export presets, choose settings, start and cancel exports, and save new files in the output folder without your confirmation. The files can contain pictures and sound even if “Read pictures and audio” is off.",
+        },
+      },
+      // The section with the last four switches. `chosen` is beside `title` while the section is closed.
+      // {{number}} is the number of its switches that are on, from 1 to 4. `note` is at its end.
+      automation: {
+        title: "Files and automation",
+        chosen: "{{number}} allowed",
+        note: "AI tools never replace existing files. Any job QuipClip has accepted can continue after the server stops.",
       },
       // The heading of the list of the access while the server runs. The items are `project`, which is
       // always there, and the label of each grant that is on.
@@ -2450,6 +2485,31 @@ export const en = {
       project: "Read the project",
       // Below that list.
       change: "To change this access, turn off the server first.",
+    },
+    // The folders that limit the access to files. A row shows in the section `access.automation` while a
+    // switch needs the folder: `label`, then the path or `none`, then the button `choose`, which opens
+    // the folder dialog of the system. `dialog` is the title of that dialog. `missing` shows at the top
+    // of the window after the user tried to start the server with no folder. `unavailable` shows there
+    // when QuipClip could not use a folder with a path, for example because the folder was deleted.
+    // `failed` is below the row.
+    folders: {
+      input: {
+        label: "Input folder",
+        dialog: "Choose the input folder for AI tools",
+        missing:
+          "Choose an input folder before you turn on the server. AI tools can open files only from that folder.",
+      },
+      output: {
+        label: "Output folder",
+        dialog: "Choose the output folder for AI tools",
+        missing:
+          "Choose an output folder before you turn on the server. AI tools can save files only in that folder.",
+      },
+      none: "Not chosen. The server needs this folder to start.",
+      choose: "Choose Folder…",
+      unavailable:
+        "QuipClip could not use a chosen folder, so the server did not start. Choose the folder again, or choose another one.",
+      failed: "QuipClip could not open the folder dialog. Try again.",
     },
     // The state of the server, between the label `enable` and its switch. That row has space for about
     // ten characters in the narrowest window, so keep these texts short. Only `regenerated` and
@@ -2571,6 +2631,11 @@ export const en = {
         "This connection also allows {{grants}}. Use these additional permissions only when I explicitly ask.",
       // {{name}} is a label of `access.grants`.
       promptGrant: "“{{name}}”",
+      // The last paragraph of `prompt`, after `promptGrants`, when the access has one of `folders`. It
+      // must not name a path. The sources of the current project can be in other folders, so the limit
+      // is only for what the tool opens and saves.
+      promptFolders:
+        "You can open and save files only in the folders that I chose in QuipClip, and you cannot replace existing files.",
       // Below the button. A screen reader also says it as the description of `copyPrompt`. The access is
       // the list of `access.active`, which is above the code. The location is {{command}} of `prompt`.
       rules:
@@ -2663,12 +2728,14 @@ export const en = {
     },
     // The warning at the end of the window. `privacy` always shows, so the user reads it before the
     // server starts. It names all that an AI tool can read with each switch of `access` off. The access
-    // is to the project that was open at the start of the server. "Prompt" is `pairing.prompt`, and the
-    // configuration is the one of the HTTP section. `token` is at the end of that section, and a new
-    // token also ends the connections with a code. Keep both short, because the window is small.
+    // is to the project that was open at the start of the server, and it ends when the user opens
+    // another one. "Yourself" is important: a project that an AI tool opens keeps the access, as
+    // `access.grants.files` says. "Prompt" is `pairing.prompt`, and the configuration is the one of the
+    // HTTP section. `token` is at the end of that section, and a new token also ends the connections
+    // with a code. Keep both short, because the window is small.
     warning: {
       privacy:
-        "AI tools can read the timeline, media information, playback state, subtitles and waveform levels of the current project, and can send this data to their AI provider. Access is read-only unless you allow more before the server starts. To share another project, turn the server off and on again, then copy a new prompt. For HTTP, copy the new configuration.",
+        "AI tools can read the timeline, media information, playback state, subtitles and waveform levels of the current project, and can send this data to their AI provider. Access is read-only unless you allow more before the server starts. If you open another project yourself, this access ends. To share that project, turn the server off and on again, then copy a new prompt. For HTTP, copy the new configuration.",
       token:
         "Do not share the configuration. Its token works until you regenerate it, turn off the server or quit QuipClip. A new token also disconnects all paired clients.",
     },

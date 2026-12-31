@@ -33,6 +33,14 @@ export type RecognitionScope = Omit<LoudnessScope, "streams"> & {
   readonly streams: RecognitionStreams;
 };
 
+/**
+ * What a start of a recognition reads: the scope, and `localOnly` for a recognition that must
+ * download nothing, as one that an MCP client starts (ADR 121).
+ */
+export type RecognitionStartScope = RecognitionScope & {
+  readonly localOnly?: boolean;
+};
+
 /** The request of `start_speech_recognition`, as Rust decodes it. Rust refuses another key. */
 export interface RecognitionRequest {
   readonly sources: readonly ExportSource[];
@@ -45,6 +53,11 @@ export interface RecognitionRequest {
   readonly language: SpeechLanguage;
   /** Microseconds since the Unix epoch, rising with each request of the page (ADR 056). */
   readonly sequence: number;
+  /**
+   * True when the job must download nothing. It then fails with `engineUnavailable` when macOS must
+   * install the assets of the language. Absent in each other request.
+   */
+  readonly localOnly?: true;
 }
 
 /** The answer of `start_speech_recognition`. */

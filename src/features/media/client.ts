@@ -21,16 +21,31 @@ export interface ImportMediaClientOptions {
   invoke?: InvokeFn;
 }
 
+/** Options of `importMedia` and `readSourceRevision`. */
+export interface ImportMediaOptions extends ImportMediaClientOptions {
+  /**
+   * The folder that an MCP client can read (ADR 121). The backend then refuses a file outside this
+   * folder, before it reads the file and before the grant.
+   */
+  inputRoot?: string;
+}
+
 /**
  * The arguments of `import_media` and `read_source_revision`. The key `expected` is absent when
- * the caller expects no revision, so the backend receives `{ path }` as before ADR 072.
+ * the caller expects no revision, so the backend receives `{ path }` as before ADR 072. The key
+ * `inputRoot` is absent when the caller has no input folder.
  */
 function revisionArguments(
   path: string,
   expected: ExpectedRevision | undefined,
+  inputRoot: string | undefined,
 ): Record<string, unknown> {
+  const args: Record<string, unknown> = { path };
+  if (inputRoot !== undefined) {
+    args.inputRoot = inputRoot;
+  }
   if (expected === undefined) {
-    return { path };
+    return args;
   }
   const wire: Record<string, unknown> = { size: expected.size, mtime: expected.mtime };
   if (expected.fingerprint !== undefined) {
@@ -39,32 +54,33 @@ function revisionArguments(
       fnv1a64: expected.fingerprint.fnv1a64,
     };
   }
-  return { path, expected: wire };
+  args.expected = wire;
+  return args;
 }
 
 /**
  * Invokes the backend `import_media` command with arguments `{ path }`, or `{ path, expected }`
- * when the caller expects a revision (ADR 072).
+ * when the caller expects a revision (ADR 072), and `inputRoot` when the options have it.
  *
  * Validates the response structure on success and normalizes any rejection into an `ImportMediaError`.
  *
  * @param path Canonical absolute file path to import.
  * @param expected The revision that the file must be, or undefined for any revision. A file
  *   that does not hold it fails with `revisionMismatch`, before the probe and before the grant.
- * @param options Optional client configuration containing custom invoke.
+ * @param options Optional client configuration containing custom invoke and the input folder.
  * @returns The validated ImportMediaResult.
  * @throws ImportMediaError if the backend rejects or returns malformed data.
  */
 export async function importMedia(
   path: string,
   expected?: ExpectedRevision,
-  options: ImportMediaClientOptions = {},
+  options: ImportMediaOptions = {},
 ): Promise<ImportMediaResult> {
   const invoke = options.invoke ?? invokeCommand;
   try {
     const rawResult = await invoke<unknown>(
       BACKEND_COMMANDS.IMPORT_MEDIA,
-      revisionArguments(path, expected),
+      revisionArguments(path, expected, options.inputRoot),
     );
     return validateImportMediaResult(rawResult);
   } catch (error) {
@@ -74,7 +90,8 @@ export async function importMedia(
 
 /**
  * Invokes the backend `read_source_revision` command with arguments `{ path }`, or
- * `{ path, expected }` when the caller expects a revision (ADR 072).
+ * `{ path, expected }` when the caller expects a revision (ADR 072), and `inputRoot` when the
+ * options have it.
  *
  * A stat, and nothing more: the backend runs no `ffprobe` and grants no asset scope, so this
  * costs a metadata read and answers the three facts a revision comparison needs. With
@@ -83,20 +100,20 @@ export async function importMedia(
  *
  * @param path Canonical absolute file path to stat.
  * @param expected The revision that the file must be, or undefined for any revision.
- * @param options Optional client configuration containing custom invoke.
+ * @param options Optional client configuration containing custom invoke and the input folder.
  * @returns The validated revision descriptor of the file on disk.
  * @throws ImportMediaError if the backend rejects or returns malformed data.
  */
 export async function readSourceRevision(
   path: string,
   expected?: ExpectedRevision,
-  options: ImportMediaClientOptions = {},
+  options: ImportMediaOptions = {},
 ): Promise<MediaSourceRevisionDescriptor> {
   const invoke = options.invoke ?? invokeCommand;
   try {
     const rawResult = await invoke<unknown>(
       BACKEND_COMMANDS.READ_SOURCE_REVISION,
-      revisionArguments(path, expected),
+      revisionArguments(path, expected, options.inputRoot),
     );
     return validateSourceRevision(rawResult);
   } catch (error) {

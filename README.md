@@ -455,8 +455,9 @@ is the macOS key. On Windows, use `Ctrl`.
 Use a local Model Context Protocol (MCP) client on the same computer
 and under the same user account as QuipClip. The server starts off.
 
-**Share a project.** Open the project and click **AI** at the right
-end of the playback controls. Choose any extra permissions, then enable
+**Share a project.** Start with an empty timeline or open a project.
+Click **AI** at the right end of the playback controls.
+Choose any extra permissions, then enable
 the server. Click **Copy connection prompt** and paste the prompt into
 a client you trust. You can add a request such as “Find the first
 mention of the interview date in the subtitles.”
@@ -554,11 +555,46 @@ clients with the same token share that history. You can undo a
 client's edits in QuipClip. If a call loses its reply, check the
 project before trying again. The action may already have taken effect.
 
+**Work from an empty timeline.** Expand **Files and automation** in
+**AI** before you start the server. Choose the permissions and folders
+for the task. For example, allow **Open files and projects**, **Edit
+segments** and **Run exports**. Choose an input folder and an output
+folder. After pairing, ask the client to import `interview.mp4`, mark
+the first ten seconds and export that segment as `intro.mp4`.
+
+| Permission                  | Tools                                        | What the client can do                                                                                                                                   |
+| --------------------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Open files and projects** | `list_files`, `import_media`, `open_project` | Browse the input folder and its subfolders, append one media file or open a `.qcproj` file. All project sources must be in that folder tree.             |
+| **Save projects**           | `save_project`                               | Save the current project as a new `.qcproj` file. It can contain local source paths.                                                                     |
+| **Recognize speech**        | `start_transcription`                        | Transcribe the entire source of a clip, including speech outside the marked segments, with an engine already set up on this computer.                    |
+| **Run exports**             | `start_export`                               | Choose settings and write an export without asking you to confirm. The file can contain pictures and sound even if the client cannot read media samples. |
+
+Use input paths from `list_files`, relative to the input folder.
+QuipClip refuses to discard unsaved work or choose a replacement
+source. For a save or export, give a new file name directly in the
+output folder. QuipClip refuses to overwrite an existing file.
+
+**Run exports** lets the client call `list_export_presets`.
+For `start_export`, use the active preset or specify a `presetId`.
+Choose all segments or the current selection with `scope`. The client
+can adjust streams, audio mode, gain, audio bitrate, frame size and
+frame rate for this export. Use a file extension that matches the output.
+
+Import, open, save, transcription and export return a `jobId`. Use
+`get_job` to check progress and the result. Use `cancel_job` to stop
+a transcription or export. Both calls take the current `projectId`
+and the `jobId` from the same connection. Omit `revision` for these
+two calls. After a job changes the project, call `get_project` again.
+Started jobs can continue after a disconnect. Direct HTTP clients
+with the same token share access to their jobs.
+
 Each editor accepts up to eight paired connections. Closing the AI
 window or letting a code expire leaves connections open. Disconnect
 one paired client in **AI**, or stop the server to end all access.
-If the bridge exits, pair again. To share another project, open it,
-turn the server off and on again, and copy a new prompt.
+If the bridge exits, pair again. If you switch projects manually,
+turn the server off and on again and copy a new prompt. A successful
+`open_project` shares the new project with all connected clients
+and advances the project revision.
 
 **Direct HTTP connection.** For a client that uses Streamable HTTP
 and a bearer token, enable the server in **AI**. Expand **Manual setup**

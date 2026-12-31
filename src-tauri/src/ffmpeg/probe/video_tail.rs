@@ -2,7 +2,7 @@
 
 use super::fields::parse_optional_i64_value;
 use super::process::{finish_probe_run_with, run_probe_process};
-use super::{MediaProbe, ProbeParseError, PROBE_POLL_INTERVAL};
+use super::{MediaProbe, ProbeInput, ProbeParseError, PROBE_POLL_INTERVAL};
 use crate::time::{format_seconds, pts_seconds, Pts, Rational};
 use serde::Deserialize;
 use serde_json::Value;
@@ -62,20 +62,25 @@ const VIDEO_TAIL_TIMEOUT: Duration = Duration::from_secs(10);
 /// a run fails in any way: an end that cannot be read is an unknown end, not a failed import.
 /// The import has no cancel, as the first run has none.
 pub fn probe_video_end(ffprobe_path: &Path, media_path: &Path, probe: &MediaProbe) -> Option<Pts> {
+    read_video_end(ProbeInput::any(ffprobe_path, media_path), probe)
+}
+
+/// The body of [`probe_video_end`], with the limit of `input` for each run.
+pub(super) fn read_video_end(input: ProbeInput<'_>, probe: &MediaProbe) -> Option<Pts> {
     let video_start = video_start_seconds(probe);
     let first = video_tail_start(
         probe.format_start_time,
         video_start,
         probe.approximate_duration_seconds,
     )?;
-    match read_video_tail(ffprobe_path, media_path, probe, first)? {
+    match read_video_tail(input, probe, first)? {
         VideoTail::Read(end) => end,
         VideoTail::WithoutKeyframe => {
             let restart = video_tail_restart(probe.format_start_time, video_start)?;
             if restart >= first {
                 return None;
             }
-            match read_video_tail(ffprobe_path, media_path, probe, restart)? {
+            match read_video_tail(input, probe, restart)? {
                 VideoTail::Read(end) => end,
                 VideoTail::WithoutKeyframe => None,
             }
@@ -85,14 +90,13 @@ pub fn probe_video_end(ffprobe_path: &Path, media_path: &Path, probe: &MediaProb
 
 /// One run of [`probe_video_end`] from `start` seconds. `None` when the run fails.
 fn read_video_tail(
-    ffprobe_path: &Path,
-    media_path: &Path,
+    input: ProbeInput<'_>,
     probe: &MediaProbe,
     start: Rational,
 ) -> Option<VideoTail> {
     let interval = video_tail_interval(start)?;
     let stream = probe.video_stream_index.to_string();
-    let arguments = [
+    let options = [
         OsStr::new("-v"),
         OsStr::new("error"),
         OsStr::new("-select_streams"),
@@ -104,12 +108,10 @@ fn read_video_tail(
         OsStr::new(&interval),
         OsStr::new("-of"),
         OsStr::new("json"),
-        OsStr::new("-i"),
-        media_path.as_os_str(),
     ];
     let run = run_probe_process(
-        ffprobe_path,
-        &arguments,
+        input.ffprobe,
+        &input.arguments(&options),
         VIDEO_TAIL_TIMEOUT,
         PROBE_POLL_INTERVAL,
         None,

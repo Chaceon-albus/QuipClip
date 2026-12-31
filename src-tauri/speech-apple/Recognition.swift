@@ -30,8 +30,11 @@ import Speech
 
 extension Worker {
     /// Recognizes the audio of stdin in the locale of ADR 085 with `localeIdentifier`, writes the
-    /// lines of the protocol, and exits.
-    static func recognize(localeIdentifier: String, output: ProtocolOutput) async -> Never {
+    /// lines of the protocol, and exits. With `localOnly`, it downloads nothing: it fails with
+    /// `assetsNotInstalled` when the assets of the locale need an installation.
+    static func recognize(
+        localeIdentifier: String, localOnly: Bool, output: ProtocolOutput
+    ) async -> Never {
         guard SpeechTranscriber.isAvailable else {
             output.fail(.speechUnavailable, "SpeechTranscriber is not available on this Mac")
         }
@@ -50,11 +53,18 @@ extension Worker {
             attributeOptions: [.audioTimeRange])
 
         // When the assets of the locale are not installed, macOS downloads and installs them
-        // here, before the worker reads stdin.
+        // here, before the worker reads stdin. The request alone downloads nothing, so a
+        // recognition with `localOnly` ends between the two.
         do {
             if let request = try await AssetInventory.assetInstallationRequest(
                 supporting: [transcriber])
             {
+                if localOnly {
+                    output.fail(
+                        .assetsNotInstalled,
+                        "the assets of \(locale.identifier(.bcp47)) are not installed, and this "
+                            + "recognition downloads nothing")
+                }
                 diagnostic("macOS installs the assets of \(locale.identifier(.bcp47))")
                 try await request.downloadAndInstall()
             }

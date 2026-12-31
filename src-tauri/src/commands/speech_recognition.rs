@@ -107,6 +107,11 @@ pub struct StartRecognitionRequest {
     /// Microseconds since the Unix epoch, rising with each request of the page. A page load sets
     /// a floor at its own time (ADR 056).
     pub sequence: u64,
+    /// True for a recognition that must download nothing, as one that an MCP client starts (ADR
+    /// 121). It then ends with `engineUnavailable` when macOS must install the assets of the
+    /// language. A request without the field allows that installation.
+    #[serde(default)]
+    pub local_only: bool,
 }
 
 impl StartRecognitionRequest {
@@ -289,7 +294,11 @@ fn admit(
             .map_err(refuse)?;
             Ok(Admitted {
                 handle,
-                worker,
+                worker: if request.local_only {
+                    worker.local_only()
+                } else {
+                    worker
+                },
                 lock: None,
             })
         }

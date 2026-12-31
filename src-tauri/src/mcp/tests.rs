@@ -4,13 +4,14 @@
 use super::http::{Limits, MAX_REQUEST_BYTES};
 use super::media::tests::{endless_decoder, next_event, sample_decoder, source, wav, SAMPLE_MS};
 use super::project::tests::{broker, next_id, reply, take_next};
-use super::project::{McpPermissions, ProjectRequests};
+use super::project::{McpFolders, McpPermissions, ProjectRequests};
 use super::service::{McpService, McpStatus};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use reqwest::{RequestBuilder, StatusCode};
 use serde_json::{json, Value};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -42,15 +43,63 @@ pub(super) const MEDIA: McpPermissions = McpPermissions {
     control: false,
     edit: false,
     export: false,
+    files: false,
+    save: false,
+    recognize: false,
+    render: false,
 };
 
-/// All that acts on the editor, and no media.
+/// The control, the edits and the export panel, which need no folder. It has no media.
 pub(super) const ACTIONS: McpPermissions = McpPermissions {
     media: false,
     control: true,
     edit: true,
     export: true,
+    files: false,
+    save: false,
+    recognize: false,
+    render: false,
 };
+
+/// A new folder on the disk. Its drop removes it.
+pub(super) struct TestFolder(PathBuf);
+
+impl TestFolder {
+    pub(super) fn new() -> Self {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        for _ in 0..1000 {
+            let count = COUNT.fetch_add(1, Ordering::SeqCst);
+            let name = format!("quipclip-mcp-folder-{}-{count}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                // Something else made this folder, so the drop must not remove it.
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("no new folder: {error}"),
+            }
+        }
+        panic!("no free name for a new folder")
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The folders of a start, as the AI window sends them.
+pub(super) fn folders(input: Option<&Path>, output: Option<&Path>) -> McpFolders {
+    let text = |path: &Path| path.to_str().expect("a path in Unicode").to_owned();
+    McpFolders {
+        input: input.map(text),
+        output: output.map(text),
+    }
+}
 
 /// The page of a main window. It answers each request at once, with the project that it shows or
 /// with a refusal, as `src/features/mcpProject/reader.ts` does. It accepts each action.
@@ -479,17 +528,26 @@ fn a_client_of_the_protocol_with_sessions_lists_and_calls_the_status_tool() {
         assert_eq!(
             names,
             [
+                Some("cancel_job"),
                 Some("control_playback"),
                 Some("edit_segment"),
                 Some("get_frame"),
+                Some("get_job"),
                 Some("get_project"),
                 Some("get_status"),
                 Some("get_waveform"),
+                Some("import_media"),
+                Some("list_export_presets"),
+                Some("list_files"),
                 Some("open_export"),
+                Some("open_project"),
                 Some("read_audio"),
                 Some("read_transcript"),
                 Some("sample_frames"),
+                Some("save_project"),
                 Some("select_segment"),
+                Some("start_export"),
+                Some("start_transcription"),
             ]
         );
         for tool in tools {
@@ -502,8 +560,28 @@ fn a_client_of_the_protocol_with_sessions_lists_and_calls_the_status_tool() {
             ]
             .into_iter()
             .find(|name| tool["name"] == *name);
-            let is_read_only = action.is_none();
+            let changes_something = [
+                "import_media",
+                "open_project",
+                "save_project",
+                "start_transcription",
+                "start_export",
+                "cancel_job",
+            ]
+            .into_iter()
+            .any(|name| tool["name"] == name);
+            let is_read_only = action.is_none() && !changes_something;
             assert_eq!(tool["annotations"]["readOnlyHint"], is_read_only, "{tool}");
+            if changes_something {
+                // Without this hint, a client takes the tool as destructive.
+                let hint = &tool["annotations"]["destructiveHint"];
+                assert!(hint.is_boolean(), "{tool}");
+            }
+            // No client can choose a folder of the start, or name the access of a request.
+            for private in ["inputFolder", "outputFolder", "owner", "expiresAtMs"] {
+                let field = &tool["inputSchema"]["properties"][private];
+                assert!(field.is_null(), "{tool}");
+            }
             if let Some(name) = action {
                 // Without this hint, a client takes a tool that is not read-only as destructive.
                 let is_destructive = name == "edit_segment";
@@ -513,7 +591,6 @@ fn a_client_of_the_protocol_with_sessions_lists_and_calls_the_status_tool() {
                 let fields = tool["inputSchema"]["properties"].as_object();
                 let fields = fields.expect("the arguments");
                 assert!(fields.contains_key("projectId") && fields.contains_key("revision"));
-                assert!(!fields.contains_key("owner") && !fields.contains_key("expiresAtMs"));
             }
             assert_eq!(tool["annotations"]["openWorldHint"], false, "{tool}");
             assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
@@ -909,6 +986,85 @@ fn a_client_acts_only_with_the_permission_that_the_user_gave_at_the_start() {
         start(&service).await;
         assert!(permissions_of(&service.status()).is_empty());
         service.set_enabled(false).await.expect("it stops");
+    });
+}
+
+#[test]
+fn a_start_with_folders_gives_each_permission_alone_and_tells_no_path() {
+    block_on(async {
+        let page = Page::new("one");
+        let (service, _) = service_beside(&page, FREE_PORT, LONG);
+        let folder = TestFolder::new();
+        let secret = folder.path().file_name().and_then(|name| name.to_str());
+        let secret = secret.expect("a name in Unicode");
+        let none = McpPermissions::default();
+        for (permissions, name, capability) in [
+            (
+                McpPermissions {
+                    files: true,
+                    ..none
+                },
+                "files",
+                "fileAccess",
+            ),
+            (McpPermissions { save: true, ..none }, "save", "projectSave"),
+            (
+                McpPermissions {
+                    recognize: true,
+                    ..none
+                },
+                "recognize",
+                "transcription",
+            ),
+            (
+                McpPermissions {
+                    render: true,
+                    ..none
+                },
+                "render",
+                "directExport",
+            ),
+        ] {
+            let both = folders(Some(folder.path()), Some(folder.path()));
+            let started = service.set_enabled_in(true, permissions, both).await;
+            let started = started.expect("it starts");
+            // Another choice needs a new start, and a new token has the same rights.
+            let same = service.set_enabled_with(true, ACTIONS).await;
+            assert_eq!(same.as_ref(), Ok(&started));
+            let rotated = service.rotate().await.expect("it runs");
+            for status in [&started, &rotated] {
+                let status = json!(status);
+                for other in [
+                    "media",
+                    "control",
+                    "edit",
+                    "export",
+                    "files",
+                    "save",
+                    "recognize",
+                    "render",
+                ] {
+                    // One that is off is absent and not false.
+                    let expected = (other == name).then_some(json!(true));
+                    assert_eq!(status.get(other).cloned(), expected, "{other}: {status}");
+                }
+                assert!(!status.to_string().contains(secret), "{status}");
+            }
+
+            let url = rotated.url.expect("it runs");
+            let token = service.token().expect("it runs");
+            let status = read(&url, &token, "get_status", json!({})).await;
+            assert_eq!(
+                status["capabilities"],
+                json!(["status", "projectRead", capability])
+            );
+            assert!(!status.to_string().contains(secret), "{status}");
+            // The page hears of the start, and of no folder.
+            assert_eq!(page.take_heard(), [json!({ "tool": "current_project" })]);
+
+            let stopped = service.set_enabled(false).await.expect("it stops");
+            assert_eq!(stopped.permissions, none);
+        }
     });
 }
 

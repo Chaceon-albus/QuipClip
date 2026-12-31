@@ -52,6 +52,7 @@ fn request_of(directory: &TestDirectory, streams: ExportStreams) -> ExportReques
         audio_mode: ExportAudioMode::Encode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     }
 }
 

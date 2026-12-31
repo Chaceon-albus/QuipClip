@@ -4,7 +4,7 @@
 - Date: 2026-12-29
 - Deciders: capric98
 - Amends: ADR 025, ADR 027, ADR 085, ADR 091, ADR 095
-- Amended by: ADR 111
+- Amended by: ADR 111, ADR 121
 
 ## Context
 
@@ -165,6 +165,9 @@ error.
 
 When a recognition finishes or fails while the window does not have the focus, the page requests attention once, as for
 an export. A recognition that the user canceled, or that the page stopped, requests none.
+
+ADR 121 lets an MCP client start a recognition in the background.
+The user can stop it in the editor.
 
 ## Consequences
 

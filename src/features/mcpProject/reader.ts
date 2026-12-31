@@ -24,6 +24,12 @@ export interface McpProjectReader {
   readonly current: () => McpProjectVersion;
   /** True while the project and its revision are those of `version`. */
   readonly isCurrent: (version: McpProjectVersion) => boolean;
+  /**
+   * Runs `commit`, the step that opens a project for a client, and keeps the identifier of the project
+   * through it (ADR 121). False, with no run of `commit`, when `version` is not current. `commit` must
+   * make all its changes before it returns.
+   */
+  readonly keepProject: (version: McpProjectVersion, commit: () => void) => boolean;
   /** Stops to follow the stores. Each later read gives `readerDisposed`. */
   readonly dispose: () => void;
 }
@@ -51,6 +57,11 @@ export function createMcpProjectReader({
     const id = mediaIds.get(sourceId) ?? `media-${mediaIds.size + 1}`;
     mediaIds.set(sourceId, id);
     return id;
+  };
+
+  const isCurrent = ({ projectId, revision: expected }: McpProjectVersion): boolean => {
+    const now = revision.current();
+    return !disposed && now.projectId === projectId && now.revision === expected;
   };
 
   return {
@@ -93,9 +104,13 @@ export function createMcpProjectReader({
         : { ok: false, error: "staleProject" };
     },
     current: revision.current,
-    isCurrent: ({ projectId, revision: expected }) => {
-      const now = revision.current();
-      return !disposed && now.projectId === projectId && now.revision === expected;
+    isCurrent,
+    keepProject: (version, commit) => {
+      if (!isCurrent(version)) {
+        return false;
+      }
+      revision.keepProject(commit);
+      return true;
     },
     dispose: () => {
       disposed = true;

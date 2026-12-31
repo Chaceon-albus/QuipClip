@@ -6,7 +6,12 @@ import { Notice } from "@/components/common/Notice";
 import { Switch } from "@/components/ui/switch";
 import type { McpPairingState } from "@/features/mcp/pairingMonitor";
 import type { McpStatusView } from "@/features/mcp/statusMonitor";
-import { MCP_GRANTS, mcpGrantsOf } from "@/features/mcp/types";
+import {
+  MCP_AUTOMATION_GRANTS,
+  MCP_GRANTS,
+  mcpFoldersFor,
+  mcpGrantsOf,
+} from "@/features/mcp/types";
 import { cn } from "@/lib/utils";
 import { AiAccessSection, AiAccessSummary } from "./AiAccessSection";
 import { AiManualSection } from "./AiManualSection";
@@ -18,6 +23,9 @@ import {
   type AiWindowState,
 } from "./aiWindowController";
 import {
+  automationNoteId,
+  folderLabelId,
+  folderPathId,
   grantDetailId,
   grantLabelId,
   presentAiProblem,
@@ -40,6 +48,7 @@ export interface AiWindowViewProps {
     AiWindowController,
     | "setEnabled"
     | "setGrant"
+    | "chooseFolder"
     | "rotateToken"
     | "copy"
     | "copyPrompt"
@@ -83,11 +92,13 @@ export function AiWindowView({ view, pairing, state, actions }: AiWindowViewProp
   const isOn =
     action === "enabling" ? true : action === "disabling" ? false : isRunning;
   // The texts are below the switch, so the focus alone must tell what the user allows. The texts of the
-  // choices are there only with the status of a server that is off.
-  const chosen =
-    status === null || isRunning
-      ? []
-      : MCP_GRANTS.filter((grant) => state.choices[grant]);
+  // choices are there only with the status of a server that is off. The choices for files and automation
+  // are named here also while their section is closed.
+  const hasChoices = status !== null && !isRunning;
+  const chosen = hasChoices ? MCP_GRANTS.filter((grant) => state.choices[grant]) : [];
+  const chosenFolders = hasChoices ? mcpFoldersFor(state.choices) : [];
+  const hasAutomation =
+    hasChoices && MCP_AUTOMATION_GRANTS.some((grant) => state.choices[grant]);
   const consentIds = [
     privacyId,
     ...(chosen.length === 0 ? [] : [scopeId]),
@@ -96,6 +107,11 @@ export function AiWindowView({ view, pairing, state, actions }: AiWindowViewProp
       grantLabelId(scopeId, grant),
       grantDetailId(scopeId, grant),
     ]),
+    ...chosenFolders.flatMap((folder) => [
+      folderLabelId(scopeId, folder),
+      folderPathId(scopeId, folder),
+    ]),
+    ...(hasAutomation ? [automationNoteId(scopeId)] : []),
   ].join(" ");
   const line = presentAiStatus(view, action, state.hasNewToken);
   // These texts are too long for the row of the switch, so they have a line of their own below it.
@@ -103,8 +119,9 @@ export function AiWindowView({ view, pairing, state, actions }: AiWindowViewProp
     line.key === "aiWindow.status.regenerated" ||
     line.key === "aiWindow.status.unreadable";
   const problem = presentAiProblem(view, state, pairing.phase);
-  // The text belongs to the error of the status. While the server runs, a problem is another one.
-  const detail = problem !== null && !isRunning ? status?.detail : undefined;
+  // The text belongs to the error of the status, and another problem can show in its place.
+  const detail =
+    problem?.key === "aiWindow.error.startFailed" ? status?.detail : undefined;
 
   // The button that failed can be far below the message in a small window.
   const problemKey = problem?.key;
@@ -193,7 +210,7 @@ export function AiWindowView({ view, pairing, state, actions }: AiWindowViewProp
         <AiAccessSummary grants={mcpGrantsOf(status)} listId={accessListId} />
       ) : (
         <AiAccessSection
-          choices={state.choices}
+          state={state}
           isLocked={isGrantChoiceLocked(view, state)}
           scopeId={scopeId}
           actions={actions}

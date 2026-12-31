@@ -14,6 +14,7 @@ enum FailureCode: String {
     case speechUnavailable
     case unsupportedLocale
     case assetInstallFailed
+    case assetsNotInstalled
 }
 
 /// A failure that ends a recognition.

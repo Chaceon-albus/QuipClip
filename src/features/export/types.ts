@@ -125,6 +125,12 @@ export type ExportRequest = {
    * loads again shows only this batch. Absent or false for a run that joins the batch.
    */
   newBatch?: boolean;
+  /**
+   * True for an export of an MCP client: the backend creates a new file, and it never replaces a file
+   * at `outputPath`. Absent for an export of the user, whose save dialog asks before it replaces a
+   * file.
+   */
+  createOnly?: true;
 };
 
 /** The size and the modification time of a source file, as the import reports them (ADR 010). */

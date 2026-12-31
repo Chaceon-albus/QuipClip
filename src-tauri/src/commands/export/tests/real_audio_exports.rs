@@ -280,6 +280,7 @@ fn real_export_with_preset(
         audio_mode: ExportAudioMode::Encode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     };
     let prepared = prepare_export_with(
         PrepareRequest {

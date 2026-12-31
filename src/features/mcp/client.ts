@@ -11,12 +11,21 @@ import { BACKEND_COMMANDS, invokeCommand, type InvokeFn } from "@/lib/ipc";
 import {
   isMcpToken,
   MCP_GRANTS,
+  mcpFoldersFor,
   parseMcpPairing,
   parseMcpStatus,
+  type McpFolder,
+  type McpFolders,
   type McpGrants,
   type McpPairing,
   type McpStatus,
 } from "./types";
+
+/** The argument of `set_mcp_enabled` that has the path of each folder. */
+const FOLDER_ARGUMENTS = {
+  input: "inputFolder",
+  output: "outputFolder",
+} as const satisfies Record<McpFolder, string>;
 
 /**
  * Opens the AI window, or brings the open one forward. Resolves false when the window did not open.
@@ -74,27 +83,52 @@ export async function readMcpStatus(invoke?: InvokeFn): Promise<McpStatus | null
 }
 
 /**
- * Starts or stops the server. The server that starts gives `grants`, and a stop sends none. Answers the
- * new status, or null when the command failed.
+ * The answer of a start or a stop: the new status, or null when the command failed. With
+ * `folderUnavailable`, Rust could not use a folder and started nothing. The status never has that cause.
+ */
+export type McpEnabledAnswer = McpStatus | "folderUnavailable" | null;
+
+/** True for the rejection of a start whose folder Rust could not use. */
+function isFolderRejection(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    error.code === "folderUnavailable"
+  );
+}
+
+/**
+ * Starts or stops the server. The server that starts gives `grants`, and a stop sends none. Only the
+ * folders that `grants` needs go to Rust.
  */
 export async function setMcpEnabled(
   enabled: boolean,
   grants: McpGrants,
+  folders: McpFolders,
   invoke?: InvokeFn,
-): Promise<McpStatus | null> {
+): Promise<McpEnabledAnswer> {
   // Rust reads an absent grant as false.
-  const args: Record<string, boolean> = { enabled };
-  for (const grant of MCP_GRANTS) {
-    if (enabled && grants[grant]) {
-      args[grant] = true;
+  const args: Record<string, boolean | string> = { enabled };
+  if (enabled) {
+    for (const grant of MCP_GRANTS) {
+      if (grants[grant]) {
+        args[grant] = true;
+      }
+    }
+    for (const folder of mcpFoldersFor(grants)) {
+      const path = folders[folder];
+      if (path !== null) {
+        args[FOLDER_ARGUMENTS[folder]] = path;
+      }
     }
   }
   try {
     return parseMcpStatus(
       await invokeCommand<unknown>(BACKEND_COMMANDS.SET_MCP_ENABLED, args, invoke),
     );
-  } catch {
-    return null;
+  } catch (error) {
+    return isFolderRejection(error) ? "folderUnavailable" : null;
   }
 }
 

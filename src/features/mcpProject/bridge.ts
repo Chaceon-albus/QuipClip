@@ -16,6 +16,15 @@
  * wait between them. So nothing can change the project after the tests, and a request acts one time at
  * most. The action stays done when the client does not wait for its answer any more.
  *
+ * The files, the recognition and the export have a third route (`workflow.ts`, ADR 121). Its requests have
+ * the tool `workflow`, which no client can send, because they can hold a path. They start jobs, and each
+ * start of the server ends the access to the jobs before it. Only the list of the export presets can wait
+ * before its answer, and no other request waits for it.
+ *
+ * A new start of the server can come while the take of an action or of a job request waits. The project and
+ * its revision can stay the same, so their test does not find the old access. The bridge therefore notes the
+ * start of the server before each take, and refuses such a request when a later start came.
+ *
  * One reader answers all requests until the release, because a new reader gives the open project a new
  * identifier. A new token therefore keeps the access to the project. Nothing follows the stores before
  * the first start of the server.
@@ -41,9 +50,17 @@ import { RESOLVE_MEDIA, type McpResolvedMedia } from "./mediaSource";
 import { createMcpProjectReader, type McpProjectReader } from "./reader";
 import { parseMcpReadRequest, parseResolveMediaRequest } from "./request";
 import type { McpProjectVersion, McpReadResult, McpReadValue } from "./types";
+import {
+  createMcpWorkflow,
+  MCP_WORKFLOW_TOOL,
+  type McpWorkflowResult,
+  type McpWorkflowRunners,
+} from "./workflow";
 
 type BridgeResult =
-  McpReadResult<McpReadValue | McpProjectVersion | McpResolvedMedia> | McpActionResult;
+  | McpReadResult<McpReadValue | McpProjectVersion | McpResolvedMedia>
+  | McpActionResult
+  | McpWorkflowResult;
 
 /** The form of an ID of Rust: 16 random bytes. */
 const READ_ID = /^[0-9a-f]{32}$/;
@@ -81,6 +98,8 @@ export interface McpReadBridgeOptions {
   readonly invoke?: InvokeFn;
   /** Does the actions of the clients. Without it, no action is available. */
   readonly act?: McpActionRunner;
+  /** Does the jobs of the clients. Without it, no job is available. */
+  readonly workflow?: McpWorkflowRunners;
   /** The Unix time in milliseconds, the clock of `expiresAtMs`. Defaults to `Date.now`. */
   readonly now?: () => number;
 }
@@ -94,10 +113,18 @@ export function startMcpReadBridge({
   createReader = () => createMcpProjectReader(),
   invoke,
   act = () => ({ ok: false, error: "actionUnavailable" }),
+  workflow: runners,
   now = () => Date.now(),
 }: McpReadBridgeOptions = {}): () => void {
   let reader: McpProjectReader | null = null;
   let released = false;
+  /** The number of starts of the server that this bridge answered. */
+  let session = 0;
+  const workflow = createMcpWorkflow({
+    runners: runners ?? null,
+    project: () => reader,
+    now,
+  });
 
   /** The request of the read `id`, or null when Rust has none for it or could not give it. */
   const take = async (id: string): Promise<unknown> => {
@@ -149,13 +176,26 @@ export function startMcpReadBridge({
     };
   };
 
-  const resultOf = (request: unknown): BridgeResult => {
+  /**
+   * Does the request in this call. `takenIn` is the value of `session` before its take. Only the answer of
+   * the list of the presets can be a promise.
+   */
+  const resultOf = (
+    request: unknown,
+    takenIn: number,
+  ): BridgeResult | Promise<BridgeResult> => {
     if (isCurrentProjectRequest(request)) {
+      session += 1;
+      workflow.startSession();
       reader ??= createReader();
       return { ok: true, value: reader.current() };
     }
-    if (isMcpActionTool(toolOf(request))) {
-      return actionResultOf(request);
+    const isWorkflow = toolOf(request) === MCP_WORKFLOW_TOOL;
+    if (isWorkflow || isMcpActionTool(toolOf(request))) {
+      if (takenIn !== session) {
+        return { ok: false, error: "staleProject" };
+      }
+      return isWorkflow ? workflow.answer(request) : actionResultOf(request);
     }
     const isMedia = toolOf(request) === RESOLVE_MEDIA;
     if (reader !== null) {
@@ -169,6 +209,7 @@ export function startMcpReadBridge({
   };
 
   const answer = async (id: string): Promise<void> => {
+    const takenIn = session;
     const request = await take(id);
     // A release during the take must not start a reader that nothing ends.
     if (released || request === null) {
@@ -176,10 +217,15 @@ export function startMcpReadBridge({
     }
     let result: BridgeResult;
     try {
-      result = resultOf(request);
+      const given = resultOf(request, takenIn);
+      result = given instanceof Promise ? await given : given;
     } catch {
       // The client hears that QuipClip cannot read the project now.
       result = { ok: false, error: "readerDisposed" };
+    }
+    // The release can also come during the wait for the presets.
+    if (released) {
+      return;
     }
     try {
       await invokeCommand<unknown>(

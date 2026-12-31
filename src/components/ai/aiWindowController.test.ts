@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import type { McpEnabledAnswer } from "@/features/mcp/client";
+import type { McpFolderPick } from "@/features/mcp/folderDialog";
 import {
   createMcpPairingMonitor,
   MCP_ANSWER_WAIT_MS,
@@ -7,7 +9,9 @@ import { createMcpStatusMonitor } from "@/features/mcp/statusMonitor";
 import {
   MCP_GRANTS,
   mcpGrantsOf,
+  NO_MCP_FOLDERS,
   NO_MCP_GRANTS,
+  type McpFolders,
   type McpGrant,
   type McpGrants,
   type McpPairing,
@@ -39,7 +43,17 @@ const on = (revision: number, url = SERVER_URL): McpStatus => ({
   error: null,
 });
 
-const ALL_GRANTS: McpGrants = { media: true, control: true, edit: true, export: true };
+const ALL_GRANTS: McpGrants = {
+  media: true,
+  control: true,
+  edit: true,
+  export: true,
+  files: true,
+  save: true,
+  recognize: true,
+  render: true,
+};
+const FOLDERS: McpFolders = { input: "/Users/a/In", output: "/Users/a/Out" };
 
 /** The fields of a status that gives `grants`, as `parseMcpStatus` makes them. */
 function grantFields(grants: McpGrants): Partial<Record<McpGrant, true>> {
@@ -97,13 +111,18 @@ function createHarness(initial: McpStatus) {
   const clipboard = { text: null as string | null, outcome: "copied" as CopyOutcome };
   const timers: { callback: () => void; delayMs: number }[] = [];
   const setEnabled = vi.fn(
-    (enabled: boolean, grants: McpGrants): Promise<McpStatus | null> => {
+    (enabled: boolean, grants: McpGrants): Promise<McpEnabledAnswer> => {
       const revision = server.status.revision + 1;
       server.status = enabled
         ? { ...on(revision), ...grantFields(grants) }
         : { ...OFF, revision };
       return Promise.resolve(server.status);
     },
+  );
+  /** The folders of each call of `setEnabled`, in order. */
+  const sentFolders: McpFolders[] = [];
+  const pickFolder = vi.fn((_title: string): Promise<McpFolderPick> =>
+    Promise.resolve({ kind: "cancelled" }),
   );
   const rotateToken = vi.fn((): Promise<McpStatus | null> => {
     server.token = "token-2";
@@ -135,7 +154,11 @@ function createHarness(initial: McpStatus) {
   const controller = createAiWindowController({
     monitor,
     pairing,
-    setEnabled,
+    setEnabled: (enabled, grants, folders) => {
+      sentFolders.push(folders);
+      return setEnabled(enabled, grants);
+    },
+    pickFolder,
     rotateToken,
     readToken,
     readBridgeCommand,
@@ -156,6 +179,8 @@ function createHarness(initial: McpStatus) {
     clipboard,
     timers,
     setEnabled,
+    sentFolders,
+    pickFolder,
     rotateToken,
     readToken,
     refreshCode,
@@ -868,8 +893,9 @@ describe("the grants", () => {
   const grantsOf = ({ monitor }: ReturnType<typeof createHarness>) =>
     mcpGrantsOf(monitor.store.getState().status);
 
-  /** Presses the switch of each grant. */
+  /** Presses the switch of each grant. The user chose both folders before. */
   const allowAll = ({ controller }: ReturnType<typeof createHarness>) => {
+    controller.store.setState({ folders: FOLDERS });
     for (const grant of MCP_GRANTS) {
       controller.setGrant(grant, true);
     }
@@ -881,6 +907,7 @@ describe("the grants", () => {
       const harness = createHarness(OFF);
       const stop = harness.controller.start();
       expect(harness.state().choices).toEqual(NO_MCP_GRANTS);
+      harness.controller.store.setState({ folders: FOLDERS });
       harness.controller.setGrant(grant, true);
       expect(harness.state().choices).toEqual(only);
       await harness.controller.setEnabled(true);
@@ -902,7 +929,10 @@ describe("the grants", () => {
     await harness.controller.setEnabled(true);
     expect(grantsOf(harness)).toEqual(ALL_GRANTS);
     // The status tells of the access now.
-    expect(harness.state().choices).toEqual(NO_MCP_GRANTS);
+    expect(harness.state()).toMatchObject({
+      choices: NO_MCP_GRANTS,
+      folders: NO_MCP_FOLDERS,
+    });
 
     await harness.controller.rotateToken();
     expect(grantsOf(harness)).toEqual(ALL_GRANTS);
@@ -914,6 +944,7 @@ describe("the grants", () => {
       [false, NO_MCP_GRANTS],
       [true, NO_MCP_GRANTS],
     ]);
+    expect(harness.sentFolders).toEqual([FOLDERS, NO_MCP_FOLDERS, NO_MCP_FOLDERS]);
     stop();
   });
 
@@ -993,6 +1024,7 @@ describe("the grants", () => {
       expect(harness.state()).toMatchObject({
         failedAction: "enabling",
         choices: staysChosen ? ALL_GRANTS : NO_MCP_GRANTS,
+        folders: staysChosen ? FOLDERS : NO_MCP_FOLDERS,
       });
       stop();
     }
@@ -1043,6 +1075,173 @@ describe("the grants", () => {
     await harness.controller.setEnabled(true);
     expect(harness.state().choices).toEqual(NO_MCP_GRANTS);
     expect(harness.setEnabled).not.toHaveBeenCalled();
+    stop();
+  });
+});
+
+describe("the folders", () => {
+  const picked = (path: string) => () =>
+    Promise.resolve<McpFolderPick>({ kind: "picked", path });
+
+  /** Opens the next dialog. The returned function ends it. */
+  function delayPick({ pickFolder }: ReturnType<typeof createHarness>) {
+    let end: (pick: McpFolderPick) => void = () => {};
+    pickFolder.mockImplementationOnce(
+      () =>
+        new Promise<McpFolderPick>((resolve) => {
+          end = resolve;
+        }),
+    );
+    return (pick: McpFolderPick) => {
+      end(pick);
+    };
+  }
+
+  it("stop a start until the user chose each one that a choice needs", async () => {
+    const harness = createHarness(OFF);
+    const stop = harness.controller.start();
+    harness.controller.setGrant("files", true);
+    harness.controller.setGrant("render", true);
+    await harness.controller.setEnabled(true);
+    await harness.controller.setEnabled(true);
+    expect(harness.state()).toMatchObject({ action: null, blockedStarts: 2 });
+
+    harness.pickFolder.mockImplementationOnce(picked("/Users/a/In"));
+    await harness.controller.chooseFolder("input", "Input");
+    // The output folder is still missing.
+    expect(harness.state().blockedStarts).toBe(2);
+    await harness.controller.setEnabled(true);
+    expect(harness.setEnabled).not.toHaveBeenCalled();
+
+    harness.pickFolder.mockImplementationOnce(picked("/Users/a/Out"));
+    await harness.controller.chooseFolder("output", "Output");
+    expect(harness.pickFolder.mock.calls).toEqual([["Input"], ["Output"]]);
+    expect(harness.state()).toMatchObject({ blockedStarts: 0, folders: FOLDERS });
+    await harness.controller.setEnabled(true);
+    expect(harness.sentFolders).toEqual([FOLDERS]);
+    expect(harness.state().folders).toEqual(NO_MCP_FOLDERS);
+    stop();
+  });
+
+  it("stop no start of the other choices, and no longer when their choice is off", async () => {
+    const harness = createHarness(OFF);
+    harness.controller.setGrant("recognize", true);
+    harness.controller.setGrant("save", true);
+    await harness.controller.setEnabled(true);
+    expect(harness.state().blockedStarts).toBe(1);
+    harness.controller.setGrant("save", false);
+    expect(harness.state().blockedStarts).toBe(0);
+    await harness.controller.setEnabled(true);
+    expect(harness.setEnabled.mock.calls).toEqual([
+      [true, { ...NO_MCP_GRANTS, recognize: true }],
+    ]);
+  });
+
+  it("stay with the choices when Rust could not use one, until the user changes it", async () => {
+    const harness = createHarness(OFF);
+    const stop = harness.controller.start();
+    harness.controller.store.setState({ folders: FOLDERS });
+    harness.controller.setGrant("files", true);
+    const choices = { ...NO_MCP_GRANTS, files: true };
+    const refuse = () => {
+      harness.setEnabled.mockImplementationOnce(() =>
+        Promise.resolve("folderUnavailable"),
+      );
+    };
+    // Each refusal counts, so the section opens again.
+    for (const blockedStarts of [1, 2]) {
+      refuse();
+      await harness.controller.setEnabled(true);
+      expect(harness.state()).toMatchObject({
+        action: null,
+        failedAction: null,
+        blockedStarts,
+        choices,
+        folders: FOLDERS,
+      });
+    }
+    harness.pickFolder.mockImplementationOnce(picked("/Users/a/New"));
+    await harness.controller.chooseFolder("input", "Input");
+    expect(harness.state().blockedStarts).toBe(0);
+
+    // Another failure of a start has its own message.
+    refuse();
+    await harness.controller.setEnabled(true);
+    harness.setEnabled.mockImplementationOnce(() => {
+      harness.server.status = { ...OFF, revision: 1, error: "projectUnavailable" };
+      return Promise.resolve(null);
+    });
+    await harness.controller.setEnabled(true);
+    expect(harness.state()).toMatchObject({
+      failedAction: "enabling",
+      blockedStarts: 0,
+      choices,
+    });
+    stop();
+  });
+
+  it("change with a new pick, and stay after a cancel and a failure", async () => {
+    const harness = createHarness(OFF);
+    harness.controller.setGrant("files", true);
+    const choose = () => harness.controller.chooseFolder("input", "Input");
+    await choose();
+    expect(harness.state().folders).toEqual(NO_MCP_FOLDERS);
+    for (const path of ["/Users/a/Old", "/Users/a/In"]) {
+      harness.pickFolder.mockImplementationOnce(picked(path));
+      await choose();
+      expect(harness.state().folders).toEqual({ input: path, output: null });
+    }
+
+    harness.pickFolder.mockImplementationOnce(() =>
+      Promise.resolve({ kind: "failed" }),
+    );
+    await choose();
+    expect(harness.state().folderFailure).toBe("input");
+    await choose();
+    expect(harness.state()).toMatchObject({
+      choosingFolder: null,
+      folderFailure: null,
+      folders: { input: "/Users/a/In", output: null },
+    });
+    // The choice can go off and on again.
+    harness.controller.setGrant("files", false);
+    harness.controller.setGrant("files", true);
+    expect(harness.state().folders.input).toBe("/Users/a/In");
+  });
+
+  it("have one dialog at a time", async () => {
+    const harness = createHarness(OFF);
+    const end = delayPick(harness);
+    const first = harness.controller.chooseFolder("input", "Input");
+    await harness.controller.chooseFolder("output", "Output");
+    expect(harness.pickFolder.mock.calls).toEqual([["Input"]]);
+    expect(harness.state().choosingFolder).toBe("input");
+    end({ kind: "picked", path: "/Users/a/In" });
+    await first;
+    expect(harness.state()).toMatchObject({
+      choosingFolder: null,
+      folders: { input: "/Users/a/In", output: null },
+    });
+  });
+
+  it("cannot change while the server runs or changes, or after a start during the dialog", async () => {
+    for (const status of [on(1), { ...OFF, busy: true }]) {
+      const harness = createHarness(status);
+      await harness.controller.chooseFolder("input", "Input");
+      expect(harness.pickFolder).not.toHaveBeenCalled();
+    }
+
+    const harness = createHarness(OFF);
+    const stop = harness.controller.start();
+    const end = delayPick(harness);
+    const pending = harness.controller.chooseFolder("input", "Input");
+    await harness.controller.setEnabled(true);
+    end({ kind: "picked", path: "/Users/a/In" });
+    await pending;
+    expect(harness.state()).toMatchObject({
+      choosingFolder: null,
+      folders: NO_MCP_FOLDERS,
+    });
     stop();
   });
 });

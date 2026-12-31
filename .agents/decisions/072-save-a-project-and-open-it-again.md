@@ -4,7 +4,7 @@
 - Date: 2026-11-26
 - Deciders: capric98
 - Amends: ADR 010, ADR 020, ADR 024, ADR 026, ADR 027, ADR 038, ADR 052, ADR 058, ADR 070
-- Amended by: ADR 073, ADR 089, ADR 095, ADR 109
+- Amended by: ADR 073, ADR 089, ADR 095, ADR 109, ADR 121
 
 ## Context
 
@@ -426,6 +426,9 @@ belongs to a project with no file.
   ADR 058.
 - **A test of the file on disk before each Save.** It would stop a save over a project file
   that another program wrote meanwhile. This record does not add it.
+
+ADR 121 lets an MCP client open a project from an authorized folder
+and save a project to a new file. The manual actions keep their rules.
 
 ## Consequences
 

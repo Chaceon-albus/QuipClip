@@ -107,6 +107,7 @@ use crate::ffmpeg::{
     self, AudioCheckProgress, AudioFrames, AudioGapRead, FfmpegPaths, FirstAudioPacket,
     LocateError, MediaProbe, ProbeError,
 };
+use crate::fsutil::new_file_destination;
 use crate::settings;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -516,6 +517,11 @@ where
     let canceled = || cancel.load(std::sync::atomic::Ordering::SeqCst);
 
     let destination = PathBuf::from(&request.output_path);
+    if request.create_only {
+        // Ahead of the plan, which can read the sources for minutes. The run can have waited in the
+        // queue since the path was checked.
+        check_new_destination(&destination)?;
+    }
     let PreparedPlan {
         mut plan,
         inputs,
@@ -619,7 +625,15 @@ where
     // the same record: a refusal QuipClip decides for itself about an enumerable condition, where
     // the code is the whole account and a Rust-authored sentence adds nothing.
     stage.enter(PreparationStage::Reservation);
-    let pending = PendingOutput::reserve(&destination).map_err(|error| {
+    let reserved = if request.create_only {
+        // Once more behind the plan. This saves the encode for a name that was taken in the
+        // meantime, or for a directory that changed. The publication tests both again.
+        check_new_destination(&destination)?;
+        PendingOutput::reserve_new(&destination)
+    } else {
+        PendingOutput::reserve(&destination)
+    };
+    let pending = reserved.map_err(|error| {
         ExportCommandError::with_detail(ExportErrorCode::OutputNotWritable, error.to_string())
     })?;
 
@@ -673,6 +687,31 @@ where
         pending,
         work,
     })
+}
+
+/// Refuse a destination that exists, or whose directory is not canonical, for an export that must
+/// create its file ([`ExportRequestWire::create_only`]).
+///
+/// The caller checked the directory when it accepted the export. A link that took its place since then
+/// would lead the export to another directory ([`new_file_destination`]).
+///
+/// Every entry counts, and a symbolic link is not followed, so a link with no target is refused too.
+/// A name that cannot be read is left to the plan and to the publication. The detail is a diagnostic
+/// beside the code (ADR 011), because `outputPathInvalid` has other causes too.
+fn check_new_destination(destination: &Path) -> Result<(), ExportCommandError> {
+    let destination = new_file_destination(destination).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => {
+            ExportCommandError::new(ExportErrorCode::OutputDirectoryMissing)
+        }
+        _ => ExportCommandError::with_detail(ExportErrorCode::OutputPathInvalid, error.to_string()),
+    })?;
+    match std::fs::symlink_metadata(destination) {
+        Ok(_) => Err(ExportCommandError::with_detail(
+            ExportErrorCode::OutputPathInvalid,
+            "the destination already exists",
+        )),
+        Err(_) => Ok(()),
+    }
 }
 
 /// What the export thread needs to prepare and run one export.

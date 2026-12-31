@@ -4,7 +4,7 @@
 - Date: 2026-12-30
 - Deciders: capric98
 - Amends: ADR 038, ADR 115, ADR 116
-- Amended by: ADR 118, ADR 119, ADR 120
+- Amended by: ADR 118, ADR 119, ADR 120, ADR 121
 
 ## Context
 
@@ -58,6 +58,9 @@ Keep the window permissions of ADR 038. Only the AI window can request
 the bridge path, read or replace the code, list paired clients or
 disconnect them. Keep credentials out of events, status messages and logs.
 
+ADR 121 keeps the connection when the client opens an authorized
+project. A different project that the user opens still needs a new code.
+
 ## Consequences
 
 An application that can use the local channel and obtain the code can
@@ -66,8 +69,9 @@ the client. It gives no proof of identity.
 
 Connections belong to the bridge process. Clients that share a bridge
 between chats can use the same connections in those chats. A new bridge
-needs a new code. To share another project, restart the server and use
-a new code. Only direct HTTP clients need a new configuration.
+needs a new code. If the user opens another project, restart the server
+and use a new code to share it. Only direct HTTP clients need a new
+configuration.
 
 Under ADR 118, the user can also let clients read pictures and sound.
 The same choice applies to each connection of this server.

@@ -253,6 +253,26 @@ fn the_request_carries_an_adjusted_gain_and_reads_an_absent_one_as_none() {
 }
 
 #[test]
+fn the_request_replaces_its_destination_unless_it_asks_to_create_it() {
+    let mut value = request_json(Some(serde_json::json!("videoAndAudio")));
+    let absent: ExportRequestWire = serde_json::from_value(value.clone()).unwrap();
+    assert!(!absent.create_only);
+    for create_only in [true, false] {
+        value["createOnly"] = serde_json::json!(create_only);
+        let present: ExportRequestWire = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(present.create_only, create_only);
+    }
+    // A broken value must not turn into an export that replaces a file.
+    for refused in [serde_json::json!(null), serde_json::json!("true")] {
+        value["createOnly"] = refused.clone();
+        assert!(
+            serde_json::from_value::<ExportRequestWire>(value.clone()).is_err(),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
 fn an_adjusted_gain_out_of_range_or_with_a_copy_is_refused_as_invalid_audio_gain() {
     let request = |gain: Option<i32>, audio_mode: ExportAudioMode| {
         let mut request: ExportRequestWire =

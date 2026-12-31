@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { ChevronRight, TriangleAlert } from "lucide-react";
+import { TriangleAlert } from "lucide-react";
 import { Tabs as TabsPrimitive } from "radix-ui";
 import { Notice } from "@/components/common/Notice";
 import {
@@ -12,6 +12,7 @@ import type { AiWindowController, AiWindowState } from "./aiWindowController";
 import { presentSetupProblem } from "./aiWindowPresenter";
 import { AiHttpSection } from "./AiHttpSection";
 import { AiSetupSection } from "./AiSetupSection";
+import { DisclosureSummary } from "./AiWindowParts";
 
 /**
  * The two ways to connect an AI tool by hand, behind one title that starts closed. The prompt of the
@@ -54,13 +55,7 @@ export function AiManualSection({
           setShown((current) => ({ ...current, isOpen }));
         }}
       >
-        <summary className="flex w-fit list-none items-center gap-1 rounded-sm text-muted-foreground focus-ring outline-none select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
-          <ChevronRight
-            aria-hidden="true"
-            className="size-3.5 transition-transform group-open:rotate-90 motion-reduce:transition-none"
-          />
-          {t("aiWindow.manual.title")}
-        </summary>
+        <DisclosureSummary>{t("aiWindow.manual.title")}</DisclosureSummary>
         {/* A flex column, because the panel that is hidden takes no gap in it. */}
         <TabsPrimitive.Root
           value={view.method}

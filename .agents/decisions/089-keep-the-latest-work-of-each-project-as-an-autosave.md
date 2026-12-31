@@ -4,7 +4,7 @@
 - Date: 2026-12-20
 - Deciders: capric98
 - Amends: ADR 027, ADR 072, ADR 073
-- Amended by: ADR 095
+- Amended by: ADR 095, ADR 121
 
 ## Context
 
@@ -491,6 +491,9 @@ prompt and the preference has a message in each catalog (ADR 011).
   that the user dropped.
 - **The number to keep in the settings file.** It would need a new schema version of the settings
   (ADR 013) for one preference of the application.
+
+An open by an MCP client cannot select an autosave for the user
+(ADR 121). The user can still open it in the editor.
 
 ## Consequences
 

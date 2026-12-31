@@ -138,6 +138,7 @@ fn an_export_with_an_adjusted_gain_applies_it_in_place_of_the_gain_of_the_preset
             audio_mode: ExportAudioMode::Encode,
             new_batch: false,
             adjusted_audio_gain_tenths_db: adjusted,
+            create_only: false,
         };
         let prepared = prepare_export_with(
             PrepareRequest {

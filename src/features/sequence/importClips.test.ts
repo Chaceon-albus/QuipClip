@@ -40,9 +40,11 @@ function audio(path: string): ImportMediaResult {
 function harness(
   files: Record<string, ImportMediaResult | Error | Promise<ImportMediaResult>>,
 ) {
+  const imports: string[][] = [];
   const media = createMediaStore({
-    importMedia: (path) => {
-      const file = files[path];
+    importMedia: (...args) => {
+      imports.push(args as string[]);
+      const file = files[args[0]];
       return file instanceof Error || file === undefined
         ? Promise.reject(file ?? new Error("missing"))
         : Promise.resolve(file);
@@ -51,7 +53,7 @@ function harness(
   const timeline = createTimelineStore();
   let next = 0;
   const generateClipId = () => `clip-${++next}`;
-  return { media, timeline, deps: { media, timeline, generateClipId } };
+  return { imports, media, timeline, deps: { media, timeline, generateClipId } };
 }
 
 describe("importClips", () => {
@@ -181,6 +183,119 @@ describe("importClips", () => {
     const added = await importClips(["/a", "/broken", "/c"], null, h.deps);
     expect(added).toHaveLength(2);
     expect(h.timeline.getState().clips).toHaveLength(2);
+  });
+
+  it("limits only the import for a client to its input folder (ADR 121)", async () => {
+    const h = harness({ "/in/a": imported("/in/a"), "/b": imported("/b") });
+    await importClips(["/in/a"], null, {
+      ...h.deps,
+      client: { inputRoot: "/in", admits: () => true, onFailure: vi.fn() },
+    });
+    await importClips(["/b"], null, h.deps);
+    expect(h.imports).toEqual([["/in/a", "/in"], ["/b"]]);
+  });
+
+  it("gives a client its failure, and shows no error to the user (ADR 121)", async () => {
+    const h = harness({
+      "/v": imported("/v"),
+      "/a": audio("/a"),
+      "/x": imported("/x", false),
+    });
+    const choice = createExportStreamChoiceStore();
+    bindStreamChoiceToMedia(h.media, choice);
+    await importClips(["/v"], null, h.deps);
+    choice.getState().setStream("audio", false);
+    const { media, sources } = h.media.getState();
+    for (const [path, code] of [
+      ["/a", "audioNextToVideo"],
+      ["/x", "sourceExtentUnknown"],
+      ["/broken", "unknown"],
+    ] as const) {
+      const onFailure = vi.fn();
+      const added = await importClips([path], null, {
+        ...h.deps,
+        client: { inputRoot: "/", admits: () => true, onFailure },
+      });
+      expect(added).toEqual([]);
+      expect(onFailure.mock.calls).toMatchObject([[{ code }]]);
+      expect(h.media.getState()).toMatchObject({ status: "ready", error: null });
+      expect(h.media.getState().media).toBe(media);
+      expect(h.media.getState().sources).toBe(sources);
+      expect(choice.getState().choice).toEqual({ video: true, audio: false });
+    }
+  });
+
+  it("accepts a first clip of unknown length and uses its browser duration for an append", async () => {
+    const h = harness({ "/x": imported("/x", false), "/v": imported("/v") });
+    const client = { inputRoot: "/", admits: () => true, onFailure: vi.fn() };
+    const [first] = await importClips(["/x"], null, { ...h.deps, client });
+    h.timeline.getState().setBrowserDuration(first.sourceId, 10);
+    const added = await importClips(["/v"], null, { ...h.deps, client });
+    expect(added).toHaveLength(1);
+    expect(h.timeline.getState().clips).toHaveLength(2);
+    expect(client.onFailure).not.toHaveBeenCalled();
+  });
+
+  it("keeps the media and export choice when a client append would overflow the timeline", async () => {
+    // The three hours together exceed the PTS range at their common time base (ADR 109).
+    const hour = (path: string, rate: number): ImportMediaResult => {
+      const file = audio(path);
+      const end = String(3600 * rate);
+      return {
+        ...file,
+        probe: {
+          ...file.probe,
+          videoTimeBase: { n: 1, d: rate },
+          videoEndPts: pts(end),
+          videoDurationTicks: ticks(end),
+          approximateDurationSeconds: 3600,
+        },
+      };
+    };
+    const h = harness({
+      "/a": hour("/a", 96_001),
+      "/b": hour("/b", 95_999),
+      "/c": hour("/c", 96_000),
+    });
+    const choice = createExportStreamChoiceStore();
+    bindStreamChoiceToMedia(h.media, choice);
+    await importClips(["/a", "/b"], null, h.deps);
+    choice.getState().setStream("video", false);
+    const { media, sources } = h.media.getState();
+    const client = { inputRoot: "/", admits: () => true, onFailure: vi.fn() };
+    expect(await importClips(["/c"], null, { ...h.deps, client })).toEqual([]);
+    expect(client.onFailure.mock.calls).toMatchObject([
+      [{ code: "sourceExtentUnknown" }],
+    ]);
+    expect(h.timeline.getState().clips).toHaveLength(2);
+    expect(h.media.getState().media).toBe(media);
+    expect(h.media.getState().sources).toBe(sources);
+    expect(choice.getState().choice).toEqual({ video: false, audio: true });
+  });
+
+  it("adds nothing for a client whose request ended during the import (ADR 121)", async () => {
+    let answer!: (file: ImportMediaResult) => void;
+    const file = new Promise<ImportMediaResult>((resolve) => {
+      answer = resolve;
+    });
+    const h = harness({ "/v": imported("/v"), "/b": file });
+    await importClips(["/v"], null, h.deps);
+    const { clips } = h.timeline.getState();
+    const { sources } = h.media.getState();
+    let isAdmitted = true;
+    const running = importClips(["/b", "/v"], null, {
+      ...h.deps,
+      client: { inputRoot: "/", admits: () => isAdmitted, onFailure: vi.fn() },
+    });
+    await vi.waitFor(() => {
+      expect(h.media.getState().status).toBe("loading");
+    });
+    isAdmitted = false;
+    answer(imported("/b"));
+    expect(await running).toEqual([]);
+    expect(h.timeline.getState().clips).toBe(clips);
+    expect(h.media.getState()).toMatchObject({ status: "ready", error: null });
+    expect(h.media.getState().sources).toBe(sources);
   });
 
   it("refuses a file with no extent next to another clip", async () => {

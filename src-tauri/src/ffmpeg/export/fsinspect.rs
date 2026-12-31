@@ -250,7 +250,6 @@ fn read_identity(_path: &Path, metadata: &fs::Metadata) -> Option<PathIdentity> 
 #[cfg(windows)]
 fn read_identity(path: &Path, _metadata: &fs::Metadata) -> Option<PathIdentity> {
     use std::ffi::c_void;
-    use std::mem::MaybeUninit;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
 
@@ -260,34 +259,6 @@ fn read_identity(path: &Path, _metadata: &fs::Metadata) -> Option<PathIdentity> 
     const OPEN_EXISTING: u32 = 3;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
-
-    /// Win32 `BY_HANDLE_FILE_INFORMATION`, member for member and in order.
-    ///
-    /// The real structure has ten members but thirteen 32-bit words, 52 bytes in all: every
-    /// member is a `DWORD` except the three `FILETIME`s, and a `FILETIME` is two `DWORD`s.
-    /// Counting members instead of words moves the three offsets that matter --
-    /// `dwVolumeSerialNumber` sits at byte 28, `nFileIndexHigh` at 44, `nFileIndexLow` at 48.
-    /// Collapsing the `[u32; 2]` fields below into single `u32`s would still compile, and would
-    /// read the last write time as the volume serial and the link count as the index half: an
-    /// identity built from the wrong bytes, which is the failure this whole module exists to
-    /// prevent. Every member is 4-byte aligned, so `#[repr(C)]` adds no padding.
-    ///
-    /// The fields this function never reads keep a leading underscore: they exist only to place
-    /// the three that matter at the right offsets, and the underscore says so to a reader and to
-    /// the `dead_code` lint alike.
-    #[repr(C)]
-    struct ByHandleFileInformation {
-        _file_attributes: u32,
-        _creation_time: [u32; 2],
-        _last_access_time: [u32; 2],
-        _last_write_time: [u32; 2],
-        volume_serial_number: u32,
-        _file_size_high: u32,
-        _file_size_low: u32,
-        _number_of_links: u32,
-        file_index_high: u32,
-        file_index_low: u32,
-    }
 
     #[link(name = "Kernel32")]
     extern "system" {
@@ -300,19 +271,15 @@ fn read_identity(path: &Path, _metadata: &fs::Metadata) -> Option<PathIdentity> 
             flags_and_attributes: u32,
             template_file: *mut c_void,
         ) -> *mut c_void;
-        fn GetFileInformationByHandle(
-            file: *mut c_void,
-            information: *mut ByHandleFileInformation,
-        ) -> i32;
         fn CloseHandle(object: *mut c_void) -> i32;
     }
 
     /// Closes the handle it holds when it leaves scope.
     ///
-    /// The read below has two exits, and a leaked handle would hold the user's source or
-    /// destination file open for the life of the application. A guard closes it on every one of
-    /// them, a panic included, the same way [`crate::fsutil::TemporaryFileCleanup`] removes its
-    /// file on every exit path rather than trusting each early return to remember.
+    /// A leaked handle would hold the user's source or destination file open for the life of the
+    /// application. A guard closes it on every exit of this function, a panic included, the same
+    /// way [`crate::fsutil::TemporaryFileCleanup`] removes its file on every exit path rather than
+    /// trusting each early return to remember.
     ///
     /// Constructing one is a promise that the handle is live and owned. This type is built at
     /// exactly one place below, after the value has been checked against both
@@ -346,10 +313,57 @@ fn read_identity(path: &Path, _metadata: &fs::Metadata) -> Option<PathIdentity> 
         return None;
     }
     let handle = OwnedHandle(raw);
+    handle_identity(handle.0)
+}
+
+/// Read the Windows file identity behind `handle`, which the caller keeps open during the call.
+///
+/// [`read_identity`] describes the packing, and why a failure is `None`.
+#[cfg(windows)]
+fn handle_identity(handle: *mut std::ffi::c_void) -> Option<PathIdentity> {
+    use std::ffi::c_void;
+    use std::mem::MaybeUninit;
+
+    /// Win32 `BY_HANDLE_FILE_INFORMATION`, member for member and in order.
+    ///
+    /// The real structure has ten members but thirteen 32-bit words, 52 bytes in all: every
+    /// member is a `DWORD` except the three `FILETIME`s, and a `FILETIME` is two `DWORD`s.
+    /// Counting members instead of words moves the three offsets that matter --
+    /// `dwVolumeSerialNumber` sits at byte 28, `nFileIndexHigh` at 44, `nFileIndexLow` at 48.
+    /// Collapsing the `[u32; 2]` fields below into single `u32`s would still compile, and would
+    /// read the last write time as the volume serial and the link count as the index half: an
+    /// identity built from the wrong bytes, which is the failure this whole module exists to
+    /// prevent. Every member is 4-byte aligned, so `#[repr(C)]` adds no padding.
+    ///
+    /// The fields this function never reads keep a leading underscore: they exist only to place
+    /// the three that matter at the right offsets, and the underscore says so to a reader and to
+    /// the `dead_code` lint alike.
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        _file_attributes: u32,
+        _creation_time: [u32; 2],
+        _last_access_time: [u32; 2],
+        _last_write_time: [u32; 2],
+        volume_serial_number: u32,
+        _file_size_high: u32,
+        _file_size_low: u32,
+        _number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "Kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            file: *mut c_void,
+            information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
     let mut information = MaybeUninit::<ByHandleFileInformation>::uninit();
-    // SAFETY: the handle is open and owned by the guard, and the out pointer addresses a whole,
-    // correctly aligned ByHandleFileInformation that Win32 fills before this returns non-zero.
-    let read = unsafe { GetFileInformationByHandle(handle.0, information.as_mut_ptr()) };
+    // SAFETY: the caller keeps the handle open, and the out pointer addresses a whole, correctly
+    // aligned ByHandleFileInformation that Win32 fills before this returns non-zero.
+    let read = unsafe { GetFileInformationByHandle(handle, information.as_mut_ptr()) };
     if read == 0 {
         return None;
     }
@@ -374,6 +388,59 @@ fn read_identity(path: &Path, _metadata: &fs::Metadata) -> Option<PathIdentity> 
 #[cfg(not(any(unix, windows)))]
 fn read_identity(_path: &Path, _metadata: &fs::Metadata) -> Option<PathIdentity> {
     None
+}
+
+/// True when the entry at `path` is the ordinary file that `file` has open.
+///
+/// Unlike [`inspect_path`], this does not follow a link in the last component, so a link to that
+/// file is not the file. Links in the directory of `path` are for the caller to refuse. The answer is
+/// `false` when an identity cannot be read, which is the failure rule of this module.
+///
+/// Both identities are read now, from the path and from the open file. A FAT volume of macOS derives
+/// the number of a file from its first cluster, so the number of an empty file changes with its first
+/// byte, and one that was kept from the creation of the file would not match any more. The open file
+/// also keeps its number from being given to another file.
+#[cfg(unix)]
+pub(crate) fn names_open_file(path: &Path, file: &fs::File) -> bool {
+    let identity = |metadata: io::Result<fs::Metadata>| {
+        metadata
+            .ok()
+            .filter(fs::Metadata::is_file)
+            .and_then(|metadata| read_identity(path, &metadata))
+    };
+    let found = identity(fs::symlink_metadata(path));
+    found.is_some() && found == identity(file.metadata())
+}
+
+/// The same answer on Windows, from a handle with no right to the data of the file. The handle is the
+/// one of a reparse point itself and not of its target.
+#[cfg(windows)]
+pub(crate) fn names_open_file(path: &Path, file: &fs::File) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    let identity = |file: &fs::File| {
+        file.metadata()
+            .ok()
+            .filter(fs::Metadata::is_file)
+            .and_then(|_| handle_identity(file.as_raw_handle()))
+    };
+    let found = fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()
+        .and_then(|found| identity(&found));
+    found.is_some() && found == identity(file)
+}
+
+/// No identity, so no file is known to be the same one.
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn names_open_file(_path: &Path, _file: &fs::File) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -486,6 +553,36 @@ mod tests {
         let link = directory.path.join("destination.mp4");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert_eq!(identity_of(&link), identity_of(&target));
+    }
+
+    #[test]
+    fn a_path_names_an_open_file_only_while_that_file_is_there() {
+        let directory = TestDirectory::new();
+        let path = directory.path.join("reserved.tmp");
+        let file = fs::File::create(&path).unwrap();
+        assert!(names_open_file(&path, &file));
+        // Another program writes the file through a handle of its own and truncates it first.
+        fs::write(&path, b"video").unwrap();
+        assert!(names_open_file(&path, &file));
+
+        let moved = directory.path.join("moved.tmp");
+        fs::rename(&path, &moved).unwrap();
+        assert!(!names_open_file(&path, &file), "nothing has the name");
+        assert!(names_open_file(&moved, &file));
+        fs::write(&path, b"video").unwrap();
+        assert!(!names_open_file(&path, &file), "another file has the name");
+        assert!(!names_open_file(&directory.path, &file));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_an_open_file_does_not_name_it() {
+        let directory = TestDirectory::new();
+        let path = directory.path.join("reserved.tmp");
+        let file = fs::File::create(&path).unwrap();
+        let link = directory.path.join("link.tmp");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(!names_open_file(&link, &file));
     }
 
     // A stat that fails with anything but NotFound must not answer Absent: build_plan accepts an

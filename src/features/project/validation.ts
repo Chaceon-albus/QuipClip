@@ -354,8 +354,15 @@ function isRevision(value: unknown): value is string {
  * candidates for each source, and the revision of the file (ADR 089). Each list has one or two
  * different paths, and its last path is the `path` of its source: the relative candidate comes
  * first.
+ *
+ * @param restricted True for a load with an input folder (ADR 121). The backend then leaves out each
+ *   file outside the folder and answers canonical paths, so a list can be empty, and its last path can
+ *   differ from the `path` of its source.
  */
-export function validateLoadProjectResult(value: unknown): LoadProjectResult {
+export function validateLoadProjectResult(
+  value: unknown,
+  restricted = false,
+): LoadProjectResult {
   const r = asRecord(value);
   if (r === null || !hasExactKeys(r, ["path", "project", "candidates", "revision"])) {
     fail("load answer must have exactly path, project, candidates and revision");
@@ -375,14 +382,15 @@ export function validateLoadProjectResult(value: unknown): LoadProjectResult {
   const lists = candidates.map((list: unknown, index) => {
     if (
       !Array.isArray(list) ||
-      list.length < 1 ||
       list.length > 2 ||
       !list.every(isNonEmptyString) ||
       new Set(list).size !== list.length ||
-      list[list.length - 1] !== project.sources[index].path
+      (!restricted && list[list.length - 1] !== project.sources[index].path)
     ) {
       fail(
-        `candidates[${index}] must be one or two different paths that end with the source path`,
+        restricted
+          ? `candidates[${index}] must be at most two different paths`
+          : `candidates[${index}] must be one or two different paths that end with the source path`,
       );
     }
     return [...list];

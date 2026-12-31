@@ -1,5 +1,7 @@
 //! Tauri commands for loading and saving project files.
 
+use crate::fsutil::new_file_destination;
+use crate::mcp::paths::{checked_media_candidate, checked_project_candidate};
 use crate::project::{self, ProjectFile, ProjectFileError, ProjectValidationError};
 use serde::Serialize;
 use std::fs;
@@ -99,16 +101,75 @@ pub struct SavedProject {
 }
 
 /// Load one validated project from an explicit file path.
+///
+/// `input_root` is the directory to which an AI client has access. With it, the project file and
+/// each candidate of the answer lie in that directory ([`load_project_inside`]). Without it, the
+/// user chose the file, and the load has no such limit.
 #[tauri::command]
-pub async fn load_project(path: String) -> Result<LoadedProject, ProjectCommandError> {
-    tauri::async_runtime::spawn_blocking(move || load_project_with(&path))
-        .await
-        .map_err(|_| generated_error(ProjectCommandErrorCode::CommandExecutionFailed))?
+pub async fn load_project(
+    path: String,
+    input_root: Option<String>,
+) -> Result<LoadedProject, ProjectCommandError> {
+    tauri::async_runtime::spawn_blocking(move || match input_root {
+        None => load_project_with(&path),
+        Some(input_root) => load_project_inside(&path, &input_root),
+    })
+    .await
+    .map_err(|_| generated_error(ProjectCommandErrorCode::CommandExecutionFailed))?
 }
 
 fn load_project_with(path: &str) -> Result<LoadedProject, ProjectCommandError> {
-    let path = validate_load_path(path)?;
-    let (document, revision) = project::load_with_revision(&path)
+    read_project(&validate_load_path(path)?)
+}
+
+/// Load a project file in the directory `input_root`, and answer only the candidates that are
+/// existing media files in that directory.
+///
+/// The text of a document is not trusted: it can name any file of the user, by an absolute path, by
+/// `..` parts or through a link. So the page gets no candidate outside the directory, and a source
+/// with no candidate left refuses the whole load with `pathNotFound` and its field. The `path` of
+/// each source stays in the answered document as the identity of the source. The page must open the
+/// candidates only.
+///
+/// `crate::mcp::paths` has the rules for a file in the directory. It refuses the text of a path
+/// before the file system sees it, so a document cannot make Windows sign in to another computer. It
+/// gets `input_root` as the caller sent it, because it refuses a link that took the place of the
+/// directory. A canonical path of that link would hide it.
+fn load_project_inside(path: &str, input_root: &str) -> Result<LoadedProject, ProjectCommandError> {
+    let refused = || ProjectCommandError::new(ProjectCommandErrorCode::InvalidPath);
+    let root = Path::new(input_root);
+    let checked = checked_project_candidate(root, path).ok_or_else(refused)?;
+    let path = validate_load_path(&checked)?;
+    // The checked path is canonical. Another result here means that a link took its place.
+    if path != Path::new(&checked) {
+        return Err(refused());
+    }
+
+    let mut loaded = read_project(&path)?;
+    for (index, candidates) in loaded.candidates.iter_mut().enumerate() {
+        let mut permitted: Vec<String> = Vec::with_capacity(candidates.len());
+        for candidate in candidates.iter() {
+            // Two spellings of one file have one canonical path.
+            if let Some(checked) = checked_media_candidate(root, candidate) {
+                if !permitted.contains(&checked) {
+                    permitted.push(checked);
+                }
+            }
+        }
+        if permitted.is_empty() {
+            return Err(ProjectCommandError {
+                field: Some(format!("sources[{index}].path")),
+                ..ProjectCommandError::new(ProjectCommandErrorCode::PathNotFound)
+            });
+        }
+        *candidates = permitted;
+    }
+    Ok(loaded)
+}
+
+/// Read the project file at the canonical path `path`.
+fn read_project(path: &Path) -> Result<LoadedProject, ProjectCommandError> {
+    let (document, revision) = project::load_with_revision(path)
         .map_err(|error| map_project_error(error, IoOperation::Read))?;
     let directory = path
         .parent()
@@ -119,7 +180,7 @@ fn load_project_with(path: &str) -> Result<LoadedProject, ProjectCommandError> {
         .map(|source| project::candidate_paths(directory, source))
         .collect();
     Ok(LoadedProject {
-        path: unicode_text(&path)?,
+        path: unicode_text(path)?,
         project: document,
         candidates,
         revision,
@@ -128,12 +189,19 @@ fn load_project_with(path: &str) -> Result<LoadedProject, ProjectCommandError> {
 
 /// Save one validated project to an explicit file path. The backend writes the `relPath` of
 /// each source, and ignores the value of the caller (ADR 072).
+///
+/// With `create_only`, the save creates the file and never replaces an entry with its name, also one
+/// that appears during the save. It then fails with `writeFailed`, and nothing at the path changes.
+/// The directory of the path must be canonical, so a link in its place gives `invalidPath`. Without
+/// `create_only`, the save replaces the file.
 #[tauri::command]
 pub async fn save_project(
     path: String,
     project: ProjectFile,
+    create_only: Option<bool>,
 ) -> Result<SavedProject, ProjectCommandError> {
-    tauri::async_runtime::spawn_blocking(move || save_project_with(&path, &project))
+    let create_only = create_only.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || save_project_with(&path, &project, create_only))
         .await
         .map_err(|_| generated_error(ProjectCommandErrorCode::CommandExecutionFailed))?
 }
@@ -141,10 +209,15 @@ pub async fn save_project(
 fn save_project_with(
     path: &str,
     project: &ProjectFile,
+    create_only: bool,
 ) -> Result<SavedProject, ProjectCommandError> {
-    let path = validate_save_path(path)?;
-    let (_, revision) = project::save_with_revision(&path, project)
-        .map_err(|error| map_project_error(error, IoOperation::Write))?;
+    let path = validate_save_path(path, create_only)?;
+    let saved = if create_only {
+        project::save_new_with_revision(&path, project)
+    } else {
+        project::save_with_revision(&path, project)
+    };
+    let (_, revision) = saved.map_err(|error| map_project_error(error, IoOperation::Write))?;
     Ok(SavedProject {
         path: unicode_text(&path)?,
         revision,
@@ -184,7 +257,10 @@ fn validate_load_path(path: &str) -> Result<PathBuf, ProjectCommandError> {
     Ok(canonical)
 }
 
-fn validate_save_path(path: &str) -> Result<PathBuf, ProjectCommandError> {
+/// The path that a save writes: the canonical directory of `path` and its file name. With
+/// `create_only`, an entry with that name is refused before anything follows it, a symbolic link
+/// with no target included, and `path` must name the canonical directory itself.
+fn validate_save_path(path: &str, create_only: bool) -> Result<PathBuf, ProjectCommandError> {
     validate_path_text(path)?;
     if !has_project_extension(path) {
         return Err(ProjectCommandError::new(
@@ -222,6 +298,19 @@ fn validate_save_path(path: &str) -> Result<PathBuf, ProjectCommandError> {
 
     let destination = canonical_parent.join(file_name);
     ensure_unicode_path(&destination)?;
+    if create_only {
+        // The directory above can be the target of a link. This one is the directory in `path`.
+        let destination = new_file_destination(requested)
+            .map_err(|error| map_io_error(error, IoOperation::Write))?;
+        return match fs::symlink_metadata(&destination) {
+            // The code of the refusal that the write makes for an entry that appears later.
+            Ok(_) => Err(ProjectCommandError::new(
+                ProjectCommandErrorCode::WriteFailed,
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(destination),
+            Err(error) => Err(map_io_error(error, IoOperation::Write)),
+        };
+    }
     match fs::metadata(&destination) {
         Ok(metadata) if !metadata.is_file() => Err(ProjectCommandError::new(
             ProjectCommandErrorCode::PathNotFile,
@@ -403,6 +492,337 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_DIRECTORY_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// The command as the page calls it for a file that the user chose, with no `inputRoot`.
+    async fn load_project(path: String) -> Result<LoadedProject, ProjectCommandError> {
+        super::load_project(path, None).await
+    }
+
+    /// The command as the page calls it for a save of the user, with no `createOnly`.
+    async fn save_project(
+        path: String,
+        project: ProjectFile,
+    ) -> Result<SavedProject, ProjectCommandError> {
+        super::save_project(path, project, None).await
+    }
+
+    /// The names of the entries of `directory`, sorted.
+    fn entry_names(directory: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn a_save_that_must_create_its_file_writes_a_new_file_as_each_save_does() {
+        let directory = TestDirectory::new();
+        let root = fs::canonicalize(&directory.path).unwrap();
+        let text = |name: &str| root.join(name).to_str().unwrap().to_owned();
+        let created = run(super::save_project(
+            text("new.qcproj"),
+            example_project(),
+            Some(true),
+        ))
+        .unwrap();
+        let usual = run(save_project(text("usual.qcproj"), example_project())).unwrap();
+
+        // The same bytes: the relative paths, the validation and the revision are those of a save.
+        assert_eq!(created.revision, usual.revision);
+        let loaded = run(load_project(text("new.qcproj"))).unwrap();
+        assert_eq!(loaded.path, created.path);
+        assert_eq!(loaded.revision, created.revision);
+        assert_eq!(entry_names(&directory.path), ["new.qcproj", "usual.qcproj"]);
+
+        // `false` is the default: the save replaces the file.
+        let mut other = example_project();
+        other.segments[0].out_pts = Pts::new(30);
+        let replaced = run(super::save_project(text("new.qcproj"), other, Some(false))).unwrap();
+        assert_ne!(replaced.revision, created.revision);
+    }
+
+    #[test]
+    fn a_save_that_must_create_its_file_replaces_nothing() {
+        let directory = TestDirectory::new();
+        let root = fs::canonicalize(&directory.path).unwrap();
+        let file = root.join("file.qcproj");
+        fs::write(&file, b"old project contents").unwrap();
+        let folder = root.join("folder.qcproj");
+        fs::create_dir(&folder).unwrap();
+
+        for path in [&file, &folder] {
+            let error = run(super::save_project(
+                path.to_str().unwrap().to_owned(),
+                example_project(),
+                Some(true),
+            ))
+            .unwrap_err();
+            assert_eq!(error.code, ProjectCommandErrorCode::WriteFailed);
+        }
+
+        // A document that is not valid creates no file.
+        let mut invalid = example_project();
+        invalid.segments[0].out_pts = invalid.segments[0].in_pts;
+        let fresh = root.join("fresh.qcproj");
+        let error = run(super::save_project(
+            fresh.to_str().unwrap().to_owned(),
+            invalid,
+            Some(true),
+        ))
+        .unwrap_err();
+        assert_eq!(error.code, ProjectCommandErrorCode::InvalidProject);
+
+        assert_eq!(fs::read(&file).unwrap(), b"old project contents");
+        assert_eq!(
+            entry_names(&directory.path),
+            ["file.qcproj", "folder.qcproj"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_that_must_create_its_file_refuses_a_symbolic_link() {
+        // A default save replaces the link. The target with no file is the case that a test which
+        // follows the link would report as free.
+        let directory = TestDirectory::new();
+        let root = fs::canonicalize(&directory.path).unwrap();
+        let target = root.join("target.qcproj");
+        fs::write(&target, b"target contents").unwrap();
+        let missing = root.join("missing.qcproj");
+        for (name, target) in [("link.qcproj", &target), ("dangling.qcproj", &missing)] {
+            let link = root.join(name);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let error = run(super::save_project(
+                link.to_str().unwrap().to_owned(),
+                example_project(),
+                Some(true),
+            ))
+            .unwrap_err();
+            assert_eq!(error.code, ProjectCommandErrorCode::WriteFailed, "{name}");
+            assert_eq!(&fs::read_link(&link).unwrap(), target, "{name}");
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"target contents");
+        assert!(!missing.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_that_must_create_its_file_refuses_a_link_in_the_place_of_its_folder() {
+        let directory = TestDirectory::new();
+        let root = fs::canonicalize(&directory.path).unwrap();
+        let (output, private) = (root.join("output"), root.join("private"));
+        fs::create_dir(&output).unwrap();
+        fs::create_dir(&private).unwrap();
+        let path = output.join("new.qcproj").to_str().unwrap().to_owned();
+        fs::rename(&output, root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&private, &output).unwrap();
+
+        let error = run(super::save_project(
+            path.clone(),
+            example_project(),
+            Some(true),
+        ))
+        .unwrap_err();
+        assert_eq!(error.code, ProjectCommandErrorCode::InvalidPath);
+        assert!(entry_names(&private).is_empty());
+
+        // The user can still save to a folder behind a link.
+        let saved = run(save_project(path, example_project())).unwrap();
+        assert_eq!(saved.path, private.join("new.qcproj").to_str().unwrap());
+    }
+
+    /// A folder `root` that an AI client can read, and beside it the folder `private` that it cannot.
+    /// Each holds `clip.mp4`.
+    struct Input {
+        _directory: TestDirectory,
+        root: PathBuf,
+        private: PathBuf,
+    }
+
+    impl Input {
+        fn new() -> Self {
+            let directory = TestDirectory::new();
+            let base = fs::canonicalize(&directory.path).unwrap();
+            let (root, private) = (base.join("root"), base.join("private"));
+            for folder in [&root, &private] {
+                fs::create_dir(folder).unwrap();
+                fs::write(folder.join("clip.mp4"), b"media").unwrap();
+            }
+            Self {
+                _directory: directory,
+                root,
+                private,
+            }
+        }
+
+        /// Write a project at `path` whose sources have the paths and the relative paths of
+        /// `sources`. The save of the application would write its own relative paths.
+        fn write_project(&self, path: &Path, sources: &[(&Path, Option<&str>)]) {
+            let mut project = example_project();
+            let source = project.sources.remove(0);
+            for (index, (path, rel_path)) in sources.iter().enumerate() {
+                project.sources.push(Source {
+                    id: format!("s{}", index + 1),
+                    path: path.to_str().unwrap().to_owned(),
+                    rel_path: rel_path.map(str::to_owned),
+                    ..source.clone()
+                });
+            }
+            fs::write(path, serde_json::to_vec(&project).unwrap()).unwrap();
+        }
+
+        /// Open the project at `path` as an AI client with access to `root` does.
+        fn open(&self, path: &Path) -> Result<LoadedProject, ProjectCommandError> {
+            let text = |path: &Path| path.to_str().unwrap().to_owned();
+            run(super::load_project(text(path), Some(text(&self.root))))
+        }
+    }
+
+    #[test]
+    fn a_limited_load_answers_only_the_media_files_in_the_input_folder() {
+        let input = Input::new();
+        let project = input.root.join("cut.qcproj");
+        let clip = input.root.join("clip.mp4");
+        let dotted = input.root.join(".").join("clip.mp4");
+        let secret = input.private.join("clip.mp4");
+        input.write_project(
+            &project,
+            &[
+                // The relative path stays in the folder, and the path leaves it.
+                (secret.as_path(), Some("clip.mp4")),
+                // The relative path leaves the folder, and the path stays in it.
+                (clip.as_path(), Some("../private/clip.mp4")),
+                // Two spellings of one file.
+                (dotted.as_path(), Some("clip.mp4")),
+            ],
+        );
+
+        let loaded = input.open(&project).unwrap();
+        let only_clip = vec![clip.to_str().unwrap().to_owned()];
+        assert_eq!(loaded.candidates, vec![only_clip; 3]);
+        assert_eq!(loaded.path, project.to_str().unwrap());
+        // The path of the document stays, as the identity of the source.
+        assert_eq!(loaded.project.sources[0].path, secret.to_str().unwrap());
+
+        // The user can open the same file with no such limit.
+        let unlimited = run(load_project(project.to_str().unwrap().to_owned())).unwrap();
+        assert_eq!(unlimited.revision, loaded.revision);
+        assert_eq!(unlimited.candidates[0].len(), 2);
+    }
+
+    #[test]
+    fn a_limited_load_refuses_a_document_with_a_source_that_has_no_permitted_file() {
+        let input = Input::new();
+        let project = input.root.join("cut.qcproj");
+        let clip = input.root.join("clip.mp4");
+        fs::write(input.root.join("notes.txt"), b"text").unwrap();
+        fs::create_dir(input.root.join("folder.mp4")).unwrap();
+        let share = Path::new(r"\\server\share\clip.mp4");
+        let secret = input.private.join("clip.mp4");
+        let notes = input.root.join("notes.txt");
+        let missing = input.root.join("missing.mp4");
+        let folder = input.root.join("folder.mp4");
+        for (path, rel_path) in [
+            (secret.as_path(), Some("../private/clip.mp4")),
+            (secret.as_path(), None),
+            (notes.as_path(), Some("notes.txt")),
+            (missing.as_path(), Some("missing.mp4")),
+            (folder.as_path(), Some("folder.mp4")),
+            (share, None),
+            // The import would read this one from the current directory of the process.
+            (Path::new("clip.mp4"), None),
+        ] {
+            input.write_project(&project, &[(&clip, None), (path, rel_path)]);
+            let error = input.open(&project).unwrap_err();
+            let found = (error.code, error.field.as_deref());
+            let wanted = (
+                ProjectCommandErrorCode::PathNotFound,
+                Some("sources[1].path"),
+            );
+            assert_eq!(found, wanted, "{path:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_limited_load_follows_no_link_out_of_the_input_folder() {
+        use std::os::unix::fs::symlink;
+        let input = Input::new();
+        let project = input.root.join("cut.qcproj");
+        let link = input.root.join("link.mp4");
+        symlink(input.private.join("clip.mp4"), &link).unwrap();
+        input.write_project(&project, &[(&link, Some("link.mp4"))]);
+        assert_eq!(
+            input.open(&project).unwrap_err().code,
+            ProjectCommandErrorCode::PathNotFound
+        );
+
+        // The project file itself is a link.
+        let outside = input.private.join("cut.qcproj");
+        input.write_project(&outside, &[(&input.root.join("clip.mp4"), None)]);
+        let linked = input.root.join("linked.qcproj");
+        symlink(&outside, &linked).unwrap();
+        assert_eq!(
+            input.open(&linked).unwrap_err().code,
+            ProjectCommandErrorCode::InvalidPath
+        );
+
+        // A link that took the place of the input folder.
+        input.write_project(&project, &[(&input.root.join("clip.mp4"), None)]);
+        assert!(input.open(&project).is_ok());
+        fs::rename(&input.root, input.private.join("moved")).unwrap();
+        symlink(input.private.join("moved"), &input.root).unwrap();
+        assert_eq!(
+            input.open(&project).unwrap_err().code,
+            ProjectCommandErrorCode::InvalidPath
+        );
+    }
+
+    #[test]
+    fn a_limited_load_refuses_a_project_file_outside_the_input_folder() {
+        let input = Input::new();
+        let clip = input.root.join("clip.mp4");
+        let outside = input.private.join("cut.qcproj");
+        input.write_project(&outside, &[(&clip, None)]);
+        // A project with another name is no project file for an AI client.
+        let renamed = input.root.join("cut.json");
+        input.write_project(&renamed, &[(&clip, None)]);
+        let through = format!(
+            "{}{separator}..{separator}private{separator}cut.qcproj",
+            input.root.to_str().unwrap(),
+            separator = std::path::MAIN_SEPARATOR
+        );
+        for path in [
+            outside.as_path(),
+            renamed.as_path(),
+            Path::new(&through),
+            Path::new("cut.qcproj"),
+            &input.root.join("missing.qcproj"),
+            &input.root,
+            Path::new(""),
+        ] {
+            let error = input.open(path).unwrap_err();
+            assert_eq!(error.code, ProjectCommandErrorCode::InvalidPath, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_limited_load_needs_a_folder_and_never_becomes_a_load_with_no_limit() {
+        let input = Input::new();
+        let clip = input.root.join("clip.mp4");
+        let project = input.root.join("cut.qcproj");
+        input.write_project(&project, &[(&clip, None)]);
+        for root in ["", "root", clip.to_str().unwrap()] {
+            let error = run(super::load_project(
+                project.to_str().unwrap().to_owned(),
+                Some(root.to_owned()),
+            ))
+            .unwrap_err();
+            assert_eq!(error.code, ProjectCommandErrorCode::InvalidPath, "{root}");
+        }
+    }
 
     #[test]
     fn serializes_project_and_error_command_contracts_in_camel_case() {

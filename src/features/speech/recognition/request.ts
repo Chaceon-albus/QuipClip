@@ -7,7 +7,11 @@
 
 import type { ExportSource } from "@/features/export/types";
 import type { SpeechEngine, SpeechLanguage } from "../types";
-import type { RecognitionRequest, RecognitionScope, RecognitionStreams } from "./types";
+import type {
+  RecognitionRequest,
+  RecognitionStartScope,
+  RecognitionStreams,
+} from "./types";
 
 /**
  * The streams of a recognition of `sources`: `audioOnly` when each one is an audio source (ADR
@@ -24,10 +28,10 @@ export function recognitionStreamsOf(
 /**
  * The request of `start_speech_recognition`: the five fields of the scope, the engine, the
  * language and the number, and nothing more, because Rust refuses another key. `effectiveAudio`
- * stays on the page.
+ * stays on the page. `localOnly` goes only when it is true.
  */
 export function buildRecognitionRequest(
-  scope: RecognitionScope,
+  scope: RecognitionStartScope,
   engine: SpeechEngine,
   language: SpeechLanguage,
   sequence: number,
@@ -41,5 +45,6 @@ export function buildRecognitionRequest(
     engine,
     language,
     sequence,
+    ...(scope.localOnly === true ? { localOnly: true as const } : {}),
   };
 }

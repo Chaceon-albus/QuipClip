@@ -2,7 +2,7 @@
 
 import { useId, type ComponentProps, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { Check, Copy } from "lucide-react";
+import { Check, ChevronRight, Copy } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -52,6 +52,19 @@ export function CopyButton({
       {isCopied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
       {children}
     </LockableButton>
+  );
+}
+
+/** The title of a section that opens and closes. Its `details` element needs the class `group`. */
+export function DisclosureSummary({ children }: { children: ReactNode }) {
+  return (
+    <summary className="flex w-fit list-none items-center gap-1 rounded-sm text-muted-foreground focus-ring outline-none select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
+      <ChevronRight
+        aria-hidden="true"
+        className="size-3.5 transition-transform group-open:rotate-90 motion-reduce:transition-none"
+      />
+      {children}
+    </summary>
   );
 }
 
@@ -147,10 +160,13 @@ export function ClientRow({
  */
 export function Row({
   label,
+  labelId,
   htmlFor,
   children,
 }: {
   label: string;
+  /** The id of the label, for a button of the row that the label completes. */
+  labelId?: string;
   /** The control that the label names, or undefined when the row shows a text. */
   htmlFor?: string;
   children: ReactNode;
@@ -159,9 +175,11 @@ export function Row({
   return (
     <div className="flex items-center gap-2 max-[420px]:flex-col max-[420px]:items-stretch max-[420px]:gap-1">
       {htmlFor === undefined ? (
-        <span className={className}>{label}</span>
+        <span id={labelId} className={className}>
+          {label}
+        </span>
       ) : (
-        <label htmlFor={htmlFor} className={className}>
+        <label id={labelId} htmlFor={htmlFor} className={className}>
           {label}
         </label>
       )}

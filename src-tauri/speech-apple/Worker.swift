@@ -10,15 +10,18 @@
 //
 // # The command line
 //
-// The worker takes exactly one argument:
+// The worker takes one argument, and a locale can have `--local-only` after it:
 //
 // - `--version` writes one line of plain text, `quipclip-speech-apple <version>`, and exits with
 //   0. The version is the version of QuipClip that build.rs compiled the worker for. The check of
 //   the bundle reads this line (ADR 085, "Checks of the bundle").
 // - `--probe` writes one probe line and exits with 0. It downloads nothing and asks for nothing.
-// - `zh-CN`, `en-US` or `ja-JP` recognizes the audio of stdin in that locale.
+// - `zh-CN`, `en-US` or `ja-JP` recognizes the audio of stdin in that locale. When the assets of
+//   the locale are not installed, macOS downloads them first.
+// - A locale and then `--local-only` does the same and downloads nothing. When the assets of the
+//   locale need an installation, it gives `assetsNotInstalled`.
 //
-// Any other argument, a second argument, or no argument gives `invalidArguments`.
+// Any other argument, another second argument, or no argument gives `invalidArguments`.
 //
 // # The probe line
 //
@@ -63,7 +66,7 @@
 //
 // The codes that the transcribe worker also has mean the same thing here:
 //
-// - `invalidArguments`: the command line has another form than the three above.
+// - `invalidArguments`: the command line has another form than those above.
 // - `stdoutSetupFailed`: descriptor 1 cannot be copied, or it cannot be pointed at stderr.
 // - `readFailed`: a read of stdin failed.
 // - `invalidAudio`: stdin ended inside a sample, or a sample is NaN or infinite.
@@ -75,6 +78,8 @@
 // - `speechUnavailable`: `SpeechTranscriber.isAvailable` is false.
 // - `unsupportedLocale`: `SpeechTranscriber.supportedLocale(equivalentTo:)` gives no locale.
 // - `assetInstallFailed`: macOS cannot install the assets of the locale.
+// - `assetsNotInstalled`: the assets of the locale need an installation, and `--local-only` forbids
+//   it.
 //
 // # The exit codes
 //
@@ -92,6 +97,9 @@ import Speech
 /// The locales of ADR 085, in the order of the probe line.
 let workerLocales = ["zh-CN", "en-US", "ja-JP"]
 
+/// The argument after a locale that forbids a download. `engine.rs` has the same text.
+let localOnlyArgument = "--local-only"
+
 @main
 enum Worker {
     static func main() async {
@@ -99,10 +107,13 @@ enum Worker {
         signal(SIGPIPE, SIG_IGN)
         let output = ProtocolOutput.setUp()
         let arguments = Array(CommandLine.arguments.dropFirst())
-        guard arguments.count == 1 else {
+        let localOnly =
+            arguments.count == 2 && workerLocales.contains(arguments[0])
+            && arguments[1] == localOnlyArgument
+        guard arguments.count == 1 || localOnly else {
             output.fail(
                 .invalidArguments,
-                "expected one argument, --version, --probe or a locale (\(workerLocales.joined(separator: ", "))), got \(arguments.count)"
+                "expected one argument, --version, --probe or a locale (\(workerLocales.joined(separator: ", "))), or a locale and \(localOnlyArgument), got \(arguments.count)"
             )
         }
         let argument = arguments[0]
@@ -113,7 +124,7 @@ enum Worker {
         case "--probe":
             await probe(output)
         case _ where workerLocales.contains(argument):
-            await recognize(localeIdentifier: argument, output: output)
+            await recognize(localeIdentifier: argument, localOnly: localOnly, output: output)
         default:
             output.fail(
                 .invalidArguments,

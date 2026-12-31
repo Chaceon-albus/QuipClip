@@ -555,6 +555,94 @@ impl Bridge {
         let answer = self.forward_action("open_export", arguments, &cancel);
         Ok(answer.await)
     }
+
+    #[tool(name = "list_files")]
+    async fn list_files(
+        &self,
+        cancel: CancellationToken,
+        Parameters(arguments): Parameters<Map<String, Value>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self.forward("list_files", arguments, &cancel).await)
+    }
+
+    #[tool(name = "import_media")]
+    async fn import_media(
+        &self,
+        cancel: CancellationToken,
+        Parameters(arguments): Parameters<Map<String, Value>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let answer = self.forward_action("import_media", arguments, &cancel);
+        Ok(answer.await)
+    }
+
+    #[tool(name = "open_project")]
+    async fn open_project(
+        &self,
+        cancel: CancellationToken,
+        Parameters(arguments): Parameters<Map<String, Value>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let answer = self.forward_action("open_project", arguments, &cancel);
+        Ok(answer.await)
+    }
+
+    #[tool(name = "save_project")]
+    async fn save_project(
+        &self,
+        cancel: CancellationToken,
+        Parameters(arguments): Parameters<Map<String, Value>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let answer = self.forward_action("save_project", arguments, &cancel);
+        Ok(answer.await)
+    }
+
+    #[tool(name = "start_transcription")]
+    async fn start_transcription(
+        &self,
+        cancel: CancellationToken,
+        Parameters(arguments): Parameters<Map<String, Value>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let answer = self.forward_action("start_transcription", arguments, &cancel);
+        Ok(answer.await)
+    }
+
+    #[tool(name = "list_export_presets")]
+    async fn list_export_presets(
+        &self,
+        cancel: CancellationToken,
+        Parameters(arguments): Parameters<Map<String, Value>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let answer = self.forward("list_export_presets", arguments, &cancel);
+        Ok(answer.await)
+    }
+
+    #[tool(name = "start_export")]
+    async fn start_export(
+        &self,
+        cancel: CancellationToken,
+        Parameters(arguments): Parameters<Map<String, Value>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let answer = self.forward_action("start_export", arguments, &cancel);
+        Ok(answer.await)
+    }
+
+    #[tool(name = "get_job")]
+    async fn get_job(
+        &self,
+        cancel: CancellationToken,
+        Parameters(arguments): Parameters<Map<String, Value>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(self.forward("get_job", arguments, &cancel).await)
+    }
+
+    #[tool(name = "cancel_job")]
+    async fn cancel_job(
+        &self,
+        cancel: CancellationToken,
+        Parameters(arguments): Parameters<Map<String, Value>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let answer = self.forward_action("cancel_job", arguments, &cancel);
+        Ok(answer.await)
+    }
 }
 
 impl Bridge {

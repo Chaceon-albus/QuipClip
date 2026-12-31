@@ -32,9 +32,14 @@ import type {
   SequenceSegment,
 } from "@/types/project";
 import { EMPTY_PROJECT_CONTENT, projectContentOf } from "./document";
-import type { DropContentAnswer, DropContentLoss } from "./dropContent";
+import {
+  hasWorkToLoseNow,
+  type DropContentAnswer,
+  type DropContentLoss,
+} from "./dropContent";
 import {
   createProjectOpenStep,
+  type ClientOpen,
   type OpenProjectResult,
   type RestoreEntry,
   type RestoreProjectResult,
@@ -223,31 +228,35 @@ function harness(options: HarnessOptions = {}) {
   timeline.getState().setAttachedClip("old-clip");
 
   const disk = new Map(Object.entries(options.disk ?? {}));
-  const importMedia = vi.fn((path: string, _expected: ExpectedRevision) => {
-    calls.push(`import ${path}`);
-    const entry = disk.get(path);
-    if (entry === undefined) {
-      return Promise.reject(new ImportMediaError({ code: "pathNotFound" }));
-    }
-    if (typeof entry === "string") {
-      return Promise.reject(new ImportMediaError({ code: entry }));
-    }
-    return isHeld<ImportMediaResult>(entry) ? entry.promise : Promise.resolve(entry);
-  });
+  const importMedia = vi.fn(
+    (path: string, _expected: ExpectedRevision, _inputRoot?: string) => {
+      calls.push(`import ${path}`);
+      const entry = disk.get(path);
+      if (entry === undefined) {
+        return Promise.reject(new ImportMediaError({ code: "pathNotFound" }));
+      }
+      if (typeof entry === "string") {
+        return Promise.reject(new ImportMediaError({ code: entry }));
+      }
+      return isHeld<ImportMediaResult>(entry) ? entry.promise : Promise.resolve(entry);
+    },
+  );
   const revisions = new Map(Object.entries(options.revisions ?? {}));
-  const readSourceRevision = vi.fn((path: string, expected: ExpectedRevision) => {
-    calls.push(`revision ${path}`);
-    const entry = revisions.get(path);
-    if (typeof entry === "string") {
-      return Promise.reject(new ImportMediaError({ code: entry }));
-    }
-    if (entry !== undefined) {
-      return isHeld<MediaSourceRevisionDescriptor>(entry)
-        ? entry.promise
-        : Promise.resolve(entry);
-    }
-    return Promise.resolve({ path, size: expected.size, mtime: expected.mtime });
-  });
+  const readSourceRevision = vi.fn(
+    (path: string, expected: ExpectedRevision, _inputRoot?: string) => {
+      calls.push(`revision ${path}`);
+      const entry = revisions.get(path);
+      if (typeof entry === "string") {
+        return Promise.reject(new ImportMediaError({ code: entry }));
+      }
+      if (entry !== undefined) {
+        return isHeld<MediaSourceRevisionDescriptor>(entry)
+          ? entry.promise
+          : Promise.resolve(entry);
+      }
+      return Promise.resolve({ path, size: expected.size, mtime: expected.mtime });
+    },
+  );
   const load = options.load ?? loaded(documentOf([A, B]));
   const loadProject = vi.fn((_path: string) => {
     calls.push("load");
@@ -2256,6 +2265,298 @@ describe("step 4 and step 8 of the open of a project file (ADR 089)", () => {
     expect(h.autosave.autosave.beginStep8).toHaveBeenCalledTimes(1);
     expect(h.autosave.abort).toHaveBeenCalledTimes(1);
     expect(h.autosave.finish).not.toHaveBeenCalled();
+  });
+});
+
+describe("the open for an MCP client (ADR 121)", () => {
+  /** A harness whose old clip is in a saved project, so a client can replace it. */
+  function savedHarness(options: HarnessOptions = {}) {
+    const h = harness(options);
+    h.project.getState().completeSave({
+      file: { path: "/projects/old.qcproj", name: "old.qcproj" },
+      savedContent: projectContentOf(
+        h.timeline.getState(),
+        h.audioOverrides.getState().overrides,
+      ),
+      identity: h.project.getState().identity,
+    });
+    return h;
+  }
+
+  /** Sets a pending In at the start of the sequence. */
+  function markPendingIn(h: ReturnType<typeof harness>) {
+    h.timeline.getState().markIn(h.timeline.getState().virtual!.originPts);
+    expect(h.timeline.getState().pendingIn).not.toBeNull();
+  }
+
+  function clientOf(
+    h: ReturnType<typeof harness>,
+    overrides: Partial<ClientOpen> = {},
+  ): ClientOpen {
+    return {
+      inputRoot: "/in",
+      loadProject: h.loadProject,
+      isBusy: () => false,
+      commit: (change) => {
+        change();
+        return true;
+      },
+      ...overrides,
+    };
+  }
+
+  /** Opens for a client, and tests that nothing changed, that nothing asked and that no dialog stays. */
+  async function expectNoOpen(
+    h: ReturnType<typeof harness>,
+    result: unknown,
+    overrides: Partial<ClientOpen> = {},
+  ) {
+    const before = h.snapshot();
+    await expect(
+      h.step.open(PROJECT_PATH, { client: clientOf(h, overrides) }),
+    ).resolves.toEqual(result);
+    expect(h.snapshot()).toEqual(before);
+    expect(h.ask).not.toHaveBeenCalled();
+    expect(h.autosave.autosave.beginStep8).not.toHaveBeenCalled();
+    expect(h.phase()).toEqual({ kind: "idle" });
+    expect(h.step.isOpening()).toBe(false);
+  }
+
+  it("changes the session only inside commit", async () => {
+    const h = savedHarness({ disk: diskOf(A, B) });
+    const before = h.snapshot();
+    const commit = vi.fn((change: () => void) => {
+      expect(h.snapshot()).toEqual(before);
+      change();
+      expect(h.project.getState().file?.path).toBe(PROJECT_PATH);
+      return true;
+    });
+
+    await expect(
+      h.step.open(PROJECT_PATH, { client: clientOf(h, { commit }) }),
+    ).resolves.toEqual({ status: "opened", path: PROJECT_PATH });
+
+    expect(commit).toHaveBeenCalledOnce();
+    expect(h.timeline.getState().clips).toHaveLength(2);
+    expect(h.autosave.finish).toHaveBeenCalledWith({
+      chosen: null,
+      dontSave: false,
+      dropped: null,
+    });
+    expect(h.phase()).toEqual({ kind: "idle" });
+  });
+
+  it("reads each source with the input folder, and with none in an open of the user", async () => {
+    const expected = expect.anything() as ExpectedRevision;
+    const h = savedHarness({ disk: diskOf(A, B) });
+    await h.step.open(PROJECT_PATH, { client: clientOf(h) });
+    const limited = [
+      [A.path, expected, "/in"],
+      [B.path, expected, "/in"],
+    ];
+    expect(h.importMedia.mock.calls).toEqual(limited);
+    expect(h.readSourceRevision.mock.calls).toEqual(limited);
+
+    const own = harness({ disk: diskOf(A, B) });
+    await own.step.open(PROJECT_PATH);
+    const free = [
+      [A.path, expected],
+      [B.path, expected],
+    ];
+    expect(own.importMedia.mock.calls).toEqual(free);
+    expect(own.readSourceRevision.mock.calls).toEqual(free);
+  });
+
+  it("changes nothing when commit refuses the change", async () => {
+    const h = savedHarness({ disk: diskOf(A, B) });
+    await expectNoOpen(h, { status: "stale" }, { commit: () => false });
+  });
+
+  it("refuses to drop clips of a project with no file, which a user can drop", async () => {
+    const h = harness({ disk: diskOf(A, B) });
+    expect(h.timeline.getState().sequenceSegments).toEqual([]);
+    await expectNoOpen(h, { status: "refused", reason: "unsavedChanges" });
+    expect(h.loadProject).not.toHaveBeenCalled();
+
+    await expect(h.step.open(PROJECT_PATH)).resolves.toEqual({
+      status: "opened",
+      path: PROJECT_PATH,
+    });
+    expect(h.ask).not.toHaveBeenCalled();
+  });
+
+  it("refuses to drop a pending In of a saved project, which a user can drop", async () => {
+    const h = savedHarness({ disk: diskOf(A, B) });
+    markPendingIn(h);
+    await expectNoOpen(h, { status: "refused", reason: "unsavedChanges" });
+    expect(h.timeline.getState().pendingIn).not.toBeNull();
+    expect(h.loadProject).not.toHaveBeenCalled();
+
+    await expect(h.step.open(PROJECT_PATH)).resolves.toEqual({
+      status: "opened",
+      path: PROJECT_PATH,
+    });
+    expect(h.ask).not.toHaveBeenCalled();
+  });
+
+  it("opens from an empty project, and opens a saved project again", async () => {
+    const h: ReturnType<typeof harness> = harness({
+      disk: diskOf(A, B),
+      workToLose: (holds) => hasWorkToLoseNow(holds, h),
+    });
+    h.timeline.getState().loadSequence([], [], []);
+    expect(h.project.getState().file).toBeNull();
+
+    for (let run = 0; run < 2; run += 1) {
+      await expect(h.step.open(PROJECT_PATH, { client: clientOf(h) })).resolves.toEqual(
+        { status: "opened", path: PROJECT_PATH },
+      );
+      expect(h.project.getState().file?.path).toBe(PROJECT_PATH);
+      expect(h.timeline.getState().clips).toHaveLength(2);
+    }
+  });
+
+  it("tests for work to lose again directly before commit", async () => {
+    let hasChanges = false;
+    const cases: ((h: ReturnType<typeof harness>) => void)[] = [
+      markPendingIn,
+      // The clips stay, and the project has no file any more.
+      (h) => h.project.getState().closeProject(false),
+      () => {
+        hasChanges = true;
+      },
+    ];
+    for (const edit of cases) {
+      hasChanges = false;
+      const answer = held<ImportMediaResult>();
+      const h = savedHarness({
+        disk: { ...diskOf(B), [A.path]: answer },
+        changes: () => hasChanges,
+      });
+      const commit = vi.fn(() => true);
+      const opening = h.step.open(PROJECT_PATH, { client: clientOf(h, { commit }) });
+      await flush();
+      expect(h.importMedia).toHaveBeenCalled();
+
+      edit(h);
+      const before = h.snapshot();
+      answer.resolve(mediaForEntry(A, A.path));
+
+      await expect(opening).resolves.toEqual({
+        status: "refused",
+        reason: "unsavedChanges",
+      });
+      expect(commit).not.toHaveBeenCalled();
+      expect(h.snapshot()).toEqual(before);
+      expect(h.phase()).toEqual({ kind: "idle" });
+      expect(h.step.isOpening()).toBe(false);
+    }
+  });
+
+  it("refuses to drop work, also work that the autosave holds", async () => {
+    const h = savedHarness({ disk: diskOf(A, B), workToLose: (holds) => !holds });
+    h.autosave.setHolds(true);
+    await expectNoOpen(h, { status: "refused", reason: "unsavedChanges" });
+
+    const result: SpeechRecognitionResult = {
+      engine: null,
+      language: null,
+      audioKey: "old",
+      videoStartPts: pts("0"),
+      videoTimeBase: { n: 1, d: 1000 },
+      cues: [{ startMs: 0, endMs: 1000, text: "one" }],
+    };
+    const edited = savedHarness({
+      disk: diskOf(A, B),
+      subtitles: { videos: 1, changes: new Map([[result, new Map([[0, "ONE"]])]]) },
+    });
+    await expectNoOpen(edited, {
+      status: "refused",
+      reason: "unsavedSubtitleChanges",
+    });
+    expect(edited.loadProject).not.toHaveBeenCalled();
+  });
+
+  it("does not wait for a save or a dialog of the user", async () => {
+    const saving = harness({ disk: diskOf(A, B) });
+    saving.saveStep.isRunning.mockReturnValue(true);
+    saving.whenIdle.mockReturnValue(new Promise<void>(() => undefined));
+    await expectNoOpen(saving, { status: "blocked" });
+
+    await expectNoOpen(harness({ otherDialog: true }), { status: "blocked" });
+    await expectNoOpen(harness(), { status: "blocked" }, { isBusy: () => true });
+  });
+
+  it("keeps an autosave with changes that are not saved", async () => {
+    const h = savedHarness({ disk: diskOf(A, B) });
+    h.autosave.autosave.findProjectAutosave.mockResolvedValue({
+      owner: true,
+      status: "done",
+      entries: [summaryOf()],
+    });
+    await expectNoOpen(h, { status: "refused", reason: "autosaveConflict" });
+    expect(h.autosave.autosave.readEntry).not.toHaveBeenCalled();
+    expect(h.importMedia).not.toHaveBeenCalled();
+  });
+
+  it("never reads the path of the document when the load gave no candidate", async () => {
+    const h = savedHarness({
+      load: loaded(documentOf([A, B]), [[], [B.path]]),
+      disk: diskOf(A, B),
+    });
+    await expectNoOpen(h, { status: "refused", reason: "sourceMissing" });
+    expect(h.importMedia.mock.calls.map(([path]) => path)).toEqual([B.path]);
+  });
+
+  it("gives the reason at once when a source does not hold", async () => {
+    const cases: [DiskEntry, string][] = [
+      ["pathNotFound", "sourceMissing"],
+      ["revisionMismatch", "sourceChanged"],
+      ["ffprobeTimedOut", "sourceUnreadable"],
+      [mediaForEntry(A, A.path, { videoStartPts: pts("1") }), "sourceChanged"],
+      // A link took the place of the file after the load.
+      [mediaForEntry(A, "/outside/a.mp4"), "sourceChanged"],
+    ];
+    for (const [entry, reason] of cases) {
+      const h = savedHarness({ disk: { ...diskOf(B), [A.path]: entry } });
+      await expectNoOpen(h, { status: "refused", reason });
+    }
+    // The file changed between its import and the second compare.
+    const late = savedHarness({
+      disk: diskOf(A, B),
+      revisions: { [B.path]: "revisionMismatch" },
+    });
+    await expectNoOpen(late, { status: "refused", reason: "sourceChanged" });
+    expect(late.pickFile).not.toHaveBeenCalled();
+    // A link took the place of the file after its import, and the backend refuses it.
+    const swapped = savedHarness({
+      disk: diskOf(A, B),
+      revisions: { [B.path]: "invalidPath" },
+    });
+    await expectNoOpen(swapped, { status: "refused", reason: "sourceMissing" });
+  });
+
+  it("answers an error with no wait for a dialog", async () => {
+    const error = new ProjectCommandError({ code: "invalidJson" });
+    await expectNoOpen(savedHarness({ load: error }), {
+      status: "failed",
+      error: { kind: "loadFailed", error },
+    });
+  });
+
+  it("stops at a cancel", async () => {
+    const answer = held<ImportMediaResult>();
+    const h = savedHarness({ disk: { ...diskOf(B), [A.path]: answer } });
+    const before = h.snapshot();
+    const commit = vi.fn(() => true);
+    const opening = h.step.open(PROJECT_PATH, { client: clientOf(h, { commit }) });
+    await flush();
+    h.step.cancel();
+    await expect(opening).resolves.toEqual({ status: "canceled" });
+    answer.resolve(mediaForEntry(A, A.path));
+    await flush();
+    expect(commit).not.toHaveBeenCalled();
+    expect(h.snapshot()).toEqual(before);
   });
 });
 

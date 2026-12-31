@@ -143,6 +143,7 @@ document summarizes them and shows how the parts fit together.
 | [`118-read-pictures-and-sound-with-mcp.md`](../.agents/decisions/118-read-pictures-and-sound-with-mcp.md)                                                               | An optional permission lets a client read pictures and sound from a clip                   |
 | [`119-let-an-mcp-client-control-the-editor.md`](../.agents/decisions/119-let-an-mcp-client-control-the-editor.md)                                                       | The user can allow playback control, segment edits and export setup separately             |
 | [`120-set-up-the-bridge-from-the-connection-prompt.md`](../.agents/decisions/120-set-up-the-bridge-from-the-connection-prompt.md)                                       | The prompt includes bridge settings and the AI window fits its content                     |
+| [`121-let-an-mcp-client-use-selected-folders-and-run-jobs.md`](../.agents/decisions/121-let-an-mcp-client-use-selected-folders-and-run-jobs.md)                         | A client can use selected folders, recognize speech and export to new files                |
 
 ## Shape
 
@@ -227,7 +228,9 @@ The reader in `src/features/mcpProject/` uses the live stores. It reports
 the clips and export segments, the playback state, existing subtitles
 and the levels of an existing audio envelope. The project ID and revision
 let a client check that successive reads refer to the same edits. A new
-project or a new main page has a new ID. No read transfers access to it.
+main page or a project that the user opens has a new ID. A project
+that the client opens with permission keeps the shared ID and advances
+the revision (ADR 121).
 
 The AI window can enable media reads for one start of the server
 (ADR 118). For these calls the main window identifies the source
@@ -247,7 +250,16 @@ setup independently (ADR 119). Rust checks the permission and the
 access at the handoff. The main window checks the project, revision
 and time limit before it runs an action. A client can undo or redo
 only its own next step. The editor keeps that information in memory.
-Only the user can choose an output path and start the export.
+Opening export settings leaves the destination and the start to the user.
+
+ADR 121 adds independent permissions for input files, saving projects,
+recognition and direct export. Rust checks paths against the directories
+the user selected for this start. These checks also apply to the sources
+of an opened project. Automated writes can publish only a new file.
+The main window runs the work through the existing editor services.
+It tracks jobs by access and project. Only the same access can query a
+job or request cancellation of its recognition or export. The editor
+retains its own controls.
 
 ## Localization
 

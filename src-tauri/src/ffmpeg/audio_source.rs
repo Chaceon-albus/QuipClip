@@ -15,12 +15,12 @@
 
 use super::pictures::{read_lines, ReadTime};
 use super::probe::{
-    probe_first_audio_packet, time_out_of_range, video_tail_interval, video_tail_restart,
-    video_tail_start, MediaProbe, ProbeDataError, ProbeError, ProbeParseError, PROBE_TIMEOUT,
+    read_first_audio_packet, time_out_of_range, video_tail_interval, video_tail_restart,
+    video_tail_start, MediaProbe, ProbeDataError, ProbeError, ProbeInput, ProbeParseError,
+    PROBE_TIMEOUT,
 };
 use crate::time::{pts_seconds, Pts, Rational, TickCount};
 use std::ffi::OsStr;
-use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 /// How far in front of the end of the last packet the decode starts, in seconds. A decoder needs some
@@ -32,19 +32,15 @@ const DECODED_SECONDS: i64 = 10;
 /// Each run of ffprobe has [`PROBE_TIMEOUT`]. A video keeps an approximate end when its read fails,
 /// but the ruler, the player and the export of an audio source need these times. So a file without one
 /// of them fails here, and the import refuses it.
-pub(super) fn take_times(
-    ffprobe_path: &Path,
-    media_path: &Path,
-    probe: &mut MediaProbe,
-) -> Result<(), ProbeError> {
+pub(super) fn take_times(input: ProbeInput<'_>, probe: &mut MediaProbe) -> Result<(), ProbeError> {
     // A first packet in front of the start that ffprobe gives holds the samples that an encoder adds. The
     // start then stays, as in `AudioProbe::take_first_packet`.
-    let first = first_packet_pts(ffprobe_path, media_path, probe)?;
+    let first = first_packet_pts(input, probe)?;
     let start = first
         .max(probe.video_start_pts)
         .ok_or_else(|| missing("streams.audio.start_pts"))?;
     probe.video_start_pts = Some(start);
-    let end = exact_end(ffprobe_path, media_path, probe)?;
+    let end = exact_end(input, probe)?;
     let length = end
         .and_then(|end| end.checked_sub(start.value()))
         .filter(|ticks| *ticks > 0);
@@ -66,15 +62,10 @@ fn missing(field: &'static str) -> ProbeError {
 }
 
 /// The PTS of the first packet of the time stream, or `None` when that packet has none.
-fn first_packet_pts(
-    ffprobe_path: &Path,
-    media_path: &Path,
-    probe: &MediaProbe,
-) -> Result<Option<Pts>, ProbeError> {
+fn first_packet_pts(input: ProbeInput<'_>, probe: &MediaProbe) -> Result<Option<Pts>, ProbeError> {
     // The import has no cancel.
     let cancel = AtomicBool::new(false);
-    let stream = probe.video_stream_index;
-    let packet = probe_first_audio_packet(ffprobe_path, media_path, stream, &cancel)?;
+    let packet = read_first_audio_packet(input, probe.video_stream_index, &cancel)?;
     Ok(packet
         .and_then(|packet| packet.time)
         // The time is the PTS times the time base of the stream, so this gives the PTS again.
@@ -85,11 +76,7 @@ fn first_packet_pts(
 
 /// The end of the last sample that the decoder gives ([`Decoded`]). `None` when no frame there has a
 /// time, or when the sample rate is not known.
-fn exact_end(
-    ffprobe_path: &Path,
-    media_path: &Path,
-    probe: &MediaProbe,
-) -> Result<Option<i64>, ProbeError> {
+fn exact_end(input: ProbeInput<'_>, probe: &MediaProbe) -> Result<Option<i64>, ProbeError> {
     let time_base = probe.video_time_base;
     let decoded = probe
         .audio
@@ -116,15 +103,7 @@ fn exact_end(
     );
     let read_packets = |from| {
         let entries = "packet=pts,duration";
-        read_to_end(
-            ffprobe_path,
-            media_path,
-            probe,
-            from,
-            entries,
-            None,
-            take_packet,
-        )
+        read_to_end(input, probe, from, entries, None, take_packet)
     };
     let packets = match near.map(read_packets).transpose()?.flatten() {
         Some(end) => Some(end),
@@ -139,8 +118,7 @@ fn exact_end(
     };
     let is_in_file = from.sub(begin).is_some_and(|after| after.num() >= 0);
     let decoded = read_to_end(
-        ffprobe_path,
-        media_path,
+        input,
         probe,
         if is_in_file { from } else { begin },
         "frame=pts,best_effort_timestamp,nb_samples",
@@ -154,8 +132,7 @@ fn exact_end(
 /// the answer into `found`. A file of some hours can have more packets than a captured answer can hold,
 /// so no line stays in memory.
 fn read_to_end<T: Send + 'static>(
-    ffprobe_path: &Path,
-    media_path: &Path,
+    input: ProbeInput<'_>,
     probe: &MediaProbe,
     from: Rational,
     entries: &str,
@@ -166,7 +143,7 @@ fn read_to_end<T: Send + 'static>(
     let Some(interval) = video_tail_interval(from) else {
         return Ok(found);
     };
-    let arguments = [
+    let options = [
         OsStr::new("-v"),
         OsStr::new("error"),
         OsStr::new("-select_streams"),
@@ -177,11 +154,10 @@ fn read_to_end<T: Send + 'static>(
         OsStr::new(&interval),
         OsStr::new("-of"),
         OsStr::new("compact=p=0"),
-        OsStr::new("-i"),
-        media_path.as_os_str(),
     ];
+    let arguments = input.arguments(&options);
     let time = ReadTime::starting(PROBE_TIMEOUT);
-    read_lines(ffprobe_path, &arguments, time, &[], found, fold)
+    read_lines(input.ffprobe, &arguments, time, &[], found, fold)
 }
 
 /// The value of the field `name` in one line of ffprobe: `<name>=<value>` with a `|` between them.

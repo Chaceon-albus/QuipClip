@@ -81,6 +81,11 @@ export interface ProjectSaveDependencies {
     defaultDirectory: string | null,
   ) => Promise<string | null>;
   readonly saveProject?: (path: string, project: Project) => Promise<SaveProjectResult>;
+  /** Writes a new file, and fails when `path` exists. Defaults to `saveProject` with `createOnly`. */
+  readonly createProject?: (
+    path: string,
+    project: Project,
+  ) => Promise<SaveProjectResult>;
   readonly timeline?: TimelineStore;
   readonly media?: MediaStore;
   readonly audioOverrides?: AudioOverrideStore;
@@ -94,6 +99,11 @@ export interface ProjectSaveStep {
    * them, and the save prompt runs the step with no such test.
    */
   readonly save: (mode: ProjectSaveMode) => Promise<ProjectSaveResult>;
+  /**
+   * Save As to `path` with no dialog, for an MCP client (ADR 121). It writes the project of the moment of
+   * the call, and it never replaces a file. The project then has the new file, as after Save As.
+   */
+  readonly saveNew: (path: string) => Promise<ProjectSaveResult>;
   /** True while a step runs. */
   readonly isRunning: () => boolean;
   /** Resolves when no step runs: at once when none runs. It never rejects. */
@@ -116,6 +126,9 @@ export function createProjectSaveStep(
   const saveProject =
     dependencies.saveProject ??
     ((path, document) => saveProjectCommand(path, document));
+  const createProject =
+    dependencies.createProject ??
+    ((path, document) => saveProjectCommand(path, document, { createOnly: true }));
 
   let running: Promise<ProjectSaveResult> | null = null;
 
@@ -150,8 +163,11 @@ export function createProjectSaveStep(
     };
   };
 
-  /** Steps 1 to 5 for the path of the file to write. */
-  const write = async (path: string): Promise<ProjectSaveResult> => {
+  /** Steps 1 to 5 for the path of the file to write, with `writeFile` for the write of step 3. */
+  const write = async (
+    path: string,
+    writeFile = saveProject,
+  ): Promise<ProjectSaveResult> => {
     // Step 1: the identity and the content, read one time.
     const identity = project.getState().identity;
     const sequence = timeline.getState();
@@ -181,7 +197,7 @@ export function createProjectSaveStep(
     // Step 3: the write.
     let written: SaveProjectResult;
     try {
-      written = await saveProject(path, built.project);
+      written = await writeFile(path, built.project);
     } catch (error) {
       return failed({
         kind: "writeFailed",
@@ -223,17 +239,26 @@ export function createProjectSaveStep(
     return write(chosen);
   };
 
+  /** Runs `start` as the one step of the page, or answers `busy`. */
+  const runAlone = (
+    start: () => Promise<ProjectSaveResult>,
+  ): Promise<ProjectSaveResult> => {
+    if (running !== null) {
+      return Promise.resolve({ status: "busy" });
+    }
+    const step = start().finally(() => {
+      running = null;
+    });
+    running = step;
+    return step;
+  };
+
   return {
-    save: (mode) => {
-      if (running !== null) {
-        return Promise.resolve({ status: "busy" });
-      }
-      const step = run(mode).finally(() => {
-        running = null;
-      });
-      running = step;
-      return step;
-    },
+    save: (mode) => runAlone(() => run(mode)),
+    saveNew: (path) =>
+      hasProjectExtension(path)
+        ? runAlone(() => write(path, createProject))
+        : Promise.resolve(failed({ kind: "invalidName", path })),
     isRunning: () => running !== null,
     whenIdle: async () => {
       while (running !== null) {

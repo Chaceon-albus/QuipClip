@@ -39,6 +39,10 @@
  * A request can carry the test of a match (`holds`, ADR 089, "The match at an import"). The step
  * runs it when its turn in the line of the imports starts, and in step 2 with the read of work to
  * lose. When it fails, the step stops and changes nothing.
+ *
+ * An open for an MCP client (`OpenProjectOptions.client`, ADR 121) has no user to answer. Where the open
+ * of a user asks, waits or shows an error, this one stops, changes nothing and gives the reason. The
+ * project dialog shows only its progress, with Cancel.
  */
 
 import { useStore } from "zustand";
@@ -79,7 +83,11 @@ import type {
 import { normalizeAutosaveCommandError } from "@/features/recovery/autosaveValidation";
 import { generateClipId, runInImportLine } from "@/features/sequence/importClips";
 import { sequencePlayback } from "@/features/sequence/playback";
-import type { UnexportedSubtitles } from "@/features/speech/result/unexported";
+import {
+  areSubtitlesListed,
+  NO_UNEXPORTED_SUBTITLES,
+  type UnexportedSubtitles,
+} from "@/features/speech/result/unexported";
 import { readUnexportedSubtitles } from "@/features/speech/result/unexportedNow";
 import type { SequenceSource } from "@/features/timeline/sequence";
 import {
@@ -100,6 +108,7 @@ import {
   type DropContentAnswer,
   type DropContentLoss,
   type WorkToLoseRead,
+  type WorkToLoseResult,
 } from "./dropContent";
 import { directoryOfPath, fileNameOfPath, siblingPath } from "./paths";
 import type { ProjectSaveError, ProjectSaveStep } from "./saveStep";
@@ -240,6 +249,24 @@ export function createOpenProjectStore(): OpenProjectStore {
   return createStore<OpenProjectState>()(() => IDLE);
 }
 
+/** Why an open for a client stopped, where the open of a user asks or lets the user locate a file. */
+export type ClientOpenRefusal =
+  /**
+   * The project has changes to save, clips with no project file, or a pending In. An autosave that
+   * holds them does not count.
+   */
+  | "unsavedChanges"
+  /** Subtitles have changes that no file has (ADR 095). */
+  | "unsavedSubtitleChanges"
+  /** The project file has an autosave with changes that are not saved (ADR 089, rule 1 of step 4). */
+  | "autosaveConflict"
+  /** The load named no file for a source, or the file is gone. */
+  | "sourceMissing"
+  /** The file of a source is not the one that the project saved. */
+  | "sourceChanged"
+  /** The file of a source did not import. */
+  | "sourceUnreadable";
+
 /** The result of an open step. */
 export type OpenProjectResult =
   /** Step 8 changed the session. */
@@ -266,7 +293,9 @@ export type OpenProjectResult =
    * ran, for the caller to show, or null.
    */
   | { readonly status: "stopped"; readonly saveError: ProjectSaveError | null }
-  /** The step failed, and the user closed the dialog that showed the error. */
+  /** Only for a client: the step would need an answer of the user, so it changed nothing. */
+  | { readonly status: "refused"; readonly reason: ClientOpenRefusal }
+  /** The step failed, and the user closed the dialog that showed the error. A client gets no dialog. */
   | { readonly status: "failed"; readonly error: OpenProjectError };
 
 /** Who canceled an open step or a restore: Cancel of the user, or a request to quit. */
@@ -293,8 +322,29 @@ export type RestoreProjectResult =
 /** The entry that a restore reads: its `<id>`, and its `file` and `proposedPath` for the dialog. */
 export type RestoreEntry = Pick<AutosaveEntrySummary, "id" | "file" | "proposedPath">;
 
+/** The parts of an open for an MCP client (ADR 121). */
+export interface ClientOpen {
+  /** The folder that must hold each source. The import of a source tests it again. */
+  readonly inputRoot: string;
+  /**
+   * Reads the project file, in place of `loadProject` of the step. The step checks only the
+   * candidates of this answer, and never the `path` that the document has. Each candidate must be a
+   * canonical path, because the import of the file must answer the same path.
+   */
+  readonly loadProject: (path: string) => Promise<LoadProjectResult>;
+  /** True while other work of the page would be lost or canceled by the open. Read in step 2. */
+  readonly isBusy: () => boolean;
+  /**
+   * Runs `change`, the whole step 8, in the same call, and answers true. Answers false and runs
+   * nothing when the project is not the one of the request any more.
+   */
+  readonly commit: (change: () => void) => boolean;
+}
+
 /** The options of the open of a project file. */
 export interface OpenProjectOptions {
+  /** Set for an open for an MCP client. `expected` has no effect then. */
+  readonly client?: ClientOpen;
   /**
    * The expected entry of an open that Continue of the match prompt started (ADR 089). Step 4
    * goes on as the restore of this entry when the read of the file failed, when `load_project`
@@ -353,13 +403,17 @@ export interface ProjectOpenDependencies {
    */
   readonly staleExportOpenStep: () => void;
   readonly loadProject?: (path: string) => Promise<LoadProjectResult>;
+  /** Imports one source. It gets `inputRoot` only in an open for a client. */
   readonly importMedia?: (
     path: string,
     expected: ExpectedRevision,
+    inputRoot?: string,
   ) => Promise<ImportMediaResult>;
+  /** Reads the revision of one source. It gets `inputRoot` only in an open for a client. */
   readonly readSourceRevision?: (
     path: string,
     expected: ExpectedRevision,
+    inputRoot?: string,
   ) => Promise<MediaSourceRevisionDescriptor>;
   readonly timeline?: TimelineStore;
   readonly media?: MediaStore;
@@ -477,6 +531,19 @@ function failureOfError(error: unknown): SourceCheckFailure {
     return { kind: "changed" };
   }
   return { kind: "importFailed", error: normalized };
+}
+
+/** What a client gets for a source that was not found with `failure`. */
+function sourceRefusalOf(failure: SourceCheckFailure | null): ClientOpenRefusal {
+  switch (failure?.kind) {
+    case "changed":
+    case "readsOtherwise":
+      return "sourceChanged";
+    case "importFailed":
+      return "sourceUnreadable";
+    default:
+      return "sourceMissing";
+  }
 }
 
 /** The revision that the entry expects: its size, its time and its fingerprint. */
@@ -626,6 +693,7 @@ type OpenSource =
       readonly path: string;
       readonly expected: AutosaveEntrySummary | null;
       readonly holds: (() => boolean) | null;
+      readonly client: ClientOpen | null;
     }
   | {
       readonly kind: "restore";
@@ -657,7 +725,7 @@ type ReadTarget =
    */
   | { readonly target: "restore"; readonly path: string | null };
 
-/** The result of step 4: the document, or the error that the dialog shows. */
+/** The result of step 4: the document, the error that the dialog shows, or the refusal for a client. */
 type ReadOutcome =
   | (ReadTarget & {
       readonly ok: true;
@@ -667,7 +735,8 @@ type ReadOutcome =
       /** The entry that the user dropped with Open Saved File, or null. */
       readonly dropped: string | null;
     })
-  | { readonly ok: false; readonly error: OpenProjectError };
+  | { readonly ok: false; readonly error: OpenProjectError }
+  | { readonly ok: false; readonly refusal: ClientOpenRefusal };
 
 /** How one step ended. `open` and `restore` give the result of their entry from it. */
 type StepOutcome =
@@ -680,6 +749,8 @@ type StepOutcome =
   | { readonly status: "blocked" }
   | { readonly status: "stale" }
   | { readonly status: "stopped"; readonly saveError: ProjectSaveError | null }
+  /** Only an open for a client. */
+  | { readonly status: "refused"; readonly reason: ClientOpenRefusal }
   /** `closedBy` says who closed the error view: a cancel of the user, or of a quit. */
   | {
       readonly status: "failed";
@@ -689,6 +760,8 @@ type StepOutcome =
 
 /** One open step from its turn to its end. */
 interface Session {
+  /** The client of the open, or null for a step of the user. */
+  readonly client: ClientOpen | null;
   canceled: boolean;
   /** Who canceled the step, or null while it was not canceled. */
   cancelReason: OpenCancelReason | null;
@@ -734,10 +807,16 @@ export function createProjectOpenStep(
   const loadProject = dependencies.loadProject ?? ((path) => loadProjectCommand(path));
   const importMedia =
     dependencies.importMedia ??
-    ((path, expected) => importMediaCommand(path, expected));
+    ((path: string, expected: ExpectedRevision, inputRoot?: string) =>
+      inputRoot === undefined
+        ? importMediaCommand(path, expected)
+        : importMediaCommand(path, expected, { inputRoot }));
   const readSourceRevision =
     dependencies.readSourceRevision ??
-    ((path, expected) => readSourceRevisionCommand(path, expected));
+    ((path: string, expected: ExpectedRevision, inputRoot?: string) =>
+      inputRoot === undefined
+        ? readSourceRevisionCommand(path, expected)
+        : readSourceRevisionCommand(path, expected, { inputRoot }));
   const autosave = dependencies.autosave;
   const workToLose =
     dependencies.workToLose ??
@@ -804,16 +883,24 @@ export function createProjectOpenStep(
     });
   };
 
-  /** Checks one candidate path of a row. */
+  /** Checks one candidate path of a row. `client` is the client of the open, or null. */
   const checkCandidate = async (
     entry: PersistedSource,
     path: string,
+    client: ClientOpen | null = null,
   ): Promise<HeldSource | SourceCheckFailure> => {
     let imported: ImportMediaResult;
     try {
-      imported = await importMedia(path, expectedOf(entry));
+      imported = await (client === null
+        ? importMedia(path, expectedOf(entry))
+        : importMedia(path, expectedOf(entry), client.inputRoot));
     } catch (error) {
       return failureOfError(error);
+    }
+    // The load gave the canonical path of a file that the client can read. A link that took its place
+    // after the load can lead to another file.
+    if (client !== null && imported.path !== path) {
+      return { kind: "changed" };
     }
     const read = readAsEntry(entry, imported);
     return typeof read === "string" ? { kind: "readsOtherwise", fact: read } : read;
@@ -859,13 +946,16 @@ export function createProjectOpenStep(
     return null;
   };
 
-  /** Shows the error, and waits for the close of the dialog. */
+  /** Shows the error, and waits for the close of the dialog. A client gets the error at once. */
   const fail = async (
     current: Session,
     error: OpenProjectError,
   ): Promise<StepOutcome> => {
     if (!alive(current)) {
       return canceledOf(current);
+    }
+    if (current.client !== null) {
+      return { status: "failed", error, closedBy: "user" };
     }
     store.setState({ phase: { kind: "failed", error } });
     await waitForAction(current);
@@ -893,7 +983,11 @@ export function createProjectOpenStep(
       });
       let revision: MediaSourceRevisionDescriptor;
       try {
-        revision = await readSourceRevision(found.media.path, expectedOf(row.entry));
+        const expected = expectedOf(row.entry);
+        // A link can take the place of the file after its import, so the folder is checked again.
+        revision = await (current.client === null
+          ? readSourceRevision(found.media.path, expected)
+          : readSourceRevision(found.media.path, expected, current.client.inputRoot));
       } catch (error) {
         if (!alive(current)) {
           return false;
@@ -1055,8 +1149,9 @@ export function createProjectOpenStep(
     let load:
       | { readonly ok: true; readonly result: LoadProjectResult }
       | { readonly ok: false; readonly error: ProjectCommandError };
+    const readProject = source.client?.loadProject ?? loadProject;
     try {
-      load = { ok: true, result: await loadProject(source.path) };
+      load = { ok: true, result: await readProject(source.path) };
     } catch (error) {
       load = { ok: false, error: normalizeProjectCommandError(error) };
     }
@@ -1135,6 +1230,10 @@ export function createProjectOpenStep(
       if (choice.kind === "new") {
         return outcome(fileDocument, null, declined, false);
       }
+      if (source.client !== null) {
+        // The saved file would drop the work of the entry, and the entry names files of its own.
+        return { ok: false, refusal: "autosaveConflict" };
+      }
       // Rule 1: the project dialog asks about the entry.
       store.setState({ phase: { kind: "autosave", entry: choice.entry } });
       const action = await waitForAction(current);
@@ -1162,18 +1261,53 @@ export function createProjectOpenStep(
     }
   };
 
-  /** Steps 2 to 8 of one session. */
-  const steps = async (current: Session, source: OpenSource): Promise<StepOutcome> => {
-    // ADR 089: the test of the match, when the turn of the request starts.
-    if (source.holds !== null && !source.holds()) {
-      return { status: "stale" };
+  /**
+   * What an open for a client would drop, as the refusal of the step, or null. The client opens the file
+   * without a question, so the test is stricter than the one of the user: clips of a project with no file
+   * and a pending In count too.
+   */
+  const clientLossOf = (): StepOutcome | null => {
+    const { clips, pendingIn } = timeline.getState();
+    // The open leaves the work of a project with no file only in an autosave. The user did not ask
+    // for that, so `holds` is false here, and no autosave test runs.
+    if (
+      (project.getState().file === null && clips.length > 0) ||
+      pendingIn !== null ||
+      workToLose(false)
+    ) {
+      return { status: "refused", reason: "unsavedChanges" };
     }
+    return areSubtitlesListed(unexportedSubtitles(), NO_UNEXPORTED_SUBTITLES)
+      ? null
+      : { status: "refused", reason: "unsavedSubtitleChanges" };
+  };
 
-    // Step 2 (ADR 089). The step reads work to lose only at the end of an autosave test that
-    // ended while no save step ran, and it tests for another dialog, and the match of the
-    // request, in that same step. A save of the save prompt waits for the file and can wait for
-    // the save dialog of the system, so the step tests again after it.
-    const question = await confirmWorkToLose({
+  /**
+   * Step 2 of an open for a client: why the step stops, or null. It asks nothing and waits for nothing. A
+   * save that runs can wait for the save dialog of the system, so it stops the step too.
+   */
+  const clientObstacleOf = (client: ClientOpen): StepOutcome | null => {
+    if (
+      dependencies.saveStep.isRunning() ||
+      dependencies.isOtherDialogOpen() ||
+      client.isBusy()
+    ) {
+      return { status: "blocked" };
+    }
+    return clientLossOf();
+  };
+
+  /**
+   * Step 2 of a step of the user (ADR 089). The step reads work to lose only at the end of an autosave
+   * test that ended while no save step ran, and it tests for another dialog, and the match of the
+   * request, in that same step. A save of the save prompt waits for the file and can wait for the save
+   * dialog of the system, so the step tests again after it.
+   */
+  const confirmWithUser = (
+    current: Session,
+    source: OpenSource,
+  ): Promise<WorkToLoseResult> =>
+    confirmWorkToLose({
       ask: dependencies.ask,
       saveStep: dependencies.saveStep,
       test: () =>
@@ -1198,16 +1332,35 @@ export function createProjectOpenStep(
       // A canceled open starts no save, whatever the prompt answers.
       isCanceled: () => !alive(current),
     });
-    if (!alive(current)) {
-      return canceledOf(current);
+
+  /** Steps 2 to 8 of one session. */
+  const steps = async (current: Session, source: OpenSource): Promise<StepOutcome> => {
+    const { client } = current;
+    // ADR 089: the test of the match, when the turn of the request starts.
+    if (source.holds !== null && !source.holds()) {
+      return { status: "stale" };
     }
-    if (question.kind === "stop") {
-      return { status: "stopped", saveError: question.saveError };
+
+    // Step 2.
+    let dontSave = false;
+    if (client !== null) {
+      const obstacle = clientObstacleOf(client);
+      if (obstacle !== null) {
+        return obstacle;
+      }
+    } else {
+      const question = await confirmWithUser(current, source);
+      if (!alive(current)) {
+        return canceledOf(current);
+      }
+      if (question.kind === "stop") {
+        return { status: "stopped", saveError: question.saveError };
+      }
+      if (question.kind === "blocked" || question.kind === "stale") {
+        return { status: question.kind };
+      }
+      dontSave = question.dontSave;
     }
-    if (question.kind === "blocked" || question.kind === "stale") {
-      return { status: question.kind };
-    }
-    const dontSave = question.dontSave;
 
     // Steps 3 and 4. An Export request that started during the prompt or its write can
     // still wait for its turn, and it would open its dialog over the project dialog. So the step
@@ -1228,7 +1381,9 @@ export function createProjectOpenStep(
       return canceledOf(current);
     }
     if (!read.ok) {
-      return fail(current, read.error);
+      return "refusal" in read
+        ? { status: "refused", reason: read.refusal }
+        : fail(current, read.error);
     }
     const loaded = read.document;
     const document = checkProjectDocument(loaded.project);
@@ -1243,7 +1398,8 @@ export function createProjectOpenStep(
         ? [
             {
               entry,
-              candidates: loaded.candidates[index] ?? [entry.path],
+              candidates:
+                loaded.candidates[index] ?? (client === null ? [entry.path] : []),
               found: null,
               failure: null,
               listed: false,
@@ -1263,7 +1419,7 @@ export function createProjectOpenStep(
       });
       let reason: SourceCheckFailure | null = null;
       for (const candidate of row.candidates) {
-        const result = await checkCandidate(row.entry, candidate);
+        const result = await checkCandidate(row.entry, candidate, client);
         if (!alive(current)) {
           return canceledOf(current);
         }
@@ -1288,7 +1444,11 @@ export function createProjectOpenStep(
     // Steps 6 and 7.
     let needsConfirm = false;
     for (;;) {
-      if (needsConfirm || current.rows.some((row) => row.found === null)) {
+      const missing = current.rows.find((row) => row.found === null);
+      if (client !== null && missing !== undefined) {
+        return { status: "refused", reason: sourceRefusalOf(missing.failure) };
+      }
+      if (needsConfirm || missing !== undefined) {
         publishRows(current);
         const action = await waitForAction(current);
         if (action.kind === "failed") {
@@ -1318,40 +1478,55 @@ export function createProjectOpenStep(
       // the preview takes them as the choice of a new attachment, with no reload that keeps a
       // position (`audioStreamChangeEffect`). ADR 089: the autosave does not compare inside the
       // block, and its `finish` makes the choice of step 4 the entry of the project at its end.
-      session = null;
-      const change = autosave.beginStep8();
-      try {
-        pausePlayback();
-        dropNavigation();
-        resetPlayback();
-        media.getState().replaceSources(next.mediaSources, next.firstMedia);
-        timeline.getState().loadSequence(next.clips, next.sources, next.segments);
-        audioOverrides.getState().replaceOverrides(next.overrides);
-        if (read.target === "restore") {
-          // ADR 089: the restored project has no file, and keeps the `file` of the entry, or else
-          // its `proposedPath`, as its proposed path.
-          project.getState().completeRestore({ proposedPath: read.path });
-        } else {
-          project.getState().completeOpen({
-            file:
-              next.clips.length === 0
-                ? null
-                : { path: read.path, name: fileNameOfPath(read.path) },
-            savedContent: projectContentOf(
-              timeline.getState(),
-              audioOverrides.getState().overrides,
-            ),
-            // ADR 089: after Continue Autosave the project is modified until the next save, as
-            // after an open in which the user located a file.
-            located: next.located || read.continued,
-            // ADR 089: the project keeps the revision of the bytes that step 4 read with its file.
-            revision: read.revision,
-          });
+      const runStep8 = (): void => {
+        session = null;
+        const change = autosave.beginStep8();
+        try {
+          pausePlayback();
+          dropNavigation();
+          resetPlayback();
+          media.getState().replaceSources(next.mediaSources, next.firstMedia);
+          timeline.getState().loadSequence(next.clips, next.sources, next.segments);
+          audioOverrides.getState().replaceOverrides(next.overrides);
+          if (read.target === "restore") {
+            // ADR 089: the restored project has no file, and keeps the `file` of the entry, or else
+            // its `proposedPath`, as its proposed path.
+            project.getState().completeRestore({ proposedPath: read.path });
+          } else {
+            project.getState().completeOpen({
+              file:
+                next.clips.length === 0
+                  ? null
+                  : { path: read.path, name: fileNameOfPath(read.path) },
+              savedContent: projectContentOf(
+                timeline.getState(),
+                audioOverrides.getState().overrides,
+              ),
+              // ADR 089: after Continue Autosave the project is modified until the next save, as
+              // after an open in which the user located a file.
+              located: next.located || read.continued,
+              // ADR 089: the project keeps the revision of the bytes that step 4 read with its file.
+              revision: read.revision,
+            });
+          }
+          change.finish({ chosen: read.chosen, dontSave, dropped: read.dropped });
+        } catch (error) {
+          change.abort();
+          throw error;
         }
-        change.finish({ chosen: read.chosen, dontSave, dropped: read.dropped });
-      } catch (error) {
-        change.abort();
-        throw error;
+      };
+      if (client === null) {
+        runStep8();
+      } else {
+        // The user can edit while the step reads the files, and a pending In does not change the
+        // revision that `commit` compares. So the step tests again, in the same call as step 8.
+        const loss = clientLossOf();
+        if (loss !== null) {
+          return loss;
+        }
+        if (!client.commit(runStep8)) {
+          return { status: "stale" };
+        }
       }
       store.setState(IDLE);
       return {
@@ -1499,6 +1674,7 @@ export function createProjectOpenStep(
         return { status: "canceled", by: "user" };
       }
       const current: Session = {
+        client: source.kind === "file" ? source.client : null,
         canceled: false,
         cancelReason: null,
         busy: false,
@@ -1533,8 +1709,10 @@ export function createProjectOpenStep(
       const outcome = await run({
         kind: "file",
         path,
-        expected: options.expected ?? null,
+        // The restore of an entry reads files that the client gave no access to.
+        expected: options.client === undefined ? (options.expected ?? null) : null,
         holds: options.holds ?? null,
+        client: options.client ?? null,
       });
       switch (outcome.status) {
         case "changed":
@@ -1567,6 +1745,8 @@ export function createProjectOpenStep(
           return outcome.closedBy === "quit"
             ? { status: "canceled", by: "quit" }
             : { status: "failed", error: outcome.error };
+        case "refused":
+          throw new Error("A restore has no client");
         default:
           return outcome;
       }

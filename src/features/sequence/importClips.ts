@@ -12,6 +12,7 @@ import { mediaStore, type MediaStore } from "@/features/media/store";
 import { ImportMediaError, type ImportMediaResult } from "@/features/media/types";
 import { clipOfOtherKind } from "@/features/timeline/sequence";
 import { timelineStore, type TimelineStore } from "@/features/timeline/store";
+import { buildVirtualTimeline } from "@/features/timeline/virtualTime";
 import type { Clip } from "@/types/project";
 
 /** One clip that a request added, with the answer of `import_media` of its file. */
@@ -33,8 +34,23 @@ export interface ImportClipsReport {
   readonly added: readonly ImportedClip[];
 }
 
-/** Dependencies of `importClips`, injected for tests. */
+/** The parts of an import for an MCP client (ADR 121), which the user did not start. */
+export interface ClientImport {
+  /** The folder that must hold each file. The backend tests it again when it opens the file. */
+  readonly inputRoot: string;
+  /**
+   * True while the request can still change the project. The import tests it before each file, when the
+   * answer of the file comes, and directly before its clip joins. After false, it imports nothing more.
+   */
+  readonly admits: () => boolean;
+  /** Gets the last failure before `onReport`. The media store does not keep it, so no notice shows. */
+  readonly onFailure: (error: ImportMediaError) => void;
+}
+
+/** Dependencies of `importClips`. All but `onReport` and `client` are for tests. */
 export interface ImportClipsDependencies {
+  /** Set for an import for an MCP client. */
+  readonly client?: ClientImport;
   readonly media?: MediaStore;
   readonly timeline?: TimelineStore;
   /** Makes a clip identifier. Defaults to a random UUID. */
@@ -102,26 +118,38 @@ export function runInImportLine<T>(task: () => Promise<T>): Promise<T> {
 let queue: Promise<unknown> = Promise.resolve();
 
 /**
- * The error of a file whose source is not of the kind of the clips that `timeline` has now (ADR 109),
- * or null for a file that can join them.
+ * Check the kind before the media store accepts the source (ADR 109). For a client append, also
+ * check that the entire timeline fits in its time base (ADR 109). Accepting a file resets the
+ * user's stream choice even if insertion fails.
  */
-function kindRefusalOf(
+function refusalBeforeImport(
   file: ImportMediaResult,
   timeline: TimelineStore,
+  client: ClientImport | undefined,
 ): ImportMediaError | null {
   const source = toSequenceSource(file);
   if (source === null) {
-    return null;
+    return client === undefined ? null : new ImportMediaError({ code: "unknown" });
   }
-  const { clips, sequenceSources } = timeline.getState();
-  const sources = new Map(Object.entries(sequenceSources)).set(source.id, source);
+  const { clips, sequenceSources, browserDurations } = timeline.getState();
+  const sources = new Map(Object.entries(sequenceSources));
+  if (client === undefined || !sources.has(source.id)) {
+    sources.set(source.id, source);
+  }
   const joined = [...clips, { id: "", sourceId: source.id }];
-  if (clipOfOtherKind(joined, sources) === undefined) {
-    return null;
+  if (clipOfOtherKind(joined, sources) !== undefined) {
+    return new ImportMediaError({
+      code: source.audioOnly === true ? "audioNextToVideo" : "videoNextToAudio",
+    });
   }
-  return new ImportMediaError({
-    code: source.audioOnly === true ? "audioNextToVideo" : "videoNextToAudio",
-  });
+  if (
+    client !== undefined &&
+    buildVirtualTimeline(joined, sources, new Map(Object.entries(browserDurations))) ===
+      null
+  ) {
+    return new ImportMediaError({ code: "sourceExtentUnknown" });
+  }
+  return null;
 }
 
 async function importClipsNow(
@@ -132,20 +160,29 @@ async function importClipsNow(
   const media = dependencies.media ?? mediaStore;
   const timeline = dependencies.timeline ?? timelineStore;
   const generateId = dependencies.generateClipId ?? generateClipId;
+  const { client } = dependencies;
+  const isClosed = () => client?.admits() === false;
   const added: ImportedClip[] = [];
   const startedEmpty = timeline.getState().clips.length === 0;
   let at = index;
   // The next import clears the error of a failed file, so the last failure shows again at the end.
-  let failure: unknown = null;
+  let failure: ImportMediaError | null = null;
   for (const path of paths) {
+    if (isClosed()) {
+      break;
+    }
     // The answer of `import_media` of this import. The store can answer with the facts of an
     // earlier import of the same source.
     const fresh: { answer: ImportMediaResult | null } = { answer: null };
     const result: ImportMediaResult | null = await media.getState().importPath(path, {
+      ...(client === undefined ? {} : { inputRoot: client.inputRoot }),
       onAnswer: (answer) => {
         fresh.answer = answer;
       },
-      refuse: (file) => kindRefusalOf(file, timeline),
+      refuse: (file) =>
+        isClosed()
+          ? new ImportMediaError({ code: "unknown" })
+          : refusalBeforeImport(file, timeline, client),
     });
     if (result === null) {
       failure = media.getState().error ?? failure;
@@ -154,6 +191,9 @@ async function importClipsNow(
     const source = toSequenceSource(result);
     if (source === null) {
       continue;
+    }
+    if (isClosed()) {
+      break;
     }
     const state = timeline.getState();
     const position =
@@ -172,7 +212,10 @@ async function importClipsNow(
     added.push({ clip, answer: fresh.answer ?? result });
     at = position + 1;
   }
-  if (failure !== null && media.getState().error === null) {
+  if (failure !== null && client !== undefined) {
+    media.getState().dismissError(failure);
+    client.onFailure(failure);
+  } else if (failure !== null && media.getState().error === null) {
     media.getState().reportError(failure);
   }
   dependencies.onReport?.({ startedEmpty, added });

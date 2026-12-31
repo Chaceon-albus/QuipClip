@@ -5,6 +5,7 @@
 //! ([`ProbeError`]), and the probes of a whole source ([`probe_media`] and its forms). The modules
 //! have the rest:
 //!
+//! - `access` limits what the runs for a source of an MCP client can open.
 //! - `process` runs ffprobe with a deadline, a cancel and bounded reads. It can run several at once.
 //! - `metadata` parses and normalizes the JSON of a source. `fields` parses its single values.
 //! - `output_audio` probes the finished file of an export that writes no video.
@@ -15,6 +16,7 @@
 //! - `audio_gaps` reads the gaps and the formats of an audio stream. `ranges` joins and writes the
 //!   ranges of that read, and `audio_frames` folds the frames of its answer.
 
+mod access;
 mod audio_frames;
 mod audio_gaps;
 mod fields;
@@ -41,7 +43,9 @@ use std::time::Duration;
 use flv_extent::{correct_flv_file, flv_video_end};
 use metadata::{normalize_with, RawProbe};
 use process::{finish_probe_run_with, run_probe_process};
+use video_tail::read_video_end;
 
+pub use access::{ProbeAccess, ONE_FILE_FORMATS};
 pub use audio_frames::{AudioFrames, AudioGap, FINE_GAP_MILLISECONDS};
 pub use audio_gaps::{probe_audio_gaps, AudioGapRead};
 pub use first_packet::{
@@ -56,9 +60,11 @@ pub use video_tail::{
     parse_video_tail_json, probe_video_end, video_end_from_packets, TailPacket, VideoTail,
 };
 
+pub(super) use access::ProbeInput;
 pub(super) use audio_frames::{FRAME_LINE_LIMIT, MOST_AUDIO_GAPS};
 pub(super) use audio_gaps::RANGE_READ_WORKERS;
 pub(super) use fields::parse_sample_aspect_ratio;
+pub(super) use first_packet::read_first_audio_packet;
 pub(super) use process::{answered, run_in_order, run_probe_process_with};
 pub(super) use ranges::{join_ranges, joined_ranges};
 pub(super) use video_tail::{video_tail_interval, video_tail_restart, video_tail_start};
@@ -585,22 +591,39 @@ pub fn probe_media(ffprobe_path: &Path, media_path: &Path) -> Result<MediaProbe,
 /// [`probe_media`] of the revision whose size is `size`: the tags of an FLV give its end from
 /// its first `size` bytes. A recorder that still writes the file adds bytes during the probe,
 /// and the end of the video must not pass the end of the revision that the preview reads
-/// (ADR 058). The import uses this form.
+/// (ADR 058).
 pub fn probe_media_up_to(
     ffprobe_path: &Path,
     media_path: &Path,
     size: u64,
 ) -> Result<MediaProbe, ProbeError> {
-    let (mut probe, extent) =
-        probe_media_and_flv_extent(ffprobe_path, media_path, PROBE_TIMEOUT, None, size)?;
+    probe_import(ffprobe_path, media_path, size, ProbeAccess::Any)
+}
+
+/// [`probe_media_up_to`] with the limit `access` for each run of ffprobe. The import uses this form.
+///
+/// The reader of the tags of an FLV opens the file itself. It runs only after ffprobe took the file as an
+/// FLV, and an FLV names no other file.
+pub fn probe_import(
+    ffprobe_path: &Path,
+    media_path: &Path,
+    size: u64,
+    access: ProbeAccess,
+) -> Result<MediaProbe, ProbeError> {
+    let input = ProbeInput {
+        ffprobe: ffprobe_path,
+        media: media_path,
+        access,
+    };
+    let (mut probe, extent) = probe_media_and_flv_extent(input, PROBE_TIMEOUT, None, size)?;
     if probe.audio_only {
-        audio_source::take_times(ffprobe_path, media_path, &mut probe)?;
+        audio_source::take_times(input, &mut probe)?;
         return Ok(probe);
     }
     probe.video_end_pts = extent
         .and_then(|extent| extent.last_video_pts)
         .and_then(|last_ms| flv_video_end(&probe, last_ms))
-        .or_else(|| probe_video_end(ffprobe_path, media_path, &probe));
+        .or_else(|| read_video_end(input, &probe));
     Ok(probe)
 }
 
@@ -642,23 +665,22 @@ fn probe_media_with(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<MediaProbe, ProbeError> {
-    probe_media_and_flv_extent(ffprobe_path, media_path, timeout, cancel, u64::MAX)
-        .map(|(probe, _)| probe)
+    let input = ProbeInput::any(ffprobe_path, media_path);
+    probe_media_and_flv_extent(input, timeout, cancel, u64::MAX).map(|(probe, _)| probe)
 }
 
 /// The first run of every probe of a source, with the extent that the tags of an FLV gave, when
 /// the file is an FLV that the reader can read. The tags are read from the first `size` bytes.
 fn probe_media_and_flv_extent(
-    ffprobe_path: &Path,
-    media_path: &Path,
+    input: ProbeInput<'_>,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
     size: u64,
 ) -> Result<(MediaProbe, Option<crate::flv::locate::Extent>), ProbeError> {
-    let run = run_first_probe(ffprobe_path, media_path, timeout, cancel)?;
+    let run = run_first_probe(input, timeout, cancel)?;
     let mut probe = finish_probe_run(run, timeout)?;
     // The tags give the length of an FLV better than ffprobe does.
-    let extent = correct_flv_file(&mut probe, media_path, size);
+    let extent = correct_flv_file(&mut probe, input.media, size);
     Ok((probe, extent))
 }
 
@@ -672,33 +694,31 @@ pub fn probe_audio_copy(
     copy_path: &Path,
     cancel: &AtomicBool,
 ) -> Result<MediaProbe, ProbeError> {
-    let run = run_first_probe(ffprobe_path, copy_path, PROBE_TIMEOUT, Some(cancel))?;
+    let input = ProbeInput::any(ffprobe_path, copy_path);
+    let run = run_first_probe(input, PROBE_TIMEOUT, Some(cancel))?;
     finish_probe_run_with(run, PROBE_TIMEOUT, |json| {
         let raw: RawProbe = serde_json::from_slice(json)?;
         normalize_with(raw, true).map_err(Into::into)
     })
 }
 
-/// The run of ffprobe that lists the container and the streams of the file at `media_path`.
+/// The run of ffprobe that lists the container and the streams of the file of `input`.
 fn run_first_probe(
-    ffprobe_path: &Path,
-    media_path: &Path,
+    input: ProbeInput<'_>,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<ProbeRun, ProbeError> {
-    let arguments = [
+    let options = [
         OsStr::new("-v"),
         OsStr::new("error"),
         OsStr::new("-of"),
         OsStr::new("json"),
         OsStr::new("-show_format"),
         OsStr::new("-show_streams"),
-        OsStr::new("-i"),
-        media_path.as_os_str(),
     ];
     run_probe_process(
-        ffprobe_path,
-        &arguments,
+        input.ffprobe,
+        &input.arguments(&options),
         timeout,
         PROBE_POLL_INTERVAL,
         cancel,

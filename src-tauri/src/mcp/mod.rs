@@ -17,19 +17,24 @@
 //! when the main window names none. A rotation keeps that project. Another project needs another
 //! start.
 //!
-//! That access is for reads of the project. The user can allow four more things at the start, each one
-//! alone: the pictures and the sound, the control of the playback, the edits of the segments and the
-//! export panel (`project::McpPermissions`). The choice is for all clients, a rotation keeps it, and
-//! nothing on the disk remembers it. A client gets pictures and sound as data in an answer and never
-//! learns the path of a file.
+//! That access is for reads of the project. The user can allow more at the start, each thing alone: the
+//! pictures and the sound, the control of the playback, the edits of the segments, the export panel,
+//! the files of a folder, the save of a copy, the speech recognition and the direct export
+//! (`project::McpPermissions`). The choice is for all clients, a rotation keeps it, and nothing on the
+//! disk remembers it. A client gets pictures and sound as data in an answer.
+//!
+//! The files need an input folder, and the save and the direct export need an output folder. The user
+//! chooses both for one start, and the start fails without a folder that it needs. The access keeps
+//! them until the stop (`project::ProjectGrant`). Their paths go into no status, no event and no log.
 //!
 //! # Actions
 //!
 //! The page of the main window does each action, in the project and the revision that the client names,
 //! and one time at most. It gets no request of a client whose access or connection has ended, or whose
 //! time is over (`project`). An action that the page has started can still end after that. The page
-//! keeps the edits of each access apart, by a random name that no client learns (`access`). No action
-//! takes the path of a file, and the export panel does nothing until the user confirms it.
+//! keeps the edits of each access apart, by a random name that no client learns (`access`). The export
+//! panel does nothing until the user confirms it. Only the direct export has no such confirmation, and
+//! it has a permission of its own.
 //!
 //! A client can also pair with a code that the user gives it (`pairing`). It then gets a token of its
 //! own, with the same rights and for the same project. Each stop and each rotation ends the tokens of
@@ -45,6 +50,8 @@
 //! - `bridge`: the program that an AI client starts, which pairs and passes the calls on.
 //! - `tools`: what a client can call.
 //! - `action`: the arguments, the permissions and the results of the tools that act.
+//! - `workflow`: the tools for files, copies of the project, speech recognition and direct export.
+//! - `paths`: the folders of a start, and the files inside them.
 //! - `project`: the reads and the actions, which the page of the main window takes and answers.
 //! - `media`: the limits of the decoder, and its files in the result of a tool.
 //! - `decode`: the decoder, which makes pictures and sound with FFmpeg.
@@ -59,14 +66,16 @@ mod http;
 mod local;
 mod media;
 mod pairing;
+pub(crate) mod paths;
 mod project;
 mod service;
 mod tools;
+mod workflow;
 
 #[cfg(test)]
 mod tests;
 
 pub use pairing::PairingView;
-pub use project::McpPermissions;
 pub(crate) use project::ProjectRequests;
+pub use project::{McpFolders, McpPermissions};
 pub use service::{McpError, McpErrorCode, McpService, McpStatus};

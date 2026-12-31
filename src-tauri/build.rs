@@ -89,6 +89,7 @@ const APP_COMMANDS: &[&str] = &[
     "close_ai_window",
     "read_mcp_status",
     "set_mcp_enabled",
+    "choose_mcp_folder",
     "rotate_mcp_token",
     "read_mcp_token",
     "read_mcp_pairing",

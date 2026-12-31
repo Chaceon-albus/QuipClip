@@ -70,4 +70,15 @@ describe("the request of a recognition (ADR 085)", () => {
       "streams",
     ]);
   });
+
+  it("forbids a download only for a scope that says so", () => {
+    const request = buildRecognitionRequest(SCOPE, "appleSpeech", "zh", 1);
+    expect(
+      buildRecognitionRequest({ ...SCOPE, localOnly: true }, "appleSpeech", "zh", 1),
+    ).toEqual({ ...request, localOnly: true });
+    const allowed = { ...SCOPE, localOnly: false };
+    expect(buildRecognitionRequest(allowed, "appleSpeech", "zh", 1)).not.toHaveProperty(
+      "localOnly",
+    );
+  });
 });

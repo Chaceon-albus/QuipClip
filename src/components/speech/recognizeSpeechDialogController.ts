@@ -71,6 +71,14 @@
  * - A read of the state of the engines that ends late changes the engine store only. A job that
  *   runs keeps the engine and the language that it started with.
  *
+ * # A start with no dialog
+ *
+ * `startBehind` starts a recognition while the dialog is closed, for an MCP client. The job is a job
+ * as each other one: the status bar shows it, the dialog can open on it, and the same events stop it.
+ * No user reads a note before this start, so it refuses each start that needs one: the replacement of
+ * changes that no file has, and a download of speech assets. The state of the engines can be old, so
+ * the request also says `localOnly`: the job fails when macOS must install assets after all.
+ *
  * Each end of a job of `appleSpeech`, also an end that the phase does not take, requests a read of
  * the state of the engines with refresh: the job can install the assets of its locale. Rust
  * decides whether the read starts a new probe of the Apple worker.
@@ -97,7 +105,7 @@ import {
   type RecognitionErrorCode,
   type RecognitionPreparing,
   type RecognitionProgress,
-  type RecognitionScope,
+  type RecognitionStartScope,
 } from "@/features/speech/recognition/types";
 import { buildRecognitionResult } from "@/features/speech/result/result";
 import type {
@@ -106,7 +114,10 @@ import type {
 } from "@/features/speech/result/store";
 import type { RecognitionRecord } from "@/features/speech/result/types";
 import type { SpeechEngine, SpeechLanguage } from "@/features/speech/types";
-import type { RecognizeSpeechAdmission } from "./recognizeSpeechAdmission";
+import type {
+  RecognizeSpeechAdmission,
+  RecognizeSpeechBlock,
+} from "./recognizeSpeechAdmission";
 import type { RecognizeSpeechVideo } from "./recognizeSpeechVideo";
 
 /** The source whose video the dialog recognizes. */
@@ -269,7 +280,7 @@ export interface RecognizeSpeechNow {
 
 /** Starts a recognition (`startSpeechRecognition` with the options of the page). */
 export type StartRecognition = (
-  scope: RecognitionScope,
+  scope: RecognitionStartScope,
   engine: SpeechEngine,
   language: SpeechLanguage,
   handlers: RecognitionHandlers,
@@ -299,6 +310,30 @@ export interface RecognizeSpeechDialogDependencies {
   readonly openSaveSubtitles: (sourceId: string) => void;
 }
 
+/** Why `startBehind` started nothing. */
+export type RecognizeSpeechRefusal =
+  | RecognizeSpeechBlock
+  | "unsupportedTarget"
+  /** The dialog is open, or a recognition runs or ends. */
+  | "busy"
+  /** The speech assets of the language are not installed, so macOS would download them. */
+  | "needsDownload"
+  /** The subtitles of the audio have changes that no file has (ADR 095). */
+  | "unexportedChanges";
+
+/** The answer of `startBehind`. */
+export type RecognizeSpeechBehind =
+  | { readonly kind: "refused"; readonly reason: RecognizeSpeechRefusal }
+  | {
+      readonly kind: "started";
+      /** The number of the job. */
+      readonly job: number;
+      /** Resolves with the phase after the job: its outcome, or `idle` after a cancel. */
+      readonly ended: Promise<RecognizeSpeechRest>;
+      /** Cancels this job while it runs. It never cancels another job. */
+      readonly cancel: () => void;
+    };
+
 /** The dialog of a page. */
 export interface RecognizeSpeechDialog {
   readonly store: RecognizeSpeechDialogStore;
@@ -322,6 +357,12 @@ export interface RecognizeSpeechDialog {
    * admission offers Recognize.
    */
   readonly recognize: () => void;
+  /**
+   * Starts a recognition of the video of `target` with the dialog closed, with the engine and the
+   * language of the admission now. It stores no language, because the user chose none. An outcome that
+   * waits goes away. A refusal changes nothing. See the module comment.
+   */
+  readonly startBehind: (target: RecognizeSpeechTarget) => RecognizeSpeechBehind;
   /** Cancel: cancels the job that runs, and waits for its end (`canceling`). */
   readonly cancel: () => void;
   /** Closes the dialog. A job that runs continues, and an outcome goes away. */
@@ -391,6 +432,11 @@ export function createRecognizeSpeechDialog(
    * cancel goes once, and the phase `canceling` has nothing more to send.
    */
   let current: { readonly job: number; readonly handle: RecognitionJob } | null = null;
+  /** The job of `startBehind` whose end the caller still waits for, or null. */
+  let awaited: {
+    readonly job: number;
+    readonly resolve: (rest: RecognizeSpeechRest) => void;
+  } | null = null;
 
   /** The phase of job `job`: the phase `running` or `canceling` with that number, or null. */
   const phaseOfJob = (
@@ -408,6 +454,11 @@ export function createRecognizeSpeechDialog(
       return;
     }
     current = null;
+    // Before the listeners hear of the end: one of them can start the next job.
+    if (awaited?.job === job) {
+      awaited.resolve(next);
+      awaited = null;
+    }
     store.setState({ phase: next });
   };
 
@@ -427,19 +478,19 @@ export function createRecognizeSpeechDialog(
     },
   });
 
-  const recognize = (): void => {
-    const { open, phase, jobs, target } = store.getState();
-    if (!open || (phase.kind !== "idle" && phase.kind !== "ended") || target === null) {
-      return;
-    }
-    const { admission, video } = dependencies.readNow(target.sourceId);
-    if (admission.kind !== "ready" || video === null) {
-      return;
-    }
-    const { engine, language } = admission;
-    // The last language is the language of the last recognition, or of a later choice.
-    dependencies.storeLanguage(language);
-    const { scope, duration } = video;
+  /**
+   * Starts the next job: `video` of `target` with `engine` in `language`. The caller checked that no
+   * job runs or ends. `before` is the phase after a Cancel. `scope` is the scope of `video`, with
+   * `localOnly` for a job that must download nothing.
+   */
+  const begin = (
+    target: RecognizeSpeechTarget,
+    video: RecognizeSpeechVideo,
+    { engine, language }: Pick<RecognizeSpeechJobFacts, "engine" | "language">,
+    before: RecognizeSpeechRest,
+    scope: RecognitionStartScope = video.scope,
+  ): void => {
+    const { duration } = video;
     const record: RecognitionRecord = {
       engine,
       language,
@@ -450,8 +501,9 @@ export function createRecognizeSpeechDialog(
     // A removal of the results after this read keeps the result of this job out of the store.
     const resultsAtStart = dependencies.results.getState();
     const removalsAtStart = resultsAtStart.removals;
-    const job = jobs + 1;
+    const job = store.getState().jobs + 1;
     store.setState({
+      target,
       phase: {
         kind: "running",
         job,
@@ -462,7 +514,7 @@ export function createRecognizeSpeechDialog(
         replacesChanges: hasUnexportedChanges(resultsAtStart, video.audioKey),
         preparing: null,
         progress: null,
-        before: phase,
+        before,
       },
       jobs: job,
     });
@@ -555,6 +607,20 @@ export function createRecognizeSpeechDialog(
     );
   };
 
+  const recognize = (): void => {
+    const { open, phase, target } = store.getState();
+    if (!open || (phase.kind !== "idle" && phase.kind !== "ended") || target === null) {
+      return;
+    }
+    const { admission, video } = dependencies.readNow(target.sourceId);
+    if (admission.kind !== "ready" || video === null) {
+      return;
+    }
+    // The last language is the language of the last recognition, or of a later choice.
+    dependencies.storeLanguage(admission.language);
+    begin(target, video, admission, phase);
+  };
+
   /**
    * Cancels the job of the phase `running` for `cause`, and waits for its end. Nothing in another
    * phase.
@@ -579,6 +645,49 @@ export function createRecognizeSpeechDialog(
         settle(job, restAfterCancel(now));
       }
     }, CANCEL_END_WAIT_MS);
+  };
+
+  const startBehind = (target: RecognizeSpeechTarget): RecognizeSpeechBehind => {
+    const refused = (reason: RecognizeSpeechRefusal): RecognizeSpeechBehind => ({
+      kind: "refused",
+      reason,
+    });
+    if (!dependencies.isSupported()) {
+      return refused("unsupportedTarget");
+    }
+    const { open, phase, jobs } = store.getState();
+    if (open || phase.kind === "running" || phase.kind === "canceling") {
+      return refused("busy");
+    }
+    const { admission, video } = dependencies.readNow(target.sourceId);
+    if (admission.kind === "blocked") {
+      return refused(admission.reason);
+    }
+    if (video === null) {
+      return refused("noLength");
+    }
+    if (admission.downloadNote) {
+      return refused("needsDownload");
+    }
+    if (hasUnexportedChanges(dependencies.results.getState(), video.audioKey)) {
+      return refused("unexportedChanges");
+    }
+    const job = jobs + 1;
+    const ended = new Promise<RecognizeSpeechRest>((resolve) => {
+      awaited = { job, resolve };
+    });
+    // After a Cancel, an older outcome does not come back: it can be of another file.
+    begin(target, video, admission, IDLE, { ...video.scope, localOnly: true });
+    return {
+      kind: "started",
+      job,
+      ended,
+      cancel: () => {
+        if (phaseOfJob(job) !== null) {
+          cancelRunning("user");
+        }
+      },
+    };
   };
 
   const dismiss = (): void => {
@@ -634,6 +743,7 @@ export function createRecognizeSpeechDialog(
     },
     show,
     recognize,
+    startBehind,
     cancel: () => {
       cancelRunning("user");
     },

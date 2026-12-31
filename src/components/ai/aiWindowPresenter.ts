@@ -10,7 +10,10 @@ import type { McpPairingState } from "@/features/mcp/pairingMonitor";
 import type { McpStatusView } from "@/features/mcp/statusMonitor";
 import {
   MCP_GRANTS,
+  mcpFoldersFor,
+  missingMcpFolders,
   type McpErrorCode,
+  type McpFolder,
   type McpGrant,
   type McpGrants,
 } from "@/features/mcp/types";
@@ -98,16 +101,29 @@ const COPY_FAILURE_MESSAGES: Readonly<Record<AiCopyFailure, AiMessage>> = {
  * the message of an action. A message goes away when the state of the server no longer agrees with it,
  * and while the server changes: Rust keeps the error of the last start until the next one ends. The
  * section of the pairing says itself that no client can pair, so a missing code is no problem then.
+ *
+ * A start that a folder stopped is newer than the error of the status, so its message comes first. It
+ * names one missing folder at a time. When none is missing, Rust could not use one, and Rust does not
+ * tell which one.
  */
 export function presentAiProblem(
   { status }: McpStatusView,
-  { action, failedAction, copyFailure }: AiWindowState,
+  { action, failedAction, copyFailure, choices, folders, blockedStarts }: AiWindowState,
   pairingPhase: McpPairingState["phase"] = "ready",
 ): AiMessage | null {
   if (action !== null || status === null || status.busy) {
     return null;
   }
   if (!status.running) {
+    if (blockedStarts > 0) {
+      const missing = missingMcpFolders(choices, folders);
+      return {
+        key:
+          missing.length === 0
+            ? "aiWindow.folders.unavailable"
+            : `aiWindow.folders.${missing[0]}.missing`,
+      };
+    }
     if (status.error !== null) {
       return ERROR_MESSAGES[status.error];
     }
@@ -186,6 +202,20 @@ export function grantLabelId(scopeId: string, grant: McpGrant): string {
   return `${grantDetailId(scopeId, grant)}-label`;
 }
 
+/** The id of the name of `folder` in the same section, and the id of its path. */
+export function folderLabelId(scopeId: string, folder: McpFolder): string {
+  return `${scopeId}-${folder}-folder-label`;
+}
+
+export function folderPathId(scopeId: string, folder: McpFolder): string {
+  return `${scopeId}-${folder}-folder`;
+}
+
+/** The id of the text that is true for each of `MCP_AUTOMATION_GRANTS`. */
+export function automationNoteId(scopeId: string): string {
+  return `${scopeId}-automation-note`;
+}
+
 /**
  * Stands for the path in the translated prompt. i18next can replace a placeholder inside a value that it
  * put in before, so a path with the text "{{code}}" must not go through it. No message contains this
@@ -211,7 +241,8 @@ function toCodeSpan(text: string): string {
 /**
  * The text that adds the bridge at `command` to an AI tool, if necessary, and connects the tool with
  * `code`. It names the access of the server that made the code, so the tool neither tries an action that
- * the user did not allow nor takes an allowed one for a request.
+ * the user did not allow nor takes an allowed one for a request. When the access has a folder, the text
+ * says that a limit exists, and it never has the path of that folder.
  *
  * `command` is the absolute path of QuipClip. It is data for the settings of the tool, so it has no
  * quotes and no escapes of a shell. The answer is null for a path that does not fit in one line, because
@@ -243,7 +274,10 @@ export function formatConnectionPrompt(
     command: COMMAND_SLOT,
     args: JSON.stringify(BRIDGE_ARGS),
     code,
-    access,
+    access:
+      mcpFoldersFor(grants).length === 0
+        ? access
+        : `${access}\n\n${translate("aiWindow.pairing.promptFolders")}`,
   });
   // `split` and `join` read no pattern, so a "$&" in the path stays as it is.
   return prompt.split(COMMAND_SLOT).join(toCodeSpan(command));

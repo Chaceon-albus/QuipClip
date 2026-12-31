@@ -395,6 +395,7 @@ fn request_expecting(
         audio_mode: ExportAudioMode::Encode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     }
 }
 
@@ -570,6 +571,7 @@ fn prepare_reading_audio_and_gaps(
         audio_mode: ExportAudioMode::Encode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     };
     prepare_export_with(
         PrepareRequest {
@@ -865,6 +867,7 @@ fn prepare_audio_mode_with(
         audio_mode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     };
     prepare_export_with(
         PrepareRequest {
@@ -959,6 +962,7 @@ fn real_copy_choosing(
         audio_mode: ExportAudioMode::Copy,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     };
     let prepared = prepare_export_with(
         PrepareRequest {
@@ -1094,6 +1098,7 @@ fn real_request(
         audio_mode: ExportAudioMode::Encode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     }
 }
 
@@ -1249,6 +1254,7 @@ fn request_of(sources: &[(&str, &Path)], pieces: &[(&str, i64, i64)]) -> ExportR
         audio_mode: ExportAudioMode::Encode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     }
 }
 
@@ -1348,6 +1354,7 @@ fn prepare_choosing(
         audio_mode: ExportAudioMode::Encode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     };
     adjust(&mut request);
     prepare_export_with(

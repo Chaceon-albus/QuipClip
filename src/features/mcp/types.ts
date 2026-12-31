@@ -30,17 +30,32 @@ export const MCP_ERROR_CODES = [
 export type McpErrorCode = (typeof MCP_ERROR_CODES)[number];
 
 /**
- * What the user can allow besides the read of the project (ADR 119). Each one is independent, off at
- * first, and the same from the start of a server until its stop.
+ * The access to the project that is open (ADR 119).
  *
  * - `media`: pictures and audio of the source files.
  * - `control`: the playback and the selection.
  * - `edit`: changes of the segments.
  * - `export`: opens the export setup. The user still starts the export.
- *
- * The names are the arguments of `set_mcp_enabled` and the fields of the status.
  */
-export const MCP_GRANTS = ["media", "control", "edit", "export"] as const;
+export const MCP_PROJECT_GRANTS = ["media", "control", "edit", "export"] as const;
+
+/**
+ * The access to files, and the work that runs without the user (ADR 121).
+ *
+ * - `files`: lists and imports media and opens projects, all in the input folder. It never replaces
+ *   unsaved work.
+ * - `save`: saves the project to a new file in the output folder.
+ * - `recognize`: starts the local speech recognition of a clip.
+ * - `render`: runs exports to new files in the output folder. It does not need `export`.
+ */
+export const MCP_AUTOMATION_GRANTS = ["files", "save", "recognize", "render"] as const;
+
+/**
+ * What the user can allow besides the read of the project. Each one is independent, off at first, and
+ * the same from the start of a server until its stop. The names are the arguments of `set_mcp_enabled`
+ * and the fields of the status.
+ */
+export const MCP_GRANTS = [...MCP_PROJECT_GRANTS, ...MCP_AUTOMATION_GRANTS] as const;
 
 export type McpGrant = (typeof MCP_GRANTS)[number];
 
@@ -51,7 +66,38 @@ export const NO_MCP_GRANTS: McpGrants = {
   control: false,
   edit: false,
   export: false,
+  files: false,
+  save: false,
+  recognize: false,
+  render: false,
 };
+
+/** The folders that limit the access to files. The user chooses each one before the start. */
+export const MCP_FOLDERS = ["input", "output"] as const;
+
+export type McpFolder = (typeof MCP_FOLDERS)[number];
+
+/** The absolute path of each folder, or null before the choice. The status never holds a path. */
+export type McpFolders = Readonly<Record<McpFolder, string | null>>;
+
+export const NO_MCP_FOLDERS: McpFolders = { input: null, output: null };
+
+/** The folders that a server with `grants` needs. */
+export function mcpFoldersFor(grants: McpGrants): readonly McpFolder[] {
+  const isNeeded: Readonly<Record<McpFolder, boolean>> = {
+    input: grants.files,
+    output: grants.save || grants.render,
+  };
+  return MCP_FOLDERS.filter((folder) => isNeeded[folder]);
+}
+
+/** The folders that `grants` needs and that the user did not choose yet. */
+export function missingMcpFolders(
+  grants: McpGrants,
+  folders: McpFolders,
+): readonly McpFolder[] {
+  return mcpFoldersFor(grants).filter((folder) => folders[folder] === null);
+}
 
 /** Each grant is true while a server runs that gives it, and absent for each other server. */
 export interface McpStatus extends Readonly<Partial<Record<McpGrant, true>>> {
@@ -81,6 +127,10 @@ export function mcpGrantsOf(status: McpStatus | null): McpGrants {
     control: has("control"),
     edit: has("edit"),
     export: has("export"),
+    files: has("files"),
+    save: has("save"),
+    recognize: has("recognize"),
+    render: has("render"),
   };
 }
 

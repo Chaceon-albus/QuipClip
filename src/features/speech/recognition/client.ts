@@ -21,8 +21,8 @@ import {
   type RecognitionEnd,
   type RecognitionPreparing,
   type RecognitionProgress,
-  type RecognitionScope,
   type RecognitionStarted,
+  type RecognitionStartScope,
 } from "./types";
 
 /**
@@ -127,7 +127,7 @@ const INVALID_END: RecognitionEnd = {
  * status.
  */
 export function startSpeechRecognition(
-  scope: RecognitionScope,
+  scope: RecognitionStartScope,
   engine: SpeechEngine,
   language: SpeechLanguage,
   handlers: RecognitionHandlers,

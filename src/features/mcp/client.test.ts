@@ -13,9 +13,25 @@ import {
   rotateMcpToken,
   setMcpEnabled,
 } from "./client";
-import { MCP_GRANTS, NO_MCP_GRANTS, type McpGrants } from "./types";
+import {
+  NO_MCP_FOLDERS,
+  NO_MCP_GRANTS,
+  type McpFolders,
+  type McpGrant,
+  type McpGrants,
+} from "./types";
 
-const ALL_GRANTS: McpGrants = { media: true, control: true, edit: true, export: true };
+const ALL_GRANTS: McpGrants = {
+  media: true,
+  control: true,
+  edit: true,
+  export: true,
+  files: true,
+  save: true,
+  recognize: true,
+  render: true,
+};
+const FOLDERS: McpFolders = { input: "/Users/a/In", output: "/Users/a/Out" };
 
 const STATUS = {
   revision: 3,
@@ -89,35 +105,64 @@ describe("the commands of the server", () => {
     await expect(readMcpStatus(asInvoke(read))).resolves.toEqual(STATUS);
     expect(read.mock.calls).toEqual([["read_mcp_status", undefined]]);
 
+    const inputFolder = FOLDERS.input;
+    const outputFolder = FOLDERS.output;
     for (const [enabled, grants, args] of [
       [true, NO_MCP_GRANTS, { enabled: true }],
-      ...MCP_GRANTS.map(
-        (grant) =>
-          [
-            true,
-            { ...NO_MCP_GRANTS, [grant]: true },
-            { enabled: true, [grant]: true },
-          ] as const,
-      ),
-      [
-        true,
-        ALL_GRANTS,
-        { enabled: true, media: true, control: true, edit: true, export: true },
-      ],
+      [true, ALL_GRANTS, { enabled: true, ...ALL_GRANTS, inputFolder, outputFolder }],
       [false, NO_MCP_GRANTS, { enabled: false }],
       // A stop gives no access.
       [false, ALL_GRANTS, { enabled: false }],
     ] as const) {
       const set = invokeWith(STATUS);
-      await expect(setMcpEnabled(enabled, grants, asInvoke(set))).resolves.toEqual(
-        STATUS,
-      );
+      await expect(
+        setMcpEnabled(enabled, grants, FOLDERS, asInvoke(set)),
+      ).resolves.toEqual(STATUS);
       expect(set.mock.calls).toStrictEqual([["set_mcp_enabled", args]]);
     }
 
     const rotate = invokeWith(STATUS);
     await expect(rotateMcpToken(asInvoke(rotate))).resolves.toEqual(STATUS);
     expect(rotate.mock.calls).toEqual([["rotate_mcp_token", undefined]]);
+  });
+
+  it("send each grant alone, with the path of its folder and no other path", async () => {
+    const { input: inputFolder, output: outputFolder } = FOLDERS;
+    const paths: Record<McpGrant, Record<string, unknown>> = {
+      media: {},
+      control: {},
+      edit: {},
+      export: {},
+      files: { inputFolder },
+      save: { outputFolder },
+      recognize: {},
+      render: { outputFolder },
+    };
+    for (const [grant, path] of Object.entries(paths)) {
+      const set = invokeWith(STATUS);
+      const grants = { ...NO_MCP_GRANTS, [grant]: true };
+      await setMcpEnabled(true, grants, FOLDERS, asInvoke(set));
+      expect(set.mock.calls).toStrictEqual([
+        ["set_mcp_enabled", { enabled: true, [grant]: true, ...path }],
+      ]);
+    }
+  });
+
+  it("tell a folder that Rust cannot use from each other failure of a start", async () => {
+    for (const [code, answer] of [
+      ["folderUnavailable", "folderUnavailable"],
+      ["projectUnavailable", null],
+    ] as const) {
+      // Tauri rejects with the object that Rust sent.
+      const reject = vi.fn(() => {
+        const error: Error = Object.assign(new Error(code), { code });
+        return Promise.reject(error);
+      });
+      await expect(
+        setMcpEnabled(true, ALL_GRANTS, FOLDERS, asInvoke(reject)),
+      ).resolves.toBe(answer);
+    }
+    expect(consoleError).not.toHaveBeenCalled();
   });
 
   it("read the token", async () => {
@@ -133,7 +178,9 @@ describe("the commands of the server", () => {
     ]) {
       const fake = asInvoke(invoke);
       await expect(readMcpStatus(fake)).resolves.toBeNull();
-      await expect(setMcpEnabled(true, ALL_GRANTS, fake)).resolves.toBeNull();
+      await expect(
+        setMcpEnabled(true, NO_MCP_GRANTS, NO_MCP_FOLDERS, fake),
+      ).resolves.toBeNull();
       await expect(rotateMcpToken(fake)).resolves.toBeNull();
       await expect(readMcpToken(fake)).resolves.toBeNull();
     }

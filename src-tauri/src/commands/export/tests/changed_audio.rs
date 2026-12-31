@@ -463,6 +463,7 @@ impl Bench {
             audio_mode: ExportAudioMode::Encode,
             new_batch: false,
             adjusted_audio_gain_tenths_db: None,
+            create_only: false,
         };
         let cannot: &FrontGraphProbe<'_> = &|_, _, _, _| Ok(FrontGraphSupport::Unsupported(None));
         let front_graph = if graphs { &probe_front_graphs } else { cannot };

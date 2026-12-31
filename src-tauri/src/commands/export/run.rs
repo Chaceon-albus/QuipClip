@@ -7,7 +7,7 @@ use super::{ExportCommandError, PreparedExport};
 use crate::commands::export_output::PublishedExports;
 use crate::ffmpeg::export::{
     run_export_process, ExportErrorCode, ExportProcessOutcome, ExportProcessRequest,
-    ExportProcessStatus, ExportSlot, ProgressSnapshot,
+    ExportProcessStatus, ExportSlot, PendingOutput, ProgressSnapshot,
 };
 use crate::ffmpeg::{self, OutputAudioProbe, ProbeError};
 use std::path::Path;
@@ -161,6 +161,8 @@ where
     let expected_frames = plan.expected_frames();
     let cancel = slot.cancel_flag();
 
+    // `ffmpeg` runs with `-y`, so it would write over another file that has the reserved name.
+    check_reservation(&pending)?;
     let outcome = process(
         ExportProcessRequest {
             ffmpeg: &ffmpeg,
@@ -202,6 +204,9 @@ where
         }
         ExportProcessStatus::Exited { success: true, .. } => {}
     }
+
+    // The checks below can read the file back, and it must be the one that `ffmpeg` got.
+    check_reservation(&pending)?;
 
     // The success check. A plan with video counts its frames. A plan without video writes no
     // frames, and its progress cannot stand in for them: an audio-only block carries no `frame`
@@ -262,13 +267,24 @@ where
     // apply the same guard.
     pending
         .commit()
-        .map_err(|error| match error.raw_os_error() {
-            Some(_) => ExportCommandError::with_detail(
-                ExportErrorCode::OutputRenameFailed,
-                error.to_string(),
-            ),
-            None => ExportCommandError::new(ExportErrorCode::OutputRenameFailed),
-        })?;
+        .map_err(|error| output_error(ExportErrorCode::OutputRenameFailed, &error))?;
 
     Ok(frames)
+}
+
+/// Refuse a reservation whose path does not lead to the reserved file any more. Only an export that
+/// must create its file can fail here ([`PendingOutput::check_reservation`]).
+fn check_reservation(pending: &PendingOutput) -> Result<(), ExportCommandError> {
+    pending
+        .check_reservation()
+        .map_err(|error| output_error(ExportErrorCode::OutputNotWritable, &error))
+}
+
+/// `code` for a fault of the output file, with a diagnostic only when the operating system wrote it
+/// (ADR 011).
+fn output_error(code: ExportErrorCode, error: &std::io::Error) -> ExportCommandError {
+    match error.raw_os_error() {
+        Some(_) => ExportCommandError::with_detail(code, error.to_string()),
+        None => ExportCommandError::new(code),
+    }
 }

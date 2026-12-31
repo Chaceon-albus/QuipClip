@@ -297,6 +297,11 @@ export type MediaState = {
 /** Options of one import of the media store. */
 export type ImportPathOptions = {
   /**
+   * The folder that must hold the file, for an import for an MCP client (ADR 121). Absent for an
+   * import of the user, which has no such limit.
+   */
+  inputRoot?: string;
+  /**
    * Called with the answer of `import_media` of this import, before the store keeps its facts,
    * when the import is still the latest request. The store keeps the facts of a source that it
    * has already (ADR 072), so this answer can differ from the answer of `importPath`. The match

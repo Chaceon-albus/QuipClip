@@ -23,8 +23,11 @@ const TEST_LIMIT: Duration = Duration::from_secs(20);
 
 const CODE: &str = "QC-K7MX-8256-3941";
 
-/// The tools of the service. The last four act on the editor.
-const TOOLS: [&str; 11] = [
+/// The first tool for files and jobs in [`TOOLS`]. The four before it act on the editor.
+const FIRST_WORKFLOW: usize = 11;
+
+/// The tools of the service.
+const TOOLS: [&str; 20] = [
     "get_status",
     "get_project",
     "read_transcript",
@@ -36,6 +39,15 @@ const TOOLS: [&str; 11] = [
     "select_segment",
     "edit_segment",
     "open_export",
+    "list_files",
+    "import_media",
+    "open_project",
+    "save_project",
+    "start_transcription",
+    "list_export_presets",
+    "start_export",
+    "get_job",
+    "cancel_job",
 ];
 
 fn id_of(digit: char) -> String {
@@ -381,7 +393,7 @@ fn the_tools_are_those_of_the_service_with_a_connection_and_four_more() {
             let tool = tools.iter().find(|tool| tool["name"] == name);
             tool.unwrap_or_else(|| panic!("no tool {name}"))
         };
-        assert_eq!(tools.len(), 15, "{list}");
+        assert_eq!(tools.len(), 24, "{list}");
 
         let definitions = QuipClipTools::definitions();
         assert_eq!(definitions.each_ref().map(|tool| &*tool.name), TOOLS);
@@ -652,6 +664,122 @@ fn an_action_goes_through_the_bridge_with_its_permission_alone() {
 }
 
 #[test]
+fn a_call_for_files_or_jobs_and_its_answer_go_through_the_bridge_unchanged() {
+    block_on(async {
+        let (service, port) = listen().await;
+        let mut quipclip = QuipClip::new(port, token());
+        let mut client = Client::start().await;
+        let id = id_of('1');
+        let _stream = quipclip.connect(&mut client, &id).await;
+        let files = json!({
+            "entries": [{ "path": "films/a b.mp4", "kind": "media" }],
+            "nextOffset": null,
+        });
+        let presets = json!({ "activePresetId": null, "presets": [] });
+        let job = |operation: &str, state: &str| {
+            json!({
+                "jobId": "job-1", "operation": operation, "state": state, "cancellable": false,
+            })
+        };
+        let calls = [
+            ("list_files", json!({ "directory": "films" }), files),
+            (
+                "import_media",
+                json!({ "path": "films/a b.mp4" }),
+                job("import_media", "running"),
+            ),
+            (
+                "open_project",
+                json!({ "path": "\u{7247}.qcproj" }),
+                job("open_project", "running"),
+            ),
+            (
+                "save_project",
+                json!({ "path": "new.qcproj" }),
+                job("save_project", "running"),
+            ),
+            (
+                "start_transcription",
+                json!({ "clipId": "clip" }),
+                job("start_transcription", "running"),
+            ),
+            ("list_export_presets", json!({}), presets),
+            (
+                "start_export",
+                json!({ "path": "new.mp4", "scope": "all", "audioGainTenthsDb": -30 }),
+                job("start_export", "running"),
+            ),
+            (
+                "get_job",
+                json!({ "jobId": "job-1" }),
+                job("start_export", "succeeded"),
+            ),
+            (
+                "cancel_job",
+                json!({ "jobId": "job-1" }),
+                job("start_export", "cancelling"),
+            ),
+        ];
+        let names = calls.each_ref().map(|(tool, ..)| *tool);
+        assert_eq!(names, TOOLS[FIRST_WORKFLOW..]);
+        for (tool, mut own, value) in calls {
+            own["projectId"] = json!("one");
+            // The tools for one job take no revision, and the other ones need it.
+            if !matches!(tool, "get_job" | "cancel_job") {
+                own["revision"] = json!(1);
+            }
+            let mut arguments = own.clone();
+            arguments[CONNECTION_ID] = json!(id);
+            let call = client.begin_call(tool, arguments).await;
+            let (stream, request) = next_request(&service).await;
+            let (_, body) = request.split_once("\r\n\r\n").expect("a body");
+            let body: Value = serde_json::from_str(body).expect("the body is JSON");
+            // The service gets each argument but the connection.
+            assert_eq!(body["params"], json!({ "name": tool, "arguments": own }));
+
+            let result = json!({ "structuredContent": value });
+            let answer = json!({ "jsonrpc": "2.0", "id": 1, "result": result });
+            respond(stream, "200 OK", &answer.to_string()).await;
+            let result = client.answer(call).await;
+            assert_ne!(result["isError"], true, "{result}");
+            assert_eq!(content_of(&result), value, "{tool}");
+        }
+    });
+}
+
+#[test]
+fn a_tool_for_files_or_jobs_without_its_permission_is_refused_through_the_bridge() {
+    block_on(async {
+        let mut client = Client::start().await;
+        for (permissions, digit) in [(MEDIA, '1'), (ACTIONS, '2')] {
+            let page = Page::new("one");
+            let (mut quipclip, service) = QuipClip::with_access(&page, permissions).await;
+            let id = id_of(digit);
+            let _stream = quipclip.connect(&mut client, &id).await;
+            page.take_heard();
+            for (tool, error) in [
+                ("list_files", "fileAccessDisabled"),
+                ("import_media", "fileAccessDisabled"),
+                ("open_project", "fileAccessDisabled"),
+                ("save_project", "projectSaveDisabled"),
+                ("start_transcription", "transcriptionDisabled"),
+                // The permission for the export panel gives no presets and does not start an export.
+                ("list_export_presets", "directExportDisabled"),
+                ("start_export", "directExportDisabled"),
+                ("get_job", "jobsDisabled"),
+                ("cancel_job", "jobsDisabled"),
+            ] {
+                let arguments = json!({ CONNECTION_ID: id, "projectId": "one", "revision": 1 });
+                // A clear refusal is not an action that nobody confirmed.
+                assert_eq!(client.refusal(tool, arguments).await, error, "{tool}");
+                assert!(page.take_heard().is_empty(), "{tool}");
+            }
+            service.set_enabled(false).await.expect("it stops");
+        }
+    });
+}
+
+#[test]
 fn an_action_with_no_answer_goes_out_once_and_is_not_called_a_failure() {
     block_on(async {
         let (service, port) = listen().await;
@@ -665,8 +793,17 @@ fn an_action_with_no_answer_goes_out_once_and_is_not_called_a_failure() {
             ("select_segment", "actionUnconfirmed"),
             ("edit_segment", "actionUnconfirmed"),
             ("open_export", "actionUnconfirmed"),
+            ("import_media", "actionUnconfirmed"),
+            ("open_project", "actionUnconfirmed"),
+            ("save_project", "actionUnconfirmed"),
+            ("start_transcription", "actionUnconfirmed"),
+            ("start_export", "actionUnconfirmed"),
+            ("cancel_job", "actionUnconfirmed"),
             // A read changes nothing, so a client can simply try it again.
             ("get_project", "requestFailed"),
+            ("list_files", "requestFailed"),
+            ("list_export_presets", "requestFailed"),
+            ("get_job", "requestFailed"),
         ] {
             for is_answered in [false, true] {
                 let call = client.begin_call(tool, arguments.clone()).await;
@@ -721,6 +858,7 @@ fn the_end_of_the_stream_or_of_the_input_ends_a_call_under_way() {
             ('1', "get_project", "connectionNotFound"),
             // QuipClip has the request, so the action can have run.
             ('2', "edit_segment", "actionUnconfirmed"),
+            ('3', "start_export", "actionUnconfirmed"),
         ] {
             let id = id_of(digit);
             let stream = quipclip.connect(&mut client, &id).await;
@@ -738,7 +876,7 @@ fn the_end_of_the_stream_or_of_the_input_ends_a_call_under_way() {
             assert_eq!(refusal, "connectionNotFound", "{tool}");
         }
 
-        let id = id_of('3');
+        let id = id_of('4');
         let mut stream = quipclip.connect(&mut client, &id).await;
         let arguments = json!({ CONNECTION_ID: id });
         client.begin_call("get_project", arguments).await;

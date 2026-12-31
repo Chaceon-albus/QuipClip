@@ -349,3 +349,63 @@ describe("the save step", () => {
     await expect(h.step.save("save")).resolves.toMatchObject({ status: "saved" });
   });
 });
+
+describe("the save to a new file for an MCP client (ADR 121)", () => {
+  it("creates the file with no dialog, and gives it to the project as Save As does", async () => {
+    const createProject = vi.fn((path: string, _project: Project) =>
+      Promise.resolve({ path, revision: REVISION }),
+    );
+    const h = harness({ createProject });
+    // The project has another file already.
+    await h.step.save("save");
+    h.showSaveDialog.mockClear();
+    h.saveProject.mockClear();
+    h.timeline.getState().renameSegment("s1", "Later");
+
+    await expect(h.step.saveNew("/shared/new.qcproj")).resolves.toEqual({
+      status: "saved",
+      path: "/shared/new.qcproj",
+      bound: true,
+    });
+
+    expect(createProject.mock.calls[0]?.[1].segments[0]?.name).toBe("Later");
+    expect(h.showSaveDialog).not.toHaveBeenCalled();
+    expect(h.saveProject).not.toHaveBeenCalled();
+    expect(h.project.getState().file?.path).toBe("/shared/new.qcproj");
+    expect(isProjectModified(h.project.getState(), h.content())).toBe(false);
+  });
+
+  it("keeps the file and the changes of the project when the new file is refused", async () => {
+    const createProject = vi.fn().mockRejectedValue({ code: "writeFailed" });
+    const h = harness({ createProject });
+    await h.step.save("save");
+    h.timeline.getState().renameSegment("s1", "Later");
+
+    await expect(h.step.saveNew("/shared/new.qcproj")).resolves.toMatchObject({
+      status: "failed",
+      error: { kind: "writeFailed", error: { code: "writeFailed" } },
+    });
+    await expect(h.step.saveNew("/shared/new.mp4")).resolves.toEqual({
+      status: "failed",
+      error: { kind: "invalidName", path: "/shared/new.mp4" },
+    });
+
+    expect(createProject).toHaveBeenCalledOnce();
+    expect(h.project.getState().file?.path).toBe("/canonical/out/cut.qcproj");
+    expect(isProjectModified(h.project.getState(), h.content())).toBe(true);
+  });
+
+  it("does nothing while a save of the user runs", async () => {
+    const createProject = vi.fn();
+    const h = harness({ createProject });
+    const dialog = held<string | null>();
+    h.showSaveDialog.mockReturnValueOnce(dialog.promise);
+    const saving = h.step.save("save");
+    await expect(h.step.saveNew("/shared/new.qcproj")).resolves.toEqual({
+      status: "busy",
+    });
+    dialog.resolve(null);
+    await saving;
+    expect(createProject).not.toHaveBeenCalled();
+  });
+});

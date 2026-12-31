@@ -45,6 +45,7 @@ fn request_of(path: &Path, engine: Engine) -> StartRecognitionRequest {
         engine,
         language: Language::Zh,
         sequence: 1,
+        local_only: false,
     }
 }
 
@@ -65,6 +66,11 @@ fn the_request_names_its_engine_its_language_and_its_number() {
     assert_eq!(parsed.engine, Engine::AppleSpeech);
     assert_eq!(parsed.language, Language::Ja);
     assert_eq!(parsed.sequence, 7);
+    // Only a request that says so forbids a download.
+    assert!(!parsed.local_only);
+    let mut local = value.clone();
+    local["localOnly"] = serde_json::json!(true);
+    assert!(parse_request(Some(local)).unwrap().local_only);
     let refused = |value: serde_json::Value| {
         let error = parse_request(Some(value)).unwrap_err();
         assert_eq!(error.code, RecognitionErrorCode::InvalidRequest);
@@ -77,6 +83,7 @@ fn the_request_names_its_engine_its_language_and_its_number() {
         ("outputPath", serde_json::json!("/out.mp4")),
         ("audioMode", serde_json::json!("encode")),
         ("sequence", serde_json::json!(-1)),
+        ("localOnly", serde_json::json!("yes")),
     ] {
         let mut changed = value.clone();
         changed[key] = wrong;
@@ -208,6 +215,24 @@ fn the_slot_refuses_as_it_refuses_a_measurement() {
         refused_with(admit(&jobs, &later, &environment(None, None))).code,
         RecognitionErrorCode::Closed
     );
+}
+
+#[test]
+fn a_request_that_allows_no_download_gives_an_apple_worker_that_downloads_nothing() {
+    let jobs = RecognitionJobs::default();
+    for local_only in [false, true] {
+        let mut request = request_of(Path::new("/media/a.mp4"), Engine::AppleSpeech);
+        request.local_only = local_only;
+        let admitted = admit(&jobs, &request, &environment(None, None)).unwrap();
+        assert_eq!(
+            admitted.worker,
+            Worker::AppleSpeech {
+                language: Language::Zh,
+                local_only,
+            }
+        );
+        jobs.finish(admitted.handle.id);
+    }
 }
 
 #[test]

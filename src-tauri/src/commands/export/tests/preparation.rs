@@ -222,6 +222,7 @@ fn the_preparation_of_a_plan_with_no_destination_writes_nothing_beside_the_sourc
         audio_mode: ExportAudioMode::Encode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     };
     let executables = FfmpegPaths {
         ffmpeg: directory.path.join("ffmpeg"),
@@ -309,6 +310,7 @@ fn preparation_builds_the_command_against_the_reservation_and_not_the_destinatio
         audio_mode: ExportAudioMode::Encode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     };
 
     let prepared = prepare_export_with(
@@ -401,6 +403,7 @@ fn a_preset_gain_reaches_the_audio_process_and_leaves_the_encoder_as_it_was() {
             audio_mode: ExportAudioMode::Encode,
             new_batch: false,
             adjusted_audio_gain_tenths_db: None,
+            create_only: false,
         };
         let prepared = prepare_export_with(
             PrepareRequest {
@@ -498,6 +501,7 @@ fn a_version_1_settings_file_prepares_the_command_of_version_1_and_saving_it_kee
         audio_mode: ExportAudioMode::Encode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     };
     let prepare = || {
         let request = request();
@@ -645,6 +649,7 @@ fn preparation_plans_before_it_reserves_anything() {
         audio_mode: ExportAudioMode::Encode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     };
 
     let error = prepare_export_with(
@@ -674,6 +679,165 @@ fn preparation_plans_before_it_reserves_anything() {
     .unwrap_err();
 
     assert_eq!(error.code, ExportErrorCode::OutputDirectoryMissing);
+}
+
+/// Prepare an export of a small source to `out.mp4` in `directory` that must create its file.
+/// `on_probe` runs with the destination while preparation reads the source.
+fn create_only_preparation(
+    directory: &TestDirectory,
+    on_probe: impl Fn(&Path),
+) -> Result<PreparedExport, ExportCommandError> {
+    let destination = fs::canonicalize(&directory.path).unwrap().join("out.mp4");
+    create_only_preparation_to(directory, &destination, on_probe)
+}
+
+/// [`create_only_preparation`] with the destination `destination`.
+fn create_only_preparation_to(
+    directory: &TestDirectory,
+    destination: &Path,
+    on_probe: impl Fn(&Path),
+) -> Result<PreparedExport, ExportCommandError> {
+    let source = directory.path.join("source.mp4");
+    fs::write(&source, b"media").unwrap();
+    let mut request = request_of(&[("source", source.as_path())], &[("source", 0, 90_000)]);
+    request.output_path = destination.to_string_lossy().into_owned();
+    request.create_only = true;
+    prepare_export_with(
+        PrepareRequest {
+            request: &request,
+            app_data_directory: &directory.path,
+            cache_directory: &directory.path.join("cache"),
+            cancel: &AtomicBool::new(false),
+            preview_windows: &PreviewWindows::default(),
+            stage: &PreparationStageCell::default(),
+            graph_file: &slash_graph_file,
+            front_graph: &no_front_graphs,
+            fault: &no_fault,
+        },
+        |_| {
+            Ok(FfmpegPaths {
+                ffmpeg: directory.path.join("ffmpeg"),
+                ffprobe: directory.path.join("ffprobe"),
+                origin: ExecutableOrigin::Path,
+            })
+        },
+        |_, _, _| {
+            on_probe(destination);
+            Ok(sample_probe())
+        },
+        first_packet_unread,
+        sample_rate_not_read,
+        no_audio_gaps,
+    )
+}
+
+#[test]
+fn an_export_that_must_create_its_file_refuses_an_existing_one_before_it_reads_the_source() {
+    let directory = TestDirectory::new();
+    let destination = directory.path.join("out.mp4");
+    fs::write(&destination, b"a previous export").unwrap();
+
+    let error = create_only_preparation(&directory, |_| {
+        unreachable!("the destination is refused before the source is read")
+    })
+    .unwrap_err();
+
+    assert_eq!(error.code, ExportErrorCode::OutputPathInvalid);
+    assert_eq!(
+        error.detail.as_deref(),
+        Some("the destination already exists")
+    );
+    assert_eq!(fs::read(&destination).unwrap(), b"a previous export");
+    assert_eq!(leftover_reservations(&directory), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_export_that_must_create_its_file_refuses_a_symbolic_link_with_no_target() {
+    // The link has no file behind it, so a test that follows it reports a free name.
+    let directory = TestDirectory::new();
+    let destination = directory.path.join("out.mp4");
+    let target = directory.path.join("elsewhere.mp4");
+    std::os::unix::fs::symlink(&target, &destination).unwrap();
+
+    let error = create_only_preparation(&directory, |_| {}).unwrap_err();
+
+    assert_eq!(error.code, ExportErrorCode::OutputPathInvalid);
+    assert!(!target.exists());
+    assert_eq!(fs::read_link(&destination).unwrap(), target);
+}
+
+#[test]
+fn an_export_that_must_create_its_file_refuses_one_that_appeared_during_preparation() {
+    let directory = TestDirectory::new();
+    let destination = directory.path.join("out.mp4");
+
+    let error = create_only_preparation(&directory, |destination| {
+        fs::write(destination, b"a file of another program").unwrap();
+    })
+    .unwrap_err();
+
+    assert_eq!(error.code, ExportErrorCode::OutputPathInvalid);
+    assert_eq!(
+        fs::read(&destination).unwrap(),
+        b"a file of another program"
+    );
+    assert_eq!(leftover_reservations(&directory), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_export_that_must_create_its_file_refuses_a_link_in_the_place_of_its_directory() {
+    let directory = TestDirectory::new();
+    let root = fs::canonicalize(&directory.path).unwrap();
+    let (output, elsewhere) = (root.join("output"), root.join("elsewhere"));
+    fs::create_dir(&output).unwrap();
+    fs::create_dir(&elsewhere).unwrap();
+    let destination = output.join("out.mp4");
+
+    // The link appears while preparation reads the source.
+    let error = create_only_preparation_to(&directory, &destination, |_| {
+        if !output.is_symlink() {
+            fs::rename(&output, root.join("moved")).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &output).unwrap();
+        }
+    })
+    .unwrap_err();
+    assert_eq!(error.code, ExportErrorCode::OutputPathInvalid);
+
+    // The link was there before the run started, as for a run that waited in the queue.
+    let error = create_only_preparation_to(&directory, &destination, |_| {
+        unreachable!("the directory is refused before the source is read")
+    })
+    .unwrap_err();
+    assert_eq!(error.code, ExportErrorCode::OutputPathInvalid);
+
+    for folder in [&elsewhere, &root.join("moved")] {
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 0, "{folder:?}");
+    }
+}
+
+#[test]
+fn an_export_that_must_create_its_file_reports_a_missing_directory() {
+    let directory = TestDirectory::new();
+    let destination = directory.path.join("missing").join("out.mp4");
+    let error = create_only_preparation_to(&directory, &destination, |_| {}).unwrap_err();
+    assert_eq!(error.code, ExportErrorCode::OutputDirectoryMissing);
+}
+
+#[test]
+fn preparation_carries_the_rule_to_create_the_file_to_its_publication() {
+    let directory = TestDirectory::new();
+    let destination = directory.path.join("out.mp4");
+    let prepared = create_only_preparation(&directory, |_| {}).unwrap();
+    fs::write(&destination, b"a file of another program").unwrap();
+
+    assert!(prepared.pending.commit().is_err());
+
+    assert_eq!(
+        fs::read(&destination).unwrap(),
+        b"a file of another program"
+    );
 }
 
 #[test]
@@ -706,6 +870,7 @@ fn preparation_rejects_a_destination_that_is_a_directory_in_preflight() {
         audio_mode: ExportAudioMode::Encode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     };
 
     let error = prepare_export_with(
@@ -785,6 +950,7 @@ fn preparation_rejects_a_read_only_destination_in_preflight() {
         audio_mode: ExportAudioMode::Encode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     };
 
     let result = prepare_export_with(
@@ -888,6 +1054,7 @@ fn a_cancel_before_preparation_starts_ends_it_without_discovering_ffmpeg() {
         audio_mode: ExportAudioMode::Encode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     };
 
     let error = prepare_export_with(
@@ -957,6 +1124,7 @@ fn a_cancel_before_the_re_probe_ends_preparation_without_spawning_ffprobe() {
         audio_mode: ExportAudioMode::Encode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     };
 
     let error = prepare_export_with(
@@ -1026,6 +1194,7 @@ fn a_cancel_during_the_re_probe_ends_preparation_with_nothing_reserved() {
         audio_mode: ExportAudioMode::Encode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     };
 
     let error = prepare_export_with(
@@ -1134,6 +1303,7 @@ fn a_missing_ffmpeg_pair_is_reported_before_the_source_is_probed() {
         audio_mode: ExportAudioMode::Encode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     };
 
     let error = prepare_export_with(
@@ -1327,6 +1497,7 @@ fn a_cancel_during_the_re_probe_ends_preparation_before_the_first_audio_packet_i
         audio_mode: ExportAudioMode::Encode,
         new_batch: false,
         adjusted_audio_gain_tenths_db: None,
+        create_only: false,
     };
     let error = prepare_export_with(
         PrepareRequest {

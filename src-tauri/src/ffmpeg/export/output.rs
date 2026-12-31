@@ -51,7 +51,10 @@
 //!   not in `.mp4`, so `ffmpeg` has no extension to infer a muxer from. ADR 014's "The command"
 //!   section already carries `-f` for this reason; `mkv` selects the muxer `matroska`.
 
-use crate::fsutil::{replace_file_within, reserve_temporary_path, TemporaryFileCleanup};
+use crate::fsutil::{
+    check_new_file_publication, replace_file_within, reserve_own_temporary_file,
+    reserve_temporary_path, TemporaryFileCleanup,
+};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -101,11 +104,12 @@ const _: () = assert!(EXPORT_PUBLISH_BUDGET.as_secs() == 30);
 /// is cleaned up" a property of the type rather than a rule every exit path of the process stage
 /// has to remember.
 ///
-/// The type deliberately holds no `File` handle. `ffmpeg` opens the path itself, so a handle kept
-/// here would serve nothing and would only add a dependency on what share flags the child's own
-/// open uses, and on the muxer being free to re-open its output for a second pass (which
-/// `-movflags +faststart` does). [`crate::fsutil::reserve_temporary_path`] closes its handle for
-/// the same reason.
+/// A value of [`PendingOutput::reserve`] deliberately holds no `File` handle. `ffmpeg` opens the path
+/// itself, so a handle kept here would serve nothing and would only add a dependency on what share
+/// flags the child's own open uses, and on the muxer being free to re-open its output for a second
+/// pass (which `-movflags +faststart` does). [`crate::fsutil::reserve_temporary_path`] closes its
+/// handle for the same reason. A value of [`PendingOutput::reserve_new`] does hold one, because only
+/// the open file proves that the reserved name still is the reserved file.
 #[must_use = "a PendingOutput deletes its reserved file when it is dropped, so a reservation \
               that is not bound for the lifetime of the render is gone before ffmpeg can write \
               to it"]
@@ -130,6 +134,10 @@ pub struct PendingOutput {
     /// unrelated directory is the harmless half of the same slip: a cross-filesystem rename fails
     /// loudly with `EXDEV`.) There is no argument to get wrong when there is no argument.
     destination: PathBuf,
+    /// Whether the publication must create the destination and never replace an entry with its name.
+    /// [`PendingOutput::reserve_new`] sets it, and it stays with the reservation up to
+    /// [`PendingOutput::commit`], so no step between them can lose it.
+    create_only: bool,
 }
 
 // The pending output is created on the thread that sets the export up and moves to the blocking
@@ -198,7 +206,52 @@ impl PendingOutput {
         Ok(Self {
             cleanup: TemporaryFileCleanup::new(reserved),
             destination: destination.to_path_buf(),
+            create_only: false,
         })
+    }
+
+    /// [`PendingOutput::reserve`] for an export that must create `destination` and never replace
+    /// anything.
+    ///
+    /// The publication then refuses an entry that has the name at that moment, also one that another
+    /// program created while the export waited or ran ([`crate::fsutil::publish_new_file_within`]).
+    /// This call does not test the name: only the publication can do that without a gap.
+    ///
+    /// The directory of `destination` must be canonical, here and again at the publication. A link
+    /// that takes its place during the render therefore fails the export
+    /// ([`crate::fsutil::new_file_destination`]). So does another entry with the reserved name, and the
+    /// guard never deletes that entry ([`PendingOutput::check_reservation`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`PendingOutput::reserve`], the refusal of the directory, and the error of the volume
+    /// when it has no way to publish a file without a replacement
+    /// ([`crate::fsutil::check_new_file_publication`]). The export then ends before its encode, not
+    /// after it.
+    pub fn reserve_new(destination: &Path) -> io::Result<Self> {
+        check_new_file_publication(destination)?;
+        Ok(Self {
+            cleanup: reserve_own_temporary_file(destination)?,
+            destination: destination.to_path_buf(),
+            create_only: true,
+        })
+    }
+
+    /// Test that the reserved path still is the reserved file, in a directory that is still canonical.
+    ///
+    /// Call this directly before a process gets [`PendingOutput::path`]. `ffmpeg` runs with `-y`, so it
+    /// would write over whatever has the name. The publication and the removal make the same test
+    /// themselves.
+    ///
+    /// A reservation of [`PendingOutput::reserve`] always passes. The user can choose a folder behind a
+    /// link in the save dialog.
+    ///
+    /// # Errors
+    ///
+    /// An error of `fsutil` with no raw operating-system code for a path that leads to another entry,
+    /// or the error of the system for a directory that it cannot resolve.
+    pub fn check_reservation(&self) -> io::Result<()> {
+        self.cleanup.check_own_file()
     }
 
     /// The reserved path, to pass to `ffmpeg` as its output argument.
@@ -310,6 +363,11 @@ impl PendingOutput {
     /// The remaining two steps report nothing. The Unix arm's parent-directory fsync runs after
     /// the rename has already published, and its permission copy runs before the rename and costs
     /// the mode rather than the publication, so neither one can fail this call.
+    ///
+    /// A reservation of [`PendingOutput::reserve_new`] replaces nothing. An entry with the name of
+    /// the destination fails its publication, with an error that carries the raw operating-system
+    /// code. A directory that is no longer canonical and a reserved name that is no longer the reserved
+    /// file fail it too, with an error of `fsutil` that carries none.
     pub fn commit(self) -> io::Result<()> {
         self.commit_within(EXPORT_PUBLISH_BUDGET)
     }
@@ -336,7 +394,11 @@ impl PendingOutput {
     /// them: a failed parent-directory fsync costs durability across a crash and not the
     /// publication, and a failed copy of `destination`'s permission bits costs the mode.
     pub fn commit_within(mut self, budget: Duration) -> io::Result<()> {
-        replace_file_within(self.cleanup.path(), &self.destination, budget)?;
+        if self.create_only {
+            self.cleanup.publish_as(&self.destination, budget)?;
+        } else {
+            replace_file_within(self.cleanup.path(), &self.destination, budget)?;
+        }
         // The disarm buys little on this path, and is kept because it is honest and free: the
         // guard targets the *temporary* name, and the rename just moved that name away, so an
         // armed drop here would call `remove_file` on a path that no longer exists, take
@@ -356,13 +418,14 @@ impl PendingOutput {
 
 /// Written by hand because [`crate::fsutil::TemporaryFileCleanup`] does not implement [`Debug`],
 /// and this type is worth logging: the process stage records which temporary path it handed to
-/// `ffmpeg`. Deriving would require changing `fsutil`, so the two fields are formatted directly.
+/// `ffmpeg`. Deriving would require changing `fsutil`, so the fields are formatted directly.
 impl fmt::Debug for PendingOutput {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("PendingOutput")
             .field("path", &self.path())
             .field("destination", &self.destination)
+            .field("create_only", &self.create_only)
             .finish()
     }
 }
@@ -548,6 +611,125 @@ mod tests {
     }
 
     #[test]
+    fn a_new_output_is_published_when_its_name_is_still_free() {
+        let directory = TestDirectory::new();
+        let destination = directory.path.join("movie.mp4");
+        let pending = PendingOutput::reserve_new(&destination).unwrap();
+        assert_eq!(
+            leftover_temporary_files(&directory.path),
+            [pending.path().to_path_buf()],
+            "the check of the volume must leave the reservation alone in the folder"
+        );
+        write_as_ffmpeg_would(pending.path(), b"the rendered movie");
+
+        pending.commit().unwrap();
+
+        assert_eq!(fs::read(&destination).unwrap(), b"the rendered movie");
+        assert!(leftover_temporary_files(&directory.path).is_empty());
+    }
+
+    #[test]
+    fn a_new_output_never_replaces_a_file_that_appeared_during_the_render() {
+        let directory = TestDirectory::new();
+        let destination = directory.path.join("movie.mp4");
+        let pending = PendingOutput::reserve_new(&destination).unwrap();
+        write_as_ffmpeg_would(pending.path(), b"the rendered movie");
+        // Another program takes the name between the reservation and the publication.
+        fs::write(&destination, b"not ours to replace").unwrap();
+
+        let error = pending.commit().unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(error.raw_os_error().is_some());
+        assert_eq!(fs::read(&destination).unwrap(), b"not ours to replace");
+        assert!(leftover_temporary_files(&directory.path).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_output_never_replaces_a_symbolic_link_that_appeared_during_the_render() {
+        // `commit` of a plain reservation replaces the link. A new output refuses it, also when the
+        // link names nothing, and it writes nothing through the link.
+        let directory = TestDirectory::new();
+        let destination = directory.path.join("movie.mp4");
+        let target = directory.path.join("elsewhere.mp4");
+        let pending = PendingOutput::reserve_new(&destination).unwrap();
+        write_as_ffmpeg_would(pending.path(), b"the rendered movie");
+        std::os::unix::fs::symlink(&target, &destination).unwrap();
+
+        let error = pending.commit().unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_link(&destination).unwrap(), target);
+        assert!(!target.exists());
+        assert!(leftover_temporary_files(&directory.path).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_output_never_goes_through_a_link_that_took_the_place_of_its_directory() {
+        let directory = TestDirectory::new();
+        let output = directory.path.join("output");
+        let elsewhere = directory.path.join("elsewhere");
+        fs::create_dir(&output).unwrap();
+        fs::create_dir(&elsewhere).unwrap();
+        let destination = output.join("movie.mp4");
+        // One reservation is published and the other one is dropped, as after a cancel.
+        let committed = PendingOutput::reserve_new(&destination).unwrap();
+        let dropped = PendingOutput::reserve_new(&destination).unwrap();
+        let moved = directory.path.join("moved");
+        fs::rename(&output, &moved).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &output).unwrap();
+        // Behind the link, files of another program have the very names of the reservations.
+        let foreign = [&committed, &dropped]
+            .map(|pending| elsewhere.join(pending.path().file_name().unwrap()));
+        for path in &foreign {
+            fs::write(path, b"not ours to touch").unwrap();
+        }
+
+        for pending in [&committed, &dropped] {
+            let error = pending.check_reservation().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        let error = committed.commit().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        drop(dropped);
+        assert!(PendingOutput::reserve_new(&destination).is_err());
+
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), foreign.len());
+        for path in &foreign {
+            assert_eq!(fs::read(path).unwrap(), b"not ours to touch");
+        }
+        // The path leads nowhere near the reserved files any more, so they stay in the moved folder.
+        assert_eq!(leftover_temporary_files(&moved).len(), 2);
+
+        // The user can choose a folder behind a link in the save dialog.
+        let usual = PendingOutput::reserve(&destination).unwrap();
+        write_as_ffmpeg_would(usual.path(), b"the rendered movie");
+        usual.commit().unwrap();
+        assert!(elsewhere.join("movie.mp4").is_file());
+    }
+
+    #[test]
+    fn a_new_output_never_publishes_or_deletes_another_file_with_its_reserved_name() {
+        let directory = TestDirectory::new();
+        let destination = directory.path.join("movie.mp4");
+        let pending = PendingOutput::reserve_new(&destination).unwrap();
+        pending.check_reservation().unwrap();
+        write_as_ffmpeg_would(pending.path(), b"the rendered movie");
+        pending.check_reservation().unwrap();
+        let reserved = pending.path().to_path_buf();
+        fs::rename(&reserved, directory.path.join("moved.mp4")).unwrap();
+        fs::write(&reserved, b"not ours to touch").unwrap();
+
+        assert!(pending.check_reservation().is_err());
+        assert!(pending.commit().is_err());
+
+        assert!(!destination.exists());
+        assert_eq!(fs::read(&reserved).unwrap(), b"not ours to touch");
+    }
+
+    #[test]
     fn a_panic_between_reserve_and_commit_removes_the_reserved_file() {
         // The exit path no `?` and no `match` covers, and the reason the removal is a drop guard
         // rather than a cleanup call: a worker that panics -- a slice index on a malformed
@@ -583,7 +765,7 @@ mod tests {
     /// This crate has no `tempfile` dependency, so `fsutil` and `project` each hand-roll this
     /// same struct; this is the third copy, kept identical to those two on purpose rather than
     /// hoisted into a shared test helper, which would need a new `#[cfg(test)]` module reachable
-    /// from three places.
+    /// from three places. The path is canonical, as in `fsutil`, because a new output needs that.
     struct TestDirectory {
         path: PathBuf,
     }
@@ -596,7 +778,10 @@ mod tests {
                     std::process::id()
                 ));
                 match fs::create_dir(&path) {
-                    Ok(()) => return Self { path },
+                    Ok(()) => {
+                        let path = fs::canonicalize(&path).unwrap();
+                        return Self { path };
+                    }
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(error) => panic!("could not create test directory: {error}"),
                 }
