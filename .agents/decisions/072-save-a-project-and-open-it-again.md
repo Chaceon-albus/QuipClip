@@ -4,7 +4,7 @@
 - Date: 2026-11-26
 - Deciders: capric98
 - Amends: ADR 010, ADR 020, ADR 024, ADR 026, ADR 027, ADR 038, ADR 052, ADR 058, ADR 070
-- Amended by: ADR 073, ADR 089, ADR 095, ADR 109, ADR 121
+- Amended by: ADR 073, ADR 089, ADR 095, ADR 109, ADR 121, ADR 122
 
 ## Context
 
@@ -429,6 +429,8 @@ belongs to a project with no file.
 
 ADR 121 lets an MCP client open a project from an authorized folder
 and save a project to a new file. The manual actions keep their rules.
+ADR 122 lets the client specify absolute local paths. The sources
+of the project can be in different folders.
 
 ## Consequences
 

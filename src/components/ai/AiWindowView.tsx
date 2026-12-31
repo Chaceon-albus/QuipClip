@@ -40,7 +40,6 @@ export interface AiWindowViewProps {
     | "setEnabled"
     | "setAccessMode"
     | "setGrant"
-    | "chooseFolder"
     | "rotateToken"
     | "copy"
     | "copyPrompt"

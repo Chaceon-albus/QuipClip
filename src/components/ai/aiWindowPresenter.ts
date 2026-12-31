@@ -11,10 +11,8 @@ import type { McpStatusView } from "@/features/mcp/statusMonitor";
 import {
   MCP_AUTOMATION_GRANTS,
   MCP_GRANTS,
-  mcpFoldersFor,
-  missingMcpFolders,
+  takesMcpPaths,
   type McpErrorCode,
-  type McpFolder,
   type McpGrant,
   type McpGrants,
 } from "@/features/mcp/types";
@@ -103,36 +101,16 @@ const COPY_FAILURE_MESSAGES: Readonly<Record<AiCopyFailure, AiMessage>> = {
  * the message of an action. A message goes away when the state of the server no longer agrees with it,
  * and while the server changes: Rust keeps the error of the last start until the next one ends. The
  * section of the pairing says itself that no client can pair, so a missing code is no problem then.
- *
- * A start that a folder stopped is newer than the error of the status, so its message comes first. It
- * names one missing folder at a time. When none is missing, Rust could not use one, and Rust does not
- * tell which one.
  */
 export function presentAiProblem(
   { status }: McpStatusView,
-  {
-    action,
-    failedAction,
-    copyFailure,
-    choices,
-    folders,
-    isStartBlocked,
-  }: AiWindowState,
+  { action, failedAction, copyFailure }: AiWindowState,
   pairingPhase: McpPairingState["phase"] = "ready",
 ): AiMessage | null {
   if (action !== null || status === null || status.busy) {
     return null;
   }
   if (!status.running) {
-    if (isStartBlocked) {
-      const missing = missingMcpFolders(choices, folders);
-      return {
-        key:
-          missing.length === 0
-            ? "aiWindow.folders.unavailable"
-            : `aiWindow.folders.${missing[0]}.missing`,
-      };
-    }
     if (status.error !== null) {
       return ERROR_MESSAGES[status.error];
     }
@@ -211,15 +189,6 @@ export function grantLabelId(scopeId: string, grant: McpGrant): string {
   return `${grantDetailId(scopeId, grant)}-label`;
 }
 
-/** The id of the name of `folder` in the same section, and the id of its path. */
-export function folderLabelId(scopeId: string, folder: McpFolder): string {
-  return `${scopeId}-${folder}-folder-label`;
-}
-
-export function folderPathId(scopeId: string, folder: McpFolder): string {
-  return `${scopeId}-${folder}-folder`;
-}
-
 /** The id of the name of `mode` in the same section, and the id of the text about the selected mode. */
 export function accessModeLabelId(scopeId: string, mode: AiAccessMode): string {
   return `${scopeId}-${mode}-mode`;
@@ -241,8 +210,8 @@ export function hasAutomationNote(choices: McpGrants): boolean {
 
 /**
  * The ids of the texts of the section that tell what the next start gives: the mode, the scope, each
- * choice of its own, the folders and the limits. Each text is in the page while the section shows. Only
- * the mode `custom` has a text for each grant.
+ * choice of its own and the limits. Each text is in the page while the section shows. Only the mode
+ * `custom` has a text for each grant.
  */
 export function accessTextIds(scopeId: string, choice: AiAccessChoice): string[] {
   const { choices } = choice;
@@ -256,10 +225,6 @@ export function accessTextIds(scopeId: string, choice: AiAccessChoice): string[]
     ...own.flatMap((grant) => [
       grantLabelId(scopeId, grant),
       grantDetailId(scopeId, grant),
-    ]),
-    ...mcpFoldersFor(choices).flatMap((folder) => [
-      folderLabelId(scopeId, folder),
-      folderPathId(scopeId, folder),
     ]),
     ...(hasAutomationNote(choices) ? [automationNoteId(scopeId)] : []),
   ];
@@ -290,8 +255,8 @@ function toCodeSpan(text: string): string {
 /**
  * The text that adds the bridge at `command` to an AI tool, if necessary, and connects the tool with
  * `code`. It names the access of the server that made the code, so the tool neither tries an action that
- * the user did not allow nor takes an allowed one for a request. When the access has a folder, the text
- * says that a limit exists, and it never has the path of that folder.
+ * the user did not allow nor takes an allowed one for a request. When a tool of the access takes a path,
+ * the text asks for absolute paths. The path of QuipClip is the only one in it.
  *
  * `command` is the absolute path of QuipClip. It is data for the settings of the tool, so it has no
  * quotes and no escapes of a shell. The answer is null for a path that does not fit in one line, because
@@ -323,10 +288,9 @@ export function formatConnectionPrompt(
     command: COMMAND_SLOT,
     args: JSON.stringify(BRIDGE_ARGS),
     code,
-    access:
-      mcpFoldersFor(grants).length === 0
-        ? access
-        : `${access}\n\n${translate("aiWindow.pairing.promptFolders")}`,
+    access: takesMcpPaths(grants)
+      ? `${access}\n\n${translate("aiWindow.pairing.promptPaths")}`
+      : access,
   });
   // `split` and `join` read no pattern, so a "$&" in the path stays as it is.
   return prompt.split(COMMAND_SLOT).join(toCodeSpan(command));

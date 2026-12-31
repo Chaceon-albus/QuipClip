@@ -5,10 +5,8 @@ import type { McpStatusView } from "@/features/mcp/statusMonitor";
 import {
   MCP_ERROR_CODES,
   MCP_GRANTS,
-  NO_MCP_FOLDERS,
   NO_MCP_GRANTS,
   type McpErrorCode,
-  type McpFolders,
   type McpGrants,
 } from "@/features/mcp/types";
 import { createI18nInstance, en, zhCN } from "@/i18n";
@@ -65,13 +63,6 @@ const failed = (failedAction: AiAction) => ({
 const copyFailed = (copyFailure: AiCopyFailure) => ({
   ...INITIAL_AI_WINDOW_STATE,
   copyFailure,
-});
-/** The state after a start with each grant and these folders. */
-const blocked = (folders: Partial<McpFolders> = {}) => ({
-  ...INITIAL_AI_WINDOW_STATE,
-  choices: ALL_GRANTS,
-  folders: { ...NO_MCP_FOLDERS, ...folders },
-  isStartBlocked: true,
 });
 
 describe("presentAiStatus", () => {
@@ -161,23 +152,14 @@ describe("presentAiProblem", () => {
     expect(presentAiProblem(off(), copyFailed("clipboard"))).toBeNull();
   });
 
-  it("asks for one missing folder at a time, before an older error of Rust", () => {
-    const input = "/Users/a/In";
-    for (const view of [off(), off("stopped")]) {
-      expect(presentAiProblem(view, blocked())?.key).toBe(
-        "aiWindow.folders.input.missing",
-      );
-      expect(presentAiProblem(view, blocked({ input }))?.key).toBe(
-        "aiWindow.folders.output.missing",
-      );
-      // Rust refused a folder that the user chose.
-      expect(
-        presentAiProblem(view, blocked({ input, output: "/Users/a/Out" })),
-      ).toEqual({ key: "aiWindow.folders.unavailable" });
+  it("has no problem with a choice before the start, also with one that reaches files", () => {
+    for (const choices of [
+      ...MCP_GRANTS.map((grant) => ({ ...NO_MCP_GRANTS, [grant]: true })),
+      ALL_GRANTS,
+    ]) {
+      const state = { ...INITIAL_AI_WINDOW_STATE, choices };
+      expect(presentAiProblem(off(), state)).toBeNull();
     }
-    // The user did not press the switch yet, or a server runs.
-    expect(presentAiProblem(off(), { ...blocked(), isStartBlocked: false })).toBeNull();
-    expect(presentAiProblem(on(), blocked())).toBeNull();
   });
 
   it("does not ask for another try when no client can pair", () => {
@@ -420,20 +402,26 @@ This connection is read-only.`;
     }
   });
 
-  it("tells of the limit of the folders only for a grant that has one", async () => {
-    for (const [language, { aiWindow }] of [
-      ["en", en],
-      ["zh-CN", zhCN],
+  it("asks for absolute paths only for a grant that takes one", async () => {
+    for (const [language, { aiWindow }, parts] of [
+      ["en", en, ["absolute path", "ask me", "never replaces existing files"]],
+      ["zh-CN", zhCN, ["绝对路径", "先询问我", "不会替换已有文件"]],
     ] as const) {
       const promptOf = await prompter(language);
-      const { promptFolders } = aiWindow.pairing;
+      const { promptPaths } = aiWindow.pairing;
+      for (const part of parts) {
+        expect(promptPaths).toContain(part);
+      }
       for (const grant of MCP_GRANTS) {
         const prompt = promptOf({ ...NO_MCP_GRANTS, [grant]: true });
-        const hasFolder = ["files", "save", "render"].includes(grant);
-        expect(prompt.endsWith(`\n\n${promptFolders}`), grant).toBe(hasFolder);
+        const takesPath = ["files", "save", "render"].includes(grant);
+        expect(prompt.endsWith(`\n\n${promptPaths}`), grant).toBe(takesPath);
+        expect(prompt.includes(promptPaths), grant).toBe(takesPath);
       }
-      // The user chose the folders, so the path of QuipClip is the only one in the prompt.
+      expect(promptOf(NO_MCP_GRANTS)).not.toContain(promptPaths);
+      // The path of QuipClip is the only one in the prompt, and the text has no example of a path.
       expect(promptOf(ALL_GRANTS).match(/\/Users|\/Applications/g)).toHaveLength(1);
+      expect(promptPaths).not.toMatch(/[\\/]/);
     }
   });
 
@@ -462,12 +450,6 @@ describe("the messages of the AI window", () => {
         presentAiProblem(off(error), INITIAL_AI_WINDOW_STATE),
       ),
       presentAiProblem(off(), failed("enabling")),
-      presentAiProblem(off(), blocked()),
-      presentAiProblem(off(), blocked({ input: "/Users/a/In" })),
-      presentAiProblem(
-        off(),
-        blocked({ input: "/Users/a/In", output: "/Users/a/Out" }),
-      ),
       presentAiProblem(on(), failed("disabling")),
       presentAiProblem(on(), failed("rotating")),
       presentAiProblem(on(), copyFailed("clipboard")),

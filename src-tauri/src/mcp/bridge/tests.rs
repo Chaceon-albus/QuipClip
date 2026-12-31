@@ -672,7 +672,7 @@ fn a_call_for_files_or_jobs_and_its_answer_go_through_the_bridge_unchanged() {
         let id = id_of('1');
         let _stream = quipclip.connect(&mut client, &id).await;
         let files = json!({
-            "entries": [{ "path": "films/a b.mp4", "kind": "media" }],
+            "entries": [{ "path": "/films/a b.mp4", "kind": "media" }],
             "nextOffset": null,
         });
         let presets = json!({ "activePresetId": null, "presets": [] });
@@ -682,20 +682,20 @@ fn a_call_for_files_or_jobs_and_its_answer_go_through_the_bridge_unchanged() {
             })
         };
         let calls = [
-            ("list_files", json!({ "directory": "films" }), files),
+            ("list_files", json!({ "directory": "/films" }), files),
             (
                 "import_media",
-                json!({ "path": "films/a b.mp4" }),
+                json!({ "path": "/films/a b.mp4" }),
                 job("import_media", "running"),
             ),
             (
                 "open_project",
-                json!({ "path": "\u{7247}.qcproj" }),
+                json!({ "path": "C:\\films\\\u{7247}.qcproj" }),
                 job("open_project", "running"),
             ),
             (
                 "save_project",
-                json!({ "path": "new.qcproj" }),
+                json!({ "path": "/films/new.qcproj" }),
                 job("save_project", "running"),
             ),
             (
@@ -706,7 +706,7 @@ fn a_call_for_files_or_jobs_and_its_answer_go_through_the_bridge_unchanged() {
             ("list_export_presets", json!({}), presets),
             (
                 "start_export",
-                json!({ "path": "new.mp4", "scope": "all", "audioGainTenthsDb": -30 }),
+                json!({ "path": "/films/new.mp4", "scope": "all", "audioGainTenthsDb": -30 }),
                 job("start_export", "running"),
             ),
             (

@@ -25,7 +25,7 @@
 
 use crate::ffmpeg::export::fsinspect::names_open_file;
 use serde::Serialize;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -168,10 +168,14 @@ fn write_and_sync(mut file: &File, bytes: &[u8]) -> io::Result<()> {
 /// passed, and the file arrives at `0o666 & !umask`. Narrowing that case to `0o600` would make
 /// every newly exported video owner-only, which is a product decision this function does not own.
 fn create_temporary_file(path: &Path) -> io::Result<(PathBuf, File)> {
-    let directory = parent_directory(path);
     let file_name = path.file_name().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "missing destination file name")
     })?;
+    create_temporary_file_with_name(path, file_name)
+}
+
+fn create_temporary_file_with_name(path: &Path, file_name: &OsStr) -> io::Result<(PathBuf, File)> {
+    let directory = parent_directory(path);
     // Read once, above the loop: a retry changes neither the destination nor its mode.
     #[cfg(unix)]
     let destination_mode = destination_creation_mode(path);
@@ -267,8 +271,10 @@ pub fn reserve_temporary_path(destination: &Path) -> io::Result<PathBuf> {
 /// this file ([`TemporaryFileCleanup::check_own_file`]). The open file does not stop `ffmpeg`: it
 /// shares reading, writing and deletion on Windows, and Unix has no such lock.
 pub(crate) fn reserve_own_temporary_file(destination: &Path) -> io::Result<TemporaryFileCleanup> {
-    new_file_destination(destination)?;
-    let (path, file) = create_temporary_file(destination)?;
+    let destination = new_file_destination(destination)?;
+    // A new media or project name can use the entire component limit. Leave room for the process
+    // and sequence numbers even then, and keep the destination for the permission check.
+    let (path, file) = create_temporary_file_with_name(&destination, OsStr::new("quipclip"))?;
     let cleanup = TemporaryFileCleanup {
         path,
         armed: true,
@@ -879,7 +885,71 @@ pub fn replace_file_within(source: &Path, destination: &Path, _budget: Duration)
     fs::rename(source, destination)
 }
 
-/// The path of a new file at `path`, when the directory in `path` still is its own canonical path.
+/// Drive letter of a local-style Windows path, before the check for a mapped drive.
+pub(crate) fn local_drive(prefix: Prefix<'_>) -> Option<u8> {
+    match prefix {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter.to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
+/// True when the volume of `path` is a disk of this computer and not a share. The caller found no link
+/// at `path`, because this call follows one.
+#[cfg(target_os = "macos")]
+pub(crate) fn is_local_volume(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut information = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: The path is NUL-terminated and the buffer has the layout for this target.
+    if unsafe { libc::statfs(path.as_ptr(), information.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: A successful statfs initializes f_flags. Do not read the reserved fields.
+    let flags = unsafe { std::ptr::addr_of!((*information.as_ptr()).f_flags).read() };
+    flags & libc::MNT_LOCAL as u32 != 0
+}
+
+/// The same answer on Windows, from the drive letter alone. It opens no file, so it can come before the
+/// first read of a path.
+#[cfg(windows)]
+pub(crate) fn is_local_volume(path: &Path) -> bool {
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_CDROM: u32 = 5;
+    const DRIVE_RAMDISK: u32 = 6;
+
+    #[link(name = "Kernel32")]
+    extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let Some(letter) = local_drive(prefix.kind()) else {
+        return false;
+    };
+    let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: the pointer addresses a string with a final NUL that lives until the call returns.
+    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+    matches!(
+        kind,
+        DRIVE_REMOVABLE | DRIVE_FIXED | DRIVE_CDROM | DRIVE_RAMDISK
+    )
+}
+
+/// QuipClip ships on Windows and macOS only. Another system opens nothing until it has its own arm.
+#[cfg(not(any(target_os = "macos", windows)))]
+pub(crate) fn is_local_volume(_path: &Path) -> bool {
+    false
+}
+
+/// The path of a new file at `path`, if the directory is still canonical and on a local volume.
 ///
 /// A caller that must never replace a file got its directory from a check that made it canonical,
 /// and a job can wait long after that check. A symbolic link or a junction that took the place of a
@@ -890,15 +960,35 @@ pub fn replace_file_within(source: &Path, destination: &Path, _budget: Duration)
 /// The result has the directory that this call resolved, so a caller never resolves it a second time.
 /// The test and the use of the path are two steps: call this directly ahead of each use.
 pub(crate) fn new_file_destination(path: &Path) -> io::Result<PathBuf> {
+    new_file_destination_with(path, is_local_volume)
+}
+
+// Only MCP uses the create-only path. Recheck the volume before each reservation and publication,
+// because a drive or mount point can change while the request waits in the export queue.
+fn new_file_destination_with(path: &Path, local: impl Fn(&Path) -> bool) -> io::Result<PathBuf> {
     let file_name = path.file_name().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "missing destination file name")
     })?;
     let directory = parent_directory(path);
+    // A Windows drive letter can now map to a share. Check it before any file system lookup.
+    #[cfg(windows)]
+    if !local(directory) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the directory is not local",
+        ));
+    }
     let canonical = fs::canonicalize(directory)?;
     if !is_same_directory_text(directory, &canonical) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "the directory of the new file is a link or is not canonical",
+        ));
+    }
+    if !local(&canonical) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the directory is not local",
         ));
     }
     Ok(canonical.join(file_name))
@@ -909,8 +999,8 @@ pub(crate) fn new_file_destination(path: &Path) -> io::Result<PathBuf> {
 fn is_same_directory_text(path: &Path, canonical: &Path) -> bool {
     fn key(component: Component<'_>) -> Result<u8, Component<'_>> {
         if let Component::Prefix(prefix) = component {
-            if let Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) = prefix.kind() {
-                return Ok(letter.to_ascii_uppercase());
+            if let Some(letter) = local_drive(prefix.kind()) {
+                return Ok(letter);
             }
         }
         Err(component)
@@ -1017,7 +1107,7 @@ pub fn publish_new_file_within(
     budget: Duration,
     check: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
-    let source = absolute_path_without_following_file(source)?;
+    let source = new_file_destination(source)?;
     let mut waits = retry_waits(budget);
     loop {
         // Ahead of each attempt, because the directory and the source can change during a wait.
@@ -1531,6 +1621,30 @@ mod tests {
         drop(published);
         assert_eq!(fs::read(&destination).unwrap(), b"ffmpeg output");
         assert_eq!(entry_names(&directory.path), ["output.mp4"]);
+    }
+
+    #[test]
+    fn a_new_file_can_use_the_whole_component_limit() {
+        let directory = TestDirectory::new();
+        let path = directory.path.join(format!("{}.mp4", "a".repeat(251)));
+        write_new_bytes_atomically(&path, b"contents").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"contents");
+        assert_eq!(entry_names(&directory.path).len(), 1);
+    }
+
+    #[test]
+    fn a_new_file_refuses_a_directory_that_now_names_a_remote_volume() {
+        let directory = TestDirectory::new();
+        let path = directory.path.join("queued.mp4");
+        assert_eq!(new_file_destination(&path).unwrap(), path);
+        // The path stays canonical even when a network share takes the place of the local volume.
+        let error = new_file_destination_with(&path, |parent| {
+            assert_eq!(parent, directory.path);
+            false
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(entry_names(&directory.path).is_empty());
     }
 
     #[test]

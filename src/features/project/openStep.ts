@@ -324,8 +324,6 @@ export type RestoreEntry = Pick<AutosaveEntrySummary, "id" | "file" | "proposedP
 
 /** The parts of an open for an MCP client (ADR 121). */
 export interface ClientOpen {
-  /** The folder that must hold each source. The import of a source tests it again. */
-  readonly inputRoot: string;
   /**
    * Reads the project file, in place of `loadProject` of the step. The step checks only the
    * candidates of this answer, and never the `path` that the document has. Each candidate must be a
@@ -403,17 +401,17 @@ export interface ProjectOpenDependencies {
    */
   readonly staleExportOpenStep: () => void;
   readonly loadProject?: (path: string) => Promise<LoadProjectResult>;
-  /** Imports one source. It gets `inputRoot` only in an open for a client. */
+  /** Imports one source. It gets `mcp`, as true, only in an open for a client (ADR 122). */
   readonly importMedia?: (
     path: string,
     expected: ExpectedRevision,
-    inputRoot?: string,
+    mcp?: boolean,
   ) => Promise<ImportMediaResult>;
-  /** Reads the revision of one source. It gets `inputRoot` only in an open for a client. */
+  /** Reads the revision of one source. It gets `mcp`, as true, only in an open for a client. */
   readonly readSourceRevision?: (
     path: string,
     expected: ExpectedRevision,
-    inputRoot?: string,
+    mcp?: boolean,
   ) => Promise<MediaSourceRevisionDescriptor>;
   readonly timeline?: TimelineStore;
   readonly media?: MediaStore;
@@ -807,16 +805,16 @@ export function createProjectOpenStep(
   const loadProject = dependencies.loadProject ?? ((path) => loadProjectCommand(path));
   const importMedia =
     dependencies.importMedia ??
-    ((path: string, expected: ExpectedRevision, inputRoot?: string) =>
-      inputRoot === undefined
-        ? importMediaCommand(path, expected)
-        : importMediaCommand(path, expected, { inputRoot }));
+    ((path: string, expected: ExpectedRevision, mcp?: boolean) =>
+      mcp === true
+        ? importMediaCommand(path, expected, { mcp })
+        : importMediaCommand(path, expected));
   const readSourceRevision =
     dependencies.readSourceRevision ??
-    ((path: string, expected: ExpectedRevision, inputRoot?: string) =>
-      inputRoot === undefined
-        ? readSourceRevisionCommand(path, expected)
-        : readSourceRevisionCommand(path, expected, { inputRoot }));
+    ((path: string, expected: ExpectedRevision, mcp?: boolean) =>
+      mcp === true
+        ? readSourceRevisionCommand(path, expected, { mcp })
+        : readSourceRevisionCommand(path, expected));
   const autosave = dependencies.autosave;
   const workToLose =
     dependencies.workToLose ??
@@ -893,7 +891,7 @@ export function createProjectOpenStep(
     try {
       imported = await (client === null
         ? importMedia(path, expectedOf(entry))
-        : importMedia(path, expectedOf(entry), client.inputRoot));
+        : importMedia(path, expectedOf(entry), true));
     } catch (error) {
       return failureOfError(error);
     }
@@ -984,10 +982,11 @@ export function createProjectOpenStep(
       let revision: MediaSourceRevisionDescriptor;
       try {
         const expected = expectedOf(row.entry);
-        // A link can take the place of the file after its import, so the folder is checked again.
+        // A link can take the place of the file after its import, so the backend applies the rules for
+        // a client again.
         revision = await (current.client === null
           ? readSourceRevision(found.media.path, expected)
-          : readSourceRevision(found.media.path, expected, current.client.inputRoot));
+          : readSourceRevision(found.media.path, expected, true));
       } catch (error) {
         if (!alive(current)) {
           return false;
@@ -1709,7 +1708,7 @@ export function createProjectOpenStep(
       const outcome = await run({
         kind: "file",
         path,
-        // The restore of an entry reads files that the client gave no access to.
+        // A client opens only the file that it named, and never the autosave of a project.
         expected: options.client === undefined ? (options.expected ?? null) : null,
         holds: options.holds ?? null,
         client: options.client ?? null,

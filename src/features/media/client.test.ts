@@ -117,29 +117,30 @@ describe("Media Import Client", () => {
     expect(result.path).toBe("/Users/test/Videos/clip.mp4");
   });
 
-  it("sends the input folder of an MCP client, also with an expected revision (ADR 121)", async () => {
+  it("marks only a file of an MCP client, also with an expected revision (ADR 122)", async () => {
+    const path = "/in/a.mp4";
+    const expected = { size: 1, mtime: 2 };
     const mockInvoke = vi.fn().mockResolvedValue(createValidImportResult());
-    const options = { invoke: mockInvoke, inputRoot: "/in" };
+    const options = { invoke: mockInvoke, mcp: true };
 
-    await importMedia("/in/a.mp4", undefined, options);
-    await importMedia("/in/a.mp4", { size: 1, mtime: 2 }, options);
+    await importMedia(path, undefined, options);
+    await importMedia(path, expected, options);
+    await importMedia(path, expected, { invoke: mockInvoke, mcp: false });
 
-    expect(mockInvoke.mock.calls).toEqual([
-      ["import_media", { path: "/in/a.mp4", inputRoot: "/in" }],
-      [
-        "import_media",
-        { path: "/in/a.mp4", expected: { size: 1, mtime: 2 }, inputRoot: "/in" },
-      ],
+    // `toStrictEqual` also finds a key with the value `undefined`.
+    expect(mockInvoke.mock.calls).toStrictEqual([
+      ["import_media", { path, mcp: true }],
+      ["import_media", { path, expected, mcp: true }],
+      ["import_media", { path, expected }],
     ]);
 
     mockInvoke.mockReset();
-    mockInvoke.mockResolvedValue({ path: "/in/a.mp4", size: 1, mtime: 2 });
-    await readSourceRevision("/in/a.mp4", { size: 1, mtime: 2 }, options);
-    expect(mockInvoke.mock.calls).toEqual([
-      [
-        "read_source_revision",
-        { path: "/in/a.mp4", expected: { size: 1, mtime: 2 }, inputRoot: "/in" },
-      ],
+    mockInvoke.mockResolvedValue({ path, size: 1, mtime: 2 });
+    await readSourceRevision(path, expected, options);
+    await readSourceRevision(path, expected, { invoke: mockInvoke });
+    expect(mockInvoke.mock.calls).toStrictEqual([
+      ["read_source_revision", { path, expected, mcp: true }],
+      ["read_source_revision", { path, expected }],
     ]);
   });
 

@@ -6,7 +6,6 @@ import { MCP_PAIRING_OFF, type McpPairingState } from "@/features/mcp/pairingMon
 import type { McpStatusView } from "@/features/mcp/statusMonitor";
 import {
   MCP_GRANTS,
-  NO_MCP_FOLDERS,
   NO_MCP_GRANTS,
   type McpGrant,
   type McpGrants,
@@ -46,7 +45,6 @@ const actions = {
   setEnabled: () => Promise.resolve(),
   setAccessMode: () => {},
   setGrant: () => {},
-  chooseFolder: () => Promise.resolve(),
   rotateToken: () => Promise.resolve(),
   copy: () => Promise.resolve(),
   copyPrompt: () => Promise.resolve(),
@@ -1174,13 +1172,18 @@ describe("the access of the AI tools", () => {
           export: ["Only you can choose", "destination", "start the export"],
           files: [
             "import",
-            "input folder and its subfolders",
-            "all their source files",
+            "anywhere on this computer",
+            "no folder limit",
+            "names and absolute paths they list to an AI provider",
             "All clients keep their access",
             "what any client opens",
             "never replaced",
           ],
-          save: ["new file", "output folder", "locations of the source files"],
+          save: [
+            "new file",
+            "any folder on this computer",
+            "locations of the source files",
+          ],
           recognize: [
             "on this computer",
             "whole source file",
@@ -1194,7 +1197,7 @@ describe("the access of the AI tools", () => {
             "settings",
             "cancel",
             "new files",
-            "output folder",
+            "any folder on this computer",
             "without you",
             "can contain pictures and sound",
             `“${en.aiWindow.access.grants.media.label}” is off`,
@@ -1212,13 +1215,14 @@ describe("the access of the AI tools", () => {
           export: ["由您选择", "保存位置", "由您开始导出"],
           files: [
             "导入",
-            "输入文件夹及其子文件夹",
-            "所有源文件",
+            "本机任意文件夹",
+            "不限于特定文件夹",
+            "列出的名称和绝对路径发给 AI 服务提供商",
             "所有客户端的访问权限保持有效",
             "任一客户端打开的内容",
             "不会替换未保存的项目",
           ],
-          save: ["新文件", "输出文件夹", "源文件在本机的位置"],
+          save: ["新文件", "本机任意文件夹", "源文件在本机的位置"],
           recognize: [
             "本机",
             "整个源文件",
@@ -1232,7 +1236,7 @@ describe("the access of the AI tools", () => {
             "导出设置",
             "取消",
             "新文件",
-            "输出文件夹",
+            "本机任意文件夹",
             "无需您操作",
             `即使未允许“${zhCN.aiWindow.access.grants.media.label}”`,
             "可能包含画面和声音",
@@ -1282,10 +1286,11 @@ describe("the access of the AI tools", () => {
           ],
           assist: ["export dialog", "only you can choose the destination and start"],
           full: [
+            "absolute paths they list to an AI provider",
             "Without your confirmation",
-            "browse and open files in the input folder",
+            "browse folders and open media and projects anywhere on this computer",
             "read your export presets",
-            "save projects and exports in the output folder",
+            "save new projects and exports in any folder",
             "Every client can read what any client opens",
             "Saved projects contain the local paths of the source files",
           ],
@@ -1305,10 +1310,11 @@ describe("the access of the AI tools", () => {
           ],
           assist: ["导出对话框", "由您选择保存位置并开始导出"],
           full: [
+            "列出的绝对路径发给 AI 服务提供商",
             "无需您确认",
-            "浏览并打开输入文件夹中的媒体和项目",
+            "浏览本机任意文件夹并打开其中的媒体和项目",
             "读取导出预设",
-            "在输出文件夹中保存项目和导出文件",
+            "在任意文件夹中新建项目文件和导出文件",
             "所有客户端都能读取任一客户端打开的内容",
             "项目文件包含源文件的本机路径",
           ],
@@ -1329,63 +1335,38 @@ describe("the access of the AI tools", () => {
   });
 });
 
-describe("the folders of the access", () => {
-  const FOLDERS = { input: "/Users/a/My  Clips", output: "/Users/a/Out" };
+describe("the access to files", () => {
   const FILES = { ...NO_MCP_GRANTS, files: true };
-  const RENDER = { ...NO_MCP_GRANTS, render: true };
   const BOTH = { ...NO_MCP_GRANTS, files: true, render: true };
 
-  /** The tag of the button of each folder, with the texts that name it and the text that describes it. */
-  const foldersOf = (markup: string) =>
-    [...markup.matchAll(/<button[^>]*aria-labelledby="([^"]*)"[^>]*>/g)].map(
-      ([tag, ids]) => ({
-        tag,
-        name: contentsOf(markup, ids),
-        path: describedBy(markup, tag),
-      }),
-    );
-
-  it("asks only for the folders that a choice needs, and shows the complete path", () => {
-    const { choose, input, none, output } = en.aiWindow.folders;
-    const cases: readonly (readonly [McpGrants, readonly string[]])[] = [
-      [AI_ACCESS_PRESETS.readOnly, []],
-      [AI_ACCESS_PRESETS.assist, []],
-      [AI_ACCESS_PRESETS.full, [input.label, output.label]],
-      [{ ...NO_MCP_GRANTS, recognize: true, export: true }, []],
-      [FILES, [input.label]],
-      [{ ...RENDER, save: true }, [output.label]],
-      [BOTH, [input.label, output.label]],
+  it("asks for no folder in any mode, in both languages", async () => {
+    const changes: Partial<AiWindowState>[] = [
+      ...Object.values(AI_ACCESS_PRESETS).map((choices) => ({ choices })),
+      { choices: ALL_GRANTS, isCustom: true },
+      ...MCP_GRANTS.map((grant) => ({
+        choices: { ...NO_MCP_GRANTS, [grant]: true },
+        isCustom: true,
+      })),
     ];
-    for (const [choices, names] of cases) {
-      const rows = foldersOf(render(OFF, { choices }));
-      expect(rows.map(({ name }) => name)).toEqual(names.map((name) => [choose, name]));
-      expect(rows.map(({ path }) => path)).toEqual(names.map(() => [none]));
-    }
-
-    const markup = render(OFF, { choices: BOTH, folders: FOLDERS });
-    expect(foldersOf(markup).map(({ path }) => path)).toEqual([
-      [FOLDERS.input],
-      [FOLDERS.output],
-    ]);
-    // A long path wraps, and no part of it is cut.
-    const path = /<p[^>]*>\/Users\/a\/Out<\/p>/.exec(markup)?.[0];
-    expect(path).toContain("min-w-0");
-    expect(path).toContain("wrap-break-word");
-    expect(path).not.toContain("truncate");
-    // The folder of a choice that is off does not show.
-    expect(render(OFF, { choices: FILES, folders: FOLDERS })).not.toContain(
-      FOLDERS.output,
-    );
-    // The folders of an older mode do not show, and the switch does not name them.
-    const { assist, readOnly } = AI_ACCESS_PRESETS;
-    for (const choices of [readOnly, assist]) {
-      const other = render(OFF, { choices, folders: FOLDERS });
-      expect(other).not.toContain(FOLDERS.input);
-      expect(other).not.toContain(FOLDERS.output);
+    const buttonsOf = (markup: string) => markup.match(/<button/g)?.length;
+    for (const [language, catalog, folderText] of [
+      ["zh-CN", zhCN, /输入文件夹|输出文件夹|选择文件夹/],
+      ["en", en, /input folder|output folder|choose folder/i],
+    ] as const) {
+      await showLanguage(language);
+      expect(catalog.aiWindow).not.toHaveProperty("folders");
+      expect(JSON.stringify(catalog.aiWindow)).not.toMatch(folderText);
+      const buttons = buttonsOf(render(OFF));
+      for (const change of changes) {
+        const markup = render(OFF, change);
+        // No choice adds a button or a problem, so the user can start the server at once.
+        expect(buttonsOf(markup)).toBe(buttons);
+        expect(markup).not.toContain('role="alert"');
+      }
     }
   });
 
-  it("stay beside the full mode after a start that Rust refused", () => {
+  it("stays in the full mode after a start that Rust refused", () => {
     const refused: McpStatusView = {
       phase: "ready",
       status: {
@@ -1396,66 +1377,22 @@ describe("the folders of the access", () => {
         error: "projectUnavailable",
       },
     };
-    const markup = render(refused, {
-      choices: ALL_GRANTS,
-      folders: FOLDERS,
-      failedAction: "enabling",
-    });
+    const markup = render(refused, { choices: ALL_GRANTS, failedAction: "enabling" });
     expect(modeRadiosOf(markup).map(isChecked)).toEqual([false, false, true, false]);
-    expect(foldersOf(markup).map(({ path }) => path)).toEqual([
-      [FOLDERS.input],
-      [FOLDERS.output],
-    ]);
+    expect(markup).toContain(en.aiWindow.error.projectUnavailable);
   });
 
-  it("have an alert when a start has no folder, which hides the text of an older error", async () => {
-    const detail = "Address already in use (os error 48)";
-    const failed: McpStatusView = {
-      phase: "ready",
-      status: {
-        revision: 3,
-        running: false,
-        url: null,
-        busy: false,
-        error: "startFailed",
-        detail,
-      },
-    };
-    for (const [language, catalog] of [
-      ["zh-CN", zhCN],
-      ["en", en],
-    ] as const) {
-      await showLanguage(language);
-      const { input, output } = catalog.aiWindow.folders;
-      for (const [folders, missing] of [
-        [NO_MCP_FOLDERS, input.missing],
-        [{ ...FOLDERS, output: null }, output.missing],
-      ] as const) {
-        const markup = render(failed, { choices: BOTH, folders, isStartBlocked: true });
-        expect(foldersOf(markup)).toHaveLength(2);
-        expect(markup.match(/role="alert"/g)).toHaveLength(1);
-        expect(markup).toContain(missing);
-        expect(markup).not.toContain(detail);
-      }
-    }
-  });
-
-  it("are named with each choice and limit at the switch of the server", () => {
-    const { access, folders } = en.aiWindow;
-    const { grants, modes, note, scope } = access;
+  it("is named with each choice and limit at the switch of the server", () => {
+    const { grants, modes, note, scope } = en.aiWindow.access;
     const consentOf = (change: Partial<AiWindowState>) => {
       const markup = render(OFF, change);
       return describedBy(markup, switchOf(markup)).slice(2);
     };
     // The text of the preset stands for its grants.
-    expect(consentOf({ choices: ALL_GRANTS, folders: FOLDERS })).toEqual([
+    expect(consentOf({ choices: ALL_GRANTS })).toEqual([
       modes.full.label,
       modes.full.detail,
       scope,
-      folders.input.label,
-      FOLDERS.input,
-      folders.output.label,
-      FOLDERS.output,
       note,
     ]);
     const customOf = (choices: McpGrants) => [
@@ -1463,27 +1400,20 @@ describe("the folders of the access", () => {
       customDetailOf(choices),
       scope,
     ];
-    expect(consentOf({ choices: BOTH, folders: FOLDERS })).toEqual([
+    expect(consentOf({ choices: BOTH })).toEqual([
       ...customOf(BOTH),
       grants.files.label,
       grants.files.detail,
       grants.render.label,
       grants.render.detail,
-      folders.input.label,
-      FOLDERS.input,
-      folders.output.label,
-      FOLDERS.output,
       note,
     ]);
     expect(consentOf({ choices: FILES })).toEqual([
       ...customOf(FILES),
       grants.files.label,
       grants.files.detail,
-      folders.input.label,
-      folders.none,
       note,
     ]);
-    // Recognition needs no folder.
     const recognize = { ...NO_MCP_GRANTS, recognize: true };
     expect(consentOf({ choices: recognize })).toEqual([
       ...customOf(recognize),
@@ -1491,35 +1421,6 @@ describe("the folders of the access", () => {
       grants.recognize.detail,
       note,
     ]);
-  });
-
-  it("locks both buttons while a dialog is open and during the start, and keeps their focus", () => {
-    for (const [change, busy] of [
-      [{ choosingFolder: "input" }, ["true", "false"]],
-      [{ action: "enabling" }, ["false", "false"]],
-    ] as const) {
-      const rows = foldersOf(
-        render(OFF, { choices: BOTH, folders: FOLDERS, ...change }),
-      );
-      expect(rows).toHaveLength(2);
-      for (const [index, { tag }] of rows.entries()) {
-        expect(tag).toContain('aria-disabled="true"');
-        expect(tag).not.toContain(' disabled=""');
-        expect(tag).toContain(`aria-busy="${busy[index] ?? ""}"`);
-      }
-    }
-    const free = foldersOf(render(OFF, { choices: BOTH }));
-    expect(free.some(({ tag }) => tag.includes('aria-disabled="true"'))).toBe(false);
-  });
-
-  it("says that the dialog did not open, beside its folder", () => {
-    const { failed } = en.aiWindow.folders;
-    const markup = render(OFF, { choices: BOTH, folderFailure: "output" });
-    expect(markup.split(failed)).toHaveLength(2);
-    expect(markup.indexOf(failed)).toBeGreaterThan(
-      markup.indexOf(`>${en.aiWindow.folders.output.label}<`),
-    );
-    expect(render(OFF, { choices: BOTH })).not.toContain(failed);
   });
 });
 

@@ -2,10 +2,11 @@
  * The file operations of an MCP client in the main window (ADR 121): the import of one file, the open of
  * a project file, and the save of the project to a new file.
  *
- * Rust checked each path before the request came here. The operations use the import line, the open step
- * and the save step of the page, with their guards. No user answers for the client, so an operation asks
- * nothing. It stops with a code when the user would have to decide, and its failure shows no error in the
- * editor.
+ * The client can name a local file in any folder (ADR 122). Rust checked each path before the request came
+ * here, and it checks each file that an import or an open reads again. The operations use the import line,
+ * the open step and the save step of the page, with their guards. No user answers for the client, so an
+ * operation asks nothing. It stops with a code when the user would have to decide, and its failure shows no
+ * error in the editor.
  *
  * Each operation resolves with null after a success, or with a code that holds no path and no message.
  */
@@ -20,7 +21,6 @@ import type { OpenProjectError, OpenProjectResult } from "@/features/project/ope
 import { directoryOfPath, hasProjectExtension } from "@/features/project/paths";
 import { projectSaveStep } from "@/features/project/saveAction";
 import type { ProjectSaveError, ProjectSaveStep } from "@/features/project/saveStep";
-import type { LoadProjectResult } from "@/features/project/types";
 import { importClips } from "@/features/sequence/importClips";
 import { isExportOpenStepWaiting } from "./exportFlowController";
 import { isMcpActionBlocked } from "./mcpActionsPage";
@@ -40,22 +40,14 @@ export interface McpFilesDependencies {
   };
   readonly importClips: typeof importClips;
   readonly saveStep: Pick<ProjectSaveStep, "saveNew">;
-  /** Reads a project file, with the candidates of its sources only in `inputRoot`. */
-  readonly loadProject: (path: string, inputRoot: string) => Promise<LoadProjectResult>;
+  readonly loadProject: typeof loadProject;
 }
 
 export interface McpFiles {
   /** Imports the file at `path` as a clip at the end of the sequence. */
   readonly importMcpMedia: (path: string, task: WorkflowTask) => Promise<string | null>;
-  /**
-   * Opens the project file at `path` in place of the project, when that loses no work and each source is
-   * in `inputRoot`.
-   */
-  readonly openMcpProject: (
-    path: string,
-    inputRoot: string,
-    task: WorkflowTask,
-  ) => Promise<string | null>;
+  /** Opens the project file at `path` in place of the project, when that loses no work. */
+  readonly openMcpProject: (path: string, task: WorkflowTask) => Promise<string | null>;
   /** Saves the project to a new file at `path`, as Save As does. */
   readonly saveMcpProject: (path: string, task: WorkflowTask) => Promise<string | null>;
 }
@@ -147,10 +139,8 @@ export function createMcpFiles({
       if (hasProjectExtension(path)) {
         return "unsupportedFile";
       }
-      // Rust gave the canonical path of a file in the input folder. Its directory is the limit of the
-      // import, so a link that takes the place of the file or of a folder above it leads nowhere.
-      const inputRoot = directoryOfPath(path);
-      if (inputRoot === null) {
+      // Rust gives an absolute path, so a name alone names no file.
+      if (directoryOfPath(path) === null) {
         return "invalidPath";
       }
       const failure: { code: string | null } = { code: null };
@@ -161,7 +151,6 @@ export function createMcpFiles({
       });
       const running = runImport([path], null, {
         client: {
-          inputRoot,
           admits: () => {
             // A quit, an open or Clear Timeline can start while the file imports.
             failure.code ??= obstacleOf(task) ?? (guard.canOpen() ? null : "busy");
@@ -185,7 +174,7 @@ export function createMcpFiles({
       return end.code;
     },
 
-    openMcpProject: async (path, inputRoot, task) => {
+    openMcpProject: async (path, task) => {
       const obstacle = startObstacleOf(task);
       if (obstacle !== null) {
         return obstacle;
@@ -202,8 +191,7 @@ export function createMcpFiles({
         const result = await guard.requestOpenProject(path, {
           holds: () => obstacleOf(task) === null,
           client: {
-            inputRoot,
-            loadProject: (file) => readProject(file, inputRoot),
+            loadProject: (file) => readProject(file, { mcp: true }),
             isBusy: blocksOpen,
             commit: (change) => task.keepProject(change),
           },
@@ -252,5 +240,5 @@ export const { importMcpMedia, openMcpProject, saveMcpProject }: McpFiles =
     guard: quitGuard,
     importClips,
     saveStep: projectSaveStep,
-    loadProject: (path, inputRoot) => loadProject(path, { inputRoot }),
+    loadProject,
   });

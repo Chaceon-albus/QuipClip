@@ -15,7 +15,7 @@ export const mcpWorkflowRunners: McpWorkflowRunners = {
   isBlocked: isMcpActionBlocked,
   listExportPresets: () => listMcpExportPresets(),
   importMedia: (path, task) => importMcpMedia(path, task),
-  openProject: (path, inputRoot, task) => openMcpProject(path, inputRoot, task),
+  openProject: (path, task) => openMcpProject(path, task),
   saveProject: (path, task) => saveMcpProject(path, task),
   transcribe: (clipId, task) => runMcpTranscription(clipId, task),
   exportProject: (options, task) => runMcpExport(options, task),

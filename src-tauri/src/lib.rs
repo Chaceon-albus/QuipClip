@@ -457,7 +457,6 @@ pub fn run() {
             commands::ai_window::close_ai_window,
             commands::mcp::read_mcp_status,
             commands::mcp::set_mcp_enabled,
-            commands::mcp::choose_mcp_folder,
             commands::mcp::rotate_mcp_token,
             commands::mcp::read_mcp_token,
             commands::mcp::read_mcp_pairing,
@@ -1658,14 +1657,13 @@ mod tests {
         "close_subtitles_window",
     ];
 
-    /// The commands that the page of the AI window calls: the status, the switch, the folders (ADR
-    /// 121) and the token of the MCP service, the code and the clients of its pairing, the program
-    /// that a client starts to pair, its own height (ADR 120), and its own close. Only this window
-    /// can give a program access to QuipClip.
+    /// The commands that the page of the AI window calls: the status, the switch and the token of the
+    /// MCP service, the code and the clients of its pairing, the program that a client starts to
+    /// pair, its own height (ADR 120), and its own close. Only this window can give a program access
+    /// to QuipClip.
     const AI_WINDOW_COMMANDS: &[&str] = &[
         "read_mcp_status",
         "set_mcp_enabled",
-        "choose_mcp_folder",
         "rotate_mcp_token",
         "read_mcp_token",
         "read_mcp_pairing",
@@ -1869,8 +1867,7 @@ mod tests {
         // The listeners, the localized title, the theme of the system title bar, the show and the
         // focus after the first render, and its commands. It holds no `core:default`, no destroy
         // and no emit, for the reasons of the Settings window. It holds no permission of the dialog
-        // plugin either: `open` of the plugin would add each folder of ADR 121 to the asset scope,
-        // against ADR 003, so Rust opens that dialog (`choose_mcp_folder`).
+        // plugin either, because the page chooses no file and no folder (ADR 122).
         let mut expected: Vec<String> = [
             "core:event:allow-listen",
             "core:event:allow-unlisten",

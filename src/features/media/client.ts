@@ -24,25 +24,25 @@ export interface ImportMediaClientOptions {
 /** Options of `importMedia` and `readSourceRevision`. */
 export interface ImportMediaOptions extends ImportMediaClientOptions {
   /**
-   * The folder that an MCP client can read (ADR 121). The backend then refuses a file outside this
-   * folder, before it reads the file and before the grant.
+   * True for a file that an MCP client named, directly or through a project (ADR 122). The backend
+   * then checks the path by the rules for a client, before it reads the file and before the grant.
    */
-  inputRoot?: string;
+  mcp?: boolean;
 }
 
 /**
  * The arguments of `import_media` and `read_source_revision`. The key `expected` is absent when
  * the caller expects no revision, so the backend receives `{ path }` as before ADR 072. The key
- * `inputRoot` is absent when the caller has no input folder.
+ * `mcp` is absent for a file of the user.
  */
 function revisionArguments(
   path: string,
   expected: ExpectedRevision | undefined,
-  inputRoot: string | undefined,
+  mcp: boolean | undefined,
 ): Record<string, unknown> {
   const args: Record<string, unknown> = { path };
-  if (inputRoot !== undefined) {
-    args.inputRoot = inputRoot;
+  if (mcp === true) {
+    args.mcp = true;
   }
   if (expected === undefined) {
     return args;
@@ -60,14 +60,14 @@ function revisionArguments(
 
 /**
  * Invokes the backend `import_media` command with arguments `{ path }`, or `{ path, expected }`
- * when the caller expects a revision (ADR 072), and `inputRoot` when the options have it.
+ * when the caller expects a revision (ADR 072), and `mcp` when the options set it.
  *
  * Validates the response structure on success and normalizes any rejection into an `ImportMediaError`.
  *
  * @param path Canonical absolute file path to import.
  * @param expected The revision that the file must be, or undefined for any revision. A file
  *   that does not hold it fails with `revisionMismatch`, before the probe and before the grant.
- * @param options Optional client configuration containing custom invoke and the input folder.
+ * @param options Optional client configuration containing custom invoke and `mcp`.
  * @returns The validated ImportMediaResult.
  * @throws ImportMediaError if the backend rejects or returns malformed data.
  */
@@ -80,7 +80,7 @@ export async function importMedia(
   try {
     const rawResult = await invoke<unknown>(
       BACKEND_COMMANDS.IMPORT_MEDIA,
-      revisionArguments(path, expected, options.inputRoot),
+      revisionArguments(path, expected, options.mcp),
     );
     return validateImportMediaResult(rawResult);
   } catch (error) {
@@ -90,8 +90,8 @@ export async function importMedia(
 
 /**
  * Invokes the backend `read_source_revision` command with arguments `{ path }`, or
- * `{ path, expected }` when the caller expects a revision (ADR 072), and `inputRoot` when the
- * options have it.
+ * `{ path, expected }` when the caller expects a revision (ADR 072), and `mcp` when the options
+ * set it.
  *
  * A stat, and nothing more: the backend runs no `ffprobe` and grants no asset scope, so this
  * costs a metadata read and answers the three facts a revision comparison needs. With
@@ -100,7 +100,7 @@ export async function importMedia(
  *
  * @param path Canonical absolute file path to stat.
  * @param expected The revision that the file must be, or undefined for any revision.
- * @param options Optional client configuration containing custom invoke and the input folder.
+ * @param options Optional client configuration containing custom invoke and `mcp`.
  * @returns The validated revision descriptor of the file on disk.
  * @throws ImportMediaError if the backend rejects or returns malformed data.
  */
@@ -113,7 +113,7 @@ export async function readSourceRevision(
   try {
     const rawResult = await invoke<unknown>(
       BACKEND_COMMANDS.READ_SOURCE_REVISION,
-      revisionArguments(path, expected, options.inputRoot),
+      revisionArguments(path, expected, options.mcp),
     );
     return validateSourceRevision(rawResult);
   } catch (error) {

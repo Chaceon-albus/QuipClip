@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MCP_GRANTS, mcpFoldersFor, NO_MCP_GRANTS } from "@/features/mcp/types";
+import { MCP_GRANTS, NO_MCP_GRANTS, takesMcpPaths } from "@/features/mcp/types";
 import {
   accessModeOf,
   AI_ACCESS_GROUPS,
@@ -21,10 +21,10 @@ describe("the access modes", () => {
     ]);
   });
 
-  it("need folders only for the full workflow", () => {
-    expect(mcpFoldersFor(AI_ACCESS_PRESETS.readOnly)).toEqual([]);
-    expect(mcpFoldersFor(AI_ACCESS_PRESETS.assist)).toEqual([]);
-    expect(mcpFoldersFor(AI_ACCESS_PRESETS.full)).toEqual(["input", "output"]);
+  it("reach the files of the computer only in the full workflow", () => {
+    expect(takesMcpPaths(AI_ACCESS_PRESETS.readOnly)).toBe(false);
+    expect(takesMcpPaths(AI_ACCESS_PRESETS.assist)).toBe(false);
+    expect(takesMcpPaths(AI_ACCESS_PRESETS.full)).toBe(true);
   });
 
   it("replace each older choice, and never add to it", () => {

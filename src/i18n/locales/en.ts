@@ -2420,8 +2420,8 @@ export const en = {
       // is below the row and tells what the selected mode allows and its risk. Keep it short, because the
       // window is small. `readOnly.detail` names the main data, and `warning.privacy` at the end of the
       // window names all of it. `assist` allows `media`, `control`,
-      // `edit`, `export` and `recognize` of `grants`, and `full` allows all of them. The folders of
-      // `full` show below its detail, and `note` follows. `custom` shows a checkbox for each of `grants`.
+      // `edit`, `export` and `recognize` of `grants`, and `full` allows all of them. `note` shows below
+      // the detail of both. `custom` shows a checkbox for each of `grants`.
       modes: {
         readOnly: {
           label: "Read only",
@@ -2436,7 +2436,7 @@ export const en = {
         full: {
           label: "Full workflow",
           detail:
-            "AI tools can read pictures and audio from entire source files, even unmarked parts, and send them to an AI provider. They can control playback, edit segments, and recognize speech in entire files on this computer. Without your confirmation, they can browse and open files in the input folder, read your export presets, and save projects and exports in the output folder. Every client can read what any client opens. Saved projects contain the local paths of the source files.",
+            "AI tools can read pictures and audio from entire source files, even unmarked parts. They can send this data and the absolute paths they list to an AI provider. They can control playback, edit segments, and recognize speech in entire files on this computer. Without your confirmation, they can browse folders and open media and projects anywhere on this computer, read your export presets, and save new projects and exports in any folder. Every client can read what any client opens. Saved projects contain the local paths of the source files.",
         },
         // The first checkboxes of `custom` are those of the mode before it, so all of them can be on.
         // {{selected}} is the number of `grants` that are on, from 0, and {{total}} is the number of all
@@ -2482,18 +2482,18 @@ export const en = {
           detail:
             "Open the dialog for all or selected segments. Only you can choose the settings and destination and start the export in this dialog.",
         },
-        // The input and the output folder are in `folders` below. The access of each client goes on in a
-        // project that one of them opens. It ends when the user opens a project, as `warning.privacy`
-        // says.
+        // The client gives the path of each file, so no folder limits `files`, `save` and `render`. The
+        // access of each client goes on in a project that one of them opens. It ends when the user opens
+        // a project, as `warning.privacy` says.
         files: {
           label: "Open files and projects",
           detail:
-            "List and import media in the input folder and its subfolders. Open projects there, if all their source files are there too. All clients keep their access and can read what any client opens. Unsaved work is never replaced.",
+            "Browse folders, import media and open projects anywhere on this computer, with no folder limit. Clients can send the names and absolute paths they list to an AI provider. All clients keep their access and can read what any client opens. Unsaved work is never replaced.",
         },
         save: {
           label: "Save projects",
           detail:
-            "Save the current project as a new file in the output folder. The file contains the locations of the source files on this computer.",
+            "Save the current project as a new file in any folder on this computer. The file contains the locations of the source files.",
         },
         // The recognition runs on this computer and makes subtitles. It reads the whole source file of
         // the clip, and the clients can read each subtitle, also outside the marked segments.
@@ -2507,7 +2507,7 @@ export const en = {
         render: {
           label: "Run exports",
           detail:
-            "List your export presets, choose settings, start and cancel exports, and save new files in the output folder without your confirmation. The files can contain pictures and sound even if “Read pictures and audio” is off.",
+            "List your export presets, choose settings, start and cancel exports, and save new files in any folder on this computer without your confirmation. The files can contain pictures and sound even if “Read pictures and audio” is off.",
         },
       },
       // The last line of the choice, while the access has one of `files`, `save`, `recognize` and
@@ -2519,31 +2519,6 @@ export const en = {
       project: "Read the project",
       // Below that list.
       change: "To change this access, turn off the server first.",
-    },
-    // The folders that limit the access to files. A row shows below the mode of `access` while its access
-    // needs the folder: `label`, then the path or `none`, then the button `choose`, which opens
-    // the folder dialog of the system. `dialog` is the title of that dialog. `missing` shows at the top
-    // of the window after the user tried to start the server with no folder. `unavailable` shows there
-    // when QuipClip could not use a folder with a path, for example because the folder was deleted.
-    // `failed` is below the row.
-    folders: {
-      input: {
-        label: "Input folder",
-        dialog: "Choose the input folder for AI tools",
-        missing:
-          "Choose an input folder before you turn on the server. AI tools can open files only from that folder.",
-      },
-      output: {
-        label: "Output folder",
-        dialog: "Choose the output folder for AI tools",
-        missing:
-          "Choose an output folder before you turn on the server. AI tools can save files only in that folder.",
-      },
-      none: "Not chosen. The server needs this folder to start.",
-      choose: "Choose Folder…",
-      unavailable:
-        "QuipClip could not use a chosen folder, so the server did not start. Choose the folder again, or choose another one.",
-      failed: "QuipClip could not open the folder dialog. Try again.",
     },
     // The state of the server, between the label `enable` and its switch. That row has space for about
     // ten characters in the narrowest window, so keep these texts short. Only `regenerated` and
@@ -2665,11 +2640,11 @@ export const en = {
         "This connection also allows {{grants}}. Use these additional permissions only when I explicitly ask.",
       // {{name}} is a label of `access.grants`.
       promptGrant: "“{{name}}”",
-      // The last paragraph of `prompt`, after `promptGrants`, when the access has one of `folders`. It
-      // must not name a path. The sources of the current project can be in other folders, so the limit
-      // is only for what the tool opens and saves.
-      promptFolders:
-        "You can open and save files only in the folders that I chose in QuipClip, and you cannot replace existing files.",
+      // The last paragraph of `prompt`, after `promptGrants`, when the access has one of `files`, `save`
+      // and `render` of `access.grants`. Their tools accept only absolute paths. It must not contain a
+      // path, also not as an example.
+      promptPaths:
+        "When you give QuipClip a file or folder, use its absolute path on this computer. If you do not know the path, ask me. QuipClip never replaces existing files.",
       // Below the button. A screen reader also says it as the description of `copyPrompt`. The access is
       // the list of `access.active`, which is above the code. The location is {{command}} of `prompt`.
       rules:

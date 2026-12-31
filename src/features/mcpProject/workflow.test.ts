@@ -17,7 +17,6 @@ const OWNER = "0123456789abcdef0123456789abcdef";
 const OTHER_OWNER = "f".repeat(32);
 const EXPIRES = 5000;
 const PRIVATE = "/Users/someone/Private/Secret.mp4";
-const ROOT = "/Users/someone/Private";
 
 const NOT_FOUND = { ok: false, error: "jobNotFound" };
 const STALE = { ok: false, error: "staleProject" };
@@ -29,7 +28,7 @@ const ARGS = {
   list_files: {},
   list_export_presets: {},
   import_media: { path: PRIVATE },
-  open_project: { path: `${ROOT}/a.qcproj`, inputRoot: ROOT },
+  open_project: { path: "/Users/someone/Private/a.qcproj" },
   save_project: { path: "/Users/someone/Out/b.qcproj", name: "b.qcproj" },
   start_transcription: { clipId: "c1" },
   start_export: { outputPath: "/Users/someone/Out/c.mp4", name: "c.mp4" },
@@ -231,8 +230,12 @@ describe("parseMcpWorkflowRequest", () => {
       ["import_media", {}],
       ["import_media", { path: "" }],
       ["import_media", { path: "/a\0b" }],
-      ["import_media", { path: PRIVATE, inputRoot: ROOT }],
-      ["open_project", { path: PRIVATE }],
+      ["import_media", { path: PRIVATE, mcp: true }],
+      ["open_project", {}],
+      ["open_project", { path: "" }],
+      ["open_project", { path: "/a\0b" }],
+      // A request names no folder that limits the project (ADR 122).
+      ["open_project", { ...ARGS.open_project, inputRoot: "/Users/someone" }],
       ["save_project", { path: PRIVATE }],
       // The client gets the name back, so it has no folder.
       ["save_project", { path: PRIVATE, name: PRIVATE }],
@@ -288,7 +291,7 @@ describe("the jobs of the clients", () => {
 
     const open = createHarness();
     open.begin("open_project");
-    expect(open.works[0].args).toEqual([ARGS.open_project.path, ROOT]);
+    expect(open.works[0].args).toEqual([ARGS.open_project.path]);
     const media = createHarness();
     media.begin("import_media");
     expect(media.works[0].args).toEqual([PRIVATE]);

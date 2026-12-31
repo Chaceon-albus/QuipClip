@@ -3,9 +3,9 @@
 use super::*;
 use crate::flv::test_support::TestDirectory;
 use crate::mcp::project::tests::{broker, reply};
-use crate::mcp::project::{Folders as GrantFolders, McpFolders};
 use crate::mcp::tests::TEST_LIMIT;
 use std::fs;
+use std::path::PathBuf;
 use tauri::async_runtime::block_on;
 
 const TOOLS: [WorkflowTool; 9] = [
@@ -20,10 +20,14 @@ const TOOLS: [WorkflowTool; 9] = [
     WorkflowTool::CancelJob,
 ];
 
-const NO_FOLDERS: Folders = Folders {
-    input: None,
-    output: None,
-};
+/// The canonical path of a test directory, which is the form that `paths` gives.
+fn root_of(directory: &TestDirectory) -> PathBuf {
+    fs::canonicalize(&directory.path).expect("a folder")
+}
+
+fn text_of(path: &Path) -> &str {
+    path.to_str().expect("a path in Unicode")
+}
 
 fn with(mut base: Value, own: &Value) -> Value {
     for (name, value) in own.as_object().expect("an object") {
@@ -52,15 +56,16 @@ fn call(tool: WorkflowTool, own: &Value) -> Option<Call> {
     Call::parse(tool, map(with(version(tool), own)))
 }
 
-/// Valid arguments of each tool beside the project and the revision.
+/// Valid arguments of each tool beside the project and the revision. No test looks for these files.
 fn own_of(tool: WorkflowTool) -> Value {
     match tool {
-        WorkflowTool::ListFiles | WorkflowTool::ListExportPresets => json!({}),
-        WorkflowTool::ImportMedia => json!({ "path": "day/talk.mp4" }),
-        WorkflowTool::OpenProject => json!({ "path": "day/talk.qcproj" }),
-        WorkflowTool::SaveProject => json!({ "path": "new.qcproj" }),
+        WorkflowTool::ListFiles => json!({ "directory": "/films/day" }),
+        WorkflowTool::ListExportPresets => json!({}),
+        WorkflowTool::ImportMedia => json!({ "path": "/films/day/talk.mp4" }),
+        WorkflowTool::OpenProject => json!({ "path": "/films/day/talk.qcproj" }),
+        WorkflowTool::SaveProject => json!({ "path": "/films/new.qcproj" }),
         WorkflowTool::StartTranscription => json!({ "clipId": "clip" }),
-        WorkflowTool::StartExport => json!({ "path": "new.mp4" }),
+        WorkflowTool::StartExport => json!({ "path": "/films/new.mp4" }),
         WorkflowTool::GetJob | WorkflowTool::CancelJob => json!({ "jobId": "job-1" }),
     }
 }
@@ -90,7 +95,7 @@ fn the_schemas_have_the_arguments_of_the_protocol() {
         (
             WorkflowTool::ListFiles,
             &["directory", "offset", "limit"],
-            &[],
+            &["directory"],
         ),
         (WorkflowTool::ImportMedia, &["path"], &["path"]),
         (WorkflowTool::OpenProject, &["path"], &["path"]),
@@ -120,7 +125,13 @@ fn the_schemas_have_the_arguments_of_the_protocol() {
         fields.sort_unstable();
         assert_eq!(fields, expected, "{tool:?}");
         for (name, property) in properties {
-            assert!(property["description"].is_string(), "{tool:?} {name}");
+            let description = property["description"].as_str();
+            let description = description.expect("each argument has a description");
+            // A client hears the form of each path, and that no path is empty.
+            if matches!(name.as_str(), "path" | "directory") {
+                assert!(description.contains("absolute path"), "{tool:?} {name}");
+                assert_eq!(property["minLength"], 1, "{tool:?} {name}");
+            }
         }
     }
 
@@ -175,11 +186,27 @@ fn arguments_outside_the_contract_make_no_call() {
         }
     }
 
+    let list = |own: Value| {
+        let own = with(own_of(WorkflowTool::ListFiles), &own);
+        call(WorkflowTool::ListFiles, &own).is_some()
+    };
+    assert!(list(json!({ "offset": 0, "limit": 50 })));
+    for invalid in [
+        json!({ "directory": null }),
+        json!({ "directory": "" }),
+        json!({ "directory": "a".repeat(4097) }),
+        json!({ "offset": -1 }),
+        json!({ "limit": 0 }),
+        json!({ "limit": 51 }),
+        json!({ "inputFolder": "/films" }),
+    ] {
+        assert!(!list(invalid.clone()), "{invalid}");
+    }
+
     for (tool, own) in [
-        (WorkflowTool::ListFiles, json!({ "directory": null })),
-        (WorkflowTool::ListFiles, json!({ "offset": -1 })),
-        (WorkflowTool::ListFiles, json!({ "limit": 0 })),
-        (WorkflowTool::ListFiles, json!({ "limit": 51 })),
+        // No folder takes the place of a missing one.
+        (WorkflowTool::ListFiles, json!({})),
+        (WorkflowTool::ListFiles, json!({ "offset": 0, "limit": 1 })),
         (WorkflowTool::ImportMedia, json!({})),
         (WorkflowTool::ImportMedia, json!({ "path": "" })),
         (WorkflowTool::ImportMedia, json!({ "path": ["a.mp4"] })),
@@ -192,7 +219,7 @@ fn arguments_outside_the_contract_make_no_call() {
     }
 
     let export = |own: Value| {
-        let own = with(json!({ "path": "new.mp4" }), &own);
+        let own = with(own_of(WorkflowTool::StartExport), &own);
         call(WorkflowTool::StartExport, &own).is_some()
     };
     for valid in [
@@ -293,27 +320,24 @@ fn each_permission_opens_its_own_tools_alone() {
 }
 
 #[test]
-fn only_the_page_gets_the_absolute_paths() {
-    let (input, output) = (TestDirectory::new(), TestDirectory::new());
-    let root = |directory: &TestDirectory| fs::canonicalize(&directory.path).expect("a folder");
-    let (input, output) = (root(&input), root(&output));
-    fs::create_dir(input.join("day")).expect("a subfolder");
-    for name in ["talk.mp4", "talk.qcproj"] {
-        fs::write(input.join("day").join(name), "content").expect("a file");
+fn the_page_gets_the_checked_path_and_the_name_of_a_new_file() {
+    // Two folders, and no start named one of them.
+    let directories = (TestDirectory::new(), TestDirectory::new());
+    let (input, output) = (root_of(&directories.0), root_of(&directories.1));
+    let day = input.join("day");
+    fs::create_dir(&day).expect("a subfolder");
+    let (media, project) = (day.join("talk.mp4"), day.join("talk.qcproj"));
+    for file in [&media, &project] {
+        fs::write(file, "content").expect("a file");
     }
-    let folders = Folders {
-        input: Some(input.clone()),
-        output: Some(output.clone()),
-    };
+    let (saved, exported) = (output.join("new.qcproj"), output.join("new.mp4"));
+    let (media, project) = (text_of(&media), text_of(&project));
+    let (saved, exported) = (text_of(&saved), text_of(&exported));
     let asked = |tool: WorkflowTool, own: &Value| {
         let call = call(tool, own).expect("a valid call");
-        call.page_arguments(&folders)
+        call.page_arguments()
     };
 
-    let media = paths::input(&input, "day/talk.mp4", false).expect("the media is there");
-    let project = paths::input(&input, "day/talk.qcproj", true).expect("the project is there");
-    let saved = paths::output(&output, "new.qcproj", true).expect("the name is free");
-    let exported = paths::output(&output, "new.mp4", false).expect("the name is free");
     let settings = json!({
         "scope": "all", "presetId": "web", "streams": "videoAndAudio", "audioMode": "encode",
         "audioGainTenthsDb": -30, "width": 1280, "height": 720, "fps": 30, "audioBitrate": 192,
@@ -321,27 +345,27 @@ fn only_the_page_gets_the_absolute_paths() {
     for (tool, own, expected) in [
         (
             WorkflowTool::ImportMedia,
-            own_of(WorkflowTool::ImportMedia),
+            json!({ "path": media }),
             json!({ "path": media }),
         ),
         (
             WorkflowTool::OpenProject,
-            own_of(WorkflowTool::OpenProject),
-            json!({ "path": project, "inputRoot": input.to_str() }),
+            json!({ "path": project }),
+            json!({ "path": project }),
         ),
         (
             WorkflowTool::SaveProject,
-            own_of(WorkflowTool::SaveProject),
+            json!({ "path": saved }),
             json!({ "path": saved, "name": "new.qcproj" }),
         ),
         (
             WorkflowTool::StartExport,
-            own_of(WorkflowTool::StartExport),
+            json!({ "path": exported }),
             json!({ "outputPath": exported, "name": "new.mp4" }),
         ),
         (
             WorkflowTool::StartExport,
-            with(settings.clone(), &json!({ "path": "new.mp4" })),
+            with(settings.clone(), &json!({ "path": exported })),
             with(
                 settings,
                 &json!({ "outputPath": exported, "name": "new.mp4" }),
@@ -350,69 +374,124 @@ fn only_the_page_gets_the_absolute_paths() {
         // The page gets nothing of a list.
         (
             WorkflowTool::ListFiles,
-            json!({ "directory": "day" }),
+            json!({ "directory": text_of(&day) }),
             json!({}),
         ),
     ] {
         assert_eq!(asked(tool, &own), Ok(expected), "{tool:?}");
     }
 
-    fs::write(output.join("new.mp4"), "content").expect("a file");
+    fs::write(exported, "content").expect("a file");
+    let missing = day.join("missing.mp4");
+    let homeless = output.join("missing").join("new.qcproj");
     for (tool, path, error) in [
         (
             WorkflowTool::ImportMedia,
-            "day/missing.mp4",
+            text_of(&missing),
             WorkflowError::InputUnavailable,
         ),
         (
             WorkflowTool::ImportMedia,
-            "day/talk.qcproj",
+            project,
             WorkflowError::InputUnavailable,
         ),
         (
             WorkflowTool::OpenProject,
-            "day/talk.mp4",
+            media,
             WorkflowError::InputUnavailable,
         ),
+        // No tool makes a folder.
         (
             WorkflowTool::SaveProject,
-            "day/new.qcproj",
+            text_of(&homeless),
             WorkflowError::OutputUnavailable,
         ),
         // It exists now.
         (
             WorkflowTool::StartExport,
-            "new.mp4",
+            exported,
             WorkflowError::OutputUnavailable,
         ),
     ] {
         let own = json!({ "path": path });
-        assert_eq!(asked(tool, &own), Err(error), "{tool:?} {path}");
+        assert_eq!(asked(tool, &own), Err(error), "{tool:?}");
     }
+}
 
-    let list = |own: Value| {
-        let list = read_exact(&own).expect("valid arguments");
-        folders.list(&list)
-    };
-    let found = list(json!({ "directory": "day", "limit": 1 })).expect("the subfolder is there");
-    assert_eq!(found["entries"].as_array().map(Vec::len), Some(1));
-    assert!(!found.to_string().contains(input.to_str().expect("a text")));
+#[test]
+fn a_path_of_a_list_goes_into_the_next_call_as_it_is() {
+    let directory = TestDirectory::new();
+    let root = root_of(&directory);
+    let day = root.join("day");
+    fs::create_dir(&day).expect("a subfolder");
+    for name in ["talk.mp4", "talk.qcproj"] {
+        fs::write(day.join(name), "content").expect("a file");
+    }
+    let list = |own: Value| entries(&read_exact(&own).expect("valid arguments"));
+
+    let found = list(json!({ "directory": text_of(&root) })).expect("the folder is there");
     assert_eq!(
-        list(json!({ "directory": "missing" })),
+        found,
+        json!({ "entries": [{ "path": text_of(&day), "kind": "folder" }], "nextOffset": null })
+    );
+    let folder = &found["entries"][0]["path"];
+    for (offset, kind, tool, next) in [
+        (0, "media", WorkflowTool::ImportMedia, json!(1)),
+        (1, "project", WorkflowTool::OpenProject, json!(null)),
+    ] {
+        let found = list(json!({ "directory": folder, "offset": offset, "limit": 1 }));
+        let found = found.expect("the subfolder is there");
+        assert_eq!(found["entries"].as_array().map(Vec::len), Some(1));
+        assert_eq!(found["nextOffset"], next, "{kind}");
+        let entry = &found["entries"][0];
+        assert_eq!(entry["kind"], kind);
+        let own = json!({ "path": entry["path"] });
+        let call = call(tool, &own).expect("a valid call");
+        assert_eq!(call.page_arguments(), Ok(own), "{kind}");
+    }
+    assert_eq!(
+        list(json!({ "directory": text_of(&root.join("missing")) })),
         Err(WorkflowError::InputUnavailable)
     );
 }
 
 #[test]
-fn a_tool_with_no_folder_reaches_no_file() {
-    for (tool, error) in [
-        (WorkflowTool::ImportMedia, WorkflowError::InputUnavailable),
-        (WorkflowTool::OpenProject, WorkflowError::InputUnavailable),
-        (WorkflowTool::SaveProject, WorkflowError::OutputUnavailable),
-        (WorkflowTool::StartExport, WorkflowError::OutputUnavailable),
-    ] {
-        let call = call(tool, &own_of(tool)).expect("a valid call");
-        assert_eq!(call.page_arguments(&NO_FOLDERS), Err(error), "{tool:?}");
+fn a_path_that_is_not_absolute_reaches_no_file() {
+    // The tests run in the folder of the crate, which has `src`. So most of these outputs could be made
+    // if a relative path counted from the current folder.
+    assert!(Path::new("src").is_dir());
+    for path in ["new", "./new", "src/new", "src/../new", "~/new", "C:new"] {
+        for (tool, extension, error) in [
+            (
+                WorkflowTool::ImportMedia,
+                "mp4",
+                WorkflowError::InputUnavailable,
+            ),
+            (
+                WorkflowTool::OpenProject,
+                "qcproj",
+                WorkflowError::InputUnavailable,
+            ),
+            (
+                WorkflowTool::SaveProject,
+                "qcproj",
+                WorkflowError::OutputUnavailable,
+            ),
+            (
+                WorkflowTool::StartExport,
+                "mp4",
+                WorkflowError::OutputUnavailable,
+            ),
+        ] {
+            let own = json!({ "path": format!("{path}.{extension}") });
+            let call = call(tool, &own).expect("a valid call");
+            assert_eq!(call.page_arguments(), Err(error), "{tool:?} {path}");
+        }
+    }
+    for directory in [".", "src", "./src", "~", " "] {
+        let list = read_exact(&json!({ "directory": directory })).expect("valid arguments");
+        let found = entries(&list);
+        assert_eq!(found, Err(WorkflowError::InputUnavailable), "{directory}");
     }
 }
 
@@ -562,14 +641,7 @@ fn the_page_checks_the_version_before_a_path_comes_to_the_disk_and_again_with_th
         ] {
             fs::write(directory.path.join(name), "content").expect("a file");
         }
-        let text_of = |directory: &TestDirectory| {
-            let path = fs::canonicalize(&directory.path).expect("a folder");
-            path.to_str().expect("a text").to_owned()
-        };
-        let named = McpFolders {
-            input: Some(text_of(&input)),
-            output: Some(text_of(&output)),
-        };
+        let (input, output) = (root_of(&input), root_of(&output));
 
         let (requests, mut heard) = broker();
         let project = json!({ "ok": true, "value": { "projectId": "one", "revision": 1 } });
@@ -599,35 +671,34 @@ fn the_page_checks_the_version_before_a_path_comes_to_the_disk_and_again_with_th
             (
                 WorkflowTool::ImportMedia,
                 files,
-                "talk.mp4",
-                "missing.mp4",
+                input.join("talk.mp4"),
+                input.join("missing.mp4"),
                 no_input,
             ),
             (
                 WorkflowTool::OpenProject,
                 files,
-                "talk.qcproj",
-                "missing.qcproj",
+                input.join("talk.qcproj"),
+                input.join("missing.qcproj"),
                 no_input,
             ),
             (
                 WorkflowTool::SaveProject,
                 save,
-                "new.qcproj",
-                "old.qcproj",
+                output.join("new.qcproj"),
+                output.join("old.qcproj"),
                 no_output,
             ),
             (
                 WorkflowTool::StartExport,
                 render,
-                "new.mp4",
-                "old.mp4",
+                output.join("new.mp4"),
+                output.join("old.mp4"),
                 no_output,
             ),
         ] {
-            let folders = GrantFolders::open(permissions, &named).expect("the folders are there");
+            let (usable, unusable) = (text_of(&usable), text_of(&unusable));
             let grant = grant.clone().with_permissions(permissions);
-            let grant = grant.with_folders(folders);
             let started = job(tool, &json!({}));
             let accepted = json!({ "ok": true, "value": started });
             for (path, answers, expected) in [
@@ -669,6 +740,64 @@ fn the_page_checks_the_version_before_a_path_comes_to_the_disk_and_again_with_th
                     assert_eq!(request["revision"], 3, "{tool:?}");
                 }
             }
+        }
+    });
+}
+
+#[test]
+fn a_list_tells_nothing_about_the_disk_before_the_page_checked_the_version() {
+    block_on(async {
+        let directory = TestDirectory::new();
+        let root = root_of(&directory);
+        let film = root.join("talk.mp4");
+        fs::write(&film, "content").expect("a file");
+        let missing = root.join("missing");
+
+        let (requests, mut heard) = broker();
+        let project = json!({ "ok": true, "value": { "projectId": "one", "revision": 1 } });
+        let (grant, _) = tokio::join!(requests.grant(), reply(&requests, &mut heard, project));
+        let grant = grant.expect("the main window names a project");
+        let access = Arc::new(Access::new().expect("the system gives random bytes"));
+        let closed = CancellationToken::new();
+        let tool = WorkflowTool::ListFiles;
+        let arguments = |directory: &Path| {
+            let own = json!({ "directory": text_of(directory) });
+            map(with(version(tool), &own))
+        };
+
+        // The permissions for new files open no list.
+        let refused = grant.clone().with_permissions(McpPermissions {
+            save: true,
+            render: true,
+            ..McpPermissions::default()
+        });
+        let done = run(tool, arguments(&root), &refused, &access, &closed).await;
+        assert_eq!(done, Err(WorkflowError::FileAccessDisabled));
+        assert!(heard.try_recv().is_err());
+
+        let grant = grant.with_permissions(McpPermissions {
+            files: true,
+            ..McpPermissions::default()
+        });
+        let current = json!({ "ok": true, "value": {} });
+        let stale = json!({ "ok": false, "error": "staleProject" });
+        let found = json!({
+            "entries": [{ "path": text_of(&film), "kind": "media" }], "nextOffset": null,
+        });
+        for (directory, answer, expected) in [
+            (&root, &stale, Err(WorkflowError::StaleProject)),
+            (&missing, &stale, Err(WorkflowError::StaleProject)),
+            (&root, &current, Ok(found)),
+            (&missing, &current, Err(WorkflowError::InputUnavailable)),
+        ] {
+            let (done, asked) = tokio::join!(
+                run(tool, arguments(directory), &grant, &access, &closed),
+                reply(&requests, &mut heard, answer.clone())
+            );
+            assert_eq!(done, expected);
+            // The page hears of no folder.
+            assert_eq!(asked["args"], json!({}));
+            assert!(heard.try_recv().is_err());
         }
     });
 }

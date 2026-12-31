@@ -297,10 +297,10 @@ export type MediaState = {
 /** Options of one import of the media store. */
 export type ImportPathOptions = {
   /**
-   * The folder that must hold the file, for an import for an MCP client (ADR 121). Absent for an
-   * import of the user, which has no such limit.
+   * True for an import for an MCP client (ADR 122), so the backend checks the path by the rules for
+   * a client. Absent for an import of the user.
    */
-  inputRoot?: string;
+  mcp?: boolean;
   /**
    * Called with the answer of `import_media` of this import, before the store keeps its facts,
    * when the import is still the latest request. The store keeps the facts of a source that it

@@ -6,7 +6,7 @@ use crate::ffmpeg::probe::{probe_import, ProbeAccess};
 use crate::ffmpeg::{self, FfmpegPaths, MediaProbe, ProbeError};
 use crate::flv::cache::Revision;
 use crate::flv::growth;
-use crate::mcp::paths::checked_media_candidate;
+use crate::mcp::paths;
 use crate::project::{self, SourceFingerprint};
 use crate::settings;
 use crate::time::Rational;
@@ -152,15 +152,15 @@ pub(crate) struct ValidatedMedia {
 /// `revisionMismatch` before the probe and before the grant. An FLV whose revision has a
 /// fingerprint and that a recorder wrote further is read as its first `expected.size` bytes.
 ///
-/// `input_root` is the directory to which an MCP client has access (ADR 121). With it, the file must
-/// lie in that directory ([`validate_media_inside`]), and ffprobe opens no other file. Without it, the
-/// user chose the file, and the import has no such limit.
+/// `mcp` is true when an MCP client named the file (ADR 122). The path must then pass the rules for
+/// such a client ([`validate_client_media`]), and ffprobe opens no other file. Without it, the user
+/// chose the file, and the import has no such limit.
 #[tauri::command]
 pub async fn import_media(
     app: tauri::AppHandle,
     path: String,
     expected: Option<ExpectedRevision>,
-    input_root: Option<String>,
+    mcp: Option<bool>,
 ) -> Result<ImportMediaResult, ImportMediaError> {
     let app_data_directory = app
         .path()
@@ -171,7 +171,7 @@ pub async fn import_media(
         import_media_file(
             &path,
             expected.as_ref(),
-            input_root.as_deref(),
+            mcp.unwrap_or(false),
             &app_data_directory,
             settings::configured_ffmpeg_path,
             ffmpeg::discover,
@@ -200,7 +200,7 @@ pub async fn import_media(
 fn import_media_file<ConfiguredPath, Discover, Probe, Allow, ReadMp4>(
     path: &str,
     expected: Option<&ExpectedRevision>,
-    input_root: Option<&str>,
+    mcp: bool,
     app_data_directory: &Path,
     configured_path: ConfiguredPath,
     discover: Discover,
@@ -215,10 +215,11 @@ where
     Allow: FnOnce(&Path) -> Result<(), String>,
     ReadMp4: FnOnce(&Path, &Path, &MediaProbe) -> mp4::Facts,
 {
-    // The check of the directory comes before each read of the file, also before the fingerprint.
-    let (media, access) = match input_root {
-        Some(root) => (validate_media_inside(path, root)?, ProbeAccess::OneFile),
-        None => (validate_media(path)?, ProbeAccess::Any),
+    // The check of the path comes before each read of the file, also before the fingerprint.
+    let (media, access) = if mcp {
+        (validate_client_media(path)?, ProbeAccess::OneFile)
+    } else {
+        (validate_media(path)?, ProbeAccess::Any)
     };
     // The check of an expected revision comes before the probe and before the grant (ADR 072).
     let verdict = expected
@@ -254,10 +255,8 @@ where
         ));
     }
     // The probe can take seconds, and a link can take the place of the file or of a folder meanwhile.
-    if let Some(root) = input_root {
-        if validate_media_inside(&media.path_text, root)?.path != media.path {
-            return Err(ImportMediaError::new(ImportMediaErrorCode::InvalidPath));
-        }
+    if mcp && validate_client_media(&media.path_text)?.path != media.path {
+        return Err(ImportMediaError::new(ImportMediaErrorCode::InvalidPath));
     }
 
     // The scope denial carries its diagnostic. `import_media`'s closure stringifies the Tauri
@@ -446,16 +445,19 @@ impl OpenedMedia {
 /// with no probe: a file that does not hold it answers `revisionMismatch`. A file that holds it
 /// answers its stat, as without `expected`.
 ///
-/// `input_root` limits the read to the directory of an MCP client, as for [`import_media`] (ADR 121).
+/// With `mcp`, the path must pass the rules for an MCP client, as for [`import_media`] (ADR 122).
 #[tauri::command]
 pub async fn read_source_revision(
     path: String,
     expected: Option<ExpectedRevision>,
-    input_root: Option<String>,
+    mcp: Option<bool>,
 ) -> Result<SourceRevision, ImportMediaError> {
-    tauri::async_runtime::spawn_blocking(move || match input_root {
-        None => read_source_revision_blocking(&path, expected.as_ref()),
-        Some(input_root) => read_source_revision_inside(&path, expected.as_ref(), &input_root),
+    tauri::async_runtime::spawn_blocking(move || {
+        if mcp.unwrap_or(false) {
+            read_client_revision(&path, expected.as_ref())
+        } else {
+            read_source_revision_blocking(&path, expected.as_ref())
+        }
     })
     .await
     .map_err(|error| join_failure(&error))?
@@ -469,15 +471,13 @@ fn read_source_revision_blocking(
     revision_of(validate_media(path)?, expected)
 }
 
-/// [`read_source_revision_blocking`] for a file in the directory `input_root`. A link can take the
-/// place of the file after its import, so the directory is checked again, before the fingerprint
-/// reads the file.
-fn read_source_revision_inside(
+/// [`read_source_revision_blocking`] for a file that an MCP client named. A link can take the place of
+/// the file after its import, so the path is checked again, before the fingerprint reads the file.
+fn read_client_revision(
     path: &str,
     expected: Option<&ExpectedRevision>,
-    input_root: &str,
 ) -> Result<SourceRevision, ImportMediaError> {
-    revision_of(validate_media_inside(path, input_root)?, expected)
+    revision_of(validate_client_media(path)?, expected)
 }
 
 fn revision_of(
@@ -534,14 +534,13 @@ pub(crate) fn validate_media(path: &str) -> Result<ValidatedMedia, ImportMediaEr
     })
 }
 
-/// [`validate_media`] for a file in the directory `input_root` of an MCP client (ADR 121).
+/// [`validate_media`] for a file that an MCP client named (ADR 122).
 ///
-/// `crate::mcp::paths` has the rules, and it refuses the text of a path before the file system sees it. It
-/// gets `input_root` as the caller sent it, because it refuses a link that took the place of the
-/// directory. Its refusal is `invalidPath` and has no reason.
-fn validate_media_inside(path: &str, input_root: &str) -> Result<ValidatedMedia, ImportMediaError> {
+/// `crate::mcp::paths` has the rules, and it refuses the text of a path before the file system sees it.
+/// Its refusal is `invalidPath` and has no reason.
+fn validate_client_media(path: &str) -> Result<ValidatedMedia, ImportMediaError> {
     let refused = || ImportMediaError::new(ImportMediaErrorCode::InvalidPath);
-    let checked = checked_media_candidate(Path::new(input_root), path).ok_or_else(refused)?;
+    let checked = paths::input(path, false).ok_or_else(refused)?;
     let media = validate_media(&checked)?;
     // The checked path is canonical. Another result here means that a link took its place.
     if media.path_text != checked {
@@ -694,8 +693,8 @@ mod tests {
 
     static TEST_DIRECTORY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    /// [`import_media_file`] for a file that the user chose: with no input directory, and with no limit
-    /// for the probe.
+    /// [`import_media_file`] for a file that the user chose: with no rule for its path, and with no
+    /// limit for the probe.
     #[allow(clippy::too_many_arguments)]
     fn import_media_with(
         path: &str,
@@ -710,7 +709,7 @@ mod tests {
         import_media_file(
             path,
             expected,
-            None,
+            false,
             app_data_directory,
             configured_path,
             discover,
@@ -723,10 +722,9 @@ mod tests {
         )
     }
 
-    /// What an import of `path` for a client with the directory `root` answers, and its steps.
-    /// `during_probe` runs inside the probe.
-    fn import_inside(
-        root: &Path,
+    /// What an import of `path` for a client answers, and its steps. `during_probe` runs inside the
+    /// probe.
+    fn import_for_client(
         path: &Path,
         expected: Option<&ExpectedRevision>,
         during_probe: impl FnOnce(&Path),
@@ -735,15 +733,16 @@ mod tests {
         Vec<&'static str>,
     ) {
         let steps = RefCell::new(Vec::new());
+        let app_data = Path::new("app-data");
         let result = import_media_file(
             path.to_str().unwrap(),
             expected,
-            Some(root.to_str().unwrap()),
-            root,
+            true,
+            app_data,
             |_| None,
             |_, _| {
                 steps.borrow_mut().push("discover");
-                Ok(fake_executables(root))
+                Ok(fake_executables(app_data))
             },
             |_, path, _, access| {
                 assert_eq!(access, ProbeAccess::OneFile);
@@ -765,24 +764,28 @@ mod tests {
         assert_eq!(result.map(|media| media.path), Err(refused), "{case}");
     }
 
-    /// The directory `root` of a client with one clip, and the clip `secret.mp4` beside it.
-    fn client_directory() -> (TestDirectory, PathBuf, PathBuf, PathBuf) {
+    /// The folder `root` with one clip, and the clip `second.mp4` beside the folder. The paths are
+    /// canonical.
+    fn client_files() -> (TestDirectory, PathBuf, PathBuf, PathBuf) {
         let directory = TestDirectory::new();
-        // The rules take only the canonical path of the directory, as the AI window keeps it.
         let base = directory.path.canonicalize().unwrap();
         let root = base.join("root");
         fs::create_dir(&root).unwrap();
         let clip = root.join("clip.mp4");
         fs::write(&clip, b"media").unwrap();
-        let secret = base.join("secret.mp4");
-        fs::write(&secret, b"secret").unwrap();
-        (directory, root, clip, secret)
+        let second = base.join("second.mp4");
+        fs::write(&second, b"second").unwrap();
+        (directory, root, clip, second)
     }
 
     #[test]
-    fn an_import_for_a_client_takes_a_file_in_its_directory() {
-        let (_directory, root, clip, _) = client_directory();
-        let (result, steps) = import_inside(&root, &clip, None, |path| assert_eq!(path, clip));
+    fn an_import_for_a_client_takes_a_file_in_any_folder() {
+        let (_directory, _, clip, second) = client_files();
+        let (result, steps) = import_for_client(&second, None, |path| assert_eq!(path, second));
+        assert_eq!(result.unwrap().path, second.to_str().unwrap());
+        assert_eq!(steps, ["discover", "probe", "allow"]);
+
+        let (result, steps) = import_for_client(&clip, None, |path| assert_eq!(path, clip));
         let media = result.unwrap();
         assert_eq!(media.path, clip.to_str().unwrap());
         assert_eq!(steps, ["discover", "probe", "allow"]);
@@ -793,11 +796,11 @@ mod tests {
             mtime: media.mtime,
             fingerprint: None,
         };
-        let (result, steps) = import_inside(&root, &clip, Some(&expected), |_| {});
+        let (result, steps) = import_for_client(&clip, Some(&expected), |_| {});
         assert!(result.is_ok());
         assert_eq!(steps, ["discover", "probe", "allow"]);
         expected.size += 1;
-        let (result, steps) = import_inside(&root, &clip, Some(&expected), |_| {});
+        let (result, steps) = import_for_client(&clip, Some(&expected), |_| {});
         assert_eq!(
             result.unwrap_err().code,
             ImportMediaErrorCode::RevisionMismatch
@@ -807,24 +810,30 @@ mod tests {
 
     #[test]
     fn an_import_for_a_client_refuses_each_other_file_before_it_reads_it() {
-        let (_directory, root, _, secret) = client_directory();
+        let (_directory, root, _, second) = client_files();
+        // `Path::join` of a verbatim path of Windows would resolve the `..`.
+        let separator = std::path::MAIN_SEPARATOR;
+        let through = format!(
+            "{}{separator}..{separator}second.mp4",
+            root.to_str().unwrap()
+        );
         let mut cases = vec![
-            secret.clone(),
-            root.join("..").join("secret.mp4"),
+            PathBuf::from(through),
             root.join("missing.mp4"),
             root.clone(),
             PathBuf::from("clip.mp4"),
+            PathBuf::from(r"\\server\share\clip.mp4"),
         ];
         let playlist = root.join("list.m3u8");
         fs::write(&playlist, b"#EXTM3U\n").unwrap();
         cases.push(playlist);
         let hard_link = root.join("hard.mp4");
-        fs::hard_link(&secret, &hard_link).unwrap();
+        fs::hard_link(&second, &hard_link).unwrap();
         cases.push(hard_link);
         #[cfg(unix)]
         {
             let link = root.join("link.mp4");
-            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            std::os::unix::fs::symlink(root.join("clip.mp4"), &link).unwrap();
             cases.push(link);
         }
         // A revision that no file here has. The answer is not `revisionMismatch`, so the check of the
@@ -836,7 +845,7 @@ mod tests {
         };
         for path in &cases {
             let case = path.to_str().unwrap();
-            let (result, steps) = import_inside(&root, path, Some(&expected), |_| {});
+            let (result, steps) = import_for_client(path, Some(&expected), |_| {});
             assert_refused_path(result, case);
             assert!(steps.is_empty(), "{case}");
         }
@@ -847,17 +856,17 @@ mod tests {
     fn a_link_that_replaces_the_file_or_the_directory_during_the_probe_gets_no_grant() {
         use std::os::unix::fs::symlink;
 
-        let (_directory, root, clip, secret) = client_directory();
-        let (result, steps) = import_inside(&root, &clip, None, |path| {
+        let (_directory, _, clip, second) = client_files();
+        let (result, steps) = import_for_client(&clip, None, |path| {
             fs::remove_file(path).unwrap();
-            symlink(&secret, path).unwrap();
+            symlink(&second, path).unwrap();
         });
         assert_refused_path(result, "a link in place of the file");
         assert_eq!(steps, ["discover", "probe"]);
 
-        let (directory, root, clip, _) = client_directory();
+        let (directory, root, clip, _) = client_files();
         let moved = directory.path.join("moved");
-        let (result, steps) = import_inside(&root, &clip, None, |_| {
+        let (result, steps) = import_for_client(&clip, None, |_| {
             fs::rename(&root, &moved).unwrap();
             symlink(&moved, &root).unwrap();
         });
@@ -1840,43 +1849,47 @@ mod tests {
     }
 
     #[test]
-    fn a_limited_revision_read_stays_in_the_input_folder() {
-        let directory = TestDirectory::new();
-        let root = fs::canonicalize(&directory.path).unwrap();
-        let input = root.join("input");
-        fs::create_dir(&input).unwrap();
-        let clip = input.join("clip.mp4");
-        fs::write(&clip, b"media").unwrap();
-        let outside = root.join("outside.mp4");
-        fs::write(&outside, b"private media").unwrap();
-        // No file here holds this revision, so `invalidPath` shows that the folder is checked first.
+    fn a_revision_read_for_a_client_checks_the_path_again() {
+        let (_directory, root, clip, second) = client_files();
+        let notes = root.join("notes.txt");
+        fs::write(&notes, b"text").unwrap();
+        // No file here holds this revision, so `invalidPath` shows that the path is checked first.
         let other = ExpectedRevision {
             size: 1,
             mtime: 0,
             fingerprint: None,
         };
-        let read = |path: &Path, expected| {
-            read_source_revision_inside(path.to_str().unwrap(), expected, input.to_str().unwrap())
+        let read = |path: &Path, expected: Option<&ExpectedRevision>, mcp| {
+            tauri::async_runtime::block_on(read_source_revision(
+                path.to_str().unwrap().to_owned(),
+                expected.cloned(),
+                mcp,
+            ))
         };
         let refused = ImportMediaError::new(ImportMediaErrorCode::InvalidPath);
 
-        assert_eq!(read(&clip, None).unwrap().path, clip.to_str().unwrap());
+        for path in [&clip, &second] {
+            let found = read(path, None, Some(true)).unwrap();
+            assert_eq!(found.path, path.to_str().unwrap());
+        }
         assert_eq!(
-            read(&clip, Some(&other)).unwrap_err().code,
+            read(&clip, Some(&other), Some(true)).unwrap_err().code,
             ImportMediaErrorCode::RevisionMismatch
         );
-        assert_eq!(read(&outside, Some(&other)).unwrap_err(), refused);
+        assert_eq!(read(&notes, Some(&other), Some(true)).unwrap_err(), refused);
 
         // A link takes the place of the imported file.
         #[cfg(unix)]
         {
             fs::remove_file(&clip).unwrap();
-            std::os::unix::fs::symlink(&outside, &clip).unwrap();
-            assert_eq!(read(&clip, None).unwrap_err(), refused);
-            assert_eq!(read(&clip, Some(&other)).unwrap_err(), refused);
-            // A read with no input folder follows the link, as before.
-            let followed = read_source_revision_blocking(clip.to_str().unwrap(), None).unwrap();
-            assert_eq!(followed.path, outside.to_str().unwrap());
+            std::os::unix::fs::symlink(&second, &clip).unwrap();
+            assert_eq!(read(&clip, None, Some(true)).unwrap_err(), refused);
+            assert_eq!(read(&clip, Some(&other), Some(true)).unwrap_err(), refused);
+            // A read for the user follows the link, as before.
+            for mcp in [None, Some(false)] {
+                let followed = read(&clip, None, mcp).unwrap();
+                assert_eq!(followed.path, second.to_str().unwrap());
+            }
         }
     }
 

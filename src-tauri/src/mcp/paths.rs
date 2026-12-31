@@ -1,16 +1,21 @@
-//! The files and folders that an MCP client can name (ADR 121).
+//! The files and folders that an MCP client can name (ADR 121, ADR 122).
 //!
-//! The user chooses one folder for the files that a client can open and one for the files that it can
-//! write. Each function here takes such a folder as `root` and gives the path of one file in it, or
-//! `None`. It never says why: the reason could tell a client about files that it must not know.
+//! A client gives the absolute path of each file and folder, and the permission of the user decides
+//! what it can do there. No folder of the user limits the place, and no path has a default. Each
+//! function here gives the path of one file or folder of this computer, or `None`. It never says why:
+//! the reason could tell a client about files that it must not know.
 //!
 //! # The rules
 //!
 //! - The text is checked before the file system sees it. A path of another computer (`\\server\share`)
 //!   makes Windows sign in there, so even a test of its existence is too late.
-//! - Each component below `root` is read with no link followed. A symbolic link, a junction, each other
-//!   reparse point and another volume are refused, also when the target is in `root`.
-//! - A file with a second hard link is refused, because its other name can be outside of `root`.
+//! - Each component from the root of the disk on is read with no link followed. A symbolic link, a
+//!   junction and each other reparse point are refused, wherever they lead. The links that macOS has in
+//!   its root folder, such as `/tmp`, are the only exception ([`without_system_alias`]).
+//! - A path can go from one volume to another, but each volume is a disk of this computer. A mapped
+//!   drive of Windows and a mounted share of macOS are refused.
+//! - A file with a second hard link is refused, because its other name can be the one that the user
+//!   knows it by.
 //! - The answer is the path of `fs::canonicalize`, as `commands::media` and `commands::project` give
 //!   it. On Windows it is a verbatim path (`\\?\C:\...`).
 //!
@@ -19,10 +24,11 @@
 //!
 //! These functions wait for the disk. Call them off the async runtime.
 
+use crate::fsutil::{is_local_volume, local_drive};
 use serde_json::{json, Value};
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf, Prefix};
+use std::path::{Component, Path, PathBuf};
 
 /// The extensions of `VIDEO_FILE_EXTENSIONS` in `src/features/media/dialog.ts`.
 const VIDEO_EXTENSIONS: [&str; 9] = [
@@ -40,8 +46,8 @@ const EXPORT_EXTENSIONS: [&str; 5] = ["mp4", "mov", "mkv", "m4a", "mka"];
 
 const PROJECT_EXTENSIONS: [&str; 1] = ["qcproj"];
 
-/// The limit for the text of a path, in bytes.
-const MAX_PATH_BYTES: usize = 4096;
+/// Count the same UTF-16 units in requests, directory entries and canonical paths.
+pub(super) const MAX_PATH_UNITS: usize = 4096;
 
 /// The limit of Windows and macOS for one name, in UTF-16 units.
 const MAX_NAME_UNITS: usize = 255;
@@ -59,77 +65,67 @@ enum Kind {
     File,
 }
 
-/// The canonical path of a media file that a project names with the absolute path `candidate`, when
-/// the file is in `root`.
-pub(crate) fn checked_media_candidate(root: &Path, candidate: &str) -> Option<String> {
-    checked_candidate(root, candidate, false)
-}
-
-/// The canonical path of the project file with the absolute path `candidate`, when it is in `root`.
-pub(crate) fn checked_project_candidate(root: &Path, candidate: &str) -> Option<String> {
-    checked_candidate(root, candidate, true)
-}
-
-/// The canonical path of a folder of this computer that the user chose.
-pub(super) fn folder(path: &str) -> Option<PathBuf> {
-    if !is_path_text(path) {
+/// The canonical path of the media file, or of the project file with `project`, that a client names
+/// with the absolute path `path`.
+pub(crate) fn input(path: &str, project: bool) -> Option<String> {
+    if !is_plain(path) {
         return None;
     }
-    canonical_folder(Path::new(path))
+    existing_file(path, project)
 }
 
-/// The canonical path of the media file, or of the project file with `project`, that a client names
-/// with a path relative to `root`. Its parts have `/` between them on each system.
-pub(super) fn input(root: &Path, path: &str, project: bool) -> Option<String> {
-    let parts = request_components(path)?;
-    existing_file(&checked_root(root)?, &parts, project)
+/// The canonical path of the media file that a project names with the absolute path `candidate`.
+///
+/// Another program can write a project, so the text can have a `.` or a `..`, which [`input`] refuses.
+pub(crate) fn checked_media_candidate(candidate: &str) -> Option<String> {
+    existing_file(candidate, false)
 }
 
-/// The path of a new export, or of a new project file with `project`, directly in `root`. The client
-/// gives its name alone. A name that exists is refused, whatever has it.
-pub(super) fn output(root: &Path, path: &str, project: bool) -> Option<String> {
+/// The path of a new export, or of a new project file with `project`, that a client names with the
+/// absolute path `path`. Its folder must exist. A name that exists is refused, whatever has it.
+pub(super) fn output(path: &str, project: bool) -> Option<String> {
     let extensions: &[&str] = if project {
         &PROJECT_EXTENSIONS
     } else {
         &EXPORT_EXTENSIONS
     };
-    if !is_new_name(path) || !has_extension(path, extensions) {
+    if !is_plain(path) {
         return None;
     }
-    let destination = checked_root(root)?.join(path);
+    let path = Path::new(path);
+    let name = last_name(path)?;
+    if !is_new_name(name) || !has_extension(name, extensions) {
+        return None;
+    }
+    let (folder, Kind::Folder) = resolve(path.parent()?)? else {
+        return None;
+    };
+    let destination = folder.join(name);
     // The read follows no link, so a link with no target counts as a name that exists.
     match fs::symlink_metadata(&destination) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            destination.to_str().map(str::to_owned)
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => canonical_text(&destination),
         _ => None,
     }
 }
 
-/// One page of the folders, media files and project files in `directory`, a path relative to `root`
-/// with `/` between its parts, or `""` for `root`. The entries are in the order of their names. Files
-/// that [`input`] refuses, other files and hidden names are left out.
-pub(super) fn list(root: &Path, directory: &str, offset: usize, limit: usize) -> Option<Value> {
-    list_within(root, directory, offset, limit, MAX_SCANNED)
+/// One page of the folders, media files and project files in the folder with the absolute path
+/// `directory`. Each entry has its canonical path, and the entries are in the order of their names.
+/// Files that [`input`] refuses, other files and hidden names are left out.
+pub(super) fn list(directory: &str, offset: usize, limit: usize) -> Option<Value> {
+    list_within(directory, offset, limit, MAX_SCANNED)
 }
 
 /// [`list`] with the scan limit `scanned`, so a test can use a small one.
-fn list_within(
-    root: &Path,
-    directory: &str,
-    offset: usize,
-    limit: usize,
-    scanned: usize,
-) -> Option<Value> {
-    if limit == 0 {
+fn list_within(directory: &str, offset: usize, limit: usize, scanned: usize) -> Option<Value> {
+    // Clients often include a final separator when they name a directory. Keep the root intact.
+    let plain = is_plain(directory)
+        || directory
+            .strip_suffix(std::path::is_separator)
+            .is_some_and(|prefix| !prefix.ends_with(std::path::is_separator) && is_plain(prefix));
+    if limit == 0 || !plain || !is_path_text(directory) {
         return None;
     }
-    let parts = if directory.is_empty() {
-        Vec::new()
-    } else {
-        request_components(directory)?
-    };
-    let (folder, Kind::Folder) = resolve(&checked_root(root)?, &parts)? else {
+    let (folder, Kind::Folder) = resolve(Path::new(directory))? else {
         return None;
     };
     let (volume, _) = inspect(&folder)?;
@@ -159,20 +155,24 @@ fn list_within(
         if !is_folder && file_kind.is_none() {
             continue;
         }
-        let kind = match inspect(&entry.path()) {
-            Some((found, Kind::Folder)) if found == volume => "folder",
-            Some((found, Kind::File)) if found == volume => match file_kind {
-                Some(kind) => kind,
-                None => continue,
-            },
-            _ => continue,
+        let path = entry.path();
+        // Every path in the answer must fit in the next request.
+        let Some(text) = path.to_str().filter(|text| is_path_text(text)) else {
+            continue;
         };
-        let path = if directory.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{directory}/{name}")
+        let Some((entry_volume, entry_kind)) = inspect(&path) else {
+            continue;
         };
-        found.push((path, kind));
+        // A folder can be the root of another disk, as those of `/Volumes` are.
+        if entry_volume != volume && !is_local_volume(&path) {
+            continue;
+        }
+        let kind = match (entry_kind, file_kind) {
+            (Kind::Folder, _) => "folder",
+            (Kind::File, Some(kind)) => kind,
+            (Kind::File, None) => continue,
+        };
+        found.push((text.to_owned(), kind));
     }
     found.sort_unstable();
 
@@ -186,49 +186,54 @@ fn list_within(
     Some(json!({ "entries": entries, "nextOffset": next }))
 }
 
-fn checked_candidate(root: &Path, candidate: &str, project: bool) -> Option<String> {
-    if !is_path_text(candidate) || !is_local(Path::new(candidate)) {
+/// The canonical path of the file with the absolute path `text`.
+fn existing_file(text: &str, project: bool) -> Option<String> {
+    // Unix would collapse a share-style prefix into the root of this computer.
+    if text.starts_with("//") || !is_path_text(text) {
         return None;
     }
-    let path = without_system_alias(Path::new(candidate));
-    let root = checked_root(root)?;
-    let rest = below(&path, &root)?;
+    let path = Path::new(text);
+    let name = last_name(path)?;
     // `Path` drops a `/` or a `/.` at the end, which would make a file of a text that names none.
-    let Some(Component::Normal(name)) = rest.last() else {
-        return None;
-    };
-    if !candidate.ends_with(name.to_str()?) {
+    if !text.ends_with(name) || !is_input_name(name, project) {
         return None;
     }
-    existing_file(&root, &rest, project)
-}
-
-/// The canonical path of the file at `rest` below the canonical folder `root`.
-fn existing_file(root: &Path, rest: &[Component<'_>], project: bool) -> Option<String> {
-    let Some(Component::Normal(name)) = rest.last() else {
-        return None;
-    };
-    if !is_input_name(name.to_str()?, project) {
-        return None;
-    }
-    let (path, Kind::File) = resolve(root, rest)? else {
+    let (path, Kind::File) = resolve(path)? else {
         return None;
     };
     // The short name of Windows for `clip.mp4x` can be `CLIP~1.MP4`, so the real name counts too.
-    if !is_input_name(path.file_name()?.to_str()?, project) {
+    if !is_input_name(last_name(&path)?, project) {
         return None;
     }
-    path.to_str().map(str::to_owned)
+    canonical_text(&path)
 }
 
-/// The canonical path at `rest` below the canonical folder `root`, and what is there.
+/// A verbatim prefix on Windows or the expansion of a system alias can lengthen the path.
+fn canonical_text(path: &Path) -> Option<String> {
+    path.to_str()
+        .filter(|text| is_path_text(text))
+        .map(str::to_owned)
+}
+
+fn last_name(path: &Path) -> Option<&str> {
+    match path.components().next_back()? {
+        Component::Normal(name) => name.to_str(),
+        _ => None,
+    }
+}
+
+/// The canonical path of the absolute path `path`, and what is there.
 ///
-/// The first pass reads the text alone and refuses a `..` that leaves `root`. In the second pass, each
-/// name is a real folder of the volume of `root` before the next component applies. So a `..` takes off
-/// a folder that is no link, and the text of the path means the same as its place on the disk.
-fn resolve(root: &Path, rest: &[Component<'_>]) -> Option<(PathBuf, Kind)> {
+/// The first pass reads the text alone and refuses a `..` that leaves the root. In the second pass,
+/// each name is a real folder of a disk of this computer before the next component applies. So a `..`
+/// takes off a folder that is no link, the text of the path means the same as its place on the disk,
+/// and nothing behind the folder of a share is read.
+fn resolve(path: &Path) -> Option<(PathBuf, Kind)> {
+    let path = without_system_alias(path);
+    let root = local_root(&path)?;
+    let rest = below(&path, &root)?;
     let mut depth = 0usize;
-    for component in rest {
+    for component in &rest {
         match component {
             Component::CurDir => {}
             Component::ParentDir => depth = depth.checked_sub(1)?,
@@ -237,53 +242,62 @@ fn resolve(root: &Path, rest: &[Component<'_>]) -> Option<(PathBuf, Kind)> {
         }
     }
 
-    let (volume, mut kind) = inspect(root)?;
-    let mut path = root.to_path_buf();
+    let root = canonical_root(&root)?;
+    // The volume of the last entry. It always is a disk of this computer.
+    let (mut volume, mut kind) = inspect(&root)?;
+    let mut walked = root.clone();
     for component in rest {
         if kind != Kind::Folder {
             return None;
         }
         match component {
             Component::Normal(name) => {
-                path.push(name);
-                let (found, next) = inspect(&path)?;
-                if found != volume {
+                walked.push(name);
+                let (found, next) = inspect(&walked)?;
+                if found != volume && !is_local_volume(&walked) {
                     return None;
                 }
+                volume = found;
                 kind = next;
             }
             Component::ParentDir => {
-                path.pop();
+                walked.pop();
             }
             _ => {}
         }
     }
 
     // A link that another program put there after the walk leads to another place or depth.
-    let canonical = fs::canonicalize(&path).ok()?;
-    let found = below(&canonical, root)?.len();
-    (found == depth).then_some((canonical, kind))
+    let canonical = fs::canonicalize(&walked).ok()?;
+    let same = below(&canonical, &root)?.len() == depth && is_local_volume(&canonical);
+    same.then_some((canonical, kind))
 }
 
-/// The canonical path of `root`, when `root` still is the folder that [`folder`] found. A link that
-/// took its place since then is refused.
-fn checked_root(root: &Path) -> Option<PathBuf> {
-    let root = without_system_alias(root);
-    let canonical = canonical_folder(&root)?;
-    let same = below(&root, &canonical)?.is_empty();
-    same.then_some(canonical)
-}
-
-fn canonical_folder(path: &Path) -> Option<PathBuf> {
-    if !is_local(path) {
+/// The root folder of `path`, or `None` for a path that is not absolute or that names a share or a
+/// device of Windows. It reads the text alone.
+fn local_root(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
         return None;
     }
-    // A drive letter of Windows for a share becomes the path of the share here, so the test repeats.
-    let canonical = fs::canonicalize(path).ok()?;
-    let usable = is_local(&canonical)
-        && canonical.to_str().is_some()
-        && matches!(inspect(&canonical), Some((_, Kind::Folder)));
-    usable.then_some(canonical)
+    match path.components().next()? {
+        Component::RootDir => Some(PathBuf::from("/")),
+        Component::Prefix(prefix) => {
+            let letter = char::from(local_drive(prefix.kind())?);
+            Some(PathBuf::from(format!("{letter}:\\")))
+        }
+        _ => None,
+    }
+}
+
+/// The canonical path of the root folder `root`. A drive letter of Windows can stand for a folder of
+/// another drive, so the path can have names. It can also stand for a share, so the test of the volume
+/// comes before the first read, and again for the place that the read found.
+fn canonical_root(root: &Path) -> Option<PathBuf> {
+    if !is_local_volume(root) {
+        return None;
+    }
+    let canonical = fs::canonicalize(root).ok()?;
+    is_local_volume(&canonical).then_some(canonical)
 }
 
 /// The components of `path` after those of `root`, or `None` when `path` does not start with `root`.
@@ -296,8 +310,6 @@ fn below<'a>(path: &'a Path, root: &Path) -> Option<Vec<Component<'a>>> {
                 let drive = local_drive(found.kind());
                 drive.is_some() && drive == local_drive(wanted.kind())
             }
-            // The caller goes on with the text of `root`, so a name that only looks equal on a volume
-            // with exact letter case opens nothing outside of `root`.
             (Component::Normal(found), Component::Normal(wanted)) => {
                 found == wanted || (cfg!(windows) && found.eq_ignore_ascii_case(wanted))
             }
@@ -326,32 +338,25 @@ fn without_system_alias(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// True for an absolute path that names no share and no device of Windows. It reads the text alone.
-fn is_local(path: &Path) -> bool {
-    path.is_absolute()
-        && match path.components().next() {
-            Some(Component::Prefix(prefix)) => local_drive(prefix.kind()).is_some(),
-            Some(Component::RootDir) => true,
-            _ => false,
-        }
-}
-
-fn local_drive(prefix: Prefix<'_>) -> Option<u8> {
-    match prefix {
-        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter.to_ascii_uppercase()),
-        _ => None,
-    }
-}
-
-/// The components of the relative path of a client. Each part is a name, so the text has no root, no
-/// drive, no `.` and no `..`.
-fn request_components(path: &str) -> Option<Vec<Component<'_>>> {
-    let valid = is_path_text(path) && path.split('/').all(is_existing_name);
-    valid.then(|| Path::new(path).components().collect())
+/// True when each part of `path` behind the root is a name, so the text has no empty part, no `.` and
+/// no `..`. The root alone is plain too. [`resolve`] tests the root itself.
+fn is_plain(path: &str) -> bool {
+    let rest = if cfg!(windows) {
+        // The root is `C:\`, with or without `\\?\` in front.
+        path.strip_prefix(r"\\?\").unwrap_or(path).get(3..)
+    } else {
+        path.strip_prefix('/')
+    };
+    is_path_text(path)
+        && rest.is_some_and(|rest| {
+            rest.is_empty() || rest.split(std::path::is_separator).all(is_existing_name)
+        })
 }
 
 fn is_path_text(path: &str) -> bool {
-    !path.is_empty() && path.len() <= MAX_PATH_BYTES && !path.chars().any(char::is_control)
+    !path.is_empty()
+        && path.encode_utf16().count() <= MAX_PATH_UNITS
+        && !path.chars().any(char::is_control)
 }
 
 /// True for a name that a client can use for a file or a folder that exists. macOS allows names that
@@ -532,7 +537,24 @@ mod tests {
 
     static TEST_DIRECTORY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    /// A folder `root` for the client, and beside it the folder `root-private` that it must not reach.
+    /// Texts that name no file and no folder of this computer, on each system.
+    const FOREIGN_PATHS: [&str; 13] = [
+        "",
+        "clip.mp4",
+        "./clip.mp4",
+        "../clip.mp4",
+        "~/clip.mp4",
+        "C:clip.mp4",
+        "file:///clip.mp4",
+        "\\\\server\\share\\clip.mp4",
+        "//server/share/clip.mp4",
+        "\\\\?\\UNC\\server\\share\\clip.mp4",
+        "\\\\?\\Volume{0}\\clip.mp4",
+        "\\\\.\\C:\\clip.mp4",
+        "\\\\.\\pipe\\clip.mp4",
+    ];
+
+    /// The folders `root` and `other`, side by side, with files that a client can open.
     struct TestDirectory {
         path: PathBuf,
     }
@@ -549,11 +571,11 @@ mod tests {
                     Ok(()) => {
                         let directory = Self { path };
                         fs::create_dir_all(directory.path.join("root/sub")).unwrap();
-                        fs::create_dir(directory.path.join("root-private")).unwrap();
+                        fs::create_dir(directory.path.join("other")).unwrap();
                         for name in ["root/clip.mp4", "root/sub/inner.MOV", "root/cut.qcproj"] {
                             directory.write(name);
                         }
-                        directory.write("root-private/secret.mp4");
+                        directory.write("other/second.mp4");
                         return directory;
                     }
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -567,12 +589,13 @@ mod tests {
             fs::write(self.path.join(name), b"data").unwrap();
         }
 
-        fn canonical(&self) -> PathBuf {
-            fs::canonicalize(&self.path).unwrap()
+        /// The canonical path of the folder `name`.
+        fn folder(&self, name: &str) -> PathBuf {
+            fs::canonicalize(self.path.join(name)).unwrap()
         }
 
         fn root(&self) -> PathBuf {
-            folder(text(&self.path.join("root")).as_str()).unwrap()
+            self.folder("root")
         }
     }
 
@@ -586,12 +609,28 @@ mod tests {
         path.to_str().unwrap().to_owned()
     }
 
-    fn listed(root: &Path, directory: &str) -> Vec<String> {
-        list(root, directory, 0, MAX_LISTED).unwrap()["entries"]
+    /// The text of `rest` in `folder`, with the separator of the system for each `/`. `Path::join` of a
+    /// verbatim path of Windows would resolve a `.` and a `..`.
+    fn at(folder: &Path, rest: &str) -> String {
+        let separator = std::path::MAIN_SEPARATOR_STR;
+        format!(
+            "{}{separator}{}",
+            text(folder),
+            rest.replace('/', separator)
+        )
+    }
+
+    /// The names that a list of `folder` has.
+    fn listed(folder: &Path) -> Vec<String> {
+        list(&text(folder), 0, MAX_LISTED).unwrap()["entries"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|entry| entry["path"].as_str().unwrap().to_owned())
+            .map(|entry| {
+                let path = Path::new(entry["path"].as_str().unwrap());
+                assert_eq!(path.parent(), Some(folder));
+                last_name(path).unwrap().to_owned()
+            })
             .collect()
     }
 
@@ -611,150 +650,123 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_is_canonical_and_exists_on_this_computer() {
+    fn an_input_is_a_file_of_the_wanted_type_in_any_folder() {
         let directory = TestDirectory::new();
-        let root = directory.path.join("root");
-        assert_eq!(folder(&text(&root)), Some(fs::canonicalize(&root).unwrap()));
-        assert_eq!(folder(&text(&root.join("clip.mp4"))), None);
-        assert_eq!(folder(&text(&root.join("missing"))), None);
+        let root = directory.root();
         for path in [
-            "",
-            "root",
-            "..",
-            "C:root",
-            "\\\\server\\share",
-            "\\\\?\\UNC\\server\\share",
-            "\\\\.\\C:\\",
-            "/\0",
+            at(&root, "clip.mp4"),
+            at(&root, "sub/inner.MOV"),
+            at(&directory.folder("other"), "second.mp4"),
         ] {
-            assert_eq!(folder(path), None, "{path:?}");
+            assert_eq!(input(&path, false).as_ref(), Some(&path));
+            assert_eq!(checked_media_candidate(&path).as_ref(), Some(&path));
+            assert_eq!(input(&path, true), None, "{path}");
+        }
+        let project = at(&root, "cut.qcproj");
+        assert_eq!(input(&project, true).as_ref(), Some(&project));
+        assert_eq!(input(&project, false), None);
+        assert_eq!(checked_media_candidate(&project), None);
+    }
+
+    #[test]
+    fn a_canonical_path_must_still_fit_in_a_request() {
+        let prefix = "C:\\";
+        let text = format!(
+            "{prefix}{}🎬",
+            "剪".repeat(MAX_PATH_UNITS - prefix.len() - 2)
+        );
+        assert_eq!(
+            canonical_text(Path::new(&text)).as_deref(),
+            Some(text.as_str())
+        );
+        assert!(canonical_text(Path::new(&format!(r"\\?\{text}"))).is_none());
+    }
+
+    #[test]
+    fn a_path_must_be_absolute_and_of_this_computer() {
+        for path in FOREIGN_PATHS {
+            assert_eq!(input(path, false), None, "{path:?}");
+            assert_eq!(output(path, false), None, "{path:?}");
+            assert_eq!(list(path, 0, 10), None, "{path:?}");
+            assert_eq!(checked_media_candidate(path), None, "{path:?}");
         }
     }
 
     #[test]
-    fn an_input_is_a_file_of_the_wanted_type_below_the_root() {
+    #[cfg(unix)]
+    fn a_share_name_in_a_project_cannot_select_an_existing_local_file() {
         let directory = TestDirectory::new();
-        let root = directory.root();
-        assert_eq!(
-            input(&root, "clip.mp4", false),
-            Some(text(&root.join("clip.mp4")))
-        );
-        assert_eq!(
-            input(&root, "sub/inner.MOV", false),
-            Some(text(&root.join("sub").join("inner.MOV")))
-        );
-        assert_eq!(
-            input(&root, "cut.qcproj", true),
-            Some(text(&root.join("cut.qcproj")))
-        );
-        assert_eq!(input(&root, "cut.qcproj", false), None);
-        assert_eq!(input(&root, "clip.mp4", true), None);
+        let clip = at(&directory.root(), "clip.mp4");
+        assert!(Path::new(&clip).is_file());
+        assert_eq!(checked_media_candidate(&format!("/{clip}")), None);
     }
 
     #[test]
-    fn an_input_refuses_each_text_that_is_no_plain_relative_path() {
+    fn an_input_refuses_each_text_that_names_no_media_file() {
         let directory = TestDirectory::new();
         let root = directory.root();
         directory.write("root/notes.txt");
         directory.write("root/.mp4");
         fs::create_dir(root.join("folder.mp4")).unwrap();
-        let absolute = text(&root.join("clip.mp4"));
-        for path in [
+        for rest in [
             "",
-            ".",
-            "..",
             "sub",
             "missing.mp4",
+            "missing/clip.mp4",
             "notes.txt",
             ".mp4",
             "folder.mp4",
             "clip.mp4/",
+            "clip.mp4/.",
             "clip.mp4/clip.mp4",
-            "./clip.mp4",
-            "sub//inner.MOV",
-            "sub/../clip.mp4",
-            "../root-private/secret.mp4",
-            "sub\\inner.MOV",
-            "..\\root-private\\secret.mp4",
             "clip.mp4:other.mp4",
             "clip.mp4::$DATA",
-            "C:clip.mp4",
-            "C:/clip.mp4",
-            "\\\\server\\share\\clip.mp4",
-            "//server/share/clip.mp4",
             "clip.mp4\0",
             "cl\nip.mp4",
-            absolute.as_str(),
         ] {
-            assert_eq!(input(&root, path, false), None, "{path:?}");
+            let path = at(&root, rest);
+            assert_eq!(input(&path, false), None, "{path:?}");
+            assert_eq!(checked_media_candidate(&path), None, "{path:?}");
         }
-        assert_eq!(input(&root, &"a/".repeat(MAX_PATH_BYTES), false), None);
+        assert_eq!(input(&text(&root), false), None);
+        let long = format!("{}clip.mp4", "sub/../".repeat(MAX_PATH_UNITS / 7));
+        assert_eq!(checked_media_candidate(&at(&root, &long)), None);
+        #[cfg(unix)]
+        assert_eq!(input(&at(&root, "sub\\inner.MOV"), false), None);
     }
 
     #[test]
-    fn a_candidate_must_be_absolute_and_in_the_root() {
+    fn only_a_project_can_name_a_file_with_a_parent_component() {
         let directory = TestDirectory::new();
         let root = directory.root();
-        let clip = text(&root.join("clip.mp4"));
-        let project = text(&root.join("cut.qcproj"));
-        assert_eq!(checked_media_candidate(&root, &clip), Some(clip.clone()));
-        assert_eq!(
-            checked_project_candidate(&root, &project),
-            Some(project.clone())
-        );
-        assert_eq!(checked_media_candidate(&root, &project), None);
-        assert_eq!(checked_project_candidate(&root, &clip), None);
-
-        // The name of this sibling starts with the name of the root.
-        let sibling = directory.canonical().join("root-private");
-        let secret = text(&sibling.join("secret.mp4"));
-        assert!(Path::new(&secret).is_file());
-        for candidate in [
-            secret.as_str(),
-            "clip.mp4",
-            "\\\\server\\share\\clip.mp4",
-            "\\\\?\\UNC\\server\\share\\clip.mp4",
-            text(&root).as_str(),
-            text(&root.join("missing.mp4")).as_str(),
-            format!("{clip}/").as_str(),
-            format!("{clip}/.").as_str(),
-            format!("{clip}:other.mp4").as_str(),
-            format!("{clip}\0").as_str(),
+        let clip = at(&root, "clip.mp4");
+        let second = at(&directory.folder("other"), "second.mp4");
+        for (rest, wanted) in [
+            ("sub/../clip.mp4", Some(&clip)),
+            ("../other/second.mp4", Some(&second)),
+            ("sub/../../other/second.mp4", Some(&second)),
+            // The system would refuse these two, or read them as the file.
+            ("missing/../clip.mp4", None),
+            ("clip.mp4/../clip.mp4", None),
         ] {
-            assert_eq!(
-                checked_media_candidate(&root, candidate),
-                None,
-                "{candidate:?}"
-            );
+            let path = at(&root, rest);
+            assert_eq!(checked_media_candidate(&path).as_ref(), wanted, "{rest}");
+            assert_eq!(input(&path, false), None, "{rest}");
         }
-    }
+        assert_eq!(input(&at(&root, "sub//inner.MOV"), false), None);
+        assert_eq!(input(&at(&root, "./clip.mp4"), false), None);
 
-    #[test]
-    fn a_parent_component_of_a_candidate_stays_in_the_root() {
-        let directory = TestDirectory::new();
-        let root = directory.root();
-        // `Path::join` of a verbatim path of Windows would resolve the components.
-        let candidate = |parts: &[&str]| {
-            let separator = std::path::MAIN_SEPARATOR_STR;
-            format!("{}{separator}{}", text(&root), parts.join(separator))
-        };
-        assert_eq!(
-            checked_media_candidate(&root, &candidate(&["sub", "..", "clip.mp4"])),
-            Some(text(&root.join("clip.mp4")))
-        );
-        for parts in [
-            &["..", "root-private", "secret.mp4"][..],
-            &["..", "root", "clip.mp4"],
-            &["sub", "..", "..", "root-private", "secret.mp4"],
-            &["missing", "..", "clip.mp4"],
-            &["clip.mp4", "..", "clip.mp4"],
-        ] {
-            assert_eq!(
-                checked_media_candidate(&root, &candidate(parts)),
-                None,
-                "{parts:?}"
-            );
-        }
+        // One `..` too many. The system would stay in the root folder.
+        let depth = root.components().count();
+        let names: Vec<&str> = root
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => name.to_str(),
+                _ => None,
+            })
+            .collect();
+        let over = format!("{}{}/clip.mp4", "../".repeat(depth + 1), names.join("/"));
+        assert_eq!(checked_media_candidate(&at(&root, &over)), None);
     }
 
     #[cfg(target_os = "macos")]
@@ -771,11 +783,30 @@ mod tests {
         // The temporary folder of a user is below `/var`, which is a link.
         let directory = TestDirectory::new();
         let short = directory.path.join("root");
-        let clip = Some(text(&directory.root().join("clip.mp4")));
-        let candidate = text(&short.join("clip.mp4"));
-        assert_eq!(checked_media_candidate(&directory.root(), &candidate), clip);
-        assert_eq!(checked_media_candidate(&short, &candidate), clip);
-        assert_eq!(input(&short, "clip.mp4", false), clip);
+        let root = directory.root();
+        let clip = Some(at(&root, "clip.mp4"));
+        assert_eq!(input(&at(&short, "clip.mp4"), false), clip);
+        assert_eq!(checked_media_candidate(&at(&short, "clip.mp4")), clip);
+        assert_eq!(
+            output(&at(&short, "new.mp4"), false),
+            Some(at(&root, "new.mp4"))
+        );
+        assert_eq!(list(&text(&short), 0, 10), list(&text(&root), 0, 10));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_path_can_go_to_another_disk_of_this_computer() {
+        // `/Users` is on the data volume, and its parent is on the volume of the system.
+        let page = list("/", 0, MAX_LISTED).unwrap();
+        let users = json!({ "path": "/Users", "kind": "folder" });
+        assert!(page["entries"].as_array().unwrap().contains(&users));
+        assert_eq!(
+            resolve(Path::new("/Users")),
+            Some((PathBuf::from("/Users"), Kind::Folder))
+        );
+        assert!(is_local_volume(Path::new("/")));
+        assert!(!is_local_volume(Path::new("/missing/folder")));
     }
 
     #[cfg(unix)]
@@ -784,52 +815,60 @@ mod tests {
         use std::os::unix::fs::symlink;
         let directory = TestDirectory::new();
         let root = directory.root();
-        let outside = directory.canonical().join("root-private");
-        symlink(outside.join("secret.mp4"), root.join("file.mp4")).unwrap();
-        symlink(&outside, root.join("folder")).unwrap();
+        let other = directory.folder("other");
+        symlink(other.join("second.mp4"), root.join("file.mp4")).unwrap();
+        symlink(&other, root.join("folder")).unwrap();
         symlink(root.join("clip.mp4"), root.join("inside.mp4")).unwrap();
         symlink(root.join("sub"), root.join("inside")).unwrap();
-        for path in [
+        for rest in [
             "file.mp4",
-            "folder/secret.mp4",
+            "folder/second.mp4",
             "inside.mp4",
             "inside/inner.MOV",
         ] {
-            assert_eq!(input(&root, path, false), None, "{path}");
-            let candidate = text(&root.join(path));
-            assert_eq!(checked_media_candidate(&root, &candidate), None, "{path}");
+            let path = at(&root, rest);
+            assert!(Path::new(&path).is_file(), "{rest}");
+            assert_eq!(input(&path, false), None, "{rest}");
+            assert_eq!(checked_media_candidate(&path), None, "{rest}");
         }
         // The system would read this path beside the target of the link.
-        let through = format!("{}/folder/../clip.mp4", text(&root));
-        assert_eq!(checked_media_candidate(&root, &through), None);
-        assert_eq!(list(&root, "folder", 0, 10), None);
-        assert_eq!(listed(&root, ""), ["clip.mp4", "cut.qcproj", "sub"]);
+        let through = at(&root, "folder/../clip.mp4");
+        assert_eq!(checked_media_candidate(&through), None);
+        assert_eq!(output(&at(&root, "folder/new.mp4"), false), None);
+        assert_eq!(list(&at(&root, "folder"), 0, 10), None);
+        assert_eq!(listed(&root), ["clip.mp4", "cut.qcproj", "sub"]);
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_link_in_the_place_of_the_root_is_refused() {
+    fn a_link_in_the_place_of_a_parent_folder_is_refused() {
         let directory = TestDirectory::new();
         let root = directory.root();
-        assert!(input(&root, "clip.mp4", false).is_some());
-        fs::rename(&root, directory.canonical().join("moved")).unwrap();
-        std::os::unix::fs::symlink(directory.canonical().join("moved"), &root).unwrap();
-        assert!(root.join("clip.mp4").is_file());
-        assert_eq!(input(&root, "clip.mp4", false), None);
-        assert_eq!(output(&root, "new.mp4", false), None);
-        assert_eq!(list(&root, "", 0, 10), None);
+        let clip = at(&root, "clip.mp4");
+        let inner = at(&root, "sub/inner.MOV");
+        assert!(input(&clip, false).is_some());
+        let moved = directory.folder("other").join("moved");
+        fs::rename(&root, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &root).unwrap();
+        assert!(Path::new(&clip).is_file());
+        assert_eq!(input(&clip, false), None);
+        assert_eq!(input(&inner, false), None);
+        assert_eq!(output(&at(&root, "new.mp4"), false), None);
+        assert_eq!(output(&at(&root, "sub/new.mp4"), false), None);
+        assert_eq!(list(&text(&root), 0, 10), None);
+        assert_eq!(list(&at(&root, "sub"), 0, 10), None);
     }
 
     #[test]
     fn a_file_with_a_second_hard_link_is_refused() {
         let directory = TestDirectory::new();
         let root = directory.root();
-        let secret = directory.path.join("root-private/secret.mp4");
-        fs::hard_link(secret, root.join("linked.mp4")).unwrap();
-        assert_eq!(input(&root, "linked.mp4", false), None);
-        let candidate = text(&root.join("linked.mp4"));
-        assert_eq!(checked_media_candidate(&root, &candidate), None);
-        assert_eq!(listed(&root, ""), ["clip.mp4", "cut.qcproj", "sub"]);
+        let second = directory.path.join("other/second.mp4");
+        fs::hard_link(second, root.join("linked.mp4")).unwrap();
+        let linked = at(&root, "linked.mp4");
+        assert_eq!(input(&linked, false), None);
+        assert_eq!(checked_media_candidate(&linked), None);
+        assert_eq!(listed(&root), ["clip.mp4", "cut.qcproj", "sub"]);
     }
 
     #[cfg(windows)]
@@ -840,14 +879,15 @@ mod tests {
         let made = crate::procutil::command_without_console("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(directory.path.join("root").join("folder"))
-            .arg(directory.path.join("root-private"))
+            .arg(directory.path.join("other"))
             .output()
             .unwrap();
         assert!(made.status.success(), "{made:?}");
-        assert!(root.join("folder").join("secret.mp4").is_file());
-        assert_eq!(input(&root, "folder/secret.mp4", false), None);
-        assert_eq!(list(&root, "folder", 0, 10), None);
-        assert_eq!(listed(&root, ""), ["clip.mp4", "cut.qcproj", "sub"]);
+        assert!(root.join("folder").join("second.mp4").is_file());
+        assert_eq!(input(&at(&root, "folder/second.mp4"), false), None);
+        assert_eq!(output(&at(&root, "folder/new.mp4"), false), None);
+        assert_eq!(list(&at(&root, "folder"), 0, 10), None);
+        assert_eq!(listed(&root), ["clip.mp4", "cut.qcproj", "sub"]);
     }
 
     #[cfg(windows)]
@@ -855,57 +895,74 @@ mod tests {
     fn a_plain_drive_path_names_the_file_of_the_verbatim_path() {
         let directory = TestDirectory::new();
         let root = directory.root();
-        let clip = text(&root.join("clip.mp4"));
+        let clip = at(&root, "clip.mp4");
         let plain = clip.strip_prefix("\\\\?\\").unwrap();
-        for candidate in [
+        for path in [
             plain.to_owned(),
             plain.to_ascii_lowercase(),
             plain.replace('\\', "/"),
         ] {
-            assert_eq!(
-                checked_media_candidate(&root, &candidate).as_ref(),
-                Some(&clip),
-                "{candidate}"
-            );
+            assert_eq!(input(&path, false).as_ref(), Some(&clip), "{path}");
+            assert_eq!(checked_media_candidate(&path).as_ref(), Some(&clip));
         }
-        let device = format!("\\\\.\\{plain}");
-        assert_eq!(checked_media_candidate(&root, &device), None);
+        let plain_root = text(&root).strip_prefix("\\\\?\\").unwrap().to_owned();
+        assert_eq!(
+            output(&at(Path::new(&plain_root), "new.mp4"), false),
+            Some(at(&root, "new.mp4"))
+        );
+        assert_eq!(list(&plain_root, 0, 10), list(&text(&root), 0, 10));
+        // A path with no drive, and the path of a device.
+        assert_eq!(input(&plain[2..], false), None);
+        assert_eq!(input(&format!("\\\\.\\{plain}"), false), None);
+
+        assert!(is_local_volume(&root));
+        assert!(!is_local_volume(Path::new("\\\\server\\share\\")));
+        assert!(!is_local_volume(Path::new("\\\\?\\UNC\\server\\share\\")));
     }
 
     #[test]
     fn an_output_is_a_new_name_with_the_extension_of_an_export_or_a_project() {
         let directory = TestDirectory::new();
         let root = directory.root();
-        for name in ["a.mp4", "a.MOV", "a.mkv", "a.m4a", "a.mka", "剪辑 1.mp4"] {
-            assert_eq!(
-                output(&root, name, false),
-                Some(text(&root.join(name))),
-                "{name}"
-            );
-            assert_eq!(output(&root, name, true), None, "{name}");
+        for name in [
+            "a.mp4",
+            "a.MOV",
+            "a.mkv",
+            "a.m4a",
+            "a.mka",
+            "剪辑 1.mp4",
+            "sub/a.mp4",
+        ] {
+            let path = at(&root, name);
+            assert_eq!(output(&path, false).as_ref(), Some(&path));
+            assert_eq!(output(&path, true), None, "{name}");
         }
-        assert_eq!(
-            output(&root, "new.qcproj", true),
-            Some(text(&root.join("new.qcproj")))
-        );
+        let project = at(&directory.folder("other"), "new.qcproj");
+        assert_eq!(output(&project, true).as_ref(), Some(&project));
         // An export writes none of these, and the first two are files that a client can open.
         for name in ["a.wav", "a.webm", "new.qcproj", "a.txt", "a"] {
-            assert_eq!(output(&root, name, false), None, "{name}");
+            assert_eq!(output(&at(&root, name), false), None, "{name}");
         }
+        // The answer alone creates nothing.
+        assert_eq!(listed(&root), ["clip.mp4", "cut.qcproj", "sub"]);
     }
 
     #[test]
-    fn an_output_refuses_each_text_that_is_no_plain_name() {
+    fn an_output_needs_a_folder_that_exists_and_a_plain_name() {
         let directory = TestDirectory::new();
         let root = directory.root();
-        for name in [
+        for rest in [
             "",
             ".mp4",
             ".hidden.mp4",
-            "sub/new.mp4",
+            "missing/new.mp4",
+            "clip.mp4/new.mp4",
             "../new.mp4",
+            "sub/../new.mp4",
+            "./new.mp4",
             "/new.mp4",
-            "sub\\new.mp4",
+            "new.mp4/",
+            "new.mp4/.",
             "C:new.mp4",
             "new.txt:new.mp4",
             "new.mp4:stream",
@@ -918,10 +975,12 @@ mod tests {
             "com1.mp4",
             "new\u{202e}4pm.mov",
         ] {
-            assert_eq!(output(&root, name, false), None, "{name:?}");
+            assert_eq!(output(&at(&root, rest), false), None, "{rest:?}");
         }
         let long = format!("{}.mp4", "a".repeat(MAX_NAME_UNITS));
-        assert_eq!(output(&root, &long, false), None);
+        assert_eq!(output(&at(&root, &long), false), None);
+        #[cfg(unix)]
+        assert_eq!(output(&at(&root, "sub\\new.mp4"), false), None);
     }
 
     #[test]
@@ -929,14 +988,14 @@ mod tests {
         let directory = TestDirectory::new();
         let root = directory.root();
         fs::create_dir(root.join("folder.mp4")).unwrap();
-        assert_eq!(output(&root, "clip.mp4", false), None);
-        assert_eq!(output(&root, "folder.mp4", false), None);
-        assert_eq!(output(&root, "cut.qcproj", true), None);
+        assert_eq!(output(&at(&root, "clip.mp4"), false), None);
+        assert_eq!(output(&at(&root, "folder.mp4"), false), None);
+        assert_eq!(output(&at(&root, "cut.qcproj"), true), None);
         #[cfg(unix)]
         {
-            let missing = directory.canonical().join("root-private/new.mp4");
+            let missing = directory.folder("other").join("new.mp4");
             std::os::unix::fs::symlink(missing, root.join("dangling.mp4")).unwrap();
-            assert_eq!(output(&root, "dangling.mp4", false), None);
+            assert_eq!(output(&at(&root, "dangling.mp4"), false), None);
         }
     }
 
@@ -960,77 +1019,74 @@ mod tests {
     }
 
     #[test]
-    fn a_list_has_sorted_pages_of_relative_paths_and_no_other_file() {
+    fn a_list_has_sorted_pages_of_absolute_paths_and_no_other_file() {
         let directory = TestDirectory::new();
         let root = directory.root();
         for name in ["B.wav", "notes.txt", "._clip.mp4", ".hidden.mp4"] {
             directory.write(&format!("root/{name}"));
         }
         fs::create_dir(root.join(".git")).unwrap();
+        let folder = text(&root);
         assert_eq!(
-            list(&root, "", 0, 3),
+            list(&folder, 0, 3),
             Some(json!({
                 "entries": [
-                    { "path": "B.wav", "kind": "media" },
-                    { "path": "clip.mp4", "kind": "media" },
-                    { "path": "cut.qcproj", "kind": "project" },
+                    { "path": at(&root, "B.wav"), "kind": "media" },
+                    { "path": at(&root, "clip.mp4"), "kind": "media" },
+                    { "path": at(&root, "cut.qcproj"), "kind": "project" },
                 ],
                 "nextOffset": 3,
             }))
         );
+        let sub = at(&root, "sub");
         assert_eq!(
-            list(&root, "", 3, 3),
+            list(&folder, 3, 3),
             Some(json!({
-                "entries": [{ "path": "sub", "kind": "folder" }],
+                "entries": [{ "path": sub, "kind": "folder" }],
                 "nextOffset": null,
             }))
-        );
-        assert_eq!(
-            list(&root, "sub", 0, usize::MAX),
-            Some(json!({
-                "entries": [{ "path": "sub/inner.MOV", "kind": "media" }],
-                "nextOffset": null,
-            }))
-        );
-        assert_eq!(
-            list(&root, "", usize::MAX, usize::MAX),
-            Some(json!({ "entries": [], "nextOffset": null }))
         );
         // A client can send each path of a list back.
-        assert!(input(&root, "sub/inner.MOV", false).is_some());
+        let inner = at(&root, "sub/inner.MOV");
+        assert_eq!(
+            list(&sub, 0, usize::MAX),
+            Some(json!({
+                "entries": [{ "path": inner, "kind": "media" }],
+                "nextOffset": null,
+            }))
+        );
+        assert_eq!(input(&inner, false), Some(inner));
+        assert_eq!(
+            list(&folder, usize::MAX, usize::MAX),
+            Some(json!({ "entries": [], "nextOffset": null }))
+        );
     }
 
     #[test]
-    fn a_list_refuses_another_folder_and_a_scan_without_end() {
+    fn a_list_refuses_each_text_that_names_no_folder_and_a_scan_without_end() {
         let directory = TestDirectory::new();
         let root = directory.root();
-        for path in [
-            "..",
-            "../root-private",
-            "sub/..",
-            "sub/",
-            "/",
-            ".",
-            "sub\\..",
-            "clip.mp4",
-            "missing",
+        let sub = list(&at(&root, "sub"), 0, 10).unwrap();
+        assert_eq!(list(&at(&root, "sub/"), 0, 10), Some(sub));
+        for rest in [
+            "..", "../other", "sub/..", "sub//", ".", "clip.mp4", "missing",
         ] {
-            assert_eq!(list(&root, path, 0, 10), None, "{path:?}");
+            assert_eq!(list(&at(&root, rest), 0, 10), None, "{rest:?}");
         }
-        assert_eq!(list(&root, "", 0, 0), None);
-        // The root of the test has three entries.
-        assert!(list_within(&root, "", 0, 10, 3).is_some());
-        assert_eq!(list_within(&root, "", 0, 10, 2), None);
+        let folder = text(&root);
+        assert_eq!(list(&folder, 0, 0), None);
+        // The folder of the test has three entries.
+        assert!(list_within(&folder, 0, 10, 3).is_some());
+        assert_eq!(list_within(&folder, 0, 10, 2), None);
     }
 
     #[test]
     fn a_page_has_a_largest_size() {
         let directory = TestDirectory::new();
-        let root = directory.root();
         for index in 0..MAX_LISTED {
             directory.write(&format!("root/sub/{index:03}.mp3"));
         }
-        let page = list(&root, "sub", 0, usize::MAX).unwrap();
+        let page = list(&at(&directory.root(), "sub"), 0, usize::MAX).unwrap();
         assert_eq!(page["entries"].as_array().unwrap().len(), MAX_LISTED);
         assert_eq!(page["nextOffset"], MAX_LISTED);
     }

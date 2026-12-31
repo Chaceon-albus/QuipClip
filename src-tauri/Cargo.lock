@@ -3118,6 +3118,7 @@ dependencies = [
  "http-range",
  "hyper",
  "hyper-util",
+ "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",

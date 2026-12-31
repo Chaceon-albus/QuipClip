@@ -19,13 +19,14 @@
 //!
 //! That access is for reads of the project. The user can allow more at the start, each thing alone: the
 //! pictures and the sound, the control of the playback, the edits of the segments, the export panel,
-//! the files of a folder, the save of a copy, the speech recognition and the direct export
+//! the files, the save of a copy, the speech recognition and the direct export
 //! (`project::McpPermissions`). The choice is for all clients, a rotation keeps it, and nothing on the
 //! disk remembers it. A client gets pictures and sound as data in an answer.
 //!
-//! The files need an input folder, and the save and the direct export need an output folder. The user
-//! chooses both for one start, and the start fails without a folder that it needs. The access keeps
-//! them until the stop (`project::ProjectGrant`). Their paths go into no status, no event and no log.
+//! The client names each file and each folder with an absolute path on this computer (`paths`). There
+//! is no folder to choose at the start, and a permission alone opens each place that QuipClip can
+//! reach (ADR 122). A save and a direct export make a new file and never replace one. The paths go
+//! into no status, no event and no log.
 //!
 //! # Actions
 //!
@@ -51,7 +52,7 @@
 //! - `tools`: what a client can call.
 //! - `action`: the arguments, the permissions and the results of the tools that act.
 //! - `workflow`: the tools for files, copies of the project, speech recognition and direct export.
-//! - `paths`: the folders of a start, and the files inside them.
+//! - `paths`: the checks of the absolute paths of a client, and the list of a folder.
 //! - `project`: the reads and the actions, which the page of the main window takes and answers.
 //! - `media`: the limits of the decoder, and its files in the result of a tool.
 //! - `decode`: the decoder, which makes pictures and sound with FFmpeg.
@@ -76,6 +77,6 @@ mod workflow;
 mod tests;
 
 pub use pairing::PairingView;
+pub use project::McpPermissions;
 pub(crate) use project::ProjectRequests;
-pub use project::{McpFolders, McpPermissions};
 pub use service::{McpError, McpErrorCode, McpService, McpStatus};

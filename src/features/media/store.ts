@@ -22,10 +22,10 @@ import { normalizeImportMediaError } from "./validation";
  */
 export interface MediaStoreDependencies {
   /**
-   * Function to import media at the given path. Defaults to `importMedia`. It gets `inputRoot` only
-   * for an import that has this limit (ADR 121).
+   * Function to import media at the given path. Defaults to `importMedia`. It gets `mcp`, as true,
+   * only for an import for an MCP client (ADR 122).
    */
-  importMedia?: (path: string, inputRoot?: string) => Promise<ImportMediaResult>;
+  importMedia?: (path: string, mcp?: boolean) => Promise<ImportMediaResult>;
 }
 
 /**
@@ -40,10 +40,8 @@ export function createMediaStore(
 ): StoreApi<MediaStoreState> {
   const importMediaFn =
     dependencies.importMedia ??
-    ((path: string, inputRoot?: string) =>
-      inputRoot === undefined
-        ? importMedia(path)
-        : importMedia(path, undefined, { inputRoot }));
+    ((path: string, mcp?: boolean) =>
+      mcp === true ? importMedia(path, undefined, { mcp }) : importMedia(path));
   let latestRequestId = 0;
 
   return createStore<MediaStoreState>()((set, get) => ({
@@ -110,10 +108,9 @@ export function createMediaStore(
       }));
 
       try {
-        const { inputRoot } = options;
-        const result = await (inputRoot === undefined
-          ? importMediaFn(path)
-          : importMediaFn(path, inputRoot));
+        const result = await (options.mcp === true
+          ? importMediaFn(path, true)
+          : importMediaFn(path));
 
         // Discard stale responses from superseded requests
         if (requestId !== latestRequestId) {

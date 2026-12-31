@@ -34,10 +34,11 @@ export interface ImportClipsReport {
   readonly added: readonly ImportedClip[];
 }
 
-/** The parts of an import for an MCP client (ADR 121), which the user did not start. */
+/**
+ * The parts of an import for an MCP client (ADR 121), which the user did not start. The backend checks
+ * the path of each file by the rules for a client (ADR 122).
+ */
 export interface ClientImport {
-  /** The folder that must hold each file. The backend tests it again when it opens the file. */
-  readonly inputRoot: string;
   /**
    * True while the request can still change the project. The import tests it before each file, when the
    * answer of the file comes, and directly before its clip joins. After false, it imports nothing more.
@@ -175,7 +176,7 @@ async function importClipsNow(
     // earlier import of the same source.
     const fresh: { answer: ImportMediaResult | null } = { answer: null };
     const result: ImportMediaResult | null = await media.getState().importPath(path, {
-      ...(client === undefined ? {} : { inputRoot: client.inputRoot }),
+      ...(client === undefined ? {} : { mcp: true }),
       onAnswer: (answer) => {
         fresh.answer = answer;
       },

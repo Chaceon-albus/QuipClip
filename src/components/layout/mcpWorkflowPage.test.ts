@@ -47,13 +47,8 @@ describe("mcpWorkflowRunners", () => {
     expect(await importMedia("/in/a.mp4", task)).toBe("import");
     expect(page.importMcpMedia).toHaveBeenCalledExactlyOnceWith("/in/a.mp4", task);
 
-    // The folder limits the files that the project can use, so it must not change places.
-    expect(await openProject("/in/a.qcproj", "/in", task)).toBe("open");
-    expect(page.openMcpProject).toHaveBeenCalledExactlyOnceWith(
-      "/in/a.qcproj",
-      "/in",
-      task,
-    );
+    expect(await openProject("/in/a.qcproj", task)).toBe("open");
+    expect(page.openMcpProject).toHaveBeenCalledExactlyOnceWith("/in/a.qcproj", task);
 
     expect(await saveProject("/out/b.qcproj", task)).toBe("save");
     expect(page.saveMcpProject).toHaveBeenCalledExactlyOnceWith("/out/b.qcproj", task);

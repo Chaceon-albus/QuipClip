@@ -20,10 +20,11 @@ export interface ProjectClientOptions {
 /** Options of `loadProject`. */
 export interface LoadProjectOptions extends ProjectClientOptions {
   /**
-   * The folder that an MCP client can read (ADR 121). The backend then answers only the canonical
-   * paths of files in this folder as candidates, and a source can have none.
+   * True for a load for an MCP client (ADR 122). The backend then checks the path by the rules for a
+   * client. It answers only the canonical paths of files that pass these rules as candidates, and a
+   * source can have none.
    */
-  inputRoot?: string;
+  mcp?: boolean;
 }
 
 /** Options of `saveProject`. */
@@ -33,11 +34,11 @@ export interface SaveProjectOptions extends ProjectClientOptions {
 }
 
 /**
- * Invokes the backend `load_project` command with arguments `{ path }`, and `inputRoot` when the
- * options have it.
+ * Invokes the backend `load_project` command with arguments `{ path }`, and `mcp` when the options
+ * set it.
  *
  * @param path The path of the project file.
- * @param options Optional client configuration containing custom invoke and the input folder.
+ * @param options Optional client configuration containing custom invoke and `mcp`.
  * @returns The canonical path of the file, the document, and the candidate paths of each source.
  * @throws ProjectCommandError if the backend rejects or returns data of the wrong shape.
  */
@@ -46,13 +47,13 @@ export async function loadProject(
   options: LoadProjectOptions = {},
 ): Promise<LoadProjectResult> {
   const invoke = options.invoke ?? invokeCommand;
-  const { inputRoot } = options;
+  const mcp = options.mcp === true;
   try {
     const rawResult = await invoke<unknown>(
       BACKEND_COMMANDS.LOAD_PROJECT,
-      inputRoot === undefined ? { path } : { path, inputRoot },
+      mcp ? { path, mcp } : { path },
     );
-    return validateLoadProjectResult(rawResult, inputRoot !== undefined);
+    return validateLoadProjectResult(rawResult, mcp);
   } catch (error) {
     throw normalizeProjectCommandError(error);
   }

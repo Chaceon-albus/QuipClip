@@ -355,13 +355,13 @@ function isRevision(value: unknown): value is string {
  * different paths, and its last path is the `path` of its source: the relative candidate comes
  * first.
  *
- * @param restricted True for a load with an input folder (ADR 121). The backend then leaves out each
- *   file outside the folder and answers canonical paths, so a list can be empty, and its last path can
- *   differ from the `path` of its source.
+ * @param mcp True for a load for an MCP client (ADR 122). The backend then leaves out each file that
+ *   does not pass the rules for a client and answers canonical paths, so a list can be empty, and its
+ *   last path can differ from the `path` of its source.
  */
 export function validateLoadProjectResult(
   value: unknown,
-  restricted = false,
+  mcp = false,
 ): LoadProjectResult {
   const r = asRecord(value);
   if (r === null || !hasExactKeys(r, ["path", "project", "candidates", "revision"])) {
@@ -385,10 +385,10 @@ export function validateLoadProjectResult(
       list.length > 2 ||
       !list.every(isNonEmptyString) ||
       new Set(list).size !== list.length ||
-      (!restricted && list[list.length - 1] !== project.sources[index].path)
+      (!mcp && list[list.length - 1] !== project.sources[index].path)
     ) {
       fail(
-        restricted
+        mcp
           ? `candidates[${index}] must be at most two different paths`
           : `candidates[${index}] must be one or two different paths that end with the source path`,
       );

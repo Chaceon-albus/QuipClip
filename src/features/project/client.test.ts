@@ -92,10 +92,10 @@ describe("project clients", () => {
     expect(project.sources[0].relPath).toBe("clips/a.mp4");
   });
 
-  it("loads with an input folder, where a source can have no candidate (ADR 121)", async () => {
+  it("loads for an MCP client, where a source can have no candidate (ADR 122)", async () => {
     const source = {
       id: "s1",
-      path: "/outside/a.mp4",
+      path: "/link/a.mp4",
       size: 10,
       mtime: 1,
       videoStreamIndex: 0,
@@ -114,21 +114,21 @@ describe("project clients", () => {
       candidates: [candidates],
       revision: REVISION,
     });
-    for (const candidates of [[], ["/in/a.mp4"]]) {
+    for (const candidates of [[], ["/real/a.mp4"]]) {
       const mockInvoke = vi.fn().mockResolvedValue(answerWith(candidates));
       const result = await loadProject("/in/cut.qcproj", {
         invoke: mockInvoke,
-        inputRoot: "/in",
-      });
-      expect(mockInvoke).toHaveBeenCalledWith("load_project", {
-        path: "/in/cut.qcproj",
-        inputRoot: "/in",
+        mcp: true,
       });
       expect(result.candidates).toEqual([candidates]);
       // The load of the user still needs the path of the source as the last candidate.
       await expect(
         loadProject("/in/cut.qcproj", { invoke: mockInvoke }),
       ).rejects.toMatchObject({ code: "unknown" });
+      expect(mockInvoke.mock.calls).toStrictEqual([
+        ["load_project", { path: "/in/cut.qcproj", mcp: true }],
+        ["load_project", { path: "/in/cut.qcproj" }],
+      ]);
     }
   });
 

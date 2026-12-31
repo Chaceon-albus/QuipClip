@@ -144,6 +144,7 @@ document summarizes them and shows how the parts fit together.
 | [`119-let-an-mcp-client-control-the-editor.md`](../.agents/decisions/119-let-an-mcp-client-control-the-editor.md)                                                       | The user can allow playback control, segment edits and export setup separately             |
 | [`120-set-up-the-bridge-from-the-connection-prompt.md`](../.agents/decisions/120-set-up-the-bridge-from-the-connection-prompt.md)                                       | The prompt includes bridge settings and the AI window fits its content                     |
 | [`121-let-an-mcp-client-use-selected-folders-and-run-jobs.md`](../.agents/decisions/121-let-an-mcp-client-use-selected-folders-and-run-jobs.md)                         | A client can use selected folders, recognize speech and export to new files                |
+| [`122-use-local-absolute-paths-for-mcp-files.md`](../.agents/decisions/122-use-local-absolute-paths-for-mcp-files.md)                                                   | A client with file permissions supplies absolute local paths                               |
 
 ## Shape
 
@@ -253,9 +254,11 @@ only its own next step. The editor keeps that information in memory.
 Opening export settings leaves the destination and the start to the user.
 
 ADR 121 adds independent permissions for input files, saving projects,
-recognition and direct export. Rust checks paths against the directories
-the user selected for this start. These checks also apply to the sources
-of an opened project. Automated writes can publish only a new file.
+recognition and direct export. With ADR 122 the client supplies absolute
+local paths. The server starts without a folder selection. Rust checks
+each path, including the sources of a project in other directories.
+Only `list_files` returns absolute paths to the client. Automated writes
+can publish only a new file.
 The main window runs the work through the existing editor services.
 It tracks jobs by access and project. Only the same access can query a
 job or request cancellation of its recognition or export. The editor

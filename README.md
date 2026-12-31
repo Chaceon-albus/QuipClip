@@ -462,12 +462,12 @@ Click **Copy connection prompt** and paste the prompt into
 a client you trust. You can add a request such as “Find the first
 mention of the interview date in the subtitles.”
 
-| Access                  | What the client can do                                                                                                                             |
-| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Read only** (default) | Read project information, existing subtitles and waveform levels.                                                                                  |
-| **Assist editing**      | Read the project, view frames, listen to audio, transcribe speech, control playback, edit segments and open export settings. You start the export. |
-| **Full workflow**       | Do everything in **Assist editing**, browse and open files in the input folder and save projects and exports as new files in the output folder.    |
-| **Custom**              | Start with the current choices and adjust individual permissions.                                                                                  |
+| Access                  | What the client can do                                                                                                                               |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Read only** (default) | Read project information, existing subtitles and waveform levels.                                                                                    |
+| **Assist editing**      | Read the project, view frames, listen to audio, transcribe speech, control playback, edit segments and open export settings. You start the export.   |
+| **Full workflow**       | Do everything in **Assist editing**, browse local folders, open media and projects, and save projects and exports as new files without confirmation. |
+| **Custom**              | Start with the current choices and adjust individual permissions.                                                                                    |
 
 All connected clients get the same access until you stop the server.
 Each new start defaults to **Read only**.
@@ -565,22 +565,27 @@ project before trying again. The action may already have taken effect.
 
 **Work from an empty timeline.** In **AI**, select **Full workflow**.
 For narrower access, select **Custom** and allow just **Open files
-and projects**, **Edit segments** and **Run exports**. Choose an input
-folder and an output folder before you start the server. After pairing,
-ask the client to import `interview.mp4`, mark the first ten seconds
-and export that segment as `intro.mp4`.
+and projects**, **Edit segments** and **Run exports**. Start the
+server and pair the client. Give the client the full paths in your
+request. For example, "Import `/Users/sam/Movies/interview.mp4`,
+mark the first ten seconds and export that segment to
+`/Users/sam/Desktop/intro.mp4`." On Windows, use paths such as
+`D:\Footage\interview.mp4` and `C:\Exports\intro.mp4`.
 
 | Permission                  | Tools                                        | What the client can do                                                                                                                                   |
 | --------------------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Open files and projects** | `list_files`, `import_media`, `open_project` | Browse the input folder and its subfolders, append one media file or open a `.qcproj` file. All project sources must be in that folder tree.             |
+| **Open files and projects** | `list_files`, `import_media`, `open_project` | List folders, media and projects, append a media file or open a `.qcproj` file. Project sources can be in different local folders.                       |
 | **Save projects**           | `save_project`                               | Save the current project as a new `.qcproj` file. It can contain local source paths.                                                                     |
 | **Recognize speech**        | `start_transcription`                        | Transcribe the entire source of a clip, including speech outside the marked segments, with an engine already set up on this computer.                    |
 | **Run exports**             | `start_export`                               | Choose settings and write an export without asking you to confirm. The file can contain pictures and sound even if the client cannot read media samples. |
 
-Use input paths from `list_files`, relative to the input folder.
-QuipClip refuses to discard unsaved work or choose a replacement
-source. For a save or export, give a new file name directly in the
-output folder. QuipClip refuses to overwrite an existing file.
+**File access applies across local folders** that QuipClip can access.
+The client can send file paths to its AI provider. Give `list_files`
+the absolute path of a folder in `directory`. It returns absolute
+paths. For an import, open, save or export, give the absolute file
+path in `path`. QuipClip refuses to discard unsaved work or choose a
+replacement source. A save or export needs a new file in an existing
+folder. QuipClip never overwrites an existing file through these tools.
 
 **Run exports** lets the client call `list_export_presets`.
 For `start_export`, use the active preset or specify a `presetId`.

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createMediaStore } from "@/features/media/store";
 import { ImportMediaError, type ImportMediaResult } from "@/features/media/types";
 import type { WorkflowTask } from "@/features/mcpProject/workflow";
+import type { LoadProjectOptions } from "@/features/project/client";
 import type {
   OpenProjectOptions,
   OpenProjectResult,
@@ -19,7 +20,7 @@ function harness(
   files: Record<string, ImportMediaResult | Held<ImportMediaResult>> = {},
 ) {
   const facts = { busy: false, blocksOpen: false, canOpen: true, current: true };
-  const readMedia = vi.fn((path: string, _inputRoot?: string) => {
+  const readMedia = vi.fn((path: string, _mcp?: boolean) => {
     const file = files[path];
     if (file === undefined) {
       return Promise.reject(new ImportMediaError({ code: "pathNotFound" }));
@@ -38,7 +39,7 @@ function harness(
   const saveNew = vi.fn((path: string): Promise<ProjectSaveResult> =>
     Promise.resolve({ status: "saved", path, bound: true }),
   );
-  const loadProject = vi.fn((_path: string, _inputRoot: string) =>
+  const loadProject = vi.fn((_path: string, _options?: LoadProjectOptions) =>
     Promise.reject<LoadProjectResult>(new Error("not used")),
   );
   const operations = createMcpFiles({
@@ -82,7 +83,7 @@ function harness(
     task,
     timeline,
     importMedia: (path: string) => operations.importMcpMedia(path, task),
-    open: (path = PROJECT) => operations.openMcpProject(path, "/in", task),
+    open: (path = PROJECT) => operations.openMcpProject(path, task),
     save: (path = "/out/new.qcproj") => operations.saveMcpProject(path, task),
     paths: () =>
       timeline
@@ -130,17 +131,17 @@ describe("importMcpMedia", () => {
     expect(sound.paths()).toEqual(["/in/a.m4a"]);
   });
 
-  it("limits the import to the directory of the file, and a root keeps its separator", async () => {
-    for (const [path, inputRoot] of [
-      ["/in/sub/a.mp4", "/in/sub"],
-      ["/a.mp4", "/"],
-      ["C:\\a.mp4", "C:\\"],
-      ["\\\\?\\C:\\a.mp4", "\\\\?\\C:\\"],
-      ["\\\\?\\C:\\in\\a.mp4", "\\\\?\\C:\\in"],
-    ] as const) {
+  it("imports from any folder with the checks for a client, and refuses a name alone", async () => {
+    for (const path of [
+      "/in/sub/a.mp4",
+      "/a.mp4",
+      "C:\\a.mp4",
+      "\\\\?\\C:\\a.mp4",
+      "\\\\?\\C:\\in\\a.mp4",
+    ]) {
       const h = harness({ [path]: mediaAt(path) });
       expect(await h.importMedia(path)).toBeNull();
-      expect(h.readMedia.mock.calls).toEqual([[path, inputRoot]]);
+      expect(h.readMedia.mock.calls).toEqual([[path, true]]);
     }
     const h = harness();
     expect(await h.importMedia("a.mp4")).toBe("invalidPath");
@@ -186,7 +187,7 @@ describe("importMcpMedia", () => {
 });
 
 describe("openMcpProject", () => {
-  it("opens through the guard, with the input folder and the commit of the job", async () => {
+  it("opens through the guard, with the load for a client and the commit of the job", async () => {
     const h = harness();
     const end = h.open();
     expect(h.requestOpenProject.mock.calls[0]?.[0]).toBe(PROJECT);
@@ -197,8 +198,7 @@ describe("openMcpProject", () => {
     }
 
     await client.loadProject(PROJECT).catch(() => undefined);
-    expect(h.loadProject).toHaveBeenCalledWith(PROJECT, "/in");
-    expect(client.inputRoot).toBe("/in");
+    expect(h.loadProject).toHaveBeenCalledExactlyOnceWith(PROJECT, { mcp: true });
     expect(client.isBusy()).toBe(false);
     h.facts.blocksOpen = true;
     expect(client.isBusy()).toBe(true);

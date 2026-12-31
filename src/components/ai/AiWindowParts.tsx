@@ -160,13 +160,10 @@ export function ClientRow({
  */
 export function Row({
   label,
-  labelId,
   htmlFor,
   children,
 }: {
   label: string;
-  /** The id of the label, for a button of the row that the label completes. */
-  labelId?: string;
   /** The control that the label names, or undefined when the row shows a text. */
   htmlFor?: string;
   children: ReactNode;
@@ -175,11 +172,9 @@ export function Row({
   return (
     <div className="flex items-center gap-2 max-[420px]:flex-col max-[420px]:items-stretch max-[420px]:gap-1">
       {htmlFor === undefined ? (
-        <span id={labelId} className={className}>
-          {label}
-        </span>
+        <span className={className}>{label}</span>
       ) : (
-        <label id={labelId} htmlFor={htmlFor} className={className}>
+        <label htmlFor={htmlFor} className={className}>
           {label}
         </label>
       )}

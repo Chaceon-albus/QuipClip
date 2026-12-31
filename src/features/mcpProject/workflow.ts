@@ -3,7 +3,7 @@
  * the boundary, and the jobs that it starts.
  *
  * Only Rust makes these requests. It checked the permission, and it put the real path of a file in the
- * place of the name that the client sent. As for an action, it adds `owner`, the opaque name of the access,
+ * place of the path that the client sent. As for an action, it adds `owner`, the opaque name of the access,
  * and `expiresAtMs`. The tests of the project, of the revision and of the time and the start of a job run
  * with no wait between them.
  *
@@ -91,15 +91,9 @@ export interface McpWorkflowExport {
   readonly audioBitrate?: number;
 }
 
-/** The requests that start a job. `name` is the file name that the client gave. */
+/** The requests that start a job. `name` is the name of the new file, with no folder. */
 type McpJobCommand =
-  | { readonly operation: "import_media"; readonly path: string }
-  | {
-      readonly operation: "open_project";
-      readonly path: string;
-      /** The folder that the user gave access to. The files of the project must be in it. */
-      readonly inputRoot: string;
-    }
+  | { readonly operation: "import_media" | "open_project"; readonly path: string }
   | { readonly operation: "save_project"; readonly path: string; readonly name: string }
   | { readonly operation: "start_transcription"; readonly clipId: string }
   | {
@@ -184,7 +178,7 @@ export interface McpWorkflowRunners {
   /** Throws or rejects when the page cannot read the settings. */
   readonly listExportPresets: () => McpWorkflowPresets | Promise<McpWorkflowPresets>;
   readonly importMedia: (path: string, task: WorkflowTask) => JobEnd;
-  readonly openProject: (path: string, inputRoot: string, task: WorkflowTask) => JobEnd;
+  readonly openProject: (path: string, task: WorkflowTask) => JobEnd;
   readonly saveProject: (path: string, task: WorkflowTask) => JobEnd;
   readonly transcribe: (clipId: string, task: WorkflowTask) => JobEnd;
   readonly exportProject: (options: McpWorkflowExport, task: WorkflowTask) => JobEnd;
@@ -308,13 +302,10 @@ function parseCommand(operation: unknown, args: unknown): McpWorkflowCommand | n
       const { jobId } = fieldsOf(args, ["jobId"]) ?? NO_FIELDS;
       return isId(jobId) ? { operation, jobId } : null;
     }
-    case "import_media": {
+    case "import_media":
+    case "open_project": {
       const { path } = fieldsOf(args, ["path"]) ?? NO_FIELDS;
       return isPath(path) ? { operation, path } : null;
-    }
-    case "open_project": {
-      const { path, inputRoot } = fieldsOf(args, ["path", "inputRoot"]) ?? NO_FIELDS;
-      return isPath(path) && isPath(inputRoot) ? { operation, path, inputRoot } : null;
     }
     case "save_project": {
       const { path, name } = fieldsOf(args, ["path", "name"]) ?? NO_FIELDS;
@@ -423,7 +414,7 @@ function runCommand(
     case "import_media":
       return runners.importMedia(command.path, task);
     case "open_project":
-      return runners.openProject(command.path, command.inputRoot, task);
+      return runners.openProject(command.path, task);
     case "save_project":
       return runners.saveProject(command.path, task);
     case "start_transcription":

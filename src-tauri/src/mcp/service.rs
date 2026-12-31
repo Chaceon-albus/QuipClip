@@ -8,9 +8,7 @@ use super::access::Access;
 use super::http::{self, Limits};
 use super::local::Listener;
 use super::pairing::{Pairing, PairingView};
-use super::project::{
-    Folders, McpFolders, McpPermissions, ProjectError, ProjectGrant, ProjectRequests,
-};
+use super::project::{McpPermissions, ProjectError, ProjectGrant, ProjectRequests};
 use serde::Serialize;
 use std::fmt::Display;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -35,9 +33,6 @@ pub enum McpErrorCode {
     Stopped,
     /// The command needs a service that runs. Only a rejection has this code, never the status.
     NotRunning,
-    /// A permission of the start needs a folder, and the window named none or one that QuipClip cannot
-    /// use. Only a rejection has this code, never the status.
-    FolderUnavailable,
 }
 
 /// The rejection of a command of the service. The status and the log have the diagnostic text.
@@ -98,8 +93,8 @@ struct Endpoint {
     listener: Arc<TcpListener>,
     /// The address of `listener`, with its real port. The URL and the check of the host use it.
     address: SocketAddr,
-    /// The project that was open at the start, what the user allowed for it, and the folders of that
-    /// start. A new token changes none of them.
+    /// The project that was open at the start, and what the user allowed for it. A new token changes
+    /// neither of them.
     project: ProjectGrant,
 }
 
@@ -188,7 +183,7 @@ impl State {
     }
 }
 
-/// The MCP service of the application. It is off until [`McpService::set_enabled_in`] starts it.
+/// The MCP service of the application. It is off until [`McpService::set_enabled_with`] starts it.
 pub struct McpService {
     /// What each start binds. Its port can be zero, so nothing else may use it as the address.
     address: SocketAddr,
@@ -270,29 +265,17 @@ impl McpService {
     ///
     /// A start allows what is in `permissions`, for as long as the service runs. A service that runs
     /// already does not change it, so another choice needs a stop and a new start. A stop does not
-    /// read it. The same is true for `folders`, which has a folder for each permission that needs one.
-    pub async fn set_enabled_in(
+    /// read it.
+    pub async fn set_enabled_with(
         self: &Arc<Self>,
         enabled: bool,
         permissions: McpPermissions,
-        folders: McpFolders,
     ) -> Result<McpStatus, McpError> {
         if enabled {
-            self.start(permissions, folders).await
+            self.start(permissions).await
         } else {
             Ok(self.stop().await)
         }
-    }
-
-    /// [`Self::set_enabled_in`] with no folder.
-    #[cfg(test)]
-    pub(super) async fn set_enabled_with(
-        self: &Arc<Self>,
-        enabled: bool,
-        permissions: McpPermissions,
-    ) -> Result<McpStatus, McpError> {
-        self.set_enabled_in(enabled, permissions, McpFolders::default())
-            .await
     }
 
     /// [`Self::set_enabled_with`] with the reads of the project alone.
@@ -305,37 +288,26 @@ impl McpService {
             .await
     }
 
-    async fn start(
-        self: &Arc<Self>,
-        permissions: McpPermissions,
-        folders: McpFolders,
-    ) -> Result<McpStatus, McpError> {
+    async fn start(self: &Arc<Self>, permissions: McpPermissions) -> Result<McpStatus, McpError> {
         let _turn = self.turn.lock().await;
         if self.lock().running.is_some() {
             return Ok(self.status());
         }
         let started = {
             let _busy = Busy::begin(self);
-            if let Some(folders) = open_folders(permissions, folders).await {
-                let prepared = self.prepare(permissions, folders).await;
-                self.change(|state| {
-                    let started = match prepared {
-                        // The application quit while the start was under way.
-                        Ok(_) if state.closed => Err(McpErrorCode::Stopped.into()),
-                        Ok((endpoint, opened)) => {
-                            state.running = Some(self.run(endpoint, opened));
-                            Ok(())
-                        }
-                        Err(failure) => Err(failure),
-                    };
-                    state.settle(started)
-                })
-            } else {
-                // The status does not have this code, and the failure of an older start would be a
-                // wrong cause.
-                self.change(|state| state.failure = None);
-                Err(McpErrorCode::FolderUnavailable)
-            }
+            let prepared = self.prepare(permissions).await;
+            self.change(|state| {
+                let started = match prepared {
+                    // The application quit while the start was under way.
+                    Ok(_) if state.closed => Err(McpErrorCode::Stopped.into()),
+                    Ok((endpoint, opened)) => {
+                        state.running = Some(self.run(endpoint, opened));
+                        Ok(())
+                    }
+                    Err(failure) => Err(failure),
+                };
+                state.settle(started)
+            })
         };
         (self.notify)();
         started?;
@@ -418,13 +390,9 @@ impl McpService {
 
     /// Gets the access to the open project, opens the port and makes the first token and the first
     /// code. The project comes first, so without one there is no port, no token and no code.
-    async fn prepare(
-        &self,
-        permissions: McpPermissions,
-        folders: Folders,
-    ) -> Result<(Endpoint, Opened), Failure> {
+    async fn prepare(&self, permissions: McpPermissions) -> Result<(Endpoint, Opened), Failure> {
         let project = self.requests.grant().await.map_err(no_project)?;
-        let project = project.with_permissions(permissions).with_folders(folders);
+        let project = project.with_permissions(permissions);
         let bound = TcpListener::bind(self.address).await;
         let listener = bound.map_err(start_failed)?;
         let address = listener.local_addr().map_err(start_failed)?;
@@ -530,15 +498,6 @@ impl Drop for Busy<'_> {
     }
 }
 
-/// Finds the folders that `permissions` need ([`Folders::open`]). A folder on a network can answer late,
-/// so this does not hold up the other tasks. It writes nothing to the log, because a path is private.
-async fn open_folders(permissions: McpPermissions, named: McpFolders) -> Option<Folders> {
-    tokio::task::spawn_blocking(move || Folders::open(permissions, &named))
-        .await
-        .ok()
-        .flatten()
-}
-
 /// The failure to get the project of the main window. The system gave no text for it, so only the log
 /// has the name of `error`, which holds nothing that the page sent.
 fn no_project(error: ProjectError) -> Failure {
@@ -562,12 +521,10 @@ fn start_failed(error: impl Display) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::paths;
     use crate::mcp::tests::{
-        folders, service_at, service_beside, service_on_a_free_port, status_with, Page, TestFolder,
+        service_at, service_beside, service_on_a_free_port, status_with, Page,
     };
     use reqwest::StatusCode;
-    use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
     use tauri::async_runtime::block_on;
 
@@ -594,7 +551,6 @@ mod tests {
             (McpErrorCode::ProjectUnavailable, "projectUnavailable"),
             (McpErrorCode::Stopped, "stopped"),
             (McpErrorCode::NotRunning, "notRunning"),
-            (McpErrorCode::FolderUnavailable, "folderUnavailable"),
         ] {
             assert_eq!(
                 serde_json::to_value(McpError::from(code)).expect("an error serializes"),
@@ -833,122 +789,76 @@ mod tests {
         render: false,
     };
 
+    const ALL: McpPermissions = McpPermissions {
+        media: true,
+        control: true,
+        edit: true,
+        export: true,
+        files: true,
+        save: true,
+        recognize: true,
+        render: true,
+    };
+
     #[test]
-    fn a_start_without_a_folder_that_it_needs_opens_nothing() {
+    fn a_start_with_full_access_needs_the_project_alone() {
         block_on(async {
             let page = Page::new("one");
             let (service, changes) = service_beside(&page, ADDRESS, Limits::DEFAULT);
-            let folder = TestFolder::new();
-            let film = folder.path().join("film.mp4");
-            std::fs::write(&film, "film").expect("a new file");
-            let missing = folder.path().join("missing");
 
-            // The first refusal below must not keep this failure.
+            // Full access does not replace the project, and a start that failed allows nothing.
             page.show(None);
-            assert!(service.set_enabled(true).await.is_err());
-            assert!(service.status().error.is_some());
+            assert_eq!(
+                service.set_enabled_with(true, ALL).await,
+                Err(McpErrorCode::ProjectUnavailable.into())
+            );
+            assert_eq!(service.status().permissions, NOTHING);
+            assert_eq!(service.token(), Err(McpErrorCode::NotRunning.into()));
+
             page.show(Some(("one", 1)));
             page.take_heard();
-
-            let is_folder = Some(folder.path());
-            for (permissions, named) in [
-                (FILES, folders(None, None)),
-                (FILES, folders(None, is_folder)),
-                (FILES, folders(Some(&missing), None)),
-                (FILES, folders(Some(&film), None)),
-                (SAVE, folders(is_folder, None)),
-                (SAVE, folders(None, Some(&missing))),
-                (RENDER, folders(is_folder, None)),
-                (RENDER, folders(None, Some(&film))),
-            ] {
-                let before = changes.load(Ordering::SeqCst);
-                let refused = service.set_enabled_in(true, permissions, named).await;
-                assert_eq!(refused, Err(McpErrorCode::FolderUnavailable.into()));
-                let status = service.status();
-                assert!(!status.running && !status.busy, "{status:?}");
-                assert_eq!((status.error, status.detail), (None, None));
-                assert_eq!(service.token(), Err(McpErrorCode::NotRunning.into()));
-                assert_eq!(changes.load(Ordering::SeqCst), before + 1);
-            }
-            assert!(page.take_heard().is_empty());
-
-            let named = folders(is_folder, None);
-            let started = service.set_enabled_in(true, FILES, named).await;
-            assert!(started.expect("it has its folder").running);
+            let started = service.set_enabled_with(true, ALL).await;
+            let started = started.expect("it has a project");
+            assert!(started.running && !started.busy);
+            assert_eq!((started.permissions, started.error), (ALL, None));
+            assert_eq!(
+                page.take_heard(),
+                [serde_json::json!({ "tool": "current_project" })]
+            );
+            assert_eq!(changes.load(Ordering::SeqCst), 2);
             service.set_enabled(false).await.expect("it stops");
         });
     }
 
-    /// The input folder and the output folder of the grant of a service that runs.
-    fn folders_of(service: &McpService) -> (Option<PathBuf>, Option<PathBuf>) {
-        let state = service.lock();
-        let running = state.running.as_ref().expect("it runs");
-        let project = &running.endpoint.project;
-        (
-            project.input_folder().map(Path::to_path_buf),
-            project.output_folder().map(Path::to_path_buf),
-        )
-    }
-
     #[test]
-    fn the_grant_has_only_the_folders_that_its_start_needs_and_keeps_them() {
+    fn the_permissions_stay_until_the_stop_and_the_next_start_does_not_remember_them() {
         block_on(async {
             let (service, _) = service_on_a_free_port();
-            let (first, second) = (TestFolder::new(), TestFolder::new());
-            let missing = first.path().join("missing");
-            let opened = |folder: &TestFolder| {
-                let text = folder.path().to_str().expect("a path in Unicode");
-                Some(paths::folder(text).expect("the folder is there"))
-            };
-            let (input, output) = (Some(first.path()), Some(second.path()));
-            let recognize = McpPermissions {
-                recognize: true,
-                ..NOTHING
-            };
-            let all = McpPermissions {
-                files: true,
-                save: true,
-                ..RENDER
-            };
-            for (permissions, named, kept) in [
-                // A folder that no permission uses is not opened, so it can be missing.
-                (NOTHING, folders(input, output), (None, None)),
-                (recognize, folders(Some(&missing), None), (None, None)),
-                (
-                    FILES,
-                    folders(input, Some(&missing)),
-                    (opened(&first), None),
-                ),
-                (
-                    SAVE,
-                    folders(Some(&missing), output),
-                    (None, opened(&second)),
-                ),
-                (RENDER, folders(None, output), (None, opened(&second))),
-                (
-                    all,
-                    folders(input, output),
-                    (opened(&first), opened(&second)),
-                ),
+            for (permissions, other) in [
+                (NOTHING, ALL),
+                (FILES, ALL),
+                (SAVE, RENDER),
+                (RENDER, SAVE),
+                (ALL, NOTHING),
             ] {
-                let started = service.set_enabled_in(true, permissions, named).await;
-                started.expect("it starts");
-                assert_eq!(folders_of(&service), kept);
+                let started = service.set_enabled_with(true, permissions).await;
+                let started = started.expect("it starts");
+                assert_eq!(started.permissions, permissions);
                 // Neither another start nor a new token changes them.
-                let other = folders(output, input);
-                let same = service.set_enabled_in(true, all, other).await;
-                assert_eq!(same.expect("it runs").permissions, permissions);
-                assert_eq!(folders_of(&service), kept);
-                service.rotate().await.expect("it runs");
-                assert_eq!(folders_of(&service), kept);
-                service.set_enabled(false).await.expect("it stops");
+                let same = service.set_enabled_with(true, other).await;
+                assert_eq!(same, Ok(started));
+                let rotated = service.rotate().await.expect("it runs");
+                assert_eq!(rotated.permissions, permissions);
+                // A stop does not read the permissions that come with it.
+                let stopped = service.set_enabled_with(false, other).await;
+                let stopped = stopped.expect("it stops");
+                assert_eq!((stopped.running, stopped.permissions), (false, NOTHING));
             }
 
-            // The next start does not remember them.
-            assert_eq!(
-                service.set_enabled_with(true, FILES).await,
-                Err(McpErrorCode::FolderUnavailable.into())
-            );
+            // The last start had full access.
+            let next = service.set_enabled(true).await.expect("it starts again");
+            assert_eq!(next.permissions, NOTHING);
+            service.set_enabled(false).await.expect("it stops");
         });
     }
 
@@ -956,7 +866,7 @@ mod tests {
     fn a_service_with_no_local_stream_runs_with_its_token_alone() {
         block_on(async {
             let (service, _) = service_on_a_free_port();
-            let prepared = service.prepare(McpPermissions::default(), Folders::default());
+            let prepared = service.prepare(McpPermissions::default());
             let (endpoint, mut opened) = prepared.await.expect("it opens");
             assert!(opened.pairing.is_some());
             // What a refusal of the system leaves.

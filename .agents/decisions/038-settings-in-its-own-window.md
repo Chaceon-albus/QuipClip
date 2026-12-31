@@ -4,7 +4,7 @@
 - Date: 2026-10-02
 - Deciders: capric98
 - Amends: ADR 006, ADR 011, ADR 013, ADR 020, ADR 021, ADR 024, ADR 026, ADR 027, ADR 031, ADR 032
-- Amended by: ADR 041, ADR 047, ADR 056, ADR 059, ADR 072, ADR 085, ADR 090, ADR 091, ADR 094, ADR 115, ADR 117, ADR 120, ADR 121
+- Amended by: ADR 041, ADR 047, ADR 056, ADR 059, ADR 072, ADR 085, ADR 090, ADR 091, ADR 094, ADR 115, ADR 117, ADR 120, ADR 121, ADR 122
 
 ## Context
 
@@ -182,6 +182,7 @@ only. The main window may call `speech_engine_status`, `start_speech_recognition
 `speechEngine`, with the values `automatic`, `appleSpeech` and `funAsrNano`.
 
 ADR 121 lets the AI window open a system dialog to select folders.
+ADR 122 removes this dialog and its command.
 
 ## Consequences
 

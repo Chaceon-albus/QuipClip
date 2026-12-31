@@ -95,13 +95,14 @@ describe("Media Store", () => {
       expect(importMediaMock).toHaveBeenCalledWith("/media/test.mp4");
     });
 
-    it("passes the input folder of an MCP client to the import (ADR 121)", async () => {
+    it("tells the import only of a file of an MCP client (ADR 122)", async () => {
       const importMediaMock = vi.fn().mockResolvedValue(createFakeMediaResult("a.mp4"));
       const store = createMediaStore({ importMedia: importMediaMock });
 
-      await store.getState().importPath("/in/a.mp4", { inputRoot: "/in" });
+      await store.getState().importPath("/in/a.mp4", { mcp: true });
+      await store.getState().importPath("/in/a.mp4");
 
-      expect(importMediaMock.mock.calls).toEqual([["/in/a.mp4", "/in"]]);
+      expect(importMediaMock.mock.calls).toEqual([["/in/a.mp4", true], ["/in/a.mp4"]]);
     });
 
     it("transitions idle -> loading -> error on failed import", async () => {

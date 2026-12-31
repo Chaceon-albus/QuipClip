@@ -156,7 +156,11 @@ describe("Backend command parity", () => {
       "rotate_mcp_token",
       "read_mcp_token",
     ]);
-    expect(readRustRegisteredCommands()).toEqual(expect.arrayContaining(commands));
+    const registered = readRustRegisteredCommands();
+    expect(registered).toEqual(expect.arrayContaining(commands));
+    // The AI client gives each path, so no page chooses a folder for it (ADR 122).
+    expect(registered).not.toContain("choose_mcp_folder");
+    expect(Object.values(BACKEND_COMMANDS)).not.toContain("choose_mcp_folder");
   });
 
   it("names the four commands of the pairing of AI clients (ADR 117)", () => {

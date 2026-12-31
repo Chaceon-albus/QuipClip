@@ -4,7 +4,7 @@
 use super::http::{Limits, MAX_REQUEST_BYTES};
 use super::media::tests::{endless_decoder, next_event, sample_decoder, source, wav, SAMPLE_MS};
 use super::project::tests::{broker, next_id, reply, take_next};
-use super::project::{McpFolders, McpPermissions, ProjectRequests};
+use super::project::{McpPermissions, ProjectRequests};
 use super::service::{McpService, McpStatus};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -49,7 +49,7 @@ pub(super) const MEDIA: McpPermissions = McpPermissions {
     render: false,
 };
 
-/// The control, the edits and the export panel, which need no folder. It has no media.
+/// The control, the edits and the export panel. It has no media, no files and no jobs.
 pub(super) const ACTIONS: McpPermissions = McpPermissions {
     media: false,
     control: true,
@@ -92,17 +92,9 @@ impl Drop for TestFolder {
     }
 }
 
-/// The folders of a start, as the AI window sends them.
-pub(super) fn folders(input: Option<&Path>, output: Option<&Path>) -> McpFolders {
-    let text = |path: &Path| path.to_str().expect("a path in Unicode").to_owned();
-    McpFolders {
-        input: input.map(text),
-        output: output.map(text),
-    }
-}
-
 /// The page of a main window. It answers each request at once, with the project that it shows or
-/// with a refusal, as `src/features/mcpProject/reader.ts` does. It accepts each action.
+/// with a refusal, as `src/features/mcpProject/reader.ts` does. It accepts each action and starts
+/// each job.
 pub(super) struct Page {
     /// The project and its revision, or `None` for a page that cannot read its project.
     project: Mutex<Option<(&'static str, u64)>>,
@@ -147,7 +139,21 @@ impl Page {
                 "value": { "projectId": id, "revision": revision, "source": source },
             });
         }
-        // Only an action has an owner. An edit of this page always changes something.
+        if request["tool"] == "workflow" {
+            let operation = &request["operation"];
+            // The page only checks the version of a list.
+            if *operation == "list_files" {
+                return json!({ "ok": true, "value": {} });
+            }
+            let mut job = json!({
+                "jobId": "job-1", "operation": operation, "state": "running", "cancellable": true,
+            });
+            if let Some(name) = request["args"].get("name") {
+                job["name"] = name.clone();
+            }
+            return json!({ "ok": true, "value": job });
+        }
+        // Only an action has an owner here. An edit of this page always changes something.
         if request["owner"].is_string() {
             let mut value = json!({ "projectId": id, "revision": revision, "accepted": true });
             if request["tool"] == "edit_segment" {
@@ -577,8 +583,8 @@ fn a_client_of_the_protocol_with_sessions_lists_and_calls_the_status_tool() {
                 let hint = &tool["annotations"]["destructiveHint"];
                 assert!(hint.is_boolean(), "{tool}");
             }
-            // No client can choose a folder of the start, or name the access of a request.
-            for private in ["inputFolder", "outputFolder", "owner", "expiresAtMs"] {
+            // No client can give a field that only the page gets.
+            for private in ["outputPath", "owner", "expiresAtMs"] {
                 let field = &tool["inputSchema"]["properties"][private];
                 assert!(field.is_null(), "{tool}");
             }
@@ -990,13 +996,70 @@ fn a_client_acts_only_with_the_permission_that_the_user_gave_at_the_start() {
 }
 
 #[test]
-fn a_start_with_folders_gives_each_permission_alone_and_tells_no_path() {
+fn each_permission_for_files_and_jobs_opens_its_own_tools_in_any_folder() {
     block_on(async {
         let page = Page::new("one");
         let (service, _) = service_beside(&page, FREE_PORT, LONG);
         let folder = TestFolder::new();
-        let secret = folder.path().file_name().and_then(|name| name.to_str());
+        let root = std::fs::canonicalize(folder.path()).expect("the folder is there");
+        let secret = root.file_name().and_then(|name| name.to_str());
         let secret = secret.expect("a name in Unicode");
+        let path_of = |name: &str| {
+            let path = root.join(name);
+            path.to_str().expect("a path in Unicode").to_owned()
+        };
+        for name in ["talk.mp4", "talk.qcproj"] {
+            std::fs::write(path_of(name), "content").expect("a file");
+        }
+        let entries = json!([
+            { "path": path_of("talk.mp4"), "kind": "media" },
+            { "path": path_of("talk.qcproj"), "kind": "project" },
+        ]);
+        // Each call with its permission, its refusal, and the name in its answer.
+        let calls = [
+            (
+                "list_files",
+                json!({ "directory": root.to_str() }),
+                "files",
+                "fileAccessDisabled",
+                None,
+            ),
+            (
+                "import_media",
+                json!({ "path": path_of("talk.mp4") }),
+                "files",
+                "fileAccessDisabled",
+                None,
+            ),
+            (
+                "open_project",
+                json!({ "path": path_of("talk.qcproj") }),
+                "files",
+                "fileAccessDisabled",
+                None,
+            ),
+            (
+                "save_project",
+                json!({ "path": path_of("new.qcproj") }),
+                "save",
+                "projectSaveDisabled",
+                Some("new.qcproj"),
+            ),
+            (
+                "start_transcription",
+                json!({ "clipId": "clip" }),
+                "recognize",
+                "transcriptionDisabled",
+                None,
+            ),
+            (
+                "start_export",
+                json!({ "path": path_of("new.mp4") }),
+                "render",
+                "directExportDisabled",
+                Some("new.mp4"),
+            ),
+        ];
         let none = McpPermissions::default();
         for (permissions, name, capability) in [
             (
@@ -1025,8 +1088,7 @@ fn a_start_with_folders_gives_each_permission_alone_and_tells_no_path() {
                 "directExport",
             ),
         ] {
-            let both = folders(Some(folder.path()), Some(folder.path()));
-            let started = service.set_enabled_in(true, permissions, both).await;
+            let started = service.set_enabled_with(true, permissions).await;
             let started = started.expect("it starts");
             // Another choice needs a new start, and a new token has the same rights.
             let same = service.set_enabled_with(true, ACTIONS).await;
@@ -1048,7 +1110,6 @@ fn a_start_with_folders_gives_each_permission_alone_and_tells_no_path() {
                     let expected = (other == name).then_some(json!(true));
                     assert_eq!(status.get(other).cloned(), expected, "{other}: {status}");
                 }
-                assert!(!status.to_string().contains(secret), "{status}");
             }
 
             let url = rotated.url.expect("it runs");
@@ -1058,9 +1119,56 @@ fn a_start_with_folders_gives_each_permission_alone_and_tells_no_path() {
                 status["capabilities"],
                 json!(["status", "projectRead", capability])
             );
-            assert!(!status.to_string().contains(secret), "{status}");
-            // The page hears of the start, and of no folder.
             assert_eq!(page.take_heard(), [json!({ "tool": "current_project" })]);
+
+            for (tool, own, permission, error, file) in &calls {
+                let arguments = of_project(1, own);
+                if *permission != name {
+                    assert_eq!(refusal(&url, &token, tool, arguments).await, *error);
+                    assert!(page.take_heard().is_empty(), "{tool}");
+                    continue;
+                }
+                let value = read(&url, &token, tool, arguments).await;
+                let heard = page.take_heard();
+                let operations = heard.iter().map(|request| request["operation"].as_str());
+                let operations: Vec<_> = operations.flatten().collect();
+                if *tool == "list_files" {
+                    assert_eq!(value, json!({ "entries": entries, "nextOffset": null }));
+                    assert_eq!(operations, ["list_files"]);
+                    continue;
+                }
+                assert_eq!(value["operation"], *tool);
+                assert_eq!(value.get("name"), file.map(|name| json!(name)).as_ref());
+                assert!(!value.to_string().contains(secret), "{value}");
+                // The page checks the version before a path comes to the disk.
+                let expected = if own["path"].is_string() {
+                    vec!["list_files", *tool]
+                } else {
+                    vec![*tool]
+                };
+                assert_eq!(operations, expected);
+            }
+
+            // Neither an error nor a status after the calls tells a path.
+            for (tool, file, permission, error) in [
+                ("import_media", "missing.mp4", "files", "inputUnavailable"),
+                ("open_project", "talk.mp4", "files", "inputUnavailable"),
+                ("save_project", "talk.qcproj", "save", "outputUnavailable"),
+                ("start_export", "talk.mp4", "render", "outputUnavailable"),
+            ] {
+                if permission != name {
+                    continue;
+                }
+                let arguments = of_project(1, &json!({ "path": path_of(file) }));
+                let body = answer(tool_call(&url, &token, tool, &arguments)).await.1;
+                assert_eq!(content_of(&body, true)["error"], error, "{tool}");
+                assert!(!body.to_string().contains(secret), "{body}");
+            }
+            let status = read(&url, &token, "get_status", json!({})).await;
+            for status in [status, json!(service.status())] {
+                assert!(!status.to_string().contains(secret), "{status}");
+            }
+            page.take_heard();
 
             let stopped = service.set_enabled(false).await.expect("it stops");
             assert_eq!(stopped.permissions, none);

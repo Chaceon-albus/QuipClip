@@ -15,8 +15,8 @@ export type AiAccessMode = (typeof AI_ACCESS_MODES)[number];
 export type AiAccessPreset = Exclude<AiAccessMode, "custom">;
 
 /**
- * All that each preset gives besides the read of the project. `assist` needs no folder: it writes no
- * file, and its export stops at the dialog.
+ * All that each preset gives besides the read of the project. `assist` opens no file and writes none, and
+ * its export stops at the dialog.
  */
 export const AI_ACCESS_PRESETS: Readonly<Record<AiAccessPreset, McpGrants>> = {
   readOnly: NO_MCP_GRANTS,

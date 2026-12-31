@@ -4,9 +4,10 @@
 //! call. A client reads the state of its job with `get_job`, and the page shows each access only its
 //! own jobs.
 //!
-//! A client names a file with a path in a folder that the user chose. `paths` makes the absolute path
-//! of it, which goes to the page alone. The answer of the page comes to the client only in the exact
-//! form of [`Job`] or [`Presets`], so it cannot bring a path or a text of the system.
+//! A client names a file or a folder with its absolute path (ADR 122). `paths` checks it and makes the
+//! canonical path, which goes to the page. The answer of the page comes to the client only in the exact
+//! form of [`Job`] or [`Presets`], so it cannot bring a path or a text of the system. Only the entries
+//! of `list_files` have a path.
 //!
 //! As in `action`, no error of a parser leaves this file, and the types that hold a text of a client or
 //! of the page have no `Debug`.
@@ -24,7 +25,7 @@ use crate::settings::{
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Number, Value};
-use std::path::{is_separator, Path, PathBuf};
+use std::path::{is_separator, Path};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -76,10 +77,10 @@ pub(super) enum WorkflowError {
     /// The user allowed nothing that starts a job.
     #[serde(skip_deserializing)]
     JobsDisabled,
-    /// The input folder has no such file or subfolder, or the tool does not take it.
+    /// The path names no local file or folder that the tool takes. It does not tell why.
     #[serde(skip_deserializing)]
     InputUnavailable,
-    /// The output folder cannot get a new file with this name.
+    /// The path is not one where QuipClip can make a new file. It does not tell why.
     #[serde(skip_deserializing)]
     OutputUnavailable,
     /// The request could not go to the main window.
@@ -125,7 +126,7 @@ impl WorkflowError {
             }
             Self::FileAccessDisabled => {
                 "The user did not allow access to files. If you need it, ask the user to turn the \
-                 access off and on again in the AI window of QuipClip with a folder to read from."
+                 access off and on again in the AI window of QuipClip with this allowed."
             }
             Self::ProjectSaveDisabled => {
                 "The user did not allow you to save projects. If you need it, ask the user to turn \
@@ -145,14 +146,16 @@ impl WorkflowError {
                  get_status tell what the user allowed."
             }
             Self::InputUnavailable => {
-                "The folder that the user chose has no such file or subfolder, or this tool does \
-                 not take the file. Call list_files and give a path from its answer. import_media \
-                 needs the kind media, and open_project the kind project."
+                "QuipClip cannot use this path. Give the absolute path of a file or a folder that \
+                 exists on this computer. A relative path is refused. list_files gives paths that \
+                 work: import_media needs the kind media, open_project the kind project, and \
+                 list_files the kind folder."
             }
             Self::OutputUnavailable => {
-                "QuipClip cannot make a file with this name. Give the name of a new file with no \
-                 folder in it. An existing file is never replaced. A project needs the extension \
-                 .qcproj, and an export needs one that fits its container."
+                "QuipClip cannot make a file at this path. Give the absolute path of a new file in \
+                 a folder that exists on this computer. An existing file is never replaced. A \
+                 project needs the extension .qcproj, and an export needs one that fits its \
+                 container."
             }
         }
     }
@@ -227,33 +230,38 @@ impl WorkflowTool {
         let (mut properties, own): (Value, &[&str]) = match self {
             Self::ListFiles => (
                 json!({
-                    "directory": Directory::schema(
-                        "A subfolder, as the path of an entry with the kind folder. Leave it out \
-                         for the folder that the user chose.",
+                    "directory": AbsolutePath::schema(
+                        "The absolute path of a folder on this computer, such as /Users/me/Movies \
+                         or C:\\Users\\me\\Videos, or the path of an entry with the kind folder.",
                     ),
                     "offset": Offset::schema("The first entry, from 0. Default: 0."),
                     "limit": FileLimit::schema("The most entries. Default: 50."),
                 }),
-                &[],
+                &["directory"],
             ),
             Self::ImportMedia => (
                 json!({
-                    "path": FilePath::schema("The path of an entry of list_files with the kind media."),
+                    "path": AbsolutePath::schema(
+                        "The absolute path of a media file on this computer, such as the path of an \
+                         entry of list_files with the kind media.",
+                    ),
                 }),
                 &["path"],
             ),
             Self::OpenProject => (
                 json!({
-                    "path": FilePath::schema(
-                        "The path of an entry of list_files with the kind project.",
+                    "path": AbsolutePath::schema(
+                        "The absolute path of a .qcproj file on this computer, such as the path of \
+                         an entry of list_files with the kind project.",
                     ),
                 }),
                 &["path"],
             ),
             Self::SaveProject => (
                 json!({
-                    "path": FilePath::schema(
-                        "The name of a new file with the extension .qcproj and with no folder.",
+                    "path": AbsolutePath::schema(
+                        "The absolute path of a new file with the extension .qcproj, in a folder \
+                         that exists on this computer.",
                     ),
                 }),
                 &["path"],
@@ -265,9 +273,9 @@ impl WorkflowTool {
             Self::ListExportPresets => (json!({}), &[]),
             Self::StartExport => (
                 json!({
-                    "path": FilePath::schema(
-                        "The name of a new file with no folder. Its extension must fit the \
-                         container of the preset.",
+                    "path": AbsolutePath::schema(
+                        "The absolute path of a new file, in a folder that exists on this computer. \
+                         Its extension must fit the container of the preset.",
                     ),
                     "scope": {
                         "type": "string",
@@ -391,8 +399,8 @@ impl<const MIN: i64, const MAX: i64> Integer<MIN, MAX> {
 }
 
 type Id = Text<1, 200>;
-type FilePath = Text<1, 4096>;
-type Directory = Text<0, 4096>;
+/// The type only limits the length. `paths` refuses a path that is not absolute.
+type AbsolutePath = Text<1, { paths::MAX_PATH_UNITS }>;
 type Revision = Integer<1, MAX_SAFE_INTEGER>;
 type Offset = Integer<0, MAX_SAFE_INTEGER>;
 type FileLimit = Integer<1, MAX_FILES>;
@@ -459,8 +467,7 @@ struct Empty {}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileList {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    directory: Option<Directory>,
+    directory: AbsolutePath,
     #[serde(skip_serializing_if = "Option::is_none")]
     offset: Option<Offset>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -470,7 +477,7 @@ struct FileList {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileArgument {
-    path: FilePath,
+    path: AbsolutePath,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -495,7 +502,7 @@ enum Scope {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Export {
-    path: FilePath,
+    path: AbsolutePath,
     #[serde(skip_serializing_if = "Option::is_none")]
     scope: Option<Scope>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -526,39 +533,32 @@ enum Arguments {
     Job(JobArgument),
 }
 
-/// The folders that the user chose for the clients.
-struct Folders {
-    input: Option<PathBuf>,
-    output: Option<PathBuf>,
+/// One page of the entries of a folder. It reads the file system, so it can block, as [`input`] and
+/// [`output`] do.
+fn entries(list: &FileList) -> Result<Value, WorkflowError> {
+    let offset = list.offset.map_or(0, |offset| offset.0);
+    let limit = list.limit.map_or(MAX_FILES, |limit| limit.0);
+    usize::try_from(offset)
+        .ok()
+        .zip(usize::try_from(limit).ok())
+        .and_then(|(offset, limit)| paths::list(&list.directory.0, offset, limit))
+        .ok_or(WorkflowError::InputUnavailable)
 }
 
-// These methods read the file system, so they can block.
-impl Folders {
-    fn list(&self, list: &FileList) -> Result<Value, WorkflowError> {
-        let directory = list.directory.as_ref().map_or("", |path| path.0.as_str());
-        let offset = list.offset.map_or(0, |offset| offset.0);
-        let limit = list.limit.map_or(MAX_FILES, |limit| limit.0);
-        self.input
-            .as_deref()
-            .zip(usize::try_from(offset).ok())
-            .zip(usize::try_from(limit).ok())
-            .and_then(|((root, offset), limit)| paths::list(root, directory, offset, limit))
-            .ok_or(WorkflowError::InputUnavailable)
-    }
+/// The canonical path of a file that exists.
+fn input(path: &AbsolutePath, is_project: bool) -> Result<String, WorkflowError> {
+    paths::input(&path.0, is_project).ok_or(WorkflowError::InputUnavailable)
+}
 
-    fn input(&self, path: &FilePath, is_project: bool) -> Result<String, WorkflowError> {
-        self.input
-            .as_deref()
-            .and_then(|root| paths::input(root, &path.0, is_project))
-            .ok_or(WorkflowError::InputUnavailable)
-    }
-
-    fn output(&self, path: &FilePath, is_project: bool) -> Result<String, WorkflowError> {
-        self.output
-            .as_deref()
-            .and_then(|root| paths::output(root, &path.0, is_project))
-            .ok_or(WorkflowError::OutputUnavailable)
-    }
+/// The checked path of a new file, and its name with no folder. A job can tell the name to a client, so
+/// it comes from the checked path and not from the text of the client.
+fn output(path: &AbsolutePath, is_project: bool) -> Result<(String, String), WorkflowError> {
+    paths::output(&path.0, is_project)
+        .and_then(|path| {
+            let name = Path::new(&path).file_name()?.to_str()?.to_owned();
+            Some((path, name))
+        })
+        .ok_or(WorkflowError::OutputUnavailable)
 }
 
 /// One valid call of a [`WorkflowTool`].
@@ -613,33 +613,28 @@ impl Call {
         matches!(self.arguments, Arguments::File(_) | Arguments::Export(_))
     }
 
-    /// The arguments for the page, with the absolute paths. It reads the file system only for a call
+    /// The arguments for the page, with the checked paths. It reads the file system only for a call
     /// that [names a file](Self::names_file).
-    fn page_arguments(&self, folders: &Folders) -> Result<Value, WorkflowError> {
+    fn page_arguments(&self) -> Result<Value, WorkflowError> {
         Ok(match &self.arguments {
             // The page only checks the project of a list.
             Arguments::None | Arguments::List(_) => json!({}),
             Arguments::File(FileArgument { path }) => match self.tool {
                 WorkflowTool::SaveProject => {
-                    json!({ "path": folders.output(path, true)?, "name": path })
+                    let (path, name) = output(path, true)?;
+                    json!({ "path": path, "name": name })
                 }
-                WorkflowTool::OpenProject => {
-                    let file = folders.input(path, true)?;
-                    let root = folders.input.as_deref().and_then(Path::to_str);
-                    let root = root.ok_or(WorkflowError::InputUnavailable)?;
-                    json!({ "path": file, "inputRoot": root })
-                }
-                _ => json!({ "path": folders.input(path, false)? }),
+                tool => json!({ "path": input(path, tool == WorkflowTool::OpenProject)? }),
             },
             Arguments::Clip(clip) => json!(clip),
             Arguments::Export(export) => {
-                let output = folders.output(&export.path, false)?;
+                let (path, name) = output(&export.path, false)?;
                 let mut arguments = json!(export);
                 if let Some(fields) = arguments.as_object_mut() {
                     fields.remove("path");
                 }
-                arguments["outputPath"] = json!(output);
-                arguments["name"] = json!(export.path);
+                arguments["outputPath"] = json!(path);
+                arguments["name"] = json!(name);
                 arguments
             }
             Arguments::Job(job) => json!(job),
@@ -807,30 +802,26 @@ async fn run_with(
     if !project.owns_project(&call.project_id.0) {
         return Err(WorkflowError::StaleProject);
     }
-    let folders = Folders {
-        input: project.input_folder().map(Path::to_path_buf),
-        output: project.output_folder().map(Path::to_path_buf),
-    };
-    let (call, folders, arguments) = if call.names_file() {
+    let (call, arguments) = if call.names_file() {
         // For a list, the page does nothing but this check. No permission for files is necessary,
         // because this lists none.
         let check = call.request(WorkflowTool::ListFiles, json!({}));
         let answer = project.workflow_request(check, access, closed).await?;
         read_exact::<Empty>(&accepted(&answer)?).ok_or(WorkflowError::InvalidResponse)?;
         on_disk(disk, move || {
-            let arguments = call.page_arguments(&folders);
-            (call, folders, arguments)
+            let arguments = call.page_arguments();
+            (call, arguments)
         })
         .await?
     } else {
-        let arguments = call.page_arguments(&folders);
-        (call, folders, arguments)
+        let arguments = call.page_arguments();
+        (call, arguments)
     };
     let request = call.request(tool, arguments?);
     let answer = project.workflow_request(request, access, closed).await?;
     let value = call.value_of(&answer)?;
     match call.arguments {
-        Arguments::List(list) => on_disk(disk, move || folders.list(&list)).await?,
+        Arguments::List(list) => on_disk(disk, move || entries(&list)).await?,
         _ => Ok(value),
     }
 }

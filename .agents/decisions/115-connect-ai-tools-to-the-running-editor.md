@@ -4,7 +4,7 @@
 - Date: 2026-12-30
 - Deciders: capric98
 - Amends: ADR 038, ADR 084
-- Amended by: ADR 117, ADR 120, ADR 121
+- Amended by: ADR 117, ADR 120, ADR 121, ADR 122
 
 ## Context
 
@@ -50,6 +50,8 @@ when the main window closes. Each application run starts with the server off.
 
 ADR 121 adds permissions for files, recognition and direct export.
 The server keeps the selected folders for one start.
+ADR 122 removes the folder selection. The server still keeps the
+permissions for one start.
 
 ## Consequences
 

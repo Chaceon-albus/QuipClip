@@ -40,10 +40,10 @@ function audio(path: string): ImportMediaResult {
 function harness(
   files: Record<string, ImportMediaResult | Error | Promise<ImportMediaResult>>,
 ) {
-  const imports: string[][] = [];
+  const imports: unknown[][] = [];
   const media = createMediaStore({
     importMedia: (...args) => {
-      imports.push(args as string[]);
+      imports.push(args);
       const file = files[args[0]];
       return file instanceof Error || file === undefined
         ? Promise.reject(file ?? new Error("missing"))
@@ -185,14 +185,18 @@ describe("importClips", () => {
     expect(h.timeline.getState().clips).toHaveLength(2);
   });
 
-  it("limits only the import for a client to its input folder (ADR 121)", async () => {
-    const h = harness({ "/in/a": imported("/in/a"), "/b": imported("/b") });
-    await importClips(["/in/a"], null, {
-      ...h.deps,
-      client: { inputRoot: "/in", admits: () => true, onFailure: vi.fn() },
+  it("marks each file of an import for a client, and no file of the user (ADR 122)", async () => {
+    const h = harness({
+      "/in/a": imported("/in/a"),
+      "/b": imported("/b"),
+      "/c": imported("/c"),
     });
-    await importClips(["/b"], null, h.deps);
-    expect(h.imports).toEqual([["/in/a", "/in"], ["/b"]]);
+    await importClips(["/in/a", "/b"], null, {
+      ...h.deps,
+      client: { admits: () => true, onFailure: vi.fn() },
+    });
+    await importClips(["/c"], null, h.deps);
+    expect(h.imports).toEqual([["/in/a", true], ["/b", true], ["/c"]]);
   });
 
   it("gives a client its failure, and shows no error to the user (ADR 121)", async () => {
@@ -214,7 +218,7 @@ describe("importClips", () => {
       const onFailure = vi.fn();
       const added = await importClips([path], null, {
         ...h.deps,
-        client: { inputRoot: "/", admits: () => true, onFailure },
+        client: { admits: () => true, onFailure },
       });
       expect(added).toEqual([]);
       expect(onFailure.mock.calls).toMatchObject([[{ code }]]);
@@ -227,7 +231,7 @@ describe("importClips", () => {
 
   it("accepts a first clip of unknown length and uses its browser duration for an append", async () => {
     const h = harness({ "/x": imported("/x", false), "/v": imported("/v") });
-    const client = { inputRoot: "/", admits: () => true, onFailure: vi.fn() };
+    const client = { admits: () => true, onFailure: vi.fn() };
     const [first] = await importClips(["/x"], null, { ...h.deps, client });
     h.timeline.getState().setBrowserDuration(first.sourceId, 10);
     const added = await importClips(["/v"], null, { ...h.deps, client });
@@ -262,7 +266,7 @@ describe("importClips", () => {
     await importClips(["/a", "/b"], null, h.deps);
     choice.getState().setStream("video", false);
     const { media, sources } = h.media.getState();
-    const client = { inputRoot: "/", admits: () => true, onFailure: vi.fn() };
+    const client = { admits: () => true, onFailure: vi.fn() };
     expect(await importClips(["/c"], null, { ...h.deps, client })).toEqual([]);
     expect(client.onFailure.mock.calls).toMatchObject([
       [{ code: "sourceExtentUnknown" }],
@@ -285,7 +289,7 @@ describe("importClips", () => {
     let isAdmitted = true;
     const running = importClips(["/b", "/v"], null, {
       ...h.deps,
-      client: { inputRoot: "/", admits: () => isAdmitted, onFailure: vi.fn() },
+      client: { admits: () => isAdmitted, onFailure: vi.fn() },
     });
     await vi.waitFor(() => {
       expect(h.media.getState().status).toBe("loading");

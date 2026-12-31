@@ -4,6 +4,7 @@
 - Date: 2026-12-31
 - Deciders: capric98
 - Amends: ADR 024, ADR 038, ADR 072, ADR 089, ADR 110, ADR 115, ADR 116, ADR 117, ADR 119
+- Amended by: ADR 122
 
 ## Context
 
@@ -13,6 +14,10 @@ a project, recognize speech and run an export. A project can refer to a
 file outside its own folder. A job can take longer than an MCP request.
 
 ## Decision
+
+ADR 122 replaces the folder selection, the folder limits and the
+relative paths below. The permissions, job rules and checks against
+file replacement still apply.
 
 Add four permissions to the AI window. Keep each permission off at
 first. Apply each choice to all clients for one start of the server.

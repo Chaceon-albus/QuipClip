@@ -10,11 +10,10 @@ use super::action::{ActionCall, ActionError, ActionTool, Outcome};
 use super::decode::{self, Failure, Output, ProcessSlot, RecentRecording, Request, Source};
 use super::media::{Decoder, MediaError};
 use super::pairing::{millis, unix_time_ms};
-use super::paths;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -271,7 +270,6 @@ impl ProjectRequests {
             requests: self.clone(),
             project_id: version.project_id.into(),
             permissions: McpPermissions::default(),
-            folders: Arc::default(),
             recent: Arc::default(),
         })
     }
@@ -404,55 +402,20 @@ pub struct McpPermissions {
     /// The open of the export panel, where only the user can start an export.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub export: bool,
-    /// The list of the files in the input folder, the import of media and the open of a project there.
+    /// The list of the files in a folder, the import of media and the open of a project. The client
+    /// names each of them with an absolute path, anywhere on this computer.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub files: bool,
-    /// The save of a copy of the project in the output folder.
+    /// The save of a copy of the project in a new file, at an absolute path of the client.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub save: bool,
     /// The start of a speech recognition.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub recognize: bool,
-    /// The start of an export into the output folder, with no confirmation of the user.
+    /// The start of an export into a new file, at an absolute path of the client and with no
+    /// confirmation of the user.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub render: bool,
-}
-
-/// The folders that the user chose for one start, as the AI window sent them.
-///
-/// The path of a folder is private: no status, event, error or log has it. So neither this type nor
-/// [`Folders`] has a `Debug`.
-#[derive(Default)]
-pub struct McpFolders {
-    /// For [`McpPermissions::files`].
-    pub input: Option<String>,
-    /// For [`McpPermissions::save`] and [`McpPermissions::render`].
-    pub output: Option<String>,
-}
-
-/// The folders of a service that runs. Each one is there only with a permission that uses it.
-#[derive(Default)]
-pub(super) struct Folders {
-    input: Option<PathBuf>,
-    output: Option<PathBuf>,
-}
-
-impl Folders {
-    /// Finds the folders that `permissions` need. It gives `None` when one of them is not named or is
-    /// no folder that QuipClip can use. This touches the file system.
-    pub(super) fn open(permissions: McpPermissions, named: &McpFolders) -> Option<Self> {
-        let input = if permissions.files {
-            Some(paths::folder(named.input.as_deref()?)?)
-        } else {
-            None
-        };
-        let output = if permissions.save || permissions.render {
-            Some(paths::folder(named.output.as_deref()?)?)
-        } else {
-            None
-        };
-        Some(Self { input, output })
-    }
 }
 
 /// The access to one project. A clone gives access to the same one.
@@ -461,7 +424,6 @@ pub(crate) struct ProjectGrant {
     requests: ProjectRequests,
     project_id: Arc<str>,
     permissions: McpPermissions,
-    folders: Arc<Folders>,
     /// What the decoder knows about the last FLV that this grant read. It is here and not beside the
     /// decoder, which stays after the end of the service, so it ends with the last clone.
     recent: Arc<RecentRecording>,
@@ -475,25 +437,8 @@ impl ProjectGrant {
         }
     }
 
-    pub(super) fn with_folders(self, folders: Folders) -> Self {
-        Self {
-            folders: Arc::new(folders),
-            ..self
-        }
-    }
-
     pub(super) fn permissions(&self) -> McpPermissions {
         self.permissions
-    }
-
-    /// The folder that a client can read, or `None` without the permission for it.
-    pub(super) fn input_folder(&self) -> Option<&Path> {
-        self.folders.input.as_deref()
-    }
-
-    /// The folder that a client can write to, or `None` without a permission for it.
-    pub(super) fn output_folder(&self) -> Option<&Path> {
-        self.folders.output.as_deref()
     }
 
     /// Whether `id` is the project of this grant.
@@ -1163,7 +1108,6 @@ pub(super) mod tests {
             let grant = granted(&requests, &mut heard).await;
             assert!(grant.owns_project("a"));
             assert!(!grant.owns_project("b") && !grant.owns_project(""));
-            assert!(grant.input_folder().is_none() && grant.output_folder().is_none());
 
             let (access, closed) = a_client();
             let mut read = workflow("a");

@@ -582,7 +582,7 @@ describe("the jobs of the bridge", () => {
     ...HEAD,
     operation: "open_project",
     revision: 1,
-    args: { path: "/Users/someone/a.qcproj", inputRoot: "/Users/someone" },
+    args: { path: "/Users/someone/a.qcproj" },
   };
   const LIST = { ...HEAD, operation: "list_export_presets", revision: 1, args: {} };
   const PRESETS: McpWorkflowPresets = {
@@ -623,7 +623,7 @@ describe("the jobs of the bridge", () => {
       isBlocked: () => false,
       listExportPresets,
       importMedia: unused,
-      openProject: (_path, _inputRoot, task) =>
+      openProject: (_path, task) =>
         new Promise((end) => {
           opens.push({ task, end });
         }),

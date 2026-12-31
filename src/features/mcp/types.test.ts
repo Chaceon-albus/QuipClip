@@ -3,14 +3,12 @@ import {
   isMcpToken,
   MCP_ERROR_CODES,
   MCP_GRANTS,
-  mcpFoldersFor,
   mcpGrantsOf,
   mcpServerPort,
-  missingMcpFolders,
-  NO_MCP_FOLDERS,
   NO_MCP_GRANTS,
   parseMcpPairing,
   parseMcpStatus,
+  takesMcpPaths,
 } from "./types";
 
 const SERVER_URL = "http://127.0.0.1:49152/mcp";
@@ -168,7 +166,7 @@ describe("parseMcpStatus", () => {
     };
     expect(parseMcpStatus(all)).toStrictEqual(all);
     // A path has no place in the status.
-    expect(parseMcpStatus({ ...all, inputFolder: "/Users/a" })).toStrictEqual(all);
+    expect(parseMcpStatus({ ...all, path: "/Users/a" })).toStrictEqual(all);
   });
 
   it("refuses a malformed grant, because the page must not hide an access", () => {
@@ -265,28 +263,13 @@ describe("mcpGrantsOf", () => {
   });
 });
 
-describe("the folders of the grants", () => {
-  it("are needed only by the grants that read or write files", () => {
-    for (const [grants, folders] of [
-      [{ media: true, control: true, edit: true, export: true, recognize: true }, []],
-      [{ files: true }, ["input"]],
-      [{ save: true }, ["output"]],
-      [{ render: true }, ["output"]],
-      [{ save: true, render: true }, ["output"]],
-      [{ files: true, render: true }, ["input", "output"]],
-    ] as const) {
-      expect(mcpFoldersFor({ ...NO_MCP_GRANTS, ...grants })).toEqual(folders);
-    }
-  });
-
-  it("are missing until the user chose each one", () => {
-    const grants = { ...NO_MCP_GRANTS, files: true, save: true };
-    const input = "/Users/a/In";
-    const output = "/Users/a/Out";
-    expect(missingMcpFolders(grants, NO_MCP_FOLDERS)).toEqual(["input", "output"]);
-    expect(missingMcpFolders(grants, { input, output: null })).toEqual(["output"]);
-    expect(missingMcpFolders(grants, { input, output })).toEqual([]);
-    expect(missingMcpFolders(NO_MCP_GRANTS, NO_MCP_FOLDERS)).toEqual([]);
+describe("takesMcpPaths", () => {
+  it("is true only for a grant that opens or writes files", () => {
+    const withPaths = MCP_GRANTS.filter((grant) =>
+      takesMcpPaths({ ...NO_MCP_GRANTS, [grant]: true }),
+    );
+    expect(withPaths).toEqual(["files", "save", "render"]);
+    expect(takesMcpPaths(NO_MCP_GRANTS)).toBe(false);
   });
 });
 

@@ -1,20 +1,15 @@
 //! The commands of the MCP service (`crate::mcp`).
 //!
 //! The main window and the AI window read the status. Only the AI window turns the service on or
-//! off, chooses its folders, rotates the token and reads it, and only it reads and replaces the code
-//! of the pairing and ends the access of a paired client: `capabilities/ai.json` alone grants those
-//! commands. Only the main window takes and answers the reads and the actions of the clients, because
-//! it alone holds the project.
+//! off, rotates the token and reads it, and only it reads and replaces the code of the pairing and
+//! ends the access of a paired client: `capabilities/ai.json` alone grants those commands. Only the
+//! main window takes and answers the reads and the actions of the clients, because it alone holds the
+//! project.
 
-use crate::mcp::{
-    McpError, McpErrorCode, McpFolders, McpPermissions, McpService, McpStatus, PairingView,
-    ProjectRequests,
-};
+use crate::mcp::{McpError, McpPermissions, McpService, McpStatus, PairingView, ProjectRequests};
 use std::path::Path;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, Runtime, State, WebviewWindow, Window};
-use tauri_plugin_dialog::{DialogExt, FilePath};
-use tokio::sync::oneshot;
+use tauri::{AppHandle, Emitter, Manager, Runtime, State, WebviewWindow};
 
 /// The event that tells the main window and the AI window to read the status again. Rust sends it
 /// after the service started, stopped, failed or got another token. Its payload is empty, so no
@@ -40,14 +35,11 @@ pub fn read_mcp_status(service: State<'_, Arc<McpService>>) -> McpStatus {
 }
 
 /// Starts or stops the service, and answers with the new status. After a rejection, the status
-/// holds the cause. Only `folderUnavailable` is in the rejection alone.
+/// holds the cause.
 ///
 /// The other flags are what a start allows the clients beside the reads of the project
 /// ([`McpPermissions`]). Each one is independent, and without it the clients cannot do that. A service
 /// that runs already does not change them.
-///
-/// `files` needs `input_folder`, and `save` and `render` need `output_folder` ([`McpFolders`]). They
-/// are for this start alone, and no answer has them.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn set_mcp_enabled(
@@ -61,8 +53,6 @@ pub async fn set_mcp_enabled(
     save: Option<bool>,
     recognize: Option<bool>,
     render: Option<bool>,
-    input_folder: Option<String>,
-    output_folder: Option<String>,
 ) -> Result<McpStatus, McpError> {
     let permissions = McpPermissions {
         media: media.unwrap_or(false),
@@ -74,101 +64,7 @@ pub async fn set_mcp_enabled(
         recognize: recognize.unwrap_or(false),
         render: render.unwrap_or(false),
     };
-    let folders = McpFolders {
-        input: input_folder,
-        output: output_folder,
-    };
-    service
-        .inner()
-        .set_enabled_in(enabled, permissions, folders)
-        .await
-}
-
-/// The function that takes the answer of the folder dialog: the chosen folder, or `None`.
-type FolderAnswer = Box<dyn FnOnce(Option<FilePath>) + Send>;
-
-/// Opens the folder dialog of the system on the AI window with the localized `title`, and answers with
-/// the absolute path of the chosen folder. The answer is null when the user canceled the dialog and
-/// when the window is gone. A rejection has the code `folderUnavailable`, and never a path.
-///
-/// The page must not use `open` of the dialog plugin for a folder: that command adds the folder with
-/// each of its files to the scope of the asset protocol, and ADR 003 opens the scope to single files
-/// only. The dialog of the plugin in Rust changes no scope.
-///
-/// `capabilities/ai.json` alone grants this command. The check of the label is a second guard: another
-/// window gets null, and no dialog opens.
-#[tauri::command]
-pub async fn choose_mcp_folder(window: Window, title: String) -> Result<Option<String>, McpError> {
-    let label = window.label().to_owned();
-    chosen_folder(&label, move |answer| {
-        open_folder_dialog(window, title, answer)
-    })
-    .await
-}
-
-/// Starts the folder dialog on `window`. The check of the window, its use as the parent and the start
-/// are one step on the main thread, so the window cannot end between them
-/// (`commands::subtitles::dialog`). Without the window, no dialog opens, and `answer` is dropped.
-fn open_folder_dialog<R: Runtime>(
-    window: Window<R>,
-    title: String,
-    answer: FolderAnswer,
-) -> tauri::Result<()> {
-    let parent = window.clone();
-    window.run_on_main_thread(move || {
-        if has_native_handle(&parent) {
-            parent
-                .dialog()
-                .file()
-                .set_title(title)
-                .set_parent(&parent)
-                .pick_folder(answer);
-        }
-    })
-}
-
-/// False after the end of `window`. Another target than macOS and Windows has no such check.
-fn has_native_handle<R: Runtime>(window: &Window<R>) -> bool {
-    #[cfg(target_os = "macos")]
-    let has_handle = window.ns_view().is_ok();
-    #[cfg(windows)]
-    let has_handle = window.hwnd().is_ok();
-    #[cfg(not(any(target_os = "macos", windows)))]
-    let has_handle = {
-        let _ = window;
-        true
-    };
-    has_handle
-}
-
-/// The path of the folder that the dialog of `open` gives, for the window `label`. A dropped answer is
-/// no path. When the AI window ends with its dialog on macOS, no answer comes. This wait then stays
-/// with nothing but its channel, and the page that asked is gone.
-async fn chosen_folder(
-    label: &str,
-    open: impl FnOnce(FolderAnswer) -> tauri::Result<()>,
-) -> Result<Option<String>, McpError> {
-    if label != crate::AI_WINDOW_LABEL {
-        return Ok(None);
-    }
-    let (sender, chosen) = oneshot::channel();
-    open(Box::new(move |folder| {
-        let _ = sender.send(folder);
-    }))
-    .map_err(|error| {
-        eprintln!("mcp: the folder dialog did not open: {error}");
-        McpError::from(McpErrorCode::FolderUnavailable)
-    })?;
-    let Some(folder) = chosen.await.ok().flatten() else {
-        return Ok(None);
-    };
-    // The page and the start of the service have the path as text, so it must be Unicode.
-    folder
-        .into_path()
-        .ok()
-        .and_then(|path| path.into_os_string().into_string().ok())
-        .map(Some)
-        .ok_or_else(|| McpErrorCode::FolderUnavailable.into())
+    service.inner().set_enabled_with(enabled, permissions).await
 }
 
 /// Replaces the token of the service that runs, and answers with the new status.
@@ -313,67 +209,8 @@ fn answer_from(
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::path::PathBuf;
     use tauri::async_runtime::block_on;
     use tokio::sync::mpsc::unbounded_channel;
-
-    /// The answer to the AI window when its dialog gives `folder`.
-    fn chosen(folder: Option<FilePath>) -> Result<Option<String>, McpError> {
-        block_on(chosen_folder(crate::AI_WINDOW_LABEL, |answer| {
-            // The dialog answers from a thread of its own, after the start.
-            std::thread::spawn(move || answer(folder));
-            Ok(())
-        }))
-    }
-
-    #[test]
-    fn the_folder_dialog_gives_the_path_as_it_is_or_none() {
-        for path in ["/Users/a/My Clips ", r"C:\素材", r"\\server\share"] {
-            assert_eq!(
-                chosen(Some(FilePath::Path(PathBuf::from(path)))),
-                Ok(Some(path.to_owned()))
-            );
-        }
-        assert_eq!(chosen(None), Ok(None));
-        // The step found no window, so it dropped the answer.
-        let dropped = chosen_folder(crate::AI_WINDOW_LABEL, |answer| {
-            drop(answer);
-            Ok(())
-        });
-        assert_eq!(block_on(dropped), Ok(None));
-    }
-
-    #[test]
-    fn only_the_ai_window_opens_the_folder_dialog() {
-        for label in [
-            crate::MAIN_WINDOW_LABEL,
-            crate::SETTINGS_WINDOW_LABEL,
-            crate::SUBTITLES_WINDOW_LABEL,
-            "",
-            "AI",
-        ] {
-            let refused = chosen_folder(label, |_| panic!("{label:?} opened the dialog"));
-            assert_eq!(block_on(refused), Ok(None), "{label:?}");
-        }
-    }
-
-    #[test]
-    fn a_dialog_that_does_not_open_or_gives_no_usable_path_is_a_rejection() {
-        let unavailable: Result<Option<String>, McpError> =
-            Err(McpErrorCode::FolderUnavailable.into());
-        let closed = chosen_folder(crate::AI_WINDOW_LABEL, |_| {
-            Err(std::io::Error::other("the event loop is closed").into())
-        });
-        assert_eq!(block_on(closed), unavailable);
-        let address = FilePath::Url("https://example.com/a".parse().unwrap());
-        assert_eq!(chosen(Some(address)), unavailable);
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStringExt;
-            let name = std::ffi::OsString::from_vec(b"/a/\xFF".to_vec());
-            assert_eq!(chosen(Some(FilePath::Path(name.into()))), unavailable);
-        }
-    }
 
     #[test]
     fn only_the_ai_window_gets_an_answer_about_the_pairing() {

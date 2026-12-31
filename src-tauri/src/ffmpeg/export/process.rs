@@ -955,8 +955,7 @@ mod tests {
 
     /// Whether the operating system has no process with this id left: killed **and** reaped.
     ///
-    /// Both arms ask a separate tool rather than making a system call, because this crate takes
-    /// no `libc` dependency and this is a test. `ps -p` is the sharper of the two: it lists a
+    /// Both arms use a separate tool to inspect the child process. `ps -p` lists a
     /// zombie as `<defunct>` and exits zero for it, so a non-zero exit rules out an unreaped
     /// child as well as a live one. Windows has no zombie to rule out -- a terminated process
     /// leaves no `tasklist` entry whether or not its handle has been waited on -- so that arm

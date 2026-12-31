@@ -229,7 +229,7 @@ function harness(options: HarnessOptions = {}) {
 
   const disk = new Map(Object.entries(options.disk ?? {}));
   const importMedia = vi.fn(
-    (path: string, _expected: ExpectedRevision, _inputRoot?: string) => {
+    (path: string, _expected: ExpectedRevision, _mcp?: boolean) => {
       calls.push(`import ${path}`);
       const entry = disk.get(path);
       if (entry === undefined) {
@@ -243,7 +243,7 @@ function harness(options: HarnessOptions = {}) {
   );
   const revisions = new Map(Object.entries(options.revisions ?? {}));
   const readSourceRevision = vi.fn(
-    (path: string, expected: ExpectedRevision, _inputRoot?: string) => {
+    (path: string, expected: ExpectedRevision, _mcp?: boolean) => {
       calls.push(`revision ${path}`);
       const entry = revisions.get(path);
       if (typeof entry === "string") {
@@ -2294,7 +2294,6 @@ describe("the open for an MCP client (ADR 121)", () => {
     overrides: Partial<ClientOpen> = {},
   ): ClientOpen {
     return {
-      inputRoot: "/in",
       loadProject: h.loadProject,
       isBusy: () => false,
       commit: (change) => {
@@ -2346,25 +2345,42 @@ describe("the open for an MCP client (ADR 121)", () => {
     expect(h.phase()).toEqual({ kind: "idle" });
   });
 
-  it("reads each source with the input folder, and with none in an open of the user", async () => {
+  it("reads each source by the rules for a client, and not in an open of the user (ADR 122)", async () => {
     const expected = expect.anything() as ExpectedRevision;
     const h = savedHarness({ disk: diskOf(A, B) });
     await h.step.open(PROJECT_PATH, { client: clientOf(h) });
-    const limited = [
-      [A.path, expected, "/in"],
-      [B.path, expected, "/in"],
+    const marked = [
+      [A.path, expected, true],
+      [B.path, expected, true],
     ];
-    expect(h.importMedia.mock.calls).toEqual(limited);
-    expect(h.readSourceRevision.mock.calls).toEqual(limited);
+    expect(h.importMedia.mock.calls).toEqual(marked);
+    expect(h.readSourceRevision.mock.calls).toEqual(marked);
 
     const own = harness({ disk: diskOf(A, B) });
     await own.step.open(PROJECT_PATH);
-    const free = [
+    const plain = [
       [A.path, expected],
       [B.path, expected],
     ];
-    expect(own.importMedia.mock.calls).toEqual(free);
-    expect(own.readSourceRevision.mock.calls).toEqual(free);
+    expect(own.importMedia.mock.calls).toEqual(plain);
+    expect(own.readSourceRevision.mock.calls).toEqual(plain);
+  });
+
+  it("marks each candidate of a source, also after one that is absent (ADR 122)", async () => {
+    const expected = expect.anything() as ExpectedRevision;
+    const document = loaded(documentOf([A, B]));
+    const h = savedHarness({
+      disk: diskOf(A, B),
+      load: { ...document, candidates: [["/moved/a.mp4", A.path], [B.path]] },
+    });
+    await expect(
+      h.step.open(PROJECT_PATH, { client: clientOf(h) }),
+    ).resolves.toMatchObject({ status: "opened" });
+    expect(h.importMedia.mock.calls).toEqual([
+      ["/moved/a.mp4", expected, true],
+      [A.path, expected, true],
+      [B.path, expected, true],
+    ]);
   });
 
   it("changes nothing when commit refuses the change", async () => {

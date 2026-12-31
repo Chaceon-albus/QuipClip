@@ -40,13 +40,13 @@ export type McpErrorCode = (typeof MCP_ERROR_CODES)[number];
 export const MCP_PROJECT_GRANTS = ["media", "control", "edit", "export"] as const;
 
 /**
- * The access to files, and the work that runs without the user (ADR 121).
+ * The access to files, and the work that runs without the user (ADR 121). The client gives the absolute
+ * path of each file and folder, and no folder limits it (ADR 122).
  *
- * - `files`: lists and imports media and opens projects, all in the input folder. It never replaces
- *   unsaved work.
- * - `save`: saves the project to a new file in the output folder.
+ * - `files`: lists folders, imports media and opens projects. It never replaces unsaved work.
+ * - `save`: saves the project to a new file.
  * - `recognize`: starts the local speech recognition of a clip.
- * - `render`: runs exports to new files in the output folder. It does not need `export`.
+ * - `render`: runs exports to new files. It does not need `export`.
  */
 export const MCP_AUTOMATION_GRANTS = ["files", "save", "recognize", "render"] as const;
 
@@ -72,31 +72,9 @@ export const NO_MCP_GRANTS: McpGrants = {
   render: false,
 };
 
-/** The folders that limit the access to files. The user chooses each one before the start. */
-export const MCP_FOLDERS = ["input", "output"] as const;
-
-export type McpFolder = (typeof MCP_FOLDERS)[number];
-
-/** The absolute path of each folder, or null before the choice. The status never holds a path. */
-export type McpFolders = Readonly<Record<McpFolder, string | null>>;
-
-export const NO_MCP_FOLDERS: McpFolders = { input: null, output: null };
-
-/** The folders that a server with `grants` needs. */
-export function mcpFoldersFor(grants: McpGrants): readonly McpFolder[] {
-  const isNeeded: Readonly<Record<McpFolder, boolean>> = {
-    input: grants.files,
-    output: grants.save || grants.render,
-  };
-  return MCP_FOLDERS.filter((folder) => isNeeded[folder]);
-}
-
-/** The folders that `grants` needs and that the user did not choose yet. */
-export function missingMcpFolders(
-  grants: McpGrants,
-  folders: McpFolders,
-): readonly McpFolder[] {
-  return mcpFoldersFor(grants).filter((folder) => folders[folder] === null);
+/** True when `grants` has a tool that takes the path of a file or of a folder from the client. */
+export function takesMcpPaths(grants: McpGrants): boolean {
+  return grants.files || grants.save || grants.render;
 }
 
 /** Each grant is true while a server runs that gives it, and absent for each other server. */

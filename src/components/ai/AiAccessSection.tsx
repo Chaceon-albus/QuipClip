@@ -1,13 +1,6 @@
 import { useId } from "react";
 import { useTranslation } from "react-i18next";
-import {
-  MCP_GRANTS,
-  mcpFoldersFor,
-  type McpFolder,
-  type McpGrant,
-  type McpGrants,
-} from "@/features/mcp/types";
-import { cn } from "@/lib/utils";
+import { MCP_GRANTS, type McpGrant, type McpGrants } from "@/features/mcp/types";
 import {
   accessModeOf,
   AI_ACCESS_GROUPS,
@@ -19,36 +12,27 @@ import {
   accessModeDetailId,
   accessModeLabelId,
   automationNoteId,
-  folderLabelId,
-  folderPathId,
   grantDetailId,
   grantLabelId,
   hasAutomationNote,
 } from "./aiWindowPresenter";
-import { LockableButton, Row } from "./AiWindowParts";
 
 export interface AiAccessSectionProps {
-  /** The choices for the next start, with their folders. */
-  readonly state: Pick<
-    AiWindowState,
-    "choices" | "isCustom" | "folders" | "choosingFolder" | "folderFailure"
-  >;
+  /** The choices for the next start. */
+  readonly state: Pick<AiWindowState, "choices" | "isCustom">;
   readonly isLocked: boolean;
   /**
    * The id of the text that is true for each mode. The functions of `aiWindowPresenter.ts` make the
    * other ids from it.
    */
   readonly scopeId: string;
-  readonly actions: Pick<
-    AiWindowController,
-    "setAccessMode" | "setGrant" | "chooseFolder"
-  >;
+  readonly actions: Pick<AiWindowController, "setAccessMode" | "setGrant">;
 }
 
 /**
  * What AI tools can do besides reading the project (ADR 119, ADR 121). The user selects a mode before
- * the start, and the text below it tells its risk. The row of a folder shows while the access needs the
- * folder. Render the section only with the status of a server that is off.
+ * the start, and the text below it tells its risk. Render the section only with the status of a server
+ * that is off.
  */
 export function AiAccessSection({
   state,
@@ -58,7 +42,7 @@ export function AiAccessSection({
 }: AiAccessSectionProps) {
   const { t } = useTranslation();
   const titleId = useId();
-  const { choices, folders, choosingFolder, folderFailure } = state;
+  const { choices } = state;
   const mode = accessModeOf(state);
   return (
     <div className="space-y-2 text-xs text-muted-foreground">
@@ -90,18 +74,6 @@ export function AiAccessSection({
           onChange={actions.setGrant}
         />
       ) : null}
-      {mcpFoldersFor(choices).map((folder) => (
-        <FolderRow
-          key={folder}
-          folder={folder}
-          path={folders[folder]}
-          hasFailed={folderFailure === folder}
-          isChoosing={choosingFolder === folder}
-          isLocked={isLocked || choosingFolder !== null}
-          scopeId={scopeId}
-          onChoose={actions.chooseFolder}
-        />
-      ))}
       {hasAutomationNote(choices) ? (
         <p id={automationNoteId(scopeId)}>{t("aiWindow.access.note")}</p>
       ) : null}
@@ -219,65 +191,6 @@ function GrantGroups({
           ))}
         </div>
       ))}
-    </div>
-  );
-}
-
-/** A folder with its complete path, and the button that opens the native dialog for it. */
-function FolderRow({
-  folder,
-  path,
-  hasFailed,
-  isChoosing,
-  isLocked,
-  scopeId,
-  onChoose,
-}: {
-  folder: McpFolder;
-  path: string | null;
-  hasFailed: boolean;
-  isChoosing: boolean;
-  isLocked: boolean;
-  scopeId: string;
-  onChoose: AiWindowController["chooseFolder"];
-}) {
-  const { t } = useTranslation();
-  const buttonId = useId();
-  const labelId = folderLabelId(scopeId, folder);
-  const pathId = folderPathId(scopeId, folder);
-  return (
-    <div className="space-y-1">
-      <Row label={t(`aiWindow.folders.${folder}.label`)} labelId={labelId}>
-        <p
-          id={pathId}
-          className={cn(
-            "min-w-0 flex-1 wrap-break-word",
-            path !== null && "whitespace-pre-wrap text-foreground select-text",
-          )}
-        >
-          {path ?? t("aiWindow.folders.none")}
-        </p>
-        {/* The name of the folder completes the name of the button, because two rows can show. */}
-        <LockableButton
-          id={buttonId}
-          variant="outline"
-          size="sm"
-          aria-labelledby={`${buttonId} ${labelId}`}
-          aria-describedby={pathId}
-          aria-busy={isChoosing}
-          isLocked={isLocked}
-          onClick={() => {
-            void onChoose(folder, t(`aiWindow.folders.${folder}.dialog`));
-          }}
-        >
-          {t("aiWindow.folders.choose")}
-        </LockableButton>
-      </Row>
-      {hasFailed ? (
-        <p role="alert" className="text-destructive">
-          {t("aiWindow.folders.failed")}
-        </p>
-      ) : null}
     </div>
   );
 }

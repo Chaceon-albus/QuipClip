@@ -118,8 +118,6 @@ export const BACKEND_COMMANDS = {
   CLOSE_AI_WINDOW: "close_ai_window",
   READ_MCP_STATUS: "read_mcp_status",
   SET_MCP_ENABLED: "set_mcp_enabled",
-  /** The folder dialog of the AI window (ADR 121, `src/features/mcp/folderDialog.ts`). */
-  CHOOSE_MCP_FOLDER: "choose_mcp_folder",
   ROTATE_MCP_TOKEN: "rotate_mcp_token",
   READ_MCP_TOKEN: "read_mcp_token",
   /**
