@@ -3,6 +3,9 @@
  * synchronous playback, PTS calibration, RVFC presentation, seekToPts, and nominal seek hints.
  *
  * Implements ADR 002, ADR 003, and ADR 007 with strict source-element concurrency guards.
+ *
+ * `seekQueue.ts` schedules the seeks of the element, `issuedSeek.ts` sends and repairs them, and
+ * `segmentStop.ts` stops a segment playback.
  */
 
 import { useStore } from "zustand";
@@ -32,24 +35,20 @@ import {
   latestFrameIndex,
   nominalFrameMiddleSeconds,
 } from "./frameGrid";
-import {
-  isLastFrame,
-  realFrameStep,
-  staysInFrame,
-  type FrameTable,
-} from "./frameTable";
+import { isLastFrame, realFrameStep, type FrameTable } from "./frameTable";
+import { createIssuedSeek, type SeekEntry } from "./issuedSeek";
+import { firstPictureSeek, knownAnchor } from "./knownAnchor";
 import { isAtMediaEnd } from "./mediaEnd";
+import { createScrubBurst } from "./scrubBurst";
 import {
   ANCHOR_TOLERANCE_SECONDS,
   firstFrameToleranceSeconds,
   NOMINAL_STEP_EDGE_TOLERANCE_SECONDS,
-  repairOffset,
   SAME_PRESENTATION_TOLERANCE_SECONDS,
-  SEEK_REPAIR_MATCH_SECONDS,
-  SEEK_REPAIR_OFFSET_SECONDS,
   seekAimSeconds,
   SEEKED_FRAME_TOLERANCE_SECONDS,
 } from "./seekGeometry";
+import { createSeekQueue } from "./seekQueue";
 import { createSegmentStop } from "./segmentStop";
 import { canPlaySegment, stopFrameIndexOfPts } from "./segmentStopTarget";
 import type {
@@ -82,51 +81,6 @@ export {
   SEEK_REPAIR_OFFSET_SECONDS,
 } from "./seekGeometry";
 export { canPlaySegment, type PlaybackStopSource } from "./segmentStopTarget";
-
-/**
- * The media time of `videoStartPts` when the mapping of the source is known before its first
- * frame, or null for a source that the first frame callback anchors (ADR 003). A source that plays
- * through a MediaSource has a known anchor (ADR 046). On macOS, so has an MP4 that hides pictures in
- * front of its first one (ADR 107), and one with no edit list whose first picture starts behind 0
- * (ADR 108).
- */
-function knownAnchor(source: PlaybackSource | null): number | null {
-  const anchor = source?.anchorMediaTime;
-  return typeof anchor === "number" && Number.isFinite(anchor) ? anchor : null;
-}
-
-/**
- * True when `time` lies in the buffered data of the element. An element that reports no
- * buffered ranges counts as buffered, so the rule of a starving seek never applies to it.
- */
-function isBufferedAt(element: PlaybackMediaElement, time: number): boolean {
-  const ranges = element.buffered;
-  if (ranges === undefined) {
-    return true;
-  }
-  try {
-    for (let index = 0; index < ranges.length; index++) {
-      if (ranges.start(index) <= time && time <= ranges.end(index)) {
-        return true;
-      }
-    }
-  } catch {
-    return true;
-  }
-  return false;
-}
-
-/**
- * The part around the target of a seek that waits for a remux window, in which a newer request
- * waits in the queue of ADR 022 (ADR 046). The window starts at the keyframe at or before the
- * waiting target, so a target a little before it arrives with the same window. The preview
- * waits for a running window when a target lies at most 10 s after the data that it appended
- * (`WAIT_AHEAD_SECONDS` of the MediaSource controller), so the forward part is the same 10 s. A
- * forward frame step and the exact seek at the release of a drag stay inside this part. A
- * backward frame step stays inside for its first second only.
- */
-const STARVING_SEEK_KEEP_BEHIND_SECONDS = 1;
-const STARVING_SEEK_KEEP_AHEAD_SECONDS = 10;
 
 /**
  * The playback rate of the muted play that shows the first frame (`primeFirstFrame`).
@@ -257,10 +211,11 @@ export function createPlaybackStore(
   // (deferredNavigation), so no action of the store can make this true in that state, and a
   // test calls every action before the anchor to hold that invariant. The flag stays as defence
   // in depth: issueSeek, where the store moves the element for a request, sets it whenever no
-  // anchor exists, so a seek path that does not defer still cannot bind videoStartPts to a wrong
-  // frame. repairSeek moves the element only 3 ms from a target that issueSeek sent. A seek that
-  // the store does not send, such as the browser moving currentTime on its own when metadata
-  // loads, is not recorded here; the position tests of the anchor guard cover it.
+  // anchor exists (noteSeekBeforeAnchor), so a seek path that does not defer still cannot bind
+  // videoStartPts to a wrong frame. repairSeek moves the element only 3 ms from a target that
+  // issueSeek sent. A seek that the store does not send, such as the browser moving currentTime
+  // on its own when metadata loads, is not recorded here; the position tests of the anchor guard
+  // cover it.
   let seekedBeforeCalibration = false;
   // The media time of the first frame that the first remux window of a MediaSource source
   // presents (syncExpectedFirstFrame), or the known anchor of a native source (ADR 107), and
@@ -358,72 +313,6 @@ export function createPlaybackStore(
   // True while runDeferredNavigation runs the steps of a deferred navigation. They count nominal
   // frames, as a deferred frame index does, so they keep the grid.
   let deferredStepsRunning = false;
-  // Queued seek target for coalescing rapid seeks. A media element aborts a running seek when
-  // currentTime is assigned again, so a fast series of seeks never presents a frame; one seek
-  // in flight with the latest request winning makes each seek complete (ADR 022).
-  let queuedSeek: { mediaTime: number; scrub: boolean } | null = null;
-  // Last accepted seek request (queued or issued). Used to de-duplicate successive scrub samples
-  // that target the exact same media time, while never dropping an exact seek (ADR 022).
-  // It is also the key that keeps the target while a scrub seek is the last request, and the
-  // pending target for play and seekNominal.
-  let lastAcceptedSeek: { mediaTime: number; scrub: boolean } | null = null;
-  // The media time of the last seek that dispatchSeek accepted, sent or queued, or that play
-  // flushed: the destination of the pending display target (ADR 070). replacementTarget reads it
-  // only while seekTargetSeconds is set on a ready calibration. Unlike lastAcceptedSeek, which is
-  // bookkeeping of the scrub, play keeps it, so a seek that play overtakes still names its frame.
-  // It cannot be stale where it is read: every seek that sets a display target on a ready
-  // calibration goes through dispatchSeek, which writes it first. The places that clear
-  // lastAcceptedSeek, other than play, clear it too, and a value that a settled seek leaves is
-  // never read, because no target is pending then.
-  let pendingSeekDestination: number | null = null;
-  /**
-   * Where a repair (`repairSeek`) left the element, 3 ms from the target of its seek. The rules of
-   * `syncSeeked` read the position of the element as that target. A newer seek clears it.
-   */
-  let repairLanding: {
-    element: PlaybackMediaElement;
-    target: number;
-    landed: number;
-  } | null = null;
-  /** True when the last seek that issueSeek sent was a scrub seek with fastSeek. */
-  let issuedFastSeek = false;
-  /** The target of the last seek that issueSeek sent, which repairSeek compares. */
-  let issuedTarget: number | null = null;
-  /**
-   * True when repairStalledSeek repaired the last seek that issueSeek sent. That seek gets one
-   * repair only, so a seek that decodes for longer than the wait of the preview does not restart
-   * its decode again and again. issueSeek clears it.
-   */
-  let issuedStallRepaired = false;
-  /**
-   * True when the element ended the last seek that issueSeek sent (syncSeeked). A seek that runs
-   * after that is not a seek of the store, such as the seek to the start of the media that a play
-   * at the end makes in WebKit, so repairStalledSeek leaves it alone. issueSeek clears it.
-   */
-  let issuedSeekEnded = false;
-  /**
-   * The element whose new seeks wait in the queue, or null (holdSeeks, ADR 046 measurement 31).
-   * WKWebView sometimes never ends a seek of a MediaSource source that starts 5 to 13 ms after the
-   * `seeked` of the seek before it, so the preview holds the seeks of the store for a short time
-   * after each `seeked`, and releaseSeekHold starts the seek that waits. The store has no timer.
-   */
-  let seekHoldElement: PlaybackMediaElement | null = null;
-  /**
-   * The function of the preview that settles the attached element (setSeekSettler, ADR 108), or
-   * null. An attach, a detach and a reset drop it, so it never acts for another element.
-   */
-  let settleElement: (() => void) | null = null;
-  /**
-   * True when the attached element played, and no paused seek waited for it to settle since then
-   * (waitsToSettle). The muted play of the priming counts too.
-   */
-  let playedSinceSettle = false;
-  /** True when the last seek that issueSeek sent kept the playback running. */
-  let issuedKeepsPlaying = false;
-  // Position of the last scrub audio burst request, or of the last backward scrub sample, which
-  // stops the burst instead, or of the last exact seek when that came later. Tracks drag
-  // direction and skips audio on zero-distance moves (ADR 019, ADR 022).
-  let lastScrubAudioTarget: number | null = null;
 
   return createStore<PlaybackStoreState>()((setState, get) => {
     /**
@@ -541,6 +430,19 @@ export function createPlaybackStore(
      */
     const beginNavigation = (): void => {
       navigationRevision++;
+    };
+
+    /**
+     * Invalidates a pending play promise (playSessionId) and pauses `element`. It writes no state:
+     * the caller publishes `isPlaying` with its own fields.
+     */
+    const pausePlaySession = (element: PlaybackMediaElement): void => {
+      playSessionId++;
+      try {
+        element.pause();
+      } catch {
+        // Ignore DOM exception
+      }
     };
 
     /**
@@ -676,269 +578,6 @@ export function createPlaybackStore(
     };
 
     /**
-     * The position of `element` for the rules of the seeks: the target of a repair while the
-     * element sits where the repair left it (repairSeek), and its own position otherwise.
-     */
-    const repairedPosition = (element: PlaybackMediaElement): number => {
-      const landing = repairLanding;
-      return landing !== null &&
-        landing.element === element &&
-        Math.abs(element.currentTime - landing.landed) <= SEEK_REPAIR_MATCH_SECONDS
-        ? landing.target
-        : element.currentTime;
-    };
-
-    /**
-     * The offset that the nominal grid gives to a repair of a seek to `mediaTime`, or null when
-     * the nominal frame is too short for one (ADR 046). The frame grid needs the calibration, so
-     * without it the repair goes after the target, or before it when no video follows the target
-     * (repairOffset).
-     */
-    const preferredRepairOffset = (
-      mediaTime: number,
-      videoAfter: boolean,
-    ): number | null => {
-      const source = attachedSource;
-      if (source === null) {
-        return null;
-      }
-      const origin = get().calibrationStatus === "ready" ? calibratedMediaTime : null;
-      return origin !== null
-        ? repairOffset(source, mediaTime - origin, videoAfter)
-        : videoAfter
-          ? SEEK_REPAIR_OFFSET_SECONDS
-          : -SEEK_REPAIR_OFFSET_SECONDS;
-    };
-
-    /**
-     * The offset of the repair of a seek to `mediaTime` that WebKit did not end
-     * (repairStalledSeek), or null when no seek 3 ms away is safe now (ADR 046, measurement 30).
-     *
-     * A source that plays through a MediaSource has two rules more than the nominal grid. The
-     * landing must lie in the buffered ranges: in a hole the element waits, and the page moves a
-     * paused element across the hole. It must also stay in the frame of the target by the real
-     * frame starts of the controller (staysInFrame), which off the grid can lie less than 3 ms
-     * after the target. The side of the nominal grid comes first, and the other side when the
-     * first one breaks a rule. Where the nominal frame is too short, a side counts only when the
-     * frame starts show both ends of the real frame.
-     */
-    const safeRepairOffset = (
-      element: PlaybackMediaElement,
-      mediaTime: number,
-      videoAfter: boolean,
-    ): number | null => {
-      const preferred = preferredRepairOffset(mediaTime, videoAfter);
-      if (attachedSource?.mediaSource !== true) {
-        return preferred;
-      }
-      // A nominal frame too short for a seek 3 ms away gives no side, and its real frame can
-      // still hold one. The frame starts must then prove both ends of the frame.
-      const bounded = preferred === null;
-      const first =
-        preferred ??
-        (videoAfter ? SEEK_REPAIR_OFFSET_SECONDS : -SEEK_REPAIR_OFFSET_SECONDS);
-      const starts = frameTable?.frameStarts() ?? [];
-      for (const offset of [first, -first]) {
-        const landed = mediaTime + offset;
-        if (
-          isBufferedAt(element, landed) &&
-          staysInFrame(starts, mediaTime, landed, bounded)
-        ) {
-          return offset;
-        }
-      }
-      return null;
-    };
-
-    /**
-     * The offset of the late repair of a seek to `mediaTime` (repairSeek), or null when its frame
-     * is too short for one (ADR 046).
-     *
-     * The side of the nominal grid stays until the frame starts show that it leaves the frame of
-     * the target, as after a gap that moved the frames off the grid. The safe side then replaces
-     * it. With no safe side, the nominal one stays. It can show a frame beside the target, but a
-     * seek with no repair can show a frame seconds away, or never end (measurement 26).
-     */
-    const lateRepairOffset = (
-      element: PlaybackMediaElement,
-      mediaTime: number,
-      videoAfter: boolean,
-    ): number | null => {
-      const nominal = preferredRepairOffset(mediaTime, videoAfter);
-      const starts = frameTable?.frameStarts() ?? [];
-      return nominal !== null && staysInFrame(starts, mediaTime, mediaTime + nominal)
-        ? nominal
-        : (safeRepairOffset(element, mediaTime, videoAfter) ?? nominal);
-    };
-
-    /**
-     * Sends the repair of a seek to `mediaTime`: one seek `offset` away, or to the target itself
-     * when `offset` is null. The store reads the landing of a seek 3 ms away as the target
-     * (repairLanding). A scrub sample gets one fastSeek. Returns false when the element refused
-     * the seek, which then keeps the seek that it has.
-     */
-    const sendRepair = (
-      element: PlaybackMediaElement,
-      mediaTime: number,
-      offset: number | null,
-    ): boolean => {
-      const landed = mediaTime + (offset ?? 0);
-      // The first frame callback after this seek can name another frame than the expected one.
-      if (firstFrameCheckPending && !movedBeforeFirstFrame) {
-        movedBeforeFirstFrame = !seekShowsExpectedFrame({
-          mediaTime: landed,
-          scrub: false,
-        });
-      }
-      // The repair is a seek of the store too, and it opens the doubt of the stop again (ADR
-      // 074).
-      forgetStopConfirmation();
-      try {
-        if (offset === null) {
-          // A frame of 6 ms and four ticks or less holds no seek 3 ms from the target, so the
-          // element that WebKit moved seeks to the target itself.
-          repairLanding = null;
-          element.currentTime = landed;
-          return true;
-        }
-        if (issuedFastSeek && typeof element.fastSeek === "function") {
-          repairLanding = null;
-          element.fastSeek(landed);
-          return true;
-        }
-        repairLanding = { element, target: mediaTime, landed };
-        element.currentTime = landed;
-        return true;
-      } catch {
-        repairLanding = null;
-        return false;
-      }
-    };
-
-    /**
-     * Puts `entry` into the queue and asks the preview to settle the element, when `entry` is the
-     * first paused seek behind a playback (setSeekSettler, ADR 108). Returns true when it waits.
-     * The hold of the seeks keeps it there, and releaseSeekHold starts it.
-     */
-    const waitsToSettle = (
-      element: PlaybackMediaElement,
-      entry: { mediaTime: number; scrub: boolean },
-    ): boolean => {
-      if (settleElement === null || !playedSinceSettle || element.paused !== true) {
-        return false;
-      }
-      playedSinceSettle = false;
-      queuedSeek = entry;
-      seekHoldElement = element;
-      settleElement();
-      return true;
-    };
-
-    /**
-     * Starts the seek that waits in the queue (ADR 022), as the `seeked` of the running seek does.
-     * A queued seek that kept the playback running (SeekOptions.keepPlaying) starts on the element
-     * that still plays, and issueSeek never pauses, so the playback goes on from its target. The
-     * first paused seek behind a playback can wait once more (waitsToSettle).
-     */
-    const startQueuedSeek = (element: PlaybackMediaElement): void => {
-      const nextEntry = queuedSeek;
-      if (nextEntry === null) {
-        return;
-      }
-      if (waitsToSettle(element, nextEntry)) {
-        // The frame of the seek that ran before can be in the state. The wait does not give the
-        // edit actions more time to read it (syncPresentedFrame).
-        if (get().presentedFrame !== null) {
-          set({ presentedFrame: null });
-        }
-        return;
-      }
-      queuedSeek = null;
-      try {
-        issueSeek(element, nextEntry);
-      } catch {
-        lastAcceptedSeek = null;
-        pendingSeekDestination = null;
-        lastScrubAudioTarget = null;
-        if (get().isPlaying) {
-          // The queued seek kept the playback running. A failed seek leaves the element
-          // paused, as every failed seek does.
-          playSessionId++;
-          try {
-            element.pause();
-          } catch {
-            // Ignore DOM exception
-          }
-        }
-        set({
-          isPlaying: false,
-          error: "seekFailed",
-          seekTargetSeconds: null,
-          presentedFrame: null,
-        });
-        return;
-      }
-      if (nextEntry.scrub) {
-        requestScrubBurst(nextEntry.mediaTime);
-      }
-    };
-
-    /**
-     * Issues a seek to the media element (ADR 022).
-     *
-     * A scrub seek uses `fastSeek` when available to jump to a nearby keyframe, allowing
-     * long-GOP sources to present frames more quickly during a drag. An exact seek (click
-     * or final release of a drag) ALWAYS assigns `currentTime` so playback lands on the exact
-     * target frame.
-     */
-    const issueSeek = (
-      element: PlaybackMediaElement,
-      entry: { mediaTime: number; scrub: boolean },
-    ): void => {
-      repairLanding = null;
-      // The seek opens the doubt of the stop again at once, before its `seeking` event runs. No
-      // frame is settled between the two, because the element reports `seeking` (ADR 074).
-      forgetStopConfirmation();
-      issuedTarget = entry.mediaTime;
-      issuedStallRepaired = false;
-      issuedSeekEnded = false;
-      // A seek that keeps the playback running needs no repair of a moved position: the playback
-      // moves it anyway (repairSeek). A seek that pauses has paused the element first.
-      issuedKeepsPlaying = element.paused === false;
-      issuedFastSeek = entry.scrub && typeof element.fastSeek === "function";
-      if (issuedFastSeek) {
-        element.fastSeek?.(entry.mediaTime);
-      } else {
-        element.currentTime = entry.mediaTime;
-      }
-      if (firstFrameCheckPending && !movedBeforeFirstFrame) {
-        movedBeforeFirstFrame = !seekShowsExpectedFrame(entry);
-      }
-      if (calibratedMediaTime === null) {
-        // The element left the baseline of the anchor guard before any anchor, so a later first
-        // callback cannot identify videoStartPts. Defence in depth: while the calibration is
-        // open, no action reaches this line (see seekedBeforeCalibration).
-        seekedBeforeCalibration = true;
-      }
-    };
-
-    /**
-     * The seek to the first PTS of a native video source with a known anchor (knownAnchor, ADR 107).
-     * Null for each other source.
-     */
-    const firstPictureSeek = (
-      source: PlaybackSource,
-    ): { mediaTime: number; scrub: boolean } | null => {
-      const anchor =
-        source.mediaSource === true || source.audioOnly === true
-          ? null
-          : knownAnchor(source);
-      return anchor === null
-        ? null
-        : { mediaTime: anchor + seekAimSeconds(source), scrub: false };
-    };
-
-    /**
      * True when a seek before the first frame callback still shows the expected first frame
      * (ADR 046): an exact seek into that frame, such as the seek over a start gap. The frame
      * starts at the expected time and lasts one nominal interval. The bounds lie a quarter of an
@@ -951,10 +590,7 @@ export function createPlaybackStore(
      * behind the first one, also when the two frame rates of the probe are equal. So only a seek to the
      * first PTS keeps that check (ADR 107).
      */
-    const seekShowsExpectedFrame = (entry: {
-      mediaTime: number;
-      scrub: boolean;
-    }): boolean => {
+    const seekShowsExpectedFrame = (entry: SeekEntry): boolean => {
       if (entry.scrub || expectedFirstFrame === null || attachedSource === null) {
         return false;
       }
@@ -970,6 +606,26 @@ export function createPlaybackStore(
     };
 
     /**
+     * Skips the check of the first frame when a seek or the repair of a seek goes to another frame
+     * before the first frame callback (movedBeforeFirstFrame).
+     */
+    const noteMoveBeforeFirstFrame = (entry: SeekEntry): void => {
+      if (firstFrameCheckPending && !movedBeforeFirstFrame) {
+        movedBeforeFirstFrame = !seekShowsExpectedFrame(entry);
+      }
+    };
+
+    /** Refuses the first-frame anchor behind a seek that the element got before it. */
+    const noteSeekBeforeAnchor = (): void => {
+      if (calibratedMediaTime === null) {
+        // The element left the baseline of the anchor guard before any anchor, so a later first
+        // callback cannot identify videoStartPts. Defence in depth: while the calibration is
+        // open, no action reaches this line (see seekedBeforeCalibration).
+        seekedBeforeCalibration = true;
+      }
+    };
+
+    /**
      * Takes the known anchor of a source (knownAnchor): the calibration of ADR 003 with the anchor
      * at `anchor`, which is also the origin of the browser media timeline.
      */
@@ -979,40 +635,6 @@ export function createPlaybackStore(
       browserTimelineOriginSeconds = Math.max(0, anchor);
       lastPresentedMediaTime = null;
       lastInferredPts = null;
-    };
-
-    /**
-     * Requests an audio burst for a scrub seek that has been issued to the element (ADR 022).
-     *
-     * Audio is requested only when a seek is issued to the element rather than when queued,
-     * so that the burst cadence follows the picture decoding cadence. Direction reflects
-     * the sign of the movement from the last burst target (1 for forward or initial, -1 for backward).
-     * Zero-distance moves are skipped.
-     *
-     * A backward sample plays no burst and stops the one that sounds. Audio does not play
-     * backwards, so each backward burst would seek and play a forward snippet over the frames the
-     * drag just left, and a backward drag would sound as a stutter. The sample still becomes the
-     * last burst target, so the direction of the next sample counts from it.
-     */
-    const requestScrubBurst = (mediaTime: number): void => {
-      let direction: 1 | -1;
-      if (lastScrubAudioTarget === null) {
-        direction = 1;
-      } else if (mediaTime > lastScrubAudioTarget) {
-        direction = 1;
-      } else if (mediaTime < lastScrubAudioTarget) {
-        direction = -1;
-      } else {
-        return;
-      }
-      lastScrubAudioTarget = mediaTime;
-      if (direction < 0) {
-        scrubCue.stop();
-        return;
-      }
-      // A drag keeps the sound near the pointer, so the controller applies the tight lag limit
-      // of a drag (ADR 019).
-      scrubCue.request(mediaTime, direction, "drag");
     };
 
     /**
@@ -1029,14 +651,15 @@ export function createPlaybackStore(
      */
     const timelineAxisTargetOnCalibrationLoss = (): number | undefined => {
       const state = get();
+      const accepted = seekQueue.lastAcceptedSeek();
       if (
         state.calibrationStatus !== "ready" ||
         state.seekTargetSeconds === null ||
-        lastAcceptedSeek === null
+        accepted === null
       ) {
         return undefined;
       }
-      return Math.max(0, lastAcceptedSeek.mediaTime - browserTimelineOriginSeconds);
+      return Math.max(0, accepted.mediaTime - browserTimelineOriginSeconds);
     };
 
     /**
@@ -1058,148 +681,6 @@ export function createPlaybackStore(
       keepPlaying: boolean | undefined,
     ): boolean =>
       keepPlaying === true && !scrub && get().isPlaying && element.paused !== true;
-
-    /**
-     * True when a request replaces the running seek at once instead of waiting behind it (ADR
-     * 046). On a MediaSource source, a seek outside the buffered data waits for a remux window.
-     * A newer request that is not a scrub sample, and whose target that window does not deliver,
-     * then replaces it, so a click elsewhere does not wait for the window of the previous one. A
-     * request whose target is buffered replaces it too, because it completes at once: the seek
-     * over the gap before the first keyframe of a file is such a request, and the seek that it
-     * replaces never completes. A scrub sample still waits, so a drag shows a picture each time
-     * a window arrives (ADR 022).
-     */
-    const replacesStarvingSeek = (
-      element: PlaybackMediaElement,
-      mediaTime: number,
-      scrub: boolean,
-    ): boolean => {
-      if (scrub || attachedSource?.mediaSource !== true) {
-        return false;
-      }
-      const waiting = element.currentTime;
-      if (
-        typeof waiting !== "number" ||
-        !Number.isFinite(waiting) ||
-        isBufferedAt(element, waiting)
-      ) {
-        return false;
-      }
-      const distance = mediaTime - waiting;
-      return (
-        distance < -STARVING_SEEK_KEEP_BEHIND_SECONDS ||
-        distance > STARVING_SEEK_KEEP_AHEAD_SECONDS ||
-        isBufferedAt(element, mediaTime)
-      );
-    };
-
-    // A media element aborts a running seek when currentTime is assigned again, so a fast series
-    // of seeks never presents a frame; one seek in flight with the latest request winning makes
-    // each seek complete (ADR 022).
-    //
-    // `keepPlaying` is the result of seekKeepsPlaying. The seek then does not pause the element
-    // and keeps the play session, so the pending play promise still counts. A playing element
-    // that gets a new currentTime seeks and plays on from there, and a queued seek that seeked
-    // starts later plays on in the same way, because issueSeek never pauses. The caller keeps
-    // isPlaying true in its own update.
-    const dispatchSeek = (
-      element: PlaybackMediaElement,
-      mediaTime: number,
-      scrub: boolean,
-      keepPlaying = false,
-      overGap = false,
-    ): boolean => {
-      // Duplicate rule (ADR 022): drop a SCRUB request (no dispatch, no state change)
-      // when its mediaTime equals the last accepted request's mediaTime, whether that
-      // request was a scrub or exact.
-      // An exact request is NEVER dropped, even when its time equals the previous
-      // scrub target, because fastSeek lands on a keyframe rather than the target frame.
-      // While the store plays, a scrub request is never dropped either. The rule assumes a
-      // paused element that stands at the last request, but after a seek that kept playing
-      // (SeekOptions.keepPlaying) the element plays on from it. The first scrub sample of a drag
-      // must pause that playback and bring the picture back to the pointer.
-      //
-      // In an audio source, a scrub request is dropped only when the last accepted request was a scrub
-      // request too (ADR 109). Behind an exact seek, the display goes to the start of the step, which
-      // can be in front of the target, and a playback can go on from it and pause later. The player has
-      // no keyframes, so a second seek to one place does no harm. Behind a scrub request, the display
-      // keeps the target, and only play goes on from it.
-      const repeats =
-        scrub && lastAcceptedSeek?.mediaTime === mediaTime && !get().isPlaying;
-      if (
-        repeats &&
-        (lastAcceptedSeek?.scrub === true || attachedSource?.audioOnly !== true)
-      ) {
-        return false;
-      }
-
-      lastAcceptedSeek = { mediaTime, scrub };
-      pendingSeekDestination = mediaTime;
-      if (!scrub || repeats) {
-        // Exact seeks record their mediaTime as the baseline for scrub audio, so the first
-        // scrub after pointer down measures its direction from pointer-down time and a zero
-        // move makes no sound (ADR 022). An accepted repeat of an exact seek is such a move, and a
-        // pause can have removed the baseline of that seek.
-        lastScrubAudioTarget = mediaTime;
-      }
-
-      if (!keepPlaying) {
-        playSessionId++;
-        try {
-          element.pause();
-        } catch {
-          // Ignore DOM exception
-        }
-      }
-
-      // A request during the hold after a `seeked` waits in the queue too, and the release of
-      // the hold starts it (holdSeeks, ADR 046 measurement 31).
-      const held = seekHoldElement === element && element.seeking !== true;
-      if (
-        !overGap &&
-        (held ||
-          (element.seeking === true &&
-            !replacesStarvingSeek(element, mediaTime, scrub)))
-      ) {
-        queuedSeek = { mediaTime, scrub };
-        return true;
-      }
-      if (!overGap && waitsToSettle(element, { mediaTime, scrub })) {
-        return true;
-      }
-
-      try {
-        issueSeek(element, { mediaTime, scrub });
-        queuedSeek = null;
-      } catch {
-        queuedSeek = null;
-        lastAcceptedSeek = null;
-        pendingSeekDestination = null;
-        lastScrubAudioTarget = null;
-        if (keepPlaying) {
-          // A failed seek leaves the element paused, as every failed seek does, so the store
-          // does not report a pause while the element plays on.
-          playSessionId++;
-          try {
-            element.pause();
-          } catch {
-            // Ignore DOM exception
-          }
-        }
-        set({
-          isPlaying: false,
-          error: "seekFailed",
-          seekTargetSeconds: null,
-          presentedFrame: null,
-        });
-        return false;
-      }
-
-      if (scrub) {
-        requestScrubBurst(mediaTime);
-      }
-      return true;
-    };
 
     /**
      * The bounds of a nominal step, as positions on the browser media timeline, the axis of
@@ -1492,19 +973,12 @@ export function createPlaybackStore(
       }
       beginNavigation();
       scrubCue.stop();
-      lastScrubAudioTarget = null;
-      queuedSeek = null;
-      lastAcceptedSeek = null;
-      pendingSeekDestination = null;
-      repairLanding = null;
+      scrubBurst.forget();
+      seekQueue.dropRequests();
+      issuedSeek.forgetRepairLanding();
       deferredNavigation = null;
       endPriming(true);
-      playSessionId++;
-      try {
-        element.pause();
-      } catch {
-        // Ignore DOM exception
-      }
+      pausePlaySession(element);
       reload = {
         sourceRevisionKey: activeSourceRevisionKey,
         request,
@@ -1565,19 +1039,7 @@ export function createPlaybackStore(
       // calibration of the old element maps the destination to a PTS, as it maps a presented
       // frame, and the new element presents the frame that the seek named. The playhead keeps
       // the display target.
-      //
-      // The destination is the queued seek, else the last accepted seek, else the issued
-      // destination (pendingSeekDestination). Play flushes a queued seek to the element and clears
-      // the first two, while the display target stays until the frame comes, so the third keeps
-      // the seek. None of the three can name an older seek than the display target: every seek
-      // that sets the display target on a ready calibration goes through dispatchSeek, which
-      // writes the last accepted seek and the issued destination before it queues the seek or
-      // sends it, and a queued seek is that same seek. The position of the element is no
-      // fallback: a
-      // `seeked` before the frame callback lets a playing element move on while the target still
-      // waits, and the position would then be seconds after the seek.
-      const destinationTime =
-        queuedSeek?.mediaTime ?? lastAcceptedSeek?.mediaTime ?? pendingSeekDestination;
+      const destinationTime = seekQueue.seekDestination();
       if (
         state.seekTargetSeconds !== null &&
         state.calibrationStatus === "ready" &&
@@ -1902,17 +1364,18 @@ export function createPlaybackStore(
         }
         return;
       }
-      const placeholder = { mediaTime: seekMediaTime, scrub: seek.scrub };
-      queuedSeek = placeholder;
-      runSteps(entry.frames);
-      if (queuedSeek === placeholder) {
-        queuedSeek = null;
-        if (
-          navigationRevision === revision + 1 &&
-          attachmentGeneration === attachment
-        ) {
-          runSeek(seek);
-        }
+      const seekStaysQueued = seekQueue.runWithQueuedTarget(
+        { mediaTime: seekMediaTime, scrub: seek.scrub },
+        () => {
+          runSteps(entry.frames);
+        },
+      );
+      if (
+        seekStaysQueued &&
+        navigationRevision === revision + 1 &&
+        attachmentGeneration === attachment
+      ) {
+        runSeek(seek);
       }
     };
 
@@ -2006,9 +1469,9 @@ export function createPlaybackStore(
       element: PlaybackMediaElement,
       fps: Rational,
     ): FrameStepOutcome => {
-      const pending =
-        queuedSeek ?? (lastAcceptedSeek?.scrub === true ? lastAcceptedSeek : null);
-      const currentBrowserTime = pending?.mediaTime ?? repairedPosition(element);
+      const pending = seekQueue.pendingSeek();
+      const currentBrowserTime =
+        pending?.mediaTime ?? issuedSeek.repairedPosition(element);
       if (
         typeof currentBrowserTime !== "number" ||
         !Number.isFinite(currentBrowserTime)
@@ -2355,7 +1818,7 @@ export function createPlaybackStore(
 
       // The step stays exact: it assigns currentTime through the helper with scrub false
       // (ADR 019, ADR 022).
-      if (!dispatchSeek(element, targetTime, false, keepsPlaying)) {
+      if (!seekQueue.dispatchSeek(element, targetTime, false, keepsPlaying)) {
         return "none";
       }
 
@@ -2440,7 +1903,7 @@ export function createPlaybackStore(
      * segment playback runs it with the stop point kept.
      */
     const pauseElement = (): void => {
-      lastScrubAudioTarget = null;
+      scrubBurst.forget();
       scrubCue.stop();
 
       if (!attachedSource || !attachedElement) {
@@ -2448,12 +1911,7 @@ export function createPlaybackStore(
         return;
       }
 
-      playSessionId++;
-      try {
-        attachedElement.pause();
-      } catch {
-        // Ignore DOM exception
-      }
+      pausePlaySession(attachedElement);
       set({ isPlaying: false });
     };
 
@@ -2505,6 +1963,33 @@ export function createPlaybackStore(
           element,
           fps,
         ),
+    });
+
+    // The sound of a drag (scrubBurst.ts, ADR 019, ADR 022).
+    const scrubBurst = createScrubBurst();
+
+    // The last seek that the element got, and its repair (issuedSeek.ts, ADR 046).
+    const issuedSeek = createIssuedSeek({
+      isPlaying: () => get().isPlaying,
+      repairGeometry: () => ({
+        source: attachedSource,
+        calibratedOrigin:
+          get().calibrationStatus === "ready" ? calibratedMediaTime : null,
+        frameTable,
+      }),
+      forgetStopConfirmation,
+      noteMoveBeforeFirstFrame,
+      noteSeekBeforeAnchor,
+    });
+
+    // The requests, of which the element gets one at a time (seekQueue.ts, ADR 022).
+    const seekQueue = createSeekQueue({
+      get,
+      set,
+      attachedSource: () => attachedSource,
+      pausePlaySession,
+      issuedSeek,
+      scrubBurst,
     });
 
     /**
@@ -2701,15 +2186,8 @@ export function createPlaybackStore(
         attachedElement = element;
         // The controller of a new element gives its own table after this attach.
         frameTable = null;
-        repairLanding = null;
-        issuedFastSeek = false;
-        issuedTarget = null;
-        issuedStallRepaired = false;
-        issuedSeekEnded = false;
-        seekHoldElement = null;
-        settleElement = null;
-        playedSinceSettle = false;
-        issuedKeepsPlaying = false;
+        issuedSeek.forget();
+        seekQueue.forgetElement();
         calibratedMediaTime = null;
         lastPresentedMediaTime = null;
         lastInferredPts = null;
@@ -2736,10 +2214,8 @@ export function createPlaybackStore(
         movedBeforeFirstFrame = false;
         playedBeforeFirstFrame = false;
         deferredNavigation = null;
-        queuedSeek = null;
-        lastAcceptedSeek = null;
-        pendingSeekDestination = null;
-        lastScrubAudioTarget = null;
+        seekQueue.dropRequests();
+        scrubBurst.forget();
         // A new attachment has no loss of its own yet. An attach that starts unavailable has no
         // valid start, no valid time base, or a denied source, and none of those is recoverable.
         waitExpiredLoss = false;
@@ -2804,29 +2280,17 @@ export function createPlaybackStore(
         }
 
         scrubCue.stop();
-        lastScrubAudioTarget = null;
+        scrubBurst.forget();
         endPriming(true);
 
-        playSessionId++;
-        try {
-          attachedElement.pause();
-        } catch {
-          // Ignore DOM exception
-        }
+        pausePlaySession(attachedElement);
         attachmentGeneration++;
         attachedSource = null;
         attachedElement = null;
         frameTable = null;
-        repairLanding = null;
         forgetStopConfirmation();
-        issuedFastSeek = false;
-        issuedTarget = null;
-        issuedStallRepaired = false;
-        issuedSeekEnded = false;
-        seekHoldElement = null;
-        settleElement = null;
-        playedSinceSettle = false;
-        issuedKeepsPlaying = false;
+        issuedSeek.forget();
+        seekQueue.forgetElement();
         activeSourceRevisionKey = null;
         calibratedMediaTime = null;
         lastPresentedMediaTime = null;
@@ -2840,9 +2304,7 @@ export function createPlaybackStore(
         movedBeforeFirstFrame = false;
         playedBeforeFirstFrame = false;
         deferredNavigation = null;
-        queuedSeek = null;
-        lastAcceptedSeek = null;
-        pendingSeekDestination = null;
+        seekQueue.dropRequests();
         waitExpiredLoss = false;
         // Two detaches keep the reload and its display target for the next attach of the same
         // source, and every other detach drops the reload:
@@ -2952,7 +2414,7 @@ export function createPlaybackStore(
           // source is not heard.
           element.muted = true;
           element.playbackRate = FIRST_FRAME_PRIMING_RATE;
-          playedSinceSettle = true;
+          seekQueue.notePlay();
           result = element.play();
         } catch {
           endPriming(true);
@@ -2984,22 +2446,15 @@ export function createPlaybackStore(
           return;
         }
 
-        repairLanding = null;
-        queuedSeek = null;
-        lastAcceptedSeek = null;
-        pendingSeekDestination = null;
-        lastScrubAudioTarget = null;
+        issuedSeek.forgetRepairLanding();
+        seekQueue.dropRequests();
+        scrubBurst.forget();
         // A deferred navigation needs a ready element to run on, and so does the request of a
         // reload.
         deferredNavigation = null;
         reload = null;
         endPriming(true);
-        playSessionId++;
-        try {
-          attachedElement.pause();
-        } catch {
-          // Ignore DOM exception
-        }
+        pausePlaySession(attachedElement);
 
         set({
           isReady: false,
@@ -3025,7 +2480,7 @@ export function createPlaybackStore(
         ) {
           return false;
         }
-        repairLanding = null;
+        issuedSeek.forgetRepairLanding();
         // An element that a recalibration retired is already being replaced (ADR 063). Its
         // error changes nothing, and the pane shows no failure panel for it.
         if (get().decodeStall !== null || isRetired()) {
@@ -3036,19 +2491,12 @@ export function createPlaybackStore(
         // queued seek, a deferred navigation and the stop of a segment playback all go. A
         // reload of an earlier stall has already run, so the reload starts again with this one.
         scrubCue.stop();
-        lastScrubAudioTarget = null;
-        queuedSeek = null;
-        lastAcceptedSeek = null;
-        pendingSeekDestination = null;
+        scrubBurst.forget();
+        seekQueue.dropRequests();
         deferredNavigation = null;
         reload = null;
         endPriming(true);
-        playSessionId++;
-        try {
-          element.pause();
-        } catch {
-          // Ignore DOM exception
-        }
+        pausePlaySession(element);
 
         // The position where the element stopped, on the axis of the approximate clock, which
         // the playhead then shows. An element that reports no position keeps the last reading
@@ -3241,7 +2689,7 @@ export function createPlaybackStore(
         // A playback that the user starts plays with no stop point (ADR 026). playSegment sets
         // its stop point after this call. A playback moves the position, so no repair of a
         // late seek moves it back (repairSeek).
-        issuedKeepsPlaying = true;
+        issuedSeek.keepPlaying();
         dropPlaybackStop();
         const state = get();
         // A stalled element does not play again (decodeStall), and neither does an element that
@@ -3262,37 +2710,9 @@ export function createPlaybackStore(
           playedBeforeFirstFrame = true;
         }
 
-        // WebKit plays a new element of an MP4 with hidden pictures from its next keyframe, unless a
-        // seek came first (ADR 107). A request for the frame where the element stands sends no seek,
-        // such as a jump to the first frame of the next clip, so the play sends one.
-        const pending =
-          queuedSeek ??
-          (lastAcceptedSeek?.scrub === true ? lastAcceptedSeek : null) ??
-          (issuedTarget === null ? firstPictureSeek(attachedSource) : null);
-        if (pending !== null) {
-          const nextMediaTime = pending.mediaTime;
-          queuedSeek = null;
-          try {
-            // A queued seek or issued scrub seek must be flushed as EXACT before playing, so
-            // playback starts at the last target and not at a keyframe (ADR 022).
-            issueSeek(attachedElement, { mediaTime: nextMediaTime, scrub: false });
-            // The playback starts from this seek and moves the position (repairSeek).
-            issuedKeepsPlaying = true;
-          } catch {
-            lastAcceptedSeek = null;
-            pendingSeekDestination = null;
-            lastScrubAudioTarget = null;
-            set({
-              isPlaying: false,
-              error: "seekFailed",
-              seekTargetSeconds: null,
-              presentedFrame: null,
-            });
-            return;
-          }
-          lastAcceptedSeek = null;
-          // The flushed seek is the destination of the pending target until its frame comes.
-          pendingSeekDestination = nextMediaTime;
+        // A pending seek starts at once, so the playback starts at its target (ADR 022).
+        if (!seekQueue.flushSeekForPlay(attachedSource, attachedElement)) {
+          return;
         }
 
         // A navigation deferred during calibration is dropped, and playback starts where the
@@ -3321,8 +2741,8 @@ export function createPlaybackStore(
 
         // The scrub records go, and the destination of a pending seek stays: the replacement of
         // the element goes back to it while its frame has not come (ADR 070).
-        lastAcceptedSeek = null;
-        lastScrubAudioTarget = null;
+        seekQueue.forgetAcceptedSeek();
+        scrubBurst.forget();
         scrubCue.stop();
 
         // A listener of the write above can have changed the playback: a pause, another
@@ -3342,7 +2762,7 @@ export function createPlaybackStore(
 
         let result: Promise<void> | void;
         try {
-          playedSinceSettle = true;
+          seekQueue.notePlay();
           result = targetElement.play();
         } catch {
           if (
@@ -3409,11 +2829,10 @@ export function createPlaybackStore(
         // moves the position only when the seek runs would still report the end of an ended
         // element there. The target of the running seek is therefore read from the store, and
         // `ended` counts only when no seek is pending or running.
-        const pending =
-          queuedSeek ?? (lastAcceptedSeek?.scrub === true ? lastAcceptedSeek : null);
+        const pending = seekQueue.pendingSeek();
         const running =
           pending === null && attachedElement.seeking === true
-            ? lastAcceptedSeek
+            ? seekQueue.lastAcceptedSeek()
             : null;
         if (pending === null && running === null && attachedElement.ended === true) {
           return;
@@ -3493,10 +2912,8 @@ export function createPlaybackStore(
         // after a decode stall. A reload that started still loads the new element, at the start.
         const failSeek = (): void => {
           beginNavigation();
-          queuedSeek = null;
-          lastAcceptedSeek = null;
-          pendingSeekDestination = null;
-          lastScrubAudioTarget = null;
+          seekQueue.dropRequests();
+          scrubBurst.forget();
           deferredNavigation = null;
           // The reload itself continues, also the reload of a recalibration (ADR 063).
           if (reload !== null) {
@@ -3619,9 +3036,8 @@ export function createPlaybackStore(
         // earlier of the two. The tolerance covers the rounding of the position that the element
         // reports back after the seek.
         if (options?.extentEnd === true && !scrub) {
-          const pending =
-            queuedSeek ?? (lastAcceptedSeek?.scrub === true ? lastAcceptedSeek : null);
-          const position = repairedPosition(attachedElement);
+          const pending = seekQueue.pendingSeek();
+          const position = issuedSeek.repairedPosition(attachedElement);
           const runtimeDuration = state.runtimeBrowserDurationSeconds;
           const reachable =
             runtimeDuration === null ? tickStart : Math.min(tickStart, runtimeDuration);
@@ -3644,7 +3060,9 @@ export function createPlaybackStore(
           scrub,
           options?.keepPlaying,
         );
-        if (!dispatchSeek(attachedElement, targetMediaTime, scrub, keepsPlaying)) {
+        if (
+          !seekQueue.dispatchSeek(attachedElement, targetMediaTime, scrub, keepsPlaying)
+        ) {
           return;
         }
         // The seek of a frame step across a join requests the step cue, as the seek of a step
@@ -3893,13 +3311,20 @@ export function createPlaybackStore(
         // wait, replaces that seek instead of the seek over the gap, and keeps its display
         // target (ADR 046). It goes as an exact seek, because the duplicate rule of ADR 022 drops
         // a scrub sample at the target of the last request, which a queued sample is.
-        const waiting = options?.overGap === true && !scrub ? queuedSeek : null;
+        const waiting =
+          options?.overGap === true && !scrub ? seekQueue.queuedSeek() : null;
         if (waiting !== null) {
-          dispatchSeek(attachedElement, waiting.mediaTime, false, keepsPlaying, true);
+          seekQueue.dispatchSeek(
+            attachedElement,
+            waiting.mediaTime,
+            false,
+            keepsPlaying,
+            true,
+          );
           return;
         }
         if (
-          !dispatchSeek(
+          !seekQueue.dispatchSeek(
             attachedElement,
             target,
             scrub,
@@ -3956,13 +3381,12 @@ export function createPlaybackStore(
         // A scrub seek (fastSeek) lands on a keyframe rather than the target frame.
         // Clearing seekTargetSeconds when it settles would jump the playhead and timecode
         // from the pointer to that keyframe (possibly seconds away). Therefore, clearing
-        // additionally requires lastAcceptedSeek?.scrub !== true (ADR 022). The target is
+        // additionally requires that the last accepted seek is not a scrub seek, which
+        // pendingSeek also returns, as it does a queued one (ADR 022). The target is
         // then cleared when the exact seek at release settles. Failure and reset paths
         // still clear it unconditionally.
         const settled =
-          attachedElement.seeking !== true &&
-          queuedSeek === null &&
-          lastAcceptedSeek?.scrub !== true;
+          attachedElement.seeking !== true && seekQueue.pendingSeek() === null;
 
         // Write the unavailable state only when it is not already the state, or when
         // clearing a non-null seek target once settled (ADR 022). RVFC fires for every
@@ -4179,11 +3603,7 @@ export function createPlaybackStore(
         // (waitsToSettle, ADR 108). The element is about to leave this frame, so no edit action may
         // read it. The two lines above keep it for a seek that lands on it: that seek may bring no
         // callback, and syncSeeked then restores the frame.
-        if (
-          settleElement !== null &&
-          seekHoldElement === element &&
-          queuedSeek !== null
-        ) {
+        if (seekQueue.isSettling(element)) {
           return;
         }
 
@@ -4343,43 +3763,7 @@ export function createPlaybackStore(
         ) {
           return;
         }
-        // WebKit can also move the position itself, near the next keyframe. The store tells that
-        // from a newer seek by the target of the last seek that it sent. A newer seek is served by
-        // its own data, and a playback moves the position on its own, so neither is repaired.
-        // A seek to the target while WebKit still seeks there can hang (ADR 046), so that case
-        // gets no repair, and a click that waits in the queue starts instead.
-        const atTarget =
-          Math.abs(element.currentTime - mediaTime) <= SEEK_REPAIR_MATCH_SECONDS;
-        const lastSent =
-          issuedTarget !== null &&
-          Math.abs(issuedTarget - mediaTime) <= SEEK_REPAIR_MATCH_SECONDS;
-        // A seek that waits in the queue behind a seek that WebKit did not end is a new seek too,
-        // and the user asked for it.
-        if ((atTarget || lastSent) && queuedSeek !== null) {
-          startQueuedSeek(element);
-          return;
-        }
-        if (
-          !atTarget &&
-          (get().isPlaying ||
-            issuedKeepsPlaying ||
-            !lastSent ||
-            issuedFastSeek ||
-            element.seeking === true)
-        ) {
-          return;
-        }
-        // The same seek again, so the display target and the playback stay. A seek 3 ms from the
-        // target is a new seek for WebKit, and its data is buffered now. A scrub sample lands on a
-        // keyframe, so one fastSeek repairs it. After WebKit moved the element, a seek back to
-        // the target itself sometimes ended at once with no new frame (ADR 046, measurement 26),
-        // so that repair goes 3 ms from the target too.
-        const offset = lateRepairOffset(element, mediaTime, videoAfter);
-        if (atTarget && offset === null) {
-          // The nominal frame holds no seek 3 ms from its target, and the frame starts show none.
-          return;
-        }
-        sendRepair(element, mediaTime, offset);
+        seekQueue.repairLateSeek(element, mediaTime, videoAfter);
       },
 
       repairStalledSeek: (
@@ -4398,67 +3782,7 @@ export function createPlaybackStore(
         ) {
           return;
         }
-        // The seek ended, or a newer seek runs at another target, which the preview watches on
-        // its own.
-        if (
-          element.seeking !== true ||
-          Math.abs(element.currentTime - mediaTime) > SEEK_REPAIR_MATCH_SECONDS
-        ) {
-          return;
-        }
-        // WKWebView did not end a seek into buffered data, and every later seek of the store
-        // waits in the queue behind it (ADR 046, measurement 30). A seek that waits there is a
-        // new seek that the user asked for, so it starts.
-        if (queuedSeek !== null) {
-          const entry = queuedSeek;
-          if (Math.abs(entry.mediaTime - mediaTime) > SEEK_REPAIR_MATCH_SECONDS) {
-            startQueuedSeek(element);
-            return;
-          }
-          // The seek that waits goes within 1 ms of the position, where WebKit does not seek
-          // again (measurement 26), such as the exact seek at the release of a drag behind its
-          // last scrub sample. It becomes the repair: one seek 3 ms from its own target, inside
-          // the frame of that target, exact unless the request and the seek that runs are both
-          // scrub samples. With no safe place 3 ms away, the request starts as it is, so it is
-          // not lost.
-          const offset = safeRepairOffset(element, entry.mediaTime, videoAfter);
-          if (offset === null) {
-            startQueuedSeek(element);
-            return;
-          }
-          const sent = { target: issuedTarget, fastSeek: issuedFastSeek };
-          queuedSeek = null;
-          issuedTarget = entry.mediaTime;
-          issuedFastSeek = issuedFastSeek && entry.scrub;
-          if (!sendRepair(element, entry.mediaTime, offset)) {
-            queuedSeek = entry;
-            issuedTarget = sent.target;
-            issuedFastSeek = sent.fastSeek;
-            return;
-          }
-          issuedStallRepaired = true;
-          // A scrub sample that starts asks for its burst, as startQueuedSeek does (ADR 022).
-          if (entry.scrub) {
-            requestScrubBurst(entry.mediaTime);
-          }
-          return;
-        }
-        // Otherwise the last seek of the store gets one repair, 3 ms from its target. A seek that
-        // the repair sent lands away from that target, so it gets none. A seek that runs after the
-        // seek of the store ended is not a seek of the store. With no safe place 3 ms away yet,
-        // the next ask of the preview tries again, after an append made one.
-        if (
-          issuedStallRepaired ||
-          issuedSeekEnded ||
-          issuedTarget === null ||
-          Math.abs(issuedTarget - mediaTime) > SEEK_REPAIR_MATCH_SECONDS
-        ) {
-          return;
-        }
-        const offset = safeRepairOffset(element, mediaTime, videoAfter);
-        if (offset !== null && sendRepair(element, mediaTime, offset)) {
-          issuedStallRepaired = true;
-        }
+        seekQueue.repairStalledSeek(element, mediaTime, videoAfter);
       },
 
       holdSeeks: (sourceRevisionKey: string, element: PlaybackMediaElement) => {
@@ -4474,14 +3798,13 @@ export function createPlaybackStore(
         ) {
           return;
         }
-        seekHoldElement = element;
+        seekQueue.holdSeeks(element);
       },
 
       releaseSeekHold: (sourceRevisionKey: string, element: PlaybackMediaElement) => {
-        if (seekHoldElement !== element) {
+        if (!seekQueue.endHold(element)) {
           return;
         }
-        seekHoldElement = null;
         if (
           !attachedSource ||
           attachedElement !== element ||
@@ -4492,8 +3815,8 @@ export function createPlaybackStore(
         }
         // The request that waited during the hold starts now. A seek that started in the
         // meantime, as the flush of a play, keeps it in the queue until its own `seeked`.
-        if (element.seeking !== true && queuedSeek !== null) {
-          startQueuedSeek(element);
+        if (element.seeking !== true) {
+          seekQueue.startQueuedSeek(element);
         }
       },
 
@@ -4509,7 +3832,7 @@ export function createPlaybackStore(
         ) {
           return;
         }
-        settleElement = settle;
+        seekQueue.setSettler(settle);
       },
 
       syncBrowserDuration: (
@@ -4544,7 +3867,7 @@ export function createPlaybackStore(
         ) {
           return;
         }
-        const time = repairedPosition(element);
+        const time = issuedSeek.repairedPosition(element);
         // Report seconds elapsed from the start of the source, not the raw position on the
         // browser media timeline, so this clock and an inferred source PTS name one axis. The
         // origin is 0 until metadata loads, which leaves the raw position unchanged.
@@ -4567,7 +3890,7 @@ export function createPlaybackStore(
           return;
         }
         // A segment playback on a window that presents no frames stops here (ADR 026).
-        applyPlaybackStopBackstop(element, queuedSeek !== null);
+        applyPlaybackStopBackstop(element, seekQueue.queuedSeek() !== null);
       },
 
       syncSeeking: (sourceRevisionKey: string, element: PlaybackMediaElement) => {
@@ -4619,16 +3942,16 @@ export function createPlaybackStore(
           return;
         }
         // The element ended its seek, and a queued seek below starts a new one.
-        issuedSeekEnded = true;
+        issuedSeek.markSeekEnded();
 
-        if (queuedSeek !== null) {
+        if (seekQueue.queuedSeek() !== null) {
           // A late `seeked` does not end the hold of an element that settles (waitsToSettle). Its
           // release starts the seek.
-          if (settleElement === null || seekHoldElement !== element) {
-            startQueuedSeek(element);
+          if (!seekQueue.isSettling(element)) {
+            seekQueue.startQueuedSeek(element);
           }
         } else if (
-          lastAcceptedSeek?.scrub !== true &&
+          seekQueue.lastAcceptedSeek()?.scrub !== true &&
           deferredNavigation === null &&
           get().seekTargetSeconds !== null
         ) {
@@ -4651,7 +3974,7 @@ export function createPlaybackStore(
               state,
               state.presentedFrame,
               attachedSource,
-              repairedPosition(element),
+              issuedSeek.repairedPosition(element),
             )
           ) {
             set({ seekTargetSeconds: null });
@@ -4682,7 +4005,7 @@ export function createPlaybackStore(
                 state,
                 lastFrame,
                 attachedSource,
-                repairedPosition(element),
+                issuedSeek.repairedPosition(element),
               )
             ) {
               set({ presentedFrame: lastFrame, seekTargetSeconds: null });
@@ -4712,11 +4035,11 @@ export function createPlaybackStore(
           return;
         }
 
-        issuedKeepsPlaying = true;
+        issuedSeek.keepPlaying();
         // The event of a play that a pause already ended comes late. A seek can have waited for that
         // play in the meantime (waitsToSettle).
         if (element.paused === false) {
-          playedSinceSettle = true;
+          seekQueue.notePlay();
         }
 
         // A play that the store did not start, such as from a media key, can also make the first
@@ -4873,18 +4196,11 @@ export function createPlaybackStore(
         get().calibrationStatus === "ready" ? calibratedMediaTime : null,
 
       reset: () => {
-        repairLanding = null;
         forgetStopConfirmation();
-        issuedFastSeek = false;
-        issuedTarget = null;
-        issuedStallRepaired = false;
-        issuedSeekEnded = false;
-        seekHoldElement = null;
-        settleElement = null;
-        playedSinceSettle = false;
-        issuedKeepsPlaying = false;
+        issuedSeek.forget();
+        seekQueue.forgetElement();
         scrubCue.stop();
-        lastScrubAudioTarget = null;
+        scrubBurst.forget();
         endPriming(true);
         playSessionId++;
         if (attachedElement) {
@@ -4911,9 +4227,7 @@ export function createPlaybackStore(
         movedBeforeFirstFrame = false;
         playedBeforeFirstFrame = false;
         deferredNavigation = null;
-        queuedSeek = null;
-        lastAcceptedSeek = null;
-        pendingSeekDestination = null;
+        seekQueue.dropRequests();
         reload = null;
         waitExpiredLoss = false;
         // A reset permits a new automatic recalibration of every source (ADR 063).
